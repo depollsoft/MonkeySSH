@@ -104,7 +104,48 @@ void registerDomainServicesOpencodeCommandTests() {
         ),
         'opencode',
       );
+      expect(
+        preferredInstalledAgentExecutable(
+          AgentLaunchTool.copilotCli,
+          '/usr/local/bin/github-copilot\n',
+        ),
+        'github-copilot',
+      );
+      expect(
+        preferredInstalledAgentExecutable(
+          AgentLaunchTool.copilotCli,
+          'C:/tools/github-copilot.cmd\n',
+        ),
+        'github-copilot',
+      );
     });
+
+    test(
+      'Windows resume encodes secondary executable before PowerShell wrapping',
+      () {
+        final resume = buildAgentResumeCommand(
+          AgentLaunchTool.openCode,
+          'ses_saved',
+          windows: true,
+          executable: 'opencode2',
+        );
+        expect(
+          decodeEncodedPowerShell(resume),
+          "& 'opencode2' --session 'ses_saved'",
+        );
+        final resumeYolo = buildAgentResumeCommand(
+          AgentLaunchTool.openCode,
+          'ses_saved',
+          startInYoloMode: true,
+          windows: true,
+          executable: 'opencode2',
+        );
+        expect(
+          decodeEncodedPowerShell(resumeYolo),
+          r"""$env:OPENCODE_PERMISSION='{"*":"allow"}'; & 'opencode2' --auto --session 'ses_saved'""",
+        );
+      },
+    );
 
     for (final operation in ['v2.session.list', 'session.list', 'legacy']) {
       test(

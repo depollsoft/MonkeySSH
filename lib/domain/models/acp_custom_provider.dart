@@ -62,6 +62,7 @@ final _invisibleTextPattern = RegExp(
 /// Custom IDs MonkeyMux would read as a built-in agent once it strips the
 /// `builtin:` prefix, so native window titles could pick the wrong agent.
 final Set<String> acpReservedCustomProviderIds = Set.unmodifiable({
+  kAcpAnyAgentProviderId.substring(acpBuiltinProviderIdPrefix.length),
   for (final provider in acpBuiltinProviders)
     provider.id.substring(acpBuiltinProviderIdPrefix.length),
 });

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart' show TerminalStyle, TerminalTheme;
 
 import '../../app/theme.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage.dart';
 import '../../domain/models/monetization.dart';
@@ -602,16 +603,15 @@ class _RuntimeSection extends StatelessWidget {
       ];
     } else {
       final names = absent
-          .map(
-            (runtime) =>
-                kind == AgentRuntimeKind.acpAdapter &&
-                    runtime.definition.label.endsWith(' ACP')
-                ? runtime.definition.label.substring(
-                    0,
-                    runtime.definition.label.length - 4,
-                  )
-                : runtime.definition.label,
-          )
+          .map((runtime) {
+            if (kind == AgentRuntimeKind.acpAdapter) {
+              final tool = runtime.definition.tool;
+              if (tool != null) {
+                return agentDescriptorFor(tool).identity.effectiveAcpLabel;
+              }
+            }
+            return runtime.definition.label;
+          })
           .join(', ');
       rows = [
         for (var index = 0; index < shown.length; index++) ...[

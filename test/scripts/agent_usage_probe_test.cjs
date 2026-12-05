@@ -498,8 +498,110 @@ test('saved accounts stay scoped to each tool and Hermes deduplicates its pool',
     assert.deepEqual(configuredAccounts('pi').map(([, c]) => c.access), ['PI']);
     assert.deepEqual(configuredAccounts('opencode').map(([, c]) => c.access), ['OPENCODE']);
     assert.deepEqual(configuredAccounts('hermes').map(([, c]) => c.access_token), ['HERMES', 'SECOND']);
+    // Unknown or non-multi-provider agents must never fall through to Hermes accounts.
+    for (const other of ['unknown-agent', 'claude', 'toString', '__proto__', '']) {
+      assert.deepEqual(configuredAccounts(other), []);
+    }
   } finally {
     for (const key of keys) previous[key] == null ? delete process.env[key] : process.env[key] = previous[key];
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('AGENT_PROBES and providerNames stay in parity with docs/agent-contract.json', async () => {
+  const fs = require('fs'), path = require('path');
+  const {AGENT_PROBES, ACCOUNT_READERS, providerNames, probe} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const contract = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '../../docs/agent-contract.json'), 'utf8'),
+  );
+  const expectedUsageIds = contract.agents.map(agent => agent.usageId);
+  assert.deepEqual(Object.keys(AGENT_PROBES).sort(), [...expectedUsageIds].sort());
+  for (const id of expectedUsageIds) {
+    const entry = AGENT_PROBES[id];
+    assert.equal(typeof entry.probe, 'function', `AGENT_PROBES.${id}.probe must be a function`);
+    if (entry.env !== undefined) {
+      assert.equal(typeof entry.env, 'object', `AGENT_PROBES.${id}.env must be an object`);
+      assert.ok(entry.env !== null && !Array.isArray(entry.env));
+    }
+  }
+  for (const id of Object.keys(ACCOUNT_READERS)) {
+    assert.ok(Object.prototype.hasOwnProperty.call(AGENT_PROBES, id), `ACCOUNT_READERS.${id} must exist in AGENT_PROBES`);
+    assert.equal(typeof ACCOUNT_READERS[id], 'function');
+  }
+  for (const [providerId, displayName] of Object.entries(contract.piUsageProviders)) {
+    assert.equal(providerNames[providerId], displayName, `providerNames.${providerId} must match agent-contract.json`);
+  }
+  for (const badId of ['unknown-agent', 'toString', '__proto__', 'constructor']) {
+    assert.deepEqual(await probe(badId, ''), {status: 'unsupported'});
+  }
+});
+
+test('formatWindowDuration maps standard and fallback window labels', () => {
+  const {formatWindowDuration} = require('../../assets/scripts/agent_usage_probe.cjs');
+  assert.equal(formatWindowDuration(10080, 'Fallback'), 'Weekly');
+  assert.equal(formatWindowDuration(300, 'Fallback'), '5 hours');
+  assert.equal(formatWindowDuration(180, 'Fallback'), '180 minutes');
+  for (const missing of [0, -60, null, undefined, NaN, '300']) {
+    assert.equal(formatWindowDuration(missing, 'Fallback'), 'Fallback');
+  }
+});
+
+test('agent-specific environment overrides stay scoped to their own probe', {skip: process.platform === 'win32'}, async () => {
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const {probe} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-probe-env-'));
+  const scopedKeys = ['COPILOT_TELEMETRY_ENABLED', 'MUSE_NO_AUTO_UPDATE', 'AGY_CLI_DISABLE_AUTO_UPDATE'];
+  const saved = Object.fromEntries(scopedKeys.map(k => [k, process.env[k]]));
+  try {
+    for (const k of scopedKeys) delete process.env[k];
+
+    // Codex receives only global defaults (NO_COLOR, OTEL_SDK_DISABLED), not other agents' vars.
+    const fakeCodex = path.join(dir, 'codex');
+    fs.writeFileSync(fakeCodex, `#!/usr/bin/env node
+      if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(11);
+      if (process.env.COPILOT_TELEMETRY_ENABLED !== undefined ||
+          process.env.MUSE_NO_AUTO_UPDATE !== undefined ||
+          process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(12);
+      require('readline').createInterface({input: process.stdin}).on('line', line => {
+        const req = JSON.parse(line);
+        if (!req.id) return;
+        const result = req.id === 1 ? {} : {rateLimits: {primary: {usedPercent: 10, windowDurationMins: 300}}};
+        process.stdout.write(JSON.stringify({id: req.id, result}) + '\\n');
+      });`, {mode: 0o700});
+    const codexResult = await probe('codex', fakeCodex);
+    assert.equal(codexResult.status, 'available');
+    assert.equal(codexResult.windows[0].usedPercent, 10);
+
+    // Copilot receives COPILOT_TELEMETRY_ENABLED=false without Muse/Agy overrides.
+    const fakeCopilot = path.join(dir, 'copilot');
+    fs.writeFileSync(fakeCopilot, `#!/usr/bin/env node
+      if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(21);
+      if (process.env.COPILOT_TELEMETRY_ENABLED !== 'false') process.exit(22);
+      if (process.env.MUSE_NO_AUTO_UPDATE !== undefined ||
+          process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(23);
+      process.stdin.once('data', () => {
+        const body = JSON.stringify({jsonrpc: '2.0', id: 2, result: {
+          quotaSnapshots: {premium_interactions: {remainingPercentage: 80, entitlementRequests: 100}},
+        }});
+        process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
+      });`, {mode: 0o700});
+    const copilotResult = await probe('copilot', fakeCopilot);
+    assert.equal(copilotResult.status, 'available');
+    assert.equal(copilotResult.windows[0].usedPercent, 20);
+
+    // Muse receives MUSE_NO_AUTO_UPDATE=1 without Copilot/Agy overrides.
+    const fakeMuse = path.join(dir, 'muse');
+    fs.writeFileSync(fakeMuse, `#!/usr/bin/env node
+      if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(31);
+      if (process.env.MUSE_NO_AUTO_UPDATE !== '1') process.exit(32);
+      if (process.env.COPILOT_TELEMETRY_ENABLED !== undefined ||
+          process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(33);
+      process.stdout.write(JSON.stringify({window: {usedPercent: 15, windowDurationMins: 300}}) + '\\n');`, {mode: 0o700});
+    const museResult = await probe('muse', fakeMuse);
+    assert.equal(museResult.status, 'available');
+    assert.equal(museResult.windows[0].usedPercent, 15);
+  } finally {
+    for (const k of scopedKeys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
     fs.rmSync(dir, {recursive: true, force: true});
   }
 });
@@ -825,6 +927,23 @@ test('Muse usage reads the subscription window and weekly allowance', () => {
   assert.deepEqual(museUsage(usage), expected);
   assert.deepEqual(museUsage({usage}), expected);
   assert.equal(museUsage({usage: {...usage, window: {...usage.window, windowDurationMins: 180}}}).windows[0].label, '180 minutes');
+  // A 7-day rolling current window alongside a separate weekly bucket stays
+  // distinct so Dart's single-match `'Weekly'` ring selector preserves weekly.
+  assert.deepEqual(
+    museUsage({
+      window: {usedPercent: 20, resetsAtMs: 1793001800000, windowDurationMins: 10080},
+      weekly: {usedPercent: 60, resetsAtMs: 1793500000000},
+    }),
+    {windows: [
+      {label: 'Current window', usedPercent: 20, resetsAt: new Date(1793001800000).toISOString()},
+      {label: 'Weekly', usedPercent: 60, resetsAt: new Date(1793500000000).toISOString()},
+    ]},
+  );
+  // Without a separate weekly field, a 10,080-minute current window keeps `'Weekly'`.
+  assert.deepEqual(
+    museUsage({window: {usedPercent: 20, resetsAtMs: 1793001800000, windowDurationMins: 10080}}),
+    {windows: [{label: 'Weekly', usedPercent: 20, resetsAt: new Date(1793001800000).toISOString()}]},
+  );
   for (const empty of [{}, null, {usage: {}}, {window: {usedPercent: 'x'}}]) {
     assert.deepEqual(museUsage(empty), {windows: [], status: 'notReported'});
   }

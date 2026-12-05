@@ -220,6 +220,69 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       expect(harness.tracker.state.agentTurn, isFalse);
     });
 
+    test('updates marked only with subagent: true do not start, hold open, or end root turns', () {
+      final harness = _Harness()
+        // Neither top-level nor namespaced subagent: true starts a root turn.
+        ..feed([
+          {
+            'sessionUpdate': 'agent_message_chunk',
+            '_meta': {'subagent': true},
+            'content': {'type': 'text', 'text': 'subagent reply'},
+          },
+          {
+            'sessionUpdate': 'tool_call',
+            '_meta': {
+              'claudeCode': {'toolName': 'Bash', 'subagent': true},
+            },
+            'toolCallId': 'sub_tool_1',
+            'kind': 'execute',
+            'status': 'in_progress',
+          },
+        ]);
+      expect(harness.tracker.state.agentTurn, isFalse);
+
+      // Start a real root unprompted turn, then open an in-progress subagent
+      // tool call marked only with subagent: true (no parentToolCallId).
+      harness.feed([
+        probeAgentChunk('root update'),
+        {
+          'sessionUpdate': 'tool_call',
+          '_meta': {'subagent': true},
+          'toolCallId': 'sub_tool_2',
+          'kind': 'execute',
+          'status': 'in_progress',
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          '_meta': {
+            'provider': {'subagent': true},
+          },
+          'toolCallId': 'sub_tool_3',
+          'kind': 'search',
+          'status': 'in_progress',
+        },
+      ]);
+      expect(harness.tracker.state.agentTurn, isTrue);
+
+      // A subagent usage_update must not prematurely end the root turn.
+      harness.feed([
+        {
+          'sessionUpdate': 'usage_update',
+          '_meta': {
+            'subagent': true,
+            '_claude/origin': {'type': 'assistant'},
+          },
+          'cost': {'amount': 0.01, 'currency': 'USD'},
+        },
+      ]);
+      expect(harness.tracker.state.agentTurn, isTrue);
+
+      // The in-progress subagent tool calls must not prevent the root turn
+      // from expiring once the root agent goes quiet.
+      harness.elapse(const Duration(seconds: 8));
+      expect(harness.tracker.state.agentTurn, isFalse);
+    });
+
     test('updates an in-progress monitor in place when metadata arrives', () {
       final harness = _Harness()
         ..feed([

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,11 @@ const (
 	// later learns the same from the bridge status and the transcript.
 	acpHostPromptMethod = "monkeyssh/host/prompt"
 
-	acpHostMessageMaxBytes = 256 * 1024
+	acpHostMessageMaxBytes      = 256 * 1024
+	acpHostTurnMaxBytes         = 512 * 1024
+	acpHostMaxTrackedMessages   = 64
+	acpHostMaxEvictedMessageIDs = 256
+	acpHostMaxTrackedToolCalls  = 256
 )
 
 var (
@@ -50,47 +55,260 @@ type acpHostRPCError struct {
 
 func (e *acpHostRPCError) Error() string { return e.Message }
 
-// acpHostTurn gathers the agent's message while a bridge prompt runs. The
-// result of a turn is its last message: text after the last tool call, or
-// the message before that when the agent ended on a tool call.
-type acpHostTurn struct {
-	current   strings.Builder
-	previous  string
+type acpHostMessage struct {
 	messageID string
+	text      strings.Builder
+}
+
+// acpHostTurn gathers the agent's message while a bridge prompt runs. The
+// result of a turn is its last message in first-seen order: text after the
+// last tool call, or the message before that when the agent ended on a tool
+// call. Updates to an earlier known messageId replace or append in place
+// without overtaking newer messages.
+type acpHostTurn struct {
+	messages       []*acpHostMessage
+	byID           map[string]*acpHostMessage
+	active         *acpHostMessage
+	totalBytes     int
+	evictedIDs     map[string]struct{}
+	evictedIDOrder []string
+	seenTools      map[string]struct{}
+	seenToolOrder  []string
+	idle           chan acpStateUpdate
 }
 
 func (t *acpHostTurn) rotate() {
-	if strings.TrimSpace(t.current.String()) != "" {
-		t.previous = t.current.String()
+	t.active = nil
+}
+
+func acpNormalizeMessageID(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
 	}
-	t.current.Reset()
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return s
+	}
+	return string(trimmed)
+}
+
+func acpUpdateToolCallID(data json.RawMessage) string {
+	var envelope struct {
+		Params struct {
+			Update struct {
+				ToolCallID string `json:"toolCallId"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		return ""
+	}
+	return envelope.Params.Update.ToolCallID
+}
+
+func (t *acpHostTurn) recordToolStart(toolCallID string) bool {
+	if toolCallID == "" {
+		return false
+	}
+	if _, seen := t.seenTools[toolCallID]; seen {
+		return false
+	}
+	if t.seenTools == nil {
+		t.seenTools = make(map[string]struct{})
+	}
+	t.seenTools[toolCallID] = struct{}{}
+	t.seenToolOrder = append(t.seenToolOrder, toolCallID)
+	for len(t.seenToolOrder) > acpHostMaxTrackedToolCalls {
+		oldest := t.seenToolOrder[0]
+		t.seenToolOrder = t.seenToolOrder[1:]
+		delete(t.seenTools, oldest)
+	}
+	return true
+}
+
+func (t *acpHostTurn) isEvictedMessageID(messageID string) bool {
+	if messageID == "" || t.evictedIDs == nil {
+		return false
+	}
+	_, evicted := t.evictedIDs[messageID]
+	return evicted
+}
+
+func (t *acpHostTurn) appendMessage(messageID string) *acpHostMessage {
+	msg := &acpHostMessage{messageID: messageID}
+	t.messages = append(t.messages, msg)
+	if messageID != "" {
+		if t.byID == nil {
+			t.byID = make(map[string]*acpHostMessage)
+		}
+		t.byID[messageID] = msg
+	}
+	t.active = msg
+	return msg
+}
+
+func (t *acpHostTurn) writeMessageText(msg *acpHostMessage, text string) {
+	if text == "" {
+		return
+	}
+	remaining := acpHostMessageMaxBytes - msg.text.Len()
+	if remaining <= 0 {
+		return
+	}
+	if len(text) > remaining {
+		text = text[:remaining]
+	}
+	msg.text.WriteString(text)
+	t.totalBytes += len(text)
+}
+
+func (t *acpHostTurn) replaceMessageText(msg *acpHostMessage, text string) {
+	t.totalBytes -= msg.text.Len()
+	msg.text.Reset()
+	t.writeMessageText(msg, text)
+}
+
+func (t *acpHostTurn) trim() {
+	for len(t.messages) > 1 && (len(t.messages) > acpHostMaxTrackedMessages || t.totalBytes > acpHostTurnMaxBytes) {
+		oldest := t.messages[0]
+		t.messages[0] = nil
+		t.messages = t.messages[1:]
+		t.totalBytes -= oldest.text.Len()
+		if t.active == oldest {
+			t.active = nil
+		}
+		if oldest.messageID != "" {
+			delete(t.byID, oldest.messageID)
+			if t.evictedIDs == nil {
+				t.evictedIDs = make(map[string]struct{})
+			}
+			if _, exists := t.evictedIDs[oldest.messageID]; !exists {
+				t.evictedIDs[oldest.messageID] = struct{}{}
+				t.evictedIDOrder = append(t.evictedIDOrder, oldest.messageID)
+				for len(t.evictedIDOrder) > acpHostMaxEvictedMessageIDs {
+					dropped := t.evictedIDOrder[0]
+					t.evictedIDOrder = t.evictedIDOrder[1:]
+					delete(t.evictedIDs, dropped)
+				}
+			}
+		}
+	}
 }
 
 func (t *acpHostTurn) observe(kind string, data json.RawMessage) {
 	switch kind {
 	case "tool_call":
+		if toolID := acpUpdateToolCallID(data); toolID != "" {
+			t.recordToolStart(toolID)
+		}
 		t.rotate()
+	case "tool_call_update":
+		if toolID := acpUpdateToolCallID(data); toolID != "" && t.recordToolStart(toolID) {
+			t.rotate()
+		}
 	case "agent_message_chunk":
 		chunk := parseAcpTextChunk(data)
 		if chunk == nil {
 			return
 		}
-		messageID := string(chunk.update["messageId"])
-		if messageID != t.messageID {
-			t.rotate()
-			t.messageID = messageID
+		messageID := acpNormalizeMessageID(chunk.update["messageId"])
+		var target *acpHostMessage
+		if messageID != "" {
+			if t.isEvictedMessageID(messageID) {
+				return
+			}
+			if existing := t.byID[messageID]; existing != nil {
+				target = existing
+			} else {
+				target = t.appendMessage(messageID)
+			}
+		} else {
+			if t.active == nil || t.active.messageID != "" {
+				t.appendMessage("")
+			}
+			target = t.active
 		}
-		if t.current.Len() < acpHostMessageMaxBytes {
-			t.current.WriteString(chunk.text.String())
+		t.writeMessageText(target, chunk.text.String())
+		t.trim()
+	case "agent_message":
+		t.observeWholeMessage(data)
+	}
+}
+
+func (t *acpHostTurn) observeWholeMessage(data json.RawMessage) {
+	var envelope struct {
+		Params struct {
+			Update map[string]json.RawMessage `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		return
+	}
+	rawContent, hasContent := envelope.Params.Update["content"]
+	if !hasContent {
+		return
+	}
+	var assembled strings.Builder
+	trimmed := bytes.TrimSpace(rawContent)
+	if len(trimmed) > 0 && string(trimmed) != "null" {
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
 		}
+		if json.Unmarshal(trimmed, &blocks) != nil {
+			return
+		}
+		for _, block := range blocks {
+			if block.Type != "text" || block.Text == "" {
+				continue
+			}
+			remaining := acpHostMessageMaxBytes - assembled.Len()
+			if remaining <= 0 {
+				break
+			}
+			if len(block.Text) > remaining {
+				assembled.WriteString(block.Text[:remaining])
+				break
+			}
+			assembled.WriteString(block.Text)
+		}
+	}
+	messageID := acpNormalizeMessageID(envelope.Params.Update["messageId"])
+	var target *acpHostMessage
+	if messageID != "" {
+		if t.isEvictedMessageID(messageID) {
+			return
+		}
+		if existing := t.byID[messageID]; existing != nil {
+			target = existing
+		} else {
+			target = t.appendMessage(messageID)
+		}
+	} else {
+		target = t.appendMessage("")
+	}
+	t.replaceMessageText(target, assembled.String())
+	t.trim()
+}
+
+func (t *acpHostTurn) observeState(update acpStateUpdate) {
+	if update.State != "idle" || t.idle == nil {
+		return
+	}
+	select {
+	case t.idle <- update:
+	default:
 	}
 }
 
 func (t *acpHostTurn) message() string {
-	if text := strings.TrimSpace(t.current.String()); text != "" {
-		return text
+	for i := len(t.messages) - 1; i >= 0; i-- {
+		if text := strings.TrimSpace(t.messages[i].text.String()); text != "" {
+			return text
+		}
 	}
-	return strings.TrimSpace(t.previous)
+	return ""
 }
 
 // acpHostTurnResult is how a bridge prompt ended.
@@ -270,7 +488,7 @@ func (b *acpBridge) hostPromptWhen(
 		"method":  acpHostPromptMethod,
 		"params":  map[string]any{"sessionId": sessionID, "prompt": prompt},
 	})
-	turn := &acpHostTurn{}
+	turn := &acpHostTurn{idle: make(chan acpStateUpdate, 1)}
 	b.mu.Lock()
 	if b.state != "running" {
 		b.mu.Unlock()
@@ -329,17 +547,56 @@ func (b *acpBridge) hostPromptWhen(
 		return acpHostTurnResult{}, err
 	}
 	result, err := b.hostAwait(ctx, key, waiter)
-	b.mu.Lock()
-	message := turn.message()
-	b.mu.Unlock()
 	if err != nil {
+		b.mu.Lock()
+		message := turn.message()
+		b.mu.Unlock()
 		return acpHostTurnResult{message: message}, err
 	}
 	var outcome struct {
 		StopReason string `json:"stopReason"`
 	}
 	_ = json.Unmarshal(result, &outcome)
+	if outcome.StopReason == "" && b.isAcpV2() {
+		update, idleErr := b.hostAwaitIdle(ctx, turn.idle)
+		b.mu.Lock()
+		message := turn.message()
+		b.mu.Unlock()
+		if idleErr != nil {
+			return acpHostTurnResult{message: message}, idleErr
+		}
+		if update.StopReason == "error" || (len(update.Error) > 0 && string(bytes.TrimSpace(update.Error)) != "null") {
+			rpcError := &acpHostRPCError{}
+			if json.Unmarshal(update.Error, rpcError) != nil || rpcError.Message == "" {
+				rpcError.Message = "the agent reported an error"
+			}
+			return acpHostTurnResult{stopReason: update.StopReason, message: message}, rpcError
+		}
+		return acpHostTurnResult{stopReason: update.StopReason, message: message}, nil
+	}
+	b.mu.Lock()
+	message := turn.message()
+	b.mu.Unlock()
 	return acpHostTurnResult{stopReason: outcome.StopReason, message: message}, nil
+}
+
+func (b *acpBridge) hostAwaitIdle(ctx context.Context, idle <-chan acpStateUpdate) (acpStateUpdate, error) {
+	select {
+	case update := <-idle:
+		return update, nil
+	case <-ctx.Done():
+		return acpStateUpdate{}, ctx.Err()
+	case <-b.providerDone:
+	case <-b.done:
+	}
+	grace := time.NewTimer(acpHostExitGrace)
+	defer grace.Stop()
+	select {
+	case update := <-idle:
+		return update, nil
+	case <-grace.C:
+		return acpStateUpdate{}, errAcpHostProviderGone
+	}
 }
 
 // notifyClients sends every attached client a frame outside the replay
@@ -356,9 +613,145 @@ func (b *acpBridge) notifyClients(data json.RawMessage) {
 	}
 }
 
+const acpInteractionToolCallPrefix = "interaction_"
+
+func acpJSONString(raw json.RawMessage) string {
+	var value string
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return value
+}
+
+func acpJSONIdentifier(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	if value := acpJSONString(trimmed); value != "" {
+		return value
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) == nil {
+		if num, ok := value.(json.Number); ok {
+			return num.String()
+		}
+	}
+	return ""
+}
+
+func acpToolCallObjectID(raw json.RawMessage) (id string, isObject bool, malformed bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", false, false
+	}
+	if trimmed[0] != '{' {
+		return "", false, true
+	}
+	var toolCall struct {
+		ToolCallID json.RawMessage `json:"toolCallId"`
+	}
+	if json.Unmarshal(trimmed, &toolCall) != nil {
+		return "", false, true
+	}
+	return acpJSONIdentifier(toolCall.ToolCallID), true, false
+}
+
+type acpPermissionIdentifiers struct {
+	canonicalID    string
+	conflicting    bool
+	anyInteraction bool
+}
+
+func parseAcpPermissionIdentifiers(requestParams json.RawMessage) acpPermissionIdentifiers {
+	var params struct {
+		ToolCall json.RawMessage `json:"toolCall"`
+		Subject  json.RawMessage `json:"subject"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return acpPermissionIdentifiers{conflicting: true}
+	}
+	v1ID, hasV1ToolCall, v1Malformed := acpToolCallObjectID(params.ToolCall)
+	if v1Malformed {
+		return acpPermissionIdentifiers{conflicting: true}
+	}
+
+	var subjectType, nestedID, flatID string
+	hasSubject := false
+	trimmedSubject := bytes.TrimSpace(params.Subject)
+	if len(trimmedSubject) > 0 && string(trimmedSubject) != "null" {
+		if trimmedSubject[0] != '{' {
+			return acpPermissionIdentifiers{conflicting: true}
+		}
+		var subject struct {
+			Type       json.RawMessage `json:"type"`
+			ToolCallID json.RawMessage `json:"toolCallId"`
+			ToolCall   json.RawMessage `json:"toolCall"`
+		}
+		if json.Unmarshal(trimmedSubject, &subject) != nil {
+			return acpPermissionIdentifiers{conflicting: true}
+		}
+		hasSubject = true
+		subjectType = acpJSONString(subject.Type)
+		flatID = acpJSONIdentifier(subject.ToolCallID)
+		var nestedMalformed bool
+		nestedID, _, nestedMalformed = acpToolCallObjectID(subject.ToolCall)
+		if nestedMalformed {
+			return acpPermissionIdentifiers{conflicting: true}
+		}
+	}
+
+	canonicalID := ""
+	if hasV1ToolCall {
+		canonicalID = v1ID
+	} else if hasSubject {
+		switch subjectType {
+		case "tool_call":
+			canonicalID = nestedID
+		case "command":
+			canonicalID = flatID
+		}
+	}
+
+	conflicting := (nestedID != "" && flatID != "" && nestedID != flatID) ||
+		(v1ID != "" && nestedID != "" && v1ID != nestedID) ||
+		(v1ID != "" && flatID != "" && v1ID != flatID)
+	anyInteraction := strings.HasPrefix(v1ID, acpInteractionToolCallPrefix) ||
+		strings.HasPrefix(nestedID, acpInteractionToolCallPrefix) ||
+		strings.HasPrefix(flatID, acpInteractionToolCallPrefix)
+
+	return acpPermissionIdentifiers{
+		canonicalID:    canonicalID,
+		conflicting:    conflicting,
+		anyInteraction: anyInteraction,
+	}
+}
+
+// acpPermissionToolCallID extracts the toolCallId from a
+// session/request_permission params object strictly aligned with Flutter:
+// v1 (params.toolCall.toolCallId) and ACP v2 decoded by subject.type
+// ("tool_call" -> params.subject.toolCall.toolCallId,
+// "command" -> params.subject.toolCallId).
+func acpPermissionToolCallID(requestParams json.RawMessage) string {
+	return parseAcpPermissionIdentifiers(requestParams).canonicalID
+}
+
+// acpIsInteractionPermission reports whether a permission request is an
+// interaction_* user-input question or carries conflicting toolCallId fields,
+// which must never be auto-approved.
+func acpIsInteractionPermission(requestParams json.RawMessage) bool {
+	ids := parseAcpPermissionIdentifiers(requestParams)
+	return ids.anyInteraction || ids.conflicting
+}
+
 // acpAllowOnceOption returns the allow-once option of a permission request,
-// or nothing when it offers none.
+// or nothing when it offers none or is an interaction_* user-input request.
 func acpAllowOnceOption(requestParams json.RawMessage) string {
+	if acpIsInteractionPermission(requestParams) {
+		return ""
+	}
 	var params struct {
 		Options []struct {
 			OptionID string `json:"optionId"`
@@ -378,8 +771,9 @@ func acpAllowOnceOption(requestParams json.RawMessage) string {
 
 // hostApprovePermission answers a permission request the way the app does
 // for a session that approves on its own: with the request's allow-once
-// option. A request without one is left for the user. The app may answer the
-// same request; the bridge forwards whichever answer claims it first.
+// option. Interaction questions (interaction_*) and requests without an
+// allow-once option are left for the user. The app may answer the same
+// request; the bridge forwards whichever answer claims it first.
 func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 	option := acpAllowOnceOption(request.Params)
 	if option == "" {

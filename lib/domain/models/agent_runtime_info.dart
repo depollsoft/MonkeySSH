@@ -1,4 +1,4 @@
-import 'agent_launch_preset.dart';
+import 'agent_catalog.dart';
 
 /// Type of remote coding-agent runtime managed by MonkeySSH.
 enum AgentRuntimeKind {
@@ -73,6 +73,7 @@ class AgentRuntimeDefinition {
     this.legacyInstallation,
     this.installerLayout,
     this.retiredRegistry,
+    this.selfManagedInstallMethods = const <String>{},
   });
 
   /// Stable runtime identifier.
@@ -191,6 +192,11 @@ class AgentRuntimeDefinition {
   /// `lastVersion`.
   final ({String lastVersion, String installMethod})? retiredRegistry;
 
+  /// Values reported on an `Install method: <method>` line that identify a
+  /// self-managed installation (for example Hermes's `git` checkout), which
+  /// overrides a stale Homebrew formula listing so the CLI updates itself.
+  final Set<String> selfManagedInstallMethods;
+
   /// Whether the launcher performs its own updates (see
   /// [syncUpdateEnvironment]).
   bool get launcherOwnsUpdates => syncUpdateEnvironment.isNotEmpty;
@@ -199,7 +205,7 @@ class AgentRuntimeDefinition {
   ///
   /// The CLI and ACP definitions of one agent share the same key.
   String? get usageId =>
-      tool == null ? null : id.substring(id.indexOf(':') + 1);
+      tool == null ? null : agentDescriptorFor(tool!).identity.usageId;
 
   /// Whether MonkeySSH can install or update this runtime automatically.
   bool get supportsManagedInstall =>

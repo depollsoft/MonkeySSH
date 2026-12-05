@@ -214,11 +214,7 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 			Update struct {
 				MessageID string          `json:"messageId"`
 				Content   json.RawMessage `json:"content"`
-				Meta      struct {
-					ClaudeCode struct {
-						ParentToolUseID json.RawMessage `json:"parentToolUseId"`
-					} `json:"claudeCode"`
-				} `json:"_meta"`
+				Meta      map[string]any  `json:"_meta"`
 			} `json:"update"`
 		} `json:"params"`
 	}
@@ -226,7 +222,7 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 		return false
 	}
 	update := notification.Params.Update
-	if len(update.Meta.ClaudeCode.ParentToolUseID) > 0 && string(update.Meta.ClaudeCode.ParentToolUseID) != "null" {
+	if acpMetaIsSubagent(update.Meta) {
 		// A subagent's prompt, not the user's.
 		return false
 	}
@@ -315,4 +311,124 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 		return true
 	}
 	return shouldSuppress(update.MessageID)
+}
+
+type acpUserMessageUpdate struct {
+	messageID  string
+	hasContent bool
+	blocks     []acpEchoBlock
+	blocksOK   bool
+	isSubagent bool
+}
+
+func parseAcpUserMessageUpdate(data json.RawMessage) (acpUserMessageUpdate, bool) {
+	var notification struct {
+		Params struct {
+			Update struct {
+				MessageID json.RawMessage `json:"messageId"`
+				Content   json.RawMessage `json:"content"`
+				Meta      map[string]any  `json:"_meta"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &notification) != nil {
+		return acpUserMessageUpdate{}, false
+	}
+	update := notification.Params.Update
+	msg := acpUserMessageUpdate{
+		messageID:  acpNormalizeMessageID(update.MessageID),
+		isSubagent: acpMetaIsSubagent(update.Meta),
+	}
+	trimmedContent := strings.TrimSpace(string(update.Content))
+	if trimmedContent != "" {
+		msg.hasContent = true
+		if trimmedContent != "null" {
+			var rawBlocks []json.RawMessage
+			if json.Unmarshal(update.Content, &rawBlocks) == nil {
+				blocks := make([]acpEchoBlock, 0, len(rawBlocks))
+				ok := true
+				for _, raw := range rawBlocks {
+					block, parsed := parseAcpEchoBlock(raw)
+					if !parsed {
+						ok = false
+						break
+					}
+					blocks = append(blocks, block)
+				}
+				if ok {
+					msg.blocks = blocks
+					msg.blocksOK = true
+				}
+			}
+		}
+	}
+	return msg, true
+}
+
+// bindPromptEchoRemoteIDLocked records a provider-assigned messageId from a
+// session/prompt acknowledgment onto the pending prompt echo so a later echo
+// can also match by ID.
+func (b *acpBridge) bindPromptEchoRemoteIDLocked(sessionID, requestID, remoteID string) {
+	echoes := b.transcript.echoes[sessionID]
+	if echoes == nil || remoteID == "" {
+		return
+	}
+	for _, echo := range echoes.expected {
+		if echo.requestID == requestID && echo.remoteID == "" {
+			echo.remoteID = remoteID
+		}
+	}
+	if echoes.pending == requestID && echoes.suppressedID == "" {
+		echoes.suppressedID = remoteID
+	}
+}
+
+// matchUserMessageEchoLocked matches a v2 whole user_message notification
+// against pending prompt echoes for sessionID and returns the matched prompt's
+// request ID.
+func (b *acpBridge) matchUserMessageEchoLocked(sessionID string, msg acpUserMessageUpdate) (string, bool) {
+	echoes := b.transcript.echoes[sessionID]
+	if echoes == nil || msg.isSubagent {
+		return "", false
+	}
+	defer b.storeSessionEchoesLocked(sessionID, echoes)
+
+	consume := func(requestID string) (string, bool) {
+		echoes.expected = withoutPromptEcho(echoes.expected, requestID)
+		echoes.ambiguous = withoutPromptEcho(echoes.ambiguous, requestID)
+		if echoes.pending == requestID {
+			echoes.pending, echoes.suppressing, echoes.suppressedID = "", false, ""
+		}
+		return requestID, true
+	}
+
+	for _, candidate := range echoes.expected {
+		if candidate.remoteID != "" && msg.messageID != "" && candidate.remoteID == msg.messageID {
+			return consume(candidate.requestID)
+		}
+	}
+	if msg.hasContent && msg.blocksOK && len(msg.blocks) > 0 {
+		for _, candidate := range echoes.expected {
+			if candidate.remoteID != "" && msg.messageID != "" && candidate.remoteID != msg.messageID {
+				continue
+			}
+			cur := candidate
+			for _, block := range msg.blocks {
+				cur = cur.advance(block, msg.messageID)
+				if cur == nil {
+					break
+				}
+			}
+			if cur != nil && cur.complete() {
+				return consume(candidate.requestID)
+			}
+		}
+	}
+	if echoes.pending != "" {
+		if !echoes.suppressing || (msg.messageID != "" && echoes.suppressedID == msg.messageID) {
+			return consume(echoes.pending)
+		}
+		b.clearPendingEchoLocked(echoes)
+	}
+	return "", false
 }

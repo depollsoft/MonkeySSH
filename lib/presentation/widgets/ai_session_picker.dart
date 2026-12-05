@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_protocol.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_status_lookup.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
@@ -24,10 +25,19 @@ class AiSessionProviderEntry {
     required this.wasAttempted,
     required this.hasFailure,
     required this.isLoading,
+    this.tool,
   });
 
   /// Provider display name.
   final String toolName;
+
+  /// Canonical agent tool for this provider, if known.
+  final AgentLaunchTool? tool;
+
+  /// Resolves [tool] directly or falls back to matching [toolName] in the
+  /// canonical agent catalog.
+  AgentLaunchTool? get resolvedTool =>
+      tool ?? agentDescriptorForLabel(toolName)?.tool;
 
   /// Whether the provider currently has at least one discovered session.
   final bool hasSessions;
@@ -106,6 +116,7 @@ class AiSessionProviderTile extends StatelessWidget {
       horizontalTitleGap: 12,
       minLeadingWidth: minLeadingWidth,
       leading: AgentToolIcon(
+        tool: provider.resolvedTool,
         toolName: provider.toolName,
         size: iconSize,
         color: iconColor,
@@ -169,15 +180,22 @@ typedef AiSessionProviderEntryBuilder = Widget Function(
 class AiSessionProviderList extends StatefulWidget {
   /// Creates a new [AiSessionProviderList].
   const AiSessionProviderList({
-    required this.orderedTools,
     required this.loadSessions,
     required this.itemBuilder,
+    this.orderedTools,
+    this.tools,
     this.initialMaxSessions = 6,
     super.key,
-  });
+  }) : assert(
+         orderedTools != null || tools != null,
+         'Either orderedTools or tools must be provided.',
+       );
 
   /// Ordered provider names to render.
-  final Iterable<String> orderedTools;
+  final Iterable<String>? orderedTools;
+
+  /// Ordered canonical tools to render, preferred over [orderedTools] when set.
+  final Iterable<AgentLaunchTool>? tools;
 
   /// Loads recent sessions for all rendered providers.
   final AiSessionLoader loadSessions;
@@ -199,12 +217,34 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
   // ignore: cancel_subscriptions
   StreamSubscription<DiscoveredSessionsResult>? _subscription;
   late List<String> _orderedTools;
+  late Map<String, AgentLaunchTool?> _toolByName;
   int _loadGeneration = 0;
+
+  static ({List<String> names, Map<String, AgentLaunchTool?> toolByName})
+  _resolveOrderedTools(AiSessionProviderList widget) {
+    final names = <String>[];
+    final toolByName = <String, AgentLaunchTool?>{};
+    if (widget.tools case final tools?) {
+      for (final tool in tools) {
+        final name = tool.discoveredSessionToolName ?? tool.label;
+        names.add(name);
+        toolByName[name] = tool;
+      }
+      return (names: List<String>.unmodifiable(names), toolByName: toolByName);
+    }
+    for (final toolName in widget.orderedTools!) {
+      names.add(toolName);
+      toolByName[toolName] = agentDescriptorForLabel(toolName)?.tool;
+    }
+    return (names: List<String>.unmodifiable(names), toolByName: toolByName);
+  }
 
   @override
   void initState() {
     super.initState();
-    _orderedTools = widget.orderedTools.toList(growable: false);
+    final resolved = _resolveOrderedTools(widget);
+    _orderedTools = resolved.names;
+    _toolByName = resolved.toolByName;
     _disposeObsoleteNotifiers();
     _startLoadingProviders();
   }
@@ -212,7 +252,9 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
   @override
   void didUpdateWidget(covariant AiSessionProviderList oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final orderedTools = widget.orderedTools.toList(growable: false);
+    final resolved = _resolveOrderedTools(widget);
+    final orderedTools = resolved.names;
+    _toolByName = resolved.toolByName;
     if (_sameOrderedTools(_orderedTools, orderedTools) &&
         oldWidget.initialMaxSessions == widget.initialMaxSessions) {
       _orderedTools = orderedTools;
@@ -292,6 +334,7 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
   AiSessionProviderEntry _createInitialEntry(String toolName) =>
       AiSessionProviderEntry(
         toolName: toolName,
+        tool: _toolByName[toolName] ?? agentDescriptorForLabel(toolName)?.tool,
         wasAttempted: false,
         hasFailure: false,
         isLoading: false,
@@ -311,6 +354,7 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
 
   bool _sameEntry(AiSessionProviderEntry a, AiSessionProviderEntry b) =>
       a.toolName == b.toolName &&
+      a.tool == b.tool &&
       a.hasSessions == b.hasSessions &&
       a.wasAttempted == b.wasAttempted &&
       a.hasFailure == b.hasFailure &&
@@ -326,6 +370,7 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
     final notifier = _entryNotifier(toolName);
     final next = AiSessionProviderEntry(
       toolName: toolName,
+      tool: _toolByName[toolName] ?? agentDescriptorForLabel(toolName)?.tool,
       wasAttempted: wasAttempted,
       hasFailure: hasFailure,
       isLoading: isLoading,
@@ -457,6 +502,7 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
   required BuildContext context,
   required String toolName,
   required AiSessionLoader loadSessions,
+  AgentLaunchTool? tool,
   int initialMaxSessions = 12,
   int sessionFetchStep = 12,
   ValueChanged<ToolSessionInfo>? onSessionLongPress,
@@ -472,6 +518,7 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
   requestFocus: terminalOverlayRouteRequestFocus(context),
   builder: (context) => AiSessionPickerSheet(
     toolName: toolName,
+    tool: tool,
     loadSessions: loadSessions,
     initialMaxSessions: initialMaxSessions,
     sessionFetchStep: sessionFetchStep,
@@ -607,6 +654,7 @@ class AiSessionPickerSheet extends StatefulWidget {
   const AiSessionPickerSheet({
     required this.toolName,
     required this.loadSessions,
+    this.tool,
     this.initialMaxSessions = 12,
     this.sessionFetchStep = 12,
     this.onSessionLongPress,
@@ -619,6 +667,9 @@ class AiSessionPickerSheet extends StatefulWidget {
 
   /// Provider display name.
   final String toolName;
+
+  /// Canonical agent tool for this provider, if known.
+  final AgentLaunchTool? tool;
 
   /// Loads recent sessions for the selected provider.
   final AiSessionLoader loadSessions;
@@ -1156,6 +1207,7 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     return Row(
       children: [
         AgentToolIcon(
+          tool: widget.tool,
           toolName: widget.toolName,
           color: colorScheme.onSurfaceVariant,
         ),

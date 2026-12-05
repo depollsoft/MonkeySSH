@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show SemanticsRole;
 
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart' show mapEquals, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,6 +11,7 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
@@ -30,7 +31,6 @@ import '../../domain/services/tmux_service.dart';
 import '../shortcuts/app_shortcuts.dart';
 import 'acp_mux_window_status_badge.dart';
 import 'acp_native_badge.dart';
-import 'acp_new_session_sheet.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
@@ -299,8 +299,13 @@ String _telemetryMuxBackendName(RemoteMuxBackend backend) => switch (backend) {
   RemoteMuxBackend.monkeyMux => 'monkeymux',
 };
 
-String _telemetryAgentToolName(String toolName) {
-  final tool = agentLaunchToolForCommandText(toolName);
+/// Resolves a telemetry-safe agent tool identifier from a discovery/picker
+/// display label or command string.
+@visibleForTesting
+String telemetryAgentToolName(String toolName) {
+  final tool =
+      agentDescriptorForLabel(toolName)?.tool ??
+      agentLaunchToolForCommandText(toolName);
   return tool?.name ?? toolName.toLowerCase().replaceAll(' ', '_');
 }
 
@@ -317,10 +322,6 @@ Map<AgentLaunchTool, String> builtinNativeAcpProvidersByTool() =>
     nativeAcpProvidersByTool(<AcpProvider>[
       for (final provider in acpBuiltinProviders) provider,
     ]);
-
-/// Resolves the branded terminal-agent identity for a built-in ACP provider.
-AgentLaunchTool? agentLaunchToolForAcpProviderId(String providerId) =>
-    agentLaunchToolForBuiltinAcpProviderId(providerId);
 
 /// Shows the tmux window navigator bottom sheet.
 ///
@@ -379,6 +380,7 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
   AgentLaunchTool? preferredTool,
   Map<AgentLaunchTool, String> nativeAcpProviderIds = const {},
   bool offerAnyAgent = false,
+  bool windows = false,
 }) {
   // From a keyboard shortcut the list takes focus, so the first arrow
   // lands on a tool.
@@ -400,6 +402,7 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
           startClisInYoloMode: startClisInYoloMode,
           nativeAcpProviderIds: nativeAcpProviderIds,
           preference: agentWindowModePreference,
+          windows: windows,
         ),
         onToolLongPressed: (tool) => _selectAgentLaunchMode(
           context: context,
@@ -409,6 +412,7 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
           nativeAcpProviderIds: nativeAcpProviderIds,
           preference: agentWindowModePreference,
           forcePicker: true,
+          windows: windows,
         ),
         onEmptyWindow: () {
           Navigator.pop(context, const TmuxNewWindowAction());
@@ -434,6 +438,7 @@ Future<void> _selectAgentLaunchMode({
   required Map<AgentLaunchTool, String> nativeAcpProviderIds,
   required AgentWindowModePreference preference,
   bool forcePicker = false,
+  bool windows = false,
 }) async {
   final providerId = nativeAcpProviderIds[tool];
   final preferredMode = preferredAgentWindowMode(
@@ -449,6 +454,7 @@ Future<void> _selectAgentLaunchMode({
         tool: tool,
         startClisInYoloMode: startClisInYoloMode,
         providerId: null,
+        windows: windows,
       ),
     );
     return;
@@ -470,6 +476,7 @@ Future<void> _selectAgentLaunchMode({
       tool: tool,
       startClisInYoloMode: startClisInYoloMode,
       providerId: providerId,
+      windows: windows,
     ),
   );
 }
@@ -480,9 +487,14 @@ TmuxNavigatorAction agentWindowActionForMode({
   required AgentLaunchTool tool,
   required bool startClisInYoloMode,
   required String? providerId,
+  bool windows = false,
 }) => switch (mode) {
   AgentWindowMode.terminal => TmuxNewWindowAction(
-    command: buildAgentToolCommand(tool, startInYoloMode: startClisInYoloMode),
+    command: buildAgentToolCommand(
+      tool,
+      startInYoloMode: startClisInYoloMode,
+      windows: windows,
+    ),
     windowName: tool.commandName,
     agentTool: tool,
   ),
@@ -656,6 +668,7 @@ Future<TmuxNewWindowAction?> showTmuxNewWindowContextMenu({
   required bool startClisInYoloMode,
   Future<Set<AgentLaunchTool>>? installedToolsFuture,
   AgentLaunchTool? preferredTool,
+  bool windows = false,
 }) async {
   final overlay = Overlay.maybeOf(context);
   final overlayBox = overlay?.context.findRenderObject() as RenderBox?;
@@ -707,6 +720,7 @@ Future<TmuxNewWindowAction?> showTmuxNewWindowContextMenu({
               command: buildAgentToolCommand(
                 tool,
                 startInYoloMode: startClisInYoloMode,
+                windows: windows,
               ),
               windowName: tool.commandName,
               agentTool: tool,
@@ -760,10 +774,9 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   BuildContext? anchorContext,
   bool useTerminalOnlyContextMenu = false,
   bool logTelemetry = false,
-}) {
-  final installedToolsFuture = ref
-      .read(tmuxServiceProvider)
-      .detectInstalledAgentTools(session);
+}) async {
+  final tmuxService = ref.read(tmuxServiceProvider);
+  final installedToolsFuture = tmuxService.detectInstalledAgentTools(session);
   if (logTelemetry) {
     unawaited(
       installedToolsFuture
@@ -789,29 +802,60 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   final nativeAcpProviderIds = remoteMuxBackend == RemoteMuxBackend.monkeyMux
       ? builtinNativeAcpProvidersByTool()
       : const <AgentLaunchTool, String>{};
-  if (useTerminalOnlyContextMenu && anchorContext != null) {
-    return showTmuxNewWindowContextMenu(
-      context: context,
-      anchorContext: anchorContext,
-      startClisInYoloMode: startClisInYoloMode,
-      installedToolsFuture: installedToolsFuture,
-      preferredTool: preferredTool,
-    );
+  final action = await (useTerminalOnlyContextMenu && anchorContext != null
+      ? showTmuxNewWindowContextMenu(
+          context: context,
+          anchorContext: anchorContext,
+          startClisInYoloMode: startClisInYoloMode,
+          installedToolsFuture: installedToolsFuture,
+          preferredTool: preferredTool,
+          windows: session.remoteIsWindows,
+        )
+      : showTmuxNewWindowPicker(
+          context: context,
+          isProUser: isProUser,
+          startClisInYoloMode: startClisInYoloMode,
+          agentWindowModePreference: agentWindowModePreference,
+          installedToolsFuture: installedToolsFuture,
+          preferredTool: preferredTool,
+          nativeAcpProviderIds: nativeAcpProviderIds,
+          // An any-agent chat is the agents of a handoff taking turns, so it is
+          // offered with it.
+          offerAnyAgent:
+              remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+              ref.read(acpAgentHandoffNotifierProvider),
+          windows: session.remoteIsWindows,
+        ));
+  if (action is TmuxNewWindowAction && action.agentTool != null) {
+    final tool = action.agentTool!;
+    if (tool.needsExecutableProbe) {
+      String? resolved;
+      try {
+        final candidate = await tmuxService.resolveAgentToolExecutable(
+          session,
+          tool,
+        );
+        if (candidate != tool.commandName) {
+          resolved = candidate;
+        }
+      } on Object {
+        // Fall back to the canonical command name if resolution fails.
+      }
+      if (resolved != null) {
+        return TmuxNewWindowAction(
+          command: buildAgentToolCommand(
+            tool,
+            startInYoloMode: startClisInYoloMode,
+            windows: session.remoteIsWindows,
+            executable: resolved,
+          ),
+          windowName: action.windowName,
+          agentTool: tool,
+        );
+      }
+    }
   }
-  return showTmuxNewWindowPicker(
-    context: context,
-    isProUser: isProUser,
-    startClisInYoloMode: startClisInYoloMode,
-    agentWindowModePreference: agentWindowModePreference,
-    installedToolsFuture: installedToolsFuture,
-    preferredTool: preferredTool,
-    nativeAcpProviderIds: nativeAcpProviderIds,
-    // An any-agent chat is the agents of a handoff taking turns, so it is
-    // offered with it.
-    offerAnyAgent:
-        remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
-        ref.read(acpAgentHandoffNotifierProvider),
-  );
+  return action;
 }
 
 /// An action selected from the tmux navigator.
@@ -928,13 +972,20 @@ class TmuxResumeAcpSessionAction extends TmuxNavigatorAction {
 /// Resume an AI tool session in a new tmux window.
 class TmuxResumeSessionAction extends TmuxNavigatorAction {
   /// Creates a new [TmuxResumeSessionAction].
-  const TmuxResumeSessionAction(this.resumeCommand, {this.workingDirectory});
+  const TmuxResumeSessionAction(
+    this.resumeCommand, {
+    this.workingDirectory,
+    this.agentTool,
+  });
 
   /// The full resume command to run.
   final String resumeCommand;
 
   /// The working directory to start in.
   final String? workingDirectory;
+
+  /// The coding agent being resumed, when known.
+  final AgentLaunchTool? agentTool;
 }
 
 /// Open a contextual MonkeySSH Pro paywall from the mux navigator.
@@ -2146,11 +2197,9 @@ class MuxWindowPresentation {
   bool get isNative => session != null || (window?.isNativeAcp ?? false);
 
   /// Agent identity used for the icon.
-  AgentLaunchTool? get tool => isNative
-      ? agentLaunchToolForAcpProviderId(
-          session?.key.providerId ?? window!.nativeAcpProviderId!,
-        )
-      : window?.foregroundAgentTool;
+  AgentLaunchTool? get tool => session != null
+      ? agentToolForBuiltinAcpProviderId(session!.key.providerId)
+      : window?.displayAgentTool;
 
   static String? _nonEmptyTrimmed(String? value) {
     final trimmed = value?.trim();
@@ -2621,9 +2670,7 @@ class _MuxRecentSessionsSectionState
     ToolSessionInfo info, {
     bool forceModePicker = false,
   }) async {
-    final tool = AgentLaunchTool.values
-        .where((candidate) => candidate.label == info.toolName)
-        .firstOrNull;
+    final tool = info.tool ?? agentDescriptorForLabel(info.toolName)?.tool;
     final providerId = tool == null
         ? null
         : builtinNativeAcpProvidersByTool()[tool];
@@ -2654,12 +2701,32 @@ class _MuxRecentSessionsSectionState
         return;
       }
     }
+    String? executable;
+    if (tool != null && tool.needsExecutableProbe) {
+      try {
+        final resolved = await ref
+            .read(tmuxServiceProvider)
+            .resolveAgentToolExecutable(widget.session, tool);
+        if (resolved != tool.commandName) {
+          executable = resolved;
+        }
+      } on Object {
+        // Fall back to the canonical command name if resolution fails.
+      }
+      if (!mounted) return;
+    }
     final command = _discovery.buildResumeCommand(
       info,
       startInYoloMode: widget.startClisInYoloMode,
+      windows: widget.session.remoteIsWindows,
+      executable: executable,
     );
     widget.onAction(
-      TmuxResumeSessionAction(command, workingDirectory: info.workingDirectory),
+      TmuxResumeSessionAction(
+        command,
+        workingDirectory: info.workingDirectory,
+        agentTool: tool,
+      ),
     );
   }
 
@@ -2671,15 +2738,13 @@ class _MuxRecentSessionsSectionState
         ref
             .read(telemetryServiceProvider)
             .logSessionHistoryOpened(
-              tool: _telemetryAgentToolName(provider.toolName),
+              tool: telemetryAgentToolName(provider.toolName),
               sessionCount: 0,
             ),
       );
     }
     ToolSessionInfo? heldSession;
-    final tool = AgentLaunchTool.values
-        .where((candidate) => candidate.label == provider.toolName)
-        .firstOrNull;
+    final tool = provider.resolvedTool;
     // Holding a row only offers a choice where a native window can open.
     final canChooseMode =
         tool != null &&
@@ -2688,6 +2753,7 @@ class _MuxRecentSessionsSectionState
     final selected = await showAiSessionPickerDialog(
       context: context,
       toolName: provider.toolName,
+      tool: tool,
       longPressHint: canChooseMode
           ? 'Hold a session to choose terminal or native chat.'
           : null,
@@ -2730,7 +2796,7 @@ class _MuxRecentSessionsSectionState
                 ref
                     .read(telemetryServiceProvider)
                     .logAgentSessionsDetected(
-                      tool: _telemetryAgentToolName(toolName),
+                      tool: telemetryAgentToolName(toolName),
                       sessionCount: merged.sessions
                           .where((session) => session.toolName == toolName)
                           .length,

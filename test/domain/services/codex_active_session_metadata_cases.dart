@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
@@ -227,6 +228,203 @@ esac
         await Directory('${probe.home.path}/.codex').delete(recursive: true);
         expect((await probe.run()).trim(), isEmpty);
       });
+
+      test('extracts CLI resume flags across all agents and ignores short-name '
+          'path collisions and option flags', () async {
+        await Directory('${probe.home.path}/.codex').delete(recursive: true);
+        final cases = <(AgentLaunchTool, String, String)>[
+          (
+            AgentLaunchTool.claudeCode,
+            'claude claude --resume claude-sess-1',
+            'claude-sess-1',
+          ),
+          (
+            AgentLaunchTool.copilotCli,
+            'copilot copilot --resume=copilot-sess-2',
+            'copilot-sess-2',
+          ),
+          (
+            AgentLaunchTool.openCode,
+            'opencode opencode --session ses-open-3',
+            'ses-open-3',
+          ),
+          (
+            AgentLaunchTool.antigravity,
+            'agy agy --conversation agy-conv-4',
+            'agy-conv-4',
+          ),
+          (
+            AgentLaunchTool.cursorAgent,
+            'cursor-agent cursor-agent --resume cursor-chat-5',
+            'cursor-chat-5',
+          ),
+          (
+            AgentLaunchTool.pi,
+            'node node /usr/local/bin/pi --session-id pi-sess-6',
+            'pi-sess-6',
+          ),
+          (
+            AgentLaunchTool.hermes,
+            'hermes hermes -r hermes-sess-7',
+            'hermes-sess-7',
+          ),
+          (
+            AgentLaunchTool.openclaw,
+            'openclaw openclaw --session openclaw-sess-8',
+            'openclaw-sess-8',
+          ),
+          (
+            AgentLaunchTool.grokBuild,
+            'grok grok --load grok-sess-9',
+            'grok-sess-9',
+          ),
+          (
+            AgentLaunchTool.grokBuild,
+            'grok grok -r grok-sess-10',
+            'grok-sess-10',
+          ),
+          (
+            AgentLaunchTool.museCode,
+            'muse muse resume muse-sess-11',
+            'muse-sess-11',
+          ),
+        ];
+
+        for (final (expectedTool, processCmd, expectedSessionId) in cases) {
+          await probe.processes([
+            '42 1 $processCmd',
+            // `/home/pi/app.py` must never match `pi`, and flag values like
+            // `--yolo` / `--last` must never be emitted as session IDs.
+            '43 1 python3 python3 /home/pi/app.py --session-id not-pi',
+            '44 1 claude claude --resume --yolo',
+            '45 1 muse muse resume --last',
+          ]);
+          final result = await Process.run(
+            '/bin/sh',
+            [
+              '-c',
+              buildAgentActiveSessionMetadataCommand(const {42, 43, 44, 45}),
+            ],
+            environment: {
+              'HOME': probe.home.path,
+              'PATH': '${probe.bin}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: result.stderr.toString());
+          expect(result.stderr.toString(), isEmpty);
+          final metadata = parseAgentActiveSessionMetadataOutput(
+            result.stdout.toString(),
+            const {42, 43, 44, 45},
+          );
+          expect(metadata.keys, [
+            42,
+          ], reason: 'Failed for $expectedTool ($processCmd)');
+          expect(metadata[42]?.tool, expectedTool);
+          expect(metadata[42]?.sessionId, expectedSessionId);
+          expect(metadata[42]?.confidence, AgentSessionConfidence.medium);
+        }
+      });
+
+      test(
+        'Codex active-session metadata honors CODEX_HOME over default ~/.codex',
+        () async {
+          final probe = await _CodexProbe.create();
+          addTearDown(() => probe.home.delete(recursive: true));
+          final customRoot = Directory('${probe.home.path}/custom-codex');
+          const customOpenId = '33333333-3333-4333-8333-333333333333';
+          const customResumeId = '44444444-4444-4444-8444-444444444444';
+          final customSessions = await Directory(
+            '${customRoot.path}/sessions/2026/09/08',
+          ).create(recursive: true);
+          for (final id in [customOpenId, customResumeId]) {
+            await File('${customSessions.path}/rollout-$id.jsonl')
+                .writeAsString(
+                  '${jsonEncode({
+                    'type': 'session_meta',
+                    'payload': {'id': id, 'cwd': '/workspace'},
+                  })}\n',
+                );
+          }
+          await File('${customRoot.path}/session_index.jsonl').writeAsString(
+            [
+              jsonEncode({
+                'id': customOpenId,
+                'thread_name': 'Custom open thread',
+                'updated_at': DateTime.now().toUtc().toIso8601String(),
+              }),
+              jsonEncode({
+                'id': customResumeId,
+                'thread_name': 'Custom resumed thread',
+                'updated_at': '2020-01-01T00:00:00Z',
+              }),
+            ].join('\n'),
+          );
+
+          await probe.processes([
+            '42 1 codex codex',
+            '43 1 codex codex resume $customResumeId',
+          ]);
+          await File('${probe.home.path}/open-42').writeAsString(
+            '${customSessions.path}/rollout-$customOpenId.jsonl\n',
+          );
+
+          final result = await Process.run(
+            '/bin/sh',
+            [
+              '-c',
+              buildAgentActiveSessionMetadataCommand(const {42, 43}),
+            ],
+            environment: {
+              'HOME': probe.home.path,
+              'CODEX_HOME': '${customRoot.path}/',
+              'PATH': '${probe.bin}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: result.stderr.toString());
+          expect(result.stderr.toString(), isEmpty);
+          final metadata = parseAgentActiveSessionMetadataOutput(
+            result.stdout.toString(),
+            const {42, 43},
+          );
+          expect(metadata[42]?.sessionId, customOpenId);
+          expect(metadata[42]?.title, 'Custom open thread');
+          expect(metadata[42]?.confidence, AgentSessionConfidence.high);
+          expect(metadata[43]?.sessionId, customResumeId);
+          expect(metadata[43]?.title, 'Custom resumed thread');
+          expect(metadata[43]?.confidence, AgentSessionConfidence.medium);
+
+          // Without an open rollout or resume argument, recent index/rollout
+          // matching also reads from CODEX_HOME instead of ~/.codex.
+          await File('${probe.home.path}/open-42').delete();
+          await probe.processes(['42 1 codex codex']);
+          final recentResult = await Process.run(
+            '/bin/sh',
+            [
+              '-c',
+              buildAgentActiveSessionMetadataCommand(const {42}),
+            ],
+            environment: {
+              'HOME': probe.home.path,
+              'CODEX_HOME': customRoot.path,
+              'PATH': '${probe.bin}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(
+            recentResult.exitCode,
+            0,
+            reason: recentResult.stderr.toString(),
+          );
+          final recentMeta = parseAgentActiveSessionMetadataOutput(
+            recentResult.stdout.toString(),
+            const {42},
+          );
+          expect(recentMeta[42]?.sessionId, customOpenId);
+          expect(recentMeta[42]?.title, 'Custom open thread');
+        },
+      );
     }, skip: Platform.isWindows ? 'Requires a POSIX shell' : false);
   });
 }

@@ -13,10 +13,9 @@ import 'dart:math' as math;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
-import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_usage_rings.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
@@ -91,8 +90,9 @@ List<ConnectionWindowEntry> holdConnectionWindowOrder(
   ];
 }
 
-/// Agent identities (tool plus Pi's model provider) whose account allowance
-/// can mark rows in [windows] and [sessions] as low on quota.
+/// Agent identities (tool plus live model provider for multi-provider agents)
+/// whose account allowance can mark rows in [windows] and [sessions] as low on
+/// quota.
 ///
 /// Native server windows count even when no local session tracks them.
 Iterable<(AgentLaunchTool, String?)> connectionWindowQuotaIdentities({
@@ -100,16 +100,14 @@ Iterable<(AgentLaunchTool, String?)> connectionWindowQuotaIdentities({
   required List<AcpSessionState> sessions,
 }) sync* {
   for (final window in windows) {
-    final tool = window.isNativeAcp
-        ? agentLaunchToolForBuiltinAcpProviderId(window.nativeAcpProviderId!)
-        : window.foregroundAgentTool;
+    final tool = window.displayAgentTool;
     if (tool != null) {
-      yield (tool, window.isNativeAcp ? null : window.agentModelProvider);
+      yield (tool, window.agentModelProvider);
     }
   }
   for (final session in sessions) {
-    final tool = agentLaunchToolForBuiltinAcpProviderId(session.key.providerId);
-    if (tool != null) yield (tool, piUsageModelProvider(session));
+    final tool = agentToolForBuiltinAcpProviderId(session.key.providerId);
+    if (tool != null) yield (tool, usageModelProviderForSession(session));
   }
 }
 
@@ -182,10 +180,13 @@ List<ConnectionWindowEntry> buildConnectionWindowEntries({
         : bridge == null
         ? null
         : bridgeWaitingReason(bridge, attachedHere: shared);
-    final tool = agentLaunchToolForBuiltinAcpProviderId(providerId);
+    final tool = agentToolForBuiltinAcpProviderId(providerId);
+    final modelProvider = session != null
+        ? usageModelProviderForSession(session)
+        : window?.agentModelProvider;
     if (reason == null &&
         tool != null &&
-        lowQuota.contains((tool, piUsageModelProvider(session)))) {
+        lowQuota.contains((tool, modelProvider))) {
       reason = AttentionReason.lowQuota;
     }
     return ConnectionWindowEntry(

@@ -15,6 +15,7 @@ import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
@@ -23,6 +24,7 @@ import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -1986,6 +1988,24 @@ void main() {
       expect(hostBuilds, greaterThan(initialHostBuilds));
       expect(keyBuilds, greaterThan(initialKeyBuilds));
       expect(groupBuilds, greaterThan(initialGroupBuilds));
+    });
+
+    test('Agent window mode search keywords cover every catalog agent', () {
+      final entry = buildSettingsSearchIndex(pushAvailable: true)
+          .singleWhere((candidate) => candidate.title == 'Agent window mode');
+      for (final descriptor in agentCatalog) {
+        expect(
+          entry.matches(descriptor.identity.label),
+          isTrue,
+          reason: 'Expected search match for ${descriptor.identity.label}',
+        );
+        expect(
+          entry.matches(descriptor.identity.commandName),
+          isTrue,
+          reason:
+              'Expected search match for ${descriptor.identity.commandName}',
+        );
+      }
     });
   });
 }

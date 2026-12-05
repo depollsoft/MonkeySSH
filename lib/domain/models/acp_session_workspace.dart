@@ -190,6 +190,7 @@ AcpSessionWorkspaceSetup planAcpSessionWorkspaceSetup({
   required List<String> additionalDirectories,
   required AcpAgentCapabilities capabilities,
   String? instructions,
+  bool isV2 = false,
 }) {
   final sent = <AcpJsonMap>[];
   var unsupported = 0;
@@ -200,15 +201,16 @@ AcpSessionWorkspaceSetup planAcpSessionWorkspaceSetup({
       continue;
     }
     final supported = switch (server.transport) {
-      AcpMcpServerTransport.stdio => true,
+      AcpMcpServerTransport.stdio => capabilities.mcp.stdio,
       AcpMcpServerTransport.http => capabilities.mcp.http,
-      AcpMcpServerTransport.sse => capabilities.mcp.sse,
+      AcpMcpServerTransport.sse => !isV2 && capabilities.mcp.sse,
+      AcpMcpServerTransport.acp => capabilities.mcp.acp,
     };
     if (!supported) {
       unsupported++;
       continue;
     }
-    sent.add(server.toAcpJson());
+    sent.add(server.toAcpJson(isV2: isV2));
   }
   final directoriesSupported = capabilities.session.additionalDirectories;
   return AcpSessionWorkspaceSetup(

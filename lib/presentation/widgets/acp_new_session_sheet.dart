@@ -61,6 +61,9 @@ import 'acp_session_workspace_section.dart';
 import 'agent_tool_icon.dart';
 import 'premium_access.dart';
 
+export '../../domain/models/acp_provider.dart'
+    show acpProviderIdForAgentLaunchTool;
+
 /// Opens the staged new-session sheet, returning the launched session key when
 /// a session starts (so the caller can open its chat), or `null` otherwise.
 Future<AcpNativeLaunch?> showAcpNewSessionSheet(
@@ -122,19 +125,6 @@ final class AcpSessionLaunchDefaults {
   /// Initially selected remote working directory.
   final String cwd;
 }
-
-/// Maps a saved terminal-agent tool to an available ACP provider.
-String? acpProviderIdForAgentLaunchTool(
-  AgentLaunchTool tool,
-  List<AcpProvider> providers,
-) => providers
-    .firstWhereOrNull(
-      (provider) =>
-          agentLaunchToolForBuiltinAcpProviderId(provider.id) == tool ||
-          agentLaunchToolForCommandName(provider.launchCommand.executable) ==
-              tool,
-    )
-    ?.id;
 
 /// Resolves launch defaults from explicit inputs, active/recent sessions, and
 /// the host's saved agent/MonkeyMux configuration.
@@ -204,9 +194,7 @@ AcpSessionLaunchDefaults resolveAcpSessionLaunchDefaults({
           : acpProviderIdForAgentLaunchTool(preset.tool, providers)) ??
       lastSelectedProviderId ??
       recentProviderId ??
-      (availableProviderIds.contains(AcpBuiltinProviderIds.copilotCli)
-          ? AcpBuiltinProviderIds.copilotCli
-          : providers.firstOrNull?.id);
+      providers.firstOrNull?.id;
 
   String? nonEmpty(String? value) {
     final trimmed = value?.trim();
@@ -654,7 +642,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) =>
       confirmAcpMonkeyMuxInstall(context, request);
 
-  Future<void> _openTerminalForAuth(String providerId) async {
+  Future<void> _openTerminalForAuth(
+    String providerId, {
+    AcpSessionErrorKind? errorKind,
+  }) async {
     final hostId = _hostId;
     if (hostId == null) {
       return;
@@ -664,6 +655,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       ref,
       providerId: providerId,
       hostId: hostId,
+      errorKind: errorKind,
     );
     if (!mounted) return;
     final router = GoRouter.of(context);
@@ -1017,7 +1009,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           }
           setState(() {
             _busy = false;
-            _error = error.kind == AcpSessionErrorKind.authenticationRequired
+            _error = error.kind.requiresAuthentication
                 ? 'Sign-in didn’t finish. Start the session to try again.'
                 : error.message;
           });
@@ -1048,34 +1040,39 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<void> _handleFailure(AcpSessionError error) async {
     final providerId = _providerId;
     switch (error.kind) {
+      case AcpSessionErrorKind.keychainLocked:
+        if (providerId != null) {
+          await _showAuthRequired(providerId, keychainLocked: true);
+        }
       case AcpSessionErrorKind.authenticationRequired:
         if (providerId != null && _providerCommandRequested) {
-          await _openTerminalForAuth(providerId);
+          await _openTerminalForAuth(providerId, errorKind: error.kind);
         } else if (_authChooserShown) {
           // The agent's own methods were offered; don't stack a second prompt.
           setState(
             () => _error = 'Sign in to the agent to start this session.',
           );
         } else if (providerId != null) {
-          await _showAuthRequired(providerId);
+          await _showAuthRequired(providerId, keychainLocked: false);
         }
       default:
         setState(() => _error = error.message);
     }
   }
 
-  Future<void> _showAuthRequired(String providerId) async {
-    final unlocksCursorKeychain =
-        providerId == AcpBuiltinProviderIds.cursorAgent;
+  Future<void> _showAuthRequired(
+    String providerId, {
+    required bool keychainLocked,
+  }) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(
-          unlocksCursorKeychain ? 'Unlock Mac keychain' : 'Sign in required',
+          keychainLocked ? 'Unlock Mac keychain' : 'Sign in required',
         ),
         content: Text(
-          unlocksCursorKeychain
-              ? 'Cursor Agent credentials are in the locked Mac login '
+          keychainLocked
+              ? 'This agent’s credentials are in the locked Mac login '
                     'keychain. Open a terminal and enter the Mac password '
                     'there, then start the session again. MonkeySSH never '
                     'reads or stores the password.'
@@ -1096,7 +1093,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       ),
     );
     if ((confirmed ?? false) && mounted) {
-      await _openTerminalForAuth(providerId);
+      await _openTerminalForAuth(
+        providerId,
+        errorKind: keychainLocked
+            ? AcpSessionErrorKind.keychainLocked
+            : AcpSessionErrorKind.authenticationRequired,
+      );
     }
   }
 

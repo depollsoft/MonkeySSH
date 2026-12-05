@@ -29,7 +29,6 @@ import (
 // its clients need to know nothing about any of that.
 
 const (
-	anyAgentProviderID      = "builtin:any-agent"
 	anyAgentSubcommand      = "acp-any"
 	anyAgentMethodConfigure = "_monkeymux/any_agent/configure"
 	// anyAgentModelOption is the id of the model option clients see. Its
@@ -1051,13 +1050,8 @@ func anyBackendSupportsSteering(meta, capMeta json.RawMessage, agentName, agentV
 	if !anySteeringAdvertised(meta) && !anySteeringAdvertised(capMeta) {
 		return false
 	}
-	var minimum string
-	switch agentName {
-	case "@agentclientprotocol/codex-acp":
-		minimum = "2.4.0"
-	case "@agentclientprotocol/claude-agent-acp":
-		minimum = "0.64.0"
-	default:
+	minimum, restricted := acpSteeringMinVersions[agentName]
+	if !restricted {
 		return true
 	}
 	return anyVersionAtLeast(agentVersion, minimum)

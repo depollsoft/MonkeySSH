@@ -191,7 +191,7 @@ struct PushPayloadEvent {
 enum PushNotificationText {
   static let testBody = "Push notifications are working."
 
-  private static let agentLabels: [String: String] = [
+  static let agentLabels: [String: String] = [
     "claude": "Claude Code",
     "codex": "Codex",
     "copilot": "Copilot",
