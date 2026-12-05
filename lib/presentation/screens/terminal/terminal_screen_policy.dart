@@ -1806,6 +1806,22 @@ bool isSupportedTerminalFilePath(String path) {
       isRelativeTerminalFilePathCandidate(path);
 }
 
+/// Whether [path] is a bare `/` or a single-segment leading-slash token such as
+/// `/clear`, `/plan`, `/skill:doit`, or `/v1.0`.
+///
+/// Auto-detecting bare single-segment `/tokens` as file paths falsely linkifies
+/// agent slash commands in both terminals and native chat windows. Multi-segment
+/// absolute paths (`/tmp/output.log`, `/data/MODEL12`) and root directories
+/// with a trailing slash (`/tmp/`) contain a second `/` and stay linkified.
+bool _isBareOrSingleSegmentRootSlashPath(String path) {
+  if (!path.startsWith('/') ||
+      path.startsWith('//') ||
+      _optionalSlashWindowsDrivePrefixPattern.hasMatch(path)) {
+    return false;
+  }
+  return !path.substring(1).contains('/');
+}
+
 /// Whether a detected terminal path must be verified before becoming tappable.
 bool requiresTerminalFilePathVerification(String path) {
   if (isRelativeTerminalFilePathCandidate(path)) {
@@ -1816,14 +1832,7 @@ bool requiresTerminalFilePathVerification(String path) {
     return true;
   }
 
-  if (!path.startsWith('/')) {
-    return false;
-  }
-
-  final rootSegment = path.substring(1);
-  return rootSegment.isNotEmpty &&
-      !rootSegment.contains('/') &&
-      !rootSegment.contains('.');
+  return _isBareOrSingleSegmentRootSlashPath(path);
 }
 
 /// Whether a detected terminal path should currently behave like a link.
@@ -2253,7 +2262,10 @@ String? _leadingTerminalFilePathCandidate(String text) {
   }
 
   final candidate = trimTerminalFilePathCandidate(match.group(0)!);
-  return isSupportedTerminalFilePath(candidate) ? candidate : null;
+  return isSupportedTerminalFilePath(candidate) &&
+          !_isBareOrSingleSegmentRootSlashPath(candidate)
+      ? candidate
+      : null;
 }
 
 bool _hasMeaningfulTextBeforeTrailingTerminalPath(
@@ -2292,6 +2304,10 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   final previousPath = trimTerminalFilePathCandidate(
     previousPathMatch.group(0)!,
   );
+  if (previousPath != '/' &&
+      _isBareOrSingleSegmentRootSlashPath(previousPath)) {
+    return false;
+  }
   final previousHasLeadingContext =
       _hasMeaningfulTextBeforeTrailingTerminalPath(
         trimmedPreviousText,
@@ -2303,6 +2319,19 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   final nextLeadingPath = _leadingTerminalFilePathCandidate(trimmedNextText);
 
   if (_startsFreshTerminalFilePathLine(trimmedNextText)) {
+    if (!previousEndsWithBoundary && trimmedNextText.startsWith('/')) {
+      final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
+        trimmedNextText,
+      );
+      if (nextTokenMatch != null) {
+        final nextToken = trimTerminalFilePathCandidate(
+          nextTokenMatch.group(0)!,
+        );
+        if (_isBareOrSingleSegmentRootSlashPath(nextToken)) {
+          return false;
+        }
+      }
+    }
     return previousHasLeadingContext || previousEndsWithBoundary;
   }
 
@@ -2514,7 +2543,8 @@ List<TerminalPathMatch> detectTerminalFilePathMatches(
     }
 
     final candidate = trimTerminalFilePathCandidate(match.group(0)!);
-    if (!isSupportedTerminalFilePath(candidate)) {
+    if (!isSupportedTerminalFilePath(candidate) ||
+        _isBareOrSingleSegmentRootSlashPath(candidate)) {
       continue;
     }
 

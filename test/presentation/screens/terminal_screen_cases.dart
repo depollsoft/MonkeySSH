@@ -22911,6 +22911,31 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      testWidgets(
+        'slash commands do not get underlined even when matching a root entry',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer(
+            (_) async => SftpFileAttrs(mode: const SftpFileMode.value(1 << 14)),
+          );
+
+          await pumpScreen(tester);
+          session.terminal!.write('❯ /init\r\n❯ /doit\r\n❯ /skill:plan');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          expect(
+            tester
+                .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+                .inlineUnderlines,
+            isEmpty,
+          );
+          verifyNever(() => sftp.stat(any()));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
       for (final (link, remotePath) in <(String, String?)>[
         (
           '.github/workflows/deploy-pr-preview.yml#L223',

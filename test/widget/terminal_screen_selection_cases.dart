@@ -1259,6 +1259,20 @@ void registerTerminalScreenSelectionTests() {
           r'C:\Users\demo\Documents\notes.txt',
         );
       });
+
+      test('ignores slash commands while keeping multi-segment and trailing-slash paths', () {
+        const text =
+            'Run /doit /compact /clear /skill:doit /init /dev /tmp /v1.0 /? '
+            'then open /tmp/ and /tmp/output.log and ~/project and lib/main.dart';
+        final detectedPaths = detectTerminalFilePaths(text);
+
+        expect(detectedPaths.map((path) => path.path), [
+          '/tmp/',
+          '/tmp/output.log',
+          '~/project',
+          'lib/main.dart',
+        ]);
+      });
     });
 
     group('detectTerminalLinkAtTextOffset', () {
@@ -2021,6 +2035,23 @@ void registerTerminalScreenSelectionTests() {
         );
       });
 
+      test('does not weld slash commands across rendered lines', () {
+        const commandsText = '❯ /doit\n/help';
+        expect(detectTerminalFilePaths(commandsText), isEmpty);
+
+        const commandBeforePath = '❯ /doit\nlib/main.dart';
+        expect(
+          detectTerminalFilePaths(commandBeforePath).map((path) => path.path),
+          ['lib/main.dart'],
+        );
+
+        const pathBeforeCommand = 'Read /tmp/output.log\n/compact';
+        expect(
+          detectTerminalFilePaths(pathBeforeCommand).map((path) => path.path),
+          ['/tmp/output.log'],
+        );
+      });
+
       test('returns null when the tapped offset is outside the path', () {
         expect(
           detectTerminalFilePathAtTextOffset(
@@ -2433,6 +2464,9 @@ void registerTerminalScreenSelectionTests() {
           '~/Code/flutty [⇢main]',
           false,
         ),
+        ('❯ /doit', '/help', false),
+        ('❯ /doit', 'lib/main.dart', false),
+        ('Read /tmp/output.log', '/compact', false),
       ]) {
         test('joins "$previous" to "$next": $expected', () {
           expect(
