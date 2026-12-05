@@ -1112,7 +1112,8 @@ class _RuntimeRowState extends State<_RuntimeRow> {
 }
 
 /// A running install or update's output in a small read-only terminal sized
-/// to the row, so spinners and progress bars redraw in place.
+/// to the row, so spinners and progress bars redraw in place. It shows only
+/// the newest rows and lets drags through, so they scroll the page.
 class _ActionOutputTerminal extends StatelessWidget {
   const _ActionOutputTerminal({
     required this.output,
@@ -1146,19 +1147,21 @@ class _ActionOutputTerminal extends StatelessWidget {
           color: terminalTheme.background,
           child: SizedBox(
             height: height,
-            child: MonkeyTerminalView(
-              output.terminal,
-              theme: terminalTheme.toXtermTheme(),
-              textStyle: TerminalStyle.fromTextStyle(
-                resolveMonospaceTextStyle(
-                  'JetBrains Mono',
-                  platform: theme.platform,
-                  fontSize: fontSize,
+            child: IgnorePointer(
+              child: MonkeyTerminalView(
+                output.terminal,
+                theme: terminalTheme.toXtermTheme(),
+                textStyle: TerminalStyle.fromTextStyle(
+                  resolveMonospaceTextStyle(
+                    'JetBrains Mono',
+                    platform: theme.platform,
+                    fontSize: fontSize,
+                  ),
                 ),
+                padding: const EdgeInsets.all(padding),
+                readOnly: true,
+                hardwareKeyboardOnly: true,
               ),
-              padding: const EdgeInsets.all(padding),
-              readOnly: true,
-              hardwareKeyboardOnly: true,
             ),
           ),
         ),

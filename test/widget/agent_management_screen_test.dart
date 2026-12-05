@@ -1175,6 +1175,10 @@ void main() {
     ).called(2);
   });
   testWidgets('live update output plays in a small terminal', (tester) async {
+    tester.view
+      ..physicalSize = const Size(400, 500)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     final semantics = tester.ensureSemantics();
     final definition = agentCliRuntimeDefinitions.first;
     final result = Completer<AgentRuntimeActionResult>();
@@ -1198,6 +1202,9 @@ void main() {
     await pumpFrames(tester);
     expect(panel, findsNothing);
 
+    for (var i = 1; i <= 20; i++) {
+      output('line $i\n');
+    }
     output('\x1b[999D\x1b[J◐  Updating');
     output('\x1b[999D\x1b[J◓  Updating.');
     await pumpFrames(tester);
@@ -1207,7 +1214,17 @@ void main() {
     );
     final node = tester.getSemantics(panel);
     expect(node.label, '${definition.label} output');
-    expect(node.value, '◓  Updating.');
+    expect(node.value, startsWith('line 1\n'));
+    expect(node.value, endsWith('line 20\n◓  Updating.'));
+
+    // The panel shows only the newest rows; a drag on it scrolls the page.
+    final page = tester.state<ScrollableState>(
+      find.ancestor(of: panel, matching: find.byType(Scrollable)).first,
+    );
+    expect(page.position.maxScrollExtent, greaterThan(0));
+    await tester.drag(panel, const Offset(0, -80));
+    await pumpFrames(tester);
+    expect(page.position.pixels, greaterThan(0));
 
     result.complete(
       const AgentRuntimeActionResult(succeeded: true, output: 'updated'),
