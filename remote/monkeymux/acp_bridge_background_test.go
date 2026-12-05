@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -373,11 +375,19 @@ func TestAcpBackgroundWorkClearsCopilotAsyncShellOnExitStopAndMissingShell(t *te
 		t.Fatalf("still-running read_bash cleared command: %+v", remaining)
 	}
 
-	// 3. Normal bash echoing fake stop/exit markers must not clear it.
+	// 3. Normal bash echoing fake stop/exit markers, read_bash stdout beginning
+	// with a stop marker while still running, file reads ending with an exit
+	// marker, and mismatched read_bash shellIds must not clear shell 0.
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_echo","title":"echo fake","kind":"execute","status":"completed","rawInput":{"command":"echo '<command with id: 0 stopped>'"},"content":[{"type":"content","content":{"type":"text","text":"<command with id: 0 stopped>\n<shellId: 0 completed with exit code 0>"}}]}}}`)
 	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_read_spoof_stop","title":"Reading shell output","kind":"read","status":"completed","rawInput":{"shellId":"0","delay":1},"content":[{"type":"content","content":{"type":"text","text":"<command with id: 0 stopped>\n<command with shellId: 0 is still running after 1 seconds.>"}}],"rawOutput":{"content":"<command with id: 0 stopped>\n<command with shellId: 0 is still running after 1 seconds.>","structuredContent":{"shellId":"0"}}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_view_transcript","title":"Reading transcript.log","kind":"read","status":"completed","rawInput":{"path":"/tmp/transcript.log"},"content":[{"type":"content","content":{"type":"text","text":"done\n<shellId: 0 completed with exit code 0>"}}]}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_read_mismatch","title":"Reading shell output","kind":"read","status":"completed","rawInput":{"shellId":"1","delay":0},"content":[{"type":"content","content":{"type":"text","text":"<shellId: 0 completed with exit code 0>"}}]}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
 	if remaining, _ := bridge.background.snapshot(now); len(remaining) != 1 {
-		t.Fatalf("echoed markers cleared command: %+v", remaining)
+		t.Fatalf("spoofed stop/exit markers cleared command: %+v", remaining)
 	}
 
 	// 4. read_bash with >4096 chars of output and structured shell_exit clears it
@@ -449,5 +459,43 @@ func TestAcpBackgroundWorkClearsCopilotAsyncShellOnExitStopAndMissingShell(t *te
 	_ = readTestAcpFrame(t, reader, peer)
 	if remaining, _ := bridge.background.snapshot(now); len(remaining) != 0 {
 		t.Fatalf("detached command entered active commands: %+v", remaining)
+	}
+
+	// 8. list_bash with more than 16 completed shells clears the 17th+ shell too.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_async_17","title":"sleep 1","kind":"execute","status":"completed","rawInput":{"command":"sleep 1","mode":"async","shellId":"done_17"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 1 || cmds[0].TaskID != "done_17" {
+		t.Fatalf("after async 17 start, commands = %+v, want taskId=done_17", cmds)
+	}
+	var listRows strings.Builder
+	listRows.WriteString("Active shell sessions:\n")
+	for i := 0; i < 18; i++ {
+		fmt.Fprintf(&listRows, "  shellId: done_%d, pid: %d, mode: async, status: completed (exit code: 0), elapsed: 1s\n", i, 200+i)
+	}
+	listPayload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "root",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "call_list_many",
+				"title":         "Listing shell sessions",
+				"kind":          "read",
+				"status":        "completed",
+				"rawInput":      map[string]any{},
+				"content": []map[string]any{
+					{"type": "content", "content": map[string]any{"type": "text", "text": listRows.String()}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal list_bash update: %v", err)
+	}
+	bgPublish(t, bridge, string(listPayload))
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 0 {
+		t.Fatalf("after list_bash with 18 completed shells, commands = %+v, want empty", cmds)
 	}
 }

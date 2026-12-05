@@ -990,7 +990,7 @@ func (v *acpBackgroundToolView) stoppedTaskID() string {
 				normTitle == "stop_bash" ||
 				normTitle == "stop_powershell"))
 	var stoppedMatch []string
-	if !hasCommand {
+	if stopTool {
 		stoppedMatch = v.leadingMatch(acpCopilotShellStoppedPattern)
 	}
 	resp := v.responseMap()
@@ -1005,7 +1005,7 @@ func (v *acpBackgroundToolView) stoppedTaskID() string {
 		return ""
 	}
 	msg := strings.ToLower(acpMapString(resp, "message"))
-	if stopTool || strings.Contains(msg, "stopped") || strings.Contains(msg, "kill") || len(stoppedMatch) > 1 {
+	if stopTool || strings.Contains(msg, "stopped") || strings.Contains(msg, "kill") {
 		return id
 	}
 	return ""
@@ -1013,11 +1013,16 @@ func (v *acpBackgroundToolView) stoppedTaskID() string {
 
 func (v *acpBackgroundToolView) exitedCommandTaskIDs() []string {
 	var ids []string
+	seen := make(map[string]struct{})
 	add := func(candidate string) {
 		candidate = strings.TrimSpace(candidate)
-		if candidate == "" || len(ids) >= acpBackgroundMaxExitedShellIDs || slices.Contains(ids, candidate) {
+		if candidate == "" {
 			return
 		}
+		if _, dup := seen[candidate]; dup {
+			return
+		}
+		seen[candidate] = struct{}{}
 		ids = append(ids, candidate)
 	}
 
@@ -1035,14 +1040,30 @@ func (v *acpBackgroundToolView) exitedCommandTaskIDs() []string {
 		}
 	}
 
+	norm := strings.ToLower(strings.TrimSpace(v.name))
+	normTitle := strings.ToLower(strings.TrimSpace(v.title))
 	hasCommand := acpMapString(v.input, "command") != ""
-	if !hasCommand && (v.status == "completed" || v.status == "failed") {
+	isReadShellTool := norm == "read_bash" ||
+		norm == "readbash" ||
+		norm == "read_powershell" ||
+		norm == "readpowershell" ||
+		(norm == "" && !hasCommand && (normTitle == "read_bash" ||
+			normTitle == "read_powershell" ||
+			normTitle == "reading shell output" ||
+			normTitle == "reading powershell output"))
+	if isReadShellTool && (v.status == "completed" || v.status == "failed") {
+		expectedShellID := acpFirstIdentifier(v.input, "shellId", "shell_id")
+		if expectedShellID == "" {
+			expectedShellID = acpFirstIdentifier(resp, "shellId", "shell_id")
+		}
 		for _, tail := range [3]string{v.contentTail, v.rawOutputTail, acpTailText(v.terminalOutput)} {
 			if tail == "" {
 				continue
 			}
 			if m := acpCopilotShellExitTailPattern.FindStringSubmatch(tail); len(m) > 1 {
-				add(m[1])
+				if expectedShellID == "" || m[1] == expectedShellID {
+					add(m[1])
+				}
 			}
 		}
 	}
@@ -1069,8 +1090,6 @@ func (v *acpBackgroundToolView) exitedCommandTaskIDs() []string {
 	}
 
 	if !hasCommand && v.status == "completed" {
-		norm := strings.ToLower(strings.TrimSpace(v.name))
-		normTitle := strings.ToLower(strings.TrimSpace(v.title))
 		isListShellTool := norm == "list_bash" ||
 			norm == "list_powershell" ||
 			(norm == "" && (normTitle == "list_bash" ||

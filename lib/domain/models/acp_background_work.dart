@@ -724,7 +724,7 @@ final class AcpBackgroundToolView {
                 normalizedTitle == 'stopping powershell session' ||
                 normalizedTitle == 'stop_bash' ||
                 normalizedTitle == 'stop_powershell'));
-    final stoppedMatch = !hasCommand
+    final stoppedMatch = stopTool
         ? _leading(_copilotShellStoppedPattern)
         : null;
     final id =
@@ -750,22 +750,18 @@ final class AcpBackgroundToolView {
     if (id == null) return null;
     final message = AcpJson.string(response, 'message')?.toLowerCase() ?? '';
     final stopMessage = message.contains('stopped') || message.contains('kill');
-    return stopTool || stopMessage || stoppedMatch != null ? id : null;
+    return stopTool || stopMessage ? id : null;
   }
 
   /// Background command task ids this tool call confirmed have exited or no
   /// longer exist (for example Copilot CLI `read_bash` / `read_powershell`
   /// `shell_exit` entries, tail completion markers, or unknown-shell errors).
   List<String> get exitedCommandTaskIds {
-    final ids = <String>[];
+    final ids = <String>{};
     void add(String? candidate) {
-      if (candidate == null ||
-          candidate.isEmpty ||
-          ids.contains(candidate) ||
-          ids.length >= _maxExitedShellIds) {
-        return;
-      }
-      ids.add(candidate);
+      final trimmed = candidate?.trim();
+      if (trimmed == null || trimmed.isEmpty) return;
+      ids.add(trimmed);
     }
 
     final response = _responseOrJson;
@@ -783,13 +779,34 @@ final class AcpBackgroundToolView {
       }
     }
 
+    final tool = _normalizedName;
+    final normalizedTitle = title?.trim().toLowerCase() ?? '';
     final hasCommand = AcpJson.string(input, 'command') != null;
-    if (!hasCommand &&
+    final isReadShellTool =
+        tool == 'read_bash' ||
+        tool == 'readbash' ||
+        tool == 'read_powershell' ||
+        tool == 'readpowershell' ||
+        (tool.isEmpty &&
+            !hasCommand &&
+            (normalizedTitle == 'read_bash' ||
+                normalizedTitle == 'read_powershell' ||
+                normalizedTitle == 'reading shell output' ||
+                normalizedTitle == 'reading powershell output'));
+    if (isReadShellTool &&
         (status == AcpToolStatus.completed || status == AcpToolStatus.failed)) {
+      final expectedShellId =
+          AcpJson.identifier(input, 'shellId') ??
+          AcpJson.identifier(input, 'shell_id') ??
+          AcpJson.identifier(response, 'shellId') ??
+          AcpJson.identifier(response, 'shell_id');
       for (final tail in [contentTail, rawOutputTail, _tail(terminalOutput)]) {
         if (tail.isEmpty) continue;
         if (_copilotShellExitTailPattern.firstMatch(tail) case final match?) {
-          add(match.group(1));
+          final matchedId = match.group(1);
+          if (expectedShellId == null || matchedId == expectedShellId) {
+            add(matchedId);
+          }
         }
       }
     }
@@ -814,8 +831,6 @@ final class AcpBackgroundToolView {
     }
 
     if (!hasCommand && status == AcpToolStatus.completed) {
-      final tool = _normalizedName;
-      final normalizedTitle = title?.trim().toLowerCase() ?? '';
       final isListShellTool =
           tool == 'list_bash' ||
           tool == 'list_powershell' ||
@@ -832,7 +847,7 @@ final class AcpBackgroundToolView {
       }
     }
 
-    return ids;
+    return ids.toList(growable: false);
   }
 
   @override

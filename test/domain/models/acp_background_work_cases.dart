@@ -685,6 +685,34 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(listBash.exitedCommandTaskIds, ['done_bg']);
 
+      // list_bash with more than 16 completed shells returns every completed
+      // row in the bounded list text instead of capping at 16.
+      final manyCompletedRows = [
+        'Active shell sessions:',
+        for (var i = 0; i < 18; i++)
+          '  shellId: done_$i, pid: ${200 + i}, mode: async, status: completed (exit code: 0), elapsed: 1s',
+        '  shellId: still_live, pid: 300, mode: async, status: running',
+      ].join('\n');
+      final listMany = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_list_many',
+          'title': 'Listing shell sessions',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': <String, Object?>{},
+          'content': [
+            {
+              'type': 'content',
+              'content': {'type': 'text', 'text': manyCompletedRows},
+            },
+          ],
+        },
+      ]);
+      expect(listMany.exitedCommandTaskIds, [
+        for (var i = 0; i < 18; i++) 'done_$i',
+      ]);
+
       // Command stdout echoing stop/exit text cannot spoof clearing a shell.
       final spoofedEcho = _view([
         {
@@ -709,6 +737,84 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(spoofedEcho.stoppedTaskId, isNull);
       expect(spoofedEcho.exitedCommandTaskIds, isEmpty);
+
+      // read_bash stdout starting with a stop marker while still running must
+      // not clear the live shell.
+      final readWithStopStdout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_spoof_stop',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 1},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    '<command with id: 0 stopped>\n'
+                    '<command with shellId: 0 is still running after 1 seconds.>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content':
+                '<command with id: 0 stopped>\n'
+                '<command with shellId: 0 is still running after 1 seconds.>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]);
+      expect(readWithStopStdout.stoppedTaskId, isNull);
+      expect(readWithStopStdout.exitedCommandTaskIds, isEmpty);
+
+      // Non-shell file reads ending with an exit marker must not clear a shell.
+      final transcriptRead = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_view_log',
+          'title': 'Reading transcript.log',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'path': '/tmp/transcript.log'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': 'done\n<shellId: 0 completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(transcriptRead.stoppedTaskId, isNull);
+      expect(transcriptRead.exitedCommandTaskIds, isEmpty);
+
+      // read_bash for shell 1 whose stdout ends with shell 0's exit marker
+      // must not clear shell 0.
+      final mismatchedReadTail = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_mismatch',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '1', 'delay': 0},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<shellId: 0 completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(mismatchedReadTail.exitedCommandTaskIds, isEmpty);
     });
   });
 }
