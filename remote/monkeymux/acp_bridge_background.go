@@ -1162,70 +1162,92 @@ func acpAppendListedExitedShellIDs(existing []string, text string) []string {
 	return merged
 }
 
-// acpProviderMetaNamespaces are the nested _meta maps where ACP adapters
-// carry provider-specific tool and subagent metadata.
-var acpProviderMetaNamespaces = []string{"claudeCode"}
+// acpProtocolToolMetaKeys are reserved ACP protocol _meta keys that carry
+// transport/UI payloads rather than provider-specific metadata namespaces.
+// Keep aligned with acpProtocolToolMetaKeys in lib/domain/models/acp_tool_meta.dart.
+var acpProtocolToolMetaKeys = map[string]struct{}{
+	"ui":                    {},
+	"terminal_info":         {},
+	"terminal_exit":         {},
+	"terminal_output":       {},
+	"terminal_output_delta": {},
+}
 
-func acpMetaLookup(meta map[string]any, keys ...string) (any, bool) {
+// acpMetaScopes returns top-level meta followed by every non-empty nested
+// provider-namespace object in deterministic sorted-key order, skipping
+// reserved ACP protocol maps.
+func acpMetaScopes(meta map[string]any) []map[string]any {
 	if len(meta) == 0 {
-		return nil, false
+		return nil
 	}
-	for _, key := range keys {
-		if value, ok := meta[key]; ok && value != nil {
-			return value, true
-		}
-	}
-	for _, namespace := range acpProviderMetaNamespaces {
-		nested, ok := meta[namespace].(map[string]any)
-		if !ok {
+	var namespaces []string
+	for key, value := range meta {
+		if _, reserved := acpProtocolToolMetaKeys[key]; reserved {
 			continue
 		}
-		for _, key := range keys {
-			if value, ok := nested[key]; ok && value != nil {
-				return value, true
-			}
+		if nested, ok := value.(map[string]any); ok && len(nested) > 0 {
+			namespaces = append(namespaces, key)
 		}
 	}
-	return nil, false
+	slices.Sort(namespaces)
+	scopes := make([]map[string]any, 0, 1+len(namespaces))
+	scopes = append(scopes, meta)
+	for _, namespace := range namespaces {
+		scopes = append(scopes, meta[namespace].(map[string]any))
+	}
+	return scopes
 }
 
 func acpMetaToolName(meta map[string]any) string {
-	value, ok := acpMetaLookup(meta, "toolName", "tool_name")
-	if !ok {
-		return ""
+	for _, scope := range acpMetaScopes(meta) {
+		for _, key := range []string{"toolName", "tool_name"} {
+			if text, ok := scope[key].(string); ok {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
 	}
-	text, _ := value.(string)
-	return strings.TrimSpace(text)
+	return ""
 }
 
 func acpMetaToolResponse(meta map[string]any) map[string]any {
-	value, ok := acpMetaLookup(meta, "toolResponse", "tool_response")
-	if !ok {
-		return nil
+	for _, scope := range acpMetaScopes(meta) {
+		for _, key := range []string{"toolResponse", "tool_response"} {
+			if resp, ok := scope[key].(map[string]any); ok && resp != nil {
+				return acpSlimResponseMap(resp)
+			}
+		}
 	}
-	resp, ok := value.(map[string]any)
-	if !ok {
-		return nil
-	}
-	return acpSlimResponseMap(resp)
+	return nil
 }
 
 // acpMetaIsSubagent reports whether an ACP update's _meta marks a subagent
-// turn (either via a non-null parentToolUseId / parent_tool_use_id or an
-// explicit subagent: true flag, at top level or under a provider namespace).
+// turn (either via a non-empty parent tool-call/use ID alias or an explicit
+// subagent: true flag, at top level or under any non-protocol provider namespace).
 func acpMetaIsSubagent(meta map[string]any) bool {
-	if value, ok := acpMetaLookup(meta, "parentToolUseId", "parent_tool_use_id"); ok {
-		switch typed := value.(type) {
-		case string:
-			if strings.TrimSpace(typed) != "" {
+	parentKeys := []string{
+		"parentToolCallId",
+		"parentToolUseId",
+		"parent_tool_call_id",
+		"parent_tool_use_id",
+	}
+	for _, scope := range acpMetaScopes(meta) {
+		for _, key := range parentKeys {
+			value, ok := scope[key]
+			if !ok || value == nil {
+				continue
+			}
+			switch typed := value.(type) {
+			case string:
+				if strings.TrimSpace(typed) != "" {
+					return true
+				}
+			default:
 				return true
 			}
-		default:
-			return true
 		}
-	}
-	if value, ok := acpMetaLookup(meta, "subagent"); ok {
-		if flag, ok := value.(bool); ok && flag {
+		if flag, ok := scope["subagent"].(bool); ok && flag {
 			return true
 		}
 	}

@@ -764,7 +764,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             if (canOpenTerminal) ...[
               const SizedBox(height: FluttyTheme.spacingLg),
               OutlinedButton.icon(
-                onPressed: _openTerminalForAuth,
+                onPressed: () =>
+                    _openTerminalForAuth(errorKind: failure.error.kind),
                 icon: const Icon(Icons.terminal),
                 label: const Text('Open Terminal'),
               ),
@@ -1154,7 +1155,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             _connecting = false;
             _connectError = error;
           });
-          if (_providerSignInRequested) await _openTerminalForAuth();
+          if (_providerSignInRequested) {
+            await _openTerminalForAuth(errorKind: error.kind);
+          }
         case AcpSessionLaunchBlocked() || null:
           setState(() => _connecting = false);
       }
@@ -3624,7 +3627,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             const SizedBox(height: FluttyTheme.spacingLg),
             if (canOpenTerminal)
               OutlinedButton.icon(
-                onPressed: _openTerminalForAuth,
+                onPressed: () => _openTerminalForAuth(errorKind: error.kind),
                 icon: const Icon(Icons.terminal),
                 label: const Text('Open Terminal'),
               ),
@@ -3678,7 +3681,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
     final methods = usableAcpAuthMethods(session.authMethods);
     if (methods.isEmpty) {
-      await _openTerminalForAuth();
+      await _openTerminalForAuth(errorKind: session.error?.kind);
       return;
     }
     final manager = ref.read(acpSessionManagerProvider);
@@ -3701,7 +3704,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         );
     if (!mounted) return;
     if (providerCommand) {
-      await _openTerminalForAuth();
+      await _openTerminalForAuth(
+        errorKind: AcpSessionErrorKind.authenticationRequired,
+      );
       return;
     }
     switch (choice) {
@@ -3778,12 +3783,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     );
   }
 
-  Future<void> _openTerminalForAuth() async {
+  Future<void> _openTerminalForAuth({AcpSessionErrorKind? errorKind}) async {
     await copyAcpTerminalAuthCommand(
       context,
       ref,
       providerId: widget.providerId,
       hostId: widget.hostId,
+      errorKind: errorKind,
     );
     if (!mounted) return;
     if (widget.embedded) {

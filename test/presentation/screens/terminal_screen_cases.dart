@@ -41,6 +41,7 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/snippet_key_tokens.dart';
+import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart' as monkey_themes;
@@ -23346,6 +23347,165 @@ void registerTerminalScreenTests({required int partIndex}) {
           findsNothing,
         );
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+      for (final keychainLocked in [false, true]) {
+        testWidgets(
+          'native Cursor Agent launch failure selects '
+          '${keychainLocked ? 'keychain unlock' : 'sign-in'} recovery action',
+          (tester) async {
+            String? copiedText;
+            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+              SystemChannels.platform,
+              (call) async {
+                if (call.method == 'Clipboard.setData') {
+                  copiedText =
+                      (call.arguments as Map<Object?, Object?>)['text']
+                          as String?;
+                }
+                return null;
+              },
+            );
+            addTearDown(
+              () => tester.binding.defaultBinaryMessenger
+                  .setMockMethodCallHandler(SystemChannels.platform, null),
+            );
+
+            final tmuxService = _MockTmuxService();
+            final monkeyMuxService = _MockMonkeyMuxService();
+            final acpManager = FakeAcpSessionManager()
+              ..startNewSessionResult = AcpSessionLaunchFailed(
+                null,
+                keychainLocked
+                    ? const AcpSessionError(
+                        kind: AcpSessionErrorKind.keychainLocked,
+                        message: 'Unlock the Mac login keychain.',
+                      )
+                    : const AcpSessionError(
+                        kind: AcpSessionErrorKind.authenticationRequired,
+                        message: 'Sign in to Cursor Agent.',
+                      ),
+              );
+            addTearDown(acpManager.dispose);
+
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            const windows = [
+              TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+            ];
+            when(() => tmuxService.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
+            when(() => tmuxService.detectInstalledAgentTools(session))
+                .thenAnswer((_) async => {AgentLaunchTool.cursorAgent});
+            when(
+              () =>
+                  monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+            ).thenAnswer((_) async => true);
+            when(() => monkeyMuxService.listWindows(session, 'work'))
+                .thenAnswer((_) async => windows);
+            when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+            when(
+              () => monkeyMuxService.runClientCommand(
+                session,
+                'work',
+                any(),
+                priority: any(named: 'priority'),
+              ),
+            ).thenAnswer(
+              (_) async => const TerminalClientCommandResult(
+                output: 'cursor-agent\u001f/usr/local/bin/cursor-agent\n',
+                exitCode: 0,
+              ),
+            );
+            when(
+              () => monkeyMuxService.createWindow(
+                session,
+                'work',
+                command: any(named: 'command'),
+                name: any(named: 'name'),
+                workingDirectory: any(named: 'workingDirectory'),
+                extraFlags: any(named: 'extraFlags'),
+              ),
+            ).thenAnswer((_) async => 1);
+
+            final goRouter = GoRouter(
+              initialLocation: '/terminal',
+              routes: [
+                GoRoute(
+                  path: '/terminal',
+                  builder: (context, state) => TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                    initialTmuxSessionName: 'work',
+                  ),
+                ),
+              ],
+            );
+            addTearDown(goRouter.dispose);
+
+            await pumpScreen(
+              tester,
+              tmuxService: tmuxService,
+              monkeyMuxService: monkeyMuxService,
+              acpSessionManager: acpManager,
+              goRouter: goRouter,
+            );
+            await tester.pump(const Duration(milliseconds: 500));
+            await tester.pump();
+
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 350));
+            await tester.tap(find.text('New window'));
+            await _settle(tester);
+            await tester.tap(
+              find.byKey(
+                const ValueKey('agent-window-mode-options-cursorAgent'),
+              ),
+            );
+            await _settle(tester);
+            await tester.tap(find.text('Native chat'));
+            await _settle(tester);
+
+            if (keychainLocked) {
+              expect(find.text('Unlock keychain'), findsOneWidget);
+              expect(find.text('Copy sign-in'), findsNothing);
+              await tester.tap(find.text('Unlock keychain'));
+              await _settle(tester);
+              verify(
+                () => monkeyMuxService.createWindow(
+                  session,
+                  'work',
+                  command: 'monkeymux cursor-agent-auth',
+                  name: 'Unlock keychain',
+                  workingDirectory: any(named: 'workingDirectory'),
+                  extraFlags: any(named: 'extraFlags'),
+                ),
+              ).called(1);
+              expect(copiedText, isNull);
+            } else {
+              expect(find.text('Copy sign-in'), findsOneWidget);
+              expect(find.text('Unlock keychain'), findsNothing);
+              await tester.tap(find.text('Copy sign-in'));
+              await _settle(tester);
+              expect(copiedText, 'cursor-agent login');
+              verifyNever(
+                () => monkeyMuxService.createWindow(
+                  session,
+                  'work',
+                  command: any(named: 'command'),
+                  name: any(named: 'name'),
+                  workingDirectory: any(named: 'workingDirectory'),
+                  extraFlags: any(named: 'extraFlags'),
+                ),
+              );
+            }
+          },
+        );
+      }
     }
   });
 }

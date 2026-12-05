@@ -627,6 +627,10 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 	topMeta := map[string]any{
 		"toolName":     "Bash",
 		"toolResponse": map[string]any{"taskId": "task-1", "secret": "ignored"},
+		"alphaAgent": map[string]any{
+			"toolName":     "NestedIgnored",
+			"toolResponse": map[string]any{"taskId": "nested-ignored"},
+		},
 	}
 	if got := acpMetaToolName(topMeta); got != "Bash" {
 		t.Fatalf("top-level acpMetaToolName = %q, want Bash", got)
@@ -647,12 +651,78 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 		t.Fatalf("nested acpMetaToolResponse = %#v", resp)
 	}
 
+	customNamespaceMeta := map[string]any{
+		"ui": map[string]any{
+			"toolName":     "ProtocolIgnored",
+			"toolResponse": map[string]any{"backgroundTaskId": "ui-ignored"},
+		},
+		"terminal_output": map[string]any{
+			"toolName":     "TerminalIgnored",
+			"toolResponse": map[string]any{"backgroundTaskId": "term-ignored"},
+		},
+		"customAgent": map[string]any{
+			"toolName":     "Bash",
+			"toolResponse": map[string]any{"backgroundTaskId": "custom-bg-1", "outputFile": "/tmp/custom-bg-1.log"},
+		},
+	}
+	if got := acpMetaToolName(customNamespaceMeta); got != "Bash" {
+		t.Fatalf("custom namespace acpMetaToolName = %q, want Bash", got)
+	}
+	if resp := acpMetaToolResponse(customNamespaceMeta); resp["backgroundTaskId"] != "custom-bg-1" || resp["outputFile"] != "/tmp/custom-bg-1.log" {
+		t.Fatalf("custom namespace acpMetaToolResponse = %#v", resp)
+	}
+
+	// Multiple custom namespaces fall back in deterministic sorted-key order.
+	multiNamespaceMeta := map[string]any{
+		"zetaAgent": map[string]any{
+			"toolName":     "ZetaTool",
+			"toolResponse": map[string]any{"taskId": "zeta-1"},
+		},
+		"alphaAgent": map[string]any{
+			"toolName":     "AlphaTool",
+			"toolResponse": map[string]any{"taskId": "alpha-1"},
+		},
+	}
+	for i := 0; i < 20; i++ {
+		if got := acpMetaToolName(multiNamespaceMeta); got != "AlphaTool" {
+			t.Fatalf("deterministic fallback acpMetaToolName = %q, want AlphaTool", got)
+		}
+		if resp := acpMetaToolResponse(multiNamespaceMeta); resp["taskId"] != "alpha-1" {
+			t.Fatalf("deterministic fallback acpMetaToolResponse = %#v", resp)
+		}
+	}
+
+	// Reserved protocol namespaces alone must not match provider metadata or subagent markers.
+	protocolOnlyMeta := map[string]any{
+		"ui":                    map[string]any{"toolName": "UI", "subagent": true, "parentToolCallId": "ui-1"},
+		"terminal_info":         map[string]any{"toolName": "Info", "parentToolUseId": "ti-1"},
+		"terminal_exit":         map[string]any{"toolResponse": map[string]any{"taskId": "te-1"}},
+		"terminal_output":       map[string]any{"parent_tool_call_id": "to-1"},
+		"terminal_output_delta": map[string]any{"parent_tool_use_id": "tod-1"},
+	}
+	if got := acpMetaToolName(protocolOnlyMeta); got != "" {
+		t.Fatalf("protocol-only acpMetaToolName = %q, want empty", got)
+	}
+	if resp := acpMetaToolResponse(protocolOnlyMeta); resp != nil {
+		t.Fatalf("protocol-only acpMetaToolResponse = %#v, want nil", resp)
+	}
+	if acpMetaIsSubagent(protocolOnlyMeta) {
+		t.Fatal("protocol-only acpMetaIsSubagent = true, want false")
+	}
+
 	subagentMetas := []string{
 		`{"subagent":true}`,
 		`{"claudeCode":{"subagent":true}}`,
+		`{"customAgent":{"subagent":true}}`,
+		`{"subagent":false,"customAgent":{"subagent":true}}`,
 		`{"parentToolUseId":"toolu_1"}`,
 		`{"parent_tool_use_id":"toolu_2"}`,
+		`{"parentToolCallId":"call_1"}`,
+		`{"parent_tool_call_id":"call_2"}`,
 		`{"claudeCode":{"parentToolUseId":"toolu_3"}}`,
+		`{"claudeCode":{"parentToolCallId":"call_3"}}`,
+		`{"customAgent":{"parentToolCallId":"call_4"}}`,
+		`{"customAgent":{"parent_tool_call_id":"call_5"}}`,
 	}
 	for _, metaJSON := range subagentMetas {
 		bridge := &acpBridge{}
@@ -662,10 +732,10 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 			t.Errorf("subagent chunk with _meta=%s was incorrectly consumed as user prompt echo", metaJSON)
 		}
 	}
-	// Non-subagent chunk with subagent=false and parentToolUseId=null still consumes echo.
+	// Non-subagent chunk with subagent=false, null parent IDs, and protocol maps still consumes echo.
 	bridge := &acpBridge{}
 	bridge.expectPromptEchoLocked("sess-1", "req-1", false, []json.RawMessage{json.RawMessage(`{"type":"text","text":"hello"}`)})
-	normalFrame := json.RawMessage(`{"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"},"_meta":{"subagent":false,"claudeCode":{"parentToolUseId":null}}}}}`)
+	normalFrame := json.RawMessage(`{"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"},"_meta":{"subagent":false,"ui":{"subagent":true,"parentToolCallId":"ignored"},"claudeCode":{"parentToolUseId":null,"parentToolCallId":""}}}}}`)
 	if !bridge.consumePromptEchoLocked("sess-1", normalFrame) {
 		t.Fatal("normal user prompt echo with subagent=false was not consumed")
 	}

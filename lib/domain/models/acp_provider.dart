@@ -425,6 +425,7 @@ class AcpBuiltinProvider implements AcpProvider {
     required this.launchCommand,
     required this.executableProbe,
     this.terminalAuthCommand,
+    this.keychainUnlockCommand,
     this.adapterFallbackCommand,
     this.launchProfileSupport,
     this.windowsLaunchPreamble,
@@ -463,6 +464,10 @@ class AcpBuiltinProvider implements AcpProvider {
   /// automated login: MonkeySSH never captures or stores third-party
   /// credentials.
   final AcpLaunchCommand? terminalAuthCommand;
+
+  /// Optional interactive command that unlocks the host OS keychain when this
+  /// provider reports a locked credential store (`keychainLocked`).
+  final AcpLaunchCommand? keychainUnlockCommand;
 
   /// Pinned npx command that runs the adapter without installing it.
   ///
@@ -526,6 +531,7 @@ class AcpBuiltinProvider implements AcpProvider {
           launchCommand == other.launchCommand &&
           executableProbe == other.executableProbe &&
           terminalAuthCommand == other.terminalAuthCommand &&
+          keychainUnlockCommand == other.keychainUnlockCommand &&
           adapterFallbackCommand == other.adapterFallbackCommand &&
           launchProfileSupport == other.launchProfileSupport &&
           windowsLaunchPreamble == other.windowsLaunchPreamble &&
@@ -545,6 +551,7 @@ class AcpBuiltinProvider implements AcpProvider {
     launchCommand,
     executableProbe,
     terminalAuthCommand,
+    keychainUnlockCommand,
     adapterFallbackCommand,
     launchProfileSupport,
     windowsLaunchPreamble,
@@ -670,6 +677,7 @@ AcpBuiltinProvider _builtinProvider({
   List<String> requiredExecutableNames = const [],
   Map<String, String> executableOverrideEnvironmentVariables = const {},
   AcpLaunchCommand? terminalAuthCommand,
+  AcpLaunchCommand? keychainUnlockCommand,
   AcpLaunchCommand? adapterFallbackCommand,
   String? windowsLaunchPreamble,
   AcpSupportCheck? supportCheck,
@@ -691,6 +699,7 @@ AcpBuiltinProvider _builtinProvider({
           executableOverrideEnvironmentVariables,
     ),
     terminalAuthCommand: terminalAuthCommand,
+    keychainUnlockCommand: keychainUnlockCommand,
     adapterFallbackCommand: adapterFallbackCommand,
     launchProfileSupport: descriptor.launchProfile,
     windowsLaunchPreamble: windowsLaunchPreamble,
@@ -803,6 +812,10 @@ final acpCursorAgentProvider = _builtinProvider(
     arguments: const ['acp'],
   ),
   terminalAuthCommand: AcpLaunchCommand(
+    executable: 'cursor-agent',
+    arguments: const ['login'],
+  ),
+  keychainUnlockCommand: AcpLaunchCommand(
     executable: 'monkeymux',
     arguments: const ['cursor-agent-auth'],
   ),

@@ -642,7 +642,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) =>
       confirmAcpMonkeyMuxInstall(context, request);
 
-  Future<void> _openTerminalForAuth(String providerId) async {
+  Future<void> _openTerminalForAuth(
+    String providerId, {
+    AcpSessionErrorKind? errorKind,
+  }) async {
     final hostId = _hostId;
     if (hostId == null) {
       return;
@@ -652,6 +655,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       ref,
       providerId: providerId,
       hostId: hostId,
+      errorKind: errorKind,
     );
     if (!mounted) return;
     final router = GoRouter.of(context);
@@ -1042,7 +1046,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         }
       case AcpSessionErrorKind.authenticationRequired:
         if (providerId != null && _providerCommandRequested) {
-          await _openTerminalForAuth(providerId);
+          await _openTerminalForAuth(providerId, errorKind: error.kind);
         } else if (_authChooserShown) {
           // The agent's own methods were offered; don't stack a second prompt.
           setState(
@@ -1089,7 +1093,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       ),
     );
     if ((confirmed ?? false) && mounted) {
-      await _openTerminalForAuth(providerId);
+      await _openTerminalForAuth(
+        providerId,
+        errorKind: keychainLocked
+            ? AcpSessionErrorKind.keychainLocked
+            : AcpSessionErrorKind.authenticationRequired,
+      );
     }
   }
 

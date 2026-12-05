@@ -9795,6 +9795,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   monkeyMux: _monkeyMuxService,
                   providerId: providerId,
                   session: session,
+                  errorKind: error.kind,
                 )
               : null;
           if (!mounted) return;

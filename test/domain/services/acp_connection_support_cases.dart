@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
@@ -1030,5 +1031,82 @@ void registerAcpConnectionSupportTests() {
         );
       }
     });
+
+    test(
+      'selects Cursor sign-in vs keychain unlock recovery by error kind',
+      () async {
+        expect(
+          acpTerminalAuthCommandFor(
+            AcpBuiltinProviderIds.cursorAgent,
+            errorKind: AcpSessionErrorKind.authenticationRequired,
+          )?.argv,
+          ['cursor-agent', 'login'],
+        );
+        expect(
+          acpTerminalAuthCommandFor(
+            AcpBuiltinProviderIds.cursorAgent,
+            errorKind: AcpSessionErrorKind.keychainLocked,
+          )?.argv,
+          ['monkeymux', 'cursor-agent-auth'],
+        );
+        expect(
+          acpTerminalAuthCommandFor(
+            AcpBuiltinProviderIds.copilotCli,
+            errorKind: AcpSessionErrorKind.keychainLocked,
+          ),
+          isNull,
+        );
+
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          _,
+        ) async {
+          final channel = MockSSHSession();
+          when(() => channel.stdout).thenAnswer(
+            (_) => Stream<Uint8List>.value(
+              Uint8List.fromList(utf8.encode('agent\u001f/opt/tools/agent\n')),
+            ),
+          );
+          when(() => channel.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => channel.done).thenAnswer((_) async {});
+          when(() => channel.exitCode).thenReturn(0);
+          when(channel.close).thenReturn(null);
+          return channel;
+        });
+        final session = SshSession(
+          connectionId: 93,
+          hostId: 3,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+
+        final signIn = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.cursorAgent,
+          session: session,
+          errorKind: AcpSessionErrorKind.authenticationRequired,
+        );
+        expect(signIn?.argv, ['agent', 'login']);
+
+        final unlock = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.cursorAgent,
+          session: session,
+          errorKind: AcpSessionErrorKind.keychainLocked,
+        );
+        expect(unlock?.argv, ['monkeymux', 'cursor-agent-auth']);
+
+        final copilotKeychain = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          session: session,
+          errorKind: AcpSessionErrorKind.keychainLocked,
+        );
+        expect(copilotKeychain, isNull);
+      },
+    );
   });
 }

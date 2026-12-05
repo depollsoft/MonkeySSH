@@ -11,6 +11,7 @@ import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
+import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
 import '../../domain/services/acp_executable_probe.dart';
@@ -63,25 +64,42 @@ Future<SshConnectionResult> ensureAcpHostConnection(
   return connectToHostWithProgressDialog(context, ref, host, forceNew: false);
 }
 
-/// Returns the terminal sign-in command for [providerId], if the provider is
-/// a built-in that advertises one.
-AcpLaunchCommand? acpTerminalAuthCommandFor(String providerId) =>
-    acpBuiltinProviderForId(providerId)?.terminalAuthCommand;
+/// Returns the terminal recovery command for [providerId], if the provider is
+/// a built-in that advertises one for [errorKind].
+///
+/// When [errorKind] is [AcpSessionErrorKind.keychainLocked], returns the
+/// provider's dedicated keychain-unlock command, or `null` when it has none.
+/// Otherwise returns the provider's sign-in command.
+AcpLaunchCommand? acpTerminalAuthCommandFor(
+  String providerId, {
+  AcpSessionErrorKind? errorKind,
+}) {
+  final provider = acpBuiltinProviderForId(providerId);
+  if (provider == null) return null;
+  if (errorKind == AcpSessionErrorKind.keychainLocked) {
+    return provider.keychainUnlockCommand;
+  }
+  return provider.terminalAuthCommand;
+}
 
-/// Resolves the terminal sign-in command using the same executable probe as
+/// Resolves the terminal recovery command using the same executable probe as
 /// native launch.
 ///
-/// When the command's executable is one of the provider's probe candidates
-/// (for example `opencode` vs `opencode2`, `copilot` vs `github-copilot`), the
-/// first candidate installed on the host is substituted so the copied command
-/// runs there. Any other command is returned as declared.
+/// When [errorKind] is [AcpSessionErrorKind.keychainLocked], selects the
+/// provider's keychain-unlock command instead of its sign-in command. When the
+/// chosen command's executable is one of the provider's probe candidates (for
+/// example `opencode` vs `opencode2`, `copilot` vs `github-copilot`,
+/// `cursor-agent` vs `agent`), the first candidate installed on the host is
+/// substituted so the copied command runs there. Any other command is returned
+/// as declared.
 Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   required String providerId,
   SshSession? session,
   MonkeyMuxService? monkeyMux,
+  AcpSessionErrorKind? errorKind,
 }) async {
   final provider = acpBuiltinProviderForId(providerId);
-  final command = provider?.terminalAuthCommand;
+  final command = acpTerminalAuthCommandFor(providerId, errorKind: errorKind);
   if (command == null || session == null) {
     return command;
   }
@@ -105,7 +123,7 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   return command;
 }
 
-/// Copies the provider's terminal sign-in command for [hostId] to the
+/// Copies the provider's terminal recovery command for [hostId] to the
 /// clipboard and confirms with a snackbar. Returns the resolved command, or
 /// `null` when the provider has none; callers then open the terminal.
 Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
@@ -113,6 +131,7 @@ Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
   WidgetRef ref, {
   required String providerId,
   required int hostId,
+  AcpSessionErrorKind? errorKind,
 }) async {
   final session = ref
       .read(sshServiceProvider)
@@ -122,17 +141,17 @@ Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
     providerId: providerId,
     session: session,
     monkeyMux: ref.read(monkeyMuxServiceProvider),
+    errorKind: errorKind,
   );
   if (command == null || !context.mounted) {
     return command;
   }
   final messenger = ScaffoldMessenger.of(context);
   await Clipboard.setData(ClipboardData(text: command.argv.join(' ')));
-  messenger.showSnackBar(
-    const SnackBar(
-      content: Text('Sign-in command copied — run it in the terminal.'),
-    ),
-  );
+  final message = errorKind == AcpSessionErrorKind.keychainLocked
+      ? 'Keychain unlock command copied — run it in the terminal.'
+      : 'Sign-in command copied — run it in the terminal.';
+  messenger.showSnackBar(SnackBar(content: Text(message)));
   return command;
 }
 
