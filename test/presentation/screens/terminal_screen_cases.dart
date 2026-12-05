@@ -12891,6 +12891,172 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.byType(SplitUsageRing), findsNothing);
       });
 
+      for (final boundWindow in [false, true]) {
+        for (final nativeReplacement in [false, true]) {
+          testWidgets('closing active native chat opens the server-selected '
+              '${nativeReplacement ? 'native chat' : 'terminal'} '
+              'with bound window $boundWindow', (tester) async {
+            await tester.binding.setSurfaceSize(const Size(1100, 800));
+            addTearDown(() => tester.binding.setSurfaceSize(null));
+            final closingKey = fakeAcpKey(
+              hostId: host.id,
+              bridgeId: 'closing-bridge',
+              acpSessionId: 'closing-session',
+            );
+            final replacementKey = fakeAcpKey(
+              hostId: host.id,
+              bridgeId: 'remaining-bridge',
+              acpSessionId: 'remaining-session',
+            );
+            final acpManager = FakeAcpSessionManager(
+              sessions: [
+                fakeAcpSession(key: closingKey, title: 'Closing chat'),
+                fakeAcpSession(key: replacementKey, title: 'Remaining chat'),
+              ],
+            );
+            addTearDown(acpManager.dispose);
+            final tmuxService = _MockTmuxService();
+            final monkeyMuxService = _MockMonkeyMuxService();
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            session.activeNativeAcpSessionKey = closingKey;
+            addTearDown(() => session.activeNativeAcpSessionKey = null);
+            const terminalWindow = TmuxWindow(
+              index: 0,
+              id: '@1',
+              name: 'shell',
+              isActive: true,
+            );
+            final closingWindow = TmuxWindow(
+              index: 1,
+              id: '@2',
+              name: 'Closing chat',
+              isActive: false,
+              nativeAcpBridgeId: closingKey.bridgeId,
+              nativeAcpProviderId: closingKey.providerId,
+            );
+            final replacementWindow = TmuxWindow(
+              index: 2,
+              id: '@3',
+              name: 'Remaining chat',
+              isActive: false,
+              nativeAcpBridgeId: replacementKey.bridgeId,
+              nativeAcpProviderId: replacementKey.providerId,
+            );
+            var windows = [
+              terminalWindow,
+              if (boundWindow) closingWindow,
+              replacementWindow,
+            ];
+            when(() => tmuxService.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
+            when(
+              () =>
+                  monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+            ).thenAnswer((_) async => true);
+            when(() => monkeyMuxService.listWindows(session, 'work'))
+                .thenAnswer((_) async => windows);
+            when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+            when(
+              () => monkeyMuxService.selectWindow(
+                session,
+                'work',
+                2,
+                windowId: '@3',
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            ).thenAnswer((_) async {});
+            when(
+              () => monkeyMuxService.killWindow(
+                session,
+                'work',
+                1,
+                windowId: '@2',
+                extraFlags: any(named: 'extraFlags'),
+              ),
+            ).thenAnswer((_) async {});
+
+            await pumpScreen(
+              tester,
+              tmuxService: tmuxService,
+              monkeyMuxService: monkeyMuxService,
+              acpSessionManager: acpManager,
+            );
+            await _settle(tester);
+            expect(
+              tester
+                  .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                  .bridgeId,
+              closingKey.bridgeId,
+            );
+            await tester.drag(
+              find.byKey(
+                boundWindow
+                    ? const ValueKey('tmux-sidebar-window-1')
+                    : ValueKey('monkeymux-sidebar-acp-${closingKey.value}'),
+              ),
+              const Offset(80, 0),
+              kind: PointerDeviceKind.mouse,
+              touchSlopX: 0,
+            );
+            await tester.pump();
+            final closingRow = find.byKey(
+              boundWindow
+                  ? const ValueKey('monkeymux-window-1')
+                  : ValueKey(('native-session', closingKey)),
+            );
+            // No watch event: close must read the new server selection,
+            // rather than opening a terminal from its stale window snapshot.
+            windows = [
+              terminalWindow.copyWith(isActive: !nativeReplacement),
+              replacementWindow.copyWith(isActive: nativeReplacement),
+            ];
+            await tester.tap(
+              find.descendant(
+                of: closingRow,
+                matching: findTooltip('Close window'),
+              ),
+            );
+            await _settle(tester);
+            if (find.text('Close window?').evaluate().isNotEmpty) {
+              await tester.tap(
+                find.widgetWithText(FilledButton, 'Close window'),
+              );
+            }
+            await _settle(tester);
+
+            if (boundWindow) {
+              expect(acpManager.releasedMuxBridges, [
+                (hostId: host.id, bridgeId: closingKey.bridgeId),
+              ]);
+            } else {
+              expect(acpManager.stopped, [closingKey.value]);
+            }
+            if (nativeReplacement) {
+              expect(
+                tester
+                    .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                    .bridgeId,
+                replacementKey.bridgeId,
+              );
+              expect(find.byType(MonkeyTerminalView), findsNothing);
+              expect(session.activeNativeAcpSessionKey, replacementKey);
+            } else {
+              expect(find.byType(AgentChatScreen), findsNothing);
+              expect(find.byType(MonkeyTerminalView), findsOneWidget);
+              expect(session.activeNativeAcpSessionKey, isNull);
+            }
+            await tester.pump(const Duration(seconds: 3));
+          }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+        }
+      }
+
       testWidgets(
         'shows live native-session progress in its real MonkeyMux pane',
         (tester) async {

@@ -9229,7 +9229,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           await ref.read(acpSessionManagerProvider).stopSession(key);
           _nativeAcpScrollStates.remove(key.value);
           if (mounted && _activeNativeAcpSessionKey == key) {
-            _showTerminalViewport();
+            await _restoreViewportAfterNativeAcpClose(session, key);
           }
         case TmuxResumeAcpSessionAction(
           :final providerId,
@@ -9334,15 +9334,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             keepOpen();
             rethrow;
           }
-          if (_activeNativeAcpSessionKey?.bridgeId == bridgeId) {
-            _showTerminalViewport();
-          }
+          final closedActiveKey =
+              _activeNativeAcpSessionKey?.bridgeId == bridgeId
+              ? _activeNativeAcpSessionKey
+              : null;
           await manager.releaseSessionsForClosingMuxWindow(
             hostId: session.hostId,
             bridgeId: bridgeId,
           );
           for (final key in closingKeys) {
             _nativeAcpScrollStates.remove(key.value);
+          }
+          if (closedActiveKey != null) {
+            await _restoreViewportAfterNativeAcpClose(session, closedActiveKey);
           }
           if (!removalOffered) {
             unawaited(
@@ -10330,6 +10334,42 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     });
     _persistNativeAcpFocus(key);
     _collapseTmuxBarIfExpanded();
+  }
+
+  Future<void> _restoreViewportAfterNativeAcpClose(
+    SshSession session,
+    AcpSessionKey closedKey,
+  ) async {
+    bool stillShowingClosedSession() =>
+        mounted &&
+        _connectionId == session.connectionId &&
+        _activeNativeAcpSessionKey == closedKey;
+    if (!stillShowingClosedSession()) return;
+    final sessionName = _tmuxSessionName;
+    if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        sessionName != null) {
+      // The server chooses the replacement window. Its previous snapshot may
+      // still name the closed window, and a native replacement has no terminal UI.
+      final windows = await _monkeyMuxService.listWindows(session, sessionName);
+      if (!stillShowingClosedSession()) return;
+      final active = activeTmuxWindow(windows);
+      if (active != null &&
+          active.isNativeAcp &&
+          active.nativeAcpBridgeId != closedKey.bridgeId) {
+        await _openServerOwnedNativeAcpWindow(
+          session,
+          windowIndex: active.index,
+          windowId: active.id,
+          bridgeId: active.nativeAcpBridgeId!,
+          providerId: active.nativeAcpProviderId!,
+          workingDirectory: active.currentPath,
+        );
+        return;
+      }
+    }
+    if (stillShowingClosedSession()) {
+      _showTerminalViewport();
+    }
   }
 
   void _showTerminalViewport() {
