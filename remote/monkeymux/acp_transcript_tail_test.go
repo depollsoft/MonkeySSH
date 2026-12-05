@@ -600,6 +600,32 @@ func TestAcpTranscriptMatchesADelayedEchoToItsPrompt(t *testing.T) {
 	)
 }
 
+func TestAcpTranscriptV2ConcurrentSteerPreservesPromptEchoAndDropsCancelledUninserted(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.mu.Lock()
+	bridge.initializeResult = json.RawMessage(`{"protocolVersion":2,"info":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.115.0"}}`)
+	bridge.mu.Unlock()
+
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"result":{"messageId":"m1"}}`)
+	transcriptTestPrompt(t, bridge, "session/prompt", 2, "steer")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"messageId":"m2"}}`)
+	// A delayed echo for the original prompt still suppresses cleanly after the
+	// concurrent v2 steering prompt was sent.
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
+
+	// An uninserted concurrent v2 prompt cancelled with -32800 is dropped.
+	transcriptTestPrompt(t, bridge, "session/prompt", 3, "cancelled-before-insert")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Request cancelled"}}`)
+
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "original"},
+		transcriptTestUpdate{"user_message_chunk", "steer"},
+		transcriptTestUpdate{"agent_message_chunk", "working"},
+	)
+}
+
 func TestAcpTranscriptFollowsAnEchoStreamedInPieces(t *testing.T) {
 	bridge := newTestAcpBridge()
 	transcriptTestPrompt(t, bridge, "session/prompt", 1, "hello world")

@@ -202,8 +202,9 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	if prompt, ok := b.transcript.prompts[id]; ok {
 		delete(b.transcript.prompts, id)
 		// Like the client, drop a prompt the provider rejected before it
-		// produced any output; one that ran stays above its output.
-		if !succeeded && !prompt.output && !acpPromptRunError(response.Error) {
+		// produced any output; one that ran stays above its output. In ACP v2,
+		// -32800 on session/prompt means cancellation before insertion.
+		if !succeeded && !prompt.output && (b.isAcpV2Locked() || !acpPromptRunError(response.Error)) {
 			b.forgetTranscriptRequestLocked(id)
 			return
 		}
@@ -636,7 +637,10 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		}
 		b.transcript.prompts[id] = &acpTranscriptPrompt{sessionID: prompt.SessionID}
 	}
-	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering", prompt.Prompt)
+	concurrentV2Steer := method == "session/prompt" &&
+		b.isAcpV2Locked() &&
+		b.push.hasActiveTurnExcludingLocked(prompt.SessionID, id)
+	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering" || concurrentV2Steer, prompt.Prompt)
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
 	for _, block := range prompt.Prompt {
