@@ -122,6 +122,9 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 		update["title"] = handoffSubagentTitle(task.agent.Label, task.title)
 		update["capabilities"] = map[string]any{"cancel": map[string]any{}}
 	}
+	if task.cwdOverride && task.cwd != "" {
+		update["cwd"] = task.cwd
+	}
 	if task.requireApprovalOverride {
 		update["_meta"] = map[string]any{
 			"monkeyssh": map[string]any{"permissionPolicy": "ask"},

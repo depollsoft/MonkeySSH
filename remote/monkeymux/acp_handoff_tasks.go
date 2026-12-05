@@ -81,6 +81,7 @@ type handoffTask struct {
 	agent                   handoffAgent
 	title                   string
 	cwd                     string
+	cwdOverride             bool
 	child                   *acpBridge
 	launchedAutoApprove     bool
 	requireApprovalOverride bool
@@ -628,6 +629,7 @@ func (s *handoffBridgeState) delegate(
 	if cwdProblem != "" {
 		return handoffFailure(cwdProblem)
 	}
+	cwdOverride := strings.TrimSpace(requestedCwd) != "" && cwd != ""
 
 	// Reserve the slot before the launch, which takes a while.
 	s.mu.Lock()
@@ -741,6 +743,7 @@ func (s *handoffBridgeState) delegate(
 		agent:                   *agent,
 		title:                   handoffTitle(title, instructions),
 		cwd:                     cwd,
+		cwdOverride:             cwdOverride,
 		child:                   child,
 		launchedAutoApprove:     effectiveAutoApprove,
 		requireApprovalOverride: requireApprovalOverride,

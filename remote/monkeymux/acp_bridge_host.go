@@ -956,6 +956,9 @@ func (b *acpBridge) hostChildFramesLocked(child string) []json.RawMessage {
 			continue
 		}
 		update := map[string]any{"sessionUpdate": "subagent_update", "sessionId": association.Update.Child}
+		if association.Update.Cwd != nil {
+			update["cwd"] = association.Update.Cwd
+		}
 		if association.Update.Title != nil {
 			update["title"] = association.Update.Title
 		}

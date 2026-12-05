@@ -700,7 +700,7 @@ func TestHandoffDelegateTaskCwdOverride(t *testing.T) {
 		next++
 		return c.bridge, nil
 	}
-	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 	baseJSON, _ := json.Marshal(baseDir)
 	writeMcpUiClientInput(t, conn, fmt.Sprintf(
 		`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":%s,"mcpServers":[%s]}}`,
@@ -737,6 +737,50 @@ func TestHandoffDelegateTaskCwdOverride(t *testing.T) {
 	}
 	if len(launchedCwds) != 2 || launchedCwds[0] != subDir || launchedCwds[1] != subDir {
 		t.Fatalf("launchedCwds = %#v, want [%q, %q]", launchedCwds, subDir, subDir)
+	}
+
+	// Verify the subagent announcement published the overridden cwd so clients
+	// validate workspace paths against the child's actual directory.
+	shown := handoffShownSession(parent.id, "t1")
+	wantCwdField := `"cwd":` + string(subJSON)
+	deadline := time.Now().Add(2 * time.Second)
+	sawCwd := false
+	for time.Now().Before(deadline) && !sawCwd {
+		_ = conn.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"sessionUpdate":"subagent_update"`) &&
+			strings.Contains(data, shown) &&
+			strings.Contains(data, wantCwdField) {
+			sawCwd = true
+		}
+	}
+	if !sawCwd {
+		t.Fatalf("expected subagent_update for %s to include %s", shown, wantCwdField)
+	}
+	// Reattaching clients must also receive the overridden cwd in the primed snapshot.
+	conn2, reader2, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	defer conn2.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	sawPrimedCwd := false
+	for time.Now().Before(deadline) && !sawPrimedCwd {
+		_ = conn2.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader2)
+		if err != nil {
+			t.Fatalf("read reattach frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"sessionUpdate":"subagent_update"`) &&
+			strings.Contains(data, shown) &&
+			strings.Contains(data, wantCwdField) {
+			sawPrimedCwd = true
+		}
+	}
+	if !sawPrimedCwd {
+		t.Fatalf("expected reattach subagent_update for %s to include %s", shown, wantCwdField)
 	}
 }
 
