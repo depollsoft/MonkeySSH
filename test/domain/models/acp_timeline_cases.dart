@@ -2021,8 +2021,10 @@ void registerDomainModelsAcpTimelineTests() {
         // Concurrent v2 steer registers an echo expectation while Turn 1's
         // pending echo may still be open. When a live user_message echo
         // arrives before the acknowledgement, the queued prompt moves into the
-        // timeline at the echo's position (above any subsequent reply) and a
-        // later markLocalUserPromptSent is a no-op.
+        // timeline at the echo's position (above any subsequent reply), binds
+        // its remote messageId so pre-ACK content: null and replacement
+        // upserts update it in place without duplicating, and a later
+        // markLocalUserPromptSent is a no-op.
         builder
           ..expectSteerEcho(u3, const [AcpTextContent('third')])
           ..apply(
@@ -2043,19 +2045,39 @@ void registerDomainModelsAcpTimelineTests() {
               ],
             }),
           )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': null,
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': [
+                {'type': 'text', 'text': 'third (edited)'},
+              ],
+            }),
+          )
           ..markLocalUserPromptSent(u3);
         final snapshot = builder.snapshot();
         expect(snapshot.queuedPrompts.map((entry) => entry.messageId), [u2]);
         final messages = snapshot.entries
             .whereType<AcpMessageEntry>()
             .map(
-              (entry) =>
-                  (entry.role, (entry.content.single as AcpTextContent).text),
+              (entry) => (
+                entry.role,
+                entry.content.isEmpty
+                    ? ''
+                    : (entry.content.single as AcpTextContent).text,
+              ),
             )
             .toList();
         expect(messages, [
           (AcpMessageRole.user, 'first'),
-          (AcpMessageRole.user, 'third'),
+          (AcpMessageRole.user, 'third (edited)'),
           (AcpMessageRole.agent, 'reply to third'),
         ]);
 

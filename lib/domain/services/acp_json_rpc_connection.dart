@@ -261,6 +261,7 @@ final class _PendingResponse {
     required this.timer,
     this.cancellation,
     this.onWriteStarted,
+    this.onResult,
     this.loadingSessionId,
   });
 
@@ -270,6 +271,7 @@ final class _PendingResponse {
   final Timer? timer;
   final AcpRequestCancellation? cancellation;
   final void Function()? onWriteStarted;
+  final void Function(Object? result)? onResult;
 
   /// Whether the request's frame started reaching the peer. A request that
   /// expires while still queued is never written, so the peer needs no
@@ -382,6 +384,10 @@ final class AcpJsonRpcConnection {
   /// partway through writing it. A request that fails without it never left
   /// this side: the connection or transport was already closed, the frame
   /// was too large, or it closed while the write was queued.
+  ///
+  /// [onResult], when provided, runs synchronously as soon as a successful
+  /// JSON-RPC `result` frame for this request is decoded, before later frames
+  /// in the same transport read are dispatched.
   Future<Object?> request(
     String method, {
     Object? params,
@@ -390,6 +396,7 @@ final class AcpJsonRpcConnection {
     bool noTimeout = false,
     AcpRequestCancellation? cancellation,
     void Function()? onWriteStarted,
+    void Function(Object? result)? onResult,
   }) {
     _ensureOpen();
     final requestId = id ?? _requestIdFactory();
@@ -431,6 +438,7 @@ final class AcpJsonRpcConnection {
       timer: timer,
       cancellation: cancellation,
       onWriteStarted: onWriteStarted,
+      onResult: onResult,
     );
     _pending[requestId] = pending;
     cancellation?._bind(pending, () => cancelRequest(requestId));
@@ -664,7 +672,9 @@ final class AcpJsonRpcConnection {
       );
       return;
     }
-    pending.completer.complete(message['result']);
+    final result = message['result'];
+    pending.onResult?.call(result);
+    pending.completer.complete(result);
   }
 
   bool _removePending(_PendingResponse pending) {

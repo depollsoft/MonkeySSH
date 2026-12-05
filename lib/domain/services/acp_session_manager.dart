@@ -27,6 +27,7 @@ import '../models/acp_session_state.dart';
 import '../models/acp_session_workspace.dart';
 import '../models/acp_terminal_display.dart';
 import '../models/acp_timeline.dart';
+import '../models/acp_tool_meta.dart';
 import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
@@ -4731,19 +4732,142 @@ final class _V2TurnOutcome {
   final Object? error;
 }
 
+final class _V2SteerChunkEcho {
+  _V2SteerChunkEcho(this.blocks);
+
+  final List<AcpContentBlock> blocks;
+  int _index = 0;
+  int _textOffset = 0;
+  String? _remoteId;
+
+  bool get complete => _index == blocks.length;
+
+  void reset() {
+    _index = 0;
+    _textOffset = 0;
+    _remoteId = null;
+  }
+
+  bool advance(AcpContentBlock chunk, String? remoteId) {
+    if (complete) return false;
+    if (_tryConsume(chunk, remoteId)) {
+      return complete;
+    }
+    if (_index == 0 && _textOffset == 0 && _remoteId == null) {
+      return false;
+    }
+    reset();
+    return _tryConsume(chunk, remoteId) && complete;
+  }
+
+  bool _tryConsume(AcpContentBlock chunk, String? remoteId) {
+    if (_remoteId != null && remoteId != null && _remoteId != remoteId) {
+      return false;
+    }
+    final block = blocks[_index];
+    if (block is AcpTextContent && chunk is AcpTextContent) {
+      if ((chunk.text.isEmpty && block.text.isNotEmpty) ||
+          !block.text.startsWith(chunk.text, _textOffset)) {
+        return false;
+      }
+      _remoteId ??= remoteId;
+      _textOffset += chunk.text.length;
+      if (_textOffset < block.text.length) return true;
+      _textOffset = 0;
+      _index++;
+      return true;
+    }
+    if (!const DeepCollectionEquality().equals(
+      block.toJson(),
+      chunk.toJson(),
+    )) {
+      return false;
+    }
+    _remoteId ??= remoteId;
+    _textOffset = 0;
+    _index++;
+    return true;
+  }
+}
+
 final class _PendingV2Turn {
   _PendingV2Turn({
     required this.attachment,
     required this.wasForegroundActiveAtDispatch,
-  });
+    this.priorV2Turn,
+    this.priorLocalMessageId,
+    this.steerLocalMessageId,
+    this.steerContent,
+    int ignoredPriorSameContentEchoes = 0,
+  }) : _ignoredPriorSameContentEchoes = ignoredPriorSameContentEchoes;
 
   final _BridgeAttachment attachment;
   final bool wasForegroundActiveAtDispatch;
+  final _PendingV2Turn? priorV2Turn;
+  final String? priorLocalMessageId;
+  final String? steerLocalMessageId;
+  final List<AcpContentBlock>? steerContent;
   final Completer<_V2TurnOutcome> completer = Completer<_V2TurnOutcome>();
   bool sent = false;
   bool inserted = false;
   bool sawPriorForegroundIdle = false;
+  bool consumedByPriorTurn = false;
+  bool sawSteerEcho = false;
+  int _ignoredPriorSameContentEchoes;
+  _V2SteerChunkEcho? _steerChunkEcho;
+  _V2SteerChunkEcho? _ignoredPriorChunkEcho;
   _V2TurnOutcome? bufferedFastIdleOutcome;
+
+  bool observeUserMessageEcho(List<AcpContentBlock> incoming) {
+    final expected = steerContent;
+    if (sawSteerEcho ||
+        expected == null ||
+        expected.isEmpty ||
+        expected.length != incoming.length) {
+      return false;
+    }
+    const equality = DeepCollectionEquality();
+    for (var i = 0; i < incoming.length; i++) {
+      if (!equality.equals(expected[i].toJson(), incoming[i].toJson())) {
+        return false;
+      }
+    }
+    if (_ignoredPriorSameContentEchoes > 0) {
+      _ignoredPriorSameContentEchoes--;
+      _ignoredPriorChunkEcho = null;
+      return false;
+    }
+    sawSteerEcho = true;
+    return true;
+  }
+
+  bool observeUserMessageChunkEcho(AcpContentBlock chunk, String? remoteId) {
+    final expected = steerContent;
+    if (sawSteerEcho || expected == null || expected.isEmpty) return false;
+    if (_ignoredPriorSameContentEchoes > 0) {
+      final prior = _ignoredPriorChunkEcho ??= _V2SteerChunkEcho(expected);
+      if (prior.advance(chunk, remoteId)) {
+        _ignoredPriorSameContentEchoes--;
+        _ignoredPriorChunkEcho = null;
+        return false;
+      }
+      if (prior._index > 0 || prior._textOffset > 0) {
+        return false;
+      }
+      _ignoredPriorChunkEcho = null;
+    }
+    final matcher = _steerChunkEcho ??= _V2SteerChunkEcho(expected);
+    if (matcher.advance(chunk, remoteId)) {
+      sawSteerEcho = true;
+      return true;
+    }
+    return false;
+  }
+
+  void clearPriorTurnPendingEcho() {
+    _ignoredPriorSameContentEchoes = 0;
+    _ignoredPriorChunkEcho = null;
+  }
 
   void settle(_V2TurnOutcome outcome) {
     if (!completer.isCompleted) {
@@ -6925,11 +7049,13 @@ class _SessionController {
         when !notification.isReplay && !_isActivelyLoadingSession) {
       _recordLiveTool(notification.sessionId, update);
     }
-    if (notification.update case final AcpStateUpdate stateUpdate
-        when notification.sessionId == _key.acpSessionId &&
-            !notification.isReplay &&
-            !_isActivelyLoadingSession) {
-      _onLiveRootStateUpdate(stateUpdate);
+    if (notification.sessionId == _key.acpSessionId &&
+        !notification.isReplay &&
+        !_isActivelyLoadingSession) {
+      _observeLiveRootSteerUpdate(notification.update);
+      if (notification.update case final AcpStateUpdate stateUpdate) {
+        _onLiveRootStateUpdate(stateUpdate);
+      }
     }
     final hadAgentTurnBeforeObserve = _backgroundWork.state.agentTurn;
     if (!notification.isReplay &&
@@ -6959,6 +7085,76 @@ class _SessionController {
     _enqueueTimelineUpdate(notification);
   }
 
+  bool _isPriorTurnActiveForSteer(_PendingV2Turn steerTurn) {
+    final priorTurn = steerTurn.priorV2Turn;
+    if (priorTurn != null) {
+      return identical(_pendingV2Turn, priorTurn) &&
+          !priorTurn.completer.isCompleted &&
+          priorTurn.bufferedFastIdleOutcome == null;
+    }
+    return _detachedTurnInFlight && !steerTurn.sawPriorForegroundIdle;
+  }
+
+  void _observeLiveRootSteerUpdate(AcpSessionUpdate update) {
+    final pendingSteer = _pendingV2SteerTurn;
+    if (pendingSteer == null ||
+        pendingSteer.completer.isCompleted ||
+        !identical(pendingSteer.attachment, attachment)) {
+      return;
+    }
+    switch (update) {
+      case AcpMessageUpdate(kind: 'user_message'):
+        if (acpMetaIsSubagentTurn(update.meta) || !update.hasContent) return;
+        if (update.messageId.isNotEmpty) {
+          final mapped =
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000${update.messageId}'];
+          if (mapped != null && mapped != pendingSteer.steerLocalMessageId) {
+            if (mapped == pendingSteer.priorLocalMessageId) {
+              pendingSteer.clearPriorTurnPendingEcho();
+            }
+            return;
+          }
+        }
+        if (pendingSteer.observeUserMessageEcho(update.content)) {
+          pendingSteer.sent = true;
+          if (_isPriorTurnActiveForSteer(pendingSteer)) {
+            pendingSteer.consumedByPriorTurn = true;
+          }
+        }
+      case AcpContentChunkUpdate(kind: 'user_message_chunk'):
+        if (acpMetaIsSubagentTurn(update.meta)) return;
+        final messageId = update.messageId;
+        if (messageId != null && messageId.isNotEmpty) {
+          final mapped =
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'];
+          if (mapped != null && mapped != pendingSteer.steerLocalMessageId) {
+            if (mapped == pendingSteer.priorLocalMessageId) {
+              pendingSteer.clearPriorTurnPendingEcho();
+            }
+            return;
+          }
+        }
+        if (pendingSteer.observeUserMessageChunkEcho(
+          update.content,
+          messageId,
+        )) {
+          pendingSteer.sent = true;
+          if (_isPriorTurnActiveForSteer(pendingSteer)) {
+            pendingSteer.consumedByPriorTurn = true;
+          }
+        }
+      case AcpMessageUpdate():
+      case AcpContentChunkUpdate():
+        if (!acpMetaIsSubagentTurn(update.meta)) {
+          pendingSteer.clearPriorTurnPendingEcho();
+        }
+      case AcpToolCallUpdate():
+        pendingSteer.clearPriorTurnPendingEcho();
+      default:
+        break;
+    }
+  }
+
   void _onLiveRootStateUpdate(AcpStateUpdate update) {
     _liveRootExecutionState = update.state;
     final pending = _pendingV2Turn;
@@ -6970,6 +7166,7 @@ class _SessionController {
     final matchesSteer =
         pendingSteer != null &&
         !pendingSteer.completer.isCompleted &&
+        !pendingSteer.consumedByPriorTurn &&
         identical(pendingSteer.attachment, attachment);
 
     if (update.state == AcpSessionExecutionState.running ||
@@ -8200,15 +8397,21 @@ class _SessionController {
     final messageId = queued.localMessageId;
     final active = _activePrompt;
     final activeV2Turn = _pendingV2Turn;
+    _applyReceivedSessionUpdates();
     final steerTurn = _PendingV2Turn(
       attachment: steerAttachment,
       // When an owned Turn 1 is active, _pendingV2Turn absorbs Turn 1's idle.
       // For a detached turn (no _pendingV2Turn), the first idle may belong to
       // that detached turn rather than a newly started Turn 2.
       wasForegroundActiveAtDispatch: activeV2Turn == null,
+      priorV2Turn: activeV2Turn,
+      priorLocalMessageId: active?.localMessageId,
+      steerLocalMessageId: messageId,
+      steerContent: queued.content,
+      ignoredPriorSameContentEchoes:
+          _timelineBuilder.hasPendingLocalEchoMatching(queued.content) ? 1 : 0,
     );
     _pendingV2SteerTurn = steerTurn;
-    _applyReceivedSessionUpdates();
     _timelineBuilder.expectSteerEcho(messageId, queued.content);
     _update((s) => s.copyWith(steeringMessageId: messageId));
     var sent = false;
@@ -8225,15 +8428,18 @@ class _SessionController {
           sent = true;
           steerTurn.sent = true;
         },
+        onResponseReceived: (result) {
+          if (result.isAsyncAck && _isPriorTurnActiveForSteer(steerTurn)) {
+            steerTurn.consumedByPriorTurn = true;
+          }
+        },
       );
       remoteMessageId = ackOrResult.messageId;
       outcome = AcpSteeringOutcome.injected;
-      final turn1StillActive =
-          (activeV2Turn != null &&
-              identical(_pendingV2Turn, activeV2Turn) &&
-              !activeV2Turn.completer.isCompleted) ||
-          (activeV2Turn == null && _detachedTurnInFlight);
-      if (turn1StillActive) {
+      final turn1ConsumedSteer =
+          steerTurn.consumedByPriorTurn ||
+          _isPriorTurnActiveForSteer(steerTurn);
+      if (turn1ConsumedSteer) {
         if (active != null) {
           queued.completer.complete(
             active.completer.future.onError<AcpRemoteException>(

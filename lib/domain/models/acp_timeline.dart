@@ -1425,6 +1425,10 @@ class AcpTimelineBuilder {
   // Several local prompts may share the chunks received so far. Their
   // speculative positions share the original content until one wins.
   final _ambiguousEchoes = <String, _PromptEcho>{};
+  // Remote user_message IDs already bound to local prompts when their first
+  // echo arrived (including before the prompt ACK correlates them).
+  final _echoedRemoteUserMessageIds = <String, String>{};
+  static const _kMaxEchoedRemoteUserMessageIds = 512;
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
   final _cursors = AcpSessionCursorTracker();
@@ -1511,6 +1515,42 @@ class AcpTimelineBuilder {
   void expectSteerEcho(String messageId, List<AcpContentBlock> content) =>
       _rememberPromptEcho(messageId, content);
 
+  /// Whether the active local prompt still awaits a live echo with [content].
+  bool hasPendingLocalEchoMatching(List<AcpContentBlock> content) {
+    final pendingId = _pendingLocalUserMessageId;
+    if (pendingId == null) return false;
+    final echo = _promptEchoes[pendingId];
+    if (echo == null || echo.blocks.length != content.length) return false;
+    const equality = DeepCollectionEquality();
+    for (var i = 0; i < content.length; i++) {
+      if (!equality.equals(echo.blocks[i].toJson(), content[i].toJson())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _rememberEchoedRemoteUserMessageId(
+    String remoteMessageId,
+    String localMessageId,
+  ) {
+    if (remoteMessageId.isEmpty || remoteMessageId == localMessageId) return;
+    _echoedRemoteUserMessageIds.remove(remoteMessageId);
+    while (_echoedRemoteUserMessageIds.length >=
+        _kMaxEchoedRemoteUserMessageIds) {
+      _echoedRemoteUserMessageIds.remove(
+        _echoedRemoteUserMessageIds.keys.first,
+      );
+    }
+    _echoedRemoteUserMessageIds[remoteMessageId] = localMessageId;
+  }
+
+  void _forgetEchoedRemoteUserMessageIds(String localMessageId) {
+    _echoedRemoteUserMessageIds.removeWhere(
+      (_, mappedLocalId) => mappedLocalId == localMessageId,
+    );
+  }
+
   void _rememberPromptEcho(String messageId, List<AcpContentBlock> content) {
     final echo = _PromptEcho(content);
     var bytes = _promptEchoes.values.fold(
@@ -1576,6 +1616,7 @@ class AcpTimelineBuilder {
     if (index < 0) return null;
     final entry = _entries.removeAt(index) as AcpMessageEntry;
     _totalBytes -= approximateTimelineEntryBytes(entry);
+    _forgetEchoedRemoteUserMessageIds(messageId);
     _rebuildIndexes();
     final restored = AcpMessageEntry(
       role: entry.role,
@@ -1647,6 +1688,7 @@ class AcpTimelineBuilder {
       _rebuildIndexes();
     }
     forgetSteerEcho(messageId);
+    _forgetEchoedRemoteUserMessageIds(messageId);
     if (_pendingLocalUserMessageId == messageId) {
       _clearPendingUserEcho();
     }
@@ -2208,7 +2250,6 @@ class AcpTimelineBuilder {
   }) {
     final role = _roleFor(update.kind);
     if (role == null || update.messageId.isEmpty) return;
-    final messageId = update.messageId;
     final parentToolCallId = child == null
         ? acpMetaParentToolCallId(update.meta)
         : acpChildGroup(child);
@@ -2216,12 +2257,20 @@ class AcpTimelineBuilder {
     if (!isSubagentTurn && role != AcpMessageRole.user) {
       _clearPendingUserEcho();
     }
-    if (!isSubagentTurn &&
+    final correlatedMessageId = (!isSubagentTurn && role == AcpMessageRole.user)
+        ? _echoedRemoteUserMessageIds[update.messageId]
+        : null;
+    if (correlatedMessageId == null &&
+        !isSubagentTurn &&
         role == AcpMessageRole.user &&
         update.hasContent &&
-        _consumePromptEchoUpsert(update.content)) {
+        _consumePromptEchoUpsert(
+          update.content,
+          remoteMessageId: update.messageId,
+        )) {
       return;
     }
+    final messageId = correlatedMessageId ?? update.messageId;
 
     for (var i = _entries.length - 1; i >= 0; i--) {
       final entry = _entries[i];
@@ -2272,7 +2321,10 @@ class AcpTimelineBuilder {
     );
   }
 
-  bool _consumePromptEchoUpsert(List<AcpContentBlock> incoming) {
+  bool _consumePromptEchoUpsert(
+    List<AcpContentBlock> incoming, {
+    required String remoteMessageId,
+  }) {
     if (_promptEchoes.isEmpty) return false;
     const equality = DeepCollectionEquality();
     for (final MapEntry(:key, :value) in _promptEchoes.entries) {
@@ -2291,6 +2343,7 @@ class AcpTimelineBuilder {
         _clearPendingUserEcho();
       }
       _promoteQueuedPromptIfPresent(key);
+      _rememberEchoedRemoteUserMessageId(remoteMessageId, key);
       return true;
     }
     return false;
@@ -2913,7 +2966,10 @@ class AcpTimelineBuilder {
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
       if (dropped is AcpMessageEntry) {
-        if (dropped.messageId case final id?) forgetSteerEcho(id);
+        if (dropped.messageId case final id?) {
+          forgetSteerEcho(id);
+          _forgetEchoedRemoteUserMessageIds(id);
+        }
       } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
         _markChildEvicted(dropped.id);
       }
