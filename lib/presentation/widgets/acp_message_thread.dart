@@ -570,6 +570,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         root.body != null &&
         _expandedActivities.add(root.id)) {
       _refreshTranscriptDisclosure();
+    } else if (root is AcpUserPromptEntry) {
+      var expanded = false;
+      for (final key in acpUserPromptExpansionKeysForChildKey(
+        root,
+        focus.childKey,
+      )) {
+        if (_expandedActivities.add(key)) expanded = true;
+      }
+      if (expanded) _refreshTranscriptDisclosure();
     }
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
@@ -865,7 +874,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       final existing = _earlierChildren[i];
       if (existing.keyValue != expected.keyValue ||
           !identical(existing.entry, expected.entry) ||
-          existing.markdown != expected.markdown) {
+          existing.markdown != expected.markdown ||
+          existing.userPartCount != expected.userPartCount) {
         return false;
       }
     }
@@ -913,12 +923,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       splitBeforeEntryIndex: _splitBeforeEntryIndex,
       expandedActivities: _expandedActivities,
     );
+    final anchorEntryIndex = anchor == null
+        ? runStart
+        : widget.entries.indexWhere((entry) => entry.id == anchor.entryId);
     final splitAt = anchor == null
         ? 0
         : _resolveAnchorSplit(
             tailChildren,
             childKey: anchor.childKey,
-            entryIndex: runStart,
+            entryIndex: anchorEntryIndex >= 0 ? anchorEntryIndex : runStart,
           );
     _forwardChildren = tailChildren.sublist(splitAt);
     _resetEarlierHistory(
@@ -940,6 +953,56 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _refreshTranscriptDisclosure();
     });
     _scheduleStickyUpdate();
+  }
+
+  Set<int> _expandedUserPromptPartIndices(AcpUserPromptEntry entry) {
+    Set<int>? indices;
+    for (var i = 0; i < entry.parts.length; i++) {
+      if (_expandedActivities.contains(
+        acpUserPromptPartExpansionKey(entry.id, i),
+      )) {
+        (indices ??= <int>{}).add(i);
+      }
+    }
+    return indices ?? const <int>{};
+  }
+
+  void _toggleUserPromptPart(
+    AcpUserPromptEntry entry,
+    int entryIndex,
+    int partIndex, {
+    bool scrollToEntryOnCollapse = false,
+  }) {
+    final key = acpUserPromptPartExpansionKey(entry.id, partIndex);
+    _userOwnsScrollPosition = true;
+    widget.onStickyPromptTap?.call();
+    var collapsed = false;
+    setState(() {
+      if (_expandedActivities.remove(key)) {
+        collapsed = true;
+      } else {
+        _expandedActivities.add(key);
+      }
+      _refreshTranscriptDisclosure();
+    });
+    _scheduleStickyUpdate();
+    if (collapsed && scrollToEntryOnCollapse) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            entryIndex < 0 ||
+            entryIndex >= widget.entries.length ||
+            widget.entries[entryIndex].id != entry.id) {
+          return;
+        }
+        unawaited(
+          _scrollEntryIntoView(
+            entryIndex,
+            childKey: entry.id,
+            topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
+          ),
+        );
+      });
+    }
   }
 
   void _updateQueueMarkers() {
@@ -2032,6 +2095,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   Widget _buildEntry(
     BuildContext context,
     AcpTimelineEntry entry, {
+    required int entryIndex,
     Widget? usageTrailing,
     ({Widget toggle, Widget? icons})? corner,
   }) {
@@ -2053,7 +2117,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onTapImage: widget.onTapImage,
           onOpenResource: widget.onOpenResource,
           onCopyResource: widget.onCopyResource,
+          onCopyText: widget.entryActions?.onCopy,
           onTapPath: acpPathTapHandler(widget.onTapLink),
+          expandedPartIndices: _expandedUserPromptPartIndices(entry),
+          onTogglePartExpanded:
+              (partIndex, {bool scrollToEntryOnCollapse = false}) =>
+                  _toggleUserPromptPart(
+                    entry,
+                    entryIndex,
+                    partIndex,
+                    scrollToEntryOnCollapse: scrollToEntryOnCollapse,
+                  ),
           trailing: corner?.toggle,
           trailingActions: corner?.icons,
         );
@@ -2203,10 +2277,25 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         parts: threadChild.userParts,
         segmentIndex: threadChild.userPartIndex,
         segmentCount: threadChild.userPartCount,
+        partSourceIndex: threadChild.userPartSourceIndex,
+        textChunkIndex: threadChild.userTextChunkIndex,
+        textChunkCount: threadChild.userTextChunkCount,
+        continuesPreviousText: threadChild.userContinuesPreviousText,
+        continuesIntoNextText: threadChild.userContinuesIntoNextText,
+        expandedPartIndices: _expandedUserPromptPartIndices(entry),
+        onTogglePartExpanded:
+            (partIndex, {bool scrollToEntryOnCollapse = false}) =>
+                _toggleUserPromptPart(
+                  entry,
+                  threadChild.entryIndex,
+                  partIndex,
+                  scrollToEntryOnCollapse: scrollToEntryOnCollapse,
+                ),
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
         onOpenResource: widget.onOpenResource,
         onCopyResource: widget.onCopyResource,
+        onCopyText: widget.entryActions?.onCopy,
         onTapPath: acpPathTapHandler(widget.onTapLink),
         trailing: corner?.toggle,
         trailingActions: corner?.icons,
@@ -2239,6 +2328,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       content = _buildEntry(
         context,
         entry,
+        entryIndex: threadChild.entryIndex,
         usageTrailing:
             threadChild.entryIndex == _firstQueuedEntryIndex - 1 &&
                 _historyBeforeQueueEndsWithUsage

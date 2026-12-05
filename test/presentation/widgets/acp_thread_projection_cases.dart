@@ -460,5 +460,84 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
         expect(expanded.last.isLastChildOfEntry(const {'compact'}), isTrue);
       },
     );
+
+    test('large user text stays one compact child until expanded into seamless chunks', () {
+      final largePaste = List.generate(
+        200,
+        (index) => '2026-12-05T18:55:$index DEBUG acp.transport payload',
+      ).join('\n');
+      final entries = <AcpTimelineEntry>[
+        const AcpAssistantMessageEntry(id: 'before', markdown: 'earlier'),
+        AcpUserPromptEntry(
+          id: 'prompt-paste',
+          parts: [
+            const AcpTextPart('Look at these logs:'),
+            AcpTextPart(largePaste),
+          ],
+        ),
+        const AcpAssistantMessageEntry(id: 'after', markdown: 'investigating'),
+      ];
+
+      final collapsed = buildAcpThreadChildren(
+        entries,
+        startEntryIndex: 1,
+        endEntryIndex: 2,
+      );
+      expect(collapsed, hasLength(1));
+      expect(collapsed.single.keyValue, 'prompt-paste');
+      expect(
+        estimateAcpThreadChildCount(
+          entries,
+          startEntryIndex: 1,
+          endEntryIndex: 2,
+        ),
+        1,
+      );
+
+      final window = projectAcpThreadWindow(entries);
+      expect(window.startEntryIndex, 0);
+      expect(window.initialVisibleChildren, 3);
+
+      final partKey = acpUserPromptPartExpansionKey('prompt-paste', 1);
+      final expanded = buildAcpThreadChildren(
+        entries,
+        startEntryIndex: 1,
+        endEntryIndex: 2,
+        expandedActivities: {partKey},
+      );
+      expect(expanded.length, greaterThan(3));
+      expect(expanded.first.keyValue, 'prompt-paste');
+      expect(expanded.first.userContinuesPreviousText, isFalse);
+      expect(expanded.first.userContinuesIntoNextText, isFalse);
+
+      expect(expanded[1].keyValue, 'prompt-paste-user-p1');
+      expect(expanded[1].userContinuesPreviousText, isFalse);
+      expect(expanded[1].userContinuesIntoNextText, isTrue);
+
+      expect(expanded[2].keyValue, 'prompt-paste-user-p1-1');
+      expect(expanded[2].userContinuesPreviousText, isTrue);
+
+      expect(expanded.last.userContinuesPreviousText, isTrue);
+      expect(expanded.last.userContinuesIntoNextText, isFalse);
+
+      // Search (expandedActivities: null) produces identical child keys.
+      final searchable = buildAcpThreadChildren(
+        entries,
+        startEntryIndex: 1,
+        endEntryIndex: 2,
+        expandedActivities: null,
+      );
+      expect(
+        searchable.map((child) => child.keyValue),
+        expanded.map((child) => child.keyValue),
+      );
+      expect(
+        acpUserPromptExpansionKeysForChildKey(
+          entries[1] as AcpUserPromptEntry,
+          expanded.last.keyValue,
+        ),
+        [partKey],
+      );
+    });
   });
 }

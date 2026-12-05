@@ -9,7 +9,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/services/acp_audio_clip_cache.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/models/acp_transcript_search.dart';
 import 'package:monkeyssh/presentation/widgets/acp_audio_player.dart';
+import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
@@ -2272,7 +2274,226 @@ void main() {
       find.byKey(ValueKey('long-user-prompt-user-part-${chunks.length - 1}')),
       findsNothing,
     );
+
+    // Expanding still virtualizes across chunks instead of mounting all 9000
+    // lines at once.
+    await tester.tap(
+      find.byKey(const ValueKey('acp-user-text-toggle-long-user-prompt-0')),
+    );
+    await tester.pump();
+    expect(find.byKey(const ValueKey('long-user-prompt')), findsOneWidget);
+    expect(
+      find.byKey(ValueKey('long-user-prompt-user-part-${chunks.length - 1}')),
+      findsNothing,
+    );
   });
+
+  testWidgets(
+    'collapses large pasted user text with full copy and expands without seams',
+    (tester) async {
+      final largePaste = List.generate(
+        60,
+        (index) =>
+            '2026-12-05T18:55:${index.toString().padLeft(2, '0')}Z DEBUG '
+            'acp.transport payload_line_$index details=enabled',
+      ).join('\n');
+      final chunks = splitAcpTextForVirtualization(largePaste);
+      expect(chunks.length, greaterThanOrEqualTo(3));
+
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      String? copiedText;
+      String? copiedLabel;
+
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            width: 360,
+            height: 600,
+            child: AcpMessageThread(
+              controller: controller,
+              entryActions: AcpEntryActions(
+                onCopy: (text, label) {
+                  copiedText = text;
+                  copiedLabel = label;
+                },
+              ),
+              entries: [
+                AcpUserPromptEntry(
+                  id: 'paste-prompt',
+                  parts: [
+                    const AcpTextPart('Why did Android back break?'),
+                    AcpTextPart(largePaste),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Typed text stays inline; the large pasted part starts collapsed.
+      expect(find.text('Why did Android back break?'), findsOneWidget);
+      expect(find.textContaining('60 lines ·'), findsOneWidget);
+      expect(find.textContaining('payload_line_59'), findsNothing);
+
+      // Copy button copies the full pasted payload without expanding.
+      await tester.tap(
+        find.byKey(const ValueKey('acp-user-text-copy-paste-prompt-1')),
+      );
+      await tester.pump();
+      expect(copiedText, largePaste);
+      expect(copiedLabel, 'Text');
+      expect(find.textContaining('payload_line_59'), findsNothing);
+
+      // Tapping the collapsed block expands it into seamless virtual segments.
+      await tester.tap(
+        find.byKey(const ValueKey('acp-user-text-toggle-paste-prompt-1')),
+      );
+      await tester.pump();
+
+      AcpUserPromptBubbleShape shapeOf(Key childKey) {
+        final box = tester.widget<DecoratedBox>(
+          find
+              .descendant(
+                of: find.byKey(childKey),
+                matching: find.byWidgetPredicate(
+                  (widget) =>
+                      widget is DecoratedBox &&
+                      widget.decoration is ShapeDecoration &&
+                      (widget.decoration as ShapeDecoration).shape
+                          is AcpUserPromptBubbleShape,
+                ),
+              )
+              .first,
+        );
+        return (box.decoration as ShapeDecoration).shape
+            as AcpUserPromptBubbleShape;
+      }
+
+      final firstShape = shapeOf(const ValueKey('paste-prompt'));
+      final chunk0Shape = shapeOf(const ValueKey('paste-prompt-user-p1'));
+      expect(firstShape.paintTop, isTrue);
+      expect(firstShape.paintBottom, isFalse);
+      expect(chunk0Shape.paintTop, isFalse);
+      expect(chunk0Shape.paintBottom, isFalse);
+
+      final chunk0Selectable = tester.widget<SelectableText>(
+        find
+            .descendant(
+              of: find.byKey(const ValueKey('paste-prompt-user-p1')),
+              matching: find.byType(SelectableText),
+            )
+            .first,
+      );
+      expect(chunk0Selectable.data ?? '', isNot(endsWith('\n')));
+
+      // Position the viewport right over the boundary between chunk 0 and
+      // chunk 1 so both chunks are visible simultaneously.
+      final initialChunk0Rect = tester.getRect(
+        find.byKey(const ValueKey('paste-prompt-user-p1')),
+      );
+      controller.jumpTo(initialChunk0Rect.bottom - 300);
+      await tester.pump();
+
+      final chunk1Shape = shapeOf(const ValueKey('paste-prompt-user-p1-1'));
+      expect(chunk1Shape.paintTop, isFalse);
+      expect(chunk1Shape.paintBottom, isFalse);
+
+      // Consecutive text chunks sit flush with no extra vertical gap.
+      final chunk0Rect = tester.getRect(
+        find.byKey(const ValueKey('paste-prompt-user-p1')),
+      );
+      final chunk1Rect = tester.getRect(
+        find.byKey(const ValueKey('paste-prompt-user-p1-1')),
+      );
+      expect(chunk1Rect.top, closeTo(chunk0Rect.bottom, 0.01));
+
+      // Scroll to the bottom of the expanded paste and verify the closing
+      // border and footer collapse action.
+      final footerFinder = find.byKey(
+        const ValueKey('acp-user-text-collapse-footer-paste-prompt-1'),
+      );
+      await tester.scrollUntilVisible(
+        footerFinder,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
+
+      expect(find.textContaining('payload_line_59'), findsOneWidget);
+      final lastKey = ValueKey('paste-prompt-user-p1-${chunks.length - 1}');
+      final lastShape = shapeOf(lastKey);
+      expect(lastShape.paintTop, isFalse);
+      expect(lastShape.paintBottom, isTrue);
+
+      // Bottom footer collapses the expanded paste and brings the prompt back.
+      await tester.tap(footerFinder);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('payload_line_59'), findsNothing);
+      expect(find.byKey(const ValueKey('paste-prompt-user-p1')), findsNothing);
+      expect(find.text('Why did Android back break?'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'search focus expands a collapsed large user prompt to reveal its match',
+    (tester) async {
+      final largePaste = [
+        for (var i = 0; i < 120; i++)
+          '2026-12-05T18:55:$i DEBUG acp.transport routine_log_line_$i',
+        '2026-12-05T18:59:59Z ERROR unique_pasted_needle_99',
+      ].join('\n');
+      final entries = <AcpTimelineEntry>[
+        AcpUserPromptEntry(
+          id: 'search-paste',
+          parts: [
+            const AcpTextPart('Check this trace'),
+            AcpTextPart(largePaste),
+          ],
+        ),
+      ];
+      final match = searchAcpTranscript(
+        entries,
+        'unique_pasted_needle_99',
+      ).matches.single;
+
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            width: 340,
+            height: 300,
+            child: AcpMessageThread(entries: entries),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('unique_pasted_needle_99'), findsNothing);
+
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            width: 340,
+            height: 300,
+            child: AcpMessageThread(
+              entries: entries,
+              searchFocus: AcpThreadSearchFocus(
+                entryIndex: match.entryIndex,
+                childKey: match.childKey,
+                entryId: match.entryId,
+                serial: 1,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(ValueKey(match.childKey)), findsOneWidget);
+      expect(find.textContaining('unique_pasted_needle_99'), findsOneWidget);
+    },
+  );
 
   testWidgets('reveals fading chevrons that jump between user messages', (
     tester,

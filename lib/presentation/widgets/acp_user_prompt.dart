@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -6,16 +10,222 @@ import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_chat_typography.dart';
 import 'acp_inline_image.dart';
+import 'acp_markdown_virtualization.dart';
 import 'acp_path_text.dart';
 import 'acp_resource_chip.dart';
 import 'acp_trailing_corner.dart';
 
+final Expando<_LargeUserTextMeta> _largeUserTextMetaCache =
+    Expando<_LargeUserTextMeta>('ACP large user text metadata');
+
+final class _LargeUserTextMeta {
+  const _LargeUserTextMeta({
+    required this.lineCount,
+    required this.byteLength,
+    required this.preview,
+  });
+
+  final int lineCount;
+  final int byteLength;
+  final String preview;
+
+  String get metaLabel {
+    final lines = lineCount == 1 ? '1 line' : '$lineCount lines';
+    return '$lines · ${formatResourceSize(byteLength)}';
+  }
+}
+
+_LargeUserTextMeta _resolveLargeUserTextMeta(AcpTextPart part) =>
+    _largeUserTextMetaCache[part] ??= _LargeUserTextMeta(
+      lineCount: acpUserTextLineCount(part.text),
+      byteLength: acpTextUtf8ByteLength(part.text),
+      preview: acpUserTextPreview(part.text),
+    );
+
+String _displaySegmentText(
+  String text, {
+  required bool stripSingleTrailingNewline,
+}) {
+  if (!stripSingleTrailingNewline) return text;
+  if (text.endsWith('\r\n')) return text.substring(0, text.length - 2);
+  if (text.endsWith('\n')) return text.substring(0, text.length - 1);
+  return text;
+}
+
+/// Border shape for one virtual segment of a user prompt bubble.
+///
+/// Omits the horizontal stroke on touching segment edges while keeping rounded
+/// corners on the outer top and bottom segments, so a multi-segment prompt
+/// renders as one continuous card without internal seams.
+@immutable
+class AcpUserPromptBubbleShape extends ShapeBorder {
+  /// Creates a segmented user-prompt bubble shape.
+  const AcpUserPromptBubbleShape({
+    required this.radius,
+    required this.side,
+    required this.paintTop,
+    required this.paintBottom,
+  });
+
+  /// Corner radius applied to the outer top and/or bottom edges.
+  final Radius radius;
+
+  /// Stroke style for the outer border.
+  final BorderSide side;
+
+  /// Whether this segment owns the bubble's top edge and top corners.
+  final bool paintTop;
+
+  /// Whether this segment owns the bubble's bottom edge and bottom corners.
+  final bool paintBottom;
+
+  @override
+  EdgeInsetsGeometry get dimensions => EdgeInsets.fromLTRB(
+    side.width,
+    paintTop ? side.width : 0,
+    side.width,
+    paintBottom ? side.width : 0,
+  );
+
+  @override
+  ShapeBorder scale(double t) => AcpUserPromptBubbleShape(
+    radius: radius * t,
+    side: side.scale(t),
+    paintTop: paintTop,
+    paintBottom: paintBottom,
+  );
+
+  @override
+  Path getInnerPath(Rect rect, {TextDirection? textDirection}) {
+    final width = side.width;
+    final inner = Rect.fromLTRB(
+      rect.left + width,
+      paintTop ? rect.top + width : rect.top,
+      rect.right - width,
+      paintBottom ? rect.bottom - width : rect.bottom,
+    );
+    final innerRadius = Radius.elliptical(
+      math.max(0, radius.x - width),
+      math.max(0, radius.y - width),
+    );
+    return Path()..addRRect(
+      RRect.fromRectAndCorners(
+        inner,
+        topLeft: paintTop ? innerRadius : Radius.zero,
+        topRight: paintTop ? innerRadius : Radius.zero,
+        bottomLeft: paintBottom ? innerRadius : Radius.zero,
+        bottomRight: paintBottom ? innerRadius : Radius.zero,
+      ),
+    );
+  }
+
+  @override
+  Path getOuterPath(Rect rect, {TextDirection? textDirection}) =>
+      Path()..addRRect(
+        RRect.fromRectAndCorners(
+          rect,
+          topLeft: paintTop ? radius : Radius.zero,
+          topRight: paintTop ? radius : Radius.zero,
+          bottomLeft: paintBottom ? radius : Radius.zero,
+          bottomRight: paintBottom ? radius : Radius.zero,
+        ),
+      );
+
+  @override
+  void paint(Canvas canvas, Rect rect, {TextDirection? textDirection}) {
+    if (side.style == BorderStyle.none ||
+        side.width <= 0 ||
+        rect.width <= side.width ||
+        rect.height <= 0) {
+      return;
+    }
+    final paint = side.toPaint();
+    final half = side.width / 2;
+    if (paintTop && paintBottom) {
+      if (rect.height <= side.width) return;
+      final strokeRadius = Radius.elliptical(
+        math.max(0, radius.x - half),
+        math.max(0, radius.y - half),
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect.deflate(half), strokeRadius),
+        paint,
+      );
+      return;
+    }
+    final left = rect.left + half;
+    final right = rect.right - half;
+    if (left >= right) return;
+    if (!paintTop && !paintBottom) {
+      canvas
+        ..drawLine(Offset(left, rect.top), Offset(left, rect.bottom), paint)
+        ..drawLine(Offset(right, rect.top), Offset(right, rect.bottom), paint);
+      return;
+    }
+    final maxRx = (right - left) / 2;
+    if (paintTop) {
+      final top = rect.top + half;
+      final bottom = rect.bottom;
+      final rx = math.min(math.max<double>(0, radius.x - half), maxRx);
+      final ry = math.min(
+        math.max<double>(0, radius.y - half),
+        math.max<double>(0, bottom - top),
+      );
+      final path = Path()
+        ..moveTo(left, bottom)
+        ..lineTo(left, top + ry)
+        ..arcToPoint(Offset(left + rx, top), radius: Radius.elliptical(rx, ry))
+        ..lineTo(right - rx, top)
+        ..arcToPoint(Offset(right, top + ry), radius: Radius.elliptical(rx, ry))
+        ..lineTo(right, bottom);
+      canvas.drawPath(path, paint);
+      return;
+    }
+    final top = rect.top;
+    final bottom = rect.bottom - half;
+    final rx = math.min(math.max<double>(0, radius.x - half), maxRx);
+    final ry = math.min(
+      math.max<double>(0, radius.y - half),
+      math.max<double>(0, bottom - top),
+    );
+    final path = Path()
+      ..moveTo(left, top)
+      ..lineTo(left, bottom - ry)
+      ..arcToPoint(
+        Offset(left + rx, bottom),
+        radius: Radius.elliptical(rx, ry),
+        clockwise: false,
+      )
+      ..lineTo(right - rx, bottom)
+      ..arcToPoint(
+        Offset(right, bottom - ry),
+        radius: Radius.elliptical(rx, ry),
+        clockwise: false,
+      )
+      ..lineTo(right, top);
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpUserPromptBubbleShape &&
+          radius == other.radius &&
+          side == other.side &&
+          paintTop == other.paintTop &&
+          paintBottom == other.paintBottom;
+
+  @override
+  int get hashCode => Object.hash(radius, side, paintTop, paintBottom);
+}
+
 /// Renders a user prompt, preserving the order of its content parts.
 ///
-/// Text parts render as selectable text, image parts render inline via
-/// [AcpInlineImage], audio parts render as an [AcpAudioPlayer], and
-/// file/resource parts render as [AcpResourceChip]s — the prompt is never
-/// flattened to a single string.
+/// Text parts render as selectable text (collapsing large pasted/long text
+/// parts behind an expandable preview when [onTogglePartExpanded] is
+/// supplied), image parts render inline via [AcpInlineImage], audio parts
+/// render as an [AcpAudioPlayer], and file/resource parts render as
+/// [AcpResourceChip]s — the prompt is never flattened to a single string.
 class AcpUserPromptView extends StatelessWidget {
   /// Creates a user prompt view.
   const AcpUserPromptView({
@@ -25,6 +235,7 @@ class AcpUserPromptView extends StatelessWidget {
     this.onTapImage,
     this.onOpenResource,
     this.onCopyResource,
+    this.onCopyText,
     this.onTapPath,
     this.onSteer,
     this.steerEnabled = true,
@@ -35,6 +246,13 @@ class AcpUserPromptView extends StatelessWidget {
     this.parts,
     this.segmentIndex,
     this.segmentCount,
+    this.partSourceIndex,
+    this.textChunkIndex,
+    this.textChunkCount,
+    this.continuesPreviousText = false,
+    this.continuesIntoNextText = false,
+    this.expandedPartIndices = const <int>{},
+    this.onTogglePartExpanded,
     this.trailing,
     this.trailingActions,
   });
@@ -53,6 +271,9 @@ class AcpUserPromptView extends StatelessWidget {
 
   /// Called when a resource part is copied.
   final ValueChanged<AcpResourceRef>? onCopyResource;
+
+  /// Copies full text from a collapsible block and announces [label].
+  final void Function(String text, String label)? onCopyText;
 
   /// Opens detected remote paths in literal prompt text.
   final ValueChanged<String>? onTapPath;
@@ -87,6 +308,28 @@ class AcpUserPromptView extends StatelessWidget {
   /// Total virtual segment count, when this prompt is split.
   final int? segmentCount;
 
+  /// Index in [entry.parts] that this virtual segment came from, when split.
+  final int? partSourceIndex;
+
+  /// Zero-based chunk index within a split expanded text part.
+  final int? textChunkIndex;
+
+  /// Total chunk count within a split expanded text part.
+  final int? textChunkCount;
+
+  /// Whether this segment directly continues the preceding text chunk.
+  final bool continuesPreviousText;
+
+  /// Whether the following segment directly continues this text chunk.
+  final bool continuesIntoNextText;
+
+  /// Part indices in [entry.parts] whose collapsible large text is expanded.
+  final Set<int> expandedPartIndices;
+
+  /// Toggles expansion of the collapsible text part at `partIndex`.
+  final void Function(int partIndex, {bool scrollToEntryOnCollapse})?
+  onTogglePartExpanded;
+
   /// Shown in the bubble's bottom-trailing corner, on its last line when
   /// there is room: the prompt's time, which opens its actions.
   final Widget? trailing;
@@ -104,19 +347,118 @@ class AcpUserPromptView extends StatelessWidget {
   /// Padding between the Steer button's label and the edge of its target.
   static const double _steerLabelInset = 10;
 
-  Widget _buildPart(BuildContext context, AcpPromptPart part) {
-    switch (part) {
-      case AcpTextPart(:final text):
-        final theme = Theme.of(context);
-        return AcpPathText(
-          text: text,
-          onTapPath: onTapPath,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: theme.colorScheme.onSurface,
-            fontSize: 15,
-            height: 1.5,
+  void _copyFullText(String text) {
+    final handler = onCopyText;
+    if (handler != null) {
+      handler(text, 'Text');
+      return;
+    }
+    unawaited(Clipboard.setData(ClipboardData(text: text)));
+  }
+
+  Widget _buildTextPart(
+    BuildContext context,
+    AcpTextPart part, {
+    required int sourceIndex,
+  }) {
+    final theme = Theme.of(context);
+    final textStyle = theme.textTheme.bodyMedium?.copyWith(
+      color: theme.colorScheme.onSurface,
+      fontSize: 15,
+      height: 1.5,
+    );
+    final original =
+        sourceIndex >= 0 &&
+            sourceIndex < entry.parts.length &&
+            entry.parts[sourceIndex] is AcpTextPart
+        ? entry.parts[sourceIndex] as AcpTextPart
+        : part;
+    final toggle = onTogglePartExpanded;
+    final collapsible =
+        toggle != null && shouldCollapseAcpUserText(original.text);
+    if (!collapsible) {
+      return AcpPathText(
+        text: _displaySegmentText(
+          part.text,
+          stripSingleTrailingNewline: continuesIntoNextText,
+        ),
+        onTapPath: onTapPath,
+        style: textStyle,
+      );
+    }
+
+    final isExpanded =
+        textChunkCount != null || expandedPartIndices.contains(sourceIndex);
+    final meta = _resolveLargeUserTextMeta(original);
+    if (!isExpanded) {
+      return _CollapsedUserTextBlock(
+        toggleKey: ValueKey('acp-user-text-toggle-${entry.id}-$sourceIndex'),
+        copyKey: ValueKey('acp-user-text-copy-${entry.id}-$sourceIndex'),
+        meta: meta,
+        onExpand: () => toggle(sourceIndex),
+        onCopy: () => _copyFullText(original.text),
+      );
+    }
+
+    final isFirstChunk = textChunkIndex == null || textChunkIndex == 0;
+    final isLastSplitChunk =
+        textChunkIndex != null &&
+        textChunkCount != null &&
+        textChunkCount! > 1 &&
+        textChunkIndex == textChunkCount! - 1;
+    final body = AcpPathText(
+      text: _displaySegmentText(
+        part.text,
+        stripSingleTrailingNewline: continuesIntoNextText,
+      ),
+      onTapPath: onTapPath,
+      style: textStyle,
+    );
+    if (!isFirstChunk && !isLastSplitChunk) {
+      return body;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (isFirstChunk) ...[
+          _ExpandedUserTextHeader(
+            toggleKey: ValueKey(
+              'acp-user-text-toggle-${entry.id}-$sourceIndex',
+            ),
+            copyKey: ValueKey('acp-user-text-copy-${entry.id}-$sourceIndex'),
+            meta: meta,
+            onCollapse: () => toggle(sourceIndex),
+            onCopy: () => _copyFullText(original.text),
           ),
-        );
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ],
+        body,
+        if (isLastSplitChunk) ...[
+          const SizedBox(height: FluttyTheme.spacingSm),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _CollapseFooterButton(
+              key: ValueKey(
+                'acp-user-text-collapse-footer-${entry.id}-$sourceIndex',
+              ),
+              onCollapse: () =>
+                  toggle(sourceIndex, scrollToEntryOnCollapse: true),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildPart(
+    BuildContext context,
+    AcpPromptPart part, {
+    required int sourceIndex,
+  }) {
+    switch (part) {
+      case AcpTextPart():
+        return _buildTextPart(context, part, sourceIndex: sourceIndex);
       case AcpImagePart(:final image):
         return Align(
           alignment: Alignment.centerLeft,
@@ -156,9 +498,16 @@ class AcpUserPromptView extends StatelessWidget {
         ? FluttyTheme.spacingXs
         : isLastSegment
         ? _inset
-        : FluttyTheme.spacingSm;
+        : 0.0;
     const radius = Radius.circular(FluttyTheme.radiusMd);
     final showStatus = entry.queued && isFirstSegment;
+    final topInset = showStatus
+        ? 0.0
+        : isFirstSegment
+        ? _inset
+        : continuesPreviousText
+        ? 0.0
+        : FluttyTheme.spacingSm;
     // Steering keeps the action slot's size, hidden, so the header occupies
     // the same space whether or not it wrapped at a narrow width or large text.
     final hasSteerSlot =
@@ -303,14 +652,15 @@ class AcpUserPromptView extends StatelessWidget {
                 : 'queued'}$segmentDescription'
           : 'Your message$segmentDescription',
       child: DecoratedBox(
-        decoration: BoxDecoration(
+        decoration: ShapeDecoration(
           color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.vertical(
-            top: isFirstSegment ? radius : Radius.zero,
-            bottom: isLastSegment ? radius : Radius.zero,
-          ),
-          border: Border.all(
-            color: editing && entry.queued ? scheme.primary : scheme.outline,
+          shape: AcpUserPromptBubbleShape(
+            radius: radius,
+            side: BorderSide(
+              color: editing && entry.queued ? scheme.primary : scheme.outline,
+            ),
+            paintTop: isFirstSegment,
+            paintBottom: isLastSegment,
           ),
         ),
         child: Column(
@@ -378,11 +728,7 @@ class AcpUserPromptView extends StatelessWidget {
             Padding(
               padding: EdgeInsets.fromLTRB(
                 _inset,
-                showStatus
-                    ? 0
-                    : isFirstSegment
-                    ? _inset
-                    : FluttyTheme.spacingSm,
+                topInset,
                 _inset,
                 bottomInset,
               ),
@@ -397,13 +743,321 @@ class AcpUserPromptView extends StatelessWidget {
                   children: [
                     for (var i = 0; i < visibleParts.length; i++) ...[
                       if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
-                      _buildPart(context, visibleParts[i]),
+                      _buildPart(
+                        context,
+                        visibleParts[i],
+                        sourceIndex: partSourceIndex ?? i,
+                      ),
                     ],
                   ],
                 ),
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CollapsedUserTextBlock extends StatelessWidget {
+  const _CollapsedUserTextBlock({
+    required this.toggleKey,
+    required this.copyKey,
+    required this.meta,
+    required this.onExpand,
+    required this.onCopy,
+  });
+
+  final Key toggleKey;
+  final Key copyKey;
+  final _LargeUserTextMeta meta;
+  final VoidCallback onExpand;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final preview = meta.preview;
+    final borderRadius = BorderRadius.circular(FluttyTheme.radiusSm);
+    return Semantics(
+      container: true,
+      button: true,
+      expanded: false,
+      label: 'Collapsed text, ${meta.metaLabel}',
+      hint: 'Show full text',
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerLow,
+          borderRadius: borderRadius,
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: toggleKey,
+              onTap: onExpand,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(
+                      start: 10,
+                      end: FluttyTheme.spacingXs,
+                    ),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 40),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.notes_rounded,
+                            size: 16,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: FluttyTheme.spacingSm),
+                          Expanded(
+                            child: Text(
+                              meta.metaLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AcpChatTypography.monoStyleOf(context)
+                                  .copyWith(
+                                    fontSize: 12,
+                                    color: scheme.onSurface,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                            ),
+                          ),
+                          Tooltip(
+                            message: 'Copy text',
+                            child: InkWell(
+                              key: copyKey,
+                              onTap: onCopy,
+                              borderRadius: borderRadius,
+                              child: Padding(
+                                padding: const EdgeInsets.all(
+                                  FluttyTheme.spacingSm,
+                                ),
+                                child: Icon(
+                                  Icons.copy_rounded,
+                                  size: 16,
+                                  color: scheme.onSurfaceVariant,
+                                  semanticLabel: 'Copy text',
+                                ),
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: FluttyTheme.spacingXs,
+                            ),
+                            child: Icon(
+                              Icons.expand_more_rounded,
+                              size: 18,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (preview.isNotEmpty) ...[
+                    Divider(
+                      height: 1,
+                      thickness: 1,
+                      color: scheme.outlineVariant,
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                      child: Text(
+                        preview,
+                        maxLines: 4,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          fontSize: 13.5,
+                          height: 1.45,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ExpandedUserTextHeader extends StatelessWidget {
+  const _ExpandedUserTextHeader({
+    required this.toggleKey,
+    required this.copyKey,
+    required this.meta,
+    required this.onCollapse,
+    required this.onCopy,
+  });
+
+  final Key toggleKey;
+  final Key copyKey;
+  final _LargeUserTextMeta meta;
+  final VoidCallback onCollapse;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final borderRadius = BorderRadius.circular(FluttyTheme.radiusSm);
+    return Semantics(
+      container: true,
+      expanded: true,
+      label: 'Expanded text, ${meta.metaLabel}',
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerLow,
+          borderRadius: borderRadius,
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: toggleKey,
+              onTap: onCollapse,
+              child: Padding(
+                padding: const EdgeInsetsDirectional.only(
+                  start: 10,
+                  end: FluttyTheme.spacingXs,
+                ),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 38),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.notes_rounded,
+                        size: 16,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: FluttyTheme.spacingSm),
+                      Expanded(
+                        child: Text(
+                          meta.metaLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: mono.copyWith(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      Tooltip(
+                        message: 'Copy text',
+                        child: InkWell(
+                          key: copyKey,
+                          onTap: onCopy,
+                          borderRadius: borderRadius,
+                          child: Padding(
+                            padding: const EdgeInsets.all(
+                              FluttyTheme.spacingSm,
+                            ),
+                            child: Icon(
+                              Icons.copy_rounded,
+                              size: 16,
+                              color: scheme.onSurfaceVariant,
+                              semanticLabel: 'Copy text',
+                            ),
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: FluttyTheme.spacingXs,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Show less',
+                              style: mono.copyWith(
+                                fontSize: 11.5,
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.expand_less_rounded,
+                              size: 18,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CollapseFooterButton extends StatelessWidget {
+  const _CollapseFooterButton({required this.onCollapse, super.key});
+
+  final VoidCallback onCollapse;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final borderRadius = BorderRadius.circular(FluttyTheme.radiusSm);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: borderRadius,
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: ClipRRect(
+        borderRadius: borderRadius,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            onTap: onCollapse,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.expand_less_rounded,
+                    size: 16,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: FluttyTheme.spacingXs),
+                  Text(
+                    'Show less',
+                    style: AcpChatTypography.monoStyleOf(context).copyWith(
+                      fontSize: 11.5,
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
