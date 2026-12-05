@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/app_metadata.dart';
 import '../../../app/theme.dart';
+import '../../../domain/models/agent_catalog.dart';
 import '../../../domain/services/background_ssh_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
 import '../../widgets/cursor_block.dart';
@@ -55,6 +56,19 @@ class SettingsSearchEntry {
     return tokens.every(haystack.contains);
   }
 }
+
+final List<String> _agentWindowModeKeywords = List<String>.unmodifiable({
+  'native',
+  'chat',
+  for (final descriptor in agentCatalog) ...[
+    descriptor.identity.label.toLowerCase(),
+    if (descriptor.identity.acpLabel case final acpLabel?)
+      acpLabel.toLowerCase(),
+    descriptor.identity.commandName.toLowerCase(),
+    for (final candidate in descriptor.identity.candidateCommandNames)
+      candidate.toLowerCase(),
+  ],
+});
 
 /// Returns all settings entries visible on the current platform/build.
 List<SettingsSearchEntry> buildSettingsSearchIndex({
@@ -195,12 +209,12 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       ),
 
     // Agents
-    const SettingsSearchEntry(
+    SettingsSearchEntry(
       title: 'Agent window mode',
       subtitle: 'Default to native chat, terminal CLI, or ask every time',
       category: SettingsCategory.agents,
       icon: Icons.view_agenda_outlined,
-      keywords: ['native', 'chat', 'claude', 'codex', 'copilot', 'opencode'],
+      keywords: _agentWindowModeKeywords,
     ),
     const SettingsSearchEntry(
       title: 'Agent update indicators',

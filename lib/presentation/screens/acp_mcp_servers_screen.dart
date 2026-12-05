@@ -413,7 +413,8 @@ class _AcpMcpServerEditScreenState
                 const SizedBox(height: FluttyTheme.spacingMd),
                 SegmentedButton<AcpMcpServerTransport>(
                   segments: [
-                    for (final transport in AcpMcpServerTransport.values)
+                    for (final transport
+                        in AcpMcpServerTransport.userConfigurableValues)
                       ButtonSegment<AcpMcpServerTransport>(
                         value: transport,
                         label: Text(transport.label),
@@ -438,6 +439,8 @@ class _AcpMcpServerEditScreenState
                   AcpMcpServerTransport.sse =>
                     'SSE is deprecated by MCP; prefer HTTP when the server '
                         'offers it. Agents that do not support SSE skip it.',
+                  AcpMcpServerTransport.acp =>
+                    'The agent calls this MCP server over the ACP connection.',
                 }, style: muted),
                 const SizedBox(height: FluttyTheme.spacingMd),
                 if (_transport == AcpMcpServerTransport.stdio) ...[

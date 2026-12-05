@@ -232,13 +232,15 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     final session = await _sessionResolver(hostId);
     // Restoring an expired bridge can supply the default command without
     // going through the new-window executable picker.
+    final builtin = acpBuiltinProviderForId(providerId);
     final command =
-        providerId == AcpBuiltinProviderIds.antigravity &&
-            launchArgv.firstOrNull ==
-                acpAntigravityProvider.launchCommand.executable
+        builtin != null &&
+            (builtin.supportCheck?.failClosed ?? false) &&
+            launchArgv.firstOrNull == builtin.launchCommand.executable
         ? [
-            await resolveAntigravityAcpExecutable(
+            await resolveBuiltinAcpExecutable(
               session,
+              builtin,
               monkeyMux: _monkeyMux,
             ),
             ...launchArgv.skip(1),

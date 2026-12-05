@@ -101,6 +101,18 @@ void registerDomainModelsConnectionAttentionTests() {
           ),
           AttentionReason.signIn,
         );
+        expect(
+          acpSessionWaitingReason(
+            fakeAcpSession(
+              status: AcpConnectionStatus.failed,
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.keychainLocked,
+                message: 'Unlock keychain.',
+              ),
+            ),
+          ),
+          AttentionReason.signIn,
+        );
         expect(acpSessionWaitingReason(fakeAcpSession()), isNull);
       });
 

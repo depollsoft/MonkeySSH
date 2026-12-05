@@ -10,7 +10,7 @@ import 'windows_remote_powershell.dart';
 
 /// Deadline for checking remote ACP support.
 const acpSupportCheckTimeout = Duration(seconds: 30);
-final _agySupportedExecutables = Expando<Set<String>>('agy-acp-supported');
+final _acpSupportedExecutables = Expando<Set<String>>('acp-supported');
 
 const _acpExecutableProbeCacheTtl = Duration(seconds: 30);
 final _acpExecutableProbeCaches = Expando<_AcpExecutableProbeCache>(
@@ -18,10 +18,10 @@ final _acpExecutableProbeCaches = Expando<_AcpExecutableProbeCache>(
 );
 
 class _AcpExecutableProbeCache {
-  Map<String, String>? value;
+  AcpExecutableProbeResult? value;
   bool completed = false;
   DateTime? loadedAt;
-  Future<Map<String, String>>? pending;
+  Future<AcpExecutableProbeResult>? pending;
 }
 
 Set<String> _allBuiltinAcpExecutableNames() => <String>{
@@ -40,8 +40,9 @@ Map<String, String> _builtinAcpExecutableOverrideVariables() => {
     ...provider.executableProbe.executableOverrideEnvironmentVariables,
 };
 
-/// Finds installed ACP commands and shares concurrent lookups for this connection.
-Future<Map<String, String>> loadAcpRemoteExecutables(
+/// Finds installed ACP commands and whether any came from an explicit
+/// environment override, sharing concurrent lookups for this connection.
+Future<AcpExecutableProbeResult> loadAcpRemoteExecutableProbeResult(
   SshSession session, {
   MonkeyMuxService? monkeyMux,
 }) async {
@@ -85,7 +86,7 @@ Future<Map<String, String>> loadAcpRemoteExecutables(
         monkeyMux: monkeyMux,
       ).then((result) {
         cache.completed = acpExecutableProbeCompleted(result.stdout);
-        return parseMonkeyMuxAcpExecutableProbeOutput(
+        return parseMonkeyMuxAcpExecutableProbeResult(
           result.stdout,
           requested,
           dependencyNames: {
@@ -106,7 +107,7 @@ Future<Map<String, String>> loadAcpRemoteExecutables(
       fields: {
         'connectionId': session.connectionId,
         'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
-        'matchCount': value.length,
+        'matchCount': value.paths.length,
       },
     );
     return value;
@@ -114,6 +115,15 @@ Future<Map<String, String>> loadAcpRemoteExecutables(
     cache.pending = null;
   }
 }
+
+/// Finds installed ACP commands and shares concurrent lookups for this connection.
+Future<Map<String, String>> loadAcpRemoteExecutables(
+  SshSession session, {
+  MonkeyMuxService? monkeyMux,
+}) async => (await loadAcpRemoteExecutableProbeResult(
+  session,
+  monkeyMux: monkeyMux,
+)).paths;
 
 /// Forgets the cached lookup for [session], so the next one sees a command
 /// installed since.
@@ -188,38 +198,75 @@ Future<({String stdout, String output, int? exitCode})> runAcpSupportCommand(
   }, priority: priority);
 }
 
-// Older agy versions can interpret an unknown subcommand as a prompt. Read
-// the top-level help to check for ACP without starting an interactive turn.
-Future<AcpSupportStatus> _agyAcpSupport(
+String _acpSupportCacheKey(AcpBuiltinProvider provider, String executable) =>
+    '${provider.id}\u0000$executable';
+
+/// Records that [executable] passed [provider]'s ACP support check on
+/// [session], so later launches skip rerunning it.
+void markBuiltinAcpSupportVerified(
   SshSession session,
+  AcpBuiltinProvider provider,
   String executable,
+) {
+  (_acpSupportedExecutables[session] ??= <String>{}).add(
+    _acpSupportCacheKey(provider, executable),
+  );
+}
+
+/// Runs [provider]'s declared [AcpBuiltinProvider.supportCheck] against
+/// [executable].
+///
+/// A passing check is remembered for [session]. Any check that fails to run or
+/// times out reports [AcpSupportStatus.unknown]; callers decide whether to
+/// fail closed based on [AcpSupportCheck.failClosed].
+Future<AcpSupportStatus> checkBuiltinAcpSupport(
+  SshSession session,
+  AcpBuiltinProvider provider,
+  String executable, {
   MonkeyMuxService? monkeyMux,
-) async {
-  final supported = _agySupportedExecutables[session] ??= <String>{};
-  if (supported.contains(executable)) return AcpSupportStatus.supported;
+}) async {
+  final check = provider.supportCheck;
+  if (check == null) return AcpSupportStatus.supported;
+  final cacheKey = _acpSupportCacheKey(provider, executable);
+  final supported = _acpSupportedExecutables[session] ??= <String>{};
+  if (supported.contains(cacheKey)) return AcpSupportStatus.supported;
+  final startedAt = DateTime.now();
   try {
     final result = await runAcpSupportCommand(
       session,
-      buildMonkeyMuxAcpProviderCommand([
+      buildAcpSupportCheckCommand(
+        check,
         executable,
-        '--help',
-      ], isWindows: session.remoteIsWindows),
+        isWindows: session.remoteIsWindows,
+      ),
       acpSupportCheckTimeout,
       monkeyMux: monkeyMux,
     );
-    if (result.exitCode != 0) return AcpSupportStatus.unknown;
-    if (!RegExp(r'^\s*acp[ \t]+', multiLine: true).hasMatch(result.output)) {
-      return AcpSupportStatus.missing;
-    }
-    supported.add(executable);
-    return AcpSupportStatus.supported;
+    final status = parseAcpSupportCheckResult(
+      check,
+      stdout: result.stdout,
+      output: result.output,
+      exitCode: result.exitCode,
+    );
+    if (status == AcpSupportStatus.supported) supported.add(cacheKey);
+    DiagnosticsLogService.instance.info(
+      'acp.launch',
+      'support_check_complete',
+      fields: {
+        'connectionId': session.connectionId,
+        'provider': provider.telemetryCategory,
+        'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
+        'status': status.name,
+      },
+    );
+    return status;
   } on Object catch (error) {
     DiagnosticsLogService.instance.warning(
       'acp.launch',
       'support_check_failed',
       fields: {
         'connectionId': session.connectionId,
-        'provider': acpAntigravityProvider.telemetryCategory,
+        'provider': provider.telemetryCategory,
         'errorType': error.runtimeType,
       },
     );
@@ -227,46 +274,81 @@ Future<AcpSupportStatus> _agyAcpSupport(
   }
 }
 
-/// The host has no verified Antigravity CLI with built-in ACP support.
-final class AntigravityAcpUnavailable implements Exception {
-  /// Records whether a failed SSH probe can be retried.
-  const AntigravityAcpUnavailable({required this.probeFailed});
+/// The host has no verified executable supporting [provider]'s ACP server.
+final class AcpProviderSupportUnavailable implements Exception {
+  /// Creates an unavailability error for [provider].
+  const AcpProviderSupportUnavailable({
+    required this.provider,
+    required this.probeFailed,
+  });
+
+  /// Provider whose support check failed or found no supporting binary.
+  final AcpBuiltinProvider provider;
 
   /// Whether a capability check failed to complete.
   final bool probeFailed;
 
   /// Recovery instructions for the native chat window.
-  String get message => probeFailed
-      ? 'Could not check Antigravity CLI on this host. Try again to start native chat.'
-      : 'Install or update Antigravity CLI on this host to use its built-in ACP server.';
+  String get message {
+    final check = provider.supportCheck;
+    if (check is AcpHelpOutputSupportCheck) {
+      return probeFailed ? check.probeFailedMessage : check.missingMessage;
+    }
+    if (probeFailed) {
+      return 'Could not check this host for ${provider.label}. Try again to '
+          'start native chat.';
+    }
+    return check?.missingMessage ??
+        'Install or update ${provider.label} on this host to use its ACP '
+            'server.';
+  }
 }
 
-/// Finds the first installed Antigravity CLI that advertises the ACP subcommand.
-Future<String> resolveAntigravityAcpExecutable(
-  SshSession session, {
+/// Finds the first installed executable for [provider] that satisfies its
+/// fail-closed [AcpBuiltinProvider.supportCheck] (if any).
+Future<String> resolveBuiltinAcpExecutable(
+  SshSession session,
+  AcpBuiltinProvider provider, {
   MonkeyMuxService? monkeyMux,
+  Map<String, String>? preloadedExecutables,
 }) async {
   final Map<String, String> found;
-  try {
-    found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
-  } on Object {
-    throw const AntigravityAcpUnavailable(probeFailed: true);
+  if (preloadedExecutables != null) {
+    found = preloadedExecutables;
+  } else {
+    try {
+      found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
+    } on Object {
+      throw AcpProviderSupportUnavailable(
+        provider: provider,
+        probeFailed: true,
+      );
+    }
   }
+  final check = provider.supportCheck;
   var probeFailed = false;
   var installed = false;
-  for (final name
-      in acpAntigravityProvider.executableProbe.candidateExecutableNames) {
+  for (final name in provider.executableProbe.candidateExecutableNames) {
     final executable = found[name];
     if (executable == null) continue;
     installed = true;
-    final support = await _agyAcpSupport(session, executable, monkeyMux);
+    if (check == null || !check.failClosed) {
+      return executable;
+    }
+    final support = await checkBuiltinAcpSupport(
+      session,
+      provider,
+      executable,
+      monkeyMux: monkeyMux,
+    );
     if (support == AcpSupportStatus.supported) {
       return executable;
     }
     if (support == AcpSupportStatus.unknown) probeFailed = true;
   }
   // Finding no CLI means nothing when the lookup itself did not finish.
-  throw AntigravityAcpUnavailable(
+  throw AcpProviderSupportUnavailable(
+    provider: provider,
     probeFailed:
         probeFailed ||
         (!installed && !acpRemoteExecutableProbeCompleted(session)),

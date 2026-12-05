@@ -216,7 +216,7 @@ class _CommandToolBody extends StatelessWidget {
       cwd: presentation.cwd,
       stdout: presentation.primaryOutput ?? '',
       stderr: presentation.stderr,
-      running: active,
+      running: active && !presentation.exited,
       truncated: presentation.outputTruncated,
       embedded: true,
       onTapPath: acpPathTapHandler(onTapLink),
@@ -321,7 +321,9 @@ class _EditToolBody extends StatelessWidget {
             embedded: true,
             onTapPath: canOpen ? _openPath : null,
             headerTrailing:
-                presentation.isNewFile && presentation.diffs.length == 1
+                presentation.isNewFile &&
+                    presentation.diffs.length == 1 &&
+                    presentation.diffs.single.changes.isEmpty
                 ? const Padding(
                     padding: EdgeInsets.only(left: 6),
                     child: AcpToolMetaPill(label: 'new'),

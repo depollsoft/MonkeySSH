@@ -16,8 +16,8 @@ import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/key_repository.dart';
 import '../../data/repositories/snippet_repository.dart';
 import '../../domain/commands/duplicate_host_command.dart';
-import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
@@ -49,6 +49,7 @@ import '../providers/connection_attention_provider.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
+import '../widgets/acp_native_badge.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
 import '../widgets/agent_tool_icon.dart';
@@ -3821,10 +3822,27 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getPreferencesForHost(session.hostId);
     if (!mounted) return;
 
+    final tool = info.tool ?? agentDescriptorForLabel(info.toolName)?.tool;
+    String? executable;
+    if (tool != null && tool.needsExecutableProbe) {
+      try {
+        final resolved = await ref
+            .read(tmuxServiceProvider)
+            .resolveAgentToolExecutable(session, tool);
+        if (resolved != tool.commandName) {
+          executable = resolved;
+        }
+      } on Object {
+        // Fall back to the canonical command name if resolution fails.
+      }
+      if (!mounted) return;
+    }
     final discovery = ref.read(agentSessionDiscoveryServiceProvider);
     final command = discovery.buildResumeCommand(
       info,
       startInYoloMode: cliLaunchPreferences.startInYoloMode,
+      windows: session.remoteIsWindows,
+      executable: executable,
     );
     await _serviceForBackend(_badge.muxBackend).createWindow(
       session,
@@ -3852,6 +3870,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final selected = await showAiSessionPickerDialog(
       context: context,
       toolName: provider.toolName,
+      tool: provider.resolvedTool,
       initialMaxSessions: _initialSessionFetchLimit,
       loadSessions: (maxSessions) => ref
           .read(agentSessionDiscoveryServiceProvider)
@@ -3879,6 +3898,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       child: Row(
         children: [
           AgentToolIcon(
+            tool: provider.resolvedTool,
             toolName: provider.toolName,
             size: 14,
             color: provider.hasFailure
@@ -4026,7 +4046,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       theme.colorScheme,
       isActive: false,
     );
-    final agentTool = agentLaunchToolForBuiltinAcpProviderId(key.providerId);
+    final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
 
     return _buildMuxWindowRowShell(
       theme,
@@ -4035,45 +4055,24 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       windowIndex: windowIndex,
       indexBackgroundColor: theme.colorScheme.surfaceContainerHighest,
       indexTextColor: identityColor,
-      icon: AgentToolIcon(
-        key: ValueKey('connection-native-acp-agent-icon-${key.value}'),
-        tool: agentTool,
-        size: 14,
+      icon: AcpNativeBadgeOverlay(
+        size: 16,
         color: identityColor,
+        badgeKey: ValueKey('connection-native-acp-indicator-${key.value}'),
+        child: AgentToolIcon(
+          key: ValueKey('connection-native-acp-agent-icon-${key.value}'),
+          tool: agentTool,
+          size: 14,
+          color: identityColor,
+        ),
       ),
-      titleRow: Row(
-        children: [
-          Container(
-            key: ValueKey('connection-native-acp-indicator-${key.value}'),
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-            decoration: BoxDecoration(
-              color: identityColor.withAlpha(24),
-              border: Border.all(color: identityColor.withAlpha(110)),
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Text(
-              'NATIVE',
-              style: FluttyTheme.monoStyle.copyWith(
-                color: identityColor,
-                fontSize: 7,
-                height: 1,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.3,
-              ),
-            ),
-          ),
-          const SizedBox(width: 5),
-          Expanded(
-            child: Text(
-              entry.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: theme.colorScheme.onSurface,
-              ),
-            ),
-          ),
-        ],
+      titleRow: Text(
+        entry.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.labelSmall?.copyWith(
+          color: theme.colorScheme.onSurface,
+        ),
       ),
       subtitle: '${session.providerLabel} · ${acpCwdSummary(session.cwd)}',
       status: status,
@@ -4179,6 +4178,15 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       isActive: window.isActive,
     );
 
+    final agentIcon = AgentToolIcon(
+      tool: window.displayAgentTool,
+      size: 14,
+      color: iconColor,
+      fallbackIcon: window.isNativeAcp
+          ? Icons.smart_toy_outlined
+          : Icons.terminal,
+    );
+
     return _buildMuxWindowRowShell(
       theme,
       windowIndex: window.index,
@@ -4188,12 +4196,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       indexTextColor: window.isActive
           ? theme.colorScheme.onPrimary
           : theme.colorScheme.onSurfaceVariant,
-      icon: AgentToolIcon(
-        tool: window.foregroundAgentTool,
-        size: 14,
-        color: iconColor,
-        fallbackIcon: Icons.terminal,
-      ),
+      icon: window.isNativeAcp
+          ? AcpNativeBadgeOverlay(
+              size: 16,
+              color: iconColor,
+              badgeKey: ValueKey(
+                'connection-native-acp-window-indicator-${window.stableKey}',
+              ),
+              child: agentIcon,
+            )
+          : agentIcon,
       titleRow: Text(
         title,
         maxLines: 1,

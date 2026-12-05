@@ -89,8 +89,30 @@ void registerDomainModelsAcpProviderTests() {
               agentLaunchToolForBuiltinAcpProviderId(provider.id),
               provider.tool,
             );
+            expect(acpBuiltinProviderForTool(provider.tool), provider);
+            expect(acpBuiltinProviderIdForTool(provider.tool), provider.id);
+            expect(acpProviderIdForAgentLaunchTool(provider.tool), provider.id);
+            expect(
+              acpProviderIdForAgentLaunchTool(
+                provider.tool,
+                acpBuiltinProviders,
+              ),
+              provider.id,
+            );
+            expect(isAcpAppDefinedProviderId(provider.id), isTrue);
+            expect(isAcpCustomProviderId(provider.id), isFalse);
           }
           expect(agentLaunchToolForBuiltinAcpProviderId('custom-id'), isNull);
+          expect(
+            acpProviderIdForAgentLaunchTool(
+              AgentLaunchTool.claudeCode,
+              const <AcpProvider>[],
+            ),
+            isNull,
+          );
+          expect(isAcpAppDefinedProviderId(kAcpAnyAgentProviderId), isTrue);
+          expect(isAcpCustomProviderId(kAcpAnyAgentProviderId), isFalse);
+          expect(isAcpCustomProviderId('custom-goose'), isTrue);
         },
       );
 
@@ -198,6 +220,37 @@ void registerDomainModelsAcpProviderTests() {
         );
         expect(
           isApprovedAcpBuiltinLaunchOverride(
+            acpCursorAgentProvider,
+            AcpLaunchCommand(
+              executable: '/usr/local/bin/agent',
+              arguments: const ['--force', 'acp'],
+            ),
+          ),
+          isTrue,
+        );
+        expect(
+          isApprovedAcpBuiltinLaunchOverride(
+            acpCursorAgentProvider,
+            AcpLaunchCommand(
+              executable: r'C:\Tools\agent.cmd',
+              arguments: const ['--force', 'acp'],
+            ),
+          ),
+          isTrue,
+        );
+        expect(
+          applyAcpAgentLaunchSettings(
+            provider: acpCursorAgentProvider,
+            command: AcpLaunchCommand(
+              executable: '/usr/local/bin/agent',
+              arguments: const ['acp'],
+            ),
+            startInYoloMode: true,
+          ).argv,
+          ['/usr/local/bin/agent', '--force', 'acp'],
+        );
+        expect(
+          isApprovedAcpBuiltinLaunchOverride(
             acpClaudeAgentProvider,
             AcpLaunchCommand(
               executable: '/opt/homebrew/bin/npx',
@@ -279,9 +332,14 @@ void registerDomainModelsAcpProviderTests() {
           '/login',
         ]);
         expect(acpCursorAgentProvider.terminalAuthCommand?.argv, [
+          'cursor-agent',
+          'login',
+        ]);
+        expect(acpCursorAgentProvider.keychainUnlockCommand?.argv, [
           'monkeymux',
           'cursor-agent-auth',
         ]);
+        expect(acpCopilotCliProvider.keychainUnlockCommand, isNull);
         expect(acpAntigravityProvider.terminalAuthCommand, isNotNull);
         expect(acpGrokBuildProvider.terminalAuthCommand, isNotNull);
         expect(acpPiProvider.terminalAuthCommand, isNull);

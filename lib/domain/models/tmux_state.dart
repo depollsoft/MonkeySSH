@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../services/shell_quoting.dart';
-import 'agent_launch_preset.dart';
+import 'agent_catalog.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
 import 'terminal_progress.dart';
@@ -646,6 +646,20 @@ class TmuxWindow {
     return agentLaunchToolForCommandText(paneStartCommand);
   }
 
+  /// The agent identity to display for this window, unifying native ACP
+  /// windows and interactive terminal panes.
+  ///
+  /// Native ACP windows resolve strictly from [nativeAcpProviderId] so custom
+  /// providers and any-agent chats are never misclassified from their chat
+  /// title. Terminal windows fall back to [foregroundAgentTool].
+  AgentLaunchTool? get displayAgentTool {
+    final providerId = nativeAcpProviderId;
+    if (providerId != null) {
+      return agentToolForBuiltinAcpProviderId(providerId);
+    }
+    return foregroundAgentTool;
+  }
+
   @override
   String toString() =>
       'TmuxWindow(index: $index, id: $id, name: $name, active: $isActive, '
@@ -930,6 +944,11 @@ class ToolSessionInfo {
   /// Human-readable tool name (e.g., "Claude Code", "Codex").
   final String toolName;
 
+  /// Typed coding-agent identity matching [toolName], when known.
+  AgentLaunchTool? get tool =>
+      agentDescriptorForLabel(toolName)?.tool ??
+      agentDescriptorForMetadata(toolName)?.tool;
+
   /// Tool-specific session identifier used for resume commands.
   final String sessionId;
 
@@ -1123,27 +1142,8 @@ String _normalizeAgentTitleForComparison(String value) =>
         .trim()
         .toLowerCase();
 
-Set<String> _agentTitleAliases(AgentLaunchTool tool) => switch (tool) {
-  AgentLaunchTool.claudeCode => const {'claude', 'claude code'},
-  AgentLaunchTool.copilotCli => const {
-    'copilot',
-    'copilot cli',
-    'github copilot',
-  },
-  AgentLaunchTool.codex => const {'codex'},
-  AgentLaunchTool.openCode => const {'opencode', 'open code'},
-  AgentLaunchTool.antigravity => const {'agy', 'antigravity'},
-  AgentLaunchTool.cursorAgent => const {
-    'cursor agent',
-    'cursor-agent',
-    'cursor cli',
-  },
-  AgentLaunchTool.pi => const {'pi'},
-  AgentLaunchTool.hermes => const {'hermes', 'hermes agent'},
-  AgentLaunchTool.openclaw => const {'openclaw', 'openclaw tui'},
-  AgentLaunchTool.grokBuild => const {'grok', 'grok build'},
-  AgentLaunchTool.museCode => const {'muse', 'muse code'},
-};
+List<String> _agentTitleAliases(AgentLaunchTool tool) =>
+    agentDescriptorFor(tool).identity.titleAliases;
 
 AgentLaunchTool? _agentToolFromTerminalTitle(String? value) {
   if (value == null || value.trim().isEmpty) return null;
@@ -1204,8 +1204,7 @@ bool _isAsciiLetterOrDigit(int rune) =>
     (rune >= 0x61 && rune <= 0x7A);
 
 AgentLaunchTool? _agentToolFromMetadata(String? value) =>
-    agentLaunchToolForCommandName(value) ??
-    agentLaunchToolForCommandText(value);
+    agentDescriptorForMetadata(value)?.tool;
 
 AgentSessionConfidence? _agentSessionConfidenceFromWindowFields(
   List<String> fields,
@@ -1231,70 +1230,11 @@ AgentSessionConfidence? _agentSessionConfidenceFromMetadata(String? value) {
   };
 }
 
-final _agentResumeFlagPattern = RegExp(
-  r'''(?<!\S)--resume(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))''',
-);
-final _agentResumeCommandPattern = RegExp(
-  r'''(?<!\S)resume\s+(?:"([^"]+)"|'([^']+)'|(\S+))''',
-);
-final _agentSessionFlagPattern = RegExp(
-  r'''(?<!\S)--session(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))''',
-);
-final _agentConversationFlagPattern = RegExp(
-  r'''(?<!\S)--conversation(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))''',
-);
-final _agentSessionIdFlagPattern = RegExp(
-  r'''(?<!\S)--session-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))''',
-);
-final _agentShortResumeFlagPattern = RegExp(
-  r'''(?<!\S)-r\s+(?:"([^"]+)"|'([^']+)'|(\S+))''',
-);
-final _agentResumeOrLoadFlagPattern = RegExp(
-  r'''(?<!\S)--(?:resume|load)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))''',
-);
-
 /// Extracts a tool-specific session ID from a launch/resume command.
 String? agentSessionIdFromLaunchCommand(
   String? value, {
   required AgentLaunchTool tool,
-}) {
-  final command = value?.trim();
-  if (command == null || command.isEmpty) return null;
-  final patterns = switch (tool) {
-    AgentLaunchTool.claudeCode => [_agentResumeFlagPattern],
-    AgentLaunchTool.copilotCli => [_agentResumeFlagPattern],
-    AgentLaunchTool.codex ||
-    AgentLaunchTool.museCode => [_agentResumeCommandPattern],
-    AgentLaunchTool.openCode => [_agentSessionFlagPattern],
-    AgentLaunchTool.antigravity => [_agentConversationFlagPattern],
-    AgentLaunchTool.cursorAgent => [_agentResumeFlagPattern],
-    AgentLaunchTool.pi => [
-      _agentSessionFlagPattern,
-      _agentSessionIdFlagPattern,
-    ],
-    AgentLaunchTool.hermes => [
-      _agentResumeFlagPattern,
-      _agentShortResumeFlagPattern,
-    ],
-    AgentLaunchTool.openclaw => [_agentSessionFlagPattern],
-    AgentLaunchTool.grokBuild => [
-      _agentResumeOrLoadFlagPattern,
-      _agentShortResumeFlagPattern,
-    ],
-  };
-
-  for (final pattern in patterns) {
-    final match = pattern.firstMatch(command);
-    if (match == null) continue;
-    for (var index = 1; index <= match.groupCount; index++) {
-      final value = match.group(index)?.trim();
-      if (value != null && value.isNotEmpty && !value.startsWith('-')) {
-        return value;
-      }
-    }
-  }
-  return null;
-}
+}) => agentDescriptorFor(tool).resume.extractSessionId(value);
 
 String? _windowContextLabelFromPath(String? value) {
   final trimmed = value?.trim();

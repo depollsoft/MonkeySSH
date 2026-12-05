@@ -293,6 +293,7 @@ final class AcpToolGroupSummary {
     required this.additionalActiveCount,
     required this.headline,
     required this.semanticsLabel,
+    this.pausedCount = 0,
     this.activeCall,
     this.detail,
   });
@@ -308,6 +309,9 @@ final class AcpToolGroupSummary {
 
   /// Number of pending tool calls.
   final int pendingCount;
+
+  /// Number of paused tool calls (ACP v2).
+  final int pausedCount;
 
   /// Number of failed tool calls.
   final int failedCount;
@@ -340,11 +344,15 @@ final class AcpToolGroupSummary {
   /// Whether at least one tool call in the group is running.
   bool get isRunning => runningCount > 0;
 
+  /// Whether no tool calls are running and at least one is paused.
+  bool get isPaused => runningCount == 0 && pausedCount > 0;
+
   /// Whether no tool calls are running and at least one is pending.
   bool get isPending => runningCount == 0 && pendingCount > 0;
 
-  /// Whether at least one tool call in the group is running or pending.
-  bool get isActive => isRunning || isPending;
+  /// Whether at least one tool call in the group is running, paused, or
+  /// pending.
+  bool get isActive => isRunning || isPaused || isPending;
 
   /// Whether at least one tool call in the group failed.
   bool get hasFailures => failedCount > 0;
@@ -380,12 +388,14 @@ AcpToolGroupSummary acpSummarizeToolCallGroup(List<AcpToolCallEntry> entries) {
 
   var completedCount = 0;
   var runningCount = 0;
+  var pausedCount = 0;
   var pendingCount = 0;
   var failedCount = 0;
   var cancelledCount = 0;
   var totalAdditions = 0;
   var totalDeletions = 0;
   AcpToolCall? firstRunningCall;
+  AcpToolCall? firstPausedCall;
   AcpToolCall? firstPendingCall;
   final kindCounts = <AcpToolKind, int>{};
 
@@ -397,7 +407,10 @@ AcpToolGroupSummary acpSummarizeToolCallGroup(List<AcpToolCallEntry> entries) {
       case AcpToolStatus.running:
         runningCount += 1;
         firstRunningCall ??= call;
-      case AcpToolStatus.pending || AcpToolStatus.paused:
+      case AcpToolStatus.paused:
+        pausedCount += 1;
+        firstPausedCall ??= call;
+      case AcpToolStatus.pending:
         pendingCount += 1;
         firstPendingCall ??= call;
       case AcpToolStatus.failed:
@@ -425,10 +438,11 @@ AcpToolGroupSummary acpSummarizeToolCallGroup(List<AcpToolCallEntry> entries) {
   }
 
   final settledCount = completedCount + failedCount + cancelledCount;
-  final activeCount = runningCount + pendingCount;
+  final activeCount = runningCount + pausedCount + pendingCount;
   final semanticsParts = <String>[
     if (detail != null) '$headline: $detail' else headline,
     if (activeCount > 0) '$settledCount of $totalCount complete',
+    if (pausedCount > 0 && runningCount == 0) '$pausedCount paused',
     if (failedCount > 0) '$failedCount failed',
     if (cancelledCount == totalCount)
       'cancelled'
@@ -440,6 +454,7 @@ AcpToolGroupSummary acpSummarizeToolCallGroup(List<AcpToolCallEntry> entries) {
     totalCount: totalCount,
     completedCount: completedCount,
     runningCount: runningCount,
+    pausedCount: pausedCount,
     pendingCount: pendingCount,
     failedCount: failedCount,
     cancelledCount: cancelledCount,
@@ -448,7 +463,7 @@ AcpToolGroupSummary acpSummarizeToolCallGroup(List<AcpToolCallEntry> entries) {
     additionalActiveCount: math.max(0, activeCount - 1),
     headline: headline,
     semanticsLabel: semanticsParts.join(', '),
-    activeCall: firstRunningCall ?? firstPendingCall,
+    activeCall: firstRunningCall ?? firstPausedCall ?? firstPendingCall,
     detail: detail,
   );
 }

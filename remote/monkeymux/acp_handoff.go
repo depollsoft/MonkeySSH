@@ -297,6 +297,12 @@ func (b *acpBridge) forgetHandoffSetup(requestID string) {
 // isHandoffMcpServer reports whether an mcpServers entry is the handoff
 // server the bridge wrote, which the MCP UI proxy leaves alone.
 func isHandoffMcpServer(fields map[string]json.RawMessage) bool {
+	if rawType, ok := fields["type"]; ok {
+		var serverType string
+		if json.Unmarshal(rawType, &serverType) == nil && serverType != "" && serverType != "stdio" {
+			return false
+		}
+	}
 	var args []string
 	if json.Unmarshal(fields["args"], &args) != nil || len(args) == 0 {
 		return false
@@ -331,8 +337,16 @@ func (b *acpBridge) rewriteHandoffMcpServers(raw json.RawMessage, requestID stri
 	changed := false
 	for _, server := range servers {
 		var fields map[string]json.RawMessage
+		var serverType string
 		var command string
-		if json.Unmarshal(server, &fields) != nil ||
+		if json.Unmarshal(server, &fields) != nil {
+			out = append(out, server)
+			continue
+		}
+		if rawType, ok := fields["type"]; ok {
+			_ = json.Unmarshal(rawType, &serverType)
+		}
+		if (serverType != "" && serverType != "stdio") ||
 			json.Unmarshal(fields["command"], &command) != nil ||
 			command != handoffMarkerCommand {
 			out = append(out, server)
@@ -377,6 +391,9 @@ func (b *acpBridge) handoffMcpServer(
 	exe, exeArgs, err := handoffCommandSpec(socketPath, args[0])
 	if err != nil {
 		return nil, false
+	}
+	if rawType, hasType := fields["type"]; (!hasType || string(bytes.TrimSpace(rawType)) == "null") && b.isAcpV2() {
+		fields["type"] = json.RawMessage(`"stdio"`)
 	}
 	fields["command"], _ = json.Marshal(exe)
 	fields["args"], _ = json.Marshal(exeArgs)
@@ -624,7 +641,7 @@ type handoffMcpTool struct {
 }
 
 const handoffMcpInstructions = "MonkeySSH can hand work to the other coding agents installed on this " +
-	"machine (for example Claude Code, Codex, Copilot, Antigravity or OpenCode). Use these tools when " +
+	"machine (for example Claude Code, Codex, Copilot CLI, Antigravity or OpenCode). Use these tools when " +
 	"the user asks for another agent or model by name, or wants a second opinion or an independent " +
 	"review from a different agent. For ordinary subtasks use your own subagent tools. Call " +
 	"list_agents before the first delegate_task. The user sees a handed-off agent working inside " +

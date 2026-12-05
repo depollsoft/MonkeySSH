@@ -76,11 +76,9 @@ void registerDomainServicesAcpBridgeConnectorTests() {
             cwd: '/repo',
           ),
           throwsA(
-            isA<AntigravityAcpUnavailable>().having(
-              (e) => e.probeFailed,
-              'probeFailed',
-              false,
-            ),
+            isA<AcpProviderSupportUnavailable>()
+                .having((e) => e.provider, 'provider', acpAntigravityProvider)
+                .having((e) => e.probeFailed, 'probeFailed', false),
           ),
         );
         expect(commands, hasLength(2));

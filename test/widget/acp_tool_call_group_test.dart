@@ -891,5 +891,57 @@ void main() {
         expect(find.textContaining('needle in 42'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'shows paused indicator and paused label for paused-only groups',
+      (tester) async {
+        final pausedOnly = [
+          _entry(
+            'p1',
+            title: 'Run tests',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.paused,
+            rawInput: 'command: flutter test',
+          ),
+          _entry(
+            'p2',
+            title: 'Analyze',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.paused,
+            rawInput: 'command: flutter analyze',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrap(AcpToolCallGroupView(entries: pausedOnly)),
+        );
+        await tester.pump();
+
+        expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
+        expect(find.byIcon(Icons.check_rounded), findsNothing);
+        expect(find.byIcon(Icons.schedule), findsNothing);
+        expect(find.text('paused'), findsOneWidget);
+
+        // Mixed completed + paused group also shows paused indicator and label.
+        final completedAndPaused = [
+          _entry('c1', title: 'Read', rawInput: 'path: lib/a.dart'),
+          _entry(
+            'p3',
+            title: 'Edit',
+            kind: AcpToolKind.edit,
+            status: AcpToolStatus.paused,
+            rawInput: 'path: lib/b.dart',
+          ),
+        ];
+        await tester.pumpWidget(
+          _wrap(AcpToolCallGroupView(entries: completedAndPaused)),
+        );
+        await tester.pump();
+
+        expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
+        expect(find.byIcon(Icons.check_rounded), findsNothing);
+        expect(find.text('paused'), findsOneWidget);
+      },
+    );
   });
 }

@@ -43,6 +43,7 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
 import 'package:monkeyssh/presentation/screens/snippet_edit_screen.dart';
+import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_list_navigation.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
@@ -3154,7 +3155,11 @@ void main() {
       await tester.tap(find.text('$sessionName · 2 windows'));
       await tester.pump();
       expect(find.text('Native task'), findsOneWidget);
-      expect(find.text('NATIVE'), findsOneWidget);
+      final nativeIndicator = find.byKey(
+        ValueKey('connection-native-acp-indicator-${fakeAcpKey().value}'),
+      );
+      expect(nativeIndicator, findsOneWidget);
+      expect(tester.widget<AcpNativeBadge>(nativeIndicator), isNotNull);
       final nativeRow = find.byKey(
         ValueKey('connection-native-acp-window-${fakeAcpKey().value}'),
       );
@@ -3177,6 +3182,113 @@ void main() {
         ),
       ).called(greaterThanOrEqualTo(1));
       verifyNever(() => tmuxService.listWindows(session, any()));
+    },
+  );
+
+  testWidgets(
+    'connection badge shows tool icon and native badge for untracked native windows',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final tmuxService = MockTmuxService();
+      final monkeyMuxService = MockMonkeyMuxService();
+      final acpManager = FakeAcpSessionManager();
+      addTearDown(acpManager.dispose);
+
+      const sessionName = 'mmux-work';
+      final session = _badgeSession()
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = sessionName;
+      final sessionsNotifier = _MutableActiveSessionsNotifier(
+        initialConnections: [
+          _buildActiveConnection(
+            connectionId: 7,
+            hostId: 1,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            remoteMuxSessionName: sessionName,
+          ),
+        ],
+        initialSessions: [session],
+      );
+
+      const untrackedNativeWindow = TmuxWindow(
+        index: 1,
+        id: 'w1',
+        name: 'claude-task',
+        isActive: false,
+        nativeAcpBridgeId: 'bridge-untracked',
+        nativeAcpProviderId: 'builtin:claude-agent-acp',
+      );
+      when(
+        () => monkeyMuxService.watchWindowChanges(
+          session,
+          sessionName,
+          extraFlags: any(named: 'extraFlags'),
+        ),
+      ).thenAnswer((_) => _idleWindowChanges());
+      when(
+        () => monkeyMuxService.listWindows(
+          session,
+          sessionName,
+          extraFlags: any(named: 'extraFlags'),
+        ),
+      ).thenAnswer(
+        (_) async => const <TmuxWindow>[
+          TmuxWindow(index: 0, id: 'w0', name: 'shell', isActive: true),
+          untrackedNativeWindow,
+        ],
+      );
+
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          overrides: [
+            activeSessionsProvider.overrideWith(() => sessionsNotifier),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(
+                  id: 1,
+                  label: 'Alpha',
+                  sortOrder: 0,
+                  tmuxSessionName: sessionName,
+                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+                ),
+              ]),
+            ),
+            tmuxServiceProvider.overrideWithValue(tmuxService),
+            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+            acpSessionManagerProvider.overrideWithValue(acpManager),
+          ],
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('Connections').first);
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('$sessionName · 2 windows'));
+      await tester.pump();
+
+      final badgeFinder = find.byKey(
+        ValueKey(
+          'connection-native-acp-window-indicator-'
+          '${untrackedNativeWindow.stableKey}',
+        ),
+      );
+      expect(badgeFinder, findsOneWidget);
+      expect(tester.widget<AcpNativeBadge>(badgeFinder), isNotNull);
+      final overlayFinder = find.ancestor(
+        of: badgeFinder,
+        matching: find.byType(AcpNativeBadgeOverlay),
+      );
+      final icon = tester.widget<AgentToolIcon>(
+        find.descendant(
+          of: overlayFinder,
+          matching: find.byType(AgentToolIcon),
+        ),
+      );
+      expect(icon.tool, AgentLaunchTool.claudeCode);
+      expect(icon.fallbackIcon, Icons.smart_toy_outlined);
     },
   );
 
@@ -3554,6 +3666,155 @@ void main() {
       ).called(1);
     },
   );
+
+  testWidgets('resumes recent AI sessions with windows flag on Windows hosts', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final settingsService = SettingsService(db);
+    final tmuxService = MockTmuxService();
+    final discoveryService = MockAgentSessionDiscoveryService();
+    final monetizationService = MockMonetizationService();
+
+    final host = _buildHost(
+      id: 1,
+      label: 'WinHost',
+      sortOrder: 0,
+      tmuxSessionName: 'work',
+    );
+    final client = MockSshClient();
+    when(() => client.remoteVersion)
+        .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+    final session = SshSession(
+      connectionId: 7,
+      hostId: host.id,
+      client: client,
+      config: _buildActiveConnection(connectionId: 7, hostId: host.id).config,
+    );
+    final sessionsNotifier = _MutableActiveSessionsNotifier(
+      initialConnections: [
+        _buildActiveConnection(connectionId: 7, hostId: host.id),
+      ],
+      initialSessions: [session],
+    );
+    const codexSession = ToolSessionInfo(
+      toolName: 'Codex',
+      sessionId: 'win-codex-session',
+      workingDirectory: r'C:\Users\demo\project',
+      summary: 'Resume Windows codex work',
+    );
+
+    when(() => monetizationService.currentState)
+        .thenReturn(_proMonetizationState);
+    when(() => monetizationService.states)
+        .thenAnswer((_) => Stream.value(_proMonetizationState));
+    when(monetizationService.initialize)
+        .thenAnswer((_) => Future<void>.value());
+    when(() => monetizationService.canUseFeature(any()))
+        .thenAnswer((_) async => true);
+    when(() => tmuxService.watchWindowChanges(session, 'work'))
+        .thenAnswer((_) => _idleWindowChanges());
+    when(() => tmuxService.listWindows(session, 'work')).thenAnswer(
+      (_) async => const <TmuxWindow>[
+        TmuxWindow(index: 0, name: 'shell', isActive: true),
+      ],
+    );
+    when(
+      () => tmuxService.createWindow(
+        session,
+        'work',
+        command: any(named: 'command'),
+        name: any(named: 'name'),
+        workingDirectory: any(named: 'workingDirectory'),
+        extraFlags: any(named: 'extraFlags'),
+      ),
+    ).thenAnswer((_) async {});
+    when(
+      () => discoveryService.discoverSessionsStream(
+        session,
+        workingDirectory: any(named: 'workingDirectory'),
+        maxPerTool: any(named: 'maxPerTool'),
+        toolName: any(named: 'toolName'),
+      ),
+    ).thenAnswer((invocation) {
+      final toolName = invocation.namedArguments[#toolName] as String?;
+      return Stream<DiscoveredSessionsResult>.value(
+        DiscoveredSessionsResult(
+          sessions: toolName == 'Codex'
+              ? const <ToolSessionInfo>[codexSession]
+              : const <ToolSessionInfo>[],
+          attemptedTools: toolName == null ? const <String>[] : [toolName],
+        ),
+      );
+    });
+    when(
+      () => discoveryService.buildResumeCommand(
+        codexSession,
+        startInYoloMode: false,
+        windows: true,
+      ),
+    ).thenReturn('codex resume "win-codex-session"');
+
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          settingsServiceProvider.overrideWithValue(settingsService),
+          monetizationServiceProvider.overrideWithValue(monetizationService),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(_proMonetizationState),
+          ),
+          activeSessionsProvider.overrideWith(() => sessionsNotifier),
+          allHostsProvider.overrideWith((ref) => Stream.value([host])),
+          tmuxServiceProvider.overrideWithValue(tmuxService),
+          agentSessionDiscoveryServiceProvider.overrideWithValue(
+            discoveryService,
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Connections').first);
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('work · 1 windows'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('AI Sessions'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    await tester.drag(find.text('work · 1 windows'), const Offset(0, -120));
+    await tester.pump();
+    await tester.tap(find.text('Codex'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Resume Windows codex work'));
+    await tester.tap(find.text('Resume Windows codex work'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    verify(
+      () => discoveryService.buildResumeCommand(
+        codexSession,
+        startInYoloMode: false,
+        windows: true,
+      ),
+    ).called(1);
+    verify(
+      () => tmuxService.createWindow(
+        session,
+        'work',
+        command: 'codex resume "win-codex-session"',
+        name: 'Codex',
+        workingDirectory: r'C:\Users\demo\project',
+        extraFlags: null,
+      ),
+    ).called(1);
+  });
 
   testWidgets('returns to Hosts when the last active connection disappears', (
     tester,

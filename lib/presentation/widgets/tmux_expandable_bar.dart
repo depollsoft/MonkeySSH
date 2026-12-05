@@ -553,7 +553,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           before.providerLabel != after.providerLabel ||
           before.cwd != after.cwd ||
           before.isLive != after.isLive ||
-          piUsageModelProvider(before) != piUsageModelProvider(after) ||
+          usageModelProviderForSession(before) !=
+              usageModelProviderForSession(after) ||
           AcpActivitySnapshot.fromSession(before) !=
               AcpActivitySnapshot.fromSession(after)) {
         return false;
@@ -1782,7 +1783,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         : null;
     final activeNativeTool = activeNative == null
         ? null
-        : agentLaunchToolForAcpProviderId(activeNative.key.providerId);
+        : agentToolForBuiltinAcpProviderId(activeNative.key.providerId);
     final tooltip = _expanded
         ? 'Collapse tmux windows'
         : 'Show tmux windows: $label';
@@ -1998,7 +1999,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         session: widget.session,
         tool: tool,
         modelProvider: nativeWindowIndex != null
-            ? piUsageModelProvider(_activeNativeAcpEntry)
+            ? usageModelProviderForSession(_activeNativeAcpEntry)
             : activeTmuxWindow(_displayedWindows ?? const [])
                   ?.agentModelProvider,
         diameter: diameter,
@@ -2145,15 +2146,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final isActive = window.isNativeAcp
         ? activeNativeKey?.bridgeId == window.nativeAcpBridgeId
         : window.isActive && activeNativeKey == null;
-    final windowTool = window.isNativeAcp
-        ? agentLaunchToolForAcpProviderId(window.nativeAcpProviderId!)
-        : window.foregroundAgentTool;
+    final windowTool = window.displayAgentTool;
     final nativeSession = window.isNativeAcp
         ? _sessionForNativeWindow(window)
         : null;
     final progress = _progressForWindow(window);
     final title = _redactStoreScreenshotIdentities
-        ? _storeScreenshotWindowTitle(window)
+        ? storeScreenshotWindowTitle(window)
         : nativeSession == null
         ? (window.agentSessionDisplayTitle ??
               _recentNativeWindowTitle(window) ??
@@ -2408,7 +2407,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   ) {
     final key = entry.key;
     final windowIndex = _nativeAcpWindowIndex(entry);
-    final agentTool = agentLaunchToolForAcpProviderId(key.providerId);
+    final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
     final isActive = widget.activeNativeAcpSessionKey == key;
     final activity = acpSessionActivityDisplay(entry);
     final identityColor = agentWindowIdentityColor(
@@ -2514,7 +2513,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
 
   Future<void> _confirmCloseWindow(TmuxWindow window) async {
     final title = _redactStoreScreenshotIdentities
-        ? _storeScreenshotWindowTitle(window)
+        ? storeScreenshotWindowTitle(window)
         : window.displayTitle;
     final confirmed = await confirmMuxWindowClose(
       context: context,
@@ -2569,7 +2568,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         isActive: isActive,
         showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
         displayTitle: _redactStoreScreenshotIdentities
-            ? _storeScreenshotWindowTitle(window)
+            ? storeScreenshotWindowTitle(window)
             : null,
         fallbackTitle: _recentNativeWindowTitle(window),
       ),
@@ -2702,9 +2701,10 @@ class _TmuxHandleActivityChip extends StatelessWidget {
 }
 
 /// Store-safe window title that brands by detected agent without private names.
-String _storeScreenshotWindowTitle(TmuxWindow window) {
+@visibleForTesting
+String storeScreenshotWindowTitle(TmuxWindow window) {
   final tool =
-      window.foregroundAgentTool ??
+      window.displayAgentTool ??
       agentLaunchToolForCommandName(window.name) ??
       agentLaunchToolForCommandText(window.name);
   if (tool != null) {

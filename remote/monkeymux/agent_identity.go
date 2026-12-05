@@ -69,7 +69,7 @@ func (s *muxServer) agentSessionIDTakenLocked(tool, id string, except *muxWindow
 		return true
 	}
 	for _, other := range s.windows {
-		if other == except || other.closed || (other.agentSessionWatch != nil && other.agentSessionWatch.exited) {
+		if other == except || other.closed || other.nativeAcpBridgeID != "" || (other.agentSessionWatch != nil && other.agentSessionWatch.exited) {
 			continue
 		}
 		if other.agentSessionAssigned &&
@@ -118,6 +118,19 @@ func (w *muxWindow) applyAgentIdentityPayloadLocked(value string) {
 	}
 }
 
+// childRegularFileExists checks whether root/<child>/<relative> exists as a
+// regular file. Using ReadDir avoids treating metacharacters in root as globs.
+func childRegularFileExists(root, relative string) bool {
+	entries, _ := os.ReadDir(root)
+	for _, entry := range entries {
+		info, err := os.Stat(filepath.Join(root, entry.Name(), relative))
+		if err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
 // os.UserHomeDir honors HOME (USERPROFILE on Windows), matching the existing
 // discovery tests' setTestHomeDir override. A transcript need not exist at hook
 // time; only provisional identities require this proof before restore.
@@ -125,50 +138,15 @@ func agentSessionExistsInStore(tool, id string) bool {
 	if !agentSessionIDValid(tool, id) {
 		return false
 	}
+	sessions := agentRegistry[tool].sessions
+	if sessions == nil || sessions.existsInStore == nil {
+		return false
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return false
 	}
-	regularFile := func(path string) bool {
-		info, err := os.Stat(path)
-		return err == nil && info.Mode().IsRegular()
-	}
-	// ReadDir avoids treating metacharacters in the home directory as globs.
-	childFileExists := func(root, relative string) bool {
-		entries, _ := os.ReadDir(root)
-		for _, entry := range entries {
-			if regularFile(filepath.Join(root, entry.Name(), relative)) {
-				return true
-			}
-		}
-		return false
-	}
-	switch tool {
-	case "claude":
-		if childFileExists(filepath.Join(home, ".claude", "projects"), id+".jsonl") {
-			return true
-		}
-		root := filepath.Join(home, ".claude", "sessions")
-		entries, _ := os.ReadDir(root)
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-				continue
-			}
-			var session struct {
-				SessionID string `json:"sessionId"`
-			}
-			data, err := os.ReadFile(filepath.Join(root, entry.Name()))
-			if err == nil && json.Unmarshal(data, &session) == nil && session.SessionID == id {
-				return true
-			}
-		}
-	case "copilot":
-		info, err := os.Stat(filepath.Join(home, ".copilot", "session-state", id))
-		return err == nil && info.IsDir()
-	case "cursor-agent":
-		return childFileExists(filepath.Join(home, ".cursor", "chats"), filepath.Join(id, "meta.json"))
-	}
-	return false
+	return sessions.existsInStore(home, id)
 }
 
 func (s *muxServer) snapshotAgentIdentityLocked(w *muxWindow, state *restoreWindowState) {
@@ -236,12 +214,12 @@ type agentHookPayload struct {
 }
 
 func agentIdentityFromHookPayload(tool string, payload []byte, notifyArgument string) (agentIdentity, bool) {
-	descriptor := agentRegistry[tool]
+	hooks := agentRegistry[tool].hooks
 	identity := agentIdentity{Tool: tool}
-	if descriptor.hookIdentity == nil || len(notifyArgument) > agentIdentityHookInputLimit {
+	if hooks == nil || hooks.hookIdentity == nil || len(notifyArgument) > agentIdentityHookInputLimit {
 		return agentIdentity{}, false
 	}
-	if descriptor.hookNotifyArgument && notifyArgument != "" {
+	if hooks.hookNotifyArgument && notifyArgument != "" {
 		var notify struct {
 			Type     string `json:"type"`
 			ThreadID string `json:"thread-id"`
@@ -260,7 +238,7 @@ func agentIdentityFromHookPayload(tool string, payload []byte, notifyArgument st
 		return agentIdentity{}, false
 	}
 	identity.ID, identity.File, identity.Source = hook.SessionID, hook.TranscriptPath, hook.Source
-	if !descriptor.hookIdentity(hook, &identity) {
+	if !hooks.hookIdentity(hook, &identity) {
 		return agentIdentity{}, false
 	}
 	return identity, agentIdentityValid(identity)
@@ -297,8 +275,8 @@ func agentIdentityHookCommand(args []string) {
 	if flags.Parse(args) != nil {
 		return
 	}
-	descriptor := agentRegistry[*tool]
-	if descriptor.hookIdentity == nil {
+	hooks := agentRegistry[*tool].hooks
+	if hooks == nil || hooks.hookIdentity == nil {
 		return
 	}
 	if !agentIdentityHookAncestryMatches() {
@@ -309,7 +287,7 @@ func agentIdentityHookCommand(args []string) {
 		notifyArgument = flags.Arg(0)
 	}
 	var payload []byte
-	if !(descriptor.hookNotifyArgument && notifyArgument != "") && !term.IsTerminal(int(os.Stdin.Fd())) {
+	if !(hooks.hookNotifyArgument && notifyArgument != "") && !term.IsTerminal(int(os.Stdin.Fd())) {
 		var err error
 		payload, err = io.ReadAll(io.LimitReader(os.Stdin, agentIdentityHookInputLimit))
 		if err != nil {

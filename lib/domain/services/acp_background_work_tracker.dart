@@ -3,6 +3,7 @@ import 'dart:async';
 import '../models/acp_background_work.dart';
 import '../models/acp_json.dart';
 import '../models/acp_timeline.dart' show acpScopedToolId;
+import '../models/acp_tool_meta.dart';
 import '../models/acp_updates.dart';
 
 /// Schedules [callback] after [delay]; replaceable in tests.
@@ -55,6 +56,7 @@ class AcpBackgroundWorkTracker {
   final _rootCalls = <String>{};
   AcpBackgroundWork _state = AcpBackgroundWork.none;
   DateTime? _lastAgentOutputAt;
+  var _holdingCapabilityRequest = false;
   Timer? _timer;
   var _disposed = false;
 
@@ -80,11 +82,29 @@ class AcpBackgroundWorkTracker {
     switch (update) {
       case AcpToolCallUpdate():
         _observeTool(scope, sessionId, update, sameScope: sameScope);
-        if (root && update.isInitial) _agentOutput(promptOpen: promptOpen);
+        if (root && (update.isInitial || _state.agentTurn)) {
+          _agentOutput(promptOpen: promptOpen);
+        }
+      case AcpToolCallContentChunkUpdate() when root:
+        _agentOutput(promptOpen: promptOpen);
       case AcpContentChunkUpdate(:final kind)
           when root &&
               (kind == 'agent_message_chunk' || kind == 'agent_thought_chunk'):
         _agentOutput(promptOpen: promptOpen);
+      case AcpMessageUpdate(:final kind)
+          when root && (kind == 'agent_message' || kind == 'agent_thought'):
+        _agentOutput(promptOpen: promptOpen);
+      case AcpPlanUpdate() when root:
+        _agentOutput(promptOpen: promptOpen);
+      case AcpActivityUpdate(kind: 'plan_update' || 'plan_removed') when root:
+        _agentOutput(promptOpen: promptOpen);
+      case AcpStateUpdate(:final state) when root:
+        if (state == AcpSessionExecutionState.running ||
+            state == AcpSessionExecutionState.requiresAction) {
+          _agentOutput(promptOpen: promptOpen);
+        } else if (state == AcpSessionExecutionState.idle) {
+          _setAgentTurn(false);
+        }
       case AcpUsageUpdate(:final meta, :final extensions)
           when root && _state.agentTurn && _endsAgentCycle(meta, extensions):
         _setAgentTurn(false);
@@ -241,6 +261,54 @@ class AcpBackgroundWorkTracker {
     );
   }
 
+  /// Applies an explicit root-session foreground work signal (for example
+  /// Copilot CLI `assistant.turn_start` / `assistant.idle`).
+  ///
+  /// Returns whether [state] changed.
+  bool observeForegroundSignal({
+    required bool running,
+    required bool promptOpen,
+  }) {
+    if (_disposed) return false;
+    final before = _state;
+    _pruneWatches(_clock());
+    if (running) {
+      _agentOutput(promptOpen: promptOpen);
+    } else {
+      _setAgentTurn(false);
+    }
+    _schedule();
+    return !identical(before, _state);
+  }
+
+  /// Tracks whether the root session has a pending permission, file-write, or
+  /// elicitation request awaiting user input.
+  ///
+  /// While [hasPending] is true, an unprompted turn stays open instead of
+  /// timing out after [agentTurnIdleTimeout]. When [hasPending] clears after
+  /// the user answers, the idle timeout restarts from now so the agent's
+  /// follow-up reply is captured smoothly. Returns whether [state] changed.
+  bool setPendingCapabilityRequests({
+    required bool hasPending,
+    required bool promptOpen,
+  }) {
+    if (_disposed) return false;
+    final before = _state;
+    _pruneWatches(_clock());
+    final wasHolding = _holdingCapabilityRequest;
+    _holdingCapabilityRequest = hasPending;
+    if (hasPending) {
+      if (!promptOpen) {
+        _lastAgentOutputAt = _clock();
+        _setAgentTurn(true);
+      }
+    } else if (wasHolding && _state.agentTurn) {
+      _lastAgentOutputAt = _clock();
+    }
+    _schedule();
+    return !identical(before, _state);
+  }
+
   /// Ends an unprompted turn: a prompt started or answered. Returns whether
   /// [state] changed.
   bool endAgentTurn() {
@@ -263,6 +331,7 @@ class AcpBackgroundWorkTracker {
     _excludedWatchIds.clear();
     _rootCalls.clear();
     _lastAgentOutputAt = null;
+    _holdingCapabilityRequest = false;
     final changed = !_state.isEmpty;
     _state = AcpBackgroundWork.none;
     return changed;
@@ -274,15 +343,12 @@ class AcpBackgroundWorkTracker {
     reset();
   }
 
-  static bool _isNested(AcpJsonMap meta) {
-    final claude = AcpJson.objectField(meta, 'claudeCode');
-    return claude != null && AcpJson.string(claude, 'parentToolUseId') != null;
-  }
+  static bool _isNested(AcpJsonMap meta) => acpMetaIsSubagentTurn(meta);
 
-  /// The end of a model cycle: a usage report with the session's cost.
-  /// Claude Code also stamps it with `_claude/origin`.
+  /// The end of a model cycle: a usage report with the session's cost or a
+  /// provider origin marker (for example `_claude/origin`).
   static bool _endsAgentCycle(AcpJsonMap meta, AcpJsonMap extensions) =>
-      extensions['cost'] is Map || meta['_claude/origin'] is Map;
+      extensions['cost'] is Map || acpMetaHasOrigin(meta);
 
   void _agentOutput({required bool promptOpen}) {
     if (promptOpen) {
@@ -545,7 +611,7 @@ class AcpBackgroundWorkTracker {
     for (final watch in _state.watches.values) {
       consider(watch.expiresAt);
     }
-    if (_state.agentTurn) {
+    if (_state.agentTurn && !_holdingCapabilityRequest) {
       consider(_lastAgentOutputAt?.add(agentTurnIdleTimeout));
     }
     final deadline = next;
@@ -564,9 +630,9 @@ class AcpBackgroundWorkTracker {
     if (_state.agentTurn &&
         quietSince != null &&
         !now.isBefore(quietSince.add(agentTurnIdleTimeout))) {
-      // A root tool call still running keeps the turn open: the agent is
-      // waiting on it rather than done.
-      if (_rootCalls.isNotEmpty) {
+      // A root tool call still running or a pending user request keeps the
+      // turn open: the agent is waiting on it rather than done.
+      if (_rootCalls.isNotEmpty || _holdingCapabilityRequest) {
         _lastAgentOutputAt = now;
       } else {
         _setAgentTurn(false);

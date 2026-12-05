@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -332,6 +333,7 @@ class _HandoffManager extends FakeAcpSessionManager {
 
   final resumes =
       <({String providerId, String acpSessionId, List<String> replace})>[];
+  final resumePermissionPolicies = <AcpPermissionPolicy>[];
   final resumeResults = <AcpSessionLaunchResult>[];
 
   @override
@@ -345,10 +347,17 @@ class _HandoffManager extends FakeAcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
+    resumePermissionPolicies.add(
+      permissionPolicy ??
+          (autoApprovePermissions
+              ? AcpPermissionPolicy.yolo
+              : AcpPermissionPolicy.ask),
+    );
     resumes.add((
       providerId: providerId,
       acpSessionId: acpSessionId,

@@ -82,7 +82,7 @@ func TestMuseSessionStoreAndExactBinding(t *testing.T) {
 	watch := newAgentSessionWatch("muse", cwd, time.Now(), candidates)
 	w := &muxWindow{agentTool: "muse", agentToolConfirmed: true, cwd: cwd, agentSessionWatch: watch}
 	s := &muxServer{windows: []*muxWindow{w}}
-	s.bindAgentSessionCandidatesLocked(w, watch, candidates, "", []string{path}, time.Now())
+	s.bindAgentSessionCandidatesLocked(w, watch, candidates, "", decodeOpenPathEvidence("muse", []string{path}), time.Now())
 	if w.agentSessionID != id || !w.agentSessionIdentityExact {
 		t.Fatalf("identity: %q exact=%v", w.agentSessionID, w.agentSessionIdentityExact)
 	}
@@ -102,7 +102,7 @@ func TestMuseSessionStoreAndExactBinding(t *testing.T) {
 				watch := newAgentSessionWatch("muse", cwd, time.Now(), nil)
 				w := &muxWindow{agentTool: "muse", agentToolConfirmed: true, cwd: cwd, agentSessionWatch: watch}
 				s := &muxServer{windows: []*muxWindow{w}}
-				s.bindAgentSessionCandidatesLocked(w, watch, cachedCandidates, argsID, []string{path}, time.Now())
+				s.bindAgentSessionCandidatesLocked(w, watch, cachedCandidates, argsID, decodeOpenPathEvidence("muse", []string{path}), time.Now())
 				if w.agentSessionIdentityExact != valid || (valid && w.agentSessionID != id) {
 					t.Fatalf("valid=%v args=%q: identity=%q exact=%v", valid, argsID, w.agentSessionID, w.agentSessionIdentityExact)
 				}
@@ -166,5 +166,113 @@ func TestMuseMetadataCacheTracksChangesWithoutReopeningHistory(t *testing.T) {
 	}
 	if got := cache.read(t.TempDir(), read); len(got) != 0 || len(cache.entries) != 0 {
 		t.Fatal("old root retained")
+	}
+}
+
+func TestMuseRefreshDecodesOpenFilesOffServerMutex(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	const id = "01a0ac67-804e-7f22-8d0d-9a4e2ea626c9"
+	cwd := t.TempDir()
+	path := filepath.Join(museSessionsRoot(), "2026", "09", "16", id, "session.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(map[string]any{
+		"payload_type": "runtime.session.metadata",
+		"stream":       map[string]string{"id": id},
+		"payload":      map[string]any{"record": map[string]string{"workspace_root": cwd}},
+	})
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	started := time.Now().Add(-2 * time.Second)
+	previousTable := processTableForMetadata
+	previousStarted := processStartedAtForMetadata
+	previousOpenFiles := processOpenFilePathsForMetadata
+	previousCwd := processWorkingDirectoryForMetadata
+	previousReader := readMuseSessionMetadataForOpenPath
+	t.Cleanup(func() {
+		processTableForMetadata = previousTable
+		processStartedAtForMetadata = previousStarted
+		processOpenFilePathsForMetadata = previousOpenFiles
+		processWorkingDirectoryForMetadata = previousCwd
+		readMuseSessionMetadataForOpenPath = previousReader
+	})
+	processTableForMetadata = func() map[int]processInfo {
+		return map[int]processInfo{
+			100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
+			101: {pid: 101, ppid: 100, comm: "muse", args: "muse"},
+		}
+	}
+	processStartedAtForMetadata = func(int) time.Time { return started }
+	processWorkingDirectoryForMetadata = func(int) string { return cwd }
+	processOpenFilePathsForMetadata = func(pid int) []string {
+		if pid == 101 {
+			return []string{path}
+		}
+		return nil
+	}
+
+	server := newMuxServer("muse-off-lock")
+	watch := newAgentSessionWatch("muse", cwd, started, nil)
+	window := &muxWindow{
+		id:                 "@1",
+		cwd:                cwd,
+		proc:               bindingTestProcess{pid: 100},
+		foregroundPid:      100,
+		foregroundCommand:  "muse",
+		agentTool:          "muse",
+		agentToolConfirmed: true,
+		agentSessionWatch:  watch,
+	}
+	server.windows = []*muxWindow{window}
+
+	called := false
+	lockedDuringDecode := false
+	readMuseSessionMetadataForOpenPath = func(p, sessionID string) (agentSessionCandidate, bool) {
+		called = true
+		if !server.mu.TryLock() {
+			lockedDuringDecode = true
+		} else {
+			server.mu.Unlock()
+		}
+		return readMuseSessionMetadata(p, sessionID)
+	}
+
+	server.refreshAgentSessionBinding(window.id)
+	if !called {
+		t.Fatal("readMuseSessionMetadataForOpenPath was not called")
+	}
+	if lockedDuringDecode {
+		t.Fatal("readMuseSessionMetadataForOpenPath ran while server.mu was held")
+	}
+	if window.agentSessionID != id || !window.agentSessionIdentityExact {
+		t.Fatalf("window identity = %q exact=%v, want %q/true", window.agentSessionID, window.agentSessionIdentityExact, id)
+	}
+
+	// If the window closes while open-file decoding runs off-lock, revalidation
+	// after reacquiring server.mu must skip assigning ownership.
+	watch2 := newAgentSessionWatch("muse", cwd, started, nil)
+	window2 := &muxWindow{
+		id:                 "@2",
+		cwd:                cwd,
+		proc:               bindingTestProcess{pid: 100},
+		foregroundPid:      100,
+		foregroundCommand:  "muse",
+		agentTool:          "muse",
+		agentToolConfirmed: true,
+		agentSessionWatch:  watch2,
+	}
+	server.windows = []*muxWindow{window2}
+	readMuseSessionMetadataForOpenPath = func(p, sessionID string) (agentSessionCandidate, bool) {
+		server.mu.Lock()
+		window2.closed = true
+		server.mu.Unlock()
+		return readMuseSessionMetadata(p, sessionID)
+	}
+	server.refreshAgentSessionBinding(window2.id)
+	if window2.agentSessionID != "" || window2.agentSessionIdentityExact {
+		t.Fatalf("closed window was bound after off-lock decode: id=%q exact=%v", window2.agentSessionID, window2.agentSessionIdentityExact)
 	}
 }

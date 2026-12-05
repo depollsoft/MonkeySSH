@@ -24,6 +24,8 @@ const _categoryOrder = <String>[
   'mode',
   'agent',
   'thought',
+  'thought_level',
+  'thinking',
   'permissions',
 ];
 
@@ -143,8 +145,14 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
   bool get _hasGenericModel =>
       widget.options.any((option) => _categoryOf(option) == 'model');
 
-  String _categoryOf(AcpSessionConfigOption option) =>
-      (option.category ?? 'other').toLowerCase();
+  String _categoryOf(AcpSessionConfigOption option) {
+    final raw = option.category?.trim().toLowerCase() ?? '';
+    if (raw.isEmpty) return 'other';
+    return switch (raw) {
+      'thought_level' || 'thinking' => 'thought',
+      _ => raw,
+    };
+  }
 
   Future<void> _run(String id, Future<void> Function() action) async {
     setState(() {
@@ -274,11 +282,28 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
     'model' => 'Model',
     'mode' => 'Mode',
     'agent' => 'Agent',
-    'thought' => 'Thinking',
+    'thought' || 'thought_level' || 'thinking' => 'Thinking',
     'permissions' => 'Permissions',
     'other' => 'Other',
-    _ => category[0].toUpperCase() + category.substring(1),
+    _ => _formatCategoryLabel(category),
   };
+
+  String _formatCategoryLabel(String category) {
+    final stripped = category.replaceFirst(RegExp('^_+'), '').trim();
+    if (stripped.isEmpty) return 'Other';
+    final words = stripped
+        .split(RegExp(r'[_\-\s]+'))
+        .where((word) => word.isNotEmpty)
+        .toList(growable: false);
+    if (words.isEmpty) return 'Other';
+    final first = words.first;
+    final head = first[0].toUpperCase() + first.substring(1).toLowerCase();
+    if (words.length == 1) return head;
+    return [
+      head,
+      for (final word in words.skip(1)) word.toLowerCase(),
+    ].join(' ');
+  }
 
   Widget _buildOption(AcpSessionConfigOption option) {
     switch (option) {

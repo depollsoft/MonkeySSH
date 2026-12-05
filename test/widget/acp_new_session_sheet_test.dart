@@ -2,17 +2,19 @@
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -124,6 +126,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
@@ -138,6 +141,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
       launchCommandOverride: launchCommandOverride,
       providerLabelOverride: providerLabelOverride,
       autoApprovePermissions: autoApprovePermissions,
+      permissionPolicy: permissionPolicy,
       replace: replace,
       workspace: workspace,
       onSessionPublished: onSessionPublished,
@@ -182,6 +186,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   SshSession? activeSession,
   List<AcpProvider>? providers,
   AgentWorktreeLauncher? worktreeLauncher,
+  bool useRouter = false,
 }) async {
   AcpSessionKey? returned;
   var completed = false;
@@ -225,26 +230,59 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
           ),
         ),
       ],
-      child: MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => ElevatedButton(
-              onPressed: () async {
-                returned = (await showAcpNewSessionSheet(
-                  context,
-                  initialHostId: initialHostId,
-                  initialProviderId: initialProviderId,
-                  initialWorkingDirectory: initialWorkingDirectory,
-                  lockHost: lockHost,
-                  lockProvider: lockProvider,
-                ))?.key;
-                completed = true;
-              },
-              child: const Text('open'),
+      child: useRouter
+          ? MaterialApp.router(
+              routerConfig: GoRouter(
+                routes: [
+                  GoRoute(
+                    path: '/',
+                    builder: (context, state) => Scaffold(
+                      body: Builder(
+                        builder: (context) => ElevatedButton(
+                          onPressed: () async {
+                            returned = (await showAcpNewSessionSheet(
+                              context,
+                              initialHostId: initialHostId,
+                              initialProviderId: initialProviderId,
+                              initialWorkingDirectory: initialWorkingDirectory,
+                              lockHost: lockHost,
+                              lockProvider: lockProvider,
+                            ))?.key;
+                            completed = true;
+                          },
+                          child: const Text('open'),
+                        ),
+                      ),
+                    ),
+                  ),
+                  GoRoute(
+                    path: '/terminal/:hostId',
+                    builder: (context, state) =>
+                        const Scaffold(body: Text('terminal-route')),
+                  ),
+                ],
+              ),
+            )
+          : MaterialApp(
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => ElevatedButton(
+                    onPressed: () async {
+                      returned = (await showAcpNewSessionSheet(
+                        context,
+                        initialHostId: initialHostId,
+                        initialProviderId: initialProviderId,
+                        initialWorkingDirectory: initialWorkingDirectory,
+                        lockHost: lockHost,
+                        lockProvider: lockProvider,
+                      ))?.key;
+                      completed = true;
+                    },
+                    child: const Text('open'),
+                  ),
+                ),
+              ),
             ),
-          ),
-        ),
-      ),
     ),
   );
 
@@ -1120,6 +1158,133 @@ void main() {
       expect(manager.stoppedUnusedBridges, [recentKey.value]);
       expect(manager.reconnects, hasLength(2));
       expect(result(), key);
+    });
+
+    testWidgets('shows keychain unlock prompt for keychainLocked regardless of '
+        'provider', (tester) async {
+      final manager = FakeAcpSessionManager()
+        ..startNewSessionResult = const AcpSessionLaunchFailed(
+          null,
+          AcpSessionError(
+            kind: AcpSessionErrorKind.keychainLocked,
+            message: 'Unlock the Mac login keychain to start this agent.',
+          ),
+        );
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: AcpBuiltinProviderIds.copilotCli,
+        activeSession: signInSession(),
+        startSession: false,
+      );
+      final startButton = find.widgetWithText(FilledButton, 'Start session');
+      await tester.ensureVisible(startButton);
+      await tester.pumpAndSettle();
+      await tester.tap(startButton);
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(find.text('Unlock Mac keychain'), findsOneWidget);
+      expect(find.text('Sign in required'), findsNothing);
+      expect(find.textContaining('locked Mac login keychain'), findsOneWidget);
+      await tester.tap(find.text('Not now'));
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('shows sign-in prompt for authenticationRequired on Cursor '
+        'Agent instead of guessing keychain unlock and copies cursor-agent '
+        'login', (tester) async {
+      String? copiedText;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedText =
+                (call.arguments as Map<Object?, Object?>)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      final manager = FakeAcpSessionManager()
+        ..startNewSessionResult = authRequired;
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        activeSession: _cursorSession(),
+        startSession: false,
+        useRouter: true,
+      );
+      final startButton = find.widgetWithText(FilledButton, 'Start session');
+      await tester.ensureVisible(startButton);
+      await tester.pumpAndSettle();
+      await tester.tap(startButton);
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(find.text('Sign in required'), findsOneWidget);
+      expect(find.text('Unlock Mac keychain'), findsNothing);
+      await tester.tap(find.text('Open Terminal'));
+      await tester.pumpAndSettle();
+      expect(copiedText, 'cursor-agent login');
+    });
+
+    testWidgets('copies monkeymux cursor-agent-auth for keychainLocked on '
+        'Cursor Agent', (tester) async {
+      String? copiedText;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedText =
+                (call.arguments as Map<Object?, Object?>)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      final manager = FakeAcpSessionManager()
+        ..startNewSessionResult = const AcpSessionLaunchFailed(
+          null,
+          AcpSessionError(
+            kind: AcpSessionErrorKind.keychainLocked,
+            message: 'Unlock the Mac login keychain to start this agent.',
+          ),
+        );
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        activeSession: _cursorSession(),
+        startSession: false,
+        useRouter: true,
+      );
+      final startButton = find.widgetWithText(FilledButton, 'Start session');
+      await tester.ensureVisible(startButton);
+      await tester.pumpAndSettle();
+      await tester.tap(startButton);
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(find.text('Unlock Mac keychain'), findsOneWidget);
+      expect(find.text('Sign in required'), findsNothing);
+      await tester.tap(find.text('Open Terminal'));
+      await tester.pumpAndSettle();
+      expect(copiedText, 'monkeymux cursor-agent-auth');
     });
   });
 

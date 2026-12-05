@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
@@ -98,10 +99,45 @@ void registerWidgetAiSessionPickerTests() {
 
         expect(entry.statusLabel, 'Recent sessions available');
         expect(entry.compactStatusLabel, 'ready');
+        expect(entry.resolvedTool, AgentLaunchTool.codex);
+      });
+
+      test('resolves explicit tool ahead of toolName label', () {
+        const entry = AiSessionProviderEntry(
+          toolName: 'Custom label',
+          tool: AgentLaunchTool.cursorAgent,
+          hasSessions: false,
+          wasAttempted: false,
+          hasFailure: false,
+          isLoading: false,
+        );
+        expect(entry.resolvedTool, AgentLaunchTool.cursorAgent);
       });
     });
 
     group('AiSessionProviderList', () {
+      testWidgets('accepts typed tools and populates provider.tool', (
+        tester,
+      ) async {
+        final seen = <AiSessionProviderEntry>[];
+        await tester.pumpWidget(
+          _wrap(
+            AiSessionProviderList(
+              tools: const [AgentLaunchTool.cursorAgent],
+              loadSessions: (_) =>
+                  const Stream<DiscoveredSessionsResult>.empty(),
+              itemBuilder: (context, provider) {
+                seen.add(provider);
+                return Text(provider.toolName);
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('Cursor Agent'), findsOneWidget);
+        expect(seen.last.tool, AgentLaunchTool.cursorAgent);
+        expect(seen.last.resolvedTool, AgentLaunchTool.cursorAgent);
+      });
       testWidgets('live updates provider rows in place', (tester) async {
         final controller = StreamController<DiscoveredSessionsResult>();
         var loadCount = 0;
