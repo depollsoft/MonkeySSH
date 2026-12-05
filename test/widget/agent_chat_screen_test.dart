@@ -862,12 +862,14 @@ void main() {
       );
       addTearDown(manager.dispose);
       var exits = 0;
+      var explicitExits = 0;
       await tester.pumpWidget(
         _wrap(
           manager,
           routeKey: setupKey,
           embedded: true,
           connectOnMount: false,
+          onExitEmbedded: () => explicitExits++,
           onEmbeddedSetupRemoved: () => exits++,
         ),
       );
@@ -876,6 +878,7 @@ void main() {
       manager.emit(AcpSessionManagerState());
       await pumpSetup(tester);
       expect(exits, 1);
+      expect(explicitExits, 0);
     });
   });
 

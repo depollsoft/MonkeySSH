@@ -13110,6 +13110,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 11,
                 12,
                 14,
+                15,
               ]) {
                 final navigationDuringClose = attachNavigationMode == 3;
                 final navigationDuringTerminalSwitch =
@@ -13119,6 +13120,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 final navigationDuringLaunchCancelled =
                     attachNavigationMode == 6;
                 final navigationDuringLaunchFailure = attachNavigationMode == 7;
+                final launchBeforeClose = attachNavigationMode == 15;
                 final rekeyDuringClose = attachNavigationMode == 8;
                 final individualRekeyDuringClose = attachNavigationMode == 14;
                 final initializingWindowClose =
@@ -13155,6 +13157,14 @@ void registerTerminalScreenTests({required int partIndex}) {
                     (!boundWindow ||
                         !navigationDuringRestore ||
                         !nativeReplacement ||
+                        lookupMode != 0)) {
+                  continue;
+                }
+                if (launchBeforeClose &&
+                    (boundWindow ||
+                        !nativeReplacement ||
+                        navigationDuringRestore ||
+                        navigationDuringAttach ||
                         lookupMode != 0)) {
                   continue;
                 }
@@ -13212,7 +13222,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                   '$navigationDuringTerminalSwitch, launch race '
                   '$navigationDuringLaunch, cancelled launch race '
                   '$navigationDuringLaunchCancelled, failed launch race '
-                  '$navigationDuringLaunchFailure, close rekey race '
+                  '$navigationDuringLaunchFailure, launch before close '
+                  '$launchBeforeClose, close rekey race '
                   '$rekeyDuringClose, individual rekey '
                   '$individualRekeyDuringClose, initializing close '
                   '$initializingWindowClose, sibling close '
@@ -13284,7 +13295,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                     final gatedStopManager = individualRekeyDuringClose
                         ? _GatedStopAcpSessionManager(sessions: initialSessions)
                         : null;
-                    final gatedLaunchManager = navigationDuringLaunchResult
+                    final gatedLaunchManager =
+                        navigationDuringLaunchResult || launchBeforeClose
                         ? _GatedNativeAcpLaunchSessionManager(
                             sessions: initialSessions,
                           )
@@ -13305,7 +13317,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                     }
                     if (gatedLaunchManager != null) {
                       gatedLaunchManager
-                        ..startSetupState = navigationDuringLaunch
+                        ..startSetupState =
+                            navigationDuringLaunch || launchBeforeClose
                             ? fakeAcpSession(
                                 key: launchedKey,
                                 title: 'Launched chat',
@@ -13501,7 +13514,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                       }
                     });
 
-                    final goRouter = navigationDuringLaunchResult
+                    final goRouter =
+                        navigationDuringLaunchResult || launchBeforeClose
                         ? GoRouter(
                             initialLocation: '/terminal',
                             routes: [
@@ -13526,6 +13540,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                       acpSessionManager: acpManager,
                       appShortcuts:
                           navigationDuringLaunch ||
+                          launchBeforeClose ||
                           navigationDuringTerminalSwitch ||
                           terminalSwitchFailure,
                       goRouter: goRouter,
@@ -13537,19 +13552,59 @@ void registerTerminalScreenTests({required int partIndex}) {
                           .bridgeId,
                       closingKey.bridgeId,
                     );
-                    await tester.drag(
-                      find.byKey(
-                        boundWindow
-                            ? const ValueKey('tmux-sidebar-window-1')
-                            : ValueKey(
-                                'monkeymux-sidebar-acp-${closingKey.value}',
-                              ),
-                      ),
-                      const Offset(80, 0),
-                      kind: PointerDeviceKind.mouse,
-                      touchSlopX: 0,
-                    );
-                    await tester.pump();
+                    if (launchBeforeClose) {
+                      final container = ProviderScope.containerOf(
+                        tester.element(find.byType(TerminalScreen)),
+                      );
+                      await container
+                          .read(acpAgentHandoffNotifierProvider.notifier)
+                          .setEnabled(enabled: true);
+                      await tester.drag(
+                        find.byKey(
+                          boundWindow
+                              ? const ValueKey('tmux-sidebar-window-1')
+                              : ValueKey(
+                                  'monkeymux-sidebar-acp-${closingKey.value}',
+                                ),
+                        ),
+                        const Offset(80, 0),
+                        kind: PointerDeviceKind.mouse,
+                        touchSlopX: 0,
+                      );
+                      await tester.pump();
+                      await tester.tap(find.text('New window'));
+                      await _settle(tester);
+                      await tester.tap(find.text('Any agent'));
+                      await tester.pump();
+                      await gatedLaunchManager!.startRequested.future;
+                      await tester.drag(
+                        find.byKey(
+                          boundWindow
+                              ? const ValueKey('tmux-sidebar-window-1')
+                              : ValueKey(
+                                  'monkeymux-sidebar-acp-${closingKey.value}',
+                                ),
+                        ),
+                        const Offset(80, 0),
+                        kind: PointerDeviceKind.mouse,
+                        touchSlopX: 0,
+                      );
+                      await tester.pump();
+                    } else {
+                      await tester.drag(
+                        find.byKey(
+                          boundWindow
+                              ? const ValueKey('tmux-sidebar-window-1')
+                              : ValueKey(
+                                  'monkeymux-sidebar-acp-${closingKey.value}',
+                                ),
+                        ),
+                        const Offset(80, 0),
+                        kind: PointerDeviceKind.mouse,
+                        touchSlopX: 0,
+                      );
+                      await tester.pump();
+                    }
                     final closingRow = find.byKey(
                       boundWindow
                           ? const ValueKey('monkeymux-window-1')
@@ -13835,6 +13890,11 @@ void registerTerminalScreenTests({required int partIndex}) {
                       await tester.pump();
                       windowSelection.complete();
                     }
+                    if (launchBeforeClose) {
+                      expect(refreshLookupStarted, isFalse);
+                      gatedLaunchManager!.startGate.complete();
+                      await _settle(tester);
+                    }
                     await _settle(tester);
 
                     if (boundWindow) {
@@ -13900,6 +13960,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                         replacementKey.bridgeId,
                       );
                       expect(session.activeNativeAcpSessionKey, replacementKey);
+                    } else if (launchBeforeClose) {
+                      expect(session.activeNativeAcpSessionKey, launchedKey);
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .bridgeId,
+                        launchedKey.bridgeId,
+                      );
+                      expect(replacementWindowSelectionCount, 0);
                     } else if (navigationDuringRestore ||
                         navigationDuringAttach ||
                         navigationDuringClose) {

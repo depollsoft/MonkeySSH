@@ -10522,6 +10522,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  bool get _hasPendingNativeAcpNavigation =>
+      _nativeAcpLaunchState != null ||
+      _openingNativeAcpWindow != null ||
+      _nativeAcpPendingNavigationGenerations.isNotEmpty;
+
   Future<void> _retryPendingNativeAcpCloseRecovery() async {
     final recovery = _pendingNativeAcpCloseRecovery;
     if (recovery == null || !recovery.closeConfirmed || recovery.isRestoring) {
@@ -10531,9 +10536,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _cancelNativeAcpCloseRecovery(recovery);
       return;
     }
-    if (_nativeAcpLaunchState != null ||
-        _openingNativeAcpWindow != null ||
-        _nativeAcpPendingNavigationGenerations.isNotEmpty) {
+    if (_hasPendingNativeAcpNavigation) {
       return;
     }
     await _restoreViewportAfterNativeAcpClose(
@@ -10572,6 +10575,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         recovery.isRestoring) {
       return;
     }
+    if (_hasPendingNativeAcpNavigation) return;
     recovery.isRestoring = true;
     final restorationGeneration = navigationGeneration;
     bool stillShowingClosedSession() =>
