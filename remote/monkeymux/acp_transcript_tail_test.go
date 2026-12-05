@@ -615,14 +615,23 @@ func TestAcpTranscriptV2ConcurrentSteerPreservesPromptEchoAndDropsCancelledUnins
 	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
 	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
 
-	// An uninserted concurrent v2 prompt cancelled with -32800 is dropped.
+	// An uninserted concurrent v2 prompt cancelled with -32800 (or rejected
+	// with another error) is dropped even when Turn 1 emits output while the
+	// steer is awaiting insertion.
 	transcriptTestPrompt(t, bridge, "session/prompt", 3, "cancelled-before-insert")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", " still working"))
 	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Request cancelled"}}`)
+
+	transcriptTestPrompt(t, bridge, "session/prompt", 4, "declined-while-streaming")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", " and more"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"Busy"}}`)
 
 	assertTranscriptTail(t, readTranscriptTail(t, bridge),
 		transcriptTestUpdate{"user_message_chunk", "original"},
 		transcriptTestUpdate{"user_message_chunk", "steer"},
 		transcriptTestUpdate{"agent_message_chunk", "working"},
+		transcriptTestUpdate{"agent_message_chunk", " still working"},
+		transcriptTestUpdate{"agent_message_chunk", " and more"},
 	)
 }
 
