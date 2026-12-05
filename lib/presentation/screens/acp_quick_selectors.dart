@@ -319,7 +319,8 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   // them.
   for (final option in session.configOptions) {
     if (!displayedOptionIds.contains(option.id) &&
-        !_quickConfigOptionIsPermissionMode(option)) {
+        !(option is AcpBooleanConfigOption &&
+            _quickConfigOptionIsPermissionMode(option))) {
       addOption(option.name.isEmpty ? option.id : option.name, option);
     }
   }

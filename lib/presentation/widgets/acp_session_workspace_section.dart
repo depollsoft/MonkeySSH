@@ -116,6 +116,13 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _markInstructionsEdited() {
+    final wasEdited = _instructionsEdited;
+    _instructionsEdited = true;
+    _instructionsRevision++;
+    if (!wasEdited) notifyListeners();
+  }
+
   /// Changes the target workspace without carrying a draft to another folder.
   void resetInstructions() {
     _instructionsRevision++;
@@ -310,7 +317,10 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: controller,
+    listenable: Listenable.merge(<Listenable>[
+      controller,
+      controller.instructions,
+    ]),
     builder: (context, _) {
       final theme = Theme.of(context);
       final servers = controller.servers;
@@ -541,8 +551,7 @@ class _InstructionsFieldState extends State<_InstructionsField> {
       key: const ValueKey('acp-workspace-instructions'),
       controller: widget.controller.instructions,
       onChanged: (_) {
-        widget.controller._instructionsEdited = true;
-        widget.controller._instructionsRevision++;
+        widget.controller._markInstructionsEdited();
         setState(() => _error = null);
       },
       enabled: widget.enabled,

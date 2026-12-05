@@ -543,48 +543,60 @@ void registerPresentationScreensAgentChatScreenTests() {
       expect(selected, [('ext-ctx', true), ('speed-tier', 'high')]);
     });
 
-    test(
-      'does not render a boolean permission toggle alongside a permission '
-      'select and keeps Speed label when an earlier speed option is unknown',
-      () {
-        final result = selectors(
-          fakeAcpSession(
-            configOptions: const [
-              AcpSelectConfigOption(
-                id: 'perm-select',
-                name: 'Approval mode',
-                category: 'permissions',
-                currentValue: 'ask',
-                options: [
-                  AcpConfigValue(value: 'ask', name: 'Ask'),
-                  AcpConfigValue(value: 'auto', name: 'Auto'),
-                ],
-              ),
-              AcpBooleanConfigOption(
-                id: 'perm-bool',
-                name: 'Auto-approve edits',
-                category: 'permission',
-                currentValue: false,
-              ),
-              AcpUnknownConfigOption(
-                id: 'speed-unknown',
-                name: 'Future speed',
-                category: 'speed',
-                type: 'slider',
-                raw: {},
-              ),
-              AcpBooleanConfigOption(
-                id: 'speed-bool',
-                name: 'Fast mode',
-                category: 'speed',
-                currentValue: true,
-              ),
-            ],
-          ),
-        );
+    test('does not render a boolean permission toggle alongside a permission '
+        'select, keeps additional permission selects, and keeps Speed label when '
+        'an earlier speed option is unknown', () {
+      final result = selectors(
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'perm-select',
+              name: 'Approval mode',
+              category: 'permissions',
+              currentValue: 'ask',
+              options: [
+                AcpConfigValue(value: 'ask', name: 'Ask'),
+                AcpConfigValue(value: 'auto', name: 'Auto'),
+              ],
+            ),
+            AcpSelectConfigOption(
+              id: 'sandbox-select',
+              name: 'Sandbox',
+              category: 'permissions',
+              currentValue: 'workspace',
+              options: [
+                AcpConfigValue(value: 'workspace', name: 'Workspace'),
+                AcpConfigValue(value: 'full', name: 'Full'),
+              ],
+            ),
+            AcpBooleanConfigOption(
+              id: 'perm-bool',
+              name: 'Auto-approve edits',
+              category: 'permission',
+              currentValue: false,
+            ),
+            AcpUnknownConfigOption(
+              id: 'speed-unknown',
+              name: 'Future speed',
+              category: 'speed',
+              type: 'slider',
+              raw: {},
+            ),
+            AcpBooleanConfigOption(
+              id: 'speed-bool',
+              name: 'Fast mode',
+              category: 'speed',
+              currentValue: true,
+            ),
+          ],
+        ),
+      );
 
-        expect(result.map((item) => item.label), ['Speed', 'Permission']);
-      },
-    );
+      expect(result.map((item) => item.label), [
+        'Speed',
+        'Permission',
+        'Sandbox',
+      ]);
+    });
   });
 }

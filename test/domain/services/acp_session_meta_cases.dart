@@ -315,6 +315,49 @@ void registerDomainServicesAcpSessionMetaTests() {
         expect(asked, ['a', 'b', 'c']);
         expect(mostRunning, 2);
       });
+
+      test('early invalidation pumps queued requests and preserves replacement '
+          'requests during in-flight queries', () async {
+        final pending = <String, List<Completer<AcpSessionStatus?>>>{};
+        final asked = <String>[];
+        final lookup = AcpSessionStatusLookup((id) {
+          asked.add(id);
+          final completer = Completer<AcpSessionStatus?>();
+          pending.putIfAbsent(id, () => []).add(completer);
+          return completer.future;
+        }, maxConcurrent: 1);
+        addTearDown(lookup.dispose);
+
+        // Invalidate 'a' before its initial yield completes: 'b' must still
+        // be dispatched once 'a' exits early.
+        lookup
+          ..request('a')
+          ..request('b')
+          ..invalidate('a');
+        await pumpAcpEventLoop();
+        expect(asked, ['b']);
+        pending['b']!.single.complete(AcpSessionStatus.open);
+        await pumpAcpEventLoop();
+        expect(lookup.isOpen('b'), isTrue);
+
+        // Request 'c', invalidate while in flight, then request 'c' again
+        // (e.g. archive followed by unarchive before the first query returns).
+        // The stale reply is discarded and the replacement query runs next.
+        lookup.request('c');
+        await pumpAcpEventLoop();
+        expect(asked, ['b', 'c']);
+        lookup
+          ..invalidate('c')
+          ..request('c');
+        pending['c']!.first.complete(AcpSessionStatus.saved);
+        await pumpAcpEventLoop();
+        expect(asked, ['b', 'c', 'c']);
+        expect(lookup.isAnswered('c'), isFalse);
+
+        pending['c']!.last.complete(AcpSessionStatus.open);
+        await pumpAcpEventLoop();
+        expect(lookup.isOpen('c'), isTrue);
+      });
     });
 
     group('options before a session exists', () {
@@ -1054,7 +1097,7 @@ void registerDomainServicesAcpSessionMetaTests() {
             // Replayed old timestamp does not overwrite sessionUpdatedAt.
             transport.notify('session/update', {
               'sessionId': key.acpSessionId,
-              'isReplay': true,
+              '_meta': {'isReplay': true},
               'update': {
                 'sessionUpdate': 'session_info_update',
                 'updatedAt': '2025-01-01T00:00:00.000Z',

@@ -6523,6 +6523,7 @@ class _SessionController {
       'title': title,
       'description': ?boundedDetail,
     });
+    _applyReceivedSessionUpdates();
     final previousRetry = _activeRetryNotice;
     _activeRetryNotice = notice;
     _update(
@@ -7445,6 +7446,8 @@ class _SessionController {
         ):
           final isHistorical =
               notification.isReplay ||
+              notification.meta['isReplay'] == true ||
+              notification.update.meta['isReplay'] == true ||
               _historicalNotifications[notification] == true;
           var changed = false;
           if (hasTitle) {

@@ -1056,7 +1056,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       );
       final reconnectTransport = connector.transports[keyA.bridgeId]!;
       expect(
-        reconnectTransport.paramsFor('session/load').last['systemPrompt'],
+        reconnectTransport.paramsFor('session/resume').last['systemPrompt'],
         {
           'mode': 'override',
           'content': [

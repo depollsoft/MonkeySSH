@@ -1200,6 +1200,21 @@ void main() {
           find.byKey(const ValueKey('acp-workspace-system-prompt-mode')),
         );
         expect(segmented.selected, isEmpty);
+
+        // Typing instructions switches the selector to Append and clears the
+        // inherited note immediately.
+        final instructionsField = find.byKey(
+          const ValueKey('acp-workspace-instructions'),
+        );
+        await tester.ensureVisible(instructionsField);
+        await tester.enterText(instructionsField, 'Always run tests.');
+        await tester.pumpAndSettle();
+        expect(inheritedNote, findsNothing);
+        final updatedSegmented = tester
+            .widget<SegmentedButton<AcpSystemPromptMode>>(
+              find.byKey(const ValueKey('acp-workspace-system-prompt-mode')),
+            );
+        expect(updatedSegmented.selected, {AcpSystemPromptMode.append});
       },
     );
   });
