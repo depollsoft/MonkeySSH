@@ -46,6 +46,8 @@ import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.d
 import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
+import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
@@ -53,9 +55,11 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
+import 'package:monkeyssh/presentation/widgets/acp_live_tool_ticker.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_subagent_row.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
@@ -5828,6 +5832,429 @@ void main() {
 
       expect(manager.detached, isEmpty);
       expect(manager.retryReconnectCalls.last.resetAttempts, isTrue);
+    },
+  );
+
+  testWidgets(
+    'suppresses ongoing activity bar flicker for quick tool calls while '
+    'surfacing sustained tools and immediate background work',
+    (tester) async {
+      final key = fakeAcpKey();
+      final streamingSession = fakeAcpSession(
+        key: key,
+        promptStatus: AcpPromptStatus.streaming,
+      );
+      final manager = FakeAcpSessionManager(sessions: [streamingSession]);
+      addTearDown(manager.dispose);
+
+      Future<void> emitAndPump(AcpSessionManagerState next) async {
+        manager.emit(next);
+        await tester.pump();
+        await tester.pump();
+      }
+
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          size: const Size(427, 800),
+          embedded: true,
+          connectOnMount: false,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(AcpOngoingActivityBar), findsNothing);
+
+      // A quick 100ms foreground tool never pops AcpOngoingActivityBar into
+      // the bottom dock.
+      await emitAndPump(
+        AcpSessionManagerState(
+          sessions: [
+            streamingSession.copyWith(
+              liveTools: {
+                'edit-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'pending',
+                  title: 'Edit turns.mjs',
+                  startedAt: DateTime.now(),
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(AcpOngoingActivityBar), findsNothing);
+
+      await emitAndPump(AcpSessionManagerState(sessions: [streamingSession]));
+      await tester.pump(kAcpOngoingToolActivityAppearDelay);
+      expect(find.byType(AcpOngoingActivityBar), findsNothing);
+
+      // A sustained foreground tool surfaces after the dwell window, stays
+      // steady across a 100ms gap while the turn is still streaming, and
+      // clears immediately once the turn goes idle.
+      await emitAndPump(
+        AcpSessionManagerState(
+          sessions: [
+            streamingSession.copyWith(
+              liveTools: {
+                'test-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'pending',
+                  title: 'Run tests',
+                  startedAt: DateTime.now(),
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.byType(AcpOngoingActivityBar), findsNothing);
+
+      await tester.pump(kAcpOngoingToolActivityAppearDelay);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(AcpOngoingActivityBar), findsOneWidget);
+      expect(find.text('1 queued'), findsOneWidget);
+
+      // Brief idle gap during a streaming turn keeps the bar steady.
+      await emitAndPump(AcpSessionManagerState(sessions: [streamingSession]));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(AcpOngoingActivityBar), findsOneWidget);
+
+      // Next tool arrives during the grace window: updates in-place.
+      await emitAndPump(
+        AcpSessionManagerState(
+          sessions: [
+            streamingSession.copyWith(
+              liveTools: {
+                'test-2': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'in_progress',
+                  title: 'Run lint',
+                  startedAt: DateTime.now(),
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      expect(find.byType(AcpOngoingActivityBar), findsOneWidget);
+      expect(find.text('1 running'), findsOneWidget);
+
+      // Once the turn becomes idle with no active tools, the bar hides
+      // without waiting for the streaming grace timer.
+      await emitAndPump(
+        AcpSessionManagerState(
+          sessions: [
+            streamingSession.copyWith(
+              promptStatus: AcpPromptStatus.idle,
+              liveTools: const {},
+            ),
+          ],
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(AcpOngoingActivityBar), findsNothing);
+
+      // Non-ephemeral work (such as a scheduled wakeup) surfaces immediately
+      // without waiting for the foreground tool dwell delay.
+      await emitAndPump(
+        AcpSessionManagerState(
+          sessions: [
+            streamingSession.copyWith(
+              promptStatus: AcpPromptStatus.idle,
+              backgroundWork: AcpBackgroundWork(
+                watches: {
+                  'sched-1': AcpLiveBackgroundWatch(
+                    sessionId: key.acpSessionId,
+                    taskId: 'sched-1',
+                    startedAt: DateTime(2026),
+                    kind: AcpBackgroundWatchKind.schedule,
+                    description: 'Check deploy status',
+                  ),
+                },
+              ),
+            ),
+          ],
+        ),
+      );
+      expect(find.byType(AcpOngoingActivityBar), findsOneWidget);
+      expect(find.text('Scheduled: Check deploy status'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'suppresses hosted bottom-bar activity chip flicker for quick tool calls',
+    (tester) async {
+      final key = fakeAcpKey();
+      final actions = AcpChatActionsController();
+      addTearDown(actions.dispose);
+      final streamingSession = fakeAcpSession(
+        key: key,
+        promptStatus: AcpPromptStatus.streaming,
+      );
+      final manager = FakeAcpSessionManager(sessions: [streamingSession]);
+      addTearDown(manager.dispose);
+
+      Future<void> emitAndPump(AcpSessionManagerState next) async {
+        manager.emit(next);
+        await tester.pump();
+        await tester.pump();
+      }
+
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          size: const Size(427, 800),
+          embedded: true,
+          connectOnMount: false,
+          chatActions: actions,
+          hostsActivityInBottomBar: true,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(actions.activityChip.value, isNull);
+
+      // Quick 100ms tool call never flashes the hosted chip.
+      await emitAndPump(
+        AcpSessionManagerState(
+          sessions: [
+            streamingSession.copyWith(
+              liveTools: {
+                'edit-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'pending',
+                  title: 'Edit turns.mjs',
+                  startedAt: DateTime.now(),
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(actions.activityChip.value, isNull);
+
+      await emitAndPump(AcpSessionManagerState(sessions: [streamingSession]));
+      await tester.pump(kAcpOngoingToolActivityAppearDelay);
+      expect(actions.activityChip.value, isNull);
+
+      // Sustained tool call surfaces the chip after the dwell window.
+      await emitAndPump(
+        AcpSessionManagerState(
+          sessions: [
+            streamingSession.copyWith(
+              liveTools: {
+                'test-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'in_progress',
+                  title: 'Run tests',
+                  startedAt: DateTime.now(),
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      await tester.pump(kAcpOngoingToolActivityAppearDelay);
+      await tester.pump();
+      expect(actions.activityChip.value?.label, '1 running');
+    },
+  );
+
+  testWidgets(
+    'recomputes ongoing activity dwell when the active foreground tool is '
+    'replaced without an empty frame',
+    (tester) async {
+      var clock = DateTime(2026, 12, 4, 19);
+      final tool1Start = clock;
+      final visibleSnapshots = <bool>[];
+      AcpOngoingItem toolItem(String id, String title) => AcpOngoingItem(
+        AcpActivityKind.tool,
+        AcpActivityPhase.running,
+        title,
+        'Tool · Running',
+        AcpActivityDetailsTarget(title, 'Tool · Running'),
+      );
+
+      Widget buildGate(List<AcpOngoingItem> items, DateTime? startedAt) =>
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: AcpDebouncedOngoingActivity(
+                items: items,
+                agents: const [],
+                turnActive: true,
+                earliestToolStartedAt: startedAt,
+                now: () => clock,
+                builder: (context, items, agents, visible) {
+                  visibleSnapshots.add(visible);
+                  return Text(visible ? 'visible' : 'hidden');
+                },
+              ),
+            ),
+          );
+
+      await tester.pumpWidget(buildGate(const [], null));
+      await tester.pump();
+      expect(find.text('hidden'), findsOneWidget);
+
+      // First tool runs for 300ms (below the 400ms dwell).
+      await tester.pumpWidget(
+        buildGate([toolItem('t1', 'Edit a')], tool1Start),
+      );
+      clock = clock.add(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('hidden'), findsOneWidget);
+
+      // Replaced directly by a second tool without an empty intermediate frame:
+      // dwell resets to the new start time, so 110ms later it stays hidden.
+      final tool2Start = clock;
+      await tester.pumpWidget(
+        buildGate([toolItem('t2', 'Edit b')], tool2Start),
+      );
+      clock = clock.add(const Duration(milliseconds: 110));
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(find.text('hidden'), findsOneWidget);
+
+      // Second tool completes: never flashed visible.
+      await tester.pumpWidget(buildGate(const [], null));
+      clock = clock.add(kAcpOngoingToolActivityAppearDelay);
+      await tester.pump(kAcpOngoingToolActivityAppearDelay);
+      expect(visibleSnapshots, everyElement(isFalse));
+
+      // Terminal-only replacement (earliestToolStartedAt == null) also resets
+      // the dwell timer when the running terminal identity changes.
+      AcpOngoingItem terminalItem(String terminalId, String command) =>
+          AcpOngoingItem(
+            AcpActivityKind.terminal,
+            AcpActivityPhase.running,
+            command,
+            'Terminal · Running',
+            AcpActivityTerminalTarget((
+              sessionId: 'sess-1',
+              terminalId: terminalId,
+              command: command,
+            )),
+            titleIsCommand: true,
+          );
+
+      await tester.pumpWidget(
+        buildGate([terminalItem('term-1', 'git status')], null),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('hidden'), findsOneWidget);
+
+      await tester.pumpWidget(
+        buildGate([terminalItem('term-2', 'git diff')], null),
+      );
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(find.text('hidden'), findsOneWidget);
+
+      await tester.pumpWidget(buildGate(const [], null));
+      await tester.pump(kAcpOngoingToolActivityAppearDelay);
+      expect(visibleSnapshots, everyElement(isFalse));
+    },
+  );
+
+  testWidgets(
+    'retained subagent propagates live tool startedAt and dwells before '
+    'showing its live ticker',
+    (tester) async {
+      final key = fakeAcpKey();
+      final fixedStart = DateTime(2026, 12, 4, 19);
+      final baseSession = fakeAcpSession(key: key).copyWith(
+        childStates: {
+          'scout': (
+            status: 'running',
+            title: 'Reconnect review',
+            description: null,
+            canCancel: false,
+            stopping: false,
+          ),
+        },
+      );
+      final mapped = acpSessionSubagents(
+        baseSession.copyWith(
+          liveTools: {
+            acpScopedToolId('scout', 'quick-read'): AcpLiveTool(
+              sessionId: 'scout',
+              status: 'in_progress',
+              title: 'Quick read',
+              startedAt: fixedStart,
+            ),
+          },
+        ),
+        const [],
+      );
+      expect(mapped.single.toolActivity?.call.startedAt, fixedStart);
+
+      final manager = FakeAcpSessionManager(sessions: [baseSession]);
+      addTearDown(manager.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          size: const Size(427, 800),
+          embedded: true,
+          connectOnMount: false,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // Open the ongoing activity disclosure while the retained subagent is
+      // idle on tools, then start a fresh live tool and verify it dwells.
+      await tester.tap(find.text('1 subagent · 1 running'));
+      await tester.pump();
+      expect(find.byType(AcpSubagentRow), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AcpSubagentRow),
+          matching: find.byType(AcpLiveToolTicker),
+        ),
+        findsNothing,
+      );
+
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            baseSession.copyWith(
+              liveTools: {
+                acpScopedToolId('scout', 'quick-read'): AcpLiveTool(
+                  sessionId: 'scout',
+                  status: 'in_progress',
+                  title: 'Quick read',
+                  startedAt: DateTime.now(),
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        find.descendant(
+          of: find.byType(AcpSubagentRow),
+          matching: find.byType(AcpLiveToolTicker),
+        ),
+        findsNothing,
+      );
+
+      // Once the dwell elapses, the subagent row's live ticker appears.
+      await tester.pump(kAcpLiveToolTickerAppearDelay);
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(
+        find.descendant(
+          of: find.byType(AcpSubagentRow),
+          matching: find.byType(AcpLiveToolTicker),
+        ),
+        findsOneWidget,
+      );
     },
   );
 }

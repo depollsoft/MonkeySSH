@@ -377,12 +377,15 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           ),
           isFalse,
         );
+        final liveTool = state().liveTools[toolId];
+        expect(liveTool?.startedAt, isNotNull);
         expect(
-          state().liveTools[toolId],
+          liveTool,
           AcpLiveTool(
             sessionId: 'child',
             title: 'Watch CI',
             status: 'in_progress',
+            startedAt: liveTool?.startedAt,
           ),
         );
         expect(state().childStates['child'], (

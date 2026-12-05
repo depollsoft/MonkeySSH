@@ -6193,6 +6193,7 @@ class _SessionController {
       title: _activityTitle(update.title) ?? previous?.title ?? 'Tool call',
       status: status!,
       terminalIds: terminalIds,
+      startedAt: previous?.startedAt ?? _manager._clock(),
     );
     if (previous == next) return;
     final tools = Map.of(_state.liveTools);

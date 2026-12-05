@@ -178,20 +178,18 @@ class AcpSubagentRow extends StatelessWidget {
                 ),
               ),
             ),
-            if (activity != null)
-              Padding(
-                // Indented under the title: the ticker's icon starts at the
-                // title's text column.
-                padding: const EdgeInsets.only(
-                  left: AcpCardMetrics.textIndent,
-                  right: AcpCardMetrics.inset,
-                ),
-                child: AcpLiveToolTicker(
-                  active: activity.call,
-                  additionalActiveCount: activity.additionalCount,
-                  isRunning: activity.running,
-                ),
+            AcpDebouncedLiveToolTicker(
+              active: activity?.call,
+              additionalActiveCount: activity?.additionalCount ?? 0,
+              isRunning: activity?.running ?? false,
+              holdWhenIdle: isRunning,
+              // Indented under the title: the ticker's icon starts at the
+              // title's text column.
+              padding: const EdgeInsets.only(
+                left: AcpCardMetrics.textIndent,
+                right: AcpCardMetrics.inset,
               ),
+            ),
           ],
         ),
       ),

@@ -108,7 +108,8 @@ import '../widgets/acp_status_entry.dart';
 import '../widgets/acp_subagent_controls.dart';
 import '../widgets/acp_subagent_window.dart';
 import '../widgets/acp_terminal_output.dart';
-import '../widgets/acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+import '../widgets/acp_tool_chrome.dart'
+    show AcpCardLeading, AcpCardMetrics, AcpToolExpandTransition;
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
 import '../widgets/acp_unread_digest_bar.dart';
@@ -3329,45 +3330,71 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         entries,
         manager.runningTerminals(session.key),
       );
-      if (hostedInBottomBar) {
-        final summary = resolveAcpOngoingActivitySummary(
-          items: items,
-          agents: agents,
-        );
-        _scheduleHostedActivityChipSync(
-          summary == null
-              ? null
-              : AcpChatActivityChip(
-                  label: summary.label,
-                  icon: summary.icon,
-                  needsInput: summary.needsInput,
-                  onTap: _handleHostedActivityChipTap,
-                ),
-        );
-        return const SizedBox.shrink();
+      DateTime? earliestToolStartedAt;
+      for (final tool in session.liveTools.values) {
+        final startedAt = tool.startedAt;
+        if (startedAt != null &&
+            (earliestToolStartedAt == null ||
+                startedAt.isBefore(earliestToolStartedAt))) {
+          earliestToolStartedAt = startedAt;
+        }
       }
-      if (widget.chatActions != null) {
-        _scheduleHostedActivityChipSync(null);
-      }
-      if (items.isEmpty && agents.isEmpty) return const SizedBox.shrink();
-      return Padding(
-        // The transcript cards' edges, which the composer below shares, plus
-        // the dock's vertical gap so it never sits flush on a banner above.
-        padding: EdgeInsets.fromLTRB(
-          gutter + kAcpMessageThreadPadding.left,
-          6,
-          gutter + kAcpMessageThreadPadding.right,
-          0,
-        ),
-        child: AcpOngoingActivityBar(
-          key: ValueKey(session.key),
-          agents: agents,
-          onOpenAgent: _openSubagent,
-          items: items,
-          maxDetailHeight: height,
-          onSelect: _selectActivity,
-          onStop: _stopSubagent,
-        ),
+      return AcpDebouncedOngoingActivity(
+        key: ValueKey(('acp-ongoing-activity', session.key)),
+        items: items,
+        agents: agents,
+        turnActive: session.promptStatus != AcpPromptStatus.idle,
+        earliestToolStartedAt: earliestToolStartedAt,
+        builder: (context, visibleItems, visibleAgents, visible) {
+          if (hostedInBottomBar) {
+            final summary = visible
+                ? resolveAcpOngoingActivitySummary(
+                    items: visibleItems,
+                    agents: visibleAgents,
+                  )
+                : null;
+            _scheduleHostedActivityChipSync(
+              summary == null
+                  ? null
+                  : AcpChatActivityChip(
+                      label: summary.label,
+                      icon: summary.icon,
+                      needsInput: summary.needsInput,
+                      onTap: _handleHostedActivityChipTap,
+                    ),
+            );
+            return const SizedBox.shrink();
+          }
+          if (widget.chatActions != null) {
+            _scheduleHostedActivityChipSync(null);
+          }
+          final expanded =
+              visible && (visibleItems.isNotEmpty || visibleAgents.isNotEmpty);
+          return AcpToolExpandTransition.builder(
+            expanded: expanded,
+            alignment: Alignment.bottomCenter,
+            childBuilder: (context) => Padding(
+              // The transcript cards' edges, which the composer below shares,
+              // plus the dock's vertical gap so it never sits flush on a
+              // banner above.
+              padding: EdgeInsets.fromLTRB(
+                gutter + kAcpMessageThreadPadding.left,
+                6,
+                gutter + kAcpMessageThreadPadding.right,
+                0,
+              ),
+              child: AcpOngoingActivityBar(
+                key: ValueKey(session.key),
+                agents: visibleAgents,
+                onOpenAgent: _openSubagent,
+                items: visibleItems,
+                maxDetailHeight: height,
+                onSelect: _selectActivity,
+                onStop: _stopSubagent,
+              ),
+            ),
+          );
+        },
       );
     }
 

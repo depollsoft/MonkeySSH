@@ -330,7 +330,12 @@ void main() {
           await tester.pumpWidget(
             build(AcpToolStatus.running, firstOutput: 'matches: 3'),
           );
-          await tester.pump();
+          // Remains collapsed during the dwell window so sub-second calls do
+          // not flash open and shut.
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(find.textContaining('matches: 3'), findsNothing);
+
+          await tester.pump(kAcpToolAutoExpandDelay);
           expect(find.textContaining('matches: 3'), findsOneWidget);
           expect(find.textContaining('result: …'), findsNothing);
 
@@ -513,6 +518,98 @@ void main() {}
         expect(find.byType(AcpCodeBlock), findsOneWidget);
         expect(find.text('Summary'), findsOneWidget);
         expect(find.textContaining('void main()'), findsOneWidget);
+      });
+
+      testWidgets('quick active tool call with diff never auto-expands and collapses '
+          'without flashing an empty box', (tester) async {
+        var clock = DateTime(2026, 12, 4, 19);
+        AcpToolCall editCall(AcpToolStatus status) => AcpToolCall(
+          id: 'quick-edit',
+          title: 'Editing turns.mjs',
+          kind: AcpToolKind.edit,
+          status: status,
+          startedAt: DateTime(2026, 12, 4, 19),
+          diffs: const [
+            AcpDiff(
+              path: 'harness/turns.mjs',
+              unifiedDiff: '@@ -1 +1,2 @@\n-old line\n+new line 1\n+new line 2',
+            ),
+          ],
+        );
+
+        Widget buildCall(AcpToolCall call, {bool disableAnimations = false}) =>
+            MaterialApp(
+              theme: FluttyTheme.dark,
+              home: MediaQuery(
+                data: MediaQueryData(disableAnimations: disableAnimations),
+                child: Scaffold(
+                  body: SingleChildScrollView(
+                    child: AcpToolCallView(toolCall: call, now: () => clock),
+                  ),
+                ),
+              ),
+            );
+
+        // Mount a freshly started pending edit that already carries a diff.
+        await tester.pumpWidget(buildCall(editCall(AcpToolStatus.pending)));
+        await tester.pump();
+        final collapsedHeight = tester
+            .getSize(find.byType(AcpToolCallView))
+            .height;
+        expect(find.byType(AcpDiffView), findsNothing);
+
+        // Finishes after 92ms: never auto-expands, height stays rock-steady.
+        clock = clock.add(const Duration(milliseconds: 92));
+        await tester.pump(const Duration(milliseconds: 92));
+        expect(find.byType(AcpDiffView), findsNothing);
+        expect(
+          tester.getSize(find.byType(AcpToolCallView)).height,
+          closeTo(collapsedHeight, 0.1),
+        );
+
+        await tester.pumpWidget(buildCall(editCall(AcpToolStatus.completed)));
+        await tester.pump(kAcpToolAutoExpandDelay);
+        expect(find.byType(AcpDiffView), findsNothing);
+        expect(
+          tester.getSize(find.byType(AcpToolCallView)).height,
+          closeTo(collapsedHeight, 0.1),
+        );
+
+        // A long-running tool auto-expands once it crosses the dwell delay,
+        // and keeps its diff mounted while sliding shut on completion (no
+        // empty box mid-collapse).
+        final longStart = clock;
+        AcpToolCall longEdit(AcpToolStatus status) => AcpToolCall(
+          id: 'long-edit',
+          title: 'Editing harness.mjs',
+          kind: AcpToolKind.edit,
+          status: status,
+          startedAt: longStart,
+          diffs: const [
+            AcpDiff(
+              path: 'harness/harness.mjs',
+              unifiedDiff: '@@ -1 +1,2 @@\n-before\n+after 1\n+after 2',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(buildCall(longEdit(AcpToolStatus.running)));
+        await tester.pump();
+        expect(find.byType(AcpDiffView), findsNothing);
+
+        clock = clock.add(kAcpToolAutoExpandDelay);
+        await tester.pump(kAcpToolAutoExpandDelay);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(AcpDiffView), findsOneWidget);
+
+        await tester.pumpWidget(buildCall(longEdit(AcpToolStatus.completed)));
+        await tester.pump();
+        // Mid-collapse (75ms of 150ms): diff is still rendered while shrinking.
+        await tester.pump(const Duration(milliseconds: 75));
+        expect(find.byType(AcpDiffView), findsOneWidget);
+        // Once collapsed, the diff unmounts cleanly.
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byType(AcpDiffView), findsNothing);
       });
 
       testWidgets('renders a unified diff inside a tool call', (tester) async {

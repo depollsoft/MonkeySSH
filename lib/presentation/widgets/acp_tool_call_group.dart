@@ -131,7 +131,6 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
     final surfaces = AcpToolSurfaces.of(context);
     final monoStyle = AcpChatTypography.monoStyleOf(context);
     final summary = _summary;
-    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final active = summary.activeCall;
     final surfaceBackground = surfaces.header;
     final primaryText = legibleDiffColor(
@@ -348,109 +347,75 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                         ),
                       ),
                     ),
-                    if (!_expanded && active != null) ...[
-                      Divider(height: 1, thickness: 1, color: surfaces.divider),
-                      AcpLiveToolTicker(
-                        active: active,
-                        additionalActiveCount: summary.additionalActiveCount,
-                        isRunning: summary.isRunning,
-                      ),
-                    ],
+                    AcpDebouncedLiveToolTicker(
+                      active: active,
+                      additionalActiveCount: summary.additionalActiveCount,
+                      isRunning: summary.isRunning,
+                      visible: !_expanded,
+                      showTopDivider: true,
+                    ),
                   ],
                 ),
               ),
             ),
           ),
-          _ToolGroupBody(
-            reduceMotion: reduceMotion,
-            child: _expanded
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var index = 0; index < visibleCount; index++) ...[
-                        Divider(
-                          height: 1,
-                          thickness: 1,
-                          color: surfaces.divider,
+          AcpToolExpandTransition.builder(
+            expanded: _expanded,
+            childBuilder: (context) => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var index = 0; index < visibleCount; index++) ...[
+                  Divider(height: 1, thickness: 1, color: surfaces.divider),
+                  AcpToolCallView(
+                    key: ValueKey('group-tool-${widget.entries[index].id}'),
+                    toolCall: widget.entries[index].toolCall,
+                    grouped: true,
+                    autoExpandWhenActive: false,
+                    revealToken:
+                        widget.revealEntryId == widget.entries[index].id
+                        ? widget.revealToken
+                        : null,
+                    onOpenLocation: widget.onOpenLocation,
+                    onTapLink: widget.onTapLink,
+                  ),
+                ],
+                if (remainingCount > 0) ...[
+                  Divider(height: 1, thickness: 1, color: surfaces.divider),
+                  InkWell(
+                    key: const ValueKey('acp-tool-group-show-more'),
+                    onTap: () =>
+                        setState(() => _visibleLimit += _kToolGroupPageSize),
+                    borderRadius: const BorderRadius.vertical(
+                      bottom: Radius.circular(FluttyTheme.radiusSm),
+                    ),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
                         ),
-                        AcpToolCallView(
-                          key: ValueKey(
-                            'group-tool-${widget.entries[index].id}',
-                          ),
-                          toolCall: widget.entries[index].toolCall,
-                          grouped: true,
-                          autoExpandWhenActive: false,
-                          revealToken:
-                              widget.revealEntryId == widget.entries[index].id
-                              ? widget.revealToken
-                              : null,
-                          onOpenLocation: widget.onOpenLocation,
-                          onTapLink: widget.onTapLink,
-                        ),
-                      ],
-                      if (remainingCount > 0) ...[
-                        Divider(
-                          height: 1,
-                          thickness: 1,
-                          color: surfaces.divider,
-                        ),
-                        InkWell(
-                          key: const ValueKey('acp-tool-group-show-more'),
-                          onTap: () => setState(
-                            () => _visibleLimit += _kToolGroupPageSize,
-                          ),
-                          borderRadius: const BorderRadius.vertical(
-                            bottom: Radius.circular(FluttyTheme.radiusSm),
-                          ),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 44),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
-                              ),
-                              child: Center(
-                                child: Text(
-                                  'Show ${math.min(_kToolGroupPageSize, remainingCount)} more '
-                                  '($remainingCount remaining)',
-                                  style: monoStyle.copyWith(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
-                                    color: primaryText,
-                                  ),
-                                ),
-                              ),
+                        child: Center(
+                          child: Text(
+                            'Show ${math.min(_kToolGroupPageSize, remainingCount)} more '
+                            '($remainingCount remaining)',
+                            style: monoStyle.copyWith(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: primaryText,
                             ),
                           ),
                         ),
-                      ],
-                    ],
-                  )
-                : const SizedBox(width: double.infinity),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
         ],
       ),
-    );
-  }
-}
-
-class _ToolGroupBody extends StatelessWidget {
-  const _ToolGroupBody({required this.reduceMotion, required this.child});
-
-  final bool reduceMotion;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    if (reduceMotion) {
-      return child;
-    }
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 150),
-      alignment: Alignment.topCenter,
-      curve: Curves.easeOut,
-      child: child,
     );
   }
 }
