@@ -910,6 +910,25 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(session.isNewFile, isFalse);
       });
 
+      test('saveCopy for a new-file draft uses owner-only permissions even if a 0644 file appeared at the target', () async {
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+        server.writeFile(
+          newPath,
+          _bytes('from another process\n'),
+          mode: 0x1A4,
+          group: 2000,
+        );
+        server.memberGroups.add(2000);
+
+        final copyPath = await session.saveCopy(server, _bytes('secret\n'));
+
+        expect(_text(server, copyPath), 'secret\n');
+        expect(server.modes[copyPath], 0x180);
+        expect(server.groups[copyPath], 1000);
+        expect(_text(server, newPath), 'from another process\n');
+      });
+
       test('detects a concurrent writer (including an empty file) during staging on posix and non-posix rename hosts without deleting it', () async {
         for (final posix in [true, false]) {
           for (final concurrentContent in ['concurrent\n', '']) {

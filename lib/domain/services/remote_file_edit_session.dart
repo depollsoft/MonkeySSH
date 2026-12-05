@@ -445,15 +445,20 @@ class RemoteFileEditSession {
   /// refused rather than followed. There is no in-place fallback: a host
   /// that refuses the scratch folder refuses the copy.
   Future<String> saveCopy(SftpClient sftp, Uint8List bytes) async {
-    SftpFileAttrs? current;
-    try {
-      current = await sftp.stat(remotePath);
-    } on SftpStatusError catch (error) {
-      if (error.code != SftpStatusCode.noSuchFile) rethrow;
+    final ({int? mode, int? groupID}) source;
+    if (_isNewFile) {
+      source = (mode: remoteUploadFileMode.value, groupID: null);
+    } else {
+      SftpFileAttrs? current;
+      try {
+        current = await sftp.stat(remotePath);
+      } on SftpStatusError catch (error) {
+        if (error.code != SftpStatusCode.noSuchFile) rethrow;
+      }
+      source = (current?.isFile ?? false)
+          ? (mode: _permissionsOf(current), groupID: current?.groupID)
+          : (mode: _baseline?.mode, groupID: _baseline?.groupID);
     }
-    final source = (current?.isFile ?? false)
-        ? (mode: _permissionsOf(current), groupID: current?.groupID)
-        : (mode: _baseline?.mode, groupID: _baseline?.groupID);
     final mode = SftpFileMode.value(source.mode ?? remoteUploadFileMode.value);
     for (var attempt = 1; attempt <= _maxCopyAttempts; attempt++) {
       final candidate = remoteFileCopyPath(remotePath, attempt);
