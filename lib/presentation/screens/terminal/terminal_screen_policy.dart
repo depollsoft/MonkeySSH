@@ -1806,6 +1806,49 @@ bool isSupportedTerminalFilePath(String path) {
       isRelativeTerminalFilePathCandidate(path);
 }
 
+/// Whether [path] ends with a filename carrying a recognized file extension.
+bool _hasRecognizedTerminalFileExtension(String path) {
+  final lastSlashIndex = path.lastIndexOf('/');
+  final basename = lastSlashIndex >= 0
+      ? path.substring(lastSlashIndex + 1)
+      : path;
+  final lastDotIndex = basename.lastIndexOf('.');
+  if (lastDotIndex <= 0 || lastDotIndex >= basename.length - 1) {
+    return false;
+  }
+  final extension = basename.substring(lastDotIndex + 1).toLowerCase();
+  return _terminalFilePathVerificationExtensionSet.contains(extension);
+}
+
+/// Whether [rawMatch] is a root-level source location such as `/main.dart:42:7`
+/// rather than a bare or dotted slash command such as `/v1.0` or `/skill:12`.
+bool _isRootSourceFileLocationMatch({
+  required String rawMatch,
+  required String candidate,
+}) {
+  if (!_hasRecognizedTerminalFileExtension(candidate)) {
+    return false;
+  }
+  final trimmedRaw = trimTerminalLinkCandidate(rawMatch.trim());
+  return _terminalFilePathStackTraceSuffixPattern.hasMatch(trimmedRaw);
+}
+
+/// Whether [path] is a bare `/` or a single-segment leading-slash token such as
+/// `/clear`, `/plan`, `/skill:doit`, or `/v1.0`.
+///
+/// Auto-detecting bare single-segment `/tokens` as file paths falsely linkifies
+/// agent slash commands in both terminals and native chat windows. Multi-segment
+/// absolute paths (`/tmp/output.log`, `/data/MODEL12`) and root directories
+/// with a trailing slash (`/tmp/`) contain a second `/` and stay linkified.
+bool _isBareOrSingleSegmentRootSlashPath(String path) {
+  if (!path.startsWith('/') ||
+      path.startsWith('//') ||
+      _optionalSlashWindowsDrivePrefixPattern.hasMatch(path)) {
+    return false;
+  }
+  return !path.substring(1).contains('/');
+}
+
 /// Whether a detected terminal path must be verified before becoming tappable.
 bool requiresTerminalFilePathVerification(String path) {
   if (isRelativeTerminalFilePathCandidate(path)) {
@@ -1816,14 +1859,7 @@ bool requiresTerminalFilePathVerification(String path) {
     return true;
   }
 
-  if (!path.startsWith('/')) {
-    return false;
-  }
-
-  final rootSegment = path.substring(1);
-  return rootSegment.isNotEmpty &&
-      !rootSegment.contains('/') &&
-      !rootSegment.contains('.');
+  return _isBareOrSingleSegmentRootSlashPath(path);
 }
 
 /// Whether a detected terminal path should currently behave like a link.
@@ -2252,16 +2288,70 @@ String? _leadingTerminalFilePathCandidate(String text) {
     return null;
   }
 
-  final candidate = trimTerminalFilePathCandidate(match.group(0)!);
-  return isSupportedTerminalFilePath(candidate) ? candidate : null;
+  final rawMatch = match.group(0)!;
+  final candidate = trimTerminalFilePathCandidate(rawMatch);
+  return isSupportedTerminalFilePath(candidate) &&
+          (!_isBareOrSingleSegmentRootSlashPath(candidate) ||
+              _isRootSourceFileLocationMatch(
+                rawMatch: rawMatch,
+                candidate: candidate,
+              ))
+      ? candidate
+      : null;
 }
+
+final _terminalWordCharacterPattern = RegExp(r'[\p{L}\p{N}]', unicode: true);
+final _terminalPromptSigilSuffixPattern = RegExp(r'[$%#>❯›»➜λ]$');
 
 bool _hasMeaningfulTextBeforeTrailingTerminalPath(
   String text,
-  Match trailingPathMatch,
-) => _trimTerminalPathContinuationPrefix(
-  text.substring(0, trailingPathMatch.start),
-).trim().isNotEmpty;
+  int trailingPathStart,
+) =>
+    _trimTerminalPathContinuationPrefix(text.substring(0, trailingPathStart))
+        .trim()
+        .isNotEmpty;
+
+/// Whether [text] before [trailingPathStart] contains prose/label words rather
+/// than a shell/CLI prompt prefix such as `❯`, `user@host:~$`, or `claude ❯`.
+bool _hasWordContextBeforeTrailingTerminalPath(
+  String text,
+  int trailingPathStart,
+) {
+  final prefix = _trimTerminalPathContinuationPrefix(
+    text.substring(0, trailingPathStart),
+  ).trim();
+  if (prefix.isEmpty || _terminalPromptSigilSuffixPattern.hasMatch(prefix)) {
+    return false;
+  }
+  return _terminalWordCharacterPattern.hasMatch(prefix);
+}
+
+bool _hasTerminalGutterDecorationBetweenLines({
+  required String previousLineText,
+  required String nextLineText,
+}) {
+  var previousEnd = previousLineText.length;
+  while (previousEnd > 0 &&
+      _isTerminalPathContinuationDecorationCharacter(
+        previousLineText[previousEnd - 1],
+      )) {
+    if (_isTerminalGutterDecorationCharacter(
+      previousLineText[previousEnd - 1],
+    )) {
+      return true;
+    }
+    previousEnd--;
+  }
+  var nextStart = 0;
+  while (nextStart < nextLineText.length &&
+      _isTerminalPathContinuationDecorationCharacter(nextLineText[nextStart])) {
+    if (_isTerminalGutterDecorationCharacter(nextLineText[nextStart])) {
+      return true;
+    }
+    nextStart++;
+  }
+  return false;
+}
 
 bool _endsWithTerminalPathContinuationBoundary(String path) =>
     path == '~' || path.endsWith('/');
@@ -2272,6 +2362,7 @@ bool _hasLeadingTerminalPathFragment(String text) =>
 bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   required String previousText,
   required String nextText,
+  required bool hadGutterDecoration,
 }) {
   final trimmedPreviousText = _trimTerminalPathContinuationSuffix(previousText);
   final trimmedNextText = trimTerminalLinePadding(nextText);
@@ -2282,28 +2373,88 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
     return false;
   }
 
+  final lastWhitespace = trimmedPreviousText.lastIndexOf(
+    _singleWhitespacePattern,
+  );
+  final trailingTokenStart = lastWhitespace + 1;
+  var hasPathDelimiter = false;
+  for (var i = trailingTokenStart; i < trimmedPreviousText.length; i++) {
+    final codeUnit = trimmedPreviousText.codeUnitAt(i);
+    if (codeUnit == 0x2f /* / */ ||
+        codeUnit == 0x5c /* \ */ ||
+        codeUnit == 0x7e /* ~ */ ) {
+      hasPathDelimiter = true;
+      break;
+    }
+  }
+  if (!hasPathDelimiter) {
+    return false;
+  }
+
+  final trailingToken = trailingTokenStart == 0
+      ? trimmedPreviousText
+      : trimmedPreviousText.substring(trailingTokenStart);
   final previousPathMatch = _terminalFilePathLineSuffixPattern.firstMatch(
-    trimmedPreviousText,
+    trailingToken,
   );
   if (previousPathMatch == null) {
     return false;
   }
 
+  final previousPathStart = trailingTokenStart + previousPathMatch.start;
   final previousPath = trimTerminalFilePathCandidate(
     previousPathMatch.group(0)!,
   );
   final previousHasLeadingContext =
       _hasMeaningfulTextBeforeTrailingTerminalPath(
         trimmedPreviousText,
-        previousPathMatch,
+        previousPathStart,
       );
+  final previousHasWordContext = _hasWordContextBeforeTrailingTerminalPath(
+    trimmedPreviousText,
+    previousPathStart,
+  );
+  final previousIsBareOrSingleSegmentRootSlash =
+      _isBareOrSingleSegmentRootSlashPath(previousPath);
+  if (previousIsBareOrSingleSegmentRootSlash) {
+    final isUnlabeledGutterWrap =
+        hadGutterDecoration &&
+        !previousHasLeadingContext &&
+        previousPath != '/' &&
+        trimmedNextText.startsWith('/');
+    if (!previousHasWordContext && !isUnlabeledGutterWrap) {
+      return false;
+    }
+  }
   final previousEndsWithBoundary = _endsWithTerminalPathContinuationBoundary(
     previousPath,
   );
   final nextLeadingPath = _leadingTerminalFilePathCandidate(trimmedNextText);
 
   if (_startsFreshTerminalFilePathLine(trimmedNextText)) {
-    return previousHasLeadingContext || previousEndsWithBoundary;
+    if (previousPath.endsWith('/') && trimmedNextText.startsWith('/')) {
+      return false;
+    }
+    if ((!hadGutterDecoration ||
+            (previousIsBareOrSingleSegmentRootSlash &&
+                !previousHasWordContext)) &&
+        trimmedNextText.startsWith('/')) {
+      final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
+        trimmedNextText,
+      );
+      if (nextTokenMatch != null) {
+        final nextToken = trimTerminalFilePathCandidate(
+          _trimTerminalPathContinuationSuffix(nextTokenMatch.group(0)!),
+        );
+        if (_isBareOrSingleSegmentRootSlashPath(nextToken) &&
+            !_hasRecognizedTerminalFileExtension(nextToken)) {
+          return false;
+        }
+      }
+    }
+    return previousHasLeadingContext ||
+        previousEndsWithBoundary ||
+        (hadGutterDecoration && trimmedNextText.startsWith('/'));
   }
 
   if (nextLeadingPath != null && !isExplicitTerminalFilePath(nextLeadingPath)) {
@@ -2318,14 +2469,218 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   return _hasLeadingTerminalPathFragment(trimmedNextText);
 }
 
-/// Whether adjacent rendered lines should be treated as one file-path span.
+/// Whether adjacent rendered lines should be treated as one file-path or
+/// wrapped-URL span.
 bool isTerminalPathContinuationAcrossLines({
   required String previousLineText,
   required String nextLineText,
-}) => _looksLikeTerminalPathContinuationAcrossRenderedLines(
-  previousText: previousLineText,
-  nextText: _trimTerminalPathContinuationPrefix(nextLineText),
-);
+}) {
+  final hadGutterDecoration = _hasTerminalGutterDecorationBetweenLines(
+    previousLineText: previousLineText,
+    nextLineText: nextLineText,
+  );
+  if (_endsInsideTerminalLinkToken(previousLineText)) {
+    return _looksLikeTerminalLinkContinuationAcrossRenderedLines(
+      previousText: previousLineText,
+      nextText: nextLineText,
+      hadGutterDecoration: hadGutterDecoration,
+    );
+  }
+  return _looksLikeTerminalPathContinuationAcrossRenderedLines(
+    previousText: previousLineText,
+    nextText: _trimTerminalPathContinuationPrefix(nextLineText),
+    hadGutterDecoration: hadGutterDecoration,
+  );
+}
+
+/// Maximum number of logical lines joined into a single rendered-line path or
+/// wrapped-URL continuation group. Applied symmetrically backward and forward
+/// so every row in an anchored group resolves the exact same row range with
+/// bounded work.
+const _maxTerminalPathContinuationLines = 128;
+
+String _joinTerminalPathContinuationLines(String previous, String next) =>
+    '${_trimTerminalPathContinuationSuffix(previous)}'
+    '${_trimTerminalPathContinuationPrefix(next)}';
+
+bool _canBeTerminalPathContinuationNextLine(String nextLineText) {
+  final trimmed = trimTerminalLinePadding(
+    _trimTerminalPathContinuationPrefix(nextLineText),
+  );
+  return trimmed.isNotEmpty && _isTerminalFilePathBodyCharacter(trimmed[0]);
+}
+
+bool _isSingleTokenTerminalContinuationFragment(String lineText) {
+  final core = _trimTerminalPathContinuationSuffix(
+    _trimTerminalPathContinuationPrefix(lineText),
+  );
+  return core.isNotEmpty && !_singleWhitespacePattern.hasMatch(core);
+}
+
+({int groupStartIndex, String accumulatedText}) _resolveTerminalPathWindowGroup(
+  List<({int start, int end, String text})> window,
+) {
+  var groupStartIndex = 0;
+  var accumulatedText = window[0].text;
+  for (var i = 1; i < window.length; i++) {
+    if (isTerminalPathContinuationAcrossLines(
+      previousLineText: accumulatedText,
+      nextLineText: window[i].text,
+    )) {
+      accumulatedText = _joinTerminalPathContinuationLines(
+        accumulatedText,
+        window[i].text,
+      );
+    } else {
+      groupStartIndex = i;
+      accumulatedText = window[i].text;
+    }
+  }
+  return (groupStartIndex: groupStartIndex, accumulatedText: accumulatedText);
+}
+
+/// Resolves the contiguous row range of the wrapped file-path or URL group
+/// containing [row], preserving accumulated logical-line context across
+/// multi-row hard wraps.
+({int startRow, int endRow, int signatureStartRow, int signatureEndRow})
+resolveTerminalPathSnapshotRowRange({
+  required int lineCount,
+  required int row,
+  required bool Function(int lineIndex) isWrappedAt,
+  required String Function(int lineIndex) lineTextAt,
+}) {
+  var signatureStartRow = row;
+  var signatureEndRow = row;
+  void recordInspectedRow(int lineIndex) {
+    if (lineIndex < signatureStartRow) {
+      signatureStartRow = lineIndex;
+    }
+    if (lineIndex > signatureEndRow) {
+      signatureEndRow = lineIndex;
+    }
+  }
+
+  final softLines = <int, ({int start, int end, String text})>{};
+  ({int start, int end, String text}) softLineAt(int lineIndex) {
+    var start = lineIndex;
+    recordInspectedRow(start);
+    while (start > 0 && isWrappedAt(start)) {
+      start--;
+      recordInspectedRow(start);
+    }
+    return softLines.putIfAbsent(start, () {
+      var end = lineIndex;
+      while (end + 1 < lineCount) {
+        recordInspectedRow(end + 1);
+        if (!isWrappedAt(end + 1)) {
+          break;
+        }
+        end++;
+      }
+      if (start == end) {
+        return (start: start, end: end, text: lineTextAt(start));
+      }
+      final buffer = StringBuffer();
+      for (var i = start; i <= end; i++) {
+        buffer.write(lineTextAt(i));
+      }
+      return (start: start, end: end, text: buffer.toString());
+    });
+  }
+
+  final currentLine = softLineAt(row);
+  // Candidate logical lines collected bottom-to-top from [currentLine] upward.
+  // Walking back through directly-joining lines and single-token continuation
+  // fragments first lets a single top-to-bottom pass locate the anchored group
+  // in linear time without quadratic chain re-checks.
+  final backwardLines = <({int start, int end, String text})>[currentLine];
+
+  bool extendBackwardTo(int maxLines) {
+    while (backwardLines.last.start > 0) {
+      final cursor = backwardLines.last;
+      if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
+        return false;
+      }
+      if (backwardLines.length >= maxLines) {
+        return true;
+      }
+
+      final previous = softLineAt(cursor.start - 1);
+      if (isTerminalPathContinuationAcrossLines(
+            previousLineText: previous.text,
+            nextLineText: cursor.text,
+          ) ||
+          (_isSingleTokenTerminalContinuationFragment(previous.text) &&
+              _canBeTerminalPathContinuationNextLine(previous.text))) {
+        backwardLines.add(previous);
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  final hitBackwardCap = extendBackwardTo(_maxTerminalPathContinuationLines);
+
+  var window = backwardLines.reversed.toList(growable: false);
+  var (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
+    window,
+  );
+
+  if (hitBackwardCap) {
+    // Even if the initial 128-line window reset [groupStartIndex] onto a later
+    // path-like fragment (for example `/seg/part` after slashless URL chunks),
+    // an earlier anchor up to 128 lines before that reset point may still own
+    // the chain. Extend backward to cover that anchor and re-evaluate so rows
+    // past the original anchor's cap stay standalone instead of splitting off
+    // an unanchored suffix.
+    final extraLinesNeeded =
+        _maxTerminalPathContinuationLines - groupStartIndex;
+    extendBackwardTo(backwardLines.length + extraLinesNeeded);
+    if (backwardLines.length > window.length) {
+      window = backwardLines.reversed.toList(growable: false);
+      (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
+        window,
+      );
+      if (window.length - groupStartIndex > _maxTerminalPathContinuationLines) {
+        return (
+          startRow: currentLine.start,
+          endRow: currentLine.end,
+          signatureStartRow: signatureStartRow,
+          signatureEndRow: signatureEndRow,
+        );
+      }
+    }
+  }
+
+  final startRow = window[groupStartIndex].start;
+
+  var groupLineCount = window.length - groupStartIndex;
+  var endRow = currentLine.end;
+  while (groupLineCount < _maxTerminalPathContinuationLines &&
+      endRow + 1 < lineCount) {
+    final nextLine = softLineAt(endRow + 1);
+    if (!isTerminalPathContinuationAcrossLines(
+      previousLineText: accumulatedText,
+      nextLineText: nextLine.text,
+    )) {
+      break;
+    }
+    accumulatedText = _joinTerminalPathContinuationLines(
+      accumulatedText,
+      nextLine.text,
+    );
+    endRow = nextLine.end;
+    groupLineCount++;
+  }
+
+  return (
+    startRow: startRow,
+    endRow: endRow,
+    signatureStartRow: signatureStartRow,
+    signatureEndRow: signatureEndRow,
+  );
+}
 
 /// Whether a terminal buffer row may contain path-like content.
 ///
@@ -2372,6 +2727,7 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
     return _looksLikeTerminalPathContinuationAcrossRenderedLines(
       previousText: previousText,
       nextText: nextText,
+      hadGutterDecoration: hadGutterDecoration,
     );
   }
 
@@ -2381,6 +2737,7 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
   final normalizedToOriginalEnds = <int>[];
   var index = 0;
   var lineStart = 0;
+  var normalizedLineStart = 0;
 
   while (index < text.length) {
     final character = text[index];
@@ -2430,17 +2787,26 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
             continuationEnd,
           );
 
+      final trailingGapLength = index - trailingGapStart;
+      final previousNormalizedEnd =
+          (normalizedCharacters.length - trailingGapLength).clamp(
+            normalizedLineStart,
+            normalizedCharacters.length,
+          );
+      final previousText = normalizedCharacters
+          .sublist(normalizedLineStart, previousNormalizedEnd)
+          .join();
+
       final isPathContinuation =
           continuationEnd < text.length &&
           isContinuation(
-            previousText: text.substring(lineStart, trailingGapStart),
+            previousText: previousText,
             nextText: text.substring(continuationEnd, nextLineEnd),
             hadGutterDecoration: hadGutterDecoration,
           );
       if (isPathContinuation) {
         // Drop the trailing gap characters already emitted for the previous
         // line so the joined path stays contiguous in the normalized text.
-        final trailingGapLength = index - trailingGapStart;
         if (trailingGapLength > 0) {
           normalizedCharacters.removeRange(
             normalizedCharacters.length - trailingGapLength,
@@ -2476,6 +2842,7 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
       normalizedToOriginalStarts.add(index);
       normalizedToOriginalEnds.add(lineBreakEnd);
       lineStart = lineBreakEnd;
+      normalizedLineStart = normalizedCharacters.length;
       index = lineBreakEnd;
       continue;
     }
@@ -2513,8 +2880,14 @@ List<TerminalPathMatch> detectTerminalFilePathMatches(
       continue;
     }
 
-    final candidate = trimTerminalFilePathCandidate(match.group(0)!);
-    if (!isSupportedTerminalFilePath(candidate)) {
+    final rawMatch = match.group(0)!;
+    final candidate = trimTerminalFilePathCandidate(rawMatch);
+    if (!isSupportedTerminalFilePath(candidate) ||
+        (_isBareOrSingleSegmentRootSlashPath(candidate) &&
+            !_isRootSourceFileLocationMatch(
+              rawMatch: rawMatch,
+              candidate: candidate,
+            ))) {
       continue;
     }
 
@@ -2625,11 +2998,12 @@ bool _endsInsideTerminalLinkToken(String text) {
   if (trimmed.isEmpty) {
     return false;
   }
+  final lastWhitespace = trimmed.lastIndexOf(_singleWhitespacePattern);
   // Strip any leading decoration (e.g. a box border flush against the URL with
   // no separating space, as a TUI char-wraps a URL against its right edge) so
   // the token is recognized as a link rather than starting with the border.
   final lastToken = _trimTerminalPathContinuationPrefix(
-    trimmed.split(_singleWhitespacePattern).last,
+    lastWhitespace < 0 ? trimmed : trimmed.substring(lastWhitespace + 1),
   );
   return _terminalLinkPattern.matchAsPrefix(lastToken) != null;
 }

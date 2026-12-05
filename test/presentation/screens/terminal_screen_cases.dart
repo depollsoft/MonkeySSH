@@ -22915,6 +22915,224 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      testWidgets(
+        'slash commands do not get underlined even when matching a root entry',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer(
+            (_) async => SftpFileAttrs(mode: const SftpFileMode.value(1 << 14)),
+          );
+
+          await pumpScreen(tester);
+          session.terminal!.write('❯ /init\r\n❯ /doit\r\n❯ /skill:plan');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          expect(
+            tester
+                .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+                .inlineUnderlines,
+            isEmpty,
+          );
+          verifyNever(() => sftp.stat(any()));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
+        'resolves bordered file path and URL taps split right before a slash segment',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((_) async => SftpFileAttrs());
+
+          await pumpScreen(tester);
+          session.terminal!
+            ..write('\x1b[2J')
+            ..write('\x1b[1;1HRead /var \u2588')
+            ..write('\x1b[2;1H\u2502 /log/app.log')
+            ..write('\x1b[4;1HSee https://example.com \u2588')
+            ..write('\x1b[5;1H\u2502 /login')
+            ..write('\x1b[7;1H/Users \u2588')
+            ..write('\x1b[8;1H\u2502 /me/app/main.dart')
+            ..write('\x1b[10;1HRead /data \u2588')
+            ..write('\x1b[11;1H\u2502 /MODEL12');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 0)),
+            'monkeyssh-sftp-path:/var/log/app.log',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 1)),
+            'monkeyssh-sftp-path:/var/log/app.log',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(8, 3)),
+            'https://example.com/login',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 4)),
+            'https://example.com/login',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(2, 6)),
+            'monkeyssh-sftp-path:/Users/me/app/main.dart',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 7)),
+            'monkeyssh-sftp-path:/Users/me/app/main.dart',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 9)),
+            'monkeyssh-sftp-path:/data/MODEL12',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 10)),
+            'monkeyssh-sftp-path:/data/MODEL12',
+          );
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'resolves three-row gutter-wrapped paths and URLs when tapping any wrapped row',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((_) async => SftpFileAttrs());
+
+          await pumpScreen(tester);
+          session.terminal!
+            ..write('\x1b[2J')
+            ..write('\x1b[1;1HRead /Users/me/lib \u2588')
+            ..write('\x1b[2;1H\u2502 /node_mo \u2588')
+            ..write('\x1b[3;1H\u2502 dules/pkg/index.js')
+            ..write('\x1b[5;1HSee https://example.com \u2588')
+            ..write('\x1b[6;1H\u2502 /oauth \u2588')
+            ..write('\x1b[7;1H\u2502 /callback \u2502');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          for (final cell in const [
+            CellOffset(6, 0),
+            CellOffset(4, 1),
+            CellOffset(4, 2),
+          ]) {
+            expect(
+              view.resolveLinkTap!(cell),
+              'monkeyssh-sftp-path:/Users/me/lib/node_modules/pkg/index.js',
+              reason: 'tapped $cell',
+            );
+          }
+          for (final cell in const [
+            CellOffset(8, 4),
+            CellOffset(4, 5),
+            CellOffset(4, 6),
+          ]) {
+            expect(
+              view.resolveLinkTap!(cell),
+              'https://example.com/oauth/callback',
+              reason: 'tapped $cell',
+            );
+          }
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'resolves long 16-row gutter-wrapped URL taps on desktop from first and last rows',
+        (tester) async {
+          await pumpScreen(tester);
+          final fragments = List<String>.generate(
+            15,
+            (index) => 'chunk${index.toString().padLeft(2, '0')}abcdef',
+          );
+          final expectedUrl =
+              'https://example.com/oauth?state=seed00${fragments.join()}';
+
+          session.terminal!
+            ..write('\x1b[2J')
+            ..write(
+              '\x1b[1;1H\u2502 https://example.com/oauth?state=seed00 \u2502',
+            );
+          for (var i = 0; i < fragments.length; i++) {
+            session.terminal!.write(
+              '\x1b[${i + 2};1H\u2502 ${fragments[i]} \u2502',
+            );
+          }
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          for (final row in [0, 7, fragments.length]) {
+            expect(
+              view.resolveLinkTap!(CellOffset(4, row)),
+              expectedUrl,
+              reason: 'desktop tap on row $row',
+            );
+          }
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
+      testWidgets(
+        'invalidates cached path snapshots when a soft-wrapped continuation row is edited in place',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((_) async => SftpFileAttrs());
+
+          await pumpScreen(tester);
+          final terminal = session.terminal!;
+          final width = terminal.buffer.viewWidth;
+          // Row 0 ends with an anchored path; rows 1..2 form a soft-wrapped
+          // line (row 2 has isWrapped == true) that starts blank after `│`.
+          terminal
+            ..write('\x1b[2J')
+            ..write('\x1b[1;1HOpen /Users/me/lib')
+            ..write('\x1b[2;1H\u2502${' ' * width}');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          expect(terminal.buffer.lines[1].isWrapped, isFalse);
+          expect(terminal.buffer.lines[2].isWrapped, isTrue);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 0)),
+            'monkeyssh-sftp-path:/Users/me/lib',
+          );
+
+          // Edit only row 2 (leaving row 1's revision and isWrapped untouched)
+          // so rows 1..2 now continue row 0's path.
+          final row1RevisionBefore = terminal.buffer.lines[1].revision;
+          terminal.write('\x1b[3;1H/main.dart');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          expect(terminal.buffer.lines[1].revision, row1RevisionBefore);
+          expect(terminal.buffer.lines[2].isWrapped, isTrue);
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 0)),
+            'monkeyssh-sftp-path:/Users/me/lib/main.dart',
+          );
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       for (final (link, remotePath) in <(String, String?)>[
         (
           '.github/workflows/deploy-pr-preview.yml#L223',
