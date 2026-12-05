@@ -700,8 +700,11 @@ class _AcpComposerState extends State<AcpComposer>
   }
 
   void _syncFieldFromController() {
+    final needsCollapse =
+        _controller.isSelectionCollapsed && !_text.selection.isCollapsed;
     if (_controller.text != _text.text ||
-        _controller.caret != _text.selection.baseOffset) {
+        _controller.caret != _text.selection.baseOffset ||
+        needsCollapse) {
       _syncing = true;
       _text.value = TextEditingValue(
         text: _controller.text,
@@ -739,6 +742,11 @@ class _AcpComposerState extends State<AcpComposer>
     if (sendShortcut && _controller.canSend) {
       unawaited(_controller.send());
       return KeyEventResult.handled;
+    }
+    final isComposing =
+        _text.value.composing.isValid && !_text.value.composing.isCollapsed;
+    if (isComposing) {
+      return KeyEventResult.ignored;
     }
     final slashKey = switch (event.logicalKey) {
       LogicalKeyboardKey.arrowDown => _SlashKey.next,

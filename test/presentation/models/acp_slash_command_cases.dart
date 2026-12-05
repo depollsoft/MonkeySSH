@@ -47,7 +47,28 @@ void registerAcpSlashCommandTests() {
         expect(parseSlashQuery('https://example.com/deploy'), isNull);
         expect(parseSlashQuery('/tmp/deploy'), isNull);
         expect(parseSlashQuery('open /tmp/deploy'), isNull);
+        expect(
+          parseSlashQuery('open /dep/file.log', caret: 'open /dep'.length),
+          isNull,
+        );
+        expect(
+          parseSlashQuery(
+            'Please fix /Users/me/app/main.dart',
+            caret: 'Please fix /U'.length,
+          ),
+          isNull,
+        );
       });
+
+      test(
+        'activates when the caret is inside a single-segment command token',
+        () {
+          expect(
+            parseSlashQuery('Please /deploy now', caret: 'Please /dep'.length),
+            const AcpSlashQuery('dep', start: 7),
+          );
+        },
+      );
 
       test('stops once arguments (whitespace) begin', () {
         expect(parseSlashQuery('/deploy '), isNull);
@@ -58,7 +79,12 @@ void registerAcpSlashCommandTests() {
 
       test('ignores a doubled slash', () {
         expect(parseSlashQuery('//comment'), isNull);
+        expect(parseSlashQuery('//comment', caret: 1), isNull);
         expect(parseSlashQuery('note //comment'), isNull);
+        expect(
+          parseSlashQuery('note //comment', caret: 'note /'.length),
+          isNull,
+        );
       });
     });
 
@@ -87,6 +113,10 @@ void registerAcpSlashCommandTests() {
       test('matches on description when the name does not match', () {
         final result = matchSlashCommands('debugger', commands);
         expect(result.map((c) => c.name), ['debug']);
+        expect(
+          matchSlashCommands('debugger', commands, matchDescription: false),
+          isEmpty,
+        );
       });
 
       test('is case-insensitive', () {

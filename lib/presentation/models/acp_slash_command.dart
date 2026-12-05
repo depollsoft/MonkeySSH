@@ -39,44 +39,57 @@ class AcpSlashQuery {
   String toString() => 'AcpSlashQuery($query, start: $start)';
 }
 
-/// Detects whether [textBeforeCaret] ends with an active slash-command token.
+/// Detects whether the token containing [caret] in [text] is an active
+/// slash-command token.
 ///
-/// A command token is active when the whitespace-delimited token ending at the
-/// caret begins with a single `/` and contains no additional `/` (so paths like
-/// `/tmp/foo` or `lib/main.dart`, fractions like `1/2`, URLs, and `//` comments
-/// are never reinterpreted as commands). The token may appear at the start of
-/// the prompt or after any whitespace (spaces, tabs, or newlines).
-AcpSlashQuery? parseSlashQuery(String textBeforeCaret) {
-  if (textBeforeCaret.isEmpty) {
+/// When [caret] is omitted, it defaults to the end of [text]. A command token
+/// is active when the whitespace-delimited token around the caret begins with a
+/// single `/` and contains no additional `/` anywhere in the token (so paths
+/// like `/tmp/foo` or `/dep/file.log` with the caret inside the first segment,
+/// relative paths like `lib/main.dart`, fractions like `1/2`, URLs, and `//`
+/// comments are never reinterpreted as commands). The token may appear at the
+/// start of the prompt or after any whitespace (spaces, tabs, or newlines).
+AcpSlashQuery? parseSlashQuery(String text, {int? caret}) {
+  final clampedCaret = (caret ?? text.length).clamp(0, text.length);
+  if (clampedCaret == 0) {
     return null;
   }
-  var tokenStart = textBeforeCaret.length;
-  while (tokenStart > 0 &&
-      !_whitespacePattern.hasMatch(textBeforeCaret[tokenStart - 1])) {
+  var tokenStart = clampedCaret;
+  while (tokenStart > 0 && !_whitespacePattern.hasMatch(text[tokenStart - 1])) {
     tokenStart--;
   }
-  if (tokenStart == textBeforeCaret.length ||
-      textBeforeCaret[tokenStart] != '/') {
+  if (tokenStart == clampedCaret || text[tokenStart] != '/') {
     return null;
   }
-  final rest = textBeforeCaret.substring(tokenStart + 1);
-  if (rest.contains('/')) {
-    // A second slash indicates a `//` comment or a path such as `/tmp/foo`.
+  var tokenEnd = clampedCaret;
+  while (tokenEnd < text.length &&
+      !_whitespacePattern.hasMatch(text[tokenEnd])) {
+    tokenEnd++;
+  }
+  final fullTokenRest = text.substring(tokenStart + 1, tokenEnd);
+  if (fullTokenRest.contains('/')) {
+    // A second slash anywhere in the token indicates a `//` comment or a path
+    // such as `/tmp/foo`, even while the caret sits in the first segment.
     return null;
   }
-  return AcpSlashQuery(rest, start: tokenStart);
+  return AcpSlashQuery(
+    text.substring(tokenStart + 1, clampedCaret),
+    start: tokenStart,
+  );
 }
 
-/// Ranks [commands] against [query], matching on name and description.
+/// Ranks [commands] against [query], matching on name and optionally
+/// description.
 ///
 /// An empty query returns every command in its original order. Otherwise
 /// results are ordered by match quality: exact name, name prefix, name
-/// substring, then description substring. Matching is case-insensitive and
-/// stable within a rank tier.
+/// substring, then (when [matchDescription] is `true`) description substring.
+/// Matching is case-insensitive and stable within a rank tier.
 List<AcpAvailableCommand> matchSlashCommands(
   String query,
-  List<AcpAvailableCommand> commands,
-) {
+  List<AcpAvailableCommand> commands, {
+  bool matchDescription = true,
+}) {
   final normalized = query.toLowerCase();
   if (normalized.isEmpty) {
     return List<AcpAvailableCommand>.unmodifiable(commands);
@@ -94,7 +107,7 @@ List<AcpAvailableCommand> matchSlashCommands(
       rank = 1;
     } else if (name.contains(normalized)) {
       rank = 2;
-    } else if (description.contains(normalized)) {
+    } else if (matchDescription && description.contains(normalized)) {
       rank = 3;
     }
     if (rank != null) {
@@ -155,7 +168,7 @@ AcpSlashInsertion applySlashCommand({
     searchFrom = trimmedStart;
   } else {
     final clampedCaret = caret.clamp(0, fullText.length);
-    final query = parseSlashQuery(fullText.substring(0, clampedCaret));
+    final query = parseSlashQuery(fullText, caret: clampedCaret);
     tokenStart = query?.start ?? clampedCaret;
     searchFrom = clampedCaret;
   }

@@ -266,6 +266,9 @@ class AcpComposerController extends ChangeNotifier {
   /// The current caret offset within [text].
   int get caret => _caret;
 
+  /// Whether the composer's text selection is currently collapsed at [caret].
+  bool get isSelectionCollapsed => _selectionCollapsed;
+
   /// The ordered attachment drafts.
   List<AcpComposerAttachment> get attachments =>
       List<AcpComposerAttachment>.unmodifiable(_attachments);
@@ -1755,8 +1758,7 @@ class AcpComposerController extends ChangeNotifier {
       _slashCommands = const <AcpAvailableCommand>[];
       return;
     }
-    final textBeforeCaret = _text.substring(0, _caret.clamp(0, _text.length));
-    final query = parseSlashQuery(textBeforeCaret);
+    final query = parseSlashQuery(_text, caret: _caret);
     _slashQuery = query;
     if (query == null) {
       _slashCommands = const <AcpAvailableCommand>[];
@@ -1772,7 +1774,7 @@ class AcpComposerController extends ChangeNotifier {
       for (final command
           in _session?.availableCommands ?? const <AcpAvailableCommand>[])
         if (!clientNames.contains(command.name)) command,
-    ]);
+    ], matchDescription: isLeadingCommand);
   }
 
   void _setError(AcpComposerError error) {

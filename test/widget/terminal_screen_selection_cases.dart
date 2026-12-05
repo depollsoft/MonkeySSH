@@ -1262,16 +1262,50 @@ void registerTerminalScreenSelectionTests() {
 
       test('ignores slash commands while keeping multi-segment and trailing-slash paths', () {
         const text =
-            'Run /doit /compact /clear /skill:doit /init /dev /tmp /v1.0 /? '
-            'then open /tmp/ and /tmp/output.log and ~/project and lib/main.dart';
+            'Run /doit /compact /clear /skill:doit /skill:12 /init /dev /tmp '
+            '/v1.0 /v1.0:42 /main.dart /? then open /tmp/ and /tmp/output.log '
+            'and /main.dart:42:7 and ~/project and lib/main.dart';
         final detectedPaths = detectTerminalFilePaths(text);
 
         expect(detectedPaths.map((path) => path.path), [
           '/tmp/',
           '/tmp/output.log',
+          '/main.dart',
           '~/project',
           'lib/main.dart',
         ]);
+      });
+
+      test('preserves wrapped paths across lines without welding trailing slash commands', () {
+        expect(
+          detectTerminalFilePaths('List /tmp/\n/compact').map((p) => p.path),
+          ['/tmp/'],
+        );
+        expect(
+          detectTerminalFilePaths('Open /tmp ▐\n/project/main.dart ▐')
+              .map((p) => p.path),
+          ['/tmp/project/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /var █\n│ /log/app.log')
+              .map((p) => p.path),
+          ['/var/log/app.log'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /Us\ners/me/app/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/app/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /Users\n/me/app/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/app/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Open /Users/me/lib\n/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/lib/main.dart'],
+        );
       });
     });
 
@@ -2466,7 +2500,17 @@ void registerTerminalScreenSelectionTests() {
         ),
         ('❯ /doit', '/help', false),
         ('❯ /doit', 'lib/main.dart', false),
+        ('❯ /doit', '/tmp/output.log', false),
         ('Read /tmp/output.log', '/compact', false),
+        ('Read /tmp/', '/compact', false),
+        ('List /tmp/', '/compact', false),
+        ('Open /tmp ▐', '/project/main.dart ▐', true),
+        ('Read /var █', '│ /log/app.log', true),
+        ('Read /Us', 'ers/me/app/main.dart', true),
+        ('Read /Users', '/me/app/main.dart', true),
+        ('Open /Users/me/lib', '/main.dart', true),
+        ('See https://example.com █', '│ /login', true),
+        ('See https://example.com', '/login', false),
       ]) {
         test('joins "$previous" to "$next": $expected', () {
           expect(

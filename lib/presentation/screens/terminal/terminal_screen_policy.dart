@@ -1806,6 +1806,33 @@ bool isSupportedTerminalFilePath(String path) {
       isRelativeTerminalFilePathCandidate(path);
 }
 
+/// Whether [path] ends with a filename carrying a recognized file extension.
+bool _hasRecognizedTerminalFileExtension(String path) {
+  final lastSlashIndex = path.lastIndexOf('/');
+  final basename = lastSlashIndex >= 0
+      ? path.substring(lastSlashIndex + 1)
+      : path;
+  final lastDotIndex = basename.lastIndexOf('.');
+  if (lastDotIndex <= 0 || lastDotIndex >= basename.length - 1) {
+    return false;
+  }
+  final extension = basename.substring(lastDotIndex + 1).toLowerCase();
+  return _terminalFilePathVerificationExtensionSet.contains(extension);
+}
+
+/// Whether [rawMatch] is a root-level source location such as `/main.dart:42:7`
+/// rather than a bare or dotted slash command such as `/v1.0` or `/skill:12`.
+bool _isRootSourceFileLocationMatch({
+  required String rawMatch,
+  required String candidate,
+}) {
+  if (!_hasRecognizedTerminalFileExtension(candidate)) {
+    return false;
+  }
+  final trimmedRaw = trimTerminalLinkCandidate(rawMatch.trim());
+  return _terminalFilePathStackTraceSuffixPattern.hasMatch(trimmedRaw);
+}
+
 /// Whether [path] is a bare `/` or a single-segment leading-slash token such as
 /// `/clear`, `/plan`, `/skill:doit`, or `/v1.0`.
 ///
@@ -2261,12 +2288,19 @@ String? _leadingTerminalFilePathCandidate(String text) {
     return null;
   }
 
-  final candidate = trimTerminalFilePathCandidate(match.group(0)!);
+  final rawMatch = match.group(0)!;
+  final candidate = trimTerminalFilePathCandidate(rawMatch);
   return isSupportedTerminalFilePath(candidate) &&
-          !_isBareOrSingleSegmentRootSlashPath(candidate)
+          (!_isBareOrSingleSegmentRootSlashPath(candidate) ||
+              _isRootSourceFileLocationMatch(
+                rawMatch: rawMatch,
+                candidate: candidate,
+              ))
       ? candidate
       : null;
 }
+
+final _terminalWordCharacterPattern = RegExp('[A-Za-z0-9]');
 
 bool _hasMeaningfulTextBeforeTrailingTerminalPath(
   String text,
@@ -2274,6 +2308,44 @@ bool _hasMeaningfulTextBeforeTrailingTerminalPath(
 ) => _trimTerminalPathContinuationPrefix(
   text.substring(0, trailingPathMatch.start),
 ).trim().isNotEmpty;
+
+/// Whether [text] before [trailingPathMatch] contains prose/label words rather
+/// than only prompt or bullet punctuation such as `❯` or `>`.
+bool _hasWordContextBeforeTrailingTerminalPath(
+  String text,
+  Match trailingPathMatch,
+) => _terminalWordCharacterPattern.hasMatch(
+  _trimTerminalPathContinuationPrefix(
+    text.substring(0, trailingPathMatch.start),
+  ),
+);
+
+bool _hasTerminalGutterDecorationBetweenLines({
+  required String previousLineText,
+  required String nextLineText,
+}) {
+  var previousEnd = previousLineText.length;
+  while (previousEnd > 0 &&
+      _isTerminalPathContinuationDecorationCharacter(
+        previousLineText[previousEnd - 1],
+      )) {
+    if (_isTerminalGutterDecorationCharacter(
+      previousLineText[previousEnd - 1],
+    )) {
+      return true;
+    }
+    previousEnd--;
+  }
+  var nextStart = 0;
+  while (nextStart < nextLineText.length &&
+      _isTerminalPathContinuationDecorationCharacter(nextLineText[nextStart])) {
+    if (_isTerminalGutterDecorationCharacter(nextLineText[nextStart])) {
+      return true;
+    }
+    nextStart++;
+  }
+  return false;
+}
 
 bool _endsWithTerminalPathContinuationBoundary(String path) =>
     path == '~' || path.endsWith('/');
@@ -2305,7 +2377,11 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
     previousPathMatch.group(0)!,
   );
   if (previousPath != '/' &&
-      _isBareOrSingleSegmentRootSlashPath(previousPath)) {
+      _isBareOrSingleSegmentRootSlashPath(previousPath) &&
+      !_hasWordContextBeforeTrailingTerminalPath(
+        trimmedPreviousText,
+        previousPathMatch,
+      )) {
     return false;
   }
   final previousHasLeadingContext =
@@ -2319,15 +2395,19 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   final nextLeadingPath = _leadingTerminalFilePathCandidate(trimmedNextText);
 
   if (_startsFreshTerminalFilePathLine(trimmedNextText)) {
-    if (!previousEndsWithBoundary && trimmedNextText.startsWith('/')) {
+    if (previousPath.endsWith('/') && trimmedNextText.startsWith('/')) {
+      return false;
+    }
+    if (trimmedNextText.startsWith('/')) {
       final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
         trimmedNextText,
       );
       if (nextTokenMatch != null) {
         final nextToken = trimTerminalFilePathCandidate(
-          nextTokenMatch.group(0)!,
+          _trimTerminalPathContinuationSuffix(nextTokenMatch.group(0)!),
         );
-        if (_isBareOrSingleSegmentRootSlashPath(nextToken)) {
+        if (_isBareOrSingleSegmentRootSlashPath(nextToken) &&
+            !_hasRecognizedTerminalFileExtension(nextToken)) {
           return false;
         }
       }
@@ -2347,14 +2427,28 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
   return _hasLeadingTerminalPathFragment(trimmedNextText);
 }
 
-/// Whether adjacent rendered lines should be treated as one file-path span.
+/// Whether adjacent rendered lines should be treated as one file-path or
+/// wrapped-URL span.
 bool isTerminalPathContinuationAcrossLines({
   required String previousLineText,
   required String nextLineText,
-}) => _looksLikeTerminalPathContinuationAcrossRenderedLines(
-  previousText: previousLineText,
-  nextText: _trimTerminalPathContinuationPrefix(nextLineText),
-);
+}) {
+  final hadGutterDecoration = _hasTerminalGutterDecorationBetweenLines(
+    previousLineText: previousLineText,
+    nextLineText: nextLineText,
+  );
+  if (_looksLikeTerminalLinkContinuationAcrossRenderedLines(
+    previousText: previousLineText,
+    nextText: nextLineText,
+    hadGutterDecoration: hadGutterDecoration,
+  )) {
+    return true;
+  }
+  return _looksLikeTerminalPathContinuationAcrossRenderedLines(
+    previousText: previousLineText,
+    nextText: _trimTerminalPathContinuationPrefix(nextLineText),
+  );
+}
 
 /// Whether a terminal buffer row may contain path-like content.
 ///
@@ -2542,9 +2636,14 @@ List<TerminalPathMatch> detectTerminalFilePathMatches(
       continue;
     }
 
-    final candidate = trimTerminalFilePathCandidate(match.group(0)!);
+    final rawMatch = match.group(0)!;
+    final candidate = trimTerminalFilePathCandidate(rawMatch);
     if (!isSupportedTerminalFilePath(candidate) ||
-        _isBareOrSingleSegmentRootSlashPath(candidate)) {
+        (_isBareOrSingleSegmentRootSlashPath(candidate) &&
+            !_isRootSourceFileLocationMatch(
+              rawMatch: rawMatch,
+              candidate: candidate,
+            ))) {
       continue;
     }
 

@@ -1097,9 +1097,44 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
         controller.setText('please /dep', selectionCollapsed: false);
         expect(controller.isSlashActive, isFalse);
+        expect(controller.isSelectionCollapsed, isFalse);
 
         controller.setText('please /dep');
         expect(controller.isSlashActive, isTrue);
+        expect(controller.isSelectionCollapsed, isTrue);
+      });
+
+      test('does not activate inside a multi-slash path or match mid-prompt '
+          'tokens by description alone', () {
+        final manager = RecordingAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+              AcpAvailableCommand(
+                name: 'model',
+                description: 'Choose model options',
+              ),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+
+        controller.setText('open /dep/file.log', caret: 'open /dep'.length);
+        expect(controller.isSlashActive, isFalse);
+
+        controller.setText('note //comment', caret: 'note /'.length);
+        expect(controller.isSlashActive, isFalse);
+
+        // Description matching still works at the start of the prompt.
+        controller.setText('/opt');
+        expect(controller.slashCommands.map((c) => c.name), ['model']);
+
+        // Mid-prompt tokens only match command names so ordinary words like
+        // `/opt` do not hijack Enter for an unrelated command.
+        controller.setText('check /opt');
+        expect(controller.isSlashActive, isFalse);
       });
     });
 

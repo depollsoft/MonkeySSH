@@ -595,6 +595,97 @@ void registerWidgetAcpComposerTests() {
       },
     );
 
+    testWidgets(
+      'hardware enter yields to active IME composition before accepting slash '
+      'autocomplete',
+      (tester) async {
+        final controller = _makeController(
+          _RecordingManager(),
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(
+                name: 'deploy',
+                description: 'Deploy the build',
+              ),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        await _pump(tester, controller);
+
+        final fieldFinder = find.byType(TextField);
+        await tester.tap(fieldFinder);
+        await tester.pump();
+
+        final textController = tester.widget<TextField>(fieldFinder).controller!
+          ..value = const TextEditingValue(
+            text: 'Use /de',
+            selection: TextSelection.collapsed(offset: 7),
+            composing: TextRange(start: 4, end: 7),
+          );
+        await tester.pump();
+        expect(controller.isSlashActive, isTrue);
+
+        // Enter while composing must not swallow the key to accept `/deploy`.
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(controller.text, 'Use /de');
+
+        // Once composition commits, hardware Enter accepts the command.
+        textController.value = const TextEditingValue(
+          text: 'Use /de',
+          selection: TextSelection.collapsed(offset: 7),
+        );
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(controller.text, 'Use /deploy ');
+      },
+    );
+
+    testWidgets(
+      'toolbar end collapses a backward selection when reopening the slash '
+      'picker',
+      (tester) async {
+        final controller = _makeController(
+          _RecordingManager(),
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(
+                name: 'deploy',
+                description: 'Deploy the build',
+              ),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        final focus = AcpComposerFocusController();
+        await _pump(tester, controller, focusController: focus);
+
+        final fieldFinder = find.byType(TextField);
+        await tester.tap(fieldFinder);
+        await tester.pump();
+
+        final textController = tester.widget<TextField>(fieldFinder).controller!
+          ..value = const TextEditingValue(
+            text: 'Use /dep',
+            selection: TextSelection(baseOffset: 8, extentOffset: 5),
+          );
+        await tester.pump();
+        expect(controller.isSlashActive, isFalse);
+        expect(textController.selection.isCollapsed, isFalse);
+
+        focus.sendSpecialKey(TerminalKey.end);
+        await tester.pump();
+        expect(
+          textController.selection,
+          const TextSelection.collapsed(offset: 8),
+        );
+        expect(controller.isSlashActive, isTrue);
+        expect(find.text('/deploy'), findsOneWidget);
+      },
+    );
+
     testWidgets('large system paste becomes a removable text chip', (
       tester,
     ) async {

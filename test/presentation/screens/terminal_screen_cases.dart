@@ -22936,6 +22936,46 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      testWidgets(
+        'resolves bordered file path and URL taps split right before a slash segment',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat('/var/log/app.log'))
+              .thenAnswer((_) async => SftpFileAttrs());
+
+          await pumpScreen(tester);
+          session.terminal!
+            ..write('\x1b[2J')
+            ..write('\x1b[1;1HRead /var \u2588')
+            ..write('\x1b[2;1H\u2502 /log/app.log')
+            ..write('\x1b[4;1HSee https://example.com \u2588')
+            ..write('\x1b[5;1H\u2502 /login');
+          await _settle(tester);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 0)),
+            'monkeyssh-sftp-path:/var/log/app.log',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 1)),
+            'monkeyssh-sftp-path:/var/log/app.log',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(8, 3)),
+            'https://example.com/login',
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(4, 4)),
+            'https://example.com/login',
+          );
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       for (final (link, remotePath) in <(String, String?)>[
         (
           '.github/workflows/deploy-pr-preview.yml#L223',
