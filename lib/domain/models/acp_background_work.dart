@@ -271,20 +271,27 @@ final class AcpBackgroundToolView {
     this.exited = false,
     this.hasShellExit = false,
     this.exitedShellIds = const <String>[],
+    this.listedExitedShellIds = const <String>[],
   });
 
   /// Reads a view from a merged timeline entry.
   factory AcpBackgroundToolView.fromEntry(AcpToolCallEntry entry) {
+    final name = entry.name ?? _toolNameOf(entry.meta);
+    final input = _slimInput(entry.rawInput) ?? const <String, Object?>{};
     final contentFull = _joinedContentText(entry.content);
     final rawOutputFull = _joinedRawOutputText(entry.rawOutput);
     final shellExit = _shellExitInfoOf(entry.rawOutput);
+    final listedExitedShellIds =
+        _isListShellTool(name: name, title: entry.title, input: input)
+        ? _extractListedExitedShellIds([contentFull, rawOutputFull])
+        : const <String>[];
     return AcpBackgroundToolView(
       toolCallId: entry.toolCallId,
-      name: entry.name ?? _toolNameOf(entry.meta),
+      name: name,
       title: entry.title,
       kind: entry.toolKind,
       status: entry.status,
-      input: _slimInput(entry.rawInput) ?? const <String, Object?>{},
+      input: input,
       hasTerminal:
           entry.content.any((item) => item is AcpToolTerminal) ||
           entry.streamedTerminalId != null,
@@ -302,6 +309,7 @@ final class AcpBackgroundToolView {
           shellExit.hasShellExit,
       hasShellExit: shellExit.hasShellExit,
       exitedShellIds: shellExit.shellIds,
+      listedExitedShellIds: listedExitedShellIds,
     );
   }
 
@@ -359,6 +367,10 @@ final class AcpBackgroundToolView {
   /// entries.
   final List<String> exitedShellIds;
 
+  /// Completed shell identifiers extracted from untruncated `list_bash` /
+  /// `list_powershell` listings before head truncation.
+  final List<String> listedExitedShellIds;
+
   /// Returns this view with [update] merged in, the way the timeline merges
   /// tool call updates: fields an update carries replace earlier ones, and
   /// terminal output accumulates.
@@ -368,6 +380,9 @@ final class AcpBackgroundToolView {
         AcpJson.objectField(meta, 'terminal_output') ??
         AcpJson.objectField(meta, 'terminal_output_delta');
     final chunk = output == null ? null : AcpJson.string(output, 'data');
+    final mergedName = update.name ?? _toolNameOf(meta) ?? name;
+    final mergedTitle = update.title ?? title;
+    final mergedInput = _slimInput(update.rawInput) ?? input;
     final content = update.content;
     final contentFull = content == null ? null : _joinedContentText(content);
     final rawOutputFull = update.rawOutput == null
@@ -381,13 +396,24 @@ final class AcpBackgroundToolView {
         : _mergeUniqueIds(exitedShellIds, shellExit.shellIds);
     final mergedHasShellExit =
         hasShellExit || (shellExit?.hasShellExit ?? false);
+    final isListShell = _isListShellTool(
+      name: mergedName,
+      title: mergedTitle,
+      input: mergedInput,
+    );
+    final mergedListedExitedShellIds = !isListShell
+        ? const <String>[]
+        : _mergeUniqueUnboundedIds(
+            listedExitedShellIds,
+            _extractListedExitedShellIds([?contentFull, ?rawOutputFull]),
+          );
     return AcpBackgroundToolView(
       toolCallId: update.toolCallId.isNotEmpty ? update.toolCallId : toolCallId,
-      name: update.name ?? _toolNameOf(meta) ?? name,
-      title: update.title ?? title,
+      name: mergedName,
+      title: mergedTitle,
       kind: update.toolKind ?? kind,
       status: update.status ?? status,
-      input: _slimInput(update.rawInput) ?? input,
+      input: mergedInput,
       hasTerminal:
           hasTerminal ||
           meta['terminal_info'] is Map ||
@@ -411,6 +437,7 @@ final class AcpBackgroundToolView {
       exited: exited || meta['terminal_exit'] is Map || mergedHasShellExit,
       hasShellExit: mergedHasShellExit,
       exitedShellIds: mergedExitedShellIds,
+      listedExitedShellIds: mergedListedExitedShellIds,
     );
   }
 
@@ -469,7 +496,7 @@ final class AcpBackgroundToolView {
             : null);
     final match =
         _leading(_backgroundIdPattern) ??
-        _leading(_copilotBackgroundStartPattern);
+        (flagged ? _leading(_copilotBackgroundStartPattern) : null);
     if (!flagged && structuredId == null && match == null) return null;
     return AcpBackgroundCommandFacts(
       taskId:
@@ -830,20 +857,15 @@ final class AcpBackgroundToolView {
       }
     }
 
-    if (!hasCommand && status == AcpToolStatus.completed) {
-      final isListShellTool =
-          tool == 'list_bash' ||
-          tool == 'list_powershell' ||
-          (tool.isEmpty &&
-              (normalizedTitle == 'list_bash' ||
-                  normalizedTitle == 'list_powershell' ||
-                  normalizedTitle == 'listing shell sessions'));
-      if (isListShellTool) {
-        for (final match in _copilotListExitedShellPattern.allMatches(
-          _resultText,
-        )) {
-          add(match.group(1));
-        }
+    if (status == AcpToolStatus.completed &&
+        _isListShellTool(name: name, title: title, input: input)) {
+      for (final shellId in listedExitedShellIds) {
+        add(shellId);
+      }
+      for (final match in _copilotListExitedShellPattern.allMatches(
+        _resultText,
+      )) {
+        add(match.group(1));
       }
     }
 
@@ -871,6 +893,10 @@ final class AcpBackgroundToolView {
             exitedShellIds,
             other.exitedShellIds,
           ) &&
+          const ListEquality<String>().equals(
+            listedExitedShellIds,
+            other.listedExitedShellIds,
+          ) &&
           const DeepCollectionEquality().equals(input, other.input) &&
           const DeepCollectionEquality().equals(
             rawOutputMap,
@@ -897,6 +923,7 @@ final class AcpBackgroundToolView {
     exited,
     hasShellExit,
     const ListEquality<String>().hash(exitedShellIds),
+    const ListEquality<String>().hash(listedExitedShellIds),
     const DeepCollectionEquality().hash(input),
     const DeepCollectionEquality().hash(rawOutputMap),
     const DeepCollectionEquality().hash(toolResponse),
@@ -1346,6 +1373,48 @@ List<String> _mergeUniqueIds(List<String> existing, List<String> added) {
     }
   }
   return List<String>.unmodifiable(merged);
+}
+
+bool _isListShellTool({
+  required String? name,
+  required String? title,
+  required AcpJsonMap input,
+}) {
+  if (AcpJson.string(input, 'command') != null) return false;
+  final tool = name?.trim().toLowerCase() ?? '';
+  if (tool == 'list_bash' || tool == 'list_powershell') return true;
+  if (tool.isNotEmpty) return false;
+  final normalizedTitle = title?.trim().toLowerCase() ?? '';
+  return normalizedTitle == 'list_bash' ||
+      normalizedTitle == 'list_powershell' ||
+      normalizedTitle == 'listing shell sessions' ||
+      normalizedTitle == 'listing powershell sessions';
+}
+
+List<String> _extractListedExitedShellIds(Iterable<String> texts) {
+  final ids = <String>{};
+  for (final text in texts) {
+    if (text.isEmpty) continue;
+    for (final match in _copilotListExitedShellPattern.allMatches(text)) {
+      final candidate = match.group(1)?.trim();
+      if (candidate != null && candidate.isNotEmpty) {
+        ids.add(candidate);
+      }
+    }
+  }
+  return ids.isEmpty ? const <String>[] : List.unmodifiable(ids);
+}
+
+List<String> _mergeUniqueUnboundedIds(
+  List<String> existing,
+  List<String> added,
+) {
+  if (added.isEmpty) return existing;
+  if (existing.isEmpty) return added;
+  final merged = <String>{...existing, ...added};
+  return merged.length == existing.length
+      ? existing
+      : List<String>.unmodifiable(merged);
 }
 
 AcpJsonMap? _slimInput(Object? rawInput) {

@@ -685,22 +685,29 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(listBash.exitedCommandTaskIds, ['done_bg']);
 
-      // list_bash with more than 16 completed shells returns every completed
-      // row in the bounded list text instead of capping at 16.
+      // list_bash with 50 completed shells exceeds the 4096-char head limit;
+      // completed IDs must be extracted before truncation in both merge() and
+      // fromEntry().
       final manyCompletedRows = [
         'Active shell sessions:',
-        for (var i = 0; i < 18; i++)
+        for (var i = 0; i < 50; i++)
           '  shellId: done_$i, pid: ${200 + i}, mode: async, status: completed (exit code: 0), elapsed: 1s',
         '  shellId: still_live, pid: 300, mode: async, status: running',
       ].join('\n');
-      final listMany = _view([
+      expect(manyCompletedRows.length, greaterThan(4096));
+      final listUpdates = <Map<String, Object?>>[
         {
           'sessionUpdate': 'tool_call',
           'toolCallId': 'call_list_many',
           'title': 'Listing shell sessions',
           'kind': 'read',
-          'status': 'completed',
+          'status': 'pending',
           'rawInput': <String, Object?>{},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call_list_many',
+          'status': 'completed',
           'content': [
             {
               'type': 'content',
@@ -708,10 +715,68 @@ void registerDomainModelsAcpBackgroundWorkTests() {
             },
           ],
         },
+      ];
+      final expectedManyIds = [for (var i = 0; i < 50; i++) 'done_$i'];
+      final listMany = _view(listUpdates);
+      expect(listMany.exitedCommandTaskIds, expectedManyIds);
+      final listManyEntry = _apply(AcpTimelineBuilder(), listUpdates);
+      expect(
+        AcpBackgroundToolView.fromEntry(listManyEntry).exitedCommandTaskIds,
+        expectedManyIds,
+      );
+
+      // Foreground execute stdout starting with Copilot's background-start
+      // marker without an async flag must not create a phantom background
+      // command, even when no exit metadata is present.
+      final spoofedBackgroundStart = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_echo_start',
+          'title': 'echo fake start',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {
+            'command': "echo '<command started in background with shellId: 0>'",
+          },
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in background with shellId: 0>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command started in background with shellId: 0>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
       ]);
-      expect(listMany.exitedCommandTaskIds, [
-        for (var i = 0; i < 18; i++) 'done_$i',
-      ]);
+      expect(spoofedBackgroundStart.backgroundCommand, isNull);
+
+      // Async execute with mode: "async" still accepts the start-marker text
+      // fallback when structuredContent is omitted.
+      final asyncTextFallback = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_async_text_only',
+          'title': 'sleep 30',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': 'sleep 30', 'mode': 'async'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in background with shellId: 7>',
+              },
+            },
+          ],
+        },
+      ]).backgroundCommand!;
+      expect(asyncTextFallback.taskId, '7');
 
       // Command stdout echoing stop/exit text cannot spoof clearing a shell.
       final spoofedEcho = _view([

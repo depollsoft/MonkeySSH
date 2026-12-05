@@ -62,23 +62,24 @@ type acpBackgroundKey struct {
 }
 
 type acpBackgroundToolView struct {
-	toolCallID     string
-	name           string
-	title          string
-	kind           string
-	status         string
-	input          map[string]any
-	hasTerminal    bool
-	terminalOutput string
-	contentText    string
-	contentTail    string
-	rawOutputText  string
-	rawOutputTail  string
-	rawOutputMap   map[string]any
-	toolResponse   map[string]any
-	exited         bool
-	hasShellExit   bool
-	exitedShellIDs []string
+	toolCallID           string
+	name                 string
+	title                string
+	kind                 string
+	status               string
+	input                map[string]any
+	hasTerminal          bool
+	terminalOutput       string
+	contentText          string
+	contentTail          string
+	rawOutputText        string
+	rawOutputTail        string
+	rawOutputMap         map[string]any
+	toolResponse         map[string]any
+	exited               bool
+	hasShellExit         bool
+	exitedShellIDs       []string
+	listedExitedShellIDs []string
 }
 
 type acpBackgroundCommandItem struct {
@@ -582,6 +583,10 @@ func (v *acpBackgroundToolView) merge(
 	if _, ok := meta["terminal_info"].(map[string]any); ok {
 		v.hasTerminal = true
 	}
+	isListShell := v.isListShellTool()
+	if !isListShell {
+		v.listedExitedShellIDs = nil
+	}
 	if content != nil {
 		var parts []string
 		for _, item := range content {
@@ -598,11 +603,17 @@ func (v *acpBackgroundToolView) merge(
 			}
 		}
 		joined := strings.Join(parts, "\n")
+		if isListShell {
+			v.listedExitedShellIDs = acpAppendListedExitedShellIDs(v.listedExitedShellIDs, joined)
+		}
 		v.contentText = acpHeadText(joined)
 		v.contentTail = acpTailText(joined)
 	}
 	if trimmed := strings.TrimSpace(string(rawOutput)); trimmed != "" && trimmed != "null" {
 		rawText := acpRawOutputText(rawOutput)
+		if isListShell {
+			v.listedExitedShellIDs = acpAppendListedExitedShellIDs(v.listedExitedShellIDs, rawText)
+		}
 		v.rawOutputText = acpHeadText(rawText)
 		v.rawOutputTail = acpTailText(rawText)
 		if obj := acpRawOutputMap(rawOutput); obj != nil {
@@ -719,7 +730,7 @@ func (v *acpBackgroundToolView) backgroundCommand() (acpBackgroundCommandFacts, 
 		structuredID = acpFirstIdentifier(resp, "shellId", "shell_id", "taskId", "task_id")
 	}
 	match := v.leadingMatch(acpBackgroundIDPattern)
-	if len(match) == 0 {
+	if len(match) == 0 && flagged {
 		match = v.leadingMatch(acpCopilotBackgroundStartPattern)
 	}
 	if !flagged && structuredID == "" && len(match) == 0 {
@@ -1089,22 +1100,66 @@ func (v *acpBackgroundToolView) exitedCommandTaskIDs() []string {
 		}
 	}
 
-	if !hasCommand && v.status == "completed" {
-		isListShellTool := norm == "list_bash" ||
-			norm == "list_powershell" ||
-			(norm == "" && (normTitle == "list_bash" ||
-				normTitle == "list_powershell" ||
-				normTitle == "listing shell sessions"))
-		if isListShellTool {
-			for _, m := range acpCopilotListExitedShellPattern.FindAllStringSubmatch(v.joinedResultText(), -1) {
-				if len(m) > 1 {
-					add(m[1])
-				}
+	if v.status == "completed" && v.isListShellTool() {
+		for _, shellID := range v.listedExitedShellIDs {
+			add(shellID)
+		}
+		for _, m := range acpCopilotListExitedShellPattern.FindAllStringSubmatch(v.joinedResultText(), -1) {
+			if len(m) > 1 {
+				add(m[1])
 			}
 		}
 	}
 
 	return ids
+}
+
+func (v *acpBackgroundToolView) isListShellTool() bool {
+	if acpMapString(v.input, "command") != "" {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(v.name))
+	if norm == "list_bash" || norm == "list_powershell" {
+		return true
+	}
+	if norm != "" {
+		return false
+	}
+	normTitle := strings.ToLower(strings.TrimSpace(v.title))
+	return normTitle == "list_bash" ||
+		normTitle == "list_powershell" ||
+		normTitle == "listing shell sessions" ||
+		normTitle == "listing powershell sessions"
+}
+
+func acpAppendListedExitedShellIDs(existing []string, text string) []string {
+	if text == "" {
+		return existing
+	}
+	matches := acpCopilotListExitedShellPattern.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(matches))
+	for _, id := range existing {
+		seen[id] = struct{}{}
+	}
+	merged := existing
+	for _, m := range matches {
+		if len(m) <= 1 {
+			continue
+		}
+		id := strings.TrimSpace(m[1])
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		merged = append(merged, id)
+	}
+	return merged
 }
 
 func acpMetaToolName(meta map[string]any) string {
