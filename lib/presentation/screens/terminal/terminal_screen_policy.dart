@@ -2301,6 +2301,7 @@ String? _leadingTerminalFilePathCandidate(String text) {
 }
 
 final _terminalWordCharacterPattern = RegExp(r'[\p{L}\p{N}]', unicode: true);
+final _terminalPromptSigilSuffixPattern = RegExp(r'[$%#>❯›»➜λ]$');
 
 bool _hasMeaningfulTextBeforeTrailingTerminalPath(
   String text,
@@ -2310,15 +2311,19 @@ bool _hasMeaningfulTextBeforeTrailingTerminalPath(
 ).trim().isNotEmpty;
 
 /// Whether [text] before [trailingPathMatch] contains prose/label words rather
-/// than only prompt or bullet punctuation such as `❯` or `>`.
+/// than a shell/CLI prompt prefix such as `❯`, `user@host:~$`, or `claude ❯`.
 bool _hasWordContextBeforeTrailingTerminalPath(
   String text,
   Match trailingPathMatch,
-) => _terminalWordCharacterPattern.hasMatch(
-  _trimTerminalPathContinuationPrefix(
+) {
+  final prefix = _trimTerminalPathContinuationPrefix(
     text.substring(0, trailingPathMatch.start),
-  ),
-);
+  ).trim();
+  if (prefix.isEmpty || _terminalPromptSigilSuffixPattern.hasMatch(prefix)) {
+    return false;
+  }
+  return _terminalWordCharacterPattern.hasMatch(prefix);
+}
 
 bool _hasTerminalGutterDecorationBetweenLines({
   required String previousLineText,
@@ -2386,9 +2391,14 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
     trimmedPreviousText,
     previousPathMatch,
   );
-  if (_isBareOrSingleSegmentRootSlashPath(previousPath)) {
+  final previousIsBareOrSingleSegmentRootSlash =
+      _isBareOrSingleSegmentRootSlashPath(previousPath);
+  if (previousIsBareOrSingleSegmentRootSlash) {
     final isUnlabeledGutterWrap =
-        hadGutterDecoration && !previousHasLeadingContext;
+        hadGutterDecoration &&
+        !previousHasLeadingContext &&
+        previousPath != '/' &&
+        trimmedNextText.startsWith('/');
     if (!previousHasWordContext && !isUnlabeledGutterWrap) {
       return false;
     }
@@ -2402,7 +2412,10 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
     if (previousPath.endsWith('/') && trimmedNextText.startsWith('/')) {
       return false;
     }
-    if (!hadGutterDecoration && trimmedNextText.startsWith('/')) {
+    if ((!hadGutterDecoration ||
+            (previousIsBareOrSingleSegmentRootSlash &&
+                !previousHasWordContext)) &&
+        trimmedNextText.startsWith('/')) {
       final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
         trimmedNextText,
       );

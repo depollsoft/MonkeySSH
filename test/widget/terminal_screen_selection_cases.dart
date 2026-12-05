@@ -1291,6 +1291,40 @@ void registerTerminalScreenSelectionTests() {
           isEmpty,
         );
         expect(
+          detectTerminalFilePaths('│ /doit │\n│ /help │').map((p) => p.path),
+          isEmpty,
+        );
+        expect(
+          detectTerminalFilePaths('│ /doit │\n│ lib/main.dart │')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('│ / │\n│ lib/main.dart │')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('user@host:~\$ /doit\nlib/main.dart')
+              .map((p) => p.path),
+          ['~', 'lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('user@host:~\$ /\nlib/main.dart')
+              .map((p) => p.path),
+          ['~', 'lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('claude ❯ /doit\nlib/main.dart')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('user@host:~\$ cat /Users\n/me/app/main.dart')
+              .map((p) => p.path),
+          ['~', '/Users/me/app/main.dart'],
+        );
+        expect(
           detectTerminalFilePaths('Open /\nvar/log/app.log').map((p) => p.path),
           ['/var/log/app.log'],
         );
@@ -2527,10 +2561,21 @@ void registerTerminalScreenSelectionTests() {
         ),
         ('❯ /', 'lib/main.dart', false),
         ('│ ❯ / │', '│ lib/main.dart │', false),
+        ('│ / │', '│ lib/main.dart │', false),
         ('❯ /doit', '/help', false),
         ('│ ❯ /doit │', '│ /help │', false),
+        ('│ /doit │', '│ /help │', false),
+        ('│ /doit │', '│ lib/main.dart │', false),
         ('❯ /doit', 'lib/main.dart', false),
         ('❯ /doit', '/tmp/output.log', false),
+        (r'user@host:~$ /doit', 'lib/main.dart', false),
+        (r'user@host:~$ /', 'lib/main.dart', false),
+        (r'user@host:~$ /doit', '/tmp/output.log', false),
+        ('claude ❯ /doit', 'lib/main.dart', false),
+        ('copilot> /doit', 'lib/main.dart', false),
+        ('user@host ~/repo % /doit', 'lib/main.dart', false),
+        ('root@host:/# /compact', 'lib/main.dart', false),
+        (r'user@host:~$ cat /Users', '/me/app/main.dart', true),
         ('Read /tmp/output.log', '/compact', false),
         ('Read /tmp/', '/compact', false),
         ('List /tmp/', '/compact', false),
@@ -2538,7 +2583,7 @@ void registerTerminalScreenSelectionTests() {
         ('Read /var █', '│ /log/app.log', true),
         ('/Users █', '│ /me/app/main.dart', true),
         ('Read /data █', '│ /MODEL12', true),
-        ('/data █', '│ /MODEL12', true),
+        ('/Users/me/lib █', '│ /MODEL12', true),
         ('/Users █', '│ ~/Code/app', false),
         ('Read /Us', 'ers/me/app/main.dart', true),
         ('Read /Users', '/me/app/main.dart', true),
