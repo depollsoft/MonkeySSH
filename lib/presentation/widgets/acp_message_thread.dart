@@ -2127,10 +2127,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final gap = isFirstInTranscript || threadChild.isEntryContinuation
         ? 0.0
         : FluttyTheme.spacingSm;
-    return Padding(
+    // The corner's tap area can hang outside its row; the wrappers above
+    // would drop taps there.
+    return AcpTrailingCornerOverflow(
       key: ValueKey(threadChild.keyValue),
-      padding: EdgeInsets.only(top: gap),
-      child: _withUnreadDivider(threadChild, content),
+      child: Padding(
+        padding: EdgeInsets.only(top: gap),
+        child: _withUnreadDivider(threadChild, content),
+      ),
     );
   }
 

@@ -543,27 +543,88 @@ class RenderAcpTrailingCorner extends RenderBox
       !_cornerVisible.shift(offset).contains(position) &&
       _contentBoxes.any((box) => box.contains(position));
 
-  // The corner and its actions can reach above a one-line child; they still
-  // take taps there. No content lies outside this box, so nothing yields.
+  // The corner and its actions can reach above a one-line child and below
+  // a shared last line; they still take taps there.
   @override
-  bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    if (!size.contains(position)) {
-      for (final box in [_corner, _actions]) {
-        if (box == null) continue;
-        final offset = (box.parentData! as AcpTrailingCornerParentData).offset;
-        if ((offset & box.size).contains(position) &&
-            result.addWithPaintOffset(
-              offset: offset,
-              position: position,
-              hitTest: (result, transformed) =>
-                  box.hitTest(result, position: transformed),
-            )) {
-          result.add(BoxHitTestEntry(this, position));
-          return true;
-        }
+  bool hitTest(BoxHitTestResult result, {required Offset position}) =>
+      hitTestOverflow(result, position: position) ||
+      super.hitTest(result, position: position);
+
+  /// Hit tests the parts of the corner and its actions that lie outside
+  /// this box. No content lies there, so nothing yields.
+  ///
+  /// Ancestors only pass on positions inside their own bounds, so one that
+  /// should let those parts take taps wraps this in an
+  /// [AcpTrailingCornerOverflow].
+  bool hitTestOverflow(BoxHitTestResult result, {required Offset position}) {
+    if (!hasSize || size.contains(position)) return false;
+    for (final box in [_corner, _actions]) {
+      if (box == null) continue;
+      final offset = (box.parentData! as AcpTrailingCornerParentData).offset;
+      if ((offset & box.size).contains(position) &&
+          result.addWithPaintOffset(
+            offset: offset,
+            position: position,
+            hitTest: (result, transformed) =>
+                box.hitTest(result, position: transformed),
+          )) {
+        result.add(BoxHitTestEntry(this, position));
+        return true;
       }
     }
-    return super.hitTest(result, position: position);
+    return false;
+  }
+}
+
+/// Lets the corners of the [AcpTrailingCorner]s under [child] take taps
+/// where they reach outside it.
+///
+/// A corner on a shared last line adds no height, so its tap area hangs
+/// below its row, and above a one-line row. The boxes between this widget
+/// and the corner drop positions outside their bounds; this one hands them
+/// to the corner directly. Wrap a whole row in it.
+class AcpTrailingCornerOverflow extends SingleChildRenderObjectWidget {
+  /// Creates the wrapper.
+  const AcpTrailingCornerOverflow({required Widget super.child, super.key});
+
+  @override
+  RenderAcpTrailingCornerOverflow createRenderObject(BuildContext context) =>
+      RenderAcpTrailingCornerOverflow();
+}
+
+/// Render object for [AcpTrailingCornerOverflow].
+class RenderAcpTrailingCornerOverflow extends RenderProxyBox {
+  /// How far outside this box a corner can reach: its tap area is at most
+  /// this much taller than what it draws, on either side.
+  static const reach = 16.0;
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (super.hitTest(result, position: position)) return true;
+    if (!(Offset(0, -reach) & Size(size.width, size.height + 2 * reach))
+        .contains(position)) {
+      return false;
+    }
+    var hit = false;
+    void visit(RenderObject node) {
+      if (hit) return;
+      if (node is RenderBox && !node.hasSize) return;
+      if (node is RenderOffstage && node.offstage) return;
+      if (node is RenderAcpTrailingCorner) {
+        hit = result.addWithPaintTransform(
+          transform: node.getTransformTo(this),
+          position: position,
+          hitTest: (result, transformed) =>
+              node.hitTestOverflow(result, position: transformed),
+        );
+        return;
+      }
+      node.visitChildren(visit);
+    }
+
+    visit(this);
+    if (hit) result.add(BoxHitTestEntry(this, position));
+    return hit;
   }
 }
 

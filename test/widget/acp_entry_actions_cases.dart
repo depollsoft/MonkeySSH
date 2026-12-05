@@ -429,6 +429,29 @@ void registerWidgetAcpEntryActionsTests() {
       }
     });
 
+    testWidgets('the corner takes taps where it hangs below its row', (
+      tester,
+    ) async {
+      await _pumpThread(tester, [
+        _reply('msg-1', '${List.filled(30, 'w').join(' ')} end'),
+        _reply('msg-2', 'Next.'),
+      ], textScale: 8 / 15);
+      final row = tester.getRect(find.byType(AcpTrailingCorner).first);
+      final corner = tester.getRect(_corner.first);
+      expect(corner.bottom, greaterThan(row.bottom + 4));
+
+      // Below the row, in the gap before the next one.
+      await tester.tapAt(Offset(corner.center.dx, row.bottom + 3));
+      await tester.pumpAndSettle();
+      expect(_actions, findsOneWidget);
+
+      // The open icons hang there too.
+      final copy = tester.getRect(findTooltip('Copy message'));
+      await tester.tapAt(Offset(copy.center.dx, row.bottom + 3));
+      await tester.pumpAndSettle();
+      expect(_copies, hasLength(1));
+    });
+
     testWidgets('text under the corner tap area keeps its taps', (
       tester,
     ) async {
