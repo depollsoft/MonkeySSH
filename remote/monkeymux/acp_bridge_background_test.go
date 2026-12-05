@@ -800,4 +800,21 @@ func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testin
 	if len(watches) != 7+acpBackgroundMaxSwarmGroupMembers {
 		t.Fatalf("oversized swarm group count = %d, want %d", len(watches)-7, acpBackgroundMaxSwarmGroupMembers)
 	}
+
+	// A completed single spawn that is explicitly killed must not be resurrected
+	// by a late completed update expanding it to `n: 2`.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"killed_expand","name":"swarm","status":"completed","rawInput":{"action":"add","name":"ephemeral"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"kill_ephemeral","name":"swarm","status":"completed","rawInput":{"action":"kill","name":"ephemeral"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	beforeLateExpand := readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"killed_expand","name":"swarm","status":"completed","rawInput":{"action":"add","name":"ephemeral","n":2}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bridge.mu.Lock()
+	_, afterLateExpand := bridge.background.snapshot(now)
+	bridge.mu.Unlock()
+	if len(afterLateExpand) != len(beforeLateExpand) {
+		t.Fatalf("late group expansion resurrected killed spawn: got %d watches, want %d", len(afterLateExpand), len(beforeLateExpand))
+	}
 }

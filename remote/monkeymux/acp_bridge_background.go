@@ -132,16 +132,18 @@ type acpBackgroundWatchItem struct {
 // switches. All state stays strictly in memory and is cleared when the
 // provider exits.
 type acpBackgroundTracker struct {
-	calls                map[acpBackgroundKey]*acpBackgroundToolView
-	callOrder            []acpBackgroundKey
-	commands             map[acpBackgroundKey]acpBackgroundCommandItem
-	commandOrder         []acpBackgroundKey
-	watches              map[acpBackgroundWatchKey]acpBackgroundWatchItem
-	watchOrder           []acpBackgroundWatchKey
-	excludedWatches      map[acpBackgroundWatchKey]struct{}
-	excludedWatchOrder   []acpBackgroundWatchKey
-	appliedStopCalls     map[acpBackgroundStopKey]struct{}
-	appliedStopCallOrder []acpBackgroundStopKey
+	calls                 map[acpBackgroundKey]*acpBackgroundToolView
+	callOrder             []acpBackgroundKey
+	commands              map[acpBackgroundKey]acpBackgroundCommandItem
+	commandOrder          []acpBackgroundKey
+	watches               map[acpBackgroundWatchKey]acpBackgroundWatchItem
+	watchOrder            []acpBackgroundWatchKey
+	excludedWatches       map[acpBackgroundWatchKey]struct{}
+	excludedWatchOrder    []acpBackgroundWatchKey
+	stoppedSpawnCalls     map[acpBackgroundKey]struct{}
+	stoppedSpawnCallOrder []acpBackgroundKey
+	appliedStopCalls      map[acpBackgroundStopKey]struct{}
+	appliedStopCallOrder  []acpBackgroundStopKey
 }
 
 func (b *acpBridge) sessionInAnyLoadLocked(sessionID string) bool {
@@ -268,6 +270,8 @@ func (t *acpBackgroundTracker) reset() {
 	t.watchOrder = nil
 	t.excludedWatches = nil
 	t.excludedWatchOrder = nil
+	t.stoppedSpawnCalls = nil
+	t.stoppedSpawnCallOrder = nil
 	t.appliedStopCalls = nil
 	t.appliedStopCallOrder = nil
 }
@@ -358,9 +362,11 @@ func (t *acpBackgroundTracker) observeTool(
 			_, prevCompletedWatch := prevCompletedAfterCompletionKeys[watchKey]
 			if watch.lifecycle == acpWatchAfterCompletion &&
 				view.status == "completed" &&
-				((prevCompletedWatch && !hasExisting) || t.isExcludedWatch(watchKey)) {
-				// A spawn call that already created this member or had it stopped
-				// does not resurrect stopped workers on duplicate updates.
+				((prevCompletedWatch && !hasExisting) ||
+					t.isExcludedWatch(watchKey) ||
+					t.isStoppedSpawnCall(key)) {
+				// A spawn call that already created this member or was explicitly
+				// stopped does not resurrect stopped workers on duplicate updates.
 				continue
 			}
 			watchActive := false
@@ -674,6 +680,32 @@ func (t *acpBackgroundTracker) recordExcludedWatch(key acpBackgroundWatchKey) {
 	}
 }
 
+func (t *acpBackgroundTracker) isStoppedSpawnCall(key acpBackgroundKey) bool {
+	_, stopped := t.stoppedSpawnCalls[key]
+	return stopped
+}
+
+func (t *acpBackgroundTracker) recordStoppedSpawnCall(key acpBackgroundKey) {
+	if t.stoppedSpawnCalls == nil {
+		t.stoppedSpawnCalls = make(map[acpBackgroundKey]struct{})
+	}
+	if _, exists := t.stoppedSpawnCalls[key]; exists {
+		for i, k := range t.stoppedSpawnCallOrder {
+			if k == key {
+				t.stoppedSpawnCallOrder = append(t.stoppedSpawnCallOrder[:i], t.stoppedSpawnCallOrder[i+1:]...)
+				break
+			}
+		}
+	}
+	t.stoppedSpawnCalls[key] = struct{}{}
+	t.stoppedSpawnCallOrder = append(t.stoppedSpawnCallOrder, key)
+	for len(t.stoppedSpawnCallOrder) > acpBackgroundMaxTrackedCalls {
+		oldest := t.stoppedSpawnCallOrder[0]
+		t.stoppedSpawnCallOrder = t.stoppedSpawnCallOrder[1:]
+		delete(t.stoppedSpawnCalls, oldest)
+	}
+}
+
 func (t *acpBackgroundTracker) isAppliedStopCall(key acpBackgroundStopKey) bool {
 	_, applied := t.appliedStopCalls[key]
 	return applied
@@ -718,8 +750,11 @@ func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(item
 		}
 		t.watchOrder = kept
 		for _, baseKey := range affectedBases {
-			if _, hasCmd := t.commands[baseKey]; !hasCmd && !t.hasWatchForCall(baseKey) {
-				t.removeCall(baseKey)
+			if !t.hasWatchForCall(baseKey) {
+				t.recordStoppedSpawnCall(baseKey)
+				if _, hasCmd := t.commands[baseKey]; !hasCmd {
+					t.removeCall(baseKey)
+				}
 			}
 		}
 	}

@@ -53,6 +53,7 @@ class AcpBackgroundWorkTracker {
   final _snapshotWatchIds = <String>{};
   final _excludedCommandIds = <String>{};
   final _excludedWatchIds = <String>{};
+  final _stoppedSpawnCallIds = <String>{};
   final _appliedStopCallIds = <String>{};
   final _rootCalls = <String>{};
   AcpBackgroundWork _state = AcpBackgroundWork.none;
@@ -357,6 +358,7 @@ class AcpBackgroundWorkTracker {
     _snapshotWatchIds.clear();
     _excludedCommandIds.clear();
     _excludedWatchIds.clear();
+    _stoppedSpawnCallIds.clear();
     _appliedStopCallIds.clear();
     _rootCalls.clear();
     _lastAgentOutputAt = null;
@@ -449,11 +451,30 @@ class AcpBackgroundWorkTracker {
                 acpBackgroundWatchKey(id, memberIndex: w.memberIndex),
           }
         : const <String>{};
+    AcpWatchLifecycle effectiveLifecycle(
+      AcpBackgroundWatchFacts watch,
+      String watchId,
+    ) {
+      final existingWatch = watches[watchId];
+      final snapshotBacked =
+          existingWatch != null && _snapshotWatchIds.contains(watchId);
+      if (snapshotBacked &&
+          existingWatch.lifecycle == AcpWatchLifecycle.detached &&
+          watch.lifecycle == AcpWatchLifecycle.whileRunning &&
+          (watch.kind == AcpBackgroundWatchKind.schedule ||
+              watch.kind == AcpBackgroundWatchKind.cron)) {
+        return AcpWatchLifecycle.detached;
+      }
+      return watch.lifecycle;
+    }
+
     final completedRunningOnlyWatch =
         detectedWatches.isNotEmpty &&
-        detectedWatches.every(
-          (w) => w.lifecycle == AcpWatchLifecycle.whileRunning,
-        ) &&
+        detectedWatches.every((w) {
+          final watchId = acpBackgroundWatchKey(id, memberIndex: w.memberIndex);
+          return effectiveLifecycle(w, watchId) ==
+              AcpWatchLifecycle.whileRunning;
+        }) &&
         status == AcpToolStatus.completed;
     bool belongsToCall(String watchId, AcpLiveBackgroundWatch watch) =>
         _watchBelongsToCall(watchId, watch, id);
@@ -490,16 +511,18 @@ class AcpBackgroundWorkTracker {
         final existingWatch = watches[watchId];
         final snapshotBackedWatch =
             existingWatch != null && _snapshotWatchIds.contains(watchId);
-        if (watch.lifecycle == AcpWatchLifecycle.afterCompletion &&
+        final lifecycle = effectiveLifecycle(watch, watchId);
+        if (lifecycle == AcpWatchLifecycle.afterCompletion &&
             status == AcpToolStatus.completed &&
             ((previousCompletedAfterCompletionKeys.contains(watchId) &&
                     existingWatch == null) ||
-                _excludedWatchIds.contains(watchId))) {
-          // A spawn call that already created this member or had it stopped
-          // does not resurrect stopped workers on duplicate completed updates.
+                _excludedWatchIds.contains(watchId) ||
+                _stoppedSpawnCallIds.contains(id))) {
+          // A spawn call that already created this member or was explicitly
+          // stopped does not resurrect stopped workers on duplicate updates.
           continue;
         }
-        final watchActive = switch (watch.lifecycle) {
+        final watchActive = switch (lifecycle) {
           AcpWatchLifecycle.whileRunning =>
             status == AcpToolStatus.inProgress ||
                 status == AcpToolStatus.paused ||
@@ -515,7 +538,7 @@ class AcpBackgroundWorkTracker {
         };
         if (!watchActive) {
           if (!snapshotBackedWatch ||
-              watch.lifecycle == AcpWatchLifecycle.whileRunning) {
+              lifecycle == AcpWatchLifecycle.whileRunning) {
             watches.remove(watchId);
           }
           continue;
@@ -554,7 +577,7 @@ class AcpBackgroundWorkTracker {
             sessionId: sessionId,
             taskId: taskId,
             kind: watch.kind,
-            lifecycle: watch.lifecycle,
+            lifecycle: lifecycle,
             memberIndex: watch.memberIndex,
             description:
                 _bounded(watch.description) ?? existingWatch?.description,
@@ -602,11 +625,25 @@ class AcpBackgroundWorkTracker {
               item.taskId == stopped &&
               (sameScope == null || sameScope(item.sessionId)),
         );
-        watches.removeWhere(
-          (_, item) =>
+        final stoppedWatchBaseIds = <String>{};
+        watches.removeWhere((key, item) {
+          final matches =
               _matchesStoppedTaskId(item.taskId, stopped) &&
-              (sameScope == null || sameScope(item.sessionId)),
-        );
+              (sameScope == null || sameScope(item.sessionId));
+          if (matches) {
+            stoppedWatchBaseIds.add(
+              item.memberIndex == null
+                  ? key
+                  : acpBackgroundWatchToolCallId(key),
+            );
+          }
+          return matches;
+        });
+        for (final baseId in stoppedWatchBaseIds) {
+          if (!_hasWatchForCall(watches, baseId)) {
+            _recordExcluded(_stoppedSpawnCallIds, baseId);
+          }
+        }
       }
     }
 

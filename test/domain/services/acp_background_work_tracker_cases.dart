@@ -1560,8 +1560,99 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         'swarm:monitor',
       );
 
-      // 7. replaceSnapshot + project preserves grouped member keys cleanly and
-      // cleans up dropped grouped calls.
+      // 7. replaceSnapshot preserves detached schedules/crons across sparse
+      // completed updates that omit the original response ID, and preserves
+      // grouped member keys cleanly while cleaning up dropped grouped calls.
+      final detachedScheduleSnap = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'sess-1',
+            'toolCallId': 'det_sched',
+            'taskId': 'agy_timer_1',
+            'kind': 'schedule',
+            'description': 'Check deploy',
+            'startedAtMs': startedMs,
+            'expiresAtMs': startedMs + 120000,
+          },
+          {
+            'sessionId': 'sess-1',
+            'toolCallId': 'det_cron',
+            'taskId': 'agy_cron_1',
+            'kind': 'cron',
+            'description': 'Poll',
+            'scheduleExpression': '*/5 * * * *',
+            'startedAtMs': startedMs,
+            'recurring': true,
+          },
+        ],
+      })!;
+      harness.tracker.replaceSnapshot(detachedScheduleSnap);
+      harness.feed(
+        [
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'det_sched',
+            'name': 'schedule',
+            'status': 'completed',
+            'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check deploy'},
+          },
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'det_cron',
+            'name': 'schedule',
+            'status': 'completed',
+            'rawInput': {'CronExpression': '*/5 * * * *', 'Prompt': 'Poll'},
+          },
+        ],
+        scope: 'sess-1',
+        promptOpen: true,
+      );
+      final restoredSchedules = harness.tracker.project(
+        ownsSession: (s) => s == 'sess-1',
+        scopeFor: (s) => s == 'sess-1' ? null : s,
+      );
+      expect(restoredSchedules.watches['det_sched']?.taskId, 'agy_timer_1');
+      expect(
+        restoredSchedules.watches['det_sched']?.lifecycle,
+        AcpWatchLifecycle.detached,
+      );
+      expect(restoredSchedules.watches['det_cron']?.taskId, 'agy_cron_1');
+      expect(
+        restoredSchedules.watches['det_cron']?.lifecycle,
+        AcpWatchLifecycle.detached,
+      );
+
+      // 8. A completed single spawn that is explicitly killed cannot be
+      // resurrected by a late completed update expanding it to `n: 2`.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'killed_then_expanded',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'ephemeral'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_ephemeral',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'ephemeral'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'killed_then_expanded',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'ephemeral', 'n': 2},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watchForToolCall('killed_then_expanded'),
+        isNull,
+      );
+
       final groupSnap = AcpBackgroundWorkSnapshot.tryFromJson({
         'commands': const <Object?>[],
         'watches': [
