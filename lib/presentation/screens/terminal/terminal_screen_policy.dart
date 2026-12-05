@@ -2470,6 +2470,165 @@ bool isTerminalPathContinuationAcrossLines({
   );
 }
 
+const _maxTerminalPathContinuationLookbackLines = 12;
+
+String _joinTerminalPathContinuationLines(String previous, String next) =>
+    '${_trimTerminalPathContinuationSuffix(previous)}'
+    '${_trimTerminalPathContinuationPrefix(next)}';
+
+bool _canBeTerminalPathContinuationNextLine(String nextLineText) {
+  final trimmed = trimTerminalLinePadding(
+    _trimTerminalPathContinuationPrefix(nextLineText),
+  );
+  return trimmed.isNotEmpty && _isTerminalFilePathBodyCharacter(trimmed[0]);
+}
+
+bool _isSingleTokenTerminalContinuationFragment(String lineText) {
+  final core = _trimTerminalPathContinuationSuffix(
+    _trimTerminalPathContinuationPrefix(lineText),
+  );
+  return core.isNotEmpty && !_singleWhitespacePattern.hasMatch(core);
+}
+
+/// Resolves the contiguous row range of the wrapped file-path or URL group
+/// containing [row], preserving accumulated logical-line context across
+/// multi-row hard wraps.
+({int startRow, int endRow, int signatureStartRow})
+resolveTerminalPathSnapshotRowRange({
+  required int lineCount,
+  required int row,
+  required bool Function(int lineIndex) isWrappedAt,
+  required String Function(int lineIndex) lineTextAt,
+}) {
+  final softLines = <int, ({int start, int end, String text})>{};
+  ({int start, int end, String text}) softLineAt(int lineIndex) {
+    var start = lineIndex;
+    while (start > 0 && isWrappedAt(start)) {
+      start--;
+    }
+    return softLines.putIfAbsent(start, () {
+      var end = lineIndex;
+      while (end + 1 < lineCount && isWrappedAt(end + 1)) {
+        end++;
+      }
+      if (start == end) {
+        return (start: start, end: end, text: lineTextAt(start));
+      }
+      final buffer = StringBuffer();
+      for (var i = start; i <= end; i++) {
+        buffer.write(lineTextAt(i));
+      }
+      return (start: start, end: end, text: buffer.toString());
+    });
+  }
+
+  final currentLine = softLineAt(row);
+  // Confirmed logical lines ordered bottom-to-top from [currentLine] upward.
+  final confirmedLines = <({int start, int end, String text})>[currentLine];
+  var signatureStartRow = currentLine.start > 0 ? currentLine.start - 1 : 0;
+
+  while (confirmedLines.last.start > 0) {
+    final cursor = confirmedLines.last;
+    if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
+      break;
+    }
+
+    final previous = softLineAt(cursor.start - 1);
+    if (previous.start < signatureStartRow) {
+      signatureStartRow = previous.start;
+    }
+    if (isTerminalPathContinuationAcrossLines(
+      previousLineText: previous.text,
+      nextLineText: cursor.text,
+    )) {
+      confirmedLines.add(previous);
+      continue;
+    }
+
+    // A middle row of a 3+ row wrap (for example `│ /node_mo █` between
+    // `Read /Users/me/lib █` and `│ dules/pkg/index.js`) can fail the isolated
+    // pair check until earlier rows are joined ahead of it. Only single-token
+    // rows can belong to such a mid-wrap chain, so walk back up to a bounded
+    // number of single-token rows to see if an ancestor starts a valid join.
+    final pending = <({int start, int end, String text})>[previous];
+    var probe = previous;
+    var matched = false;
+    while (pending.length < _maxTerminalPathContinuationLookbackLines &&
+        probe.start > 0 &&
+        _isSingleTokenTerminalContinuationFragment(probe.text)) {
+      probe = softLineAt(probe.start - 1);
+      if (probe.start < signatureStartRow) {
+        signatureStartRow = probe.start;
+      }
+      pending.add(probe);
+
+      var accumulated = probe.text;
+      var chainJoins = true;
+      for (var i = pending.length - 2; i >= 0; i--) {
+        final next = pending[i];
+        if (!isTerminalPathContinuationAcrossLines(
+          previousLineText: accumulated,
+          nextLineText: next.text,
+        )) {
+          chainJoins = false;
+          break;
+        }
+        accumulated = _joinTerminalPathContinuationLines(
+          accumulated,
+          next.text,
+        );
+      }
+      if (chainJoins &&
+          isTerminalPathContinuationAcrossLines(
+            previousLineText: accumulated,
+            nextLineText: cursor.text,
+          )) {
+        confirmedLines.addAll(pending);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      break;
+    }
+  }
+
+  final startRow = confirmedLines.last.start;
+  if (startRow > 0 && startRow - 1 < signatureStartRow) {
+    signatureStartRow = startRow - 1;
+  }
+
+  var accumulatedText = confirmedLines.last.text;
+  for (var i = confirmedLines.length - 2; i >= 0; i--) {
+    accumulatedText = _joinTerminalPathContinuationLines(
+      accumulatedText,
+      confirmedLines[i].text,
+    );
+  }
+
+  var endRow = currentLine.end;
+  while (endRow + 1 < lineCount) {
+    final nextLine = softLineAt(endRow + 1);
+    if (!isTerminalPathContinuationAcrossLines(
+      previousLineText: accumulatedText,
+      nextLineText: nextLine.text,
+    )) {
+      break;
+    }
+    accumulatedText = _joinTerminalPathContinuationLines(
+      accumulatedText,
+      nextLine.text,
+    );
+    endRow = nextLine.end;
+  }
+
+  return (
+    startRow: startRow,
+    endRow: endRow,
+    signatureStartRow: signatureStartRow,
+  );
+}
+
 /// Whether a terminal buffer row may contain path-like content.
 ///
 /// Performs a quick scan of raw codepoints to filter rows that are unlikely
@@ -2525,6 +2684,7 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
   final normalizedToOriginalEnds = <int>[];
   var index = 0;
   var lineStart = 0;
+  var normalizedLineStart = 0;
 
   while (index < text.length) {
     final character = text[index];
@@ -2574,17 +2734,26 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
             continuationEnd,
           );
 
+      final trailingGapLength = index - trailingGapStart;
+      final previousNormalizedEnd =
+          (normalizedCharacters.length - trailingGapLength).clamp(
+            normalizedLineStart,
+            normalizedCharacters.length,
+          );
+      final previousText = normalizedCharacters
+          .sublist(normalizedLineStart, previousNormalizedEnd)
+          .join();
+
       final isPathContinuation =
           continuationEnd < text.length &&
           isContinuation(
-            previousText: text.substring(lineStart, trailingGapStart),
+            previousText: previousText,
             nextText: text.substring(continuationEnd, nextLineEnd),
             hadGutterDecoration: hadGutterDecoration,
           );
       if (isPathContinuation) {
         // Drop the trailing gap characters already emitted for the previous
         // line so the joined path stays contiguous in the normalized text.
-        final trailingGapLength = index - trailingGapStart;
         if (trailingGapLength > 0) {
           normalizedCharacters.removeRange(
             normalizedCharacters.length - trailingGapLength,
@@ -2620,6 +2789,7 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
       normalizedToOriginalStarts.add(index);
       normalizedToOriginalEnds.add(lineBreakEnd);
       lineStart = lineBreakEnd;
+      normalizedLineStart = normalizedCharacters.length;
       index = lineBreakEnd;
       continue;
     }

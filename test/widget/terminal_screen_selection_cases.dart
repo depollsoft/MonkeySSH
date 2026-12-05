@@ -1367,6 +1367,18 @@ void registerTerminalScreenSelectionTests() {
               .map((p) => p.path),
           ['/Users/me/lib/main.dart'],
         );
+        expect(
+          detectTerminalFilePaths(
+            'Read /Users/me/lib █\n│ /node_mo █\n│ dules/pkg/index.js',
+          ).map((p) => p.path),
+          ['/Users/me/lib/node_modules/pkg/index.js'],
+        );
+        expect(
+          detectTerminalFilePaths(
+            'Read /Users/me/lib █\n│ /node_mo █\n│ dules █\n│ /pkg/index.js │',
+          ).map((p) => p.path),
+          ['/Users/me/lib/node_modules/pkg/index.js'],
+        );
       });
     });
 
@@ -2602,6 +2614,92 @@ void registerTerminalScreenSelectionTests() {
           );
         });
       }
+    });
+
+    group('resolveTerminalPathSnapshotRowRange', () {
+      test('preserves context across three-row gutter-wrapped paths from every row', () {
+        const lines = [
+          'Read /Users/me/lib █',
+          '│ /node_mo █',
+          '│ dules/pkg/index.js',
+        ];
+        for (var row = 0; row < lines.length; row++) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: lines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => lines[i],
+          );
+          expect(range.startRow, 0, reason: 'tapped row $row');
+          expect(range.endRow, 2, reason: 'tapped row $row');
+        }
+      });
+
+      test(
+        'preserves context across four-row wraps with a slashless middle row',
+        () {
+          const lines = [
+            'Read /Users/me/lib █',
+            '│ /node_mo █',
+            '│ dules █',
+            '│ /pkg/index.js │',
+          ];
+          for (var row = 0; row < lines.length; row++) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              lineCount: lines.length,
+              row: row,
+              isWrappedAt: (_) => false,
+              lineTextAt: (i) => lines[i],
+            );
+            expect(range.startRow, 0, reason: 'tapped row $row');
+            expect(range.endRow, 3, reason: 'tapped row $row');
+          }
+        },
+      );
+
+      test(
+        'preserves context across multi-row gutter-wrapped URLs from every row',
+        () {
+          const lines = [
+            'See https://example.com █',
+            '│ /oauth █',
+            '│ /callback │',
+          ];
+          for (var row = 0; row < lines.length; row++) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              lineCount: lines.length,
+              row: row,
+              isWrappedAt: (_) => false,
+              lineTextAt: (i) => lines[i],
+            );
+            expect(range.startRow, 0, reason: 'tapped row $row');
+            expect(range.endRow, 2, reason: 'tapped row $row');
+          }
+          final fullText = lines.join('\n');
+          expect(
+            detectTerminalLinkAtTextOffset(
+              fullText,
+              fullText.indexOf('callback'),
+            )?.uri.toString(),
+            'https://example.com/oauth/callback',
+          );
+        },
+      );
+
+      test(
+        'keeps bordered slash commands separate from a following path row',
+        () {
+          const lines = ['│ /doit │', '│ /help │', '│ lib/main.dart │'];
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: lines.length,
+            row: 2,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => lines[i],
+          );
+          expect(range.startRow, 2);
+          expect(range.endRow, 2);
+        },
+      );
     });
 
     group('terminalRowMayContainPath', () {

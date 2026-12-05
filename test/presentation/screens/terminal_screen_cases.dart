@@ -22996,6 +22996,54 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
+      testWidgets(
+        'resolves three-row gutter-wrapped paths and URLs when tapping any wrapped row',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((_) async => SftpFileAttrs());
+
+          await pumpScreen(tester);
+          session.terminal!
+            ..write('\x1b[2J')
+            ..write('\x1b[1;1HRead /Users/me/lib \u2588')
+            ..write('\x1b[2;1H\u2502 /node_mo \u2588')
+            ..write('\x1b[3;1H\u2502 dules/pkg/index.js')
+            ..write('\x1b[5;1HSee https://example.com \u2588')
+            ..write('\x1b[6;1H\u2502 /oauth \u2588')
+            ..write('\x1b[7;1H\u2502 /callback \u2502');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          for (final cell in const [
+            CellOffset(6, 0),
+            CellOffset(4, 1),
+            CellOffset(4, 2),
+          ]) {
+            expect(
+              view.resolveLinkTap!(cell),
+              'monkeyssh-sftp-path:/Users/me/lib/node_modules/pkg/index.js',
+              reason: 'tapped $cell',
+            );
+          }
+          for (final cell in const [
+            CellOffset(8, 4),
+            CellOffset(4, 5),
+            CellOffset(4, 6),
+          ]) {
+            expect(
+              view.resolveLinkTap!(cell),
+              'https://example.com/oauth/callback',
+              reason: 'tapped $cell',
+            );
+          }
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       for (final (link, remotePath) in <(String, String?)>[
         (
           '.github/workflows/deploy-pr-preview.yml#L223',
