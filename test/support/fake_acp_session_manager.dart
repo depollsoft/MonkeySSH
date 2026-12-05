@@ -194,6 +194,8 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> detached = <String>[];
   final List<String> deleted = <String>[];
   final List<String> selected = <String>[];
+  final Map<String, AcpSessionKey> sessionKeySuccessors =
+      <String, AcpSessionKey>{};
   final List<({String key, bool resetAttempts})> retryReconnectCalls = [];
   bool retryReconnectResult = true;
   final List<({int hostId, String providerId, String cwd})> starts = [];
@@ -407,8 +409,16 @@ class FakeAcpSessionManager extends AcpSessionManager {
     _emitter.add(state);
   }
 
+  void recordSessionKeySuccessor(AcpSessionKey from, AcpSessionKey to) {
+    sessionKeySuccessors[from.value] = to;
+  }
+
   @override
   AcpSessionManagerState get state => _current;
+
+  @override
+  AcpSessionKey resolveCurrentKey(AcpSessionKey key) =>
+      sessionKeySuccessors[key.value] ?? key;
 
   @override
   Stream<AcpSessionManagerState> get states async* {
