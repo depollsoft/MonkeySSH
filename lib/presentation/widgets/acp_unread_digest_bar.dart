@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../models/acp_unread.dart';
+import 'acp_floating_surface.dart';
 
 /// Below this width the Jump action shows only its icon, giving the digest
 /// about 70 pt more room on a phone.
@@ -152,106 +153,98 @@ class AcpUnreadDigestBar extends StatelessWidget {
         label: known
             ? 'Unread since you left'
             : 'Earlier history not available',
-        // A tonal strip without a border, so it does not read as a second
-        // input stacked on the composer.
-        child: Listener(
-          behavior: HitTestBehavior.opaque,
-          child: DecoratedBox(
-            key: const ValueKey('acp-unread-digest'),
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainer,
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-            ),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final narrow = constraints.maxWidth < _narrowBarWidth;
-                final jumpWidth = !jumpable
-                    ? 0.0
-                    : narrow
-                    ? _actionSize
-                    : _labelledJumpWidth(context, jumpLabel);
-                final besideActions =
-                    constraints.maxWidth -
-                    _leadingWidth -
-                    _actionSize -
-                    jumpWidth;
-                final inline = _fits(
-                  context,
-                  short,
-                  style,
-                  besideActions,
-                  maxLines: 3,
+        // A subtle floating strip above the composer.
+        child: AcpFloatingSurface(
+          surfaceKey: const ValueKey('acp-unread-digest'),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final narrow = constraints.maxWidth < _narrowBarWidth;
+              final jumpWidth = !jumpable
+                  ? 0.0
+                  : narrow
+                  ? _actionSize
+                  : _labelledJumpWidth(context, jumpLabel);
+              final besideActions =
+                  constraints.maxWidth -
+                  _leadingWidth -
+                  _actionSize -
+                  jumpWidth;
+              final inline = _fits(
+                context,
+                short,
+                style,
+                besideActions,
+                maxLines: 3,
+              );
+              if (inline) {
+                return Padding(
+                  padding: const EdgeInsets.only(
+                    left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
+                  ),
+                  child: Row(
+                    children: [
+                      icon,
+                      const SizedBox(width: _iconGap),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            vertical: FluttyTheme.spacingXs,
+                          ),
+                          child: message(preferredLines: 2, maxLines: 3),
+                        ),
+                      ),
+                      if (jumpable)
+                        if (narrow)
+                          IconButton(
+                            key: const ValueKey('acp-unread-jump'),
+                            tooltip: jumpTooltip,
+                            constraints: const BoxConstraints(
+                              minWidth: _actionSize,
+                              minHeight: _actionSize,
+                            ),
+                            icon: Icon(
+                              jumpIcon,
+                              size: 18,
+                              color: scheme.primary,
+                            ),
+                            onPressed: onJump,
+                          )
+                        else
+                          labelledJump,
+                      dismiss,
+                    ],
+                  ),
                 );
-                if (inline) {
-                  return Padding(
-                    padding: const EdgeInsets.only(
-                      left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                    ),
-                    child: Row(
+              }
+              // Too little room beside the actions: the text takes the full
+              // width and the actions sit on their own row below it.
+              return Padding(
+                padding: const EdgeInsets.only(
+                  left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
+                  top: FluttyTheme.spacingSm + FluttyTheme.spacingXs,
+                  right: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         icon,
                         const SizedBox(width: _iconGap),
                         Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              vertical: FluttyTheme.spacingXs,
-                            ),
-                            child: message(preferredLines: 2, maxLines: 3),
-                          ),
+                          child: message(preferredLines: 3, maxLines: 8),
                         ),
-                        if (jumpable)
-                          if (narrow)
-                            IconButton(
-                              key: const ValueKey('acp-unread-jump'),
-                              tooltip: jumpTooltip,
-                              constraints: const BoxConstraints(
-                                minWidth: _actionSize,
-                                minHeight: _actionSize,
-                              ),
-                              icon: Icon(
-                                jumpIcon,
-                                size: 18,
-                                color: scheme.primary,
-                              ),
-                              onPressed: onJump,
-                            )
-                          else
-                            labelledJump,
-                        dismiss,
                       ],
                     ),
-                  );
-                }
-                // Too little room beside the actions: the text takes the full
-                // width and the actions sit on their own row below it.
-                return Padding(
-                  padding: const EdgeInsets.only(
-                    left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                    top: FluttyTheme.spacingSm + FluttyTheme.spacingXs,
-                    right: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          icon,
-                          const SizedBox(width: _iconGap),
-                          Expanded(
-                            child: message(preferredLines: 3, maxLines: 8),
-                          ),
-                        ],
-                      ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [if (jumpable) labelledJump, dismiss],
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [if (jumpable) labelledJump, dismiss],
+                    ),
+                  ],
+                ),
+              );
+            },
           ),
         ),
       ),

@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../controllers/acp_turn_recovery.dart';
+import 'acp_floating_surface.dart';
 
 /// A compact notice above the composer with an Edit action.
 ///
@@ -61,16 +62,9 @@ class AcpTurnRecoveryBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          key: const ValueKey('acp-turn-recovery-banner'),
-          width: double.infinity,
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-            border: Border.all(color: scheme.outlineVariant),
-          ),
+      child: AcpFloatingSurface(
+        surfaceKey: const ValueKey('acp-turn-recovery-banner'),
+        child: Padding(
           padding: const EdgeInsets.fromLTRB(
             FluttyTheme.spacingMd,
             FluttyTheme.spacingXs,

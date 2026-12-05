@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../controllers/acp_composer_controller.dart';
+import 'acp_floating_surface.dart';
 
 /// Marks a composer draft that came back from storage, so the user knows it
 /// is still unsent and which attachments did not come back.
@@ -88,17 +89,8 @@ class AcpRestoredDraftBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          width: double.infinity,
-          // Quiet opaque fill so transcript lines scrolling underneath stay
-          // separated from the note's text.
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-            border: Border.all(color: scheme.outlineVariant),
-          ),
+      child: AcpFloatingSurface(
+        child: Padding(
           padding: const EdgeInsetsDirectional.only(
             start: FluttyTheme.spacingMd,
             top: FluttyTheme.spacingXs,

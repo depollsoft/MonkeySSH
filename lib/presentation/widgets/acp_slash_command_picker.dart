@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_updates.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 
 /// A floating autocomplete list of ACP slash commands.
 ///
@@ -138,49 +139,32 @@ class _AcpSlashCommandPickerState extends State<AcpSlashCommandPicker> {
     if (widget.commands.isEmpty) {
       return const SizedBox.shrink();
     }
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
     return Semantics(
       container: true,
       label: 'Slash command suggestions',
-      child: Material(
-        color: isDark ? scheme.surfaceContainerHighest : scheme.surface,
-        elevation: isDark ? 0 : 4,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-        clipBehavior: Clip.antiAlias,
-        child: Listener(
-          behavior: HitTestBehavior.opaque,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 240),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-                border: Border.all(color: scheme.outline),
-              ),
-              child: ListView.builder(
-                controller: _scrollController,
-                shrinkWrap: true,
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.manual,
-                padding: const EdgeInsets.symmetric(
-                  vertical: FluttyTheme.spacingXs,
-                ),
-                itemCount: widget.commands.length,
-                itemBuilder: (context, index) {
-                  final command = widget.commands[index];
-                  final highlighted = index == widget.highlightedIndex;
-                  final rowKey = _rowKeys.putIfAbsent(index, GlobalKey.new);
-                  return _SlashCommandRow(
-                    key: rowKey,
-                    command: command,
-                    highlighted: highlighted,
-                    onTap: () => widget.onSelected(command),
-                    onHover: () => widget.onHighlightChanged?.call(index),
-                  );
-                },
-              ),
+      child: AcpFloatingSurface(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 240),
+          child: ListView.builder(
+            controller: _scrollController,
+            shrinkWrap: true,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+            padding: const EdgeInsets.symmetric(
+              vertical: FluttyTheme.spacingXs,
             ),
+            itemCount: widget.commands.length,
+            itemBuilder: (context, index) {
+              final command = widget.commands[index];
+              final highlighted = index == widget.highlightedIndex;
+              final rowKey = _rowKeys.putIfAbsent(index, GlobalKey.new);
+              return _SlashCommandRow(
+                key: rowKey,
+                command: command,
+                highlighted: highlighted,
+                onTap: () => widget.onSelected(command),
+                onHover: () => widget.onHighlightChanged?.call(index),
+              );
+            },
           ),
         ),
       ),

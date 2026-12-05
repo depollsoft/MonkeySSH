@@ -6,6 +6,7 @@ import '../../app/theme.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_device_label.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 
 /// Describes how long ago [lastActiveAt] was, such as `active 3 min ago`.
 String formatAcpWriterActivity(DateTime lastActiveAt, DateTime now) {
@@ -272,7 +273,6 @@ class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
         ),
       ),
     );
-    final isDark = scheme.brightness == Brightness.dark;
     return Padding(
       padding: EdgeInsets.fromLTRB(
         FluttyTheme.spacingMd + widget.gutter,
@@ -283,58 +283,43 @@ class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
       child: Semantics(
         container: true,
         explicitChildNodes: true,
-        child: Listener(
-          behavior: HitTestBehavior.opaque,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerHigh,
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              border: Border.all(color: scheme.outlineVariant),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.08),
-                  blurRadius: isDark ? 12 : 10,
-                  offset: const Offset(0, 3),
-                ),
-              ],
+        child: AcpFloatingSurface(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: FluttyTheme.spacingSm,
             ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: FluttyTheme.spacingSm,
-              ),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  // With large text on a phone the button would squeeze the
-                  // device name into a sliver; put it under the text instead.
-                  final scale = MediaQuery.textScalerOf(context).scale(1);
-                  if (constraints.maxWidth / scale < _stackBelowWidth) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            icon,
-                            const SizedBox(width: FluttyTheme.spacingSm),
-                            Expanded(child: labels),
-                          ],
-                        ),
-                        const SizedBox(height: FluttyTheme.spacingSm),
-                        button,
-                      ],
-                    );
-                  }
-                  return Row(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                // With large text on a phone the button would squeeze the
+                // device name into a sliver; put it under the text instead.
+                final scale = MediaQuery.textScalerOf(context).scale(1);
+                if (constraints.maxWidth / scale < _stackBelowWidth) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      icon,
-                      const SizedBox(width: FluttyTheme.spacingSm),
-                      Expanded(child: labels),
-                      const SizedBox(width: FluttyTheme.spacingSm),
+                      Row(
+                        children: [
+                          icon,
+                          const SizedBox(width: FluttyTheme.spacingSm),
+                          Expanded(child: labels),
+                        ],
+                      ),
+                      const SizedBox(height: FluttyTheme.spacingSm),
                       button,
                     ],
                   );
-                },
-              ),
+                }
+                return Row(
+                  children: [
+                    icon,
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    Expanded(child: labels),
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    button,
+                  ],
+                );
+              },
             ),
           ),
         ),

@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
@@ -1048,7 +1049,10 @@ void registerWidgetAcpComposerTests() {
       BoxDecoration decoration() =>
           tester.widget<DecoratedBox>(surface).decoration as BoxDecoration;
 
-      expect(decoration().border?.top.color, scheme.outlineVariant);
+      expect(
+        decoration().border?.top.color,
+        resolveAcpFloatingBorderColor(scheme),
+      );
       await tester.tap(find.byType(TextField));
       await tester.pumpAndSettle();
       expect(decoration().border?.top.color, scheme.primary);

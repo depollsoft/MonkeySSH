@@ -7,6 +7,7 @@ import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_content.dart';
 import '../../domain/models/acp_updates.dart';
 import '../controllers/acp_composer_controller.dart';
+import 'acp_floating_surface.dart';
 import 'scroll_edge_fade.dart';
 
 /// Most suggestions offered at once; the agent orders them most likely first.
@@ -188,10 +189,12 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
         }
       }
 
-      final theme = Theme.of(context);
-      final chipBackground =
-          theme.chipTheme.backgroundColor ??
-          theme.colorScheme.surfaceContainerHigh;
+      // The chips float over the transcript with the composer below them, so
+      // they take its fill and hairline, and its shadow on a light theme.
+      final scheme = Theme.of(context).colorScheme;
+      final chipBackground = resolveAcpFloatingSurfaceColor(scheme);
+      final chipBorder = resolveAcpFloatingBorderColor(scheme);
+      final chipElevation = scheme.brightness == Brightness.dark ? 0.0 : 1.0;
       return Padding(
         key: const ValueKey('acp-prompt-suggestions'),
         padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingXs),
@@ -225,6 +228,10 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
                           onTap: () => select(offered[i]),
                           child: ActionChip(
                             backgroundColor: chipBackground,
+                            surfaceTintColor: Colors.transparent,
+                            side: BorderSide(color: chipBorder),
+                            elevation: chipElevation,
+                            shadowColor: Colors.black,
                             label: Text(
                               offered[i].text.replaceAll(RegExp(r'\s+'), ' '),
                               maxLines: 1,

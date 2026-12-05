@@ -203,14 +203,16 @@ saturated signal (teal) plus two functional status hues (red, amber).
 > borders, `Colors.black87/54` text) and MonkeySSH also supports themes derived
 > entirely from the active terminal palette.
 >
-> Chips, badges, the composer and other fills that sit on cards use the
+> Chips, badges and other fills that sit on cards use the
 > `surfaceContainer`/`Low`/`High` roles. In dark they are Slate Surface, a step
 > below the card; in light they are Recessed (`#EEF0F6`), a step below both the
 > white card and the page. Terminal-derived themes blend the background toward
-> the foreground instead: 3.5% in dark (halfway to the 7% card, so the
-> composer and bars on the page show as well as badges on cards) and 6% in
-> light (below the 2.5% card). Unbordered fills that must read on the page and
-> on cards alike (inline code, blockquotes, progress tracks) use `outlineVariant`.
+> the foreground instead: 3.5% in dark (halfway to the 7% card, so bars on the
+> page show as well as badges on cards) and 6% in light (below the 2.5% card).
+> Unbordered fills that must read on the page and on cards alike (inline code,
+> blockquotes, progress tracks) use `outlineVariant`. The native chat's
+> composer is not one of these fills: it floats over the transcript (see
+> Floating chat dock).
 
 ### Tertiary (status)
 - **Alert Red** (`#FF4757`): Errors, destructive actions, failure states.
@@ -300,7 +302,8 @@ pale ground.
   Primary buttons, FAB, and special accent elements on the dark theme only. The
   brand's one expressive light effect — used sparingly.
 - **Light Elevation** (Material elevation 1–4, neutral shadow): Cards (1), FAB
-  (4), elevated buttons (2) on the light theme only.
+  (4), elevated buttons (2) and the floating chat dock (a soft 1–2) on the
+  light theme only.
 
 ### Named Rules
 **The Flat-By-Default Rule.** Dark surfaces are flat at rest. The only glow is
@@ -364,6 +367,15 @@ dark surfaces, use a tonal step or a Hairline border instead.
   one-handed reach.
 - **Popup Menu / Tooltip:** Raised Slate, Hairline border, 12px / 8px radius.
 - **Snackbar:** Floating, 12px radius, auto-contrasting text.
+- **Floating chat dock:** The native chat's composer and the cards stacked on
+  it (activity, unread digest, search, approvals, notices, suggestion chips)
+  float over the transcript, which scrolls behind them. Transcript cards are
+  Raised Slate, so the dock sits one tonal step above them: Raised Slate
+  lifted 3.5% toward the text color, inside a Hairline lifted 8% the same way.
+  A terminal theme whose text would drop under 4.5:1 on that tone keeps Raised
+  Slate. No shadow and no blur on dark. On light the dock and the cards behind
+  it are both white, so it takes a soft neutral shadow in place of the tonal
+  step. Build these with `AcpFloatingSurface`.
 
 ### Signature System: Terminal-Driven Theming
 MonkeySSH's defining trait is that the **entire app theme can be re-derived from

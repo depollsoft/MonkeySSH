@@ -6,6 +6,7 @@ import '../../domain/models/acp_session_state.dart' as session;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 import 'terminal_menu_style.dart';
 
 /// A user-decision surface abstracting both the session-manager permission
@@ -285,38 +286,26 @@ class _PermissionCardState extends State<_PermissionCard> {
       widget.onResolve;
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      label: prompt.semanticsLabel,
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerHigh,
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-            border: Border.all(color: scheme.outlineVariant),
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    liveRegion: true,
+    label: prompt.semanticsLabel,
+    child: AcpFloatingSurface(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: switch (prompt) {
+          AcpToolPermissionPrompt() => _buildTool(
+            context,
+            prompt as AcpToolPermissionPrompt,
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: switch (prompt) {
-              AcpToolPermissionPrompt() => _buildTool(
-                context,
-                prompt as AcpToolPermissionPrompt,
-              ),
-              AcpWritePermissionPrompt() => _buildWrite(
-                context,
-                prompt as AcpWritePermissionPrompt,
-              ),
-            },
+          AcpWritePermissionPrompt() => _buildWrite(
+            context,
+            prompt as AcpWritePermissionPrompt,
           ),
-        ),
+        },
       ),
-    );
-  }
+    ),
+  );
 
   /// Splits permission options into one-time primary actions (at most one
   /// allow-once and one reject-once) and overflow actions (persistent rules
@@ -368,7 +357,7 @@ class _PermissionCardState extends State<_PermissionCard> {
     final mono = AcpChatTypography.monoStyleOf(context);
     final iconColor = legibleColor(
       scheme.primary,
-      background: scheme.surfaceContainerHigh,
+      background: resolveAcpFloatingSurfaceColor(scheme),
       minimumContrast: 3,
     );
     final previewStyle = mono.copyWith(
@@ -692,7 +681,7 @@ class _PermissionCardState extends State<_PermissionCard> {
     final scheme = theme.colorScheme;
     final iconColor = legibleColor(
       scheme.primary,
-      background: scheme.surfaceContainerHigh,
+      background: resolveAcpFloatingSurfaceColor(scheme),
       minimumContrast: 3,
     );
     return Column(

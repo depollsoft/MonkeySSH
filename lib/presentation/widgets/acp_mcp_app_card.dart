@@ -10,6 +10,7 @@ import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_surface.dart';
 import 'acp_tool_call.dart';
@@ -881,9 +882,10 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
         ? 'Attached context from ${contexts.length} MCP app(s)'
         : titles.join(', ');
 
-    final fillColor = Color.alphaBlend(
-      scheme.primary.withValues(alpha: isDark ? 0.11 : 0.06),
-      scheme.surfaceContainerHigh,
+    final fillColor = resolveAcpFloatingSurfaceColor(
+      scheme,
+      tint: scheme.primary,
+      tintOpacity: isDark ? 0.11 : 0.06,
     );
     final borderColor = Color.alphaBlend(
       scheme.primary.withValues(alpha: isDark ? 0.34 : 0.24),
@@ -907,74 +909,68 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
         ),
         child: Tooltip(
           message: tooltipText,
-          child: Listener(
-            behavior: HitTestBehavior.opaque,
-            child: DecoratedBox(
-              key: const ValueKey('acp-mcp-ui-model-context-bar'),
-              decoration: BoxDecoration(
-                color: fillColor,
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-                border: Border.all(color: borderColor),
-              ),
-              child: Padding(
-                padding: const EdgeInsetsDirectional.only(start: 12),
-                child: Row(
-                  children: [
-                    ExcludeSemantics(
-                      child: Icon(
-                        Icons.widgets_outlined,
-                        size: 16,
-                        color: accentColor,
-                      ),
+          child: AcpFloatingSurface(
+            surfaceKey: const ValueKey('acp-mcp-ui-model-context-bar'),
+            color: fillColor,
+            borderColor: borderColor,
+            child: Padding(
+              padding: const EdgeInsetsDirectional.only(start: 12),
+              child: Row(
+                children: [
+                  ExcludeSemantics(
+                    child: Icon(
+                      Icons.widgets_outlined,
+                      size: 16,
+                      color: accentColor,
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'MCP app context attached (${contexts.length})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: mono.copyWith(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                          if (titlesSummary.isNotEmpty)
                             Text(
-                              'MCP app context attached (${contexts.length})',
+                              titlesSummary,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: mono.copyWith(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: scheme.onSurface,
+                                fontSize: 11,
+                                color: scheme.onSurfaceVariant,
                               ),
                             ),
-                            if (titlesSummary.isNotEmpty)
-                              Text(
-                                titlesSummary,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: mono.copyWith(
-                                  fontSize: 11,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                          ],
-                        ),
+                        ],
                       ),
                     ),
-                    IconButton(
-                      key: const ValueKey('acp-mcp-ui-model-context-clear'),
-                      tooltip: 'Clear MCP app context',
-                      onPressed: onClear,
-                      constraints: const BoxConstraints(
-                        minWidth: 44,
-                        minHeight: 44,
-                      ),
-                      iconSize: 18,
-                      icon: Icon(
-                        Icons.close_rounded,
-                        color: scheme.onSurfaceVariant,
-                      ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('acp-mcp-ui-model-context-clear'),
+                    tooltip: 'Clear MCP app context',
+                    onPressed: onClear,
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
                     ),
-                  ],
-                ),
+                    iconSize: 18,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),

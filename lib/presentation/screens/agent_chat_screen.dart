@@ -87,6 +87,7 @@ import '../widgets/acp_config_option_controls.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_elicitation_surface.dart';
 import '../widgets/acp_entry_actions.dart';
+import '../widgets/acp_floating_surface.dart';
 import '../widgets/acp_inline_image.dart';
 import '../widgets/acp_inline_terminal.dart';
 import '../widgets/acp_markdown_paths.dart';
@@ -4900,57 +4901,42 @@ class _DisconnectRecoveryCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     final errorInk = legibleColor(
       scheme.error,
-      background: scheme.surfaceContainerHigh,
+      background: resolveAcpFloatingSurfaceColor(scheme),
     );
-    final isDark = theme.brightness == Brightness.dark;
     return Semantics(
       container: true,
       liveRegion: true,
       label: '$message Reconnect to resume this session.',
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerHigh,
-            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-            border: Border.all(color: errorInk.withValues(alpha: 0.55)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.08),
-                blurRadius: isDark ? 12 : 10,
-                offset: const Offset(0, 3),
-              ),
-            ],
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(Icons.error_outline, size: 18, color: errorInk),
-                    const SizedBox(width: FluttyTheme.spacingSm),
-                    Expanded(
-                      child: Text(
-                        message,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurface,
-                        ),
+      child: AcpFloatingSurface(
+        borderColor: errorInk.withValues(alpha: 0.55),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.error_outline, size: 18, color: errorInk),
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  Expanded(
+                    child: Text(
+                      message,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurface,
                       ),
                     ),
-                  ],
-                ),
-                const SizedBox(height: FluttyTheme.spacingSm),
-                FilledButton.icon(
-                  onPressed: onReconnect,
-                  icon: const Icon(Icons.refresh, size: 18),
-                  label: const Text('Reconnect session'),
-                ),
-              ],
-            ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: FluttyTheme.spacingSm),
+              FilledButton.icon(
+                onPressed: onReconnect,
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Reconnect session'),
+              ),
+            ],
           ),
         ),
       ),
@@ -5175,7 +5161,6 @@ class _ResumeProgressBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final mono = AcpChatTypography.monoStyleOf(context);
-    final isDark = scheme.brightness == Brightness.dark;
     return Semantics(
       container: true,
       liveRegion: true,
@@ -5188,44 +5173,29 @@ class _ResumeProgressBar extends StatelessWidget {
           gutter + kAcpMessageThreadPadding.right,
           0,
         ),
-        child: Listener(
-          behavior: HitTestBehavior.opaque,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerHigh,
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              border: Border.all(color: scheme.outlineVariant),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.08),
-                  blurRadius: isDark ? 12 : 10,
-                  offset: const Offset(0, 3),
-                ),
-              ],
+        child: AcpFloatingSurface(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: FluttyTheme.spacingMd,
+              vertical: FluttyTheme.spacingSm,
             ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: FluttyTheme.spacingMd,
-                vertical: FluttyTheme.spacingSm,
-              ),
-              child: Row(
-                children: [
-                  // The brand's loading mark; it holds still under reduced motion.
-                  const CursorBlock(size: 12),
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  Expanded(
-                    child: Text(
-                      text,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: mono.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        fontSize: 12,
-                      ),
+            child: Row(
+              children: [
+                // The brand's loading mark; it holds still under reduced motion.
+                const CursorBlock(size: 12),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  child: Text(
+                    text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: mono.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontSize: 12,
                     ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
