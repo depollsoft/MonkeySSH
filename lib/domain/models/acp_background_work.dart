@@ -198,9 +198,38 @@ final class AcpBackgroundCommandFacts {
   final bool exited;
 }
 
-/// A watch, workflow, or scheduled wakeup an agent keeps waiting on after its
-/// tool call returns, such as Claude Code's `Monitor`, `ScheduleWakeup`,
-/// `CronCreate`, `Workflow`, or Antigravity's `schedule`.
+/// How a background watch or worker relates to the status of its originating
+/// tool call.
+enum AcpWatchLifecycle {
+  /// Starts on running/completed and outlives the tool call until stopped or
+  /// expired (for example `Monitor`, `ScheduleWakeup`, `CronCreate`, or a
+  /// detached `Workflow` / `schedule`).
+  detached,
+
+  /// Active only while the tool call stays `in_progress` or `paused`, and ends
+  /// as soon as the tool call completes (for example `run_workflow`,
+  /// `swarm_wait`, or an inline `schedule`).
+  whileRunning,
+
+  /// Becomes active only once the spawn tool call completes successfully and
+  /// stays live until explicitly stopped (for example `swarm(action: "add")`).
+  afterCompletion,
+}
+
+/// Strips any grouped-member suffix (`#<digits>`) from a background watch key
+/// to recover the originating scoped tool call identifier.
+String acpBackgroundWatchToolCallId(String watchKey) {
+  final hash = watchKey.lastIndexOf('#');
+  if (hash <= 0 || hash == watchKey.length - 1) return watchKey;
+  for (var i = hash + 1; i < watchKey.length; i++) {
+    final code = watchKey.codeUnitAt(i);
+    if (code < 0x30 || code > 0x39) return watchKey;
+  }
+  return watchKey.substring(0, hash);
+}
+
+/// A watch, workflow, swarm worker, or scheduled wakeup an agent tracks on a
+/// tool call.
 @immutable
 final class AcpBackgroundWatchFacts {
   /// Creates watch facts.
@@ -216,8 +245,8 @@ final class AcpBackgroundWatchFacts {
     this.hasExplicitTaskId = true,
     this.hasExplicitPersistence = false,
     this.hasExplicitRecurring = false,
-    this.activeOnlyWhileRunning = false,
-    this.startsOnlyWhenCompleted = false,
+    this.lifecycle = AcpWatchLifecycle.detached,
+    this.entrySuffix,
   });
 
   /// Agent task id that stop requests name (falls back to the tool call id
@@ -257,14 +286,12 @@ final class AcpBackgroundWatchFacts {
   /// rather than defaulted.
   final bool hasExplicitRecurring;
 
-  /// Whether the provider holds this tool call `in_progress` for its entire
-  /// lifetime and reports `completed` when it fires, finishes, or is killed
-  /// (for example Antigravity's `schedule`, `run_workflow`, and `swarm_wait`).
-  final bool activeOnlyWhileRunning;
+  /// Lifecycle relation between this watch and its originating tool call.
+  final AcpWatchLifecycle lifecycle;
 
-  /// Whether this background worker only becomes active once the spawn tool
-  /// call succeeds (for example Antigravity's `swarm(action: "add")`).
-  final bool startsOnlyWhenCompleted;
+  /// Member suffix (for example `'1'`, `'2'`) when one tool call spawns
+  /// multiple independent workers.
+  final String? entrySuffix;
 }
 
 /// The parts of one tool call that background work is recognized from.
@@ -547,14 +574,19 @@ final class AcpBackgroundToolView {
         input['isDaemon'] == true;
   }
 
-  /// The watch, workflow, swarm worker, or scheduled wait this call started,
+  /// All watches, workflows, swarm workers, or scheduled waits this call
+  /// represents (multiple entries for grouped swarm spawns).
+  List<AcpBackgroundWatchFacts> get watches {
+    final swarmMembers = _swarmWatches;
+    if (swarmMembers.isNotEmpty) return swarmMembers;
+    final single =
+        _monitorWatch ?? _scheduleWakeupWatch ?? _cronWatch ?? _workflowWatch;
+    return single == null ? const [] : [single];
+  }
+
+  /// First watch, workflow, swarm worker, or scheduled wait this call started,
   /// or `null`.
-  AcpBackgroundWatchFacts? get watch =>
-      _monitorWatch ??
-      _swarmWatch ??
-      _scheduleWakeupWatch ??
-      _cronWatch ??
-      _workflowWatch;
+  AcpBackgroundWatchFacts? get watch => watches.firstOrNull;
 
   AcpBackgroundWatchFacts? get _monitorWatch {
     if (_normalizedName == 'swarm_wait') {
@@ -568,7 +600,7 @@ final class AcpBackgroundToolView {
         persistent: true,
         hasExplicitTaskId: false,
         hasExplicitPersistence: true,
-        activeOnlyWhileRunning: true,
+        lifecycle: AcpWatchLifecycle.whileRunning,
       );
     }
     final text = _resultText;
@@ -645,13 +677,17 @@ final class AcpBackgroundToolView {
     if (isGenericSchedule && timeout == null && scheduledFor == null) {
       return null;
     }
-    final explicitTaskId =
+    final structuredTaskId =
         AcpJson.identifier(response, 'taskId') ??
         AcpJson.identifier(response, 'task_id') ??
         AcpJson.identifier(response, 'TaskId') ??
-        AcpJson.identifier(response, 'id') ??
-        _idParenPattern.firstMatch(_resultText)?.group(1) ??
-        _taskReferencePattern.firstMatch(_resultText)?.group(1);
+        AcpJson.identifier(response, 'id');
+    final explicitTaskId =
+        structuredTaskId ??
+        (isGenericSchedule
+            ? null
+            : _idParenPattern.firstMatch(_resultText)?.group(1) ??
+                  _taskReferencePattern.firstMatch(_resultText)?.group(1));
     final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
     final description =
@@ -666,34 +702,55 @@ final class AcpBackgroundToolView {
       timeout: timeout,
       scheduledFor: scheduledFor,
       hasExplicitTaskId: explicitTaskId != null,
-      activeOnlyWhileRunning:
-          isGenericSchedule && explicitTaskId == null && scheduledFor == null,
+      lifecycle:
+          isGenericSchedule && structuredTaskId == null && scheduledFor == null
+          ? AcpWatchLifecycle.whileRunning
+          : AcpWatchLifecycle.detached,
     );
   }
 
-  AcpBackgroundWatchFacts? get _swarmWatch {
-    if (_normalizedName != 'swarm') return null;
+  List<AcpBackgroundWatchFacts> get _swarmWatches {
+    if (_normalizedName != 'swarm') return const [];
     final action =
         (AcpJson.string(input, 'action') ?? AcpJson.string(input, 'Action'))
             ?.trim()
             .toLowerCase();
-    if (action != 'add') return null;
+    if (action != 'add') return const [];
     final workerName = _nonBlank(AcpJson.string(input, 'name'));
-    if (workerName == null) return null;
+    if (workerName == null) return const [];
     final tasksCount = _integer(input['tasksCount']);
     final copies = _integer(input['n']);
     final groupCount = tasksCount != null && tasksCount > 1
         ? tasksCount
         : (copies != null && copies > 1 ? copies : 1);
-    final label = groupCount > 1 ? '$workerName (×$groupCount)' : workerName;
-    return AcpBackgroundWatchFacts(
-      taskId: 'swarm:${workerName.toLowerCase()}',
-      kind: AcpBackgroundWatchKind.swarm,
-      description: label,
-      persistent: true,
-      hasExplicitPersistence: true,
-      startsOnlyWhenCompleted: true,
-    );
+    final normalizedName = workerName.toLowerCase();
+    if (groupCount <= 1) {
+      return [
+        AcpBackgroundWatchFacts(
+          taskId: 'swarm:$normalizedName',
+          kind: AcpBackgroundWatchKind.swarm,
+          description: workerName,
+          persistent: true,
+          hasExplicitPersistence: true,
+          lifecycle: AcpWatchLifecycle.afterCompletion,
+        ),
+      ];
+    }
+    final bounded = groupCount > _maxSnapshotItems
+        ? _maxSnapshotItems
+        : groupCount;
+    return [
+      for (var i = 1; i <= bounded; i++)
+        AcpBackgroundWatchFacts(
+          taskId: 'swarm:$normalizedName-$i',
+          kind: AcpBackgroundWatchKind.swarm,
+          description: '$workerName-$i',
+          persistent: true,
+          hasExplicitPersistence: true,
+          lifecycle: AcpWatchLifecycle.afterCompletion,
+          entrySuffix: '$i',
+        ),
+    ];
   }
 
   AcpBackgroundWatchFacts? get _cronWatch {
@@ -720,15 +777,19 @@ final class AcpBackgroundToolView {
           AcpJson.string(input, 'cronExpression') ??
           AcpJson.string(response, 'cron'),
     );
-    final explicitTaskId =
+    final structuredTaskId =
         AcpJson.identifier(response, 'id') ??
         AcpJson.identifier(response, 'jobId') ??
         AcpJson.identifier(response, 'job_id') ??
         AcpJson.identifier(response, 'taskId') ??
         AcpJson.identifier(response, 'task_id') ??
-        AcpJson.identifier(response, 'TaskId') ??
-        _idParenPattern.firstMatch(_resultText)?.group(1) ??
-        _taskReferencePattern.firstMatch(_resultText)?.group(1);
+        AcpJson.identifier(response, 'TaskId');
+    final explicitTaskId =
+        structuredTaskId ??
+        (isScheduleCron
+            ? null
+            : _idParenPattern.firstMatch(_resultText)?.group(1) ??
+                  _taskReferencePattern.firstMatch(_resultText)?.group(1));
     final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
     final explicitRecurring =
@@ -754,7 +815,9 @@ final class AcpBackgroundToolView {
       hasExplicitTaskId: explicitTaskId != null,
       hasExplicitPersistence: explicitRecurring,
       hasExplicitRecurring: explicitRecurring,
-      activeOnlyWhileRunning: isScheduleCron && explicitTaskId == null,
+      lifecycle: isScheduleCron && structuredTaskId == null
+          ? AcpWatchLifecycle.whileRunning
+          : AcpWatchLifecycle.detached,
     );
   }
 
@@ -771,10 +834,11 @@ final class AcpBackgroundToolView {
     if (tool != 'workflow' && !isRunWorkflow && workflowName == null) {
       return null;
     }
-    final explicitTaskId =
-        AcpJson.identifier(response, 'taskId') ??
-        AcpJson.identifier(response, 'task_id') ??
-        _taskReferencePattern.firstMatch(_resultText)?.group(1);
+    final explicitTaskId = isRunWorkflow
+        ? null
+        : AcpJson.identifier(response, 'taskId') ??
+              AcpJson.identifier(response, 'task_id') ??
+              _taskReferencePattern.firstMatch(_resultText)?.group(1);
     final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
     return AcpBackgroundWatchFacts(
@@ -789,7 +853,9 @@ final class AcpBackgroundToolView {
       persistent: true,
       hasExplicitTaskId: explicitTaskId != null,
       hasExplicitPersistence: true,
-      activeOnlyWhileRunning: isRunWorkflow && explicitTaskId == null,
+      lifecycle: isRunWorkflow
+          ? AcpWatchLifecycle.whileRunning
+          : AcpWatchLifecycle.detached,
     );
   }
 
@@ -1336,6 +1402,23 @@ final class AcpBackgroundWork {
 
   /// Whether there is nothing to show.
   bool get isEmpty => commands.isEmpty && watches.isEmpty && !agentTurn;
+
+  /// Returns the live watch associated with [scopedToolId], matching both
+  /// direct single-watch keys and grouped member keys (`<toolCallId>#<n>`).
+  AcpLiveBackgroundWatch? watchForToolCall(String scopedToolId) {
+    final direct = watches[scopedToolId];
+    if (direct != null) return direct;
+    final prefix = '$scopedToolId#';
+    for (final MapEntry(:key, :value) in watches.entries) {
+      if (key.startsWith(prefix)) return value;
+    }
+    return null;
+  }
+
+  /// Whether [scopedToolId] owns any live background command or watch.
+  bool containsToolCall(String scopedToolId) =>
+      commands.containsKey(scopedToolId) ||
+      watchForToolCall(scopedToolId) != null;
 
   @override
   bool operator ==(Object other) =>

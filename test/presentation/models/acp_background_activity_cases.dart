@@ -342,6 +342,41 @@ void registerAcpBackgroundActivityTests() {
         const [],
       );
       expect(acpActivitySummary(multiItems), '2 swarm · 1 watching');
+
+      // Grouped swarm member keys (`<toolCallId>#<n>`) keep the originating
+      // spawn card active and navigate back to it when tapped.
+      final groupedSwarm = _session(
+        swarmTimeline,
+        work: AcpBackgroundWork(
+          watches: {
+            'call_swarm_add#1': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'swarm:review-1',
+              kind: AcpBackgroundWatchKind.swarm,
+              description: 'review-1',
+              startedAt: _started,
+            ),
+            'call_swarm_add#2': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'swarm:review-2',
+              kind: AcpBackgroundWatchKind.swarm,
+              description: 'review-2',
+              startedAt: _started,
+            ),
+          },
+        ),
+      );
+      final groupedCard = _card(groupedSwarm);
+      expect(groupedCard.status, p.AcpToolStatus.running);
+      expect(groupedCard.backgroundStatusLabel, 'in swarm');
+      final groupedItems = acpOngoingActivity(
+        groupedSwarm,
+        mapAcpSessionTimeline(groupedSwarm),
+        const [],
+      );
+      expect(groupedItems, hasLength(2));
+      expect(groupedItems.first.target, isA<AcpActivityEntryTarget>());
+      expect(groupedItems.last.target, isA<AcpActivityEntryTarget>());
     });
   });
 }

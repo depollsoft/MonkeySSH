@@ -1042,12 +1042,14 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
           'toolCallId': 'wf_1',
           'name': 'run_workflow',
           'status': 'completed',
+          'rawOutput': 'Task finished cleanly',
         },
         {
           'sessionUpdate': 'tool_call_update',
           'toolCallId': 'sched_1',
           'name': 'schedule',
           'status': 'completed',
+          'rawOutput': 'Timer fired',
         },
       ], promptOpen: true);
       expect(harness.tracker.state.watches, hasLength(5));
@@ -1085,6 +1087,91 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
           'name': 'post_message',
           'status': 'completed',
           'rawInput': {'text': '[done] Shipped'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.keys, ['add_wdocs']);
+
+      // Grouped spawns (`n: 2` and `tasks: [...]`) track each member
+      // individually so killing `review-1` then `review-2` clears the group.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_review_n',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'review', 'n': 2},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_shard',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'audit',
+            'tasks': ['a.dart', 'b.dart'],
+          },
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches.keys,
+        unorderedEquals([
+          'add_wdocs',
+          'add_review_n#1',
+          'add_review_n#2',
+          'add_shard#1',
+          'add_shard#2',
+        ]),
+      );
+
+      // Kill review-1 individually; review-2 stays live.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_r1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'review-1'},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches.containsKey('add_review_n#1'),
+        isFalse,
+      );
+      expect(
+        harness.tracker.state.watches.containsKey('add_review_n#2'),
+        isTrue,
+      );
+
+      // A duplicate completed update on add_review_n must not resurrect review-1.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_review_n',
+          'name': 'swarm',
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches.containsKey('add_review_n#1'),
+        isFalse,
+      );
+
+      // Kill review-2 individually and kill the `audit` group by base name.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_r2',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'review-2'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_audit',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'audit'},
         },
       ], promptOpen: true);
       expect(harness.tracker.state.watches.keys, ['add_wdocs']);

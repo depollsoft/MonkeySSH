@@ -906,9 +906,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       expect(scout.taskId, 'swarm:scout');
       expect(scout.description, 'scout');
       expect(scout.persistent, isTrue);
-      expect(scout.startsOnlyWhenCompleted, isTrue);
+      expect(scout.lifecycle, AcpWatchLifecycle.afterCompletion);
 
-      // Sharded swarm worker group reports group size.
+      // Sharded swarm worker group (`tasks`) expands into numbered members.
       final sharded = _view([
         {
           'sessionUpdate': 'tool_call',
@@ -922,10 +922,36 @@ void registerDomainModelsAcpBackgroundWorkTests() {
             'tasks': ['a.dart', 'b.dart', 'c.dart'],
           },
         },
-      ]).watch!;
-      expect(sharded.kind, AcpBackgroundWatchKind.swarm);
-      expect(sharded.taskId, 'swarm:review');
-      expect(sharded.description, 'review (×3)');
+      ]).watches;
+      expect(sharded, hasLength(3));
+      expect(sharded.map((w) => w.taskId), [
+        'swarm:review-1',
+        'swarm:review-2',
+        'swarm:review-3',
+      ]);
+      expect(sharded.map((w) => w.description), [
+        'review-1',
+        'review-2',
+        'review-3',
+      ]);
+      expect(sharded.map((w) => w.entrySuffix), ['1', '2', '3']);
+
+      // Homogeneous copies (`n`) likewise expand into numbered members.
+      final copies = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_copies',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'worker',
+            'brief': 'Check slice',
+            'n': 2,
+          },
+        },
+      ]).watches;
+      expect(copies.map((w) => w.taskId), ['swarm:worker-1', 'swarm:worker-2']);
 
       // Non-add swarm actions (models, status, title) do not create watches.
       final statusCall = _view([
@@ -987,38 +1013,42 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]).watch!;
       expect(wait.kind, AcpBackgroundWatchKind.monitor);
       expect(wait.description, 'Swarm board updates');
-      expect(wait.activeOnlyWhileRunning, isTrue);
+      expect(wait.lifecycle, AcpWatchLifecycle.whileRunning);
 
-      // Antigravity run_workflow is active only while in_progress.
+      // Antigravity run_workflow stays running-only even when output prose
+      // contains phrases like "Task finished".
       final wf = _view([
         {
           'sessionUpdate': 'tool_call',
           'toolCallId': 'call_wf',
           'name': 'run_workflow',
-          'status': 'in_progress',
+          'status': 'completed',
           'rawInput': {
             'Description': 'Fan out code review',
             'Script': 'result = 42',
             'WaitMsBeforeAsync': 0,
           },
+          'rawOutput': 'Task finished with result 42',
         },
       ]).watch!;
       expect(wf.kind, AcpBackgroundWatchKind.workflow);
       expect(wf.description, 'Fan out code review');
-      expect(wf.activeOnlyWhileRunning, isTrue);
+      expect(wf.lifecycle, AcpWatchLifecycle.whileRunning);
 
-      // Antigravity schedule without rawOutput is active only while running.
+      // Antigravity schedule stays running-only even when completion prose
+      // contains "Timer fired" without a structured response ID.
       final agySchedule = _view([
         {
           'sessionUpdate': 'tool_call',
           'toolCallId': 'call_sched',
           'name': 'schedule',
-          'status': 'in_progress',
+          'status': 'completed',
           'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check CI'},
+          'rawOutput': 'Timer fired',
         },
       ]).watch!;
       expect(agySchedule.kind, AcpBackgroundWatchKind.schedule);
-      expect(agySchedule.activeOnlyWhileRunning, isTrue);
+      expect(agySchedule.lifecycle, AcpWatchLifecycle.whileRunning);
       expect(agySchedule.timeout, const Duration(seconds: 120));
 
       // Bridge snapshot parses swarm kind cleanly.

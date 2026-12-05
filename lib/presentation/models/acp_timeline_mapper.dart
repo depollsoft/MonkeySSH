@@ -268,7 +268,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
           inBackground: state.backgroundWork.commands.containsKey(
             entry.toolCallId,
           ),
-          liveWatch: state.backgroundWork.watches[entry.toolCallId],
+          liveWatch: state.backgroundWork.watchForToolCall(entry.toolCallId),
         ),
       _ => _mapTimelineEntryCached(
         entry,
@@ -277,7 +277,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
             entry is d.AcpToolCallEntry &&
             state.backgroundWork.commands.containsKey(entry.toolCallId),
         liveWatch: entry is d.AcpToolCallEntry
-            ? state.backgroundWork.watches[entry.toolCallId]
+            ? state.backgroundWork.watchForToolCall(entry.toolCallId)
             : null,
       ),
     };

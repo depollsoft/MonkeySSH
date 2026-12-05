@@ -312,9 +312,9 @@ class AcpBackgroundWorkTracker {
   }) {
     if (update.toolCallId.isEmpty) return;
     final id = acpScopedToolId(scope, update.toolCallId);
-    final view = (_calls.remove(id) ?? const AcpBackgroundToolView()).merge(
-      update,
-    );
+    final previousView = _calls.remove(id);
+    final previousStatus = previousView?.status;
+    final view = (previousView ?? const AcpBackgroundToolView()).merge(update);
     final commands = Map.of(_state.commands);
     final watches = Map.of(_state.watches);
     final status = view.status;
@@ -345,95 +345,139 @@ class AcpBackgroundWorkTracker {
       _wireToolIds[id] = update.toolCallId;
     }
 
-    final watch = view.watch;
-    final existingWatch = watches[id];
-    final snapshotBackedWatch =
-        existingWatch != null && _snapshotWatchIds.contains(id);
+    final detectedWatches = view.watches;
     final completedRunningOnlyWatch =
-        watch != null &&
-        watch.activeOnlyWhileRunning &&
+        detectedWatches.isNotEmpty &&
+        detectedWatches.every(
+          (w) => w.lifecycle == AcpWatchLifecycle.whileRunning,
+        ) &&
         status == AcpToolStatus.completed;
-    final watchActive =
-        watch != null &&
-        (watch.activeOnlyWhileRunning
-            ? (status == AcpToolStatus.inProgress ||
-                  status == AcpToolStatus.paused ||
-                  (snapshotBackedWatch && status == null))
-            : watch.startsOnlyWhenCompleted
-            ? (status == AcpToolStatus.completed ||
-                  (snapshotBackedWatch && status == null))
-            : (status == AcpToolStatus.completed ||
-                  status == AcpToolStatus.inProgress ||
-                  status == AcpToolStatus.paused ||
-                  (snapshotBackedWatch && status == null)));
+    final callPrefix = '$id#';
+    bool belongsToCall(String watchId) =>
+        watchId == id || watchId.startsWith(callPrefix);
+
     if (status == AcpToolStatus.failed ||
         status == AcpToolStatus.cancelled ||
         view.isDisqualifiedWatch ||
         completedRunningOnlyWatch) {
-      final removed = watches.remove(id) != null;
-      _snapshotWatchIds.remove(id);
-      if (view.isDisqualifiedWatch ||
-          completedRunningOnlyWatch ||
-          watch != null ||
-          removed) {
+      final removedIds = [
+        for (final key in watches.keys)
+          if (belongsToCall(key)) key,
+      ];
+      for (final key in removedIds) {
+        watches.remove(key);
+        _snapshotWatchIds.remove(key);
+        _recordExcluded(_excludedWatchIds, key);
+      }
+      if (removedIds.isEmpty &&
+          (view.isDisqualifiedWatch ||
+              completedRunningOnlyWatch ||
+              detectedWatches.isNotEmpty)) {
         _recordExcluded(_excludedWatchIds, id);
       }
-    } else if (watchActive) {
+    } else if (detectedWatches.isNotEmpty) {
       final now = _clock();
-      final startedAt = existingWatch?.startedAt ?? now;
-      final DateTime? expiresAt;
-      if (watch.persistent &&
-          (watch.hasExplicitPersistence || !snapshotBackedWatch)) {
-        expiresAt = null;
-      } else if (snapshotBackedWatch &&
-          existingWatch.expiresAt == null &&
-          !watch.hasExplicitPersistence) {
-        expiresAt = null;
-      } else if (watch.scheduledFor != null) {
-        expiresAt = watch.scheduledFor;
-      } else if (watch.timeout != null) {
-        expiresAt = startedAt.add(watch.timeout!);
-      } else if (snapshotBackedWatch && !watch.hasExplicitPersistence) {
-        expiresAt = existingWatch.expiresAt;
-      } else {
-        expiresAt =
-            existingWatch?.expiresAt ?? startedAt.add(defaultWatchTimeout);
+      final activeWatchIds = <String>{};
+      for (final watch in detectedWatches) {
+        final suffix = watch.entrySuffix;
+        final watchId = suffix == null ? id : '$id#$suffix';
+        final wireToolId = suffix == null
+            ? update.toolCallId
+            : '${update.toolCallId}#$suffix';
+        activeWatchIds.add(watchId);
+        final existingWatch = watches[watchId];
+        final snapshotBackedWatch =
+            existingWatch != null && _snapshotWatchIds.contains(watchId);
+        if (watch.lifecycle == AcpWatchLifecycle.afterCompletion &&
+            status == AcpToolStatus.completed &&
+            previousStatus == AcpToolStatus.completed &&
+            existingWatch == null) {
+          // A spawn call that already completed does not resurrect workers that
+          // were killed afterward.
+          continue;
+        }
+        final watchActive = switch (watch.lifecycle) {
+          AcpWatchLifecycle.whileRunning =>
+            status == AcpToolStatus.inProgress ||
+                status == AcpToolStatus.paused ||
+                (snapshotBackedWatch && status == null),
+          AcpWatchLifecycle.afterCompletion =>
+            status == AcpToolStatus.completed ||
+                (snapshotBackedWatch && status == null),
+          AcpWatchLifecycle.detached =>
+            status == AcpToolStatus.completed ||
+                status == AcpToolStatus.inProgress ||
+                status == AcpToolStatus.paused ||
+                (snapshotBackedWatch && status == null),
+        };
+        if (!watchActive) {
+          if (!snapshotBackedWatch) watches.remove(watchId);
+          continue;
+        }
+        final startedAt = existingWatch?.startedAt ?? now;
+        final DateTime? expiresAt;
+        if (watch.persistent &&
+            (watch.hasExplicitPersistence || !snapshotBackedWatch)) {
+          expiresAt = null;
+        } else if (snapshotBackedWatch &&
+            existingWatch.expiresAt == null &&
+            !watch.hasExplicitPersistence) {
+          expiresAt = null;
+        } else if (watch.scheduledFor != null) {
+          expiresAt = watch.scheduledFor;
+        } else if (watch.timeout != null) {
+          expiresAt = startedAt.add(watch.timeout!);
+        } else if (snapshotBackedWatch && !watch.hasExplicitPersistence) {
+          expiresAt = existingWatch.expiresAt;
+        } else {
+          expiresAt =
+              existingWatch?.expiresAt ?? startedAt.add(defaultWatchTimeout);
+        }
+        if (expiresAt == null || now.isBefore(expiresAt)) {
+          _excludedWatchIds.remove(watchId);
+          final taskId =
+              !watch.hasExplicitTaskId &&
+                  existingWatch != null &&
+                  (snapshotBackedWatch || existingWatch.taskId != wireToolId)
+              ? existingWatch.taskId
+              : watch.taskId;
+          final recurring = snapshotBackedWatch && !watch.hasExplicitRecurring
+              ? existingWatch.recurring
+              : watch.recurring;
+          watches[watchId] = AcpLiveBackgroundWatch(
+            sessionId: sessionId,
+            taskId: taskId,
+            kind: watch.kind,
+            description:
+                _bounded(watch.description) ?? existingWatch?.description,
+            scheduleExpression:
+                _bounded(watch.scheduleExpression) ??
+                existingWatch?.scheduleExpression,
+            startedAt: startedAt,
+            expiresAt: expiresAt,
+            recurring: recurring,
+          );
+          _wireToolIds[watchId] = wireToolId;
+        } else {
+          watches.remove(watchId);
+          _snapshotWatchIds.remove(watchId);
+        }
       }
-      if (expiresAt == null || now.isBefore(expiresAt)) {
-        _excludedWatchIds.remove(id);
-        final taskId =
-            !watch.hasExplicitTaskId &&
-                existingWatch != null &&
-                (snapshotBackedWatch ||
-                    existingWatch.taskId != update.toolCallId)
-            ? existingWatch.taskId
-            : watch.taskId;
-        final recurring = snapshotBackedWatch && !watch.hasExplicitRecurring
-            ? existingWatch.recurring
-            : watch.recurring;
-        watches[id] = AcpLiveBackgroundWatch(
-          sessionId: sessionId,
-          taskId: taskId,
-          kind: watch.kind,
-          description:
-              _bounded(watch.description) ?? existingWatch?.description,
-          scheduleExpression:
-              _bounded(watch.scheduleExpression) ??
-              existingWatch?.scheduleExpression,
-          startedAt: startedAt,
-          expiresAt: expiresAt,
-          recurring: recurring,
-        );
-        _wireToolIds[id] = update.toolCallId;
-      } else {
-        watches.remove(id);
-        _snapshotWatchIds.remove(id);
-      }
-    } else if (!snapshotBackedWatch) {
+      // Retract stale keys for this call that are no longer emitted and not
+      // snapshot-backed.
+      watches.removeWhere(
+        (key, _) =>
+            belongsToCall(key) &&
+            !activeWatchIds.contains(key) &&
+            !_snapshotWatchIds.contains(key),
+      );
+    } else {
       // Retract provisional watches if merged metadata no longer describes a
       // live watch. Snapshot-backed watches survive sparse status-only updates
       // that omit the original tool name or input.
-      watches.remove(id);
+      watches.removeWhere(
+        (key, _) => belongsToCall(key) && !_snapshotWatchIds.contains(key),
+      );
     }
 
     if (view.stoppedTaskId case final stopped?) {
@@ -459,10 +503,16 @@ class AcpBackgroundWorkTracker {
       );
     }
 
+    bool hasWatchForCall(String baseId) {
+      if (watches.containsKey(baseId)) return true;
+      final prefix = '$baseId#';
+      return watches.keys.any((key) => key.startsWith(prefix));
+    }
+
     for (final oldId in _state.commands.keys) {
       if (!commands.containsKey(oldId)) {
         _recordExcluded(_excludedCommandIds, oldId);
-        if (!watches.containsKey(oldId)) {
+        if (!hasWatchForCall(oldId)) {
           _calls.remove(oldId);
         }
       }
@@ -470,13 +520,14 @@ class AcpBackgroundWorkTracker {
     for (final oldId in _state.watches.keys) {
       if (!watches.containsKey(oldId)) {
         _recordExcluded(_excludedWatchIds, oldId);
-        if (!commands.containsKey(oldId)) {
-          _calls.remove(oldId);
+        final baseId = acpBackgroundWatchToolCallId(oldId);
+        if (!commands.containsKey(baseId) && !hasWatchForCall(baseId)) {
+          _calls.remove(baseId);
         }
       }
     }
 
-    if (!finished || commands.containsKey(id) || watches.containsKey(id)) {
+    if (!finished || commands.containsKey(id) || hasWatchForCall(id)) {
       _calls[id] = view;
       while (_calls.length > _maxTrackedCalls) {
         _calls.remove(_calls.keys.first);
