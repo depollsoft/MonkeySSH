@@ -23,11 +23,13 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
@@ -94,6 +96,7 @@ import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_key_input.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
+import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 import 'package:xterm/xterm.dart';
@@ -212,6 +215,45 @@ class _GatedRemoteBridgesAcpSessionManager extends FakeAcpSessionManager {
     remoteBridgeLookups++;
     await remoteBridgesGate.future;
     return remoteBridges;
+  }
+}
+
+/// Holds native-session startup before the bridge can be published.
+class _GatedNativeAcpLaunchSessionManager extends FakeAcpSessionManager {
+  _GatedNativeAcpLaunchSessionManager({required super.sessions});
+
+  final startRequested = Completer<void>();
+  final startGate = Completer<void>();
+
+  @override
+  Future<AcpSessionLaunchResult> startNewSession({
+    required int hostId,
+    required String providerId,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    if (!startRequested.isCompleted) startRequested.complete();
+    await startGate.future;
+    return super.startNewSession(
+      hostId: hostId,
+      providerId: providerId,
+      cwd: cwd,
+      confirmInstall: confirmInstall,
+      chooseAuthentication: chooseAuthentication,
+      launchCommandOverride: launchCommandOverride,
+      providerLabelOverride: providerLabelOverride,
+      autoApprovePermissions: autoApprovePermissions,
+      replace: replace,
+      workspace: workspace,
+      onSessionPublished: onSessionPublished,
+    );
   }
 }
 
@@ -1996,6 +2038,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       bool appShortcuts = false,
       SystemVerticalBar? verticalBar,
       List<Override> overrides = const [],
+      GoRouter? goRouter,
     }) async {
       await tester.pumpWidget(
         buildScreen(
@@ -2034,29 +2077,43 @@ void registerTerminalScreenTests({required int partIndex}) {
                 remoteAdbCommandRunner,
               ),
           ],
-          child: MaterialApp(
-            theme: theme ?? _defaultLightTheme(),
-            darkTheme: theme ?? _defaultDarkTheme(),
-            themeMode: themeMode,
-            builder: (context, child) => _withAppScopes(
-              child!,
-              appShortcuts: appShortcuts,
-              verticalBar: verticalBar,
-            ),
-            home: TerminalScreen(
-              hostId: host.id,
-              connectionId: resolveConnection ? null : session.connectionId,
-              initialNativeAcpSessionKey: initialNativeAcpSessionKey,
-              initialNativeAcpBridgeId: initialNativeAcpBridgeId,
-              initialNativeAcpSessionRef: initialNativeAcpSessionRef,
-              initialTmuxSessionName: initialTmuxSessionName,
-              initialTmuxWindowIndex: initialTmuxWindowIndex,
-              initialTmuxWindowId: initialTmuxWindowId,
-              initialTmuxWindowRequiresVisibleSession:
-                  initialTmuxWindowRequiresVisibleSession,
-              openedFromLink: openedFromLink,
-            ),
-          ),
+          child: goRouter == null
+              ? MaterialApp(
+                  theme: theme ?? _defaultLightTheme(),
+                  darkTheme: theme ?? _defaultDarkTheme(),
+                  themeMode: themeMode,
+                  builder: (context, child) => _withAppScopes(
+                    child!,
+                    appShortcuts: appShortcuts,
+                    verticalBar: verticalBar,
+                  ),
+                  home: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: resolveConnection
+                        ? null
+                        : session.connectionId,
+                    initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+                    initialNativeAcpBridgeId: initialNativeAcpBridgeId,
+                    initialNativeAcpSessionRef: initialNativeAcpSessionRef,
+                    initialTmuxSessionName: initialTmuxSessionName,
+                    initialTmuxWindowIndex: initialTmuxWindowIndex,
+                    initialTmuxWindowId: initialTmuxWindowId,
+                    initialTmuxWindowRequiresVisibleSession:
+                        initialTmuxWindowRequiresVisibleSession,
+                    openedFromLink: openedFromLink,
+                  ),
+                )
+              : MaterialApp.router(
+                  theme: theme ?? _defaultLightTheme(),
+                  darkTheme: theme ?? _defaultDarkTheme(),
+                  themeMode: themeMode,
+                  builder: (context, child) => _withAppScopes(
+                    child!,
+                    appShortcuts: appShortcuts,
+                    verticalBar: verticalBar,
+                  ),
+                  routerConfig: goRouter,
+                ),
         ),
       );
 
@@ -12402,6 +12459,133 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
+        'a delayed new-window action does not hide a newer native chat',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final windowEvents =
+              StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(windowEvents.close);
+          const terminalWindow = TmuxWindow(
+            index: 0,
+            id: '@1',
+            name: 'shell',
+            isActive: true,
+          );
+          const nativeWindow = TmuxWindow(
+            index: 1,
+            id: '@2',
+            name: 'Pi',
+            isActive: false,
+            nativeAcpBridgeId: 'native-bridge',
+            nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+          );
+          final nativeKey = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.pi,
+            bridgeId: 'native-bridge',
+            acpSessionId: 'native-session',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [fakeAcpSession(key: nativeKey, title: 'Pi')],
+          );
+          addTearDown(acpManager.dispose);
+          final createStarted = Completer<void>();
+          final createGate = Completer<void>();
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+          when(() => tmuxService.detectInstalledAgentTools(session))
+              .thenAnswer((_) async => <AgentLaunchTool>{});
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => const [terminalWindow]);
+          when(
+            () => monkeyMuxService.currentPanePath(
+              session,
+              'work',
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).thenAnswer((_) async => null);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => windowEvents.stream);
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {});
+          when(
+            () => monkeyMuxService.createWindow(
+              session,
+              'work',
+              command: any(named: 'command'),
+              name: any(named: 'name'),
+              workingDirectory: any(named: 'workingDirectory'),
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).thenAnswer((_) async {
+            if (!createStarted.isCompleted) createStarted.complete();
+            await createGate.future;
+          });
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+          );
+          await _settle(tester);
+
+          await tester.tap(
+            find.byKey(const ValueKey('tmux-sidebar-new-window')),
+          );
+          await _settle(tester);
+          await tester.tap(find.text('Empty terminal'));
+          await tester.pump();
+          await createStarted.future;
+
+          windowEvents.add(
+            TmuxWindowListEvent([
+              terminalWindow.copyWith(isActive: false),
+              nativeWindow.copyWith(isActive: true),
+            ]),
+          );
+          for (var attempt = 0; attempt < 20; attempt++) {
+            await tester.pump(const Duration(milliseconds: 50));
+            final chat = find.byType(AgentChatScreen);
+            if (chat.evaluate().isNotEmpty &&
+                tester.widget<AgentChatScreen>(chat).bridgeId ==
+                    nativeKey.bridgeId) {
+              break;
+            }
+          }
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+          expect(session.activeNativeAcpSessionKey, nativeKey);
+
+          createGate.complete();
+          await _settle(tester);
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+          expect(session.activeNativeAcpSessionKey, nativeKey);
+        },
+      );
+
+      testWidgets(
         'reconnect automatically restores the active custom Any agent native chat',
         (tester) async {
           final tmuxService = _MockTmuxService();
@@ -12521,7 +12705,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await _settle(tester);
 
           expect(find.byType(AgentChatScreen), findsOneWidget);
-          expect(acpManager.reconnects, hasLength(1));
+          expect(acpManager.reconnects, isNotEmpty);
           expect(acpManager.reconnects.single.bridgeId, bridgeId);
 
           // Disconnect the first SSH connection and mark the tracked ACP
@@ -12890,6 +13074,698 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(tester.widget<AgentUsageRingIcon>(icon).modelProvider, isNull);
         expect(find.byType(SplitUsageRing), findsNothing);
       });
+
+      for (final boundWindow in [false, true]) {
+        for (final nativeReplacement in [false, true]) {
+          for (final navigationDuringRestore in [false, true]) {
+            for (final lookupMode in [0, 1, 2]) {
+              final failSelectionLookup = lookupMode == 1;
+              final staleListDuringClose = lookupMode == 2;
+              for (final attachNavigationMode in [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+              ]) {
+                final navigationDuringClose = attachNavigationMode == 3;
+                final navigationDuringTerminalSwitch =
+                    attachNavigationMode == 4;
+                final navigationDuringLaunch = attachNavigationMode == 5;
+                final navigationDuringLaunchCancelled =
+                    attachNavigationMode == 6;
+                final navigationDuringLaunchFailure = attachNavigationMode == 7;
+                final rekeyDuringClose = attachNavigationMode == 8;
+                final initializingWindowClose = attachNavigationMode == 9;
+                final navigationDuringLaunchResult =
+                    navigationDuringLaunch ||
+                    navigationDuringLaunchCancelled ||
+                    navigationDuringLaunchFailure;
+                final navigationDuringAttach =
+                    attachNavigationMode == 1 || attachNavigationMode == 2;
+                final reselectOpeningDuringAttach = attachNavigationMode == 2;
+                if (navigationDuringRestore && failSelectionLookup) {
+                  continue;
+                }
+                if (staleListDuringClose &&
+                    (navigationDuringRestore || navigationDuringAttach)) {
+                  continue;
+                }
+                if (navigationDuringClose &&
+                    (!boundWindow ||
+                        navigationDuringRestore ||
+                        lookupMode != 0)) {
+                  continue;
+                }
+                if (navigationDuringTerminalSwitch &&
+                    (!navigationDuringRestore ||
+                        !nativeReplacement ||
+                        lookupMode != 0)) {
+                  continue;
+                }
+                if (navigationDuringLaunchResult &&
+                    (!navigationDuringRestore ||
+                        !nativeReplacement ||
+                        boundWindow ||
+                        lookupMode != 0)) {
+                  continue;
+                }
+                if ((rekeyDuringClose || initializingWindowClose) &&
+                    (!boundWindow ||
+                        !nativeReplacement ||
+                        navigationDuringRestore ||
+                        lookupMode != 0)) {
+                  continue;
+                }
+                if (navigationDuringAttach &&
+                    (boundWindow ||
+                        navigationDuringRestore ||
+                        !nativeReplacement ||
+                        failSelectionLookup)) {
+                  continue;
+                }
+                testWidgets(
+                  'closing active native chat opens the server-selected '
+                  '${nativeReplacement ? 'native chat' : 'terminal'} '
+                  'with bound window $boundWindow, navigation race '
+                  '$navigationDuringRestore, attach race '
+                  '$navigationDuringAttach, reselect opening '
+                  '$reselectOpeningDuringAttach, close race '
+                  '$navigationDuringClose, terminal switch race '
+                  '$navigationDuringTerminalSwitch, launch race '
+                  '$navigationDuringLaunch, cancelled launch race '
+                  '$navigationDuringLaunchCancelled, failed launch race '
+                  '$navigationDuringLaunchFailure, close rekey race '
+                  '$rekeyDuringClose, initializing close '
+                  '$initializingWindowClose, stale list '
+                  '$staleListDuringClose, lookup failure $failSelectionLookup',
+                  (tester) async {
+                    await tester.binding.setSurfaceSize(const Size(1100, 800));
+                    addTearDown(() => tester.binding.setSurfaceSize(null));
+                    final closingKey = fakeAcpKey(
+                      hostId: host.id,
+                      bridgeId: 'closing-bridge',
+                      acpSessionId: rekeyDuringClose || initializingWindowClose
+                          ? ''
+                          : 'closing-session',
+                    );
+                    final namedClosingKey = fakeAcpKey(
+                      hostId: host.id,
+                      bridgeId: closingKey.bridgeId,
+                      acpSessionId: 'named-closing-session',
+                    );
+                    final replacementKey = fakeAcpKey(
+                      hostId: host.id,
+                      bridgeId: 'remaining-bridge',
+                      acpSessionId: 'remaining-session',
+                    );
+                    final newerKey = fakeAcpKey(
+                      hostId: host.id,
+                      bridgeId: 'newer-bridge',
+                      acpSessionId: 'newer-session',
+                    );
+                    final launchedKey = fakeAcpKey(
+                      hostId: host.id,
+                      providerId: kAcpAnyAgentProviderId,
+                      bridgeId: 'launched-bridge',
+                      acpSessionId: 'launched-session',
+                    );
+                    final initialSessions = [
+                      fakeAcpSession(
+                        key: closingKey,
+                        title: 'Closing chat',
+                        status: rekeyDuringClose || initializingWindowClose
+                            ? AcpConnectionStatus.initializing
+                            : AcpConnectionStatus.ready,
+                      ),
+                      fakeAcpSession(
+                        key: replacementKey,
+                        title: 'Remaining chat',
+                      ),
+                      fakeAcpSession(key: newerKey, title: 'Newer chat'),
+                    ];
+                    final gatedLaunchManager = navigationDuringLaunchResult
+                        ? _GatedNativeAcpLaunchSessionManager(
+                            sessions: initialSessions,
+                          )
+                        : null;
+                    final acpManager =
+                        gatedLaunchManager ??
+                        FakeAcpSessionManager(sessions: initialSessions);
+                    if (gatedLaunchManager != null) {
+                      gatedLaunchManager
+                        ..startSetupState = navigationDuringLaunch
+                            ? fakeAcpSession(
+                                key: launchedKey,
+                                title: 'Launched chat',
+                              )
+                            : null
+                        ..startNewSessionResult =
+                            navigationDuringLaunchCancelled
+                            ? const AcpSessionLaunchFailed(
+                                null,
+                                AcpSessionError(
+                                  kind: AcpSessionErrorKind.cancelled,
+                                  message: 'launch cancelled',
+                                ),
+                              )
+                            : navigationDuringLaunchFailure
+                            ? const AcpSessionLaunchFailed(
+                                null,
+                                AcpSessionError(
+                                  kind: AcpSessionErrorKind.unknown,
+                                  message: 'launch failed',
+                                ),
+                              )
+                            : AcpSessionLaunchStarted(launchedKey);
+                    }
+                    addTearDown(acpManager.dispose);
+                    final tmuxService = _MockTmuxService();
+                    final monkeyMuxService = _MockMonkeyMuxService();
+                    host = _buildHost(
+                      id: host.id,
+                      tmuxSessionName: 'work',
+                      remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+                    );
+                    session.activeNativeAcpSessionKey = closingKey;
+                    addTearDown(() => session.activeNativeAcpSessionKey = null);
+                    const terminalWindow = TmuxWindow(
+                      index: 0,
+                      id: '@1',
+                      name: 'shell',
+                      isActive: true,
+                    );
+                    final closingWindow = TmuxWindow(
+                      index: 1,
+                      id: '@2',
+                      name: 'Closing chat',
+                      isActive: false,
+                      nativeAcpBridgeId: closingKey.bridgeId,
+                      nativeAcpProviderId: closingKey.providerId,
+                    );
+                    final replacementWindow = TmuxWindow(
+                      index: 2,
+                      id: '@3',
+                      name: 'Remaining chat',
+                      isActive: false,
+                      nativeAcpBridgeId: replacementKey.bridgeId,
+                      nativeAcpProviderId: replacementKey.providerId,
+                    );
+                    final newerWindow = TmuxWindow(
+                      index: 3,
+                      id: '@4',
+                      name: 'Newer chat',
+                      isActive: false,
+                      nativeAcpBridgeId: newerKey.bridgeId,
+                      nativeAcpProviderId: newerKey.providerId,
+                    );
+                    var windows = [
+                      terminalWindow,
+                      if (boundWindow) closingWindow,
+                      replacementWindow,
+                      if (navigationDuringTerminalSwitch) newerWindow,
+                    ];
+                    var failNextSelectionLookup = false;
+                    var gateNextSelectionLookup = false;
+                    var selectionLookupStarted = false;
+                    final selectionLookup = Completer<List<TmuxWindow>>();
+                    final windowChanges = navigationDuringTerminalSwitch
+                        ? StreamController<TmuxWindowChangeEvent>.broadcast()
+                        : null;
+                    if (windowChanges != null) {
+                      addTearDown(windowChanges.close);
+                    }
+                    Completer<List<TmuxWindow>>? pendingListRequest;
+                    var refreshLookupStarted = false;
+                    var gateNextWindowSelection = false;
+                    var windowSelectionStarted = false;
+                    final windowSelection = Completer<void>();
+                    var gateNextWindowClose = false;
+                    var windowCloseStarted = false;
+                    final windowClose = Completer<void>();
+                    var gateTerminalWindowSelection = false;
+                    var terminalWindowSelectionStarted = false;
+                    final terminalWindowSelection = Completer<void>();
+                    var replacementWindowSelectionCount = 0;
+                    when(() => tmuxService.prefetchInstalledAgentTools(session))
+                        .thenAnswer((_) async {});
+                    when(() => tmuxService.detectInstalledAgentTools(session))
+                        .thenAnswer((_) async => <AgentLaunchTool>{});
+                    when(
+                      () => monkeyMuxService.hasForegroundClientOrThrow(
+                        session,
+                        'work',
+                      ),
+                    ).thenAnswer((_) async => true);
+                    when(() => monkeyMuxService.listWindows(session, 'work'))
+                        .thenAnswer((_) async {
+                          final pending = pendingListRequest;
+                          if (pending != null) {
+                            return pending.future;
+                          }
+                          return windows;
+                        });
+                    when(() => monkeyMuxService.refreshWindows(session, 'work'))
+                        .thenAnswer((_) async {
+                          refreshLookupStarted = true;
+                          final pending = pendingListRequest;
+                          if (pending != null) {
+                            await pending.future;
+                            pendingListRequest = null;
+                          }
+                          if (failNextSelectionLookup) {
+                            failNextSelectionLookup = false;
+                            throw Exception('window list unavailable');
+                          }
+                          if (gateNextSelectionLookup) {
+                            gateNextSelectionLookup = false;
+                            selectionLookupStarted = true;
+                            return selectionLookup.future;
+                          }
+                          return windows;
+                        });
+                    when(
+                      () =>
+                          monkeyMuxService.watchWindowChanges(session, 'work'),
+                    ).thenAnswer(
+                      (_) =>
+                          windowChanges?.stream ??
+                          const Stream<TmuxWindowChangeEvent>.empty(),
+                    );
+                    when(
+                      () => monkeyMuxService.selectWindow(
+                        session,
+                        'work',
+                        2,
+                        windowId: any(named: 'windowId'),
+                        extraFlags: any(named: 'extraFlags'),
+                        clientImageSignatures: any(
+                          named: 'clientImageSignatures',
+                        ),
+                        suppressReplay: any(named: 'suppressReplay'),
+                      ),
+                    ).thenAnswer((_) async {
+                      replacementWindowSelectionCount++;
+                      if (gateNextWindowSelection) {
+                        gateNextWindowSelection = false;
+                        windowSelectionStarted = true;
+                        await windowSelection.future;
+                      }
+                    });
+                    when(
+                      () => monkeyMuxService.selectWindow(
+                        session,
+                        'work',
+                        0,
+                        windowId: '@1',
+                        extraFlags: any(named: 'extraFlags'),
+                        clientImageSignatures: any(
+                          named: 'clientImageSignatures',
+                        ),
+                        suppressReplay: any(named: 'suppressReplay'),
+                      ),
+                    ).thenAnswer((_) async {
+                      if (gateTerminalWindowSelection) {
+                        gateTerminalWindowSelection = false;
+                        terminalWindowSelectionStarted = true;
+                        await terminalWindowSelection.future;
+                      }
+                    });
+                    when(
+                      () => monkeyMuxService.killWindow(
+                        session,
+                        'work',
+                        1,
+                        windowId: '@2',
+                        extraFlags: any(named: 'extraFlags'),
+                      ),
+                    ).thenAnswer((_) async {
+                      if (gateNextWindowClose) {
+                        gateNextWindowClose = false;
+                        windowCloseStarted = true;
+                        await windowClose.future;
+                      }
+                    });
+
+                    final goRouter = navigationDuringLaunchResult
+                        ? GoRouter(
+                            initialLocation: '/terminal',
+                            routes: [
+                              GoRoute(
+                                path: '/terminal',
+                                builder: (context, state) => TerminalScreen(
+                                  hostId: host.id,
+                                  connectionId: session.connectionId,
+                                  initialTmuxSessionName: 'work',
+                                ),
+                              ),
+                            ],
+                          )
+                        : null;
+                    if (goRouter != null) {
+                      addTearDown(goRouter.dispose);
+                    }
+                    await pumpScreen(
+                      tester,
+                      tmuxService: tmuxService,
+                      monkeyMuxService: monkeyMuxService,
+                      acpSessionManager: acpManager,
+                      appShortcuts:
+                          navigationDuringLaunch ||
+                          navigationDuringTerminalSwitch,
+                      goRouter: goRouter,
+                    );
+                    await _settle(tester);
+                    expect(
+                      tester
+                          .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                          .bridgeId,
+                      closingKey.bridgeId,
+                    );
+                    await tester.drag(
+                      find.byKey(
+                        boundWindow
+                            ? const ValueKey('tmux-sidebar-window-1')
+                            : ValueKey(
+                                'monkeymux-sidebar-acp-${closingKey.value}',
+                              ),
+                      ),
+                      const Offset(80, 0),
+                      kind: PointerDeviceKind.mouse,
+                      touchSlopX: 0,
+                    );
+                    await tester.pump();
+                    final closingRow = find.byKey(
+                      boundWindow
+                          ? const ValueKey('monkeymux-window-1')
+                          : ValueKey(('native-session', closingKey)),
+                    );
+                    // No watch event: close must read the new server selection,
+                    // rather than opening a terminal from its stale window snapshot.
+                    windows = [
+                      terminalWindow.copyWith(isActive: !nativeReplacement),
+                      replacementWindow.copyWith(isActive: nativeReplacement),
+                      if (navigationDuringTerminalSwitch) newerWindow,
+                    ];
+                    if (staleListDuringClose) {
+                      pendingListRequest = Completer<List<TmuxWindow>>();
+                      unawaited(monkeyMuxService.listWindows(session, 'work'));
+                    }
+                    await tester.tap(
+                      find.descendant(
+                        of: closingRow,
+                        matching: findTooltip('Close window'),
+                      ),
+                    );
+                    await _settle(tester);
+                    if (find.text('Close window?').evaluate().isNotEmpty) {
+                      failNextSelectionLookup = failSelectionLookup;
+                      gateNextSelectionLookup = navigationDuringRestore;
+                      gateNextWindowSelection = navigationDuringAttach;
+                      gateNextWindowClose =
+                          navigationDuringClose || rekeyDuringClose;
+                      gateTerminalWindowSelection =
+                          navigationDuringTerminalSwitch;
+                      await tester.tap(
+                        find.widgetWithText(FilledButton, 'Close window'),
+                      );
+                    }
+                    if (navigationDuringClose || rekeyDuringClose) {
+                      for (var i = 0; i < 20 && !windowCloseStarted; i++) {
+                        await tester.pump(const Duration(milliseconds: 50));
+                      }
+                      expect(windowCloseStarted, isTrue);
+                      if (navigationDuringClose) {
+                        tester
+                            .widget<MuxWindowRow>(
+                              find.byKey(
+                                ValueKey(('native-session', newerKey)),
+                              ),
+                            )
+                            .onTap();
+                        await tester.pump();
+                      } else {
+                        acpManager.emit(
+                          AcpSessionManagerState(
+                            sessions: [
+                              fakeAcpSession(
+                                key: namedClosingKey,
+                                title: 'Closing chat',
+                              ),
+                              fakeAcpSession(
+                                key: replacementKey,
+                                title: 'Remaining chat',
+                              ),
+                              fakeAcpSession(
+                                key: newerKey,
+                                title: 'Newer chat',
+                              ),
+                            ],
+                          ),
+                        );
+                        await _settle(tester);
+                        expect(
+                          session.activeNativeAcpSessionKey,
+                          namedClosingKey,
+                        );
+                      }
+                      windowClose.complete();
+                    }
+                    if (staleListDuringClose) {
+                      for (var i = 0; i < 20 && !refreshLookupStarted; i++) {
+                        await tester.pump(const Duration(milliseconds: 50));
+                      }
+                      expect(refreshLookupStarted, isTrue);
+                      pendingListRequest!.complete([
+                        terminalWindow,
+                        closingWindow.copyWith(isActive: true),
+                        replacementWindow,
+                      ]);
+                    }
+                    if (navigationDuringRestore) {
+                      for (var i = 0; i < 20 && !selectionLookupStarted; i++) {
+                        await tester.pump(const Duration(milliseconds: 50));
+                      }
+                      expect(selectionLookupStarted, isTrue);
+                      if (navigationDuringTerminalSwitch) {
+                        for (final key in [
+                          LogicalKeyboardKey.controlLeft,
+                          LogicalKeyboardKey.metaLeft,
+                          LogicalKeyboardKey.keyS,
+                        ]) {
+                          await tester.sendKeyDownEvent(key);
+                        }
+                        for (final key in [
+                          LogicalKeyboardKey.keyS,
+                          LogicalKeyboardKey.metaLeft,
+                          LogicalKeyboardKey.controlLeft,
+                        ]) {
+                          await tester.sendKeyUpEvent(key);
+                        }
+                        await _settle(tester);
+                        final terminalRow = find.byKey(
+                          muxWindowRowKey(terminalWindow),
+                        );
+                        expect(terminalRow, findsOneWidget);
+                        tester.widget<MuxWindowRow>(terminalRow).onTap();
+                        await tester.pump();
+                        for (
+                          var i = 0;
+                          i < 20 && !terminalWindowSelectionStarted;
+                          i++
+                        ) {
+                          await tester.pump(const Duration(milliseconds: 50));
+                        }
+                        expect(terminalWindowSelectionStarted, isTrue);
+                        selectionLookup.complete(windows);
+                        await tester.pump();
+                        expect(replacementWindowSelectionCount, 0);
+                        windowChanges!.add(
+                          TmuxWindowListEvent([
+                            terminalWindow.copyWith(isActive: false),
+                            replacementWindow.copyWith(isActive: false),
+                            newerWindow.copyWith(isActive: true),
+                          ]),
+                        );
+                        for (var i = 0; i < 20; i++) {
+                          await tester.pump(const Duration(milliseconds: 50));
+                          final chat = find.byType(AgentChatScreen);
+                          if (chat.evaluate().isNotEmpty &&
+                              tester.widget<AgentChatScreen>(chat).bridgeId ==
+                                  newerKey.bridgeId) {
+                            break;
+                          }
+                        }
+                        expect(
+                          tester
+                              .widget<AgentChatScreen>(
+                                find.byType(AgentChatScreen),
+                              )
+                              .bridgeId,
+                          newerKey.bridgeId,
+                        );
+                        terminalWindowSelection.complete();
+                        await tester.pump();
+                      } else if (navigationDuringLaunchResult) {
+                        final container = ProviderScope.containerOf(
+                          tester.element(find.byType(TerminalScreen)),
+                        );
+                        await container
+                            .read(acpAgentHandoffNotifierProvider.notifier)
+                            .setEnabled(enabled: true);
+                        for (final key in [
+                          LogicalKeyboardKey.controlLeft,
+                          LogicalKeyboardKey.metaLeft,
+                          LogicalKeyboardKey.keyS,
+                        ]) {
+                          await tester.sendKeyDownEvent(key);
+                        }
+                        for (final key in [
+                          LogicalKeyboardKey.keyS,
+                          LogicalKeyboardKey.metaLeft,
+                          LogicalKeyboardKey.controlLeft,
+                        ]) {
+                          await tester.sendKeyUpEvent(key);
+                        }
+                        await _settle(tester);
+                        await tester.tap(find.text('New window'));
+                        await _settle(tester);
+                        await tester.tap(find.text('Any agent'));
+                        await tester.pump();
+                        await gatedLaunchManager!.startRequested.future;
+                        selectionLookup.complete(windows);
+                        await tester.pump();
+                        expect(replacementWindowSelectionCount, 0);
+                        gatedLaunchManager.startGate.complete();
+                        await _settle(tester);
+                      } else {
+                        tester
+                            .widget<MuxWindowRow>(
+                              find.byKey(
+                                ValueKey(('native-session', newerKey)),
+                              ),
+                            )
+                            .onTap();
+                        await tester.pump();
+                        selectionLookup.complete(windows);
+                      }
+                    } else if (navigationDuringAttach) {
+                      for (var i = 0; i < 20 && !windowSelectionStarted; i++) {
+                        await tester.pump(const Duration(milliseconds: 50));
+                      }
+                      expect(windowSelectionStarted, isTrue);
+                      if (reselectOpeningDuringAttach) {
+                        tester
+                            .widget<ListTile>(
+                              find.byKey(const ValueKey('monkeymux-window-2')),
+                            )
+                            .onTap!();
+                      } else {
+                        tester
+                            .widget<MuxWindowRow>(
+                              find.byKey(
+                                ValueKey(('native-session', newerKey)),
+                              ),
+                            )
+                            .onTap();
+                      }
+                      await tester.pump();
+                      windowSelection.complete();
+                    }
+                    await _settle(tester);
+
+                    if (boundWindow) {
+                      expect(acpManager.releasedMuxBridges, [
+                        (hostId: host.id, bridgeId: closingKey.bridgeId),
+                      ]);
+                    } else {
+                      expect(acpManager.stopped, [closingKey.value]);
+                    }
+                    if (navigationDuringTerminalSwitch) {
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .bridgeId,
+                        newerKey.bridgeId,
+                      );
+                      expect(session.activeNativeAcpSessionKey, newerKey);
+                    } else if (navigationDuringLaunch) {
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .bridgeId,
+                        launchedKey.bridgeId,
+                      );
+                      expect(session.activeNativeAcpSessionKey, launchedKey);
+                    } else if (navigationDuringLaunchCancelled ||
+                        navigationDuringLaunchFailure) {
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .bridgeId,
+                        replacementKey.bridgeId,
+                      );
+                      expect(session.activeNativeAcpSessionKey, replacementKey);
+                    } else if (navigationDuringRestore ||
+                        navigationDuringAttach ||
+                        navigationDuringClose) {
+                      final expectedKey = reselectOpeningDuringAttach
+                          ? replacementKey
+                          : newerKey;
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .bridgeId,
+                        expectedKey.bridgeId,
+                      );
+                      expect(session.activeNativeAcpSessionKey, expectedKey);
+                    } else if (nativeReplacement && !failSelectionLookup) {
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .bridgeId,
+                        replacementKey.bridgeId,
+                      );
+                      expect(find.byType(MonkeyTerminalView), findsNothing);
+                      expect(session.activeNativeAcpSessionKey, replacementKey);
+                    } else {
+                      expect(find.byType(AgentChatScreen), findsNothing);
+                      expect(find.byType(MonkeyTerminalView), findsOneWidget);
+                      expect(session.activeNativeAcpSessionKey, isNull);
+                      if (failSelectionLookup) {
+                        expect(
+                          find.text(
+                            'The remaining window could not be opened. '
+                            'Showing the terminal instead.',
+                          ),
+                          findsOneWidget,
+                        );
+                      }
+                    }
+                    await tester.pump(const Duration(seconds: 3));
+                  },
+                  variant: TargetPlatformVariant.only(TargetPlatform.android),
+                );
+              }
+            }
+          }
+        }
+      }
 
       testWidgets(
         'shows live native-session progress in its real MonkeyMux pane',
@@ -13484,6 +14360,156 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
         },
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
+      testWidgets(
+        'a newer native selection survives failed-handoff terminal replay',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final windowEvents = StreamController<TmuxWindowChangeEvent>();
+          addTearDown(windowEvents.close);
+          final failedKey = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            bridgeId: '0123456789abcdef0123456789abcdef',
+            acpSessionId: 'failed-session',
+          );
+          final newerKey = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.pi,
+            bridgeId: 'abcdef0123456789abcdef0123456789',
+            acpSessionId: 'newer-session',
+          );
+          final acpManager =
+              FakeAcpSessionManager(
+                  sessions: [
+                    fakeAcpSession(key: newerKey, providerLabel: 'Pi'),
+                  ],
+                )
+                ..remoteBridges = [
+                  MonkeyMuxAcpBridgeMetadata(
+                    id: failedKey.bridgeId,
+                    providerId: failedKey.providerId,
+                    sessionId: failedKey.acpSessionId,
+                    cwd: '/home/dev/project',
+                    provider: 'Claude Agent',
+                    commandHash: 'hash',
+                    state: MonkeyMuxAcpProviderState.running,
+                    clientCount: 0,
+                    pendingRequestCount: 0,
+                    inFlightTurnCount: 0,
+                    lastActivity: DateTime(2026),
+                    startedAt: DateTime(2026),
+                    nextSequence: 1,
+                  ),
+                ]
+                ..reconnectSessionResult = const AcpSessionLaunchFailed(
+                  null,
+                  AcpSessionError(
+                    kind: AcpSessionErrorKind.transport,
+                    message: 'The agent connection closed.',
+                  ),
+                );
+          addTearDown(acpManager.dispose);
+          var replaySelectionStarted = false;
+          var failedWindowSelectionCount = 0;
+          final replaySelection = Completer<void>();
+          const windows = <TmuxWindow>[
+            TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+            TmuxWindow(
+              index: 2,
+              id: '@3',
+              name: 'Claude Agent',
+              isActive: false,
+              nativeAcpBridgeId: '0123456789abcdef0123456789abcdef',
+              nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+            ),
+            TmuxWindow(
+              index: 3,
+              id: '@4',
+              name: 'Pi',
+              isActive: false,
+              nativeAcpBridgeId: 'abcdef0123456789abcdef0123456789',
+              nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+            ),
+          ];
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => windowEvents.stream);
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              2,
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {
+            failedWindowSelectionCount++;
+            if (failedWindowSelectionCount == 2) {
+              replaySelectionStarted = true;
+              await replaySelection.future;
+            }
+          });
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              3,
+              windowId: '@4',
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {});
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+          windowEvents.add(TmuxWindowListEvent(windows.sublist(1)));
+          await tester.pump();
+          await tester.tap(find.byKey(const ValueKey('tmux-sidebar-window-2')));
+          for (var i = 0; i < 40 && !replaySelectionStarted; i++) {
+            await tester.pump(const Duration(milliseconds: 50));
+          }
+          expect(acpManager.reconnects, isNotEmpty);
+          expect(failedWindowSelectionCount, greaterThanOrEqualTo(2));
+          expect(replaySelectionStarted, isTrue);
+          await tester.tap(find.byKey(const ValueKey('tmux-sidebar-window-3')));
+          replaySelection.complete();
+          await _settle(tester);
+
+          expect(
+            tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .bridgeId,
+            newerKey.bridgeId,
+          );
+          expect(session.activeNativeAcpSessionKey, newerKey);
+          expect(find.byType(MonkeyTerminalView), findsNothing);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
       testWidgets(

@@ -739,6 +739,15 @@ class _NativeAcpLaunchState {
       );
 }
 
+class _NativeAcpCloseRecovery {
+  _NativeAcpCloseRecovery(this.session, this.closedKey);
+
+  final SshSession session;
+  final AcpSessionKey closedKey;
+  bool closeConfirmed = false;
+  bool isRestoring = false;
+}
+
 final Expando<List<AgentRuntimeInfo>> _agentUpdateRuntimes =
     Expando<List<AgentRuntimeInfo>>('agentUpdateRuntimes');
 
@@ -1036,11 +1045,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   String? _openingNativeAcpSessionId;
   String? _openingNativeAcpSessionRef;
   int? _openingNativeAcpRequestGeneration;
+  int? _openingNativeAcpNavigationGeneration;
   String? _nativeAcpReconnectOwnedKeyValue;
   Future<void>? _openingNativeAcpWindow;
   _NativeAcpLaunchState? _nativeAcpLaunchState;
+  _NativeAcpCloseRecovery? _pendingNativeAcpCloseRecovery;
   var _nativeAcpLaunchGeneration = 0;
   var _nativeAcpWindowRequestGeneration = 0;
+  var _nativeAcpNavigationGeneration = 0;
   Completer<void>? _nativeAcpWindowCancellation;
   final Map<String, AcpChatScrollState> _nativeAcpScrollStates = {};
   String? _connectionOpenedWorkingDirectory;
@@ -9146,8 +9158,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ).toString(),
           );
         case TmuxSwitchWindowAction(:final windowIndex, :final windowId):
+          _pendingNativeAcpCloseRecovery = null;
+          final navigationGeneration = ++_nativeAcpNavigationGeneration;
           await _switchTmuxWindow(session, windowIndex, windowId: windowId);
-          if (!mounted) return;
+          if (!mounted ||
+              navigationGeneration != _nativeAcpNavigationGeneration) {
+            return;
+          }
           _showTerminalViewport();
           unawaited(
             ref
@@ -9161,6 +9178,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           :final windowName,
           :final agentTool,
         ):
+          _pendingNativeAcpCloseRecovery = null;
+          final navigationGeneration = ++_nativeAcpNavigationGeneration;
           var launchCommand = command;
           var launchWindowName = windowName;
           if (agentTool?.supportsLaunchProfiles ?? false) {
@@ -9175,7 +9194,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 session: session,
                 provider: provider,
               );
-              if (!mounted || profile == null) return;
+              if (!mounted ||
+                  profile == null ||
+                  navigationGeneration != _nativeAcpNavigationGeneration) {
+                return;
+              }
               launchCommand = buildAgentToolCommand(
                 agentTool!,
                 startInYoloMode: _startClisInYoloMode,
@@ -9192,7 +9215,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             command: launchCommand,
             name: launchWindowName,
           );
-          if (!mounted) return;
+          if (!mounted ||
+              navigationGeneration != _nativeAcpNavigationGeneration) {
+            return;
+          }
           _showTerminalViewport();
           unawaited(
             ref
@@ -9230,10 +9256,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             workingDirectory: workingDirectory,
           );
         case TmuxCloseAcpSessionAction(:final key):
-          await ref.read(acpSessionManagerProvider).stopSession(key);
+          final closeNavigationGeneration = _nativeAcpNavigationGeneration;
+          final closeRecovery = _beginNativeAcpCloseRecovery(session, key);
+          try {
+            await ref.read(acpSessionManagerProvider).stopSession(key);
+          } on Object {
+            _cancelNativeAcpCloseRecovery(closeRecovery);
+            rethrow;
+          }
           _nativeAcpScrollStates.remove(key.value);
-          if (mounted && _activeNativeAcpSessionKey == key) {
-            _showTerminalViewport();
+          if (closeRecovery != null) {
+            closeRecovery.closeConfirmed = true;
+            await _restoreViewportAfterNativeAcpClose(
+              session,
+              key,
+              navigationGeneration: closeNavigationGeneration,
+            );
           }
         case TmuxResumeAcpSessionAction(
           :final providerId,
@@ -9252,12 +9290,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           :final resumeCommand,
           :final workingDirectory,
         ):
+          _pendingNativeAcpCloseRecovery = null;
+          final navigationGeneration = ++_nativeAcpNavigationGeneration;
           await _createTmuxWindow(
             session,
             command: resumeCommand,
             workingDirectory: workingDirectory,
           );
-          if (!mounted) return;
+          if (!mounted ||
+              navigationGeneration != _nativeAcpNavigationGeneration) {
+            return;
+          }
           _showTerminalViewport();
           final tool = agentLaunchToolForCommandText(resumeCommand);
           unawaited(
@@ -9320,6 +9363,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             hostId: session.hostId,
             bridgeId: bridgeId,
           );
+          final closedActiveKey =
+              _activeNativeAcpSessionKey?.bridgeId == bridgeId
+              ? _activeNativeAcpSessionKey
+              : null;
+          final closeNavigationGeneration = _nativeAcpNavigationGeneration;
+          final closeRecovery = closedActiveKey == null
+              ? null
+              : _beginNativeAcpCloseRecovery(session, closedActiveKey);
 
           // The mux close owns remote bridge termination. Keep every local
           // controller and concurrency lease until that close is confirmed so
@@ -9336,17 +9387,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             // The window is still open: if its setup fails now, the user
             // didn't end it and should hear why.
             keepOpen();
+            _cancelNativeAcpCloseRecovery(closeRecovery);
             rethrow;
           }
-          if (_activeNativeAcpSessionKey?.bridgeId == bridgeId) {
-            _showTerminalViewport();
-          }
+          if (closeRecovery != null) closeRecovery.closeConfirmed = true;
           await manager.releaseSessionsForClosingMuxWindow(
             hostId: session.hostId,
             bridgeId: bridgeId,
           );
           for (final key in closingKeys) {
             _nativeAcpScrollStates.remove(key.value);
+          }
+          if (closeRecovery != null) {
+            await _restoreViewportAfterNativeAcpClose(
+              session,
+              closeRecovery.closedKey,
+              navigationGeneration: closeNavigationGeneration,
+            );
           }
           if (!removalOffered) {
             unawaited(
@@ -9371,6 +9428,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (action is TmuxCloseWindowAction) {
         rethrow;
       }
+    } finally {
+      await _retryPendingNativeAcpCloseRecovery();
     }
   }
 
@@ -9472,6 +9531,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       },
     );
     setState(() => _nativeAcpLaunchState = null);
+    unawaited(_retryPendingNativeAcpCloseRecovery());
     if (hasActiveNativeSession) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
@@ -9492,7 +9552,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? resumeSessionId,
     List<String> additionalDirectories = const <String>[],
   }) async {
-    if (providerId == null || _activeMuxBackend != RemoteMuxBackend.monkeyMux) {
+    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) {
       return _performNativeAcpSessionStart(
         session,
         providerId: providerId,
@@ -9502,6 +9562,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     if (_nativeAcpLaunchState != null) return;
+    _nativeAcpNavigationGeneration++;
+    if (providerId == null) {
+      return _performNativeAcpSessionStart(
+        session,
+        providerId: providerId,
+        workingDirectory: workingDirectory,
+        resumeSessionId: resumeSessionId,
+        additionalDirectories: additionalDirectories,
+      );
+    }
     final providerLabel = _acpProviderLabel(providerId);
     final generation = ++_nativeAcpLaunchGeneration;
     _beginNativeAcpLaunch(
@@ -9839,6 +9909,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? requestedSessionId,
     String? requestedSessionRef,
     int? requestGeneration,
+    bool restoringViewport = false,
+    int? navigationGeneration,
   }) {
     // A queued open re-enters here once the previous one settles, possibly
     // after this screen was disposed or switched to another session. Nothing
@@ -9846,14 +9918,34 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted || !identical(sshSession, _activeSession())) {
       return Future<void>.value();
     }
+    if (!restoringViewport) {
+      _discardNativeAcpCloseRecoveryUnless(
+        sshSession.hostId,
+        bridgeId,
+        providerId,
+      );
+    }
     final opening = _openingNativeAcpWindow;
-    if (opening != null &&
+    final sameOpening =
+        opening != null &&
         _openingNativeAcpBridgeId == bridgeId &&
         _openingNativeAcpSessionId == requestedSessionId &&
         _openingNativeAcpSessionRef == requestedSessionRef &&
-        _openingNativeAcpRequestGeneration ==
-            _nativeAcpWindowRequestGeneration) {
+        _openingNativeAcpRequestGeneration == _nativeAcpWindowRequestGeneration;
+    if (sameOpening &&
+        _openingNativeAcpNavigationGeneration ==
+            _nativeAcpNavigationGeneration &&
+        (navigationGeneration == null ||
+            navigationGeneration == _nativeAcpNavigationGeneration)) {
       return opening;
+    }
+    if (!restoringViewport && navigationGeneration == null) {
+      _nativeAcpNavigationGeneration++;
+    }
+    final requestedNavigationGeneration =
+        navigationGeneration ?? _nativeAcpNavigationGeneration;
+    if (requestedNavigationGeneration != _nativeAcpNavigationGeneration) {
+      return Future<void>.value();
     }
     if (opening != null && requestGeneration == null) {
       _cancelNativeAcpWindowOpen();
@@ -9880,6 +9972,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionId: requestedSessionId,
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
+          restoringViewport: restoringViewport,
+          navigationGeneration: requestedNavigationGeneration,
         ),
       );
     }
@@ -9890,6 +9984,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _openingNativeAcpSessionId = requestedSessionId;
     _openingNativeAcpSessionRef = requestedSessionRef;
     _openingNativeAcpRequestGeneration = requestedGeneration;
+    _openingNativeAcpNavigationGeneration = requestedNavigationGeneration;
     _openingNativeAcpWindow = completer.future;
     _nativeAcpWindowCancellation = cancellation;
     _autoOpenedNativeAcpBridgeId = bridgeId;
@@ -9919,6 +10014,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
           cancellation: cancellation.future,
+          navigationGeneration: requestedNavigationGeneration,
         );
         completer.complete();
       } on Object catch (error, stackTrace) {
@@ -9934,6 +10030,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _openingNativeAcpSessionId = null;
           _openingNativeAcpSessionRef = null;
           _openingNativeAcpRequestGeneration = null;
+          _openingNativeAcpNavigationGeneration = null;
         }
         if (identical(_nativeAcpWindowCancellation, cancellation)) {
           _nativeAcpWindowCancellation = null;
@@ -9958,13 +10055,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String providerId,
     required int requestGeneration,
     required Future<void> cancellation,
+    required int navigationGeneration,
     String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
     String? requestedSessionRef,
   }) async {
     bool requestIsCurrent() =>
-        mounted && requestGeneration == _nativeAcpWindowRequestGeneration;
+        mounted &&
+        requestGeneration == _nativeAcpWindowRequestGeneration &&
+        navigationGeneration == _nativeAcpNavigationGeneration;
     if (!requestIsCurrent()) return;
     bool matchesRequestedSession(String candidateSessionId) {
       if (requestedSessionId != null) {
@@ -9997,10 +10097,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         windowId: windowId,
         suppressTerminalReplay: true,
       );
-      if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+      if (!requestIsCurrent()) {
         return;
       }
-      _openNativeAcpSession(tracked.key);
+      _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
       return;
     }
 
@@ -10008,7 +10108,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     try {
       bridges = await manager.listRemoteBridges(sshSession.hostId);
     } on Object catch (error) {
-      if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+      if (!mounted || !requestIsCurrent()) {
         return;
       }
       DiagnosticsLogService.instance.warning(
@@ -10023,7 +10123,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       return;
     }
-    if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+    if (!requestIsCurrent()) {
       return;
     }
     final bridge = bridges
@@ -10048,7 +10148,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           )
           .firstOrNull;
     }
-    if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+    if (!requestIsCurrent()) {
       return;
     }
     final matchedRemoteSessionId =
@@ -10067,6 +10167,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   tracked?.key.acpSessionId ??
                   recent?.acpSessionId));
     if (acpSessionId == null || acpSessionId.isEmpty) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('The native agent window is no longer running.'),
@@ -10099,7 +10200,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       windowId: windowId,
       suppressTerminalReplay: true,
     );
-    if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+    if (!requestIsCurrent()) {
       return;
     }
 
@@ -10188,7 +10289,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     _nativeAcpReconnectOwnedKeyValue = provisionalKey.value;
-    _openNativeAcpSession(provisionalKey);
+    _openNativeAcpSession(provisionalKey, preserveNavigationGeneration: true);
     DiagnosticsLogService.instance.info(
       'acp.window',
       'native_shell_opened',
@@ -10199,6 +10300,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       bool allowSuperseded = false,
     }) async {
       if (!mounted ||
+          navigationGeneration != _nativeAcpNavigationGeneration ||
           (!allowSuperseded &&
               requestGeneration != _nativeAcpWindowRequestGeneration) ||
           _activeNativeAcpSessionKey != provisionalKey) {
@@ -10216,7 +10318,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           fields: {'hostId': sshSession.hostId, 'errorType': error.runtimeType},
         );
       }
-      if (mounted && _activeNativeAcpSessionKey == provisionalKey) {
+      if (mounted &&
+          navigationGeneration == _nativeAcpNavigationGeneration &&
+          _activeNativeAcpSessionKey == provisionalKey) {
         _showTerminalViewport();
         return true;
       }
@@ -10224,6 +10328,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     try {
+      if (!mounted) return;
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
@@ -10240,7 +10345,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       if (!mounted) return;
-      if (requestGeneration != _nativeAcpWindowRequestGeneration) {
+      if (!requestIsCurrent()) {
         await restoreTerminalAfterFailedHandoff(allowSuperseded: true);
         return;
       }
@@ -10248,7 +10353,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         case AcpSessionLaunchStarted(:final key):
           if (_activeNativeAcpSessionKey == provisionalKey &&
               key != provisionalKey) {
-            _openNativeAcpSession(key);
+            _openNativeAcpSession(key, preserveNavigationGeneration: true);
           }
           if (key.bridgeId != bridgeId) {
             try {
@@ -10290,9 +10395,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  void _openNativeAcpSession(AcpSessionKey key) {
+  void _openNativeAcpSession(
+    AcpSessionKey key, {
+    bool preserveNavigationGeneration = false,
+  }) {
     if (!mounted) {
       return;
+    }
+    if (!_isNativeAcpWindow(key, _pendingNativeAcpCloseRecovery?.closedKey)) {
+      _pendingNativeAcpCloseRecovery = null;
+    }
+    if (!preserveNavigationGeneration) {
+      _nativeAcpNavigationGeneration++;
     }
     // A window still attaching in the background loads at full speed now
     // that the user is looking at it, and enters recents.
@@ -10336,10 +10450,154 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _collapseTmuxBarIfExpanded();
   }
 
+  bool _isNativeAcpWindow(AcpSessionKey? a, AcpSessionKey? b) =>
+      a != null &&
+      b != null &&
+      a.hostId == b.hostId &&
+      a.bridgeId == b.bridgeId &&
+      a.providerId == b.providerId;
+
+  void _discardNativeAcpCloseRecoveryUnless(
+    int hostId,
+    String bridgeId,
+    String providerId,
+  ) {
+    final closedKey = _pendingNativeAcpCloseRecovery?.closedKey;
+    if (closedKey != null &&
+        (closedKey.hostId != hostId ||
+            closedKey.bridgeId != bridgeId ||
+            closedKey.providerId != providerId)) {
+      _pendingNativeAcpCloseRecovery = null;
+    }
+  }
+
+  _NativeAcpCloseRecovery? _beginNativeAcpCloseRecovery(
+    SshSession session,
+    AcpSessionKey closedKey,
+  ) {
+    if (!_isNativeAcpWindow(_activeNativeAcpSessionKey, closedKey)) {
+      return null;
+    }
+    final recovery = _NativeAcpCloseRecovery(session, closedKey);
+    _pendingNativeAcpCloseRecovery = recovery;
+    return recovery;
+  }
+
+  void _cancelNativeAcpCloseRecovery(_NativeAcpCloseRecovery? recovery) {
+    if (recovery != null &&
+        identical(_pendingNativeAcpCloseRecovery, recovery)) {
+      _pendingNativeAcpCloseRecovery = null;
+    }
+  }
+
+  Future<void> _retryPendingNativeAcpCloseRecovery() async {
+    final recovery = _pendingNativeAcpCloseRecovery;
+    if (recovery == null || !recovery.closeConfirmed || recovery.isRestoring) {
+      return;
+    }
+    if (!_isNativeAcpWindow(_activeNativeAcpSessionKey, recovery.closedKey)) {
+      _cancelNativeAcpCloseRecovery(recovery);
+      return;
+    }
+    if (_nativeAcpLaunchState != null || _openingNativeAcpWindow != null) {
+      return;
+    }
+    await _restoreViewportAfterNativeAcpClose(
+      recovery.session,
+      recovery.closedKey,
+      navigationGeneration: _nativeAcpNavigationGeneration,
+    );
+  }
+
+  void _handleNativeAcpChatExit(AcpSessionKey key) {
+    if (_isNativeAcpWindow(key, _pendingNativeAcpCloseRecovery?.closedKey)) {
+      return;
+    }
+    _showTerminalViewport();
+  }
+
+  Future<void> _restoreViewportAfterNativeAcpClose(
+    SshSession session,
+    AcpSessionKey closedKey, {
+    required int navigationGeneration,
+  }) async {
+    final recovery = _pendingNativeAcpCloseRecovery;
+    if (recovery == null ||
+        !recovery.closeConfirmed ||
+        !_isNativeAcpWindow(recovery.closedKey, closedKey) ||
+        recovery.isRestoring) {
+      return;
+    }
+    recovery.isRestoring = true;
+    final restorationGeneration = navigationGeneration;
+    bool stillShowingClosedSession() =>
+        mounted &&
+        _connectionId == session.connectionId &&
+        _isNativeAcpWindow(_activeNativeAcpSessionKey, closedKey) &&
+        _nativeAcpNavigationGeneration == restorationGeneration;
+    try {
+      if (!stillShowingClosedSession()) return;
+      final sessionName = _tmuxSessionName;
+      if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+          sessionName != null) {
+        // The server chooses the replacement window. Its previous snapshot may
+        // still name the closed window, and a native replacement has no terminal UI.
+        final windows = await _monkeyMuxService.refreshWindows(
+          session,
+          sessionName,
+        );
+        if (!stillShowingClosedSession()) return;
+        final active = activeTmuxWindow(windows);
+        if (active != null &&
+            active.isNativeAcp &&
+            active.nativeAcpBridgeId != closedKey.bridgeId) {
+          final opening = _openServerOwnedNativeAcpWindow(
+            session,
+            windowIndex: active.index,
+            windowId: active.id,
+            bridgeId: active.nativeAcpBridgeId!,
+            providerId: active.nativeAcpProviderId!,
+            workingDirectory: active.currentPath,
+            restoringViewport: true,
+            navigationGeneration: restorationGeneration,
+          );
+          await opening;
+        }
+      }
+    } on Object catch (error) {
+      if (mounted && stillShowingClosedSession()) {
+        DiagnosticsLogService.instance.warning(
+          'acp.window',
+          'viewport_restore_failed',
+          fields: {'hostId': session.hostId, 'errorType': error.runtimeType},
+        );
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'The remaining window could not be opened. Showing the terminal instead.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      recovery.isRestoring = false;
+      if (identical(_pendingNativeAcpCloseRecovery, recovery)) {
+        if (!_isNativeAcpWindow(_activeNativeAcpSessionKey, closedKey)) {
+          _cancelNativeAcpCloseRecovery(recovery);
+        } else if (_nativeAcpNavigationGeneration == restorationGeneration) {
+          _cancelNativeAcpCloseRecovery(recovery);
+          _showTerminalViewport();
+        }
+      }
+    }
+  }
+
   void _showTerminalViewport() {
     if (!mounted || _activeNativeAcpSessionKey == null) {
       return;
     }
+    _pendingNativeAcpCloseRecovery = null;
+    _nativeAcpNavigationGeneration++;
     final session = _observedSession ?? _activeSession();
     // Paint the frozen terminal immediately. Only after that first frame do we
     // resume parsing and request one frame-budgeted MonkeyMux replay, so the
@@ -10539,7 +10797,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       preferredFontFamily: fontFamily,
       preferredTerminalTheme: _currentTheme,
       onFontSizeCommitted: _commitNativeAgentFontSize,
-      onExitEmbedded: _showTerminalViewport,
+      onExitEmbedded: () => _handleNativeAcpChatExit(key),
       onSessionChanged: _openNativeAcpSession,
       onSessionRekeyed: _adoptNativeAcpSessionKey,
       onPreviewChanged: _updateNativeAcpPreview,
