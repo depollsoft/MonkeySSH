@@ -1,11 +1,16 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
+import 'package:monkeyssh/presentation/models/acp_unread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
 const _surfaceKey = ValueKey('floating-surface');
 
@@ -13,6 +18,29 @@ Widget _harness(Widget child, {ThemeData? theme}) => MaterialApp(
   theme: theme ?? FluttyTheme.dark,
   home: Scaffold(body: Center(child: child)),
 );
+
+/// The default themes and every terminal-derived one.
+List<(String, ThemeData)> _themes() => [
+  ('default dark', FluttyTheme.dark),
+  ('default light', FluttyTheme.light),
+  for (final terminalTheme in TerminalThemes.all)
+    (
+      terminalTheme.name,
+      FluttyTheme.fromTerminalTheme(
+        terminalTheme,
+        brightness: terminalTheme.isDark ? Brightness.dark : Brightness.light,
+      ),
+    ),
+];
+
+/// The contrast of [ink] as it shows over [fill].
+double _contrastOn(Color ink, Color fill) =>
+    contrastRatio(Color.alphaBlend(ink, fill), fill);
+
+/// WCAG AA, or what the theme's own cards give [ink] when that is less, as
+/// in a terminal theme that is low-contrast by design.
+double _floor(Color ink, ColorScheme scheme) =>
+    math.min(4.5, _contrastOn(ink, scheme.surfaceContainerHighest)) - 0.01;
 
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -87,37 +115,102 @@ void main() {
       expect(behindTaps, 1);
     });
 
-    test('keeps text at WCAG AA, or at the theme\'s own card contrast', () {
+    test('keeps primary and muted text legible, tinted or not', () {
+      for (final (name, theme) in _themes()) {
+        final scheme = theme.colorScheme;
+        final dark = scheme.brightness == Brightness.dark;
+        final fills = [
+          resolveAcpFloatingSurfaceColor(scheme),
+          // Shell mode and attached MCP context, as the dock tints them.
+          resolveAcpFloatingSurfaceColor(
+            scheme,
+            tint: scheme.tertiary,
+            tintOpacity: dark ? 0.06 : 0.08,
+          ),
+          resolveAcpFloatingSurfaceColor(
+            scheme,
+            tint: scheme.primary,
+            tintOpacity: dark ? 0.11 : 0.06,
+          ),
+          // Far more than any text could keep its contrast on.
+          resolveAcpFloatingSurfaceColor(
+            scheme,
+            tint: scheme.onSurface,
+            tintOpacity: 0.6,
+          ),
+        ];
+        for (final fill in fills) {
+          for (final ink in [scheme.onSurface, scheme.onSurfaceVariant]) {
+            expect(
+              _contrastOn(ink, fill),
+              greaterThanOrEqualTo(_floor(ink, scheme)),
+              reason: name,
+            );
+          }
+        }
+      }
+    });
+
+    test('still tints where the text has room for it', () {
       for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
         final scheme = theme.colorScheme;
-        final fill = resolveAcpFloatingSurfaceColor(scheme);
+        final plain = resolveAcpFloatingSurfaceColor(scheme);
         expect(
-          contrastRatio(scheme.onSurface, fill),
-          greaterThanOrEqualTo(4.5),
+          resolveAcpFloatingSurfaceColor(
+            scheme,
+            tint: scheme.tertiary,
+            tintOpacity: 0.06,
+          ),
+          isNot(plain),
         );
         expect(
-          contrastRatio(scheme.onSurfaceVariant, fill),
-          greaterThanOrEqualTo(4.5),
+          resolveAcpFloatingSurfaceColor(
+            scheme,
+            tint: scheme.primary,
+            tintOpacity: 0.06,
+          ),
+          isNot(plain),
         );
       }
+    });
 
-      // A terminal theme that is low-contrast by design, such as Solarized,
-      // is never made worse than its own cards.
-      for (final terminalTheme in TerminalThemes.all) {
-        final scheme = FluttyTheme.fromTerminalTheme(
-          terminalTheme,
-          brightness: terminalTheme.isDark ? Brightness.dark : Brightness.light,
-        ).colorScheme;
-        final fill = resolveAcpFloatingSurfaceColor(scheme);
-        final card = scheme.surfaceContainerHighest;
-        for (final ink in [scheme.onSurface, scheme.onSurfaceVariant]) {
-          final onCard = contrastRatio(ink, card);
-          expect(
-            contrastRatio(ink, fill),
-            greaterThanOrEqualTo(onCard < 4.5 ? onCard - 0.01 : 4.5),
-            reason: terminalTheme.name,
-          );
-        }
+    testWidgets("keeps a text button's accent legible", (tester) async {
+      for (final (name, theme) in _themes()) {
+        await tester.pumpWidget(
+          _harness(
+            // Wide enough that Jump shows its label.
+            SizedBox(
+              width: 560,
+              child: AcpUnreadDigestBar(
+                state: const AcpUnreadState(
+                  dividerEntryIndex: 3,
+                  earlierHistoryUnavailable: false,
+                  digest: AcpUnreadDigest(replies: 2),
+                ),
+                onJump: () {},
+                onDismiss: () {},
+              ),
+            ),
+            theme: theme,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final fill =
+            (tester
+                        .widget<DecoratedBox>(
+                          find.byKey(const ValueKey('acp-unread-digest')),
+                        )
+                        .decoration
+                    as BoxDecoration)
+                .color!;
+        final label = tester.renderObject<RenderParagraph>(find.text('Jump'));
+        final ink = label.text.style!.color!;
+        expect(
+          _contrastOn(ink, fill),
+          greaterThanOrEqualTo(_floor(ink, theme.colorScheme)),
+          reason: name,
+        );
       }
     });
   });

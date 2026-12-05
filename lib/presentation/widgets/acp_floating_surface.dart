@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -5,43 +7,60 @@ import '../../domain/models/terminal_theme.dart' show contrastRatio;
 
 /// Resolves the fill of native-chat chrome that floats over the transcript.
 ///
-/// Transcript cards scroll behind that chrome, so it sits one tonal step
-/// above them. A dark theme lifts the card tone toward the text color, unless
-/// primary or muted text would then fall under WCAG AA, as in a low-contrast
-/// terminal theme, which keeps the card tone. [tint] blends an accent in, for
-/// shell mode and attached MCP context.
+/// On a dark theme it is the card tone. The theme tunes its muted text and
+/// its accent text to reach WCAG AA on exactly that tone, so a lighter fill
+/// takes both under it. On a light theme it is the card tone moved a quarter
+/// of the way to white, which only adds contrast.
+///
+/// [tint] blends an accent in, for shell mode and attached MCP context, at
+/// [tintOpacity]. The blend is weakened as far as it takes to keep primary
+/// and muted text at AA, or at what the theme's own cards give them when
+/// that is less.
 Color resolveAcpFloatingSurfaceColor(
   ColorScheme scheme, {
   Color? tint,
   double tintOpacity = 0,
 }) {
   final card = scheme.surfaceContainerHighest;
-  final Color base;
-  if (scheme.brightness == Brightness.dark) {
-    final lifted = Color.lerp(card, scheme.onSurface, 0.035)!;
-    base =
-        contrastRatio(scheme.onSurface, lifted) >= 4.5 &&
-            contrastRatio(scheme.onSurfaceVariant, lifted) >= 4.5
-        ? lifted
-        : card;
-  } else {
-    base = Color.lerp(card, Colors.white, 0.25)!;
-  }
+  final base = scheme.brightness == Brightness.dark
+      ? card
+      : Color.lerp(card, Colors.white, 0.25)!;
   if (tint == null || tintOpacity <= 0) return base;
-  return Color.lerp(base, tint, tintOpacity.clamp(0, 1))!;
+
+  // A translucent ink is measured as it shows over the fill.
+  double contrastOn(Color ink, Color fill) =>
+      contrastRatio(Color.alphaBlend(ink, fill), fill);
+  bool legible(Color fill) => [scheme.onSurface, scheme.onSurfaceVariant].every(
+    (ink) => contrastOn(ink, fill) >= math.min(4.5, contrastOn(ink, card)),
+  );
+
+  var failing = tintOpacity.clamp(0.0, 1.0);
+  final asked = Color.lerp(base, tint, failing)!;
+  if (legible(asked)) return asked;
+  // The strongest blend below the one asked for that keeps the text legible.
+  var passing = 0.0;
+  for (var step = 0; step < 5; step++) {
+    final middle = (passing + failing) / 2;
+    if (legible(Color.lerp(base, tint, middle)!)) {
+      passing = middle;
+    } else {
+      failing = middle;
+    }
+  }
+  return Color.lerp(base, tint, passing)!;
 }
 
 /// Resolves the hairline around floating native-chat chrome.
 ///
-/// Stronger than a transcript card's: on a dark theme it and the fill are all
-/// that separate the chrome from a card scrolling behind it.
+/// Stronger than a transcript card's: on a dark theme it is all that
+/// separates the chrome from a card scrolling behind it.
 Color resolveAcpFloatingBorderColor(ColorScheme scheme) =>
     scheme.brightness == Brightness.dark
     ? Color.lerp(scheme.outline, scheme.onSurface, 0.08)!
     : scheme.outline;
 
 // Dark themes are flat. On a light theme the chrome and the cards behind it
-// are both white, so a restrained neutral shadow stands in for the tonal step.
+// are both white, so a restrained neutral shadow sets the chrome apart.
 List<BoxShadow> _shadowsFor(Brightness brightness) =>
     brightness == Brightness.dark
     ? const []

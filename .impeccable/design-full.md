@@ -369,13 +369,15 @@ dark surfaces, use a tonal step or a Hairline border instead.
 - **Snackbar:** Floating, 12px radius, auto-contrasting text.
 - **Floating chat dock:** The native chat's composer and the cards stacked on
   it (activity, unread digest, search, approvals, notices, suggestion chips)
-  float over the transcript, which scrolls behind them. Transcript cards are
-  Raised Slate, so the dock sits one tonal step above them: Raised Slate
-  lifted 3.5% toward the text color, inside a Hairline lifted 8% the same way.
-  A terminal theme whose text would drop under 4.5:1 on that tone keeps Raised
-  Slate. No shadow and no blur on dark. On light the dock and the cards behind
-  it are both white, so it takes a soft neutral shadow in place of the tonal
-  step. Build these with `AcpFloatingSurface`.
+  float over the transcript, which scrolls behind them. On dark the dock is
+  Raised Slate, like the transcript cards: muted text and accent text are
+  tuned to reach 4.5:1 on that tone, and fall under it on a lighter one. A
+  Hairline lifted 8% toward the text color, stronger than a card's, sets the
+  dock apart. No shadow and no blur. On light the dock and the cards behind
+  it are both white, so it takes a soft neutral shadow. A tint on the dock
+  (shell mode, attached MCP context) is weakened until primary and muted text
+  keep 4.5:1, or what the theme's own cards give them. Build these with
+  `AcpFloatingSurface`.
 
 ### Signature System: Terminal-Driven Theming
 MonkeySSH's defining trait is that the **entire app theme can be re-derived from
