@@ -37,7 +37,7 @@ import '../../domain/models/acp_content.dart'
 import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
-    show AcpAuthState, AcpSteeringOutcome;
+    show AcpAuthState, AcpSessionArchiveFilter, AcpSteeringOutcome;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -2550,7 +2550,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                             gutter: gutter,
                             hasVisiblePendingCard: hasVisiblePendingCard,
                           ),
-                        if (session.notice case final notice?)
+                        if (session.notices case [
+                          final notice,
+                          ...final remainingNotices,
+                        ])
                           Padding(
                             padding: EdgeInsets.symmetric(
                               horizontal: gutter + FluttyTheme.spacingMd,
@@ -2583,6 +2586,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                     ),
                                   ),
                                 ),
+                                if (remainingNotices.isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(
+                                      left: FluttyTheme.spacingXs,
+                                    ),
+                                    child: _NoticeQueueBadge(
+                                      remainingCount: remainingNotices.length,
+                                    ),
+                                  ),
                                 IconButton(
                                   tooltip: 'Dismiss notice',
                                   icon: const Icon(Icons.close),
@@ -3899,6 +3911,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               subtitle: Text('End remote agent process'),
             ),
           ),
+          if (session.isLive &&
+              session.key.acpSessionId.isNotEmpty &&
+              sessionCaps.archive)
+            const PopupMenuItem(
+              value: _ChatAction.archive,
+              child: ListTile(
+                leading: Icon(Icons.archive_outlined),
+                title: Text('Archive session'),
+              ),
+            ),
           if (sessionCaps.delete) ...[
             const PopupMenuDivider(),
             PopupMenuItem(
@@ -3970,6 +3992,31 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     _composer.setText('$draft$separator$prompt');
     (widget.composerFocusController ?? _ownComposerFocusController)
         .requestFocus();
+  }
+
+  Future<bool> _confirmArchiveSession() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      requestFocus: terminalOverlayRouteRequestFocus(context),
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Archive session?'),
+        content: const Text(
+          'This ends the active session and moves it to archived sessions. '
+          'You can unarchive or resume it later.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Archive session'),
+          ),
+        ],
+      ),
+    );
+    return confirmed ?? false;
   }
 
   Future<bool> _confirmDeleteSession() => showDeleteConfirmationDialog(
@@ -4062,6 +4109,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           await _resumeStoredSession();
         case _ChatAction.export:
           await _exportTranscript();
+        case _ChatAction.archive:
+          if (!await _confirmArchiveSession() || !mounted) return;
+          await manager.archiveSession(_key);
+          _draftPersistence.discard();
+          if (mounted) _leaveChat();
         case _ChatAction.delete:
           if (!await _confirmDeleteSession() || !mounted) return;
           await manager.deleteSession(_key);
@@ -4091,6 +4143,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     } on Object {
       if (!mounted) return;
       final actionLabel = switch (action) {
+        _ChatAction.archive => 'archive',
         _ChatAction.delete => 'delete',
         _ChatAction.stop => 'stop',
         _ => 'update',
@@ -4428,11 +4481,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               .read(sshServiceProvider)
               .getSessionsForHost(widget.hostId)
               .firstOrNull;
+    final supportsArchive = session.capabilities.session.archive;
     final selected = await showAiSessionPickerDialog(
       context: context,
       toolName: toolName,
       title: 'Resume $toolName session',
       currentSessionId: _key.acpSessionId,
+      supportsArchive: supportsArchive,
       querySessionStatus: session.capabilities.session.status
           ? (id) => manager.sessionStatus(
               hostId: _key.hostId,
@@ -4446,6 +4501,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         toolName: toolName,
         max: maxSessions,
         cwd: session.cwd,
+        archived: supportsArchive ? AcpSessionArchiveFilter.exclude : null,
         fallback: sshSession == null
             ? null
             : () => ref
@@ -4457,6 +4513,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                     toolName: toolName,
                   ),
       ),
+      loadSessionsWithArchiveFilter: supportsArchive
+          ? (maxSessions, archiveFilter) => loadResumableAcpSessions(
+              manager: manager,
+              key: _key,
+              toolName: toolName,
+              max: maxSessions,
+              cwd: session.cwd,
+              archived: archiveFilter,
+            )
+          : null,
+      onArchiveSession: supportsArchive
+          ? (target) => manager.archiveRemoteSession(_key, target.sessionId)
+          : null,
+      onUnarchiveSession: supportsArchive
+          ? (target) => manager.unarchiveRemoteSession(_key, target.sessionId)
+          : null,
     );
     if (!mounted || selected == null) return;
     await _loadStoredSession(selected);
@@ -4483,6 +4555,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         // must not inherit the folders shared with the chat it replaces.
         additionalDirectories: selected.additionalDirectories,
         title: title,
+        unarchiveFirst: selected.archived,
       );
     } finally {
       if (mounted) {
@@ -5797,11 +5870,50 @@ class _RenderOverlayInsetBuilder extends RenderBox
   }
 }
 
+/// Subtle count pill shown beside the active live notice when additional
+/// notices are queued behind it.
+class _NoticeQueueBadge extends StatelessWidget {
+  const _NoticeQueueBadge({required this.remainingCount});
+
+  final int remainingCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final fill = scheme.surfaceContainerHighest;
+    return Semantics(
+      label: remainingCount == 1
+          ? '1 more notice queued'
+          : '$remainingCount more notices queued',
+      excludeSemantics: true,
+      child: DecoratedBox(
+        key: const ValueKey<String>('acp-notice-queue-count'),
+        decoration: BoxDecoration(
+          color: fill,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          child: Text(
+            '+$remainingCount more',
+            style: FluttyTheme.monoStyle.copyWith(
+              fontSize: 11,
+              color: legibleColor(scheme.onSurfaceVariant, background: fill),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 enum _ChatAction {
   settings,
   reconnect,
   detach,
   stop,
+  archive,
   fork,
   rename,
   resume,

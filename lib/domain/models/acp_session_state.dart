@@ -393,6 +393,7 @@ final class AcpSessionState {
     required this.status,
     required this.createdAt,
     required this.lastActivityAt,
+    this.sessionUpdatedAt,
     this.title,
     this.attached = true,
     this.detachReason,
@@ -411,8 +412,10 @@ final class AcpSessionState {
     List<AcpPromptSuggestion> promptSuggestions = const <AcpPromptSuggestion>[],
     this.usage,
     this.lastTurnUsage,
-    this.notice,
+    List<AcpNoticeUpdate>? notices,
+    AcpNoticeUpdate? notice,
     Map<String, AcpChildActivity> childStates = const {},
+    Map<String, AcpTokenUsage> childUsages = const {},
     Map<String, AcpLiveTool> liveTools = const {},
     this.backgroundWork = AcpBackgroundWork.none,
     List<AcpBackgroundWorkRef> v2BackgroundWork =
@@ -439,7 +442,14 @@ final class AcpSessionState {
            (autoApprovePermissions
                ? AcpPermissionPolicy.yolo
                : AcpPermissionPolicy.ask),
+       notices = List<AcpNoticeUpdate>.unmodifiable(
+         notices ??
+             (notice == null
+                 ? const <AcpNoticeUpdate>[]
+                 : <AcpNoticeUpdate>[notice]),
+       ),
        childStates = Map.unmodifiable(childStates),
+       childUsages = Map.unmodifiable(childUsages),
        liveTools = Map.unmodifiable(liveTools),
        v2BackgroundWork = List<AcpBackgroundWorkRef>.unmodifiable(
          v2BackgroundWork,
@@ -495,6 +505,10 @@ final class AcpSessionState {
   /// Most recent local activity timestamp.
   final DateTime lastActivityAt;
 
+  /// Optional agent-reported session update timestamp from
+  /// `session_info_update.updatedAt`, kept separate from [lastActivityAt].
+  final DateTime? sessionUpdatedAt;
+
   /// Most recent successful ACP initialization result, if any.
   final AcpInitializeResult? initialization;
 
@@ -538,11 +552,18 @@ final class AcpSessionState {
   /// and an empty one withdraws it. Never part of the history.
   final List<AcpPromptSuggestion> promptSuggestions;
 
-  /// Most recent undismissed live advisory.
-  final AcpNoticeUpdate? notice;
+  /// Undismissed live advisories in arrival order (bounded).
+  final List<AcpNoticeUpdate> notices;
+
+  /// Oldest undismissed live advisory, or `null` when none are queued.
+  AcpNoticeUpdate? get notice => notices.isEmpty ? null : notices.first;
 
   /// Activity confirmed by child announcements on the current connection.
   final Map<String, AcpChildActivity> childStates;
+
+  /// Per-child token usage reported on subagent `idle` states (unstable
+  /// `Usage`), keyed by child session id.
+  final Map<String, AcpTokenUsage> childUsages;
 
   /// Nonfinal tool statuses confirmed live, keyed by the scoped tool ID.
   final Map<String, AcpLiveTool> liveTools;
@@ -701,6 +722,8 @@ final class AcpSessionState {
     AcpDetachReason? detachReason,
     bool clearDetachReason = false,
     DateTime? lastActivityAt,
+    DateTime? sessionUpdatedAt,
+    bool clearSessionUpdatedAt = false,
     AcpInitializeResult? initialization,
     List<AcpAuthMethod>? authMethods,
     bool? pendingAuthentication,
@@ -715,9 +738,12 @@ final class AcpSessionState {
     List<AcpPromptSuggestion>? promptSuggestions,
     AcpUsageUpdate? usage,
     AcpTokenUsage? lastTurnUsage,
+    bool clearLastTurnUsage = false,
+    List<AcpNoticeUpdate>? notices,
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
     Map<String, AcpChildActivity>? childStates,
+    Map<String, AcpTokenUsage>? childUsages,
     Map<String, AcpLiveTool>? liveTools,
     AcpBackgroundWork? backgroundWork,
     List<AcpBackgroundWorkRef>? v2BackgroundWork,
@@ -752,6 +778,9 @@ final class AcpSessionState {
         : (detachReason ?? this.detachReason),
     createdAt: createdAt,
     lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+    sessionUpdatedAt: clearSessionUpdatedAt
+        ? null
+        : (sessionUpdatedAt ?? this.sessionUpdatedAt),
     initialization: initialization ?? this.initialization,
     authMethods: authMethods ?? this.authMethods,
     pendingAuthentication: pendingAuthentication ?? this.pendingAuthentication,
@@ -770,12 +799,21 @@ final class AcpSessionState {
     plan: plan ?? this.plan,
     promptSuggestions: promptSuggestions ?? this.promptSuggestions,
     usage: usage ?? this.usage,
-    lastTurnUsage: lastTurnUsage ?? this.lastTurnUsage,
+    lastTurnUsage: clearLastTurnUsage
+        ? null
+        : (lastTurnUsage ?? this.lastTurnUsage),
     childStates: childStates ?? this.childStates,
+    childUsages: childUsages ?? this.childUsages,
     liveTools: liveTools ?? this.liveTools,
     backgroundWork: backgroundWork ?? this.backgroundWork,
     v2BackgroundWork: v2BackgroundWork ?? this.v2BackgroundWork,
-    notice: clearNotice ? null : notice ?? this.notice,
+    notices:
+        notices ??
+        (clearNotice
+            ? const <AcpNoticeUpdate>[]
+            : notice != null
+            ? <AcpNoticeUpdate>[notice]
+            : this.notices),
     lastStopReason: clearLastStopReason
         ? null
         : (lastStopReason ?? this.lastStopReason),
@@ -811,16 +849,24 @@ final class AcpSessionState {
           detachReason == other.detachReason &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt &&
+          sessionUpdatedAt == other.sessionUpdatedAt &&
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
           authStatus == other.authStatus &&
           modeState == other.modeState &&
           modelState == other.modelState &&
           permissionPolicy == other.permissionPolicy &&
-          notice == other.notice &&
+          const ListEquality<AcpNoticeUpdate>().equals(
+            notices,
+            other.notices,
+          ) &&
           const MapEquality<String, AcpChildActivity>().equals(
             childStates,
             other.childStates,
+          ) &&
+          const MapEquality<String, AcpTokenUsage>().equals(
+            childUsages,
+            other.childUsages,
           ) &&
           const MapEquality<String, AcpLiveTool>().equals(
             liveTools,
@@ -898,19 +944,21 @@ final class AcpSessionState {
       activeTurnToken,
       steeringMessageId,
       editingQueuedMessageId,
-      lastTurnUsage,
+      sessionUpdatedAt,
     ),
     usage,
+    lastTurnUsage,
     lastStopReason,
     transportState,
     error,
     warning,
     timeline,
     Object.hash(
-      notice,
+      const ListEquality<AcpNoticeUpdate>().hash(notices),
       detachReason,
       authStatus,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
+      const MapEquality<String, AcpTokenUsage>().hash(childUsages),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),
       backgroundWork,
       const ListEquality<AcpBackgroundWorkRef>().hash(v2BackgroundWork),

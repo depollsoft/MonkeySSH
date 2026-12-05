@@ -78,13 +78,27 @@ sealed class AcpSessionUpdate implements AcpExtensible {
 
 /// A live advisory. Each delivery is independent, even when the text matches.
 final class AcpNoticeUpdate extends AcpSessionUpdate {
+  /// Creates a live session notice.
+  const AcpNoticeUpdate({
+    required this.title,
+    this.severity = 'info',
+    this.description,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
   /// Decodes a live session notice.
   AcpNoticeUpdate.fromJson(AcpJsonMap json)
     : title = AcpJson.string(json, 'title') ?? '',
       severity = AcpJson.string(json, 'severity') ?? 'info',
       description = AcpJson.string(json, 'description'),
       meta = AcpJson.meta(json),
-      extensions = const {};
+      extensions = AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'title',
+        'severity',
+        'description',
+      ]);
 
   /// Short plain-text summary.
   final String title;
@@ -1206,13 +1220,12 @@ final class AcpStateUpdate extends AcpSessionUpdate {
   factory AcpStateUpdate.fromJson(AcpJsonMap json) {
     final rawStopReason = AcpJson.string(json, 'stopReason');
     final rawError = AcpJson.objectField(json, 'error');
-    final rawUsage = AcpJson.objectField(json, 'usage');
     final rawBackground = json['background'];
     return AcpStateUpdate(
       state: AcpSessionExecutionState.fromWire(AcpJson.string(json, 'state')),
       stopReason: rawStopReason == null ? null : AcpStopReason(rawStopReason),
       error: rawError == null ? null : AcpStateError.fromJson(rawError),
-      usage: rawUsage == null ? null : AcpTokenUsage.fromJson(rawUsage),
+      usage: AcpTokenUsage.tryFromJson(json['usage']),
       background: rawBackground is List
           ? AcpJson.objectList(rawBackground, AcpBackgroundWorkRef.fromJson)
           : null,
@@ -1834,18 +1847,28 @@ final class AcpSessionInfoUpdate extends AcpSessionUpdate {
   const AcpSessionInfoUpdate({
     this.title,
     this.hasTitle = false,
+    this.updatedAt,
+    this.hasUpdatedAt = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
 
   /// Parses a session information update while preserving explicit `null`.
-  factory AcpSessionInfoUpdate.fromJson(AcpJsonMap json) =>
-      AcpSessionInfoUpdate(
-        title: AcpJson.string(json, 'title'),
-        hasTitle: json.containsKey('title'),
-        meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const ['sessionUpdate', 'title']),
-      );
+  factory AcpSessionInfoUpdate.fromJson(AcpJsonMap json) {
+    final rawUpdatedAt = AcpJson.string(json, 'updatedAt');
+    return AcpSessionInfoUpdate(
+      title: AcpJson.string(json, 'title'),
+      hasTitle: json.containsKey('title'),
+      updatedAt: rawUpdatedAt == null ? null : DateTime.tryParse(rawUpdatedAt),
+      hasUpdatedAt: json.containsKey('updatedAt'),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'title',
+        'updatedAt',
+      ]),
+    );
+  }
 
   @override
   String get kind => 'session_info_update';
@@ -1855,6 +1878,12 @@ final class AcpSessionInfoUpdate extends AcpSessionUpdate {
 
   /// Whether the update contained the title field.
   final bool hasTitle;
+
+  /// Updated ISO-8601 timestamp, or `null` when cleared or unparseable.
+  final DateTime? updatedAt;
+
+  /// Whether the update contained the `updatedAt` field.
+  final bool hasUpdatedAt;
 
   @override
   final AcpJsonMap meta;

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -15,8 +16,12 @@ final class _ServerTransport implements AcpTransport {
   bool advertiseLoad = false;
   bool advertiseLogout = false;
   bool advertiseExtras = false;
+  bool advertiseArchive = false;
+  bool advertiseSystemPrompt = false;
+  bool advertiseSystemPromptOverride = false;
   bool holdLoad = false;
   Object? heldLoadRequestId;
+  Map<String, Object?>? promptResult;
 
   @override
   Stream<List<int>> get incoming => _incoming.stream;
@@ -65,6 +70,15 @@ final class _ServerTransport implements AcpTransport {
                 'resume': <String, Object?>{},
                 'close': <String, Object?>{},
                 'delete': <String, Object?>{},
+                if (advertiseArchive) 'archive': <String, Object?>{},
+                if (advertiseSystemPrompt || advertiseSystemPromptOverride)
+                  'systemPrompt': advertiseSystemPromptOverride
+                      ? <String, Object?>{
+                          'mode': <String, Object?>{
+                            'override': <String, Object?>{},
+                          },
+                        }
+                      : <String, Object?>{},
                 if (advertiseExtras) ...{
                   'title': <String, Object?>{},
                   'options': <String, Object?>{},
@@ -177,6 +191,13 @@ final class _ServerTransport implements AcpTransport {
               },
             ],
           },
+        });
+      case 'session/prompt':
+        send({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result':
+              promptResult ?? const <String, Object?>{'stopReason': 'end_turn'},
         });
       default:
         send({'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}});
@@ -600,6 +621,184 @@ void registerAcpClientTests() {
           'params': {'state': 'something_new'},
         });
       expect((await update).state, AcpAuthState.unknown);
+      await client.close();
+    });
+
+    test('gates session/archive, session/unarchive, and archived list filter '
+        'on sessionCapabilities.archive', () async {
+      final unsupportedTransport = _ServerTransport();
+      final unsupported = AcpClient(
+        AcpJsonRpcConnection(transport: unsupportedTransport),
+      );
+      await unsupported.initialize();
+      expect(
+        () => unsupported.archiveSession('s1'),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      expect(
+        () => unsupported.unarchiveSession('s1'),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      expect(
+        () => unsupported.listSessions(archived: AcpSessionArchiveFilter.only),
+        throwsA(isA<AcpUnsupportedCapabilityException>()),
+      );
+      await unsupported.close();
+
+      final transport = _ServerTransport()..advertiseArchive = true;
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      final init = await client.initialize();
+      expect(init.agentCapabilities.session.archive, isTrue);
+
+      await client.listSessions();
+      await client.listSessions(archived: AcpSessionArchiveFilter.include);
+      await client.listSessions(archived: AcpSessionArchiveFilter.only);
+      await client.archiveSession('session-1');
+      await client.unarchiveSession('session-1');
+
+      final listRequests = transport.requests
+          .where((r) => r['method'] == 'session/list')
+          .map((r) => r['params']! as Map<String, Object?>)
+          .toList();
+      expect(listRequests[0].containsKey('archived'), isFalse);
+      expect(listRequests[1]['archived'], 'include');
+      expect(listRequests[2]['archived'], 'only');
+
+      final archiveReq = transport.requests.singleWhere(
+        (r) => r['method'] == 'session/archive',
+      );
+      expect(archiveReq['params'], {'sessionId': 'session-1'});
+      final unarchiveReq = transport.requests.singleWhere(
+        (r) => r['method'] == 'session/unarchive',
+      );
+      expect(unarchiveReq['params'], {'sessionId': 'session-1'});
+      await client.close();
+    });
+
+    test(
+      'encodes systemPrompt on new/load/resume/fork and gates override mode',
+      () async {
+        final appendTransport = _ServerTransport()
+          ..advertiseLoad = true
+          ..advertiseSystemPrompt = true;
+        final appendClient = AcpClient(
+          AcpJsonRpcConnection(transport: appendTransport),
+        );
+        await appendClient.initialize();
+
+        expect(
+          () => appendClient.newSession(
+            cwd: '/repo',
+            instructions: 'Replace prompt',
+            systemPromptMode: AcpSystemPromptMode.override,
+          ),
+          throwsA(isA<AcpUnsupportedCapabilityException>()),
+        );
+
+        await appendClient.forkSession(
+          sessionId: 's1',
+          cwd: '/repo',
+          instructions: 'Follow style guide',
+        );
+        // Whitespace-only instructions must not send an empty content list.
+        await appendClient.forkSession(
+          sessionId: 's1',
+          cwd: '/repo',
+          instructions: '   ',
+        );
+        final forkReqs = appendTransport.requests
+            .where((r) => r['method'] == 'session/fork')
+            .map((r) => r['params']! as Map<String, Object?>)
+            .toList();
+        expect(forkReqs[0]['systemPrompt'], {
+          'mode': 'append',
+          'content': [
+            {'type': 'text', 'text': 'Follow style guide'},
+          ],
+        });
+        expect(forkReqs[1].containsKey('systemPrompt'), isFalse);
+        await appendClient.close();
+
+        final overrideTransport = _ServerTransport()
+          ..advertiseLoad = true
+          ..advertiseSystemPromptOverride = true;
+        final overrideClient = AcpClient(
+          AcpJsonRpcConnection(transport: overrideTransport),
+        );
+        await overrideClient.initialize();
+
+        await overrideClient.newSession(
+          cwd: '/repo',
+          instructions: 'Custom root prompt',
+          systemPromptMode: AcpSystemPromptMode.override,
+        );
+        await overrideClient.loadSession(
+          sessionId: 's1',
+          cwd: '/repo',
+          instructions: 'Custom root prompt',
+          systemPromptMode: AcpSystemPromptMode.override,
+        );
+        await overrideClient.resumeSession(
+          sessionId: 's1',
+          cwd: '/repo',
+          instructions: 'Custom root prompt',
+          systemPromptMode: AcpSystemPromptMode.override,
+        );
+        await overrideClient.forkSession(
+          sessionId: 's1',
+          cwd: '/repo',
+          instructions: 'Custom root prompt',
+          systemPromptMode: AcpSystemPromptMode.override,
+        );
+        for (final method in const [
+          'session/new',
+          'session/load',
+          'session/resume',
+          'session/fork',
+        ]) {
+          final params =
+              overrideTransport.requests.lastWhere(
+                    (r) => r['method'] == method,
+                  )['params']!
+                  as Map<String, Object?>;
+          expect(params['systemPrompt'], {
+            'mode': 'override',
+            'content': [
+              {'type': 'text', 'text': 'Custom root prompt'},
+            ],
+          });
+        }
+        await overrideClient.close();
+      },
+    );
+
+    test('parses turn usage on session/prompt result', () async {
+      final transport = _ServerTransport()
+        ..promptResult = {
+          'stopReason': 'end_turn',
+          'usage': {
+            'totalTokens': 150,
+            'inputTokens': 100,
+            'outputTokens': 50,
+            'cachedReadTokens': 20,
+          },
+        };
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      await client.initialize();
+      final result = await client.prompt(
+        sessionId: 's1',
+        content: const [AcpTextContent('Hello')],
+      );
+      expect(result.stopReason, AcpStopReason.endTurn);
+      expect(
+        result.usage,
+        const AcpTokenUsage(
+          totalTokens: 150,
+          inputTokens: 100,
+          outputTokens: 50,
+          cachedReadTokens: 20,
+        ),
+      );
       await client.close();
     });
   });

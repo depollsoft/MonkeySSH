@@ -354,6 +354,7 @@ class _HandoffManager extends FakeAcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     resumePermissionPolicies.add(
@@ -1867,7 +1868,7 @@ void main() {
 
       expect(find.byType(AppBar), findsNothing);
       expect(find.text('Sonnet'), findsOneWidget);
-      expect(find.text('Medium'), findsOneWidget);
+      expect(find.text('Off'), findsOneWidget);
       final controls = find.byKey(const ValueKey('acp-composer-controls'));
       final scrollable = find.descendant(
         of: controls,
@@ -1878,7 +1879,7 @@ void main() {
       expect(scrollState.position.pixels, 0);
       expect(scrollState.position.maxScrollExtent, greaterThan(0));
       final viewport = tester.getRect(controls);
-      for (final label in ['Sonnet', 'Medium']) {
+      for (final label in ['Sonnet', 'Off']) {
         expect(find.text(label).hitTestable(), findsOneWidget);
         expect(
           viewport.overlaps(tester.getRect(find.text(label))),
@@ -1889,8 +1890,8 @@ void main() {
       // Each pill names what it selects in a small caption above its value,
       // inside the same 40 px pill.
       expect(find.text('Model'), findsNothing);
-      expect(find.text('Effort'), findsNothing);
-      for (final caption in ['model', 'effort']) {
+      expect(find.text('Fast mode'), findsNothing);
+      for (final caption in ['model', 'fast mode']) {
         final captionText = find.text(caption);
         expect(captionText.hitTestable(), findsOneWidget);
         final style = tester.widget<Text>(captionText).style!;
@@ -1905,8 +1906,8 @@ void main() {
       final modelPill = find.byKey(
         const ValueKey('acp-quick-selector-pill-Model'),
       );
-      final effortPill = find.byKey(
-        const ValueKey('acp-quick-selector-pill-Effort'),
+      final fastModePill = find.byKey(
+        const ValueKey('acp-quick-selector-pill-Fast mode'),
       );
       expect(tester.getSize(modelPill).height, 40);
       // Ink paints on its nearest Material, so that Material must sit inside
@@ -1922,7 +1923,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        tester.getTopLeft(effortPill).dx - tester.getTopRight(modelPill).dx,
+        tester.getTopLeft(fastModePill).dx - tester.getTopRight(modelPill).dx,
         FluttyTheme.spacingXs,
         reason: 'selector pills should flow without fixed-width dead space',
       );
@@ -1974,6 +1975,7 @@ void main() {
       // revealed, rather than counting cached children outside the viewport.
       for (final entry in const {
         'model': 'Sonnet',
+        'fast mode': 'Off',
         'effort': 'Medium',
         'mode': 'Code',
         'permission': 'Ask',
@@ -2017,6 +2019,19 @@ void main() {
       expect(manager.configOptionSets, contains(('model', 'opus')));
 
       await tester.scrollUntilVisible(
+        findTooltip('Change fast mode'),
+        80,
+        scrollable: scrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Off'), findsOneWidget);
+      await tester.tap(findTooltip('Change fast mode'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('On').last);
+      await tester.pumpAndSettle();
+      expect(manager.configOptionSets, contains(('fast-mode', 'on')));
+
+      await tester.scrollUntilVisible(
         findTooltip('Change effort'),
         80,
         scrollable: scrollable,
@@ -2041,21 +2056,8 @@ void main() {
       expect(manager.modeSets, contains('ask'));
 
       await tester.scrollUntilVisible(
-        findTooltip('Change fast mode'),
-        80,
-        scrollable: scrollable,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('Off'), findsOneWidget);
-      await tester.tap(findTooltip('Change fast mode'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('On').last);
-      await tester.pumpAndSettle();
-      expect(manager.configOptionSets, contains(('fast-mode', 'on')));
-
-      await tester.scrollUntilVisible(
         findTooltip('Change permission'),
-        -80,
+        80,
         scrollable: scrollable,
       );
       await tester.pumpAndSettle();
@@ -6626,4 +6628,219 @@ void main() {
       );
     },
   );
+
+  group('session archiving and queued notices', () {
+    const archiveCapabilities = AcpAgentCapabilities(
+      loadSession: true,
+      session: AcpSessionCapabilities(list: true, archive: true),
+    );
+
+    testWidgets(
+      'Archive session action is gated on session.archive capability',
+      (tester) async {
+        final key = fakeAcpKey();
+        final withoutArchive = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: fakeAcpForkCapabilities()),
+          ],
+        );
+        addTearDown(withoutArchive.dispose);
+
+        await tester.pumpWidget(_wrap(withoutArchive));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        expect(find.text('Archive session'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'Archive session confirms before calling manager.archiveSession',
+      (tester) async {
+        final key = fakeAcpKey();
+        var leftEmbedded = false;
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: archiveCapabilities),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, onExitEmbedded: () => leftEmbedded = true),
+        );
+        await tester.pumpAndSettle();
+
+        // Cancelling keeps the session.
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Archive session'));
+        await tester.pumpAndSettle();
+        expect(find.text('Archive session?'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(manager.archived, isEmpty);
+
+        // Confirming archives the session.
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Archive session'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Archive session'));
+        await tester.pumpAndSettle();
+        expect(manager.archived, [key.value]);
+        expect(leftEmbedded, isFalse);
+      },
+    );
+
+    testWidgets(
+      'resuming an archived session from the picker passes unarchiveFirst: true',
+      (tester) async {
+        final key = fakeAcpKey();
+        final manager = _ArchiveAwareSessionManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: archiveCapabilities),
+          ],
+          sessionsByFilter: {
+            AcpSessionArchiveFilter.exclude: const [
+              AcpSessionInfo(
+                sessionId: 'active-1',
+                cwd: '/home/dev/project',
+                title: 'Active thread',
+                archived: false,
+              ),
+            ],
+            AcpSessionArchiveFilter.only: const [
+              AcpSessionInfo(
+                sessionId: 'archived-1',
+                cwd: '/home/dev/project',
+                title: 'Archived thread',
+                archived: true,
+              ),
+            ],
+          },
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Resume another session'));
+        await tester.pumpAndSettle();
+
+        // Starts on Active filter (exclude).
+        expect(manager.storedSessionArchiveFilters, [
+          AcpSessionArchiveFilter.exclude,
+        ]);
+        expect(find.text('Active thread'), findsOneWidget);
+        expect(find.text('Archived thread'), findsNothing);
+
+        // Switch to Archived filter and pick the archived session.
+        await tester.tap(find.text('Archived'));
+        await tester.pumpAndSettle();
+        expect(manager.storedSessionArchiveFilters, [
+          AcpSessionArchiveFilter.exclude,
+          AcpSessionArchiveFilter.only,
+        ]);
+        expect(find.text('Archived thread'), findsOneWidget);
+
+        await tester.tap(find.text('Archived thread'));
+        await tester.pumpAndSettle();
+
+        expect(manager.resumesInPlace.single.acpSessionId, 'archived-1');
+        expect(manager.resumeInPlaceUnarchiveFlags, [true]);
+      },
+    );
+
+    testWidgets(
+      'queued notices show +N more pill and advance cleanly when dismissed',
+      (tester) async {
+        final key = fakeAcpKey();
+        const first = AcpNoticeUpdate(
+          title: 'First notice',
+          description: 'First detail',
+          severity: 'warning',
+        );
+        const second = AcpNoticeUpdate(title: 'Second notice');
+        const third = AcpNoticeUpdate(title: 'Third notice', severity: 'error');
+        final manager = _NoticeQueueSessionManager(
+          sessions: [
+            fakeAcpSession(key: key)
+                .copyWith(notices: const [first, second, third]),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager));
+        await tester.pumpAndSettle();
+
+        expect(find.text('First notice'), findsOneWidget);
+        expect(find.text('+2 more'), findsOneWidget);
+        expect(find.text('Second notice'), findsNothing);
+
+        await tester.tap(findTooltip('Dismiss notice'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('First notice'), findsNothing);
+        expect(find.text('Second notice'), findsOneWidget);
+        expect(find.text('+1 more'), findsOneWidget);
+
+        await tester.tap(findTooltip('Dismiss notice'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Third notice'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('acp-notice-queue-count')),
+          findsNothing,
+        );
+
+        await tester.tap(findTooltip('Dismiss notice'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Third notice'), findsNothing);
+        expect(findTooltip('Dismiss notice'), findsNothing);
+      },
+    );
+  });
+}
+
+class _ArchiveAwareSessionManager extends FakeAcpSessionManager {
+  _ArchiveAwareSessionManager({super.sessions, required this.sessionsByFilter});
+
+  final Map<AcpSessionArchiveFilter, List<AcpSessionInfo>> sessionsByFilter;
+
+  @override
+  Future<List<AcpSessionInfo>> listStoredSessions(
+    AcpSessionKey key, {
+    required int max,
+    String? cwd,
+    AcpSessionArchiveFilter? archived,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    storedSessionLists.add((max: max, cwd: cwd));
+    storedSessionArchiveFilters.add(archived);
+    final keyFilter = archived ?? AcpSessionArchiveFilter.exclude;
+    return (sessionsByFilter[keyFilter] ?? const <AcpSessionInfo>[])
+        .take(max)
+        .toList();
+  }
+}
+
+class _NoticeQueueSessionManager extends FakeAcpSessionManager {
+  _NoticeQueueSessionManager({super.sessions});
+
+  @override
+  void dismissNotice(AcpSessionKey key, AcpNoticeUpdate notice) {
+    final current = state.byKeyValue(key.value);
+    if (current == null) return;
+    final remaining = [
+      for (final item in current.notices)
+        if (!identical(item, notice)) item,
+    ];
+    emit(
+      AcpSessionManagerState(sessions: [current.copyWith(notices: remaining)]),
+    );
+  }
 }

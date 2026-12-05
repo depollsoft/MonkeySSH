@@ -26,6 +26,7 @@ AcpSessionState _state({
   AcpPromptStatus promptStatus = AcpPromptStatus.idle,
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
   AcpUsageUpdate? usage,
+  AcpTokenUsage? lastTurnUsage,
   AcpSessionError? error,
   AcpSessionError? warning,
   AcpConnectionStatus status = AcpConnectionStatus.ready,
@@ -42,6 +43,7 @@ AcpSessionState _state({
     promptStatus: promptStatus,
     plan: plan,
     usage: usage,
+    lastTurnUsage: lastTurnUsage,
     error: error,
     warning: warning,
     lastStopReason: lastStopReason,
@@ -1396,6 +1398,63 @@ hidden: false
           reason: 'old=${oldText?.length} new=${newText.length}',
         );
       }
+    });
+
+    test('maps lastTurnUsage alongside context window usage and turn-only', () {
+      const turnUsage = AcpTokenUsage(
+        totalTokens: 53000,
+        inputTokens: 35000,
+        outputTokens: 12000,
+        thoughtTokens: 5000,
+        cachedReadTokens: 5000,
+        cachedWriteTokens: 1000,
+      );
+
+      final combined =
+          mapAcpSessionTimeline(
+                _state(
+                  timeline: const AcpTimeline.empty(),
+                  usage: const AcpUsageUpdate(
+                    used: 53000,
+                    size: 200000,
+                    extensions: {
+                      'cost': {'amount': 0.04, 'currency': 'USD'},
+                    },
+                  ),
+                  lastTurnUsage: turnUsage,
+                ),
+              ).single
+              as p.AcpUsageEntry;
+      expect(combined.usage.contextWindow, 200000);
+      expect(combined.usage.contextUsedTokens, 53000);
+      expect(combined.usage.costAmount, 0.04);
+      expect(combined.usage.currency, 'USD');
+      expect(combined.usage.turnTotalTokens, 53000);
+      expect(combined.usage.inputTokens, 35000);
+      expect(combined.usage.outputTokens, 12000);
+      expect(combined.usage.thoughtTokens, 5000);
+      expect(combined.usage.cachedReadTokens, 5000);
+      expect(combined.usage.cachedWriteTokens, 1000);
+
+      final turnOnly =
+          mapAcpSessionTimeline(
+                _state(
+                  timeline: const AcpTimeline.empty(),
+                  lastTurnUsage: turnUsage,
+                ),
+              ).single
+              as p.AcpUsageEntry;
+      expect(turnOnly.usage.hasData, isTrue);
+      expect(turnOnly.usage.hasContextData, isFalse);
+      expect(turnOnly.usage.hasTurnUsage, isTrue);
+      expect(turnOnly.usage.contextFraction, isNull);
+      expect(turnOnly.usage.inputTokens, 35000);
+      expect(turnOnly.usage.outputTokens, 12000);
+
+      expect(
+        mapAcpSessionTimeline(_state(timeline: const AcpTimeline.empty())),
+        isEmpty,
+      );
     });
   });
 }

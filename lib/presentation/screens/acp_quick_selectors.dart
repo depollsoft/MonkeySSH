@@ -36,9 +36,23 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   ) => generic.where(matches).firstOrNull;
 
   final modelOption = firstMatching(
-    (option) => (option.category ?? '').toLowerCase() == 'model',
+    (option) => _quickConfigCategory(option) == 'model',
   );
-  final effortOption = firstMatching(_quickConfigOptionIsEffort);
+  final modelConfigOptions = [
+    for (final option in session.configOptions)
+      if (_quickConfigCategory(option) == 'model_config' &&
+          !_quickConfigOptionIsPermissionMode(option))
+        option,
+  ];
+  final speedOptions = [
+    for (final option in session.configOptions)
+      if (_quickConfigCategory(option) == 'speed' &&
+          !_quickConfigOptionIsPermissionMode(option))
+        option,
+  ];
+  final effortOption =
+      firstMatching(_quickConfigOptionHasThoughtCategory) ??
+      firstMatching(_quickConfigOptionIsEffort);
   final permissionOption = firstMatching(_quickConfigOptionIsPermissionMode);
   final permissionToggle = session.configOptions
       .whereType<AcpBooleanConfigOption>()
@@ -46,7 +60,7 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
       .firstOrNull;
   final modeOption = firstMatching(
     (option) =>
-        (option.category ?? '').toLowerCase() == 'mode' &&
+        _quickConfigCategory(option) == 'mode' &&
         !_quickConfigOptionIsEffort(option) &&
         !_quickConfigOptionIsPermissionMode(option),
   );
@@ -90,6 +104,54 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
         onSelected: (value) => setConfigOption(option.id, value),
       ),
     );
+  }
+
+  void addBoolean(
+    String label,
+    AcpBooleanConfigOption option, {
+    String falseLabel = 'Off',
+    String trueLabel = 'On',
+    String? falseDescription,
+    String? trueDescription,
+  }) {
+    displayedOptionIds.add(option.id);
+    selectors.add(
+      AcpQuickSelectorData(
+        label: label,
+        currentValue: option.currentValue ? 'true' : 'false',
+        choices: [
+          AcpQuickChoice(
+            value: 'false',
+            label: falseLabel,
+            description: falseDescription,
+          ),
+          AcpQuickChoice(
+            value: 'true',
+            label: trueLabel,
+            description: trueDescription ?? option.description,
+          ),
+        ],
+        onSelected: (value) => setConfigOption(option.id, value == 'true'),
+      ),
+    );
+  }
+
+  bool addOption(
+    String label,
+    AcpSessionConfigOption option, {
+    String falseLabel = 'Off',
+    String trueLabel = 'On',
+  }) {
+    final before = selectors.length;
+    switch (option) {
+      case AcpSelectConfigOption():
+        addGeneric(label, option);
+      case AcpBooleanConfigOption():
+        addBoolean(label, option, falseLabel: falseLabel, trueLabel: trueLabel);
+      case AcpUnknownConfigOption():
+        break;
+    }
+    return selectors.length > before;
   }
 
   addGeneric('Model', modelOption, isModelOption: true);
@@ -136,6 +198,25 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
         sendPrompt: sendPrompt,
       ),
     );
+  }
+
+  // ACP v1 specifies rendering `model_config` and `speed` near `model`.
+  for (final option in modelConfigOptions) {
+    if (!displayedOptionIds.contains(option.id)) {
+      addOption(option.name.isEmpty ? option.id : option.name, option);
+    }
+  }
+  var addedPrimarySpeed = false;
+  for (final option in speedOptions) {
+    if (displayedOptionIds.contains(option.id)) {
+      continue;
+    }
+    final label = !addedPrimarySpeed
+        ? 'Speed'
+        : (option.name.isEmpty ? option.id : option.name);
+    if (addOption(label, option, falseLabel: 'Standard', trueLabel: 'Fast')) {
+      addedPrimarySpeed = true;
+    }
   }
 
   addGeneric('Effort', effortOption);
@@ -233,13 +314,14 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     }
   }
 
-  // ACP providers may use extension categories such as Codex's
-  // model_config (Fast mode) or collaboration_mode. Preserve the canonical
-  // Model / Effort / Mode ordering above, then surface every remaining
-  // advertised select option instead of silently hiding it.
-  for (final option in generic) {
-    if (!displayedOptionIds.contains(option.id)) {
-      addGeneric(option.name.isEmpty ? option.id : option.name, option);
+  // Surface any remaining advertised select and boolean options (such as
+  // extension categories like collaboration_mode) instead of silently hiding
+  // them.
+  for (final option in session.configOptions) {
+    if (!displayedOptionIds.contains(option.id) &&
+        !(option is AcpBooleanConfigOption &&
+            _quickConfigOptionIsPermissionMode(option))) {
+      addOption(option.name.isEmpty ? option.id : option.name, option);
     }
   }
   // The other agents this chat can go on with are offered where the model
@@ -281,8 +363,18 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   ];
 }
 
+String _quickConfigCategory(AcpSessionConfigOption option) =>
+    (option.category ?? '').trim().toLowerCase();
+
+bool _quickConfigOptionHasThoughtCategory(AcpSessionConfigOption option) {
+  final category = _quickConfigCategory(option);
+  return category == 'thought_level' ||
+      category == 'thought' ||
+      category == 'thinking';
+}
+
 bool _quickConfigOptionIsPermissionMode(AcpSessionConfigOption option) {
-  final category = (option.category ?? '').toLowerCase();
+  final category = _quickConfigCategory(option);
   final identity = '${option.id} ${option.name}'.toLowerCase();
   return category == 'permission' ||
       category == 'permissions' ||
@@ -293,11 +385,12 @@ bool _quickConfigOptionIsPermissionMode(AcpSessionConfigOption option) {
 }
 
 bool _quickConfigOptionIsEffort(AcpSelectConfigOption option) {
-  final category = (option.category ?? '').toLowerCase();
-  if (category == 'thought_level' ||
-      category == 'thought' ||
-      category == 'thinking') {
+  if (_quickConfigOptionHasThoughtCategory(option)) {
     return true;
+  }
+  final category = _quickConfigCategory(option);
+  if (category == 'speed' || category == 'model_config') {
+    return false;
   }
   final identity = '${option.id} ${option.name}'.toLowerCase();
   if (identity.contains('effort') ||

@@ -939,6 +939,7 @@ class ToolSessionInfo {
     this.lastActive,
     this.summary,
     this.additionalDirectories = const <String>[],
+    this.archived = false,
   });
 
   /// Human-readable tool name (e.g., "Claude Code", "Codex").
@@ -972,6 +973,21 @@ class ToolSessionInfo {
   /// Additional workspace roots an ACP agent reported for this session via
   /// `session/list`, re-sent when the session is resumed natively.
   final List<String> additionalDirectories;
+
+  /// Whether an ACP agent reported this session as archived via `session/list`.
+  final bool archived;
+
+  /// Returns a copy with [archived] updated.
+  ToolSessionInfo copyWith({bool? archived}) => ToolSessionInfo(
+    toolName: toolName,
+    sessionId: sessionId,
+    workingDirectory: workingDirectory,
+    originWorkingDirectory: originWorkingDirectory,
+    lastActive: lastActive,
+    summary: summary,
+    additionalDirectories: additionalDirectories,
+    archived: archived ?? this.archived,
+  );
 
   /// How long ago this session was active, as a human-readable string.
   String get timeAgoLabel {

@@ -1659,6 +1659,12 @@ class AcpUsage extends Equatable {
     this.contextUsedTokens,
     this.costAmount,
     this.currency,
+    this.turnTotalTokens,
+    this.inputTokens,
+    this.outputTokens,
+    this.thoughtTokens,
+    this.cachedReadTokens,
+    this.cachedWriteTokens,
   });
 
   /// The model context window size in tokens, if reported.
@@ -1673,6 +1679,24 @@ class AcpUsage extends Equatable {
   /// Currency code or non-monetary cost unit reported by the agent.
   final String? currency;
 
+  /// Total tokens consumed in the latest prompt turn, if reported.
+  final int? turnTotalTokens;
+
+  /// Input prompt tokens for the latest turn, if reported.
+  final int? inputTokens;
+
+  /// Output completion tokens for the latest turn, if reported.
+  final int? outputTokens;
+
+  /// Reasoning/thought tokens for the latest turn, if reported.
+  final int? thoughtTokens;
+
+  /// Prompt-cache read tokens for the latest turn, if reported.
+  final int? cachedReadTokens;
+
+  /// Prompt-cache write tokens for the latest turn, if reported.
+  final int? cachedWriteTokens;
+
   /// Fraction of the context window in use (`0.0`–`1.0`), when derivable.
   double? get contextFraction {
     final window = contextWindow;
@@ -1683,9 +1707,20 @@ class AcpUsage extends Equatable {
     return (used / window).clamp(0.0, 1.0);
   }
 
+  /// Whether context-window metrics are present.
+  bool get hasContextData => contextWindow != null || contextUsedTokens != null;
+
+  /// Whether per-turn token breakdown metrics are present.
+  bool get hasTurnUsage =>
+      turnTotalTokens != null ||
+      inputTokens != null ||
+      outputTokens != null ||
+      thoughtTokens != null ||
+      cachedReadTokens != null ||
+      cachedWriteTokens != null;
+
   /// Whether any metric is available to render.
-  bool get hasData =>
-      contextWindow != null || contextUsedTokens != null || costAmount != null;
+  bool get hasData => hasContextData || costAmount != null || hasTurnUsage;
 
   @override
   List<Object?> get props => [
@@ -1693,5 +1728,11 @@ class AcpUsage extends Equatable {
     contextUsedTokens,
     costAmount,
     currency,
+    turnTotalTokens,
+    inputTokens,
+    outputTokens,
+    thoughtTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
   ];
 }

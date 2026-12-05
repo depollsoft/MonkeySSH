@@ -14,6 +14,19 @@ import 'monkeymux_service.dart';
 import 'remote_file_service.dart';
 import 'ssh_service.dart';
 
+/// Normalizes an already-absolute working directory path into the canonical
+/// remote shell path key used for workspace storage, or returns `null` when
+/// [cwd] is relative (including `~`).
+String? resolveTrustedAbsoluteAcpWorkingDirectory(String cwd) {
+  final knownAbsolute = normalizeSftpAbsolutePath(cwd);
+  if (knownAbsolute == null) return null;
+  final root = sftpPathRoot(knownAbsolute);
+  return remoteShellPathForSftpPath(
+    knownAbsolute,
+    windows: root != null && root != '/',
+  );
+}
+
 /// The requested ACP working directory could not be resolved on the host.
 final class AcpWorkingDirectoryException implements Exception {
   /// Creates a content-free working-directory error.
@@ -271,13 +284,9 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     String cwd, {
     bool trustAbsolute = false,
   }) async {
-    final knownAbsolute = normalizeSftpAbsolutePath(cwd);
-    if (trustAbsolute && knownAbsolute != null) {
-      final root = sftpPathRoot(knownAbsolute);
-      return remoteShellPathForSftpPath(
-        knownAbsolute,
-        windows: root != null && root != '/',
-      );
+    final trusted = resolveTrustedAbsoluteAcpWorkingDirectory(cwd);
+    if (trustAbsolute && trusted != null) {
+      return trusted;
     }
     final session = await _sessionResolver(hostId);
     final sftp = await session.sftp();

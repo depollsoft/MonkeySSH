@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_protocol.dart';
+import '../../domain/models/acp_session_state.dart'
+    show AcpSessionError, AcpSessionErrorKind;
 import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_status_lookup.dart';
@@ -168,6 +170,13 @@ class AiSessionProviderTile extends StatelessWidget {
 /// Loader callback used by [AiSessionPickerDialog] and [AiSessionProviderList].
 typedef AiSessionLoader = Stream<DiscoveredSessionsResult> Function(
   int maxSessions,
+);
+
+/// Loader callback used by [AiSessionPickerSheet] when archive filtering is
+/// supported by the agent.
+typedef AiSessionArchiveLoader = Stream<DiscoveredSessionsResult> Function(
+  int maxSessions,
+  AcpSessionArchiveFilter archiveFilter,
 );
 
 /// Builder callback used by [AiSessionProviderList].
@@ -510,6 +519,11 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
   String? currentSessionId,
   String? title,
   Future<AcpSessionStatus?> Function(String sessionId)? querySessionStatus,
+  bool supportsArchive = false,
+  AiSessionArchiveLoader? loadSessionsWithArchiveFilter,
+  Future<AcpSessionError?> Function(ToolSessionInfo session)? onArchiveSession,
+  Future<AcpSessionError?> Function(ToolSessionInfo session)?
+  onUnarchiveSession,
 }) => showModalBottomSheet<ToolSessionInfo>(
   context: context,
   isScrollControlled: true,
@@ -527,6 +541,10 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
     currentSessionId: currentSessionId,
     title: title,
     querySessionStatus: querySessionStatus,
+    supportsArchive: supportsArchive,
+    loadSessionsWithArchiveFilter: loadSessionsWithArchiveFilter,
+    onArchiveSession: onArchiveSession,
+    onUnarchiveSession: onUnarchiveSession,
   ),
 );
 
@@ -662,6 +680,10 @@ class AiSessionPickerSheet extends StatefulWidget {
     this.currentSessionId,
     this.title,
     this.querySessionStatus,
+    this.supportsArchive = false,
+    this.loadSessionsWithArchiveFilter,
+    this.onArchiveSession,
+    this.onUnarchiveSession,
     super.key,
   });
 
@@ -698,6 +720,22 @@ class AiSessionPickerSheet extends StatefulWidget {
   final Future<AcpSessionStatus?> Function(String sessionId)?
   querySessionStatus;
 
+  /// Whether the agent supports ACP session archiving (`session/archive`,
+  /// `session/unarchive`, and the `archived` filter on `session/list`).
+  final bool supportsArchive;
+
+  /// Loads sessions using the selected [AcpSessionArchiveFilter] when
+  /// [supportsArchive] is `true`.
+  final AiSessionArchiveLoader? loadSessionsWithArchiveFilter;
+
+  /// Archives a listed session when [supportsArchive] is `true`.
+  final Future<AcpSessionError?> Function(ToolSessionInfo session)?
+  onArchiveSession;
+
+  /// Unarchives a listed session when [supportsArchive] is `true`.
+  final Future<AcpSessionError?> Function(ToolSessionInfo session)?
+  onUnarchiveSession;
+
   @override
   State<AiSessionPickerSheet> createState() => _AiSessionPickerSheetState();
 }
@@ -717,13 +755,18 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
   final TextEditingController _filterController = TextEditingController();
   final _titleLines = _TitleLineCache();
   final _headerKey = GlobalKey();
+  // ignore: cancel_subscriptions
   StreamSubscription<DiscoveredSessionsResult>? _subscription;
   Timer? _shiftGuardTimer;
   List<ToolSessionInfo> _rows = const <ToolSessionInfo>[];
   List<ToolSessionInfo>? _latest;
   String? _error;
+  String? _actionError;
   var _incomplete = false;
   String _query = '';
+  AcpSessionArchiveFilter _archiveFilter = AcpSessionArchiveFilter.exclude;
+  final Set<String> _busyArchiveSessionIds = <String>{};
+  final Map<String, int> _pendingArchiveRefreshGenerations = <String, int>{};
   late int _maxSessions;
   int _loadGeneration = 0;
   bool _isLoading = false;
@@ -745,19 +788,23 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
 
   @override
   void dispose() {
+    _loadGeneration++;
     _shiftGuardTimer?.cancel();
     _scrollController.dispose();
     _filterController.dispose();
     _statusLookup?.dispose();
-    unawaited(_subscription?.cancel());
+    final previous = _subscription;
+    _subscription = null;
+    unawaited(previous?.cancel());
     super.dispose();
   }
 
   Future<void> _loadSessions() async {
     final loadGeneration = ++_loadGeneration;
-    await _subscription?.cancel();
+    final previous = _subscription;
     _subscription = null;
-    if (!mounted) return;
+    await previous?.cancel();
+    if (!mounted || loadGeneration != _loadGeneration) return;
 
     setState(() {
       _isLoading = true;
@@ -767,51 +814,59 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       _latest = null;
     });
 
-    _subscription = widget
-        .loadSessions(_maxSessions)
-        .listen(
-          (result) {
-            if (!mounted || loadGeneration != _loadGeneration) return;
-            setState(() {
-              _latest = result.sessions;
-              _error = result.failureMessage;
-              _incomplete = result.isIncomplete;
-              _applyRows(result.sessions, prune: false);
-            });
-          },
-          onError: (Object _) {
-            if (!mounted || loadGeneration != _loadGeneration) return;
-            setState(() {
-              _error = 'Couldn’t load sessions. Check the connection.';
-              _isLoading = false;
-              _canLoadMore = false;
-            });
-            _subscription = null;
-          },
-          onDone: () {
-            if (!mounted || loadGeneration != _loadGeneration) return;
-            final latest = _latest;
-            setState(() {
-              // A failed refresh keeps what was already listed, and so does
-              // one the host cut short: neither shows a session is gone.
-              if (latest != null && _error == null && !_incomplete) {
-                _applyRows(latest, prune: true);
-              }
-              _isLoading = false;
-              _canLoadMore =
-                  _error == null && (latest?.length ?? 0) >= _maxSessions;
-            });
-            _subscription = null;
-            // Until the new rows are laid out the scroll extent still
-            // describes the shorter list, and a drag in that gap would read
-            // as reaching the end again.
-            _rowsAwaitLayout = true;
-            WidgetsBinding.instance.addPostFrameCallback(
-              (_) => _rowsAwaitLayout = false,
-            );
-          },
-          cancelOnError: true,
+    final stream =
+        widget.supportsArchive && widget.loadSessionsWithArchiveFilter != null
+        ? widget.loadSessionsWithArchiveFilter!(_maxSessions, _archiveFilter)
+        : widget.loadSessions(_maxSessions);
+    _subscription = stream.listen(
+      (result) {
+        if (!mounted || loadGeneration != _loadGeneration) return;
+        setState(() {
+          _latest = result.sessions;
+          _error = result.failureMessage;
+          _incomplete = result.isIncomplete;
+          _applyRows(result.sessions, prune: false);
+        });
+      },
+      onError: (Object _) {
+        if (!mounted || loadGeneration != _loadGeneration) return;
+        setState(() {
+          _pendingArchiveRefreshGenerations.removeWhere(
+            (_, gen) => gen <= loadGeneration,
+          );
+          _error = 'Couldn’t load sessions. Check the connection.';
+          _isLoading = false;
+          _canLoadMore = false;
+        });
+        _subscription = null;
+      },
+      onDone: () {
+        if (!mounted || loadGeneration != _loadGeneration) return;
+        final latest = _latest;
+        setState(() {
+          // A failed refresh keeps what was already listed, and so does
+          // one the host cut short: neither shows a session is gone.
+          if (latest != null && _error == null && !_incomplete) {
+            _applyRows(latest, prune: true);
+          }
+          _pendingArchiveRefreshGenerations.removeWhere(
+            (_, gen) => gen <= loadGeneration,
+          );
+          _isLoading = false;
+          _canLoadMore =
+              _error == null && (latest?.length ?? 0) >= _maxSessions;
+        });
+        _subscription = null;
+        // Until the new rows are laid out the scroll extent still
+        // describes the shorter list, and a drag in that gap would read
+        // as reaching the end again.
+        _rowsAwaitLayout = true;
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _rowsAwaitLayout = false,
         );
+      },
+      cancelOnError: true,
+    );
   }
 
   void _applyRows(List<ToolSessionInfo> incoming, {required bool prune}) {
@@ -888,17 +943,111 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     _setQuery('');
   }
 
+  bool _isArchiveMutationBusy(String sessionId) =>
+      _busyArchiveSessionIds.contains(sessionId) ||
+      _pendingArchiveRefreshGenerations.containsKey(sessionId);
+
+  void _setArchiveFilter(AcpSessionArchiveFilter filter) {
+    if (filter == _archiveFilter) return;
+    setState(() {
+      _archiveFilter = filter;
+      _maxSessions = widget.initialMaxSessions;
+      _rows = const <ToolSessionInfo>[];
+      _latest = null;
+      _error = null;
+      _actionError = null;
+      _incomplete = false;
+      _canLoadMore = false;
+      _pendingArchiveRefreshGenerations.clear();
+    });
+    unawaited(_loadSessions());
+  }
+
+  Future<void> _toggleArchive(ToolSessionInfo session) async {
+    if (_shiftGuardTimer != null) return;
+    if (_isArchiveMutationBusy(session.sessionId)) return;
+    final action = session.archived
+        ? widget.onUnarchiveSession
+        : widget.onArchiveSession;
+    if (action == null) return;
+    setState(() {
+      _busyArchiveSessionIds.add(session.sessionId);
+      _actionError = null;
+    });
+    AcpSessionError? error;
+    try {
+      error = await action(session);
+    } on Object {
+      error = AcpSessionError(
+        kind: AcpSessionErrorKind.unknown,
+        message: session.archived
+            ? 'Couldn’t unarchive this session.'
+            : 'Couldn’t archive this session.',
+      );
+    }
+    if (!mounted) return;
+    if (error == null) {
+      final nextArchived = !session.archived;
+      _statusLookup?.invalidate(session.sessionId);
+      final removedByFilter =
+          (_archiveFilter == AcpSessionArchiveFilter.exclude && nextArchived) ||
+          (_archiveFilter == AcpSessionArchiveFilter.only && !nextArchived);
+      // Apply the confirmed mutation locally right away so even a failed
+      // follow-up refresh cannot re-enable a row with stale archive state.
+      final targetKey = _aiSessionRowKey(session);
+      var removedIndex = -1;
+      final nextRows = <ToolSessionInfo>[];
+      for (var i = 0; i < _rows.length; i++) {
+        final row = _rows[i];
+        if (_aiSessionRowKey(row) == targetKey) {
+          if (removedByFilter) {
+            removedIndex = i;
+          } else {
+            nextRows.add(row.copyWith(archived: nextArchived));
+          }
+        } else {
+          nextRows.add(row);
+        }
+      }
+      if (removedIndex >= 0) {
+        _shiftGuardTimer?.cancel();
+        _shiftGuardTimer = Timer(_shiftTapGuard, () => _shiftGuardTimer = null);
+      }
+      // Keep the row non-interactive until the refresh started after this
+      // mutation finishes reconciling the list.
+      unawaited(_loadSessions());
+      setState(() {
+        _rows = nextRows;
+        _busyArchiveSessionIds.remove(session.sessionId);
+        if (!removedByFilter) {
+          _pendingArchiveRefreshGenerations[session.sessionId] =
+              _loadGeneration;
+        }
+        _actionError = null;
+      });
+    } else {
+      setState(() {
+        _busyArchiveSessionIds.remove(session.sessionId);
+        _actionError = error!.message;
+      });
+    }
+  }
+
   bool _isCurrent(ToolSessionInfo session) =>
       widget.currentSessionId != null &&
       session.sessionId == widget.currentSessionId;
 
   void _pick(ToolSessionInfo session) {
-    if (_shiftGuardTimer != null) return;
+    if (_shiftGuardTimer != null || _isArchiveMutationBusy(session.sessionId)) {
+      return;
+    }
     Navigator.of(context).pop(session);
   }
 
   void _hold(ToolSessionInfo session) {
-    if (_shiftGuardTimer != null) return;
+    if (_shiftGuardTimer != null || _isArchiveMutationBusy(session.sessionId)) {
+      return;
+    }
     widget.onSessionLongPress!(session);
     Navigator.of(context).pop();
   }
@@ -964,6 +1113,8 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     final listCutShort =
         !refreshFailed && !_isLoading && _incomplete && _rows.isNotEmpty;
     final showsNotice = refreshFailed || listCutShort;
+    final showsActionError = _actionError != null;
+    final showsBottomBar = showsNotice || showsActionError;
     final safeBottom = mediaQuery.padding.bottom;
     final sheetColor =
         theme.bottomSheetTheme.backgroundColor ??
@@ -995,6 +1146,16 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
                         ),
                         child: _buildHeader(theme),
                       ),
+                      if (widget.supportsArchive)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(
+                            FluttyTheme.spacingMd,
+                            0,
+                            FluttyTheme.spacingMd,
+                            FluttyTheme.spacingSm,
+                          ),
+                          child: _buildArchiveFilter(theme),
+                        ),
                       if (hint != null)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(
@@ -1028,11 +1189,17 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
                       ),
                     ),
                   ),
-                _buildBody(theme, rows, showsNotice ? 0 : safeBottom),
+                _buildBody(theme, rows, showsBottomBar ? 0 : safeBottom),
               ],
             ),
           ),
         ),
+        if (_actionError case final actionError?)
+          _buildActionErrorNotice(
+            theme,
+            showsNotice ? 0 : safeBottom,
+            actionError,
+          ),
         if (showsNotice)
           _buildRefreshNotice(
             theme,
@@ -1112,11 +1279,16 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
         ),
       );
     }
+    final archivedOnly =
+        widget.supportsArchive &&
+        _archiveFilter == AcpSessionArchiveFilter.only;
     return _buildFilling(
       bottomInset,
       BrandEmptyState(
-        title: 'no sessions yet',
-        message: '${widget.toolName} has nothing to pick up here.',
+        title: archivedOnly ? 'no archived sessions' : 'no sessions yet',
+        message: archivedOnly
+            ? '${widget.toolName} has no archived sessions here.'
+            : '${widget.toolName} has nothing to pick up here.',
         secondaryActions: [
           BrandEmptyAction(
             icon: Icons.refresh,
@@ -1178,19 +1350,36 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
           final session = rows[index];
           final isCurrent = _isCurrent(session);
           final rowKey = ValueKey<String>(_aiSessionRowKey(session));
+          final canToggleArchive =
+              widget.supportsArchive &&
+              !isCurrent &&
+              (session.archived
+                  ? widget.onUnarchiveSession != null
+                  : widget.onArchiveSession != null);
+          final archiveBusy = _isArchiveMutationBusy(session.sessionId);
           Widget row({required bool open, Key? key}) => _AiSessionRow(
             key: key,
             session: session,
             isCurrent: isCurrent,
             isOpen: open,
+            showArchiveBadge: widget.supportsArchive && session.archived,
+            archiveActionBusy: archiveBusy,
+            onToggleArchive: canToggleArchive
+                ? () => unawaited(_toggleArchive(session))
+                : null,
             titleLines: _titleLines,
             longPressHint: widget.longPressHint,
-            onTap: isCurrent ? null : () => _pick(session),
-            onLongPress: isCurrent || hold == null ? null : () => hold(session),
+            onTap: isCurrent || archiveBusy ? null : () => _pick(session),
+            onLongPress: isCurrent || archiveBusy || hold == null
+                ? null
+                : () => hold(session),
           );
           final lookup = _statusLookup;
-          // The open session is the current one; nothing to ask.
-          if (lookup == null || isCurrent) return row(open: false, key: rowKey);
+          // The open session is the current one; archived sessions are closed
+          // by spec (`session/archive`) and must never display an open marker.
+          if (lookup == null || isCurrent || session.archived) {
+            return row(open: false, key: rowKey);
+          }
           return AcpSessionStatusRequest(
             key: rowKey,
             lookup: lookup,
@@ -1198,6 +1387,74 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
             builder: (context, open) => row(open: open),
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildArchiveFilter(ThemeData theme) =>
+      SegmentedButton<AcpSessionArchiveFilter>(
+        key: const ValueKey<String>('ai-session-picker-archive-filter'),
+        segments: const [
+          ButtonSegment<AcpSessionArchiveFilter>(
+            value: AcpSessionArchiveFilter.exclude,
+            label: Text('Active'),
+          ),
+          ButtonSegment<AcpSessionArchiveFilter>(
+            value: AcpSessionArchiveFilter.include,
+            label: Text('All'),
+          ),
+          ButtonSegment<AcpSessionArchiveFilter>(
+            value: AcpSessionArchiveFilter.only,
+            label: Text('Archived'),
+          ),
+        ],
+        selected: <AcpSessionArchiveFilter>{_archiveFilter},
+        showSelectedIcon: false,
+        onSelectionChanged: (selection) => _setArchiveFilter(selection.single),
+      );
+
+  Widget _buildActionErrorNotice(
+    ThemeData theme,
+    double bottomInset,
+    String message,
+  ) {
+    final colorScheme = theme.colorScheme;
+    return DecoratedBox(
+      key: const ValueKey<String>('ai-session-picker-action-error'),
+      decoration: BoxDecoration(
+        border: Border(
+          top: BorderSide(color: colorScheme.outline.withValues(alpha: 0.4)),
+        ),
+      ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          FluttyTheme.spacingMd,
+          FluttyTheme.spacingXs,
+          FluttyTheme.spacingXs,
+          FluttyTheme.spacingXs + bottomInset,
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, color: colorScheme.error, size: 18),
+            const SizedBox(width: FluttyTheme.spacingSm),
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  message,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Dismiss error',
+              icon: const Icon(Icons.close, size: 18),
+              onPressed: () => setState(() => _actionError = null),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1365,6 +1622,9 @@ class _AiSessionRow extends StatelessWidget {
     required this.onTap,
     required this.onLongPress,
     this.isOpen = false,
+    this.showArchiveBadge = false,
+    this.archiveActionBusy = false,
+    this.onToggleArchive,
     this.longPressHint,
     super.key,
   });
@@ -1376,6 +1636,15 @@ class _AiSessionRow extends StatelessWidget {
 
   /// Whether the agent holds this session open.
   final bool isOpen;
+
+  /// Whether to show a subtle badge marking an archived session.
+  final bool showArchiveBadge;
+
+  /// Whether an archive/unarchive request for this row is in flight.
+  final bool archiveActionBusy;
+
+  /// Archives or unarchives this session without picking it.
+  final VoidCallback? onToggleArchive;
   final _TitleLineCache titleLines;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
@@ -1394,6 +1663,7 @@ class _AiSessionRow extends StatelessWidget {
       if (_aiSessionTitle(session) == null) _aiSessionShortId(session),
       if (folder != null) 'in $folder',
       if (when.isNotEmpty) when,
+      if (showArchiveBadge) 'archived',
       if (isCurrent) 'current session',
       if (isOpen && !isCurrent) kAcpSessionOpenSemantics,
     ].join(', ');
@@ -1423,8 +1693,14 @@ class _AiSessionRow extends StatelessWidget {
     final textScaler = MediaQuery.textScalerOf(context);
     // Large text leaves no room for a label beside the title.
     final trailingMarker = textScaler.scale(12) <= 16;
+    final hasArchiveAction = onToggleArchive != null || archiveActionBusy;
+    final subtitleParts = <String>[
+      if (isCurrent && !trailingMarker) 'current',
+      if (showArchiveBadge && !trailingMarker) 'archived',
+      aiSessionSubtitle(session),
+    ];
 
-    return Semantics(
+    final content = Semantics(
       container: true,
       button: true,
       enabled: onTap != null,
@@ -1440,9 +1716,13 @@ class _AiSessionRow extends StatelessWidget {
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 56),
             child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: FluttyTheme.spacingMd,
-                vertical: 10,
+              padding: EdgeInsets.fromLTRB(
+                FluttyTheme.spacingMd,
+                10,
+                hasArchiveAction
+                    ? FluttyTheme.spacingXs
+                    : FluttyTheme.spacingMd,
+                10,
               ),
               child: Row(
                 children: [
@@ -1490,9 +1770,7 @@ class _AiSessionRow extends StatelessWidget {
                           open: isOpen && !isCurrent,
                           style: metaStyle,
                           child: Text(
-                            isCurrent && !trailingMarker
-                                ? 'current · ${aiSessionSubtitle(session)}'
-                                : aiSessionSubtitle(session),
+                            subtitleParts.join(' · '),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: metaStyle,
@@ -1501,6 +1779,32 @@ class _AiSessionRow extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (showArchiveBadge && trailingMarker) ...[
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    DecoratedBox(
+                      key: ValueKey<String>(
+                        'ai-session-archived-badge-${session.sessionId}',
+                      ),
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: colorScheme.outlineVariant),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        child: Text(
+                          'Archived',
+                          style: FluttyTheme.monoStyle.copyWith(
+                            fontSize: 11,
+                            color: muted,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                   if (isCurrent && trailingMarker) ...[
                     const SizedBox(width: FluttyTheme.spacingMd),
                     Text('current', style: metaStyle),
@@ -1511,6 +1815,41 @@ class _AiSessionRow extends StatelessWidget {
           ),
         ),
       ),
+    );
+
+    if (!hasArchiveAction) return content;
+
+    return Row(
+      children: [
+        Expanded(child: content),
+        Padding(
+          padding: const EdgeInsets.only(right: FluttyTheme.spacingXs),
+          child: IconButton(
+            key: ValueKey<String>(
+              'ai-session-archive-action-${session.sessionId}',
+            ),
+            tooltip: session.archived ? 'Unarchive session' : 'Archive session',
+            color: muted,
+            style: IconButton.styleFrom(
+              minimumSize: const Size.square(44),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: archiveActionBusy ? null : onToggleArchive,
+            icon: archiveActionBusy
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+                  )
+                : Icon(
+                    session.archived
+                        ? Icons.unarchive_outlined
+                        : Icons.archive_outlined,
+                    size: 20,
+                  ),
+          ),
+        ),
+      ],
     );
   }
 }
