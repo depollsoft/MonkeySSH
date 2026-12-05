@@ -10456,8 +10456,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
-    _pendingNativeAcpCloseRecovery = null;
-    if (!preserveNavigationGeneration) {
+    final reselectingClosingSession = _matchesNativeAcpCloseRecovery(
+      key,
+      _pendingNativeAcpCloseRecovery,
+    );
+    if (!reselectingClosingSession) {
+      _pendingNativeAcpCloseRecovery = null;
+    }
+    if (!preserveNavigationGeneration && !reselectingClosingSession) {
       _nativeAcpNavigationGeneration++;
     }
     // A window still attaching in the background loads at full speed now

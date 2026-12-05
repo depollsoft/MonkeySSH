@@ -13740,6 +13740,16 @@ void registerTerminalScreenTests({required int partIndex}) {
                             : windowCloseStarted,
                         isTrue,
                       );
+                      if (individualRekeyDuringClose) {
+                        tester
+                            .widget<MuxWindowRow>(
+                              find.byKey(
+                                ValueKey(('native-session', namedClosingKey)),
+                              ),
+                            )
+                            .onTap();
+                        await tester.pump();
+                      }
                       if (navigationDuringClose) {
                         tester
                             .widget<MuxWindowRow>(
