@@ -2557,7 +2557,9 @@ class AcpTimelineBuilder {
   }) {
     final id = acpScopedToolId(child, update.toolCallId);
     if (update.toolCallId.isEmpty) return;
-    if (child == null) _clearPendingUserEcho();
+    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
+      _clearPendingUserEcho();
+    }
     final existingIndex = _toolCallIndex[id];
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
@@ -2599,7 +2601,9 @@ class AcpTimelineBuilder {
   }) {
     if (update.toolCallId.isEmpty) return;
     final id = acpScopedToolId(child, update.toolCallId);
-    if (child == null) _clearPendingUserEcho();
+    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
+      _clearPendingUserEcho();
+    }
     final existingIndex = _toolCallIndex[id];
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];

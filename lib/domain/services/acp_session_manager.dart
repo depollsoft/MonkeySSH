@@ -4739,16 +4739,20 @@ final class _V2SteerChunkEcho {
     int index = 0,
     int textOffset = 0,
     String? remoteId,
+    bool remoteIdAuthoritative = false,
     this.fromAmbiguousOther = false,
   }) : _index = index,
        _textOffset = textOffset,
-       _remoteId = _normalizeRemoteId(remoteId);
+       _remoteId = _normalizeRemoteId(remoteId),
+       _remoteIdAuthoritative =
+           remoteIdAuthoritative && _normalizeRemoteId(remoteId) != null;
 
   final List<AcpContentBlock> blocks;
   final String? localMessageId;
   int _index;
   int _textOffset;
   String? _remoteId;
+  bool _remoteIdAuthoritative;
   bool fromAmbiguousOther;
 
   static String? _normalizeRemoteId(String? remoteId) =>
@@ -4756,25 +4760,54 @@ final class _V2SteerChunkEcho {
 
   bool get complete => _index == blocks.length;
   bool get hasChunkProgress => _index > 0 || _textOffset > 0;
+  int get index => _index;
+  int get textOffset => _textOffset;
   String? get remoteId => _remoteId;
+  bool get remoteIdAuthoritative => _remoteIdAuthoritative;
 
   bool isCompatibleRemoteId(String? remoteId) {
     final normalized = _normalizeRemoteId(remoteId);
     return _remoteId == null || normalized == null || _remoteId == normalized;
   }
 
-  void bindRemoteId(String? remoteId) {
+  void bindAuthoritativeRemoteId(String? remoteId) {
     final normalized = _normalizeRemoteId(remoteId);
     if (normalized != null) {
-      _remoteId ??= normalized;
+      _remoteId = normalized;
+      _remoteIdAuthoritative = true;
     }
+  }
+
+  void restoreProgress({
+    required int index,
+    required int textOffset,
+    String? remoteId,
+    bool remoteIdAuthoritative = false,
+    bool fromAmbiguousOther = false,
+  }) {
+    final normalized = _normalizeRemoteId(remoteId);
+    _index = index;
+    _textOffset = textOffset;
+    _remoteId = normalized;
+    _remoteIdAuthoritative = remoteIdAuthoritative && normalized != null;
+    this.fromAmbiguousOther = fromAmbiguousOther;
   }
 
   void reset() {
     _index = 0;
     _textOffset = 0;
     _remoteId = null;
+    _remoteIdAuthoritative = false;
     fromAmbiguousOther = false;
+  }
+
+  void resetProgress() {
+    _index = 0;
+    _textOffset = 0;
+    fromAmbiguousOther = false;
+    if (!_remoteIdAuthoritative) {
+      _remoteId = null;
+    }
   }
 
   bool continueOnly(AcpContentBlock chunk, String? remoteId) {
@@ -4785,13 +4818,20 @@ final class _V2SteerChunkEcho {
   bool advance(AcpContentBlock chunk, String? remoteId) {
     if (complete) return false;
     final normalized = _normalizeRemoteId(remoteId);
+    if (_remoteIdAuthoritative &&
+        normalized != null &&
+        _remoteId != normalized) {
+      return false;
+    }
     if (_tryConsume(chunk, normalized)) {
       return complete;
     }
-    if (_index == 0 && _textOffset == 0 && _remoteId == null) {
+    if (_index == 0 &&
+        _textOffset == 0 &&
+        (_remoteId == null || _remoteIdAuthoritative)) {
       return false;
     }
-    reset();
+    resetProgress();
     return _tryConsume(chunk, normalized) && complete;
   }
 
@@ -4825,6 +4865,18 @@ final class _V2SteerChunkEcho {
   }
 }
 
+final class _SpeculativePriorEcho {
+  _SpeculativePriorEcho({
+    required this.localMessageId,
+    required this.remoteId,
+    required this.priorTurnActiveAtCompletion,
+  });
+
+  final String? localMessageId;
+  final String remoteId;
+  final bool priorTurnActiveAtCompletion;
+}
+
 final class _PendingV2Turn {
   _PendingV2Turn({
     required this.attachment,
@@ -4836,10 +4888,12 @@ final class _PendingV2Turn {
     Iterable<_V2SteerChunkEcho> ignoredPriorEchoes = const [],
     Iterable<String> knownPriorRemoteMessageIds = const [],
   }) : _ignoredPriorEchoes = List<_V2SteerChunkEcho>.of(ignoredPriorEchoes),
-       _knownPriorRemoteMessageIds = {
+       _authoritativePriorRemoteMessageIds = {
          for (final id in knownPriorRemoteMessageIds)
            if (id.isNotEmpty) id,
-         for (final echo in ignoredPriorEchoes) ?echo.remoteId,
+         for (final echo in ignoredPriorEchoes)
+           if (echo.remoteIdAuthoritative && echo.remoteId != null)
+             echo.remoteId!,
        };
 
   final _BridgeAttachment attachment;
@@ -4855,50 +4909,488 @@ final class _PendingV2Turn {
   bool consumedByPriorTurn = false;
   bool sawSteerEcho = false;
   final List<_V2SteerChunkEcho> _ignoredPriorEchoes;
-  final Set<String> _knownPriorRemoteMessageIds;
+  final Set<String> _authoritativePriorRemoteMessageIds;
+  final List<_SpeculativePriorEcho> _speculativeCompletedPriors =
+      <_SpeculativePriorEcho>[];
   _V2SteerChunkEcho? _steerChunkEcho;
+  String? _steerRemoteMessageId;
+  String? _steerEchoRemoteId;
+  bool _consumedBySteerEcho = false;
+  bool _steerEchoPriorTurnActive = false;
+  bool _consumedBySteerAck = false;
   _V2TurnOutcome? bufferedFastIdleOutcome;
+
+  void markConsumedBySteerAck() {
+    consumedByPriorTurn = true;
+    _consumedBySteerAck = true;
+  }
+
+  void markConsumedBySteerEcho({required bool priorTurnActive}) {
+    sent = true;
+    _steerEchoPriorTurnActive = priorTurnActive;
+    if (priorTurnActive) {
+      consumedByPriorTurn = true;
+      _consumedBySteerEcho = true;
+    }
+  }
 
   bool isKnownPriorRemoteMessageId(String? remoteId) {
     final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
-    return normalized != null &&
-        _knownPriorRemoteMessageIds.contains(normalized);
+    if (normalized == null || normalized == _steerRemoteMessageId) {
+      return false;
+    }
+    return _authoritativePriorRemoteMessageIds.contains(normalized) ||
+        _speculativeCompletedPriors.any(
+          (entry) => entry.remoteId == normalized,
+        ) ||
+        _ignoredPriorEchoes.any(
+          (prior) => prior.remoteId == normalized && prior.hasChunkProgress,
+        );
   }
 
   void bindPriorRemoteMessageId(String localMessageId, String remoteMessageId) {
     final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteMessageId);
     if (normalized == null) return;
-    _knownPriorRemoteMessageIds.add(normalized);
+    _authoritativePriorRemoteMessageIds.add(normalized);
+
+    _V2SteerChunkEcho? stolenFromSteer;
+    var steerEchoCompletedOnNormalized = false;
+    if (_steerRemoteMessageId != normalized) {
+      final activeSteer = _steerChunkEcho;
+      if (activeSteer != null &&
+          activeSteer.remoteId == normalized &&
+          !activeSteer.remoteIdAuthoritative) {
+        stolenFromSteer = activeSteer;
+        _steerChunkEcho = null;
+      }
+      if (sawSteerEcho && _steerEchoRemoteId == normalized) {
+        steerEchoCompletedOnNormalized = true;
+        sawSteerEcho = false;
+        _steerEchoRemoteId = null;
+        if (_consumedBySteerEcho && !_consumedBySteerAck) {
+          consumedByPriorTurn = false;
+          _consumedBySteerEcho = false;
+        }
+      }
+    }
+
+    // Release any other unconfirmed prior echo that speculatively bound this
+    // authoritative remote ID.
+    _V2SteerChunkEcho? stolenFromOtherPrior;
     for (final prior in _ignoredPriorEchoes) {
-      if (prior.localMessageId == localMessageId) {
-        prior.bindRemoteId(normalized);
+      if (prior.localMessageId != localMessageId &&
+          prior.remoteId == normalized &&
+          !prior.remoteIdAuthoritative) {
+        stolenFromOtherPrior ??= _V2SteerChunkEcho(
+          prior.blocks,
+          index: prior.index,
+          textOffset: prior.textOffset,
+          remoteId: normalized,
+          fromAmbiguousOther: prior.fromAmbiguousOther,
+        );
+        prior.reset();
+      }
+    }
+    final donated = stolenFromSteer ?? stolenFromOtherPrior;
+    final donatedComplete =
+        steerEchoCompletedOnNormalized || (donated?.complete ?? false);
+
+    final priorIndex = _ignoredPriorEchoes.indexWhere(
+      (prior) => prior.localMessageId == localMessageId,
+    );
+    if (priorIndex >= 0) {
+      final prior = _ignoredPriorEchoes[priorIndex];
+      final displacedRemoteId =
+          prior.remoteId != null &&
+              prior.remoteId != normalized &&
+              !prior.remoteIdAuthoritative
+          ? prior.remoteId!
+          : null;
+      final displacedIndex = prior.index;
+      final displacedTextOffset = prior.textOffset;
+      final displacedFromAmbiguousOther = prior.fromAmbiguousOther;
+
+      if (donatedComplete) {
+        _ignoredPriorEchoes.removeAt(priorIndex);
+      } else if (displacedRemoteId != null) {
+        if (donated != null && donated.hasChunkProgress) {
+          prior.restoreProgress(
+            index: donated.index,
+            textOffset: donated.textOffset,
+            remoteId: normalized,
+            remoteIdAuthoritative: true,
+          );
+        } else {
+          prior
+            ..reset()
+            ..bindAuthoritativeRemoteId(normalized);
+        }
+      } else {
+        if (!prior.hasChunkProgress &&
+            donated != null &&
+            donated.hasChunkProgress) {
+          prior.restoreProgress(
+            index: donated.index,
+            textOffset: donated.textOffset,
+            remoteId: normalized,
+            remoteIdAuthoritative: true,
+          );
+        } else {
+          prior.bindAuthoritativeRemoteId(normalized);
+        }
+      }
+
+      if (displacedRemoteId != null) {
+        _reassignDisplacedPartialEcho(
+          displacedRemoteId,
+          index: displacedIndex,
+          textOffset: displacedTextOffset,
+          fromAmbiguousOther: displacedFromAmbiguousOther,
+        );
+      }
+      return;
+    }
+
+    final completedIndex = _speculativeCompletedPriors.indexWhere(
+      (entry) => entry.localMessageId == localMessageId,
+    );
+    if (completedIndex >= 0) {
+      final entry = _speculativeCompletedPriors.removeAt(completedIndex);
+      if (entry.remoteId != normalized) {
+        if (!donatedComplete && steerContent != null) {
+          _ignoredPriorEchoes.add(
+            _V2SteerChunkEcho(
+              steerContent!,
+              localMessageId: localMessageId,
+              index: donated?.index ?? 0,
+              textOffset: donated?.textOffset ?? 0,
+              remoteId: normalized,
+              remoteIdAuthoritative: true,
+            ),
+          );
+        }
+        _reassignDisplacedCompletedEcho(
+          entry.remoteId,
+          priorTurnActiveAtCompletion: entry.priorTurnActiveAtCompletion,
+        );
+      }
+    }
+    _speculativeCompletedPriors.removeWhere(
+      (entry) => entry.remoteId == normalized,
+    );
+  }
+
+  void bindSteerRemoteMessageId(String remoteMessageId) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteMessageId);
+    if (normalized == null) return;
+    _steerRemoteMessageId = normalized;
+    _authoritativePriorRemoteMessageIds.remove(normalized);
+
+    _V2SteerChunkEcho? displacedFromSteer;
+    var displacedSteerCompleted = false;
+    final displacedSteerPriorTurnActive = _steerEchoPriorTurnActive;
+    final activeSteer = _steerChunkEcho;
+    if (activeSteer != null &&
+        activeSteer.remoteId != null &&
+        activeSteer.remoteId != normalized) {
+      displacedFromSteer = activeSteer;
+      _steerChunkEcho = null;
+    }
+    if (sawSteerEcho &&
+        _steerEchoRemoteId != null &&
+        _steerEchoRemoteId != normalized) {
+      displacedSteerCompleted = true;
+      sawSteerEcho = false;
+      final oldEchoId = _steerEchoRemoteId!;
+      displacedFromSteer ??= _V2SteerChunkEcho(
+        steerContent ?? const [],
+        index: steerContent?.length ?? 0,
+        remoteId: oldEchoId,
+      );
+      _steerEchoRemoteId = null;
+      if (_consumedBySteerEcho && !_consumedBySteerAck) {
+        consumedByPriorTurn = false;
+        _consumedBySteerEcho = false;
+      }
+    }
+
+    var absorbedDisplacedSteer = false;
+    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+      final prior = _ignoredPriorEchoes[i];
+      if (prior.remoteId != normalized || prior.remoteIdAuthoritative) continue;
+      final savedIndex = prior.index;
+      final savedTextOffset = prior.textOffset;
+      if (displacedSteerCompleted) {
+        absorbedDisplacedSteer = true;
+        final priorLocalId = prior.localMessageId;
+        _ignoredPriorEchoes.removeAt(i);
+        if (displacedFromSteer?.remoteId case final oldRemoteId?) {
+          _recordSpeculativeCompletedPrior(
+            localMessageId: priorLocalId,
+            remoteId: oldRemoteId,
+            priorTurnActive: displacedSteerPriorTurnActive,
+          );
+        }
+      } else if (displacedFromSteer != null &&
+          displacedFromSteer.hasChunkProgress) {
+        absorbedDisplacedSteer = true;
+        prior.restoreProgress(
+          index: displacedFromSteer.index,
+          textOffset: displacedFromSteer.textOffset,
+          remoteId: displacedFromSteer.remoteId,
+        );
+      } else {
+        prior.reset();
+      }
+      if (!sawSteerEcho &&
+          steerContent != null &&
+          steerContent!.isNotEmpty &&
+          (savedIndex > 0 || savedTextOffset > 0)) {
+        _steerChunkEcho = _V2SteerChunkEcho(
+          steerContent!,
+          index: savedIndex,
+          textOffset: savedTextOffset,
+          remoteId: normalized,
+          remoteIdAuthoritative: true,
+        );
+      }
+      break;
+    }
+
+    final completedIndex = _speculativeCompletedPriors.indexWhere(
+      (entry) => entry.remoteId == normalized,
+    );
+    if (completedIndex >= 0) {
+      final entry = _speculativeCompletedPriors.removeAt(completedIndex);
+      if (displacedSteerCompleted && !absorbedDisplacedSteer) {
+        absorbedDisplacedSteer = true;
+        if (displacedFromSteer?.remoteId case final oldRemoteId?) {
+          _recordSpeculativeCompletedPrior(
+            localMessageId: entry.localMessageId,
+            remoteId: oldRemoteId,
+            priorTurnActive: displacedSteerPriorTurnActive,
+          );
+        }
+      } else if (steerContent != null) {
+        final handoff = !absorbedDisplacedSteer ? displacedFromSteer : null;
+        if (handoff != null) {
+          absorbedDisplacedSteer = true;
+        }
+        _ignoredPriorEchoes.add(
+          _V2SteerChunkEcho(
+            steerContent!,
+            localMessageId: entry.localMessageId,
+            index: handoff?.index ?? 0,
+            textOffset: handoff?.textOffset ?? 0,
+            remoteId: handoff?.remoteId,
+          ),
+        );
+      }
+      if (!sawSteerEcho) {
+        sawSteerEcho = true;
+        _steerEchoRemoteId = normalized;
+        markConsumedBySteerEcho(
+          priorTurnActive: entry.priorTurnActiveAtCompletion,
+        );
+      }
+    }
+
+    if (!absorbedDisplacedSteer && displacedFromSteer != null) {
+      if (displacedSteerCompleted) {
+        if (displacedFromSteer.remoteId case final oldRemoteId?) {
+          for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+            final other = _ignoredPriorEchoes[i];
+            if (!other.hasChunkProgress &&
+                other.isCompatibleRemoteId(oldRemoteId)) {
+              _ignoredPriorEchoes.removeAt(i);
+              _recordSpeculativeCompletedPrior(
+                localMessageId: other.localMessageId,
+                remoteId: oldRemoteId,
+                priorTurnActive: displacedSteerPriorTurnActive,
+              );
+              break;
+            }
+          }
+        }
+      } else if (displacedFromSteer.hasChunkProgress) {
+        for (final other in _ignoredPriorEchoes) {
+          if (!other.hasChunkProgress &&
+              other.isCompatibleRemoteId(displacedFromSteer.remoteId)) {
+            other.restoreProgress(
+              index: displacedFromSteer.index,
+              textOffset: displacedFromSteer.textOffset,
+              remoteId: displacedFromSteer.remoteId,
+            );
+            break;
+          }
+        }
+      }
+    }
+
+    final currentSteer = _steerChunkEcho;
+    if (currentSteer != null &&
+        (currentSteer.remoteId == null ||
+            currentSteer.remoteId == normalized)) {
+      currentSteer.bindAuthoritativeRemoteId(normalized);
+    }
+  }
+
+  void _recordSpeculativeCompletedPrior({
+    required String? localMessageId,
+    required String remoteId,
+    required bool priorTurnActive,
+  }) {
+    if (_authoritativePriorRemoteMessageIds.contains(remoteId) ||
+        remoteId == _steerRemoteMessageId) {
+      return;
+    }
+    if (_speculativeCompletedPriors.any((e) => e.remoteId == remoteId)) {
+      return;
+    }
+    _speculativeCompletedPriors.add(
+      _SpeculativePriorEcho(
+        localMessageId: localMessageId,
+        remoteId: remoteId,
+        priorTurnActiveAtCompletion: priorTurnActive,
+      ),
+    );
+  }
+
+  void _reassignDisplacedPartialEcho(
+    String remoteId, {
+    required int index,
+    required int textOffset,
+    required bool fromAmbiguousOther,
+  }) {
+    if (index == 0 && textOffset == 0) return;
+    if (_authoritativePriorRemoteMessageIds.contains(remoteId)) {
+      for (final other in _ignoredPriorEchoes) {
+        if (!other.hasChunkProgress && other.isCompatibleRemoteId(remoteId)) {
+          other.restoreProgress(
+            index: index,
+            textOffset: textOffset,
+            remoteId: remoteId,
+            remoteIdAuthoritative: true,
+            fromAmbiguousOther: fromAmbiguousOther,
+          );
+          return;
+        }
+      }
+      return;
+    }
+    if (remoteId != _steerRemoteMessageId) {
+      for (final other in _ignoredPriorEchoes) {
+        if (!other.hasChunkProgress && other.isCompatibleRemoteId(remoteId)) {
+          other.restoreProgress(
+            index: index,
+            textOffset: textOffset,
+            remoteId: remoteId,
+            fromAmbiguousOther: fromAmbiguousOther,
+          );
+          return;
+        }
+      }
+    }
+    final expected = steerContent;
+    if (!sawSteerEcho &&
+        expected != null &&
+        expected.isNotEmpty &&
+        (_steerChunkEcho == null || !_steerChunkEcho!.hasChunkProgress)) {
+      _steerChunkEcho = _V2SteerChunkEcho(
+        expected,
+        index: index,
+        textOffset: textOffset,
+        remoteId: remoteId,
+        remoteIdAuthoritative: remoteId == _steerRemoteMessageId,
+      );
+    }
+  }
+
+  void _reassignDisplacedCompletedEcho(
+    String remoteId, {
+    required bool priorTurnActiveAtCompletion,
+  }) {
+    if (_authoritativePriorRemoteMessageIds.contains(remoteId)) return;
+    if (remoteId != _steerRemoteMessageId) {
+      for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+        final other = _ignoredPriorEchoes[i];
+        if (!other.hasChunkProgress && other.isCompatibleRemoteId(remoteId)) {
+          _ignoredPriorEchoes.removeAt(i);
+          _recordSpeculativeCompletedPrior(
+            localMessageId: other.localMessageId,
+            remoteId: remoteId,
+            priorTurnActive: priorTurnActiveAtCompletion,
+          );
+          return;
+        }
+      }
+    }
+    if (!sawSteerEcho) {
+      sawSteerEcho = true;
+      _steerEchoRemoteId = remoteId;
+      markConsumedBySteerEcho(priorTurnActive: priorTurnActiveAtCompletion);
+    }
+  }
+
+  bool _matchesSteerContent(List<AcpContentBlock> incoming) {
+    final expected = steerContent;
+    if (expected == null ||
+        expected.isEmpty ||
+        expected.length != incoming.length) {
+      return false;
+    }
+    const equality = DeepCollectionEquality();
+    for (var i = 0; i < incoming.length; i++) {
+      if (!equality.equals(expected[i].toJson(), incoming[i].toJson())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void observeKnownPriorUserMessage(
+    List<AcpContentBlock> incoming, {
+    required bool authoritative,
+    required bool priorTurnActive,
+    String? localMessageId,
+    String? remoteId,
+  }) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    if (authoritative && normalized != null) {
+      _authoritativePriorRemoteMessageIds.add(normalized);
+    }
+    final matchesSteer = _matchesSteerContent(incoming);
+    for (var i = _ignoredPriorEchoes.length - 1; i >= 0; i--) {
+      final prior = _ignoredPriorEchoes[i];
+      final matches =
+          (localMessageId != null && prior.localMessageId == localMessageId) ||
+          (normalized != null && prior.remoteId == normalized);
+      if (!matches) continue;
+      _ignoredPriorEchoes.removeAt(i);
+      if (normalized != null) {
+        if (authoritative || prior.remoteIdAuthoritative) {
+          _authoritativePriorRemoteMessageIds.add(normalized);
+        } else if (matchesSteer) {
+          _recordSpeculativeCompletedPrior(
+            localMessageId: prior.localMessageId ?? localMessageId,
+            remoteId: normalized,
+            priorTurnActive: priorTurnActive,
+          );
+        }
       }
     }
   }
 
-  void observeKnownPriorUserMessage({
-    String? localMessageId,
-    String? remoteId,
-  }) {
-    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
-    if (normalized != null) {
-      _knownPriorRemoteMessageIds.add(normalized);
-    }
-    _ignoredPriorEchoes.removeWhere(
-      (prior) =>
-          (localMessageId != null && prior.localMessageId == localMessageId) ||
-          (normalized != null && prior.remoteId == normalized),
-    );
-  }
-
   void observeKnownPriorChunkEcho(
     AcpContentBlock chunk, {
+    required bool authoritative,
+    required bool priorTurnActive,
     String? localMessageId,
     String? remoteId,
   }) {
     final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
-    if (normalized != null) {
-      _knownPriorRemoteMessageIds.add(normalized);
+    if (authoritative && normalized != null) {
+      _authoritativePriorRemoteMessageIds.add(normalized);
     }
     for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
       final prior = _ignoredPriorEchoes[i];
@@ -4910,6 +5402,18 @@ final class _PendingV2Turn {
       if (prior.continueOnly(chunk, normalized)) {
         if (prior.complete) {
           _ignoredPriorEchoes.removeAt(i);
+          final effectiveRemoteId = prior.remoteId ?? normalized;
+          if (effectiveRemoteId != null) {
+            if (authoritative || prior.remoteIdAuthoritative) {
+              _authoritativePriorRemoteMessageIds.add(effectiveRemoteId);
+            } else {
+              _recordSpeculativeCompletedPrior(
+                localMessageId: prior.localMessageId ?? localMessageId,
+                remoteId: effectiveRemoteId,
+                priorTurnActive: priorTurnActive,
+              );
+            }
+          }
         }
         return;
       }
@@ -4924,6 +5428,7 @@ final class _PendingV2Turn {
 
   bool observeUserMessageEcho(
     List<AcpContentBlock> incoming, {
+    required bool priorTurnActive,
     String? remoteId,
   }) {
     final expected = steerContent;
@@ -4940,20 +5445,40 @@ final class _PendingV2Turn {
       }
     }
     final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
-    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
-      final prior = _ignoredPriorEchoes[i];
-      if (!prior.isCompatibleRemoteId(normalized)) continue;
-      _ignoredPriorEchoes.removeAt(i);
-      if (normalized != null) {
-        _knownPriorRemoteMessageIds.add(normalized);
+    if (normalized == null || normalized != _steerRemoteMessageId) {
+      for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+        final prior = _ignoredPriorEchoes[i];
+        if (!prior.isCompatibleRemoteId(normalized)) continue;
+        _ignoredPriorEchoes.removeAt(i);
+        if (normalized != null) {
+          if (prior.remoteIdAuthoritative) {
+            _authoritativePriorRemoteMessageIds.add(normalized);
+          } else {
+            _recordSpeculativeCompletedPrior(
+              localMessageId: prior.localMessageId,
+              remoteId: normalized,
+              priorTurnActive: priorTurnActive,
+            );
+          }
+        }
+        return false;
       }
+    }
+    if (_steerRemoteMessageId != null &&
+        normalized != null &&
+        normalized != _steerRemoteMessageId) {
       return false;
     }
     sawSteerEcho = true;
+    _steerEchoRemoteId = normalized;
     return true;
   }
 
-  bool observeUserMessageChunkEcho(AcpContentBlock chunk, String? remoteId) {
+  bool observeUserMessageChunkEcho(
+    AcpContentBlock chunk,
+    String? remoteId, {
+    required bool priorTurnActive,
+  }) {
     final expected = steerContent;
     if (sawSteerEcho || expected == null || expected.isEmpty) return false;
     final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
@@ -4965,53 +5490,71 @@ final class _PendingV2Turn {
         activeSteer.continueOnly(chunk, normalized)) {
       if (activeSteer.complete) {
         sawSteerEcho = true;
+        _steerEchoRemoteId = activeSteer.remoteId ?? normalized;
         return true;
       }
       return false;
     }
 
-    var matchedPriorIndex = -1;
-    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
-      final prior = _ignoredPriorEchoes[i];
-      if (prior.hasChunkProgress && prior.continueOnly(chunk, normalized)) {
-        matchedPriorIndex = i;
-        break;
-      }
-    }
-    if (matchedPriorIndex < 0) {
-      if (normalized == null) {
-        for (var i = _ignoredPriorEchoes.length - 1; i >= 0; i--) {
-          final prior = _ignoredPriorEchoes[i];
-          if (!prior.hasChunkProgress || prior.remoteId != null) continue;
-          if (prior.fromAmbiguousOther) {
-            prior.reset();
-          } else {
-            _ignoredPriorEchoes.removeAt(i);
-          }
-        }
-      }
+    if (normalized == null || normalized != _steerRemoteMessageId) {
+      var matchedPriorIndex = -1;
       for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
         final prior = _ignoredPriorEchoes[i];
-        if (!prior.hasChunkProgress && prior.continueOnly(chunk, normalized)) {
+        if (prior.hasChunkProgress && prior.continueOnly(chunk, normalized)) {
           matchedPriorIndex = i;
           break;
         }
       }
-    }
-    if (matchedPriorIndex >= 0) {
-      final prior = _ignoredPriorEchoes[matchedPriorIndex];
-      if (normalized != null) {
-        _knownPriorRemoteMessageIds.add(normalized);
+      if (matchedPriorIndex < 0) {
+        if (normalized == null) {
+          for (var i = _ignoredPriorEchoes.length - 1; i >= 0; i--) {
+            final prior = _ignoredPriorEchoes[i];
+            if (!prior.hasChunkProgress || prior.remoteId != null) continue;
+            if (prior.fromAmbiguousOther) {
+              prior.reset();
+            } else {
+              _ignoredPriorEchoes.removeAt(i);
+            }
+          }
+        }
+        for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+          final prior = _ignoredPriorEchoes[i];
+          if (!prior.hasChunkProgress &&
+              prior.continueOnly(chunk, normalized)) {
+            matchedPriorIndex = i;
+            break;
+          }
+        }
       }
-      if (prior.complete) {
-        _ignoredPriorEchoes.removeAt(matchedPriorIndex);
+      if (matchedPriorIndex >= 0) {
+        final prior = _ignoredPriorEchoes[matchedPriorIndex];
+        if (prior.complete) {
+          _ignoredPriorEchoes.removeAt(matchedPriorIndex);
+          final effectiveRemoteId = prior.remoteId ?? normalized;
+          if (effectiveRemoteId != null) {
+            if (prior.remoteIdAuthoritative) {
+              _authoritativePriorRemoteMessageIds.add(effectiveRemoteId);
+            } else {
+              _recordSpeculativeCompletedPrior(
+                localMessageId: prior.localMessageId,
+                remoteId: effectiveRemoteId,
+                priorTurnActive: priorTurnActive,
+              );
+            }
+          }
+        }
+        return false;
       }
-      return false;
     }
 
-    final matcher = _steerChunkEcho ??= _V2SteerChunkEcho(expected);
+    final matcher = _steerChunkEcho ??= _V2SteerChunkEcho(
+      expected,
+      remoteId: _steerRemoteMessageId,
+      remoteIdAuthoritative: _steerRemoteMessageId != null,
+    );
     if (matcher.advance(chunk, normalized)) {
       sawSteerEcho = true;
+      _steerEchoRemoteId = matcher.remoteId ?? normalized;
       return true;
     }
     return false;
@@ -5020,7 +5563,9 @@ final class _PendingV2Turn {
   void clearPriorTurnPendingEcho() {
     final priorId = priorLocalMessageId;
     if (priorId == null) return;
-    _ignoredPriorEchoes.removeWhere((prior) => prior.localMessageId == priorId);
+    _ignoredPriorEchoes.removeWhere(
+      (prior) => prior.localMessageId == priorId && !prior.hasChunkProgress,
+    );
   }
 
   void settle(_V2TurnOutcome outcome) {
@@ -7259,16 +7804,25 @@ class _SessionController {
     switch (update) {
       case AcpMessageUpdate(kind: 'user_message'):
         if (acpMetaIsSubagentTurn(update.meta) || !update.hasContent) return;
+        final priorTurnActive = _isPriorTurnActiveForSteer(pendingSteer);
         final messageId = update.messageId;
         if (messageId.isNotEmpty) {
+          final authoritativeMapped =
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'];
           final mapped =
-              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'] ??
+              authoritativeMapped ??
               _timelineBuilder.localUserMessageIdForEchoedRemoteId(messageId);
-          if ((mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
-              pendingSteer.isKnownPriorRemoteMessageId(messageId)) {
+          final isKnownPrior =
+              (mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
+              (mapped != pendingSteer.steerLocalMessageId &&
+                  pendingSteer.isKnownPriorRemoteMessageId(messageId));
+          if (isKnownPrior) {
             pendingSteer.observeKnownPriorUserMessage(
+              update.content,
               localMessageId: mapped,
               remoteId: messageId,
+              authoritative: authoritativeMapped != null,
+              priorTurnActive: priorTurnActive,
             );
             return;
           }
@@ -7276,25 +7830,33 @@ class _SessionController {
         if (pendingSteer.observeUserMessageEcho(
           update.content,
           remoteId: messageId,
+          priorTurnActive: priorTurnActive,
         )) {
-          pendingSteer.sent = true;
-          if (_isPriorTurnActiveForSteer(pendingSteer)) {
-            pendingSteer.consumedByPriorTurn = true;
-          }
+          pendingSteer.markConsumedBySteerEcho(
+            priorTurnActive: priorTurnActive,
+          );
         }
       case AcpContentChunkUpdate(kind: 'user_message_chunk'):
         if (acpMetaIsSubagentTurn(update.meta)) return;
+        final priorTurnActive = _isPriorTurnActiveForSteer(pendingSteer);
         final messageId = update.messageId;
         if (messageId != null && messageId.isNotEmpty) {
+          final authoritativeMapped =
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'];
           final mapped =
-              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'] ??
+              authoritativeMapped ??
               _timelineBuilder.localUserMessageIdForEchoedRemoteId(messageId);
-          if ((mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
-              pendingSteer.isKnownPriorRemoteMessageId(messageId)) {
+          final isKnownPrior =
+              (mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
+              (mapped != pendingSteer.steerLocalMessageId &&
+                  pendingSteer.isKnownPriorRemoteMessageId(messageId));
+          if (isKnownPrior) {
             pendingSteer.observeKnownPriorChunkEcho(
               update.content,
               localMessageId: mapped,
               remoteId: messageId,
+              authoritative: authoritativeMapped != null,
+              priorTurnActive: priorTurnActive,
             );
             return;
           }
@@ -7302,19 +7864,19 @@ class _SessionController {
         if (pendingSteer.observeUserMessageChunkEcho(
           update.content,
           messageId,
+          priorTurnActive: priorTurnActive,
         )) {
-          pendingSteer.sent = true;
-          if (_isPriorTurnActiveForSteer(pendingSteer)) {
-            pendingSteer.consumedByPriorTurn = true;
-          }
+          pendingSteer.markConsumedBySteerEcho(
+            priorTurnActive: priorTurnActive,
+          );
         }
       case AcpMessageUpdate():
       case AcpContentChunkUpdate():
+      case AcpToolCallUpdate():
+      case AcpToolCallContentChunkUpdate():
         if (!acpMetaIsSubagentTurn(update.meta)) {
           pendingSteer.clearPriorTurnPendingEcho();
         }
-      case AcpToolCallUpdate():
-        pendingSteer.clearPriorTurnPendingEcho();
       default:
         break;
     }
@@ -7333,10 +7895,19 @@ class _SessionController {
         !pendingSteer.completer.isCompleted &&
         !pendingSteer.consumedByPriorTurn &&
         identical(pendingSteer.attachment, attachment);
+    final priorTurnSupersededBySteer =
+        matchesPending &&
+        pending.bufferedFastIdleOutcome != null &&
+        pendingSteer != null &&
+        !pendingSteer.consumedByPriorTurn &&
+        identical(pendingSteer.attachment, attachment) &&
+        identical(pendingSteer.priorV2Turn, pending) &&
+        (pendingSteer.inserted || pendingSteer.sent);
 
     if (update.state == AcpSessionExecutionState.running ||
         update.state == AcpSessionExecutionState.requiresAction) {
       if (matchesPending &&
+          !priorTurnSupersededBySteer &&
           !pending.inserted &&
           pending.sent &&
           (!pending.wasForegroundActiveAtDispatch ||
@@ -7345,7 +7916,7 @@ class _SessionController {
         // not the completion of this prompt.
         pending.bufferedFastIdleOutcome = null;
       }
-      if (!matchesPending &&
+      if ((!matchesPending || priorTurnSupersededBySteer) &&
           matchesSteer &&
           !pendingSteer.inserted &&
           pendingSteer.sent &&
@@ -7376,7 +7947,7 @@ class _SessionController {
                 extensions: update.extensions,
               ),
             );
-      if (matchesPending) {
+      if (matchesPending && !priorTurnSupersededBySteer) {
         if (pending.inserted) {
           _pendingV2Turn = null;
           pending.settle(outcome);
@@ -7678,9 +8249,15 @@ class _SessionController {
     if (remoteMessageId == localMessageId) return;
     if (sessionId == _key.acpSessionId) {
       final pendingSteer = _pendingV2SteerTurn;
-      if (pendingSteer != null &&
-          localMessageId != pendingSteer.steerLocalMessageId) {
-        pendingSteer.bindPriorRemoteMessageId(localMessageId, remoteMessageId);
+      if (pendingSteer != null) {
+        if (localMessageId == pendingSteer.steerLocalMessageId) {
+          pendingSteer.bindSteerRemoteMessageId(remoteMessageId);
+        } else {
+          pendingSteer.bindPriorRemoteMessageId(
+            localMessageId,
+            remoteMessageId,
+          );
+        }
       }
     }
     final correlationKey = '$sessionId\u0000$remoteMessageId';
@@ -8594,19 +9171,23 @@ class _SessionController {
       for (final pending in _timelineBuilder.pendingPromptEchoesMatching(
         queued.content,
       ))
-        _V2SteerChunkEcho(
-          queued.content,
-          localMessageId: pending.localMessageId,
-          index: pending.index,
-          textOffset: pending.textOffset,
-          remoteId:
+        () {
+          final preExistingRemoteId =
               (pending.remoteMessageId != null &&
                   pending.remoteMessageId!.isNotEmpty &&
                   pending.remoteMessageId != pending.localMessageId)
               ? pending.remoteMessageId
-              : _remoteIdForLocalUserPrompt(pending.localMessageId),
-          fromAmbiguousOther: pending.fromAmbiguousOther,
-        ),
+              : _remoteIdForLocalUserPrompt(pending.localMessageId);
+          return _V2SteerChunkEcho(
+            queued.content,
+            localMessageId: pending.localMessageId,
+            index: pending.index,
+            textOffset: pending.textOffset,
+            remoteId: preExistingRemoteId,
+            remoteIdAuthoritative: preExistingRemoteId != null,
+            fromAmbiguousOther: pending.fromAmbiguousOther,
+          );
+        }(),
     ];
     final knownPriorRemoteMessageIds = <String>[
       if (active != null) ?_remoteIdForLocalUserPrompt(active.localMessageId),
@@ -8649,11 +9230,12 @@ class _SessionController {
                 messageId,
                 remoteId,
               );
+              steerTurn.bindSteerRemoteMessageId(remoteId);
             }
           }
           if (!result.isAsyncAck || steerTurn.consumedByPriorTurn) return;
           if (_isPriorTurnActiveForSteer(steerTurn)) {
-            steerTurn.consumedByPriorTurn = true;
+            steerTurn.markConsumedBySteerAck();
           } else {
             steerTurn.inserted = true;
             if (steerTurn.bufferedFastIdleOutcome case final fastOutcome?) {
@@ -8693,10 +9275,13 @@ class _SessionController {
       if ((adoptedTurn != null || adoptedSyncResult != null) &&
           _promptActive &&
           activeV2Turn != null &&
-          activeV2Turn.completer.isCompleted) {
-        // Turn 1 settled its v2 completer, but _drainPromptQueue's continuation
-        // microtask has not exited yet. Wait for it while steeringMessageId is
-        // still held so it cannot start another prompt before we adopt Turn 2.
+          (activeV2Turn.completer.isCompleted ||
+              activeV2Turn.bufferedFastIdleOutcome != null)) {
+        // Turn 1 already finished (either settled its v2 completer or buffered
+        // its fast idle awaiting Turn 1's own acknowledgement). Wait for
+        // _drainPromptQueue to exit while steeringMessageId and
+        // _pendingV2SteerTurn stay held so no queued prompt can preempt Turn 2
+        // and Turn 2 stays tracked through handoff.
         await _promptDrainDone?.future;
       }
       return outcome;
