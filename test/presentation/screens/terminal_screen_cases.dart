@@ -23082,6 +23082,53 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
       );
 
+      testWidgets(
+        'invalidates cached path snapshots when a soft-wrapped continuation row is edited in place',
+        (tester) async {
+          final sftp = _MockSftpClient();
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((_) async => SftpFileAttrs());
+
+          await pumpScreen(tester);
+          final terminal = session.terminal!;
+          final width = terminal.buffer.viewWidth;
+          // Row 0 ends with an anchored path; rows 1..2 form a soft-wrapped
+          // line (row 2 has isWrapped == true) that starts blank after `│`.
+          terminal
+            ..write('\x1b[2J')
+            ..write('\x1b[1;1HOpen /Users/me/lib')
+            ..write('\x1b[2;1H\u2502${' ' * width}');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          expect(terminal.buffer.lines[1].isWrapped, isFalse);
+          expect(terminal.buffer.lines[2].isWrapped, isTrue);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 0)),
+            'monkeyssh-sftp-path:/Users/me/lib',
+          );
+
+          // Edit only row 2 (leaving row 1's revision and isWrapped untouched)
+          // so rows 1..2 now continue row 0's path.
+          final row1RevisionBefore = terminal.buffer.lines[1].revision;
+          terminal.write('\x1b[3;1H/main.dart');
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          expect(terminal.buffer.lines[1].revision, row1RevisionBefore);
+          expect(terminal.buffer.lines[2].isWrapped, isTrue);
+          expect(
+            view.resolveLinkTap!(const CellOffset(6, 0)),
+            'monkeyssh-sftp-path:/Users/me/lib/main.dart',
+          );
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       for (final (link, remotePath) in <(String, String?)>[
         (
           '.github/workflows/deploy-pr-preview.yml#L223',

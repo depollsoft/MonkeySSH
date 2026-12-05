@@ -2520,22 +2520,39 @@ bool _isSingleTokenTerminalContinuationFragment(String lineText) {
 /// Resolves the contiguous row range of the wrapped file-path or URL group
 /// containing [row], preserving accumulated logical-line context across
 /// multi-row hard wraps.
-({int startRow, int endRow, int signatureStartRow})
+({int startRow, int endRow, int signatureStartRow, int signatureEndRow})
 resolveTerminalPathSnapshotRowRange({
   required int lineCount,
   required int row,
   required bool Function(int lineIndex) isWrappedAt,
   required String Function(int lineIndex) lineTextAt,
 }) {
+  var signatureStartRow = row;
+  var signatureEndRow = row;
+  void recordInspectedRow(int lineIndex) {
+    if (lineIndex < signatureStartRow) {
+      signatureStartRow = lineIndex;
+    }
+    if (lineIndex > signatureEndRow) {
+      signatureEndRow = lineIndex;
+    }
+  }
+
   final softLines = <int, ({int start, int end, String text})>{};
   ({int start, int end, String text}) softLineAt(int lineIndex) {
     var start = lineIndex;
+    recordInspectedRow(start);
     while (start > 0 && isWrappedAt(start)) {
       start--;
+      recordInspectedRow(start);
     }
     return softLines.putIfAbsent(start, () {
       var end = lineIndex;
-      while (end + 1 < lineCount && isWrappedAt(end + 1)) {
+      while (end + 1 < lineCount) {
+        recordInspectedRow(end + 1);
+        if (!isWrappedAt(end + 1)) {
+          break;
+        }
         end++;
       }
       if (start == end) {
@@ -2555,7 +2572,6 @@ resolveTerminalPathSnapshotRowRange({
   // fragments first lets a single top-to-bottom pass locate the anchored group
   // in linear time without quadratic chain re-checks.
   final backwardLines = <({int start, int end, String text})>[currentLine];
-  var signatureStartRow = currentLine.start > 0 ? currentLine.start - 1 : 0;
   var hitBackwardCap = false;
 
   while (backwardLines.last.start > 0) {
@@ -2569,9 +2585,6 @@ resolveTerminalPathSnapshotRowRange({
     }
 
     final previous = softLineAt(cursor.start - 1);
-    if (previous.start < signatureStartRow) {
-      signatureStartRow = previous.start;
-    }
     if (isTerminalPathContinuationAcrossLines(
           previousLineText: previous.text,
           nextLineText: cursor.text,
@@ -2604,9 +2617,6 @@ resolveTerminalPathSnapshotRowRange({
 
   if (hitBackwardCap && groupStartIndex == 0 && window[0].start > 0) {
     final beforeWindow = softLineAt(window[0].start - 1);
-    if (beforeWindow.start < signatureStartRow) {
-      signatureStartRow = beforeWindow.start;
-    }
     if (isTerminalPathContinuationAcrossLines(
       previousLineText: beforeWindow.text,
       nextLineText: window[0].text,
@@ -2618,14 +2628,12 @@ resolveTerminalPathSnapshotRowRange({
         startRow: currentLine.start,
         endRow: currentLine.end,
         signatureStartRow: signatureStartRow,
+        signatureEndRow: signatureEndRow,
       );
     }
   }
 
   final startRow = window[groupStartIndex].start;
-  if (startRow > 0 && startRow - 1 < signatureStartRow) {
-    signatureStartRow = startRow - 1;
-  }
 
   var groupLineCount = window.length - groupStartIndex;
   var endRow = currentLine.end;
@@ -2650,6 +2658,7 @@ resolveTerminalPathSnapshotRowRange({
     startRow: startRow,
     endRow: endRow,
     signatureStartRow: signatureStartRow,
+    signatureEndRow: signatureEndRow,
   );
 }
 

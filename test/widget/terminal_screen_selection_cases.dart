@@ -2797,6 +2797,42 @@ void registerTerminalScreenSelectionTests() {
           expect(reads, lessThanOrEqualTo(130));
         },
       );
+
+      test('records signatureStartRow and signatureEndRow across every inspected wrapped row', () {
+        const lines = [
+          'Open /Users/me/lib',
+          '│                   ',
+          '   ',
+          'footer',
+        ];
+        const wrapped = [false, false, true, false];
+        final range = resolveTerminalPathSnapshotRowRange(
+          lineCount: lines.length,
+          row: 0,
+          isWrappedAt: (i) => wrapped[i],
+          lineTextAt: (i) => lines[i],
+        );
+        expect(range.startRow, 0);
+        expect(range.endRow, 0);
+        expect(range.signatureStartRow, 0);
+        // Forward probe read soft-wrapped rows 1..2 and checked row 3's
+        // isWrapped boundary.
+        expect(range.signatureEndRow, 3);
+
+        const backwardLines = ['hello ', 'world', '/main.dart'];
+        const backwardWrapped = [false, true, false];
+        final backwardRange = resolveTerminalPathSnapshotRowRange(
+          lineCount: backwardLines.length,
+          row: 2,
+          isWrappedAt: (i) => backwardWrapped[i],
+          lineTextAt: (i) => backwardLines[i],
+        );
+        expect(backwardRange.startRow, 2);
+        expect(backwardRange.endRow, 2);
+        // Backward probe read soft-wrapped rows 0..1.
+        expect(backwardRange.signatureStartRow, 0);
+        expect(backwardRange.signatureEndRow, 2);
+      });
     });
 
     group('terminalRowMayContainPath', () {

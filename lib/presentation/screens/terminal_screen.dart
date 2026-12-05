@@ -1165,6 +1165,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       int startRow,
       int endRow,
       int signatureStartRow,
+      int signatureEndRow,
       int rowSignature,
       _TerminalPathTapSnapshot? snapshot,
     })
