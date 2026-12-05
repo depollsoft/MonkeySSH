@@ -1535,21 +1535,65 @@ class AcpTimelineBuilder {
 
   /// Places a waiting prompt after the output received before its delivery.
   AcpTimeline markLocalUserPromptSent(String messageId) {
-    final queued = _queuedPrompts.remove(messageId);
-    if (queued != null) {
-      final sent = AcpMessageEntry(
-        role: queued.role,
-        order: _nextOrder++,
-        messageId: messageId,
-        droppedSize: queued.droppedSize,
-        startedAt: queued.startedAt,
-        content: queued.content,
-      );
-      _entries.add(sent);
-      _totalBytes += approximateTimelineEntryBytes(sent);
-      _openMessages.remove(null);
+    if (_promoteQueuedPromptIfPresent(messageId)) {
       _enforceLimits();
     }
+    return snapshot();
+  }
+
+  bool _promoteQueuedPromptIfPresent(String messageId) {
+    final queued = _queuedPrompts.remove(messageId);
+    if (queued == null) return false;
+    final sent = AcpMessageEntry(
+      role: queued.role,
+      order: _nextOrder++,
+      messageId: messageId,
+      droppedSize: queued.droppedSize,
+      startedAt: queued.startedAt,
+      content: queued.content,
+    );
+    _entries.add(sent);
+    _totalBytes += approximateTimelineEntryBytes(sent);
+    _openMessages.remove(null);
+    return true;
+  }
+
+  /// Restores a local prompt back into the waiting queue if a live echo
+  /// promoted it into the timeline before steering was declined.
+  ///
+  /// Returns `null` when [messageId] is still queued or not in the timeline.
+  AcpTimeline? restoreQueuedUserPrompt(
+    String messageId, {
+    required List<String> queueOrder,
+  }) {
+    if (_queuedPrompts.containsKey(messageId)) return null;
+    final index = _entries.indexWhere(
+      (entry) =>
+          entry is AcpMessageEntry &&
+          entry.role == AcpMessageRole.user &&
+          entry.messageId == messageId,
+    );
+    if (index < 0) return null;
+    final entry = _entries.removeAt(index) as AcpMessageEntry;
+    _totalBytes -= approximateTimelineEntryBytes(entry);
+    _rebuildIndexes();
+    final restored = AcpMessageEntry(
+      role: entry.role,
+      order: -1,
+      messageId: messageId,
+      queued: true,
+      droppedSize: entry.droppedSize,
+      startedAt: entry.startedAt,
+      content: entry.content,
+    );
+    final existing = Map<String, AcpMessageEntry>.of(_queuedPrompts)
+      ..[messageId] = restored;
+    _queuedPrompts.clear();
+    for (final id in queueOrder) {
+      final item = existing.remove(id);
+      if (item != null) _queuedPrompts[id] = item;
+    }
+    _queuedPrompts.addAll(existing);
     return snapshot();
   }
 
@@ -2246,6 +2290,7 @@ class AcpTimelineBuilder {
       if (key == _pendingLocalUserMessageId) {
         _clearPendingUserEcho();
       }
+      _promoteQueuedPromptIfPresent(key);
       return true;
     }
     return false;

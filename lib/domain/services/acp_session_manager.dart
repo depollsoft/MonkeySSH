@@ -8131,6 +8131,13 @@ class _SessionController {
           (expectedTurnToken == null ||
               _state.activeTurnToken == expectedTurnToken)) {
         _timelineBuilder.forgetSteerEcho(messageId);
+        final restored = _timelineBuilder.restoreQueuedUserPrompt(
+          messageId,
+          queueOrder: [for (final item in _promptQueue) item.localMessageId],
+        );
+        if (restored != null) {
+          _update((s) => s.copyWith(timeline: restored));
+        }
         handedOffToInterrupt = true;
         return await _interruptAndSteerQueuedPrompt(
           queued,
@@ -8166,6 +8173,13 @@ class _SessionController {
               );
             }
             timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+          } else {
+            timeline = _timelineBuilder.restoreQueuedUserPrompt(
+              messageId,
+              queueOrder: [
+                for (final item in _promptQueue) item.localMessageId,
+              ],
+            );
           }
         }
         if (!_disposed) {
@@ -8298,6 +8312,11 @@ class _SessionController {
             );
           }
           timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+        } else {
+          timeline = _timelineBuilder.restoreQueuedUserPrompt(
+            messageId,
+            queueOrder: [for (final item in _promptQueue) item.localMessageId],
+          );
         }
       }
       if (_disposed) {

@@ -4280,13 +4280,22 @@ void registerDomainServicesAcpSessionManagerTests() {
         ]);
         expect(server.promptParams[1]['idempotencyKey'], isA<String>());
 
-        // Server echoes the steered prompt as a v2 user_message and acks it.
+        // Server echoes the steered prompt as a v2 user_message, streams its
+        // reply, and THEN acknowledges insertion. The steered prompt must land
+        // above its reply at the live echo's position, without duplicating.
         server
           ..pushUpdate(key.acpSessionId, {
             'sessionUpdate': 'user_message',
             'messageId': 'srv-2',
             'content': [
               {'type': 'text', 'text': 'change course'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message',
+            'messageId': 'srv-a2',
+            'content': [
+              {'type': 'text', 'text': 'pivoting now'},
             ],
           })
           ..ackNextV2Prompt(messageId: 'srv-2');
@@ -4298,10 +4307,16 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(
           timeline.entries
               .whereType<AcpMessageEntry>()
-              .where((entry) => entry.role == AcpMessageRole.user)
-              .map((entry) => (entry.content.single as AcpTextContent).text)
+              .map(
+                (entry) =>
+                    (entry.role, (entry.content.single as AcpTextContent).text),
+              )
               .toList(),
-          ['active', 'change course'],
+          [
+            (AcpMessageRole.user, 'active'),
+            (AcpMessageRole.user, 'change course'),
+            (AcpMessageRole.agent, 'pivoting now'),
+          ],
         );
 
         server.pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');

@@ -2019,11 +2019,12 @@ void registerDomainModelsAcpTimelineTests() {
         ]);
 
         // Concurrent v2 steer registers an echo expectation while Turn 1's
-        // pending echo may still be open; the v2 user_message upsert for the
-        // steered prompt is deduplicated without adding a duplicate entry.
+        // pending echo may still be open. When a live user_message echo
+        // arrives before the acknowledgement, the queued prompt moves into the
+        // timeline at the echo's position (above any subsequent reply) and a
+        // later markLocalUserPromptSent is a no-op.
         builder
           ..expectSteerEcho(u3, const [AcpTextContent('third')])
-          ..markLocalUserPromptSent(u3)
           ..apply(
             AcpSessionUpdate.fromJson({
               'sessionUpdate': 'user_message',
@@ -2032,15 +2033,49 @@ void registerDomainModelsAcpTimelineTests() {
                 {'type': 'text', 'text': 'third'},
               ],
             }),
-          );
-        final userTexts = builder
-            .snapshot()
-            .entries
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message',
+              'messageId': 'srv-a3',
+              'content': [
+                {'type': 'text', 'text': 'reply to third'},
+              ],
+            }),
+          )
+          ..markLocalUserPromptSent(u3);
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts.map((entry) => entry.messageId), [u2]);
+        final messages = snapshot.entries
             .whereType<AcpMessageEntry>()
-            .where((entry) => entry.role == AcpMessageRole.user)
-            .map((entry) => (entry.content.single as AcpTextContent).text)
+            .map(
+              (entry) =>
+                  (entry.role, (entry.content.single as AcpTextContent).text),
+            )
             .toList();
-        expect(userTexts, ['first', 'third']);
+        expect(messages, [
+          (AcpMessageRole.user, 'first'),
+          (AcpMessageRole.user, 'third'),
+          (AcpMessageRole.agent, 'reply to third'),
+        ]);
+
+        // Restoring a promoted prompt puts it back in queue order cleanly.
+        final restored = builder.restoreQueuedUserPrompt(
+          u3,
+          queueOrder: [u3, u2],
+        );
+        expect(restored, isNotNull);
+        expect(restored!.queuedPrompts.map((entry) => entry.messageId), [
+          u3,
+          u2,
+        ]);
+        expect(
+          restored.entries
+              .whereType<AcpMessageEntry>()
+              .where((entry) => entry.role == AcpMessageRole.user)
+              .map((entry) => (entry.content.single as AcpTextContent).text),
+          ['first'],
+        );
       });
     });
   });
