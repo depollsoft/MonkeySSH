@@ -46,6 +46,7 @@ class AgentManagementViewModel extends ChangeNotifier {
       <String, TerminalTranscript>{};
   bool refreshing = false;
   bool checkingUsage = false;
+  final Set<String> checkingUsageIds = <String>{};
   int usageGeneration = 0;
   Map<String, AgentUsage> usage = {};
   Timer? _usageClock;
@@ -57,6 +58,10 @@ class AgentManagementViewModel extends ChangeNotifier {
   int totalUpdates = 0;
 
   bool get busy => updatingAll || runningActions.isNotEmpty;
+
+  bool isCheckingUsage(String id) =>
+      checkingUsage &&
+      (checkingUsageIds.isEmpty || checkingUsageIds.contains(id));
 
   void initialize() {
     // Open on the last probe of this connection when there is one, so the
@@ -92,31 +97,58 @@ class AgentManagementViewModel extends ChangeNotifier {
 
   Future<void> _refreshUsage({bool force = false}) async {
     final generation = ++usageGeneration;
-    _change(() => checkingUsage = true);
+    final cliRuntimes = runtimes
+        .where((runtime) => runtime.definition.kind == AgentRuntimeKind.cli)
+        .toList();
+    _change(() {
+      checkingUsage = true;
+      checkingUsageIds
+        ..clear()
+        ..addAll([
+          for (final runtime in cliRuntimes)
+            if (runtime.status == AgentRuntimeStatus.installed ||
+                runtime.status == AgentRuntimeStatus.updateAvailable)
+              runtime.definition.id,
+        ]);
+    });
     try {
       final usage = await service().readUsage(
         session(),
-        runtimes
-            .where((runtime) => runtime.definition.kind == AgentRuntimeKind.cli)
-            .toList(),
+        cliRuntimes,
         forceRefresh: force,
+        onUpdate: (partial) {
+          if (!mounted || generation != usageGeneration || partial.isEmpty) {
+            return;
+          }
+          _change(() {
+            this.usage = {...this.usage, ...partial};
+            checkingUsageIds.removeAll(partial.keys);
+          });
+        },
       );
       if (!mounted || generation != usageGeneration) return;
-      _change(() => this.usage = usage);
+      _change(() {
+        this.usage = usage;
+        checkingUsageIds.clear();
+      });
     } on Object {
       if (!mounted || generation != usageGeneration) return;
-      _change(
-        () => usage = {
+      _change(() {
+        usage = {
           for (final runtime in runtimes)
             if (runtime.definition.kind == AgentRuntimeKind.cli)
               runtime.definition.id: const AgentUsage(
                 status: AgentUsageStatus.unavailable,
               ),
-        },
-      );
+        };
+        checkingUsageIds.clear();
+      });
     } finally {
       if (mounted && generation == usageGeneration) {
-        _change(() => checkingUsage = false);
+        _change(() {
+          checkingUsage = false;
+          checkingUsageIds.clear();
+        });
       }
     }
   }
@@ -131,6 +163,9 @@ class AgentManagementViewModel extends ChangeNotifier {
     if (!await canManageAgents() || !mounted) return;
     if (refreshing || (busy && !afterAction)) return;
     final forceUsage = !afterAction && !automatic;
+    if (forceUsage) {
+      service().invalidateResolvedPath(session());
+    }
     _change(() {
       refreshing = true;
       refreshError = null;
@@ -226,9 +261,13 @@ class AgentManagementViewModel extends ChangeNotifier {
       }
     });
     final failures = <String>[];
+    var allVerified = true;
     try {
       for (final runtime in updates) {
-        if (!await canManageAgents()) break;
+        if (!await canManageAgents()) {
+          allVerified = false;
+          break;
+        }
         final result = await _executeAction(
           runtime,
           actionService: actionService,
@@ -236,12 +275,22 @@ class AgentManagementViewModel extends ChangeNotifier {
           refreshAfterAction: false,
         );
         if (!result.succeeded) failures.add(runtime.definition.label);
+        final verified = result.verifiedRuntime;
+        if (verified == null || verified.status == AgentRuntimeStatus.failed) {
+          allVerified = false;
+        }
         if (mounted) _change(() => completedUpdates++);
       }
     } finally {
       if (mounted) {
         try {
-          await refresh(afterAction: true);
+          if (allVerified) {
+            onRuntimesRefreshed(runtimes);
+            onProvidersRefreshed();
+            unawaited(_refreshUsage());
+          } else {
+            await refresh(afterAction: true);
+          }
         } finally {
           if (mounted) {
             _change(() {
@@ -307,7 +356,26 @@ class AgentManagementViewModel extends ChangeNotifier {
       );
     } finally {
       if (mounted) {
-        if (refreshAfterAction) await refresh(afterAction: true);
+        final verified = result.verifiedRuntime;
+        final updatedInPlace =
+            verified != null && verified.status != AgentRuntimeStatus.failed;
+        if (updatedInPlace) {
+          _change(() {
+            runtimes = [
+              for (final entry in runtimes)
+                if (entry.definition.id == id) verified else entry,
+            ];
+          });
+        }
+        if (refreshAfterAction) {
+          if (updatedInPlace) {
+            onRuntimesRefreshed(runtimes);
+            onProvidersRefreshed();
+            unawaited(_refreshUsage());
+          } else {
+            await refresh(afterAction: true);
+          }
+        }
         if (mounted) {
           _change(() {
             runningActions.remove(id);

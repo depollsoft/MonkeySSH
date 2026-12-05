@@ -46,6 +46,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) async => {});
     runtimes = [
@@ -239,6 +240,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
@@ -278,6 +280,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).called(2);
     semantics.dispose();
@@ -293,6 +296,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((call) {
       requested = call.positionalArguments[1] as List<AgentRuntimeInfo>;
@@ -343,6 +347,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
@@ -736,6 +741,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
@@ -778,6 +784,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) async => usage);
     final metadata = Completer<List<AgentRuntimeInfo>>();
@@ -841,6 +848,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
