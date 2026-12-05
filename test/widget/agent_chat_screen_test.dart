@@ -116,6 +116,7 @@ Widget _wrap(
   ValueChanged<AcpSessionKey>? onSessionChanged,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
   VoidCallback? onExitEmbedded,
+  VoidCallback? onEmbeddedSetupRemoved,
   AcpChatActionsController? chatActions,
   bool hostsActivityInBottomBar = false,
   SftpClient? sftpClient,
@@ -161,6 +162,7 @@ Widget _wrap(
     onSessionChanged: onSessionChanged,
     onSessionRekeyed: onSessionRekeyed,
     onExitEmbedded: onExitEmbedded,
+    onEmbeddedSetupRemoved: onEmbeddedSetupRemoved,
     chatActions: chatActions,
     hostsActivityInBottomBar: hostsActivityInBottomBar,
   );
@@ -860,13 +862,15 @@ void main() {
       );
       addTearDown(manager.dispose);
       var exits = 0;
+      var explicitExits = 0;
       await tester.pumpWidget(
         _wrap(
           manager,
           routeKey: setupKey,
           embedded: true,
           connectOnMount: false,
-          onExitEmbedded: () => exits++,
+          onExitEmbedded: () => explicitExits++,
+          onEmbeddedSetupRemoved: () => exits++,
         ),
       );
       await pumpSetup(tester);
@@ -874,6 +878,7 @@ void main() {
       manager.emit(AcpSessionManagerState());
       await pumpSetup(tester);
       expect(exits, 1);
+      expect(explicitExits, 0);
     });
   });
 

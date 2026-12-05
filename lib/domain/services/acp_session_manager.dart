@@ -1915,6 +1915,11 @@ class AcpSessionManager {
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
 
+  /// Returns the key [key]'s session is currently tracked under.
+  ///
+  /// A provisional setup key can be replaced when the agent names its session.
+  AcpSessionKey resolveCurrentKey(AcpSessionKey key) => _currentKey(key);
+
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
   /// the close is sent. Nothing queued in its sessions is sent from now on,
   /// even if a setup finishes first, and a setup on it that fails ended on
