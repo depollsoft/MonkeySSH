@@ -161,6 +161,7 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
                         onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
                         child: AcpSubagentRow(
                           agent: agent,
+                          surface: surfaceBase,
                           onTap: () {
                             setState(() => _expanded = false);
                             widget.onOpenAgent(agent);

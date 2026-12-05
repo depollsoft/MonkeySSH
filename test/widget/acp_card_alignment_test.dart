@@ -3,8 +3,10 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
@@ -233,5 +235,44 @@ void main() {
     );
     expect(chevron.size, const Size.square(AcpCardMetrics.disclosureSize));
     expect(bar.right - chevron.right, moreOrLessEquals(AcpCardMetrics.inset));
+  });
+
+  testWidgets("a running agent's status keeps WCAG AA on the activity bar", (
+    tester,
+  ) async {
+    final agent = AcpSubagentTranscriptEntry(
+      id: 'subagent-running',
+      launchToolCallId: 'launch',
+      owner: AcpToolCallEntry(
+        id: 'tool',
+        isSubagent: true,
+        toolCall: AcpToolCall(
+          id: 'launch',
+          title: 'Explore repo',
+          status: AcpToolStatus.running,
+        ),
+      ),
+      entries: const [],
+    );
+    await tester.pumpWidget(
+      _wrap(
+        AcpOngoingActivityBar(
+          items: const [],
+          agents: [agent],
+          onOpenAgent: (_) {},
+          onSelect: (_) {},
+          maxDetailHeight: 300,
+        ),
+      ),
+    );
+    await tester.tap(find.text('1 subagent'));
+    await tester.pump();
+
+    final fill = resolveAcpFloatingSurfaceColor(FluttyTheme.dark.colorScheme);
+    final status = tester.widget<Text>(find.text('Running'));
+    expect(
+      contrastRatio(status.style!.color!, fill),
+      greaterThanOrEqualTo(4.5),
+    );
   });
 }
