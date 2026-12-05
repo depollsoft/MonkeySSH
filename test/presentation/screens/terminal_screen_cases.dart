@@ -13113,6 +13113,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 15,
                 16,
                 17,
+                20,
               ]) {
                 final navigationDuringClose = attachNavigationMode == 3;
                 final navigationDuringTerminalSwitch =
@@ -13127,8 +13128,11 @@ void registerTerminalScreenTests({required int partIndex}) {
                 final launchBeforeClose = attachNavigationMode == 15;
                 final rekeyDuringClose = attachNavigationMode == 8;
                 final individualRekeyDuringClose = attachNavigationMode == 14;
+                final individualRekeyWhileStopping = attachNavigationMode == 20;
                 final initializingWindowClose =
                     attachNavigationMode == 9 || attachNavigationMode == 11;
+                final individualRekeyRace =
+                    individualRekeyDuringClose || individualRekeyWhileStopping;
                 final individualSiblingClose = attachNavigationMode == 10;
                 final explicitExitDuringRecovery = attachNavigationMode == 11;
                 final navigationDuringLaunchResult =
@@ -13202,7 +13206,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                         lookupMode != 0)) {
                   continue;
                 }
-                if (individualRekeyDuringClose &&
+                if (individualRekeyRace &&
                     (boundWindow ||
                         nativeReplacement ||
                         navigationDuringRestore ||
@@ -13245,7 +13249,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                   '$navigationDuringLaunchFailure, launch before close '
                   '$launchBeforeClose, close rekey race '
                   '$rekeyDuringClose, individual rekey '
-                  '$individualRekeyDuringClose, initializing close '
+                  '$individualRekeyDuringClose, individual rekey while stopping '
+                  '$individualRekeyWhileStopping, initializing close '
                   '$initializingWindowClose, sibling close '
                   '$individualSiblingClose, explicit exit '
                   '$explicitExitDuringRecovery, native window selection '
@@ -13261,7 +13266,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                       bridgeId: 'closing-bridge',
                       acpSessionId:
                           rekeyDuringClose ||
-                              individualRekeyDuringClose ||
+                              individualRekeyRace ||
                               initializingWindowClose
                           ? ''
                           : 'closing-session',
@@ -13298,7 +13303,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                         title: 'Closing chat',
                         status:
                             rekeyDuringClose ||
-                                individualRekeyDuringClose ||
+                                individualRekeyRace ||
                                 initializingWindowClose
                             ? AcpConnectionStatus.initializing
                             : AcpConnectionStatus.ready,
@@ -13314,7 +13319,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                       ),
                       fakeAcpSession(key: newerKey, title: 'Newer chat'),
                     ];
-                    final gatedStopManager = individualRekeyDuringClose
+                    final gatedStopManager = individualRekeyRace
                         ? _GatedStopAcpSessionManager(sessions: initialSessions)
                         : null;
                     final gatedLaunchManager =
@@ -13723,11 +13728,11 @@ void registerTerminalScreenTests({required int partIndex}) {
                     }
                     if (navigationDuringClose ||
                         rekeyDuringClose ||
-                        individualRekeyDuringClose) {
+                        individualRekeyRace) {
                       for (
                         var i = 0;
                         i < 20 &&
-                            !(individualRekeyDuringClose
+                            !(individualRekeyRace
                                 ? gatedStopManager!.stopRequested.isCompleted
                                 : windowCloseStarted);
                         i++
@@ -13735,12 +13740,47 @@ void registerTerminalScreenTests({required int partIndex}) {
                         await tester.pump(const Duration(milliseconds: 50));
                       }
                       expect(
-                        individualRekeyDuringClose
+                        individualRekeyRace
                             ? gatedStopManager!.stopRequested.isCompleted
                             : windowCloseStarted,
                         isTrue,
                       );
-                      if (individualRekeyDuringClose) {
+                      if (individualRekeyWhileStopping) {
+                        acpManager
+                          ..recordSessionKeySuccessor(
+                            closingKey,
+                            namedClosingKey,
+                          )
+                          ..emit(
+                            AcpSessionManagerState(
+                              sessions: [
+                                fakeAcpSession(
+                                  key: namedClosingKey,
+                                  title: 'Closing chat',
+                                ),
+                                fakeAcpSession(
+                                  key: replacementKey,
+                                  title: 'Remaining chat',
+                                ),
+                                fakeAcpSession(
+                                  key: newerKey,
+                                  title: 'Newer chat',
+                                ),
+                              ],
+                            ),
+                          );
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .onSessionRekeyed!(closingKey, namedClosingKey);
+                        await _settle(tester);
+                        expect(
+                          session.activeNativeAcpSessionKey,
+                          namedClosingKey,
+                        );
+                      }
+                      if (individualRekeyRace) {
                         tester
                             .widget<MuxWindowRow>(
                               find.byKey(
@@ -13760,7 +13800,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                             .onTap();
                         await tester.pump();
                       } else {
-                        if (!individualRekeyDuringClose) {
+                        if (!individualRekeyRace) {
                           acpManager.emit(
                             AcpSessionManagerState(
                               sessions: [
@@ -13786,7 +13826,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                           namedClosingKey,
                         );
                       }
-                      if (individualRekeyDuringClose) {
+                      if (individualRekeyRace) {
                         gatedStopManager!.stopGate.complete();
                       } else {
                         windowClose.complete();

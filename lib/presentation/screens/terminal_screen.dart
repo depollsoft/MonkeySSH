@@ -9280,12 +9280,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _cancelNativeAcpCloseRecovery(closeRecovery);
             rethrow;
           }
-          _nativeAcpScrollStates.remove(key.value);
+          final closedSessionKey = closeRecovery?.closedKey ?? resolvedKey;
+          _nativeAcpScrollStates.remove(closedSessionKey.value);
           if (closeRecovery != null) {
             closeRecovery.closeConfirmed = true;
             await _restoreViewportAfterNativeAcpClose(
               session,
-              resolvedKey,
+              closeRecovery.closedKey,
               navigationGeneration: closeNavigationGeneration,
             );
           }
