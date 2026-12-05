@@ -63,6 +63,26 @@ bool isUsableAcpAuthMethod(AcpAuthMethod method) {
 List<AcpAuthMethod> usableAcpAuthMethods(Iterable<AcpAuthMethod> methods) =>
     List<AcpAuthMethod>.unmodifiable(methods.where(isUsableAcpAuthMethod));
 
+/// Whether [method] is an `env_var` authentication method carrying environment
+/// variable setup guidance for the user.
+///
+/// These methods are never passed to `authenticate` or `auth/login`; the auth
+/// UI presents their required variable names and optional documentation link.
+bool isEnvVarGuidanceAuthMethod(AcpAuthMethod method) =>
+    method.id.isNotEmpty && method.isEnvVar && method.vars.isNotEmpty;
+
+/// Returns the advertised methods suitable for display in the sign-in sheet
+/// (completable `agent`/`terminal` methods plus `env_var` guidance entries),
+/// in agent order.
+List<AcpAuthMethod> displayableAcpAuthMethods(
+  Iterable<AcpAuthMethod> methods,
+) => List<AcpAuthMethod>.unmodifiable(
+  methods.where(
+    (method) =>
+        isUsableAcpAuthMethod(method) || isEnvVarGuidanceAuthMethod(method),
+  ),
+);
+
 /// Runs an `agent` method's `authenticate` request on the live connection.
 ///
 /// Completes with `null` on success or a safe, displayable error. It never

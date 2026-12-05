@@ -55,6 +55,24 @@ _DiffLineKind _classifyHunkLine(String line) {
 
 final _hunkRange = RegExp(r'^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@');
 
+bool _isGitMetaLine(String line) =>
+    line.startsWith('+++') ||
+    line.startsWith('---') ||
+    line.startsWith('diff ') ||
+    line.startsWith('index ') ||
+    line.startsWith('new file mode ') ||
+    line.startsWith('deleted file mode ') ||
+    line.startsWith('old mode ') ||
+    line.startsWith('new mode ') ||
+    line.startsWith('similarity index ') ||
+    line.startsWith('dissimilarity index ') ||
+    line.startsWith('rename from ') ||
+    line.startsWith('rename to ') ||
+    line.startsWith('copy from ') ||
+    line.startsWith('copy to ') ||
+    line.startsWith('Binary files ') ||
+    line.startsWith('GIT binary patch');
+
 /// Classifies each of [lines]. File headers (`diff`, `index`, `---`, `+++`)
 /// are only recognised outside a hunk. Inside one, for as many lines as its
 /// `@@` header counts, a deleted `-- comment` or an added `++i` is content.
@@ -105,12 +123,7 @@ List<_DiffLineKind> _classifyDiffLines(
     }
     inHunk = false;
     kinds.add(
-      line.startsWith('+++') ||
-              line.startsWith('---') ||
-              line.startsWith('diff ') ||
-              line.startsWith('index ')
-          ? _DiffLineKind.meta
-          : _classifyHunkLine(line),
+      _isGitMetaLine(line) ? _DiffLineKind.meta : _classifyHunkLine(line),
     );
   }
   return kinds;
@@ -206,6 +219,15 @@ class _AcpDiffViewState extends State<AcpDiffView> {
   }
 
   void _prepareSource() {
+    if (widget.diff.isPatchless) {
+      _sourceTruncated = false;
+      _lines = const <String>[];
+      _kinds = const <_DiffLineKind>[];
+      _addedLines = 0;
+      _removedLines = 0;
+      _visibleCount = 0;
+      return;
+    }
     final source = widget.diff.unifiedDiff;
     final maxChars = math.max(1, widget.maxSourceChars);
     _sourceTruncated = source.length > maxChars;
@@ -313,15 +335,22 @@ class _AcpDiffViewState extends State<AcpDiffView> {
 
     final remaining = _lines.length - visible;
     final truncated = _lines.length > _cap;
+    final isPatchless = widget.diff.isPatchless;
+    final changes = widget.diff.changes;
+    final singleChange = changes.length == 1 ? changes.single : null;
 
     final semanticsLabel =
         widget.semanticsLabel ??
-        (_sourceTruncated
+        (isPatchless
+            ? _patchlessSemanticsLabel(changes, fallbackPath: widget.diff.path)
+            : _sourceTruncated
             ? 'Diff for ${widget.diff.path}, truncated, '
                   'first ${_lines.length} lines'
             : 'Diff for ${widget.diff.path}, ${_lines.length} lines');
     final headerTrailing = widget.headerTrailing;
     final onTapPath = widget.onTapPath;
+    final canTapHeaderPath =
+        onTapPath != null && (!isPatchless || changes.length <= 1);
     final headerLinkColor = legibleDiffColor(
       scheme.primary,
       background: headerBg,
@@ -336,15 +365,15 @@ class _AcpDiffViewState extends State<AcpDiffView> {
       style: AcpChatTypography.monoStyleOf(context).copyWith(
         fontSize: 12,
         fontWeight: FontWeight.w600,
-        color: onTapPath != null ? headerLinkColor : scheme.onSurface,
-        decoration: onTapPath != null ? TextDecoration.underline : null,
+        color: canTapHeaderPath ? headerLinkColor : scheme.onSurface,
+        decoration: canTapHeaderPath ? TextDecoration.underline : null,
         decorationColor: headerLinkColor,
       ),
     );
-    final headerText = onTapPath == null
+    final headerText = !canTapHeaderPath
         ? rawHeaderText
         : InkWell(
-            onTap: () => onTapPath(widget.diff.path),
+            onTap: () => onTapPath(singleChange?.path ?? widget.diff.path),
             borderRadius: BorderRadius.circular(4),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 2),
@@ -353,6 +382,15 @@ class _AcpDiffViewState extends State<AcpDiffView> {
           );
     final showStats =
         widget.showStats && (_addedLines > 0 || _removedLines > 0);
+    final showMoveStrip =
+        !isPatchless &&
+        singleChange != null &&
+        (singleChange.oldPath?.isNotEmpty ?? false) &&
+        singleChange.oldPath != singleChange.path;
+    final showSingleFileTypeInHeader =
+        singleChange != null &&
+        (singleChange.fileType?.isNotEmpty ?? false) &&
+        (isPatchless || singleChange.fileType != 'text');
 
     final contentColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -368,7 +406,21 @@ class _AcpDiffViewState extends State<AcpDiffView> {
             ),
             child: Row(
               children: [
+                if (singleChange != null &&
+                    singleChange.operation.isNotEmpty) ...[
+                  _DiffOperationBadge(
+                    operation: singleChange.operation,
+                    surface: headerBg,
+                    additionColor: additionColor,
+                    deletionColor: deletionColor,
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 Expanded(child: headerText),
+                if (showSingleFileTypeInHeader) ...[
+                  const SizedBox(width: 6),
+                  AcpToolMetaPill(label: singleChange.fileType!),
+                ],
                 if (showStats) ...[
                   const SizedBox(width: FluttyTheme.spacingSm),
                   AcpDiffStatBadge(
@@ -383,39 +435,84 @@ class _AcpDiffViewState extends State<AcpDiffView> {
           ),
           Divider(height: 1, color: surfaces.divider),
         ],
-        // Rows span at least the visible width so each line's tint
-        // reads as a full bar, and scroll sideways when a line is wider.
-        ColoredBox(
-          color: diffBodySurface,
-          child: LayoutBuilder(
-            builder: (context, constraints) => SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  minWidth: constraints.hasBoundedWidth
-                      ? constraints.maxWidth
-                      : 0,
-                ),
-                child: IntrinsicWidth(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: rows,
+        if (showMoveStrip) ...[
+          ColoredBox(
+            color: surfaces.subHeader,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: FluttyTheme.spacingSm,
+                vertical: 5,
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    singleChange.operation == 'copy'
+                        ? Icons.file_copy_outlined
+                        : Icons.drive_file_move_outlined,
+                    size: 13,
+                    color: surfaces.mutedText,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '${singleChange.oldPath} → ${singleChange.path}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: monoBase.copyWith(
+                        fontSize: 11,
+                        color: surfaces.mutedText,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Divider(height: 1, color: surfaces.divider),
+        ],
+        if (isPatchless)
+          _DiffChangesSummary(
+            changes: changes,
+            surface: diffBodySurface,
+            additionColor: additionColor,
+            deletionColor: deletionColor,
+            onTapPath: onTapPath,
+          )
+        else ...[
+          // Rows span at least the visible width so each line's tint
+          // reads as a full bar, and scroll sideways when a line is wider.
+          ColoredBox(
+            color: diffBodySurface,
+            child: LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minWidth: constraints.hasBoundedWidth
+                        ? constraints.maxWidth
+                        : 0,
+                  ),
+                  child: IntrinsicWidth(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: rows,
+                    ),
                   ),
                 ),
               ),
             ),
           ),
-        ),
-        if (_sourceTruncated) _DiffTruncationNotice(limit: _cappedChars),
-        if (truncated)
-          _DiffPagingFooter(
-            visible: visible,
-            total: _lines.length,
-            remaining: remaining,
-            onShowMore: remaining > 0 ? _showMore : null,
-            onShowLess: visible > _initialCount ? _showLess : null,
-          ),
+          if (_sourceTruncated) _DiffTruncationNotice(limit: _cappedChars),
+          if (truncated)
+            _DiffPagingFooter(
+              visible: visible,
+              total: _lines.length,
+              remaining: remaining,
+              onShowMore: remaining > 0 ? _showMore : null,
+              onShowLess: visible > _initialCount ? _showLess : null,
+            ),
+        ],
       ],
     );
 
@@ -542,6 +639,254 @@ class _DiffPagingFooter extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+String _patchlessSemanticsLabel(
+  List<AcpDiffChange> changes, {
+  required String fallbackPath,
+}) {
+  if (changes.isEmpty) return 'Diff for $fallbackPath';
+  if (changes.length == 1) {
+    final c = changes.single;
+    final op = c.operation.isEmpty ? 'changed' : c.operation;
+    final pathDesc = (c.oldPath?.isNotEmpty ?? false)
+        ? '${c.oldPath} to ${c.path}'
+        : c.path;
+    final typeSuffix = (c.fileType?.isNotEmpty ?? false)
+        ? ', ${c.fileType}'
+        : '';
+    return 'File $op: $pathDesc$typeSuffix';
+  }
+  return 'Diff with ${changes.length} file changes';
+}
+
+class _DiffOperationBadge extends StatelessWidget {
+  const _DiffOperationBadge({
+    required this.operation,
+    required this.surface,
+    required this.additionColor,
+    required this.deletionColor,
+  });
+
+  final String operation;
+  final Color surface;
+  final Color additionColor;
+  final Color deletionColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final normalized = operation.trim().toLowerCase();
+    final accent = switch (normalized) {
+      'add' => additionColor,
+      'delete' => deletionColor,
+      'modify' => scheme.primary,
+      'move' || 'copy' => scheme.tertiary,
+      _ => null,
+    };
+    if (accent == null) {
+      return AcpToolMetaPill(label: normalized.isEmpty ? 'change' : normalized);
+    }
+    final tint = accent.withValues(alpha: isDark ? 0.18 : 0.14);
+    final blended = Color.alphaBlend(tint, surface);
+    final fg = legibleDiffColor(
+      accent,
+      background: blended,
+      ink: scheme.onSurface,
+    );
+    return AcpToolMetaPill(
+      label: normalized,
+      foreground: fg,
+      background: blended,
+    );
+  }
+}
+
+class _DiffChangesSummary extends StatelessWidget {
+  const _DiffChangesSummary({
+    required this.changes,
+    required this.surface,
+    required this.additionColor,
+    required this.deletionColor,
+    this.onTapPath,
+  });
+
+  final List<AcpDiffChange> changes;
+  final Color surface;
+  final Color additionColor;
+  final Color deletionColor;
+  final ValueChanged<String>? onTapPath;
+
+  IconData _iconFor(AcpDiffChange change) => switch (change.operation) {
+    'add' => Icons.add_circle_outline,
+    'delete' => Icons.delete_outline,
+    'move' => Icons.drive_file_move_outlined,
+    'copy' => Icons.file_copy_outlined,
+    'modify' => Icons.edit_outlined,
+    _ => Icons.description_outlined,
+  };
+
+  String _singleSummaryText(AcpDiffChange change) {
+    final opVerb = switch (change.operation.toLowerCase()) {
+      'add' => 'Added',
+      'delete' => 'Deleted',
+      'modify' => 'Modified',
+      'move' => 'Moved',
+      'copy' => 'Copied',
+      final other when other.isNotEmpty =>
+        other[0].toUpperCase() + other.substring(1),
+      _ => 'Changed',
+    };
+    final kind = switch (change.fileType?.toLowerCase()) {
+      'binary' => 'binary file',
+      'symlink' => 'symlink',
+      'directory' => 'directory',
+      'text' => 'file',
+      final other? when other.isNotEmpty => other,
+      _ => 'file',
+    };
+    final mime = change.mimeType?.trim();
+    if (mime != null && mime.isNotEmpty) {
+      return '$opVerb $kind ($mime)';
+    }
+    return '$opVerb $kind';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final surfaces = AcpToolSurfaces.of(context);
+    final mono = AcpChatTypography.monoStyleOf(context);
+
+    if (changes.length == 1) {
+      final change = changes.single;
+      final hasMovePaths =
+          (change.oldPath?.isNotEmpty ?? false) &&
+          change.oldPath != change.path;
+      return ColoredBox(
+        color: surface,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingSm,
+            vertical: 8,
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  _iconFor(change),
+                  size: 14,
+                  color: surfaces.mutedText,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: hasMovePaths
+                    ? Text(
+                        '${change.oldPath} → ${change.path}',
+                        style: mono.copyWith(
+                          fontSize: 11.5,
+                          color: scheme.onSurface,
+                        ),
+                      )
+                    : Text(
+                        _singleSummaryText(change),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: surfaces.mutedText,
+                        ),
+                      ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final linkColor = legibleDiffColor(
+      scheme.primary,
+      background: surface,
+      ink: scheme.onSurface,
+    );
+    return ColoredBox(
+      color: surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < changes.length; i++) ...[
+            if (i > 0) Divider(height: 1, color: surfaces.rowDivider),
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: FluttyTheme.spacingSm,
+                vertical: 7,
+              ),
+              child: Row(
+                children: [
+                  _DiffOperationBadge(
+                    operation: changes[i].operation,
+                    surface: surface,
+                    additionColor: additionColor,
+                    deletionColor: deletionColor,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _buildChangePath(
+                      changes[i],
+                      mono: mono,
+                      scheme: scheme,
+                      linkColor: linkColor,
+                    ),
+                  ),
+                  if (changes[i].fileType?.isNotEmpty ?? false) ...[
+                    const SizedBox(width: 6),
+                    AcpToolMetaPill(label: changes[i].fileType!),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChangePath(
+    AcpDiffChange change, {
+    required TextStyle mono,
+    required ColorScheme scheme,
+    required Color linkColor,
+  }) {
+    final text =
+        (change.oldPath?.isNotEmpty ?? false) && change.oldPath != change.path
+        ? '${change.oldPath} → ${change.path}'
+        : change.path;
+    final canOpen = onTapPath != null && change.path.isNotEmpty;
+    final widget = Text(
+      text,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: mono.copyWith(
+        fontSize: 11.5,
+        color: canOpen ? linkColor : scheme.onSurface,
+        decoration: canOpen ? TextDecoration.underline : null,
+        decorationColor: linkColor,
+      ),
+    );
+    if (!canOpen) return widget;
+    return InkWell(
+      onTap: () => onTapPath!(change.path),
+      borderRadius: BorderRadius.circular(4),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: widget,
+      ),
     );
   }
 }

@@ -3,6 +3,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../../domain/models/acp_handoff.dart';
+import '../../domain/models/acp_permission_policy.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -15,8 +16,8 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   required Future<void> Function(String configId, Object value) setConfigOption,
   required Future<void> Function(String value) setModel,
   required Future<void> Function(String value) setMode,
-  required Future<void> Function({required bool enabled})
-  setAutoApprovePermissions,
+  Future<void> Function(AcpPermissionPolicy policy)? setPermissionPolicy,
+  Future<void> Function({required bool enabled})? setAutoApprovePermissions,
   String? copilotFusionTier,
   Future<void> Function(String tier)? setCopilotFusionTier,
   List<AcpHandoffAgent> switchAgents = const <AcpHandoffAgent>[],
@@ -220,32 +221,70 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   if (permissionOption == null) {
     if (permissionToggle != null) {
       displayedOptionIds.add(permissionToggle.id);
+      selectors.add(
+        AcpQuickSelectorData(
+          label: 'Permission',
+          currentValue: permissionToggle.currentValue ? 'true' : 'false',
+          choices: const [
+            AcpQuickChoice(
+              value: 'false',
+              label: 'Ask',
+              description: 'Ask before protected actions.',
+            ),
+            AcpQuickChoice(
+              value: 'true',
+              label: 'YOLO',
+              description: 'Auto-approve supported actions for this session.',
+            ),
+          ],
+          onSelected: (value) =>
+              setConfigOption(permissionToggle.id, value == 'true'),
+        ),
+      );
+    } else {
+      selectors.add(
+        AcpQuickSelectorData(
+          label: 'Permission',
+          currentValue: session.permissionPolicy.name,
+          choices: [
+            AcpQuickChoice(
+              value: AcpPermissionPolicy.ask.name,
+              label: 'Ask',
+              description: 'Ask before edits and commands.',
+            ),
+            AcpQuickChoice(
+              value: AcpPermissionPolicy.autoAcceptEdits.name,
+              label: 'Auto-accept edits',
+              description:
+                  'Auto-approve file edits strictly inside the workspace; '
+                  'still ask for commands and outside paths.',
+            ),
+            AcpQuickChoice(
+              value: AcpPermissionPolicy.yolo.name,
+              label: 'YOLO',
+              description: 'Auto-approve supported actions for this session.',
+            ),
+          ],
+          onSelected: (value) {
+            final policy = AcpPermissionPolicy.values.firstWhere(
+              (candidate) => candidate.name == value,
+              orElse: () => value == 'true'
+                  ? AcpPermissionPolicy.yolo
+                  : AcpPermissionPolicy.ask,
+            );
+            if (setPermissionPolicy != null) {
+              return setPermissionPolicy(policy);
+            }
+            if (setAutoApprovePermissions != null) {
+              return setAutoApprovePermissions(
+                enabled: policy == AcpPermissionPolicy.yolo,
+              );
+            }
+            return Future<void>.value();
+          },
+        ),
+      );
     }
-    final autoApprove =
-        permissionToggle?.currentValue ?? session.autoApprovePermissions;
-    final onSelected = permissionToggle != null
-        ? (String value) =>
-              setConfigOption(permissionToggle.id, value == 'true')
-        : (String value) => setAutoApprovePermissions(enabled: value == 'true');
-    selectors.add(
-      AcpQuickSelectorData(
-        label: 'Permission',
-        currentValue: autoApprove ? 'true' : 'false',
-        choices: const [
-          AcpQuickChoice(
-            value: 'false',
-            label: 'Ask',
-            description: 'Ask before protected actions.',
-          ),
-          AcpQuickChoice(
-            value: 'true',
-            label: 'YOLO',
-            description: 'Auto-approve supported actions for this session.',
-          ),
-        ],
-        onSelected: onSelected,
-      ),
-    );
   }
 
   // ACP providers may use extension categories such as Codex's
@@ -314,6 +353,12 @@ bool _quickConfigOptionIsPermissionMode(AcpSessionConfigOption option) {
 }
 
 bool _quickConfigOptionIsEffort(AcpSelectConfigOption option) {
+  final category = (option.category ?? '').toLowerCase();
+  if (category == 'thought_level' ||
+      category == 'thought' ||
+      category == 'thinking') {
+    return true;
+  }
   final identity = '${option.id} ${option.name}'.toLowerCase();
   if (identity.contains('effort') ||
       identity.contains('reasoning') ||

@@ -1213,6 +1213,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .read(hostCliLaunchPreferencesServiceProvider)
         .getPreferencesForHost(_key.hostId);
     if (!mounted) return null;
+    final existingPolicy = manager.state
+        .byKeyValue(_key.value)
+        ?.permissionPolicy;
     return runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
@@ -1232,6 +1235,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             onProviderCommand: () => _providerSignInRequested = true,
           ),
           autoApprovePermissions: launchPreferences.startInYoloMode,
+          permissionPolicy: existingPolicy,
           replace: replace,
           takeOver: takeOver,
         );
@@ -1475,8 +1479,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           manager.setConfigOption(_key, configId: configId, value: value),
       setModel: (value) => manager.setModel(_key, value),
       setMode: (value) => manager.setMode(_key, value),
-      setAutoApprovePermissions: ({required enabled}) =>
-          manager.setAutoApprovePermissions(_key, enabled: enabled),
+      setPermissionPolicy: (policy) =>
+          manager.setPermissionPolicy(_key, policy),
       switchAgents: _handingOffTo == null && _resumingSessionTitle == null
           ? _switchAgents
           : const <AcpHandoffAgent>[],
@@ -3710,7 +3714,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       await _ensureConnected();
       return;
     }
-    final methods = usableAcpAuthMethods(session.authMethods);
+    final methods = displayableAcpAuthMethods(session.authMethods);
     if (methods.isEmpty) {
       await _openTerminalForAuth();
       return;
@@ -4316,6 +4320,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             providerId: kAcpAnyAgentProviderId,
             cwd: session.cwd,
             autoApprovePermissions: session.autoApprovePermissions,
+            permissionPolicy: session.permissionPolicy,
             replace: replace,
           )
         : manager.resumeProviderSession(
@@ -4327,6 +4332,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             ),
             cwd: session.cwd,
             autoApprovePermissions: session.autoApprovePermissions,
+            permissionPolicy: session.permissionPolicy,
             replace: replace,
           );
     AcpSessionLaunchResult? result;

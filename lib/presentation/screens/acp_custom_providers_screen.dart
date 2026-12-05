@@ -15,6 +15,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/services/acp_provider_service.dart';
+import '../widgets/acp_registry_browser_sheet.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/delete_confirmation_dialog.dart';
@@ -94,6 +95,12 @@ class AcpCustomProvidersScreen extends ConsumerWidget {
         AppBar(
           title: const Text('Custom Agents'),
           actions: [
+            IconButton(
+              key: const ValueKey('custom-agents-browse-registry'),
+              tooltip: 'Browse ACP Registry',
+              icon: const Icon(Icons.explore_outlined),
+              onPressed: () => unawaited(_browseRegistry(context)),
+            ),
             PopupMenuButton<_ListAction>(
               tooltip: 'More actions',
               onSelected: (action) => unawaited(switch (action) {
@@ -156,6 +163,11 @@ class AcpCustomProvidersScreen extends ConsumerWidget {
                       onPrimary: () => unawaited(_openEditor(context)),
                       secondaryActions: [
                         BrandEmptyAction(
+                          icon: Icons.explore_outlined,
+                          label: 'Browse ACP Registry',
+                          onTap: () => unawaited(_browseRegistry(context)),
+                        ),
+                        BrandEmptyAction(
                           icon: Icons.download_outlined,
                           label: 'Import',
                           onTap: () => unawaited(_import(context, ref)),
@@ -203,11 +215,21 @@ class AcpCustomProvidersScreen extends ConsumerWidget {
   Future<void> _openEditor(
     BuildContext context, [
     AcpCustomProviderDefinition? definition,
+    AcpCustomProviderDefinition? initialDraft,
   ]) => Navigator.of(context).push<void>(
     MaterialPageRoute<void>(
-      builder: (_) => AcpCustomProviderEditScreen(definition: definition),
+      builder: (_) => AcpCustomProviderEditScreen(
+        definition: definition,
+        initialDraft: initialDraft,
+      ),
     ),
   );
+
+  Future<void> _browseRegistry(BuildContext context) async {
+    final draft = await showAcpRegistryBrowserSheet(context);
+    if (draft == null || !context.mounted) return;
+    await _openEditor(context, null, draft);
+  }
 
   Future<void> _import(BuildContext context, WidgetRef ref) async {
     final result = await showDialog<AcpCustomProviderImportResult>(
@@ -374,11 +396,24 @@ class _ApprovalStatus extends StatelessWidget {
 
 /// Adds or edits one custom agent definition.
 class AcpCustomProviderEditScreen extends ConsumerStatefulWidget {
-  /// Creates the editor. [definition] is `null` when adding.
-  const AcpCustomProviderEditScreen({this.definition, super.key});
+  /// Creates the editor. [definition] is `null` when adding; [initialDraft]
+  /// optionally prefills a new agent (for example from the ACP Registry)
+  /// without treating it as already saved.
+  const AcpCustomProviderEditScreen({
+    this.definition,
+    this.initialDraft,
+    super.key,
+  }) : assert(
+         definition == null || initialDraft == null,
+         'Pass either an existing definition or an initialDraft, not both.',
+       );
 
   /// The definition being edited, or `null` for a new one.
   final AcpCustomProviderDefinition? definition;
+
+  /// Optional unsaved draft used to prefill a new custom agent before saving
+  /// and reviewing its SHA-256 fingerprint.
+  final AcpCustomProviderDefinition? initialDraft;
 
   @override
   ConsumerState<AcpCustomProviderEditScreen> createState() =>
@@ -401,19 +436,18 @@ class _AcpCustomProviderEditScreenState
   @override
   void initState() {
     super.initState();
-    final definition = widget.definition;
-    _label = TextEditingController(text: definition?.label ?? '');
+    final seed = widget.definition ?? widget.initialDraft;
+    _label = TextEditingController(text: seed?.label ?? '');
     _command = TextEditingController(
-      text: definition?.launchCommand.executable ?? '',
+      text: seed?.launchCommand.executable ?? '',
     );
     _arguments = TextEditingController(
-      text: definition?.launchCommand.arguments.join('\n') ?? '',
+      text: seed?.launchCommand.arguments.join('\n') ?? '',
     );
     _environment = TextEditingController(
-      text: definition?.environmentVariableNames.join('\n') ?? '',
+      text: seed?.environmentVariableNames.join('\n') ?? '',
     );
-    _cwdPolicy =
-        definition?.cwdPolicy ?? AcpCustomProviderCwdPolicy.chosenDirectory;
+    _cwdPolicy = seed?.cwdPolicy ?? AcpCustomProviderCwdPolicy.chosenDirectory;
   }
 
   @override
@@ -430,7 +464,7 @@ class _AcpCustomProviderEditScreenState
   }
 
   AcpLaunchCommand _buildCommand() {
-    final original = widget.definition?.launchCommand;
+    final original = (widget.definition ?? widget.initialDraft)?.launchCommand;
     final executable = _command.text.trim();
     // An untouched field keeps the stored argv exactly, including empty
     // arguments a text field cannot show unambiguously.

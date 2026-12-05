@@ -22,9 +22,18 @@ enum AcpMcpServerTransport {
   http('http', 'HTTP'),
 
   /// Server-sent events (deprecated by MCP). Requires `mcpCapabilities.sse`.
-  sse('sse', 'SSE');
+  sse('sse', 'SSE'),
+
+  /// Client-hosted MCP-over-ACP server. Requires `mcpCapabilities.acp` (v1)
+  /// or `capabilities.session.mcp.acp` (v2).
+  acp('acp', 'ACP');
 
   const AcpMcpServerTransport(this.storageValue, this.label);
+
+  /// Transports editable by end users in Settings (client-hosted `acp` servers
+  /// are registered programmatically by the app).
+  static const List<AcpMcpServerTransport> userConfigurableValues =
+      <AcpMcpServerTransport>[stdio, http, sse];
 
   /// Stable value persisted in settings and used as the ACP `type`.
   final String storageValue;
@@ -33,7 +42,11 @@ enum AcpMcpServerTransport {
   final String label;
 
   /// Whether this transport is reached by URL rather than a launched command.
-  bool get isRemote => this != AcpMcpServerTransport.stdio;
+  bool get isRemote =>
+      this == AcpMcpServerTransport.http || this == AcpMcpServerTransport.sse;
+
+  /// Whether this transport is tunneled over the ACP connection itself.
+  bool get isAcp => this == AcpMcpServerTransport.acp;
 
   /// Parses a stored transport value.
   static AcpMcpServerTransport? fromStorageValue(Object? value) =>
@@ -89,6 +102,7 @@ final class AcpMcpServerConfig {
     List<AcpMcpNameValue> env = const <AcpMcpNameValue>[],
     this.url = '',
     List<AcpMcpNameValue> headers = const <AcpMcpNameValue>[],
+    this.serverId = '',
     this.useByDefault = false,
     this.hasUnreadableSecrets = false,
   }) : args = List<String>.unmodifiable(args),
@@ -119,6 +133,10 @@ final class AcpMcpServerConfig {
   /// HTTP headers for HTTP and SSE servers. Values are secrets.
   final List<AcpMcpNameValue> headers;
 
+  /// Registered server identifier for MCP-over-ACP (`type: "acp"`) servers.
+  /// Defaults to [id] when serialized if left empty.
+  final String serverId;
+
   /// Whether new sessions select this server unless the user opts out.
   final bool useByDefault;
 
@@ -128,11 +146,19 @@ final class AcpMcpServerConfig {
   final bool hasUnreadableSecrets;
 
   /// Number of secret values (env values or header values) on this server.
-  int get secretCount => transport.isRemote ? headers.length : env.length;
+  int get secretCount => switch (transport) {
+    AcpMcpServerTransport.stdio => env.length,
+    AcpMcpServerTransport.http || AcpMcpServerTransport.sse => headers.length,
+    AcpMcpServerTransport.acp => 0,
+  };
 
   /// ACP `McpServer` JSON for `session/new`, `load`, `resume`, and `fork`.
-  AcpJsonMap toAcpJson() => switch (transport) {
+  ///
+  /// When [isV2] is true, stdio entries include the required `type: "stdio"`
+  /// discriminator.
+  AcpJsonMap toAcpJson({bool isV2 = false}) => switch (transport) {
     AcpMcpServerTransport.stdio => <String, Object?>{
+      if (isV2) 'type': 'stdio',
       'name': name,
       'command': command,
       'args': args,
@@ -145,6 +171,11 @@ final class AcpMcpServerConfig {
       'url': url,
       'headers': [for (final header in headers) header.toAcpJson()],
     },
+    AcpMcpServerTransport.acp => <String, Object?>{
+      'type': 'acp',
+      'name': name,
+      'serverId': serverId.isNotEmpty ? serverId : id,
+    },
   };
 
   /// Returns a copy with selected fields replaced.
@@ -156,6 +187,7 @@ final class AcpMcpServerConfig {
     List<AcpMcpNameValue>? env,
     String? url,
     List<AcpMcpNameValue>? headers,
+    String? serverId,
     bool? useByDefault,
     bool? hasUnreadableSecrets,
   }) => AcpMcpServerConfig(
@@ -167,6 +199,7 @@ final class AcpMcpServerConfig {
     env: env ?? this.env,
     url: url ?? this.url,
     headers: headers ?? this.headers,
+    serverId: serverId ?? this.serverId,
     useByDefault: useByDefault ?? this.useByDefault,
     hasUnreadableSecrets: hasUnreadableSecrets ?? this.hasUnreadableSecrets,
   );
@@ -180,6 +213,7 @@ final class AcpMcpServerConfig {
           transport == other.transport &&
           command == other.command &&
           url == other.url &&
+          serverId == other.serverId &&
           useByDefault == other.useByDefault &&
           hasUnreadableSecrets == other.hasUnreadableSecrets &&
           const ListEquality<String>().equals(args, other.args) &&
@@ -193,6 +227,7 @@ final class AcpMcpServerConfig {
     transport,
     command,
     url,
+    serverId,
     useByDefault,
     hasUnreadableSecrets,
     const ListEquality<String>().hash(args),
@@ -283,6 +318,19 @@ abstract final class AcpMcpServerValidation {
     return null;
   }
 
+  /// Validates an MCP-over-ACP server identifier.
+  static String? serverId(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return 'Enter a server ID.';
+    if (trimmed.length > acpMaxIdentifierCharacters) {
+      return 'Server ID is too long.';
+    }
+    if (_controlCharacters.hasMatch(trimmed)) {
+      return 'Remove control characters.';
+    }
+    return null;
+  }
+
   /// Validates a complete server definition against [otherNames].
   static String? server(
     AcpMcpServerConfig server, {
@@ -317,6 +365,11 @@ abstract final class AcpMcpServerValidation {
               secretValue(header.value, header: true);
           if (error != null) return error;
         }
+      case AcpMcpServerTransport.acp:
+        final idError = serverId(
+          server.serverId.isNotEmpty ? server.serverId : server.id,
+        );
+        if (idError != null) return idError;
     }
     return null;
   }

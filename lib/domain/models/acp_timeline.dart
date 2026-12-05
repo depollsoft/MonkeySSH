@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
+import '../services/acp_v2_terminal_decoder.dart';
 import 'acp_attachment.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
@@ -298,6 +299,17 @@ enum AcpToolImageResults {
   /// At least one image excludes the user. Raw duplicates have no reliable audience.
   restricted;
 
+  AcpToolImageResults _append(AcpToolContent item) {
+    if (this == restricted) return restricted;
+    final added = _from(<AcpToolContent>[item]);
+    return switch (added) {
+      none => this,
+      restricted => restricted,
+      single => this == none ? single : multiple,
+      multiple => multiple,
+    };
+  }
+
   static AcpToolImageResults _from(List<AcpToolContent> content) {
     var result = none;
     for (final item in content) {
@@ -335,6 +347,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     this.rawInput,
     this.rawOutput,
+    this.canCancel = false,
     this.parentToolCallId,
     this.isSubagent = false,
     AcpJsonMap meta = const <String, Object?>{},
@@ -392,6 +405,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
 
   /// Latest opaque raw output.
   final Object? rawOutput;
+
+  /// Whether the agent allows cancelling this tool call via `tool_call/cancel`
+  /// (ACP v2 `capabilities.cancel`).
+  final bool canCancel;
 
   /// Launching tool call for a nested subagent update, when present.
   final String? parentToolCallId;
@@ -566,6 +583,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       imageResults: update.content == null ? imageResults : null,
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
+      canCancel: update.hasCapabilities ? update.canCancel : canCancel,
       parentToolCallId: child == null
           ? (_claudeParentToolUseId(update.meta) ?? parentToolCallId)
           : acpChildGroup(child),
@@ -589,6 +607,77 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     return mergedEntry;
   }
 
+  /// Returns a copy with [item] appended to [content] (ACP v2
+  /// `tool_call_content_chunk`).
+  AcpToolCallEntry appendToolContent(
+    AcpToolContent item, {
+    DateTime? timestamp,
+  }) => AcpToolCallEntry(
+    toolCallId: toolCallId,
+    order: order,
+    title: title,
+    name: name,
+    reason: reason,
+    toolKind: toolKind,
+    status: status,
+    content: [...content, item],
+    imageResults: imageResults._append(item),
+    locations: locations,
+    rawInput: rawInput,
+    rawOutput: rawOutput,
+    canCancel: canCancel,
+    parentToolCallId: parentToolCallId,
+    isSubagent: isSubagent,
+    meta: meta,
+    mcpUiAttachments: mcpUiAttachments,
+    startedAt: startedAt ?? (!_isTerminalToolStatus(status) ? timestamp : null),
+    updatedAt: timestamp ?? updatedAt,
+    completedAt: completedAt,
+    streamUpdateCount: streamUpdateCount + 1,
+    streamedTerminalOutput: streamedTerminalOutput,
+    streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
+    streamedTerminalId: streamedTerminalId,
+    streamedTerminalCwd: streamedTerminalCwd,
+    streamedTerminalExitCode: streamedTerminalExitCode,
+    streamedTerminalSignal: streamedTerminalSignal,
+  );
+
+  /// Returns a copy synced with an ACP v2 agent-owned display terminal state.
+  AcpToolCallEntry withDisplayTerminal(AcpDisplayTerminal terminal) =>
+      AcpToolCallEntry(
+        toolCallId: toolCallId,
+        order: order,
+        title: title,
+        name: name,
+        reason: reason,
+        toolKind: toolKind,
+        status: status,
+        content: content,
+        locations: locations,
+        imageResults: imageResults,
+        rawInput: rawInput,
+        rawOutput: rawOutput,
+        canCancel: canCancel,
+        parentToolCallId: parentToolCallId,
+        isSubagent: isSubagent,
+        meta: meta,
+        mcpUiAttachments: mcpUiAttachments,
+        startedAt: startedAt,
+        updatedAt: updatedAt,
+        completedAt: completedAt,
+        streamUpdateCount: streamUpdateCount,
+        streamedTerminalOutput: terminal.output.isEmpty
+            ? (terminal.outputTruncated ? '' : null)
+            : terminal.output,
+        streamedTerminalOutputTruncated: terminal.outputTruncated,
+        streamedTerminalId: terminal.terminalId,
+        streamedTerminalCwd: terminal.cwd ?? streamedTerminalCwd,
+        streamedTerminalExitCode:
+            terminal.exitStatus?.exitCode ?? streamedTerminalExitCode,
+        streamedTerminalSignal:
+            terminal.exitStatus?.signal ?? streamedTerminalSignal,
+      );
+
   /// Returns a copy with updated [mcpUiAttachments] and optional status/raw
   /// payload overrides.
   AcpToolCallEntry withMcpUiAttachments(
@@ -609,6 +698,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     imageResults: imageResults,
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
+    canCancel: canCancel,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -637,6 +727,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           toolKind == other.toolKind &&
           status == other.status &&
           imageResults == other.imageResults &&
+          canCancel == other.canCancel &&
           const DeepCollectionEquality().equals(rawInput, other.rawInput) &&
           const DeepCollectionEquality().equals(rawOutput, other.rawOutput) &&
           parentToolCallId == other.parentToolCallId &&
@@ -684,6 +775,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     streamedTerminalOutputTruncated,
     Object.hash(
       reason,
+      canCancel,
       streamedTerminalId,
       streamedTerminalCwd,
       streamedTerminalExitCode,
@@ -765,6 +857,77 @@ String? _normalizeChildLabel(Object? value) {
       : trimmed;
 }
 
+/// Immutable snapshot of an ACP v2 agent-owned display terminal
+/// (`terminal_update` + `terminal_output_chunk`).
+@immutable
+final class AcpDisplayTerminal {
+  /// Creates a display terminal snapshot.
+  const AcpDisplayTerminal({
+    required this.terminalId,
+    this.command,
+    this.cwd,
+    this.size,
+    this.output = '',
+    this.outputTruncated = false,
+    this.exitStatus,
+    this.canCancel = false,
+  });
+
+  /// Terminal identifier.
+  final String terminalId;
+
+  /// Command line (never logged).
+  final String? command;
+
+  /// Working directory (never logged).
+  final String? cwd;
+
+  /// Terminal dimensions.
+  final AcpTerminalSize? size;
+
+  /// Bounded UTF-8 decoded output (never logged).
+  final String output;
+
+  /// Whether earlier output was dropped to stay within memory limits.
+  final bool outputTruncated;
+
+  /// Terminal exit status, once exited.
+  final AcpDisplayTerminalExitStatus? exitStatus;
+
+  /// Whether `terminal/cancel` is allowed for this terminal.
+  final bool canCancel;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpDisplayTerminal &&
+          terminalId == other.terminalId &&
+          command == other.command &&
+          cwd == other.cwd &&
+          size == other.size &&
+          output == other.output &&
+          outputTruncated == other.outputTruncated &&
+          exitStatus == other.exitStatus &&
+          canCancel == other.canCancel;
+
+  @override
+  int get hashCode => Object.hash(
+    terminalId,
+    command,
+    cwd,
+    size,
+    output,
+    outputTruncated,
+    exitStatus,
+    canCancel,
+  );
+
+  // Never include command, cwd, or output.
+  @override
+  String toString() =>
+      'AcpDisplayTerminal(canCancel: $canCancel, exited: ${exitStatus != null})';
+}
+
 /// Immutable snapshot of a session's normalized in-memory timeline.
 @immutable
 final class AcpTimeline {
@@ -777,9 +940,11 @@ final class AcpTimeline {
     this.source,
     this.cursors = const AcpSessionCursors.empty(),
     Map<String, AcpChildLabel> childLabels = const {},
+    Map<String, AcpDisplayTerminal> terminals = const {},
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
        queuedPrompts = List.unmodifiable(queuedPrompts),
-       childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels);
+       childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels),
+       terminals = Map<String, AcpDisplayTerminal>.unmodifiable(terminals);
 
   /// Creates the shared empty timeline.
   const AcpTimeline.empty()
@@ -788,7 +953,8 @@ final class AcpTimeline {
       overflowed = false,
       source = null,
       cursors = const AcpSessionCursors.empty(),
-      childLabels = const <String, AcpChildLabel>{};
+      childLabels = const <String, AcpChildLabel>{},
+      terminals = const <String, AcpDisplayTerminal>{};
 
   /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
@@ -816,6 +982,10 @@ final class AcpTimeline {
   /// this timeline, retained even after its launch record is trimmed.
   final Map<String, AcpChildLabel> childLabels;
 
+  /// Latest ACP v2 agent-owned display terminal snapshots keyed by scoped
+  /// terminal identifier (`terminalId` for root, scoped for child sessions).
+  final Map<String, AcpDisplayTerminal> terminals;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
@@ -839,6 +1009,10 @@ final class AcpTimeline {
           const MapEquality<String, AcpChildLabel>().equals(
             childLabels,
             other.childLabels,
+          ) &&
+          const MapEquality<String, AcpDisplayTerminal>().equals(
+            terminals,
+            other.terminals,
           );
 
   @override
@@ -848,6 +1022,7 @@ final class AcpTimeline {
     const ListEquality<AcpTimelineEntry>().hash(entries),
     const ListEquality<AcpMessageEntry>().hash(queuedPrompts),
     const MapEquality<String, AcpChildLabel>().hash(childLabels),
+    const MapEquality<String, AcpDisplayTerminal>().hash(terminals),
   );
 }
 
@@ -1019,10 +1194,25 @@ int _approximateToolContentBytes(AcpToolContent content) =>
           AcpToolContentBlock(:final content) => approximateContentBlockBytes(
             content,
           ),
-          AcpToolDiff(:final path, :final oldText, :final newText) =>
+          AcpToolDiff(
+            :final path,
+            :final oldText,
+            :final newText,
+            :final changes,
+            :final patch,
+          ) =>
             _utf8ByteLength(path) +
                 _utf8ByteLength(oldText ?? '') +
-                _utf8ByteLength(newText),
+                _utf8ByteLength(newText) +
+                (patch == null ? 0 : _utf8ByteLength(patch.text) + 16) +
+                changes.fold<int>(
+                  0,
+                  (sum, c) =>
+                      sum +
+                      _utf8ByteLength(c.path) +
+                      _utf8ByteLength(c.oldPath ?? '') +
+                      32,
+                ),
           AcpToolTerminal(:final terminalId) => terminalId.length + 16,
           AcpToolSessionReference(:final sessionId) => sessionId.length + 16,
           AcpUnknownToolContent(:final raw) => _approximateJsonBytes(raw),
@@ -1240,6 +1430,8 @@ class AcpTimelineBuilder {
   final _cursors = AcpSessionCursorTracker();
   final _childLabels = <String, AcpChildLabel>{};
   final _evictedChildren = <String>{};
+  final _terminals = <String, _MutableDisplayTerminal>{};
+  static const _kMaxRetainedTerminals = 256;
 
   /// Latest `title` and `description` seen for each announced child session.
   Map<String, AcpChildLabel> get childLabels => Map.unmodifiable(_childLabels);
@@ -1426,12 +1618,36 @@ class AcpTimelineBuilder {
         );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
+      case AcpMessageUpdate():
+        _applyMessageUpsert(
+          update,
+          childSessionId,
+          live: recordTimestamps ?? _recordTimestamps,
+        );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
       case AcpToolCallUpdate():
         _applyToolCall(
           update,
           child: childSessionId,
           timestamp: (recordTimestamps ?? _recordTimestamps) ? _clock() : null,
         );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpToolCallContentChunkUpdate():
+        _applyToolCallContentChunk(
+          update,
+          child: childSessionId,
+          timestamp: (recordTimestamps ?? _recordTimestamps) ? _clock() : null,
+        );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpTerminalUpdate():
+        _applyTerminalUpdate(update, child: childSessionId);
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpTerminalOutputChunkUpdate():
+        _applyTerminalOutputChunk(update, child: childSessionId);
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpActivityUpdate():
@@ -1474,6 +1690,8 @@ class AcpTimelineBuilder {
       case AcpUsageUpdate():
       case AcpPromptSuggestionsUpdate():
       case AcpCursorUpdate():
+      case AcpStateUpdate():
+      case AcpReplayCompleteUpdate():
       case AcpUnknownSessionUpdate():
         return null;
     }
@@ -1588,6 +1806,10 @@ class AcpTimelineBuilder {
     source: _source,
     cursors: _cursors.snapshot(),
     childLabels: _childLabels,
+    terminals: {
+      for (final MapEntry(:key, :value) in _terminals.entries)
+        key: value.snapshot(),
+    },
   );
 
   /// Carries unsent local prompts into a replacement history after a reload.
@@ -1635,6 +1857,7 @@ class AcpTimelineBuilder {
       locations: defaults?.locations ?? const [],
       rawInput: defaults?.rawInput,
       rawOutput: defaults?.rawOutput,
+      canCancel: defaults?.canCancel ?? false,
       parentToolCallId: defaults?.parentToolCallId,
       isSubagent: defaults?.isSubagent ?? false,
       meta: defaults?.meta ?? const <String, Object?>{},
@@ -1811,12 +2034,29 @@ class AcpTimelineBuilder {
       fields.clear();
       fields['type'] = plan['type'];
       if (plan['path'] case final String path) fields['path'] = path;
+      final uri = AcpJson.string(plan, 'uri');
+      if (uri != null && uri.isNotEmpty) {
+        fields['uri'] = uri;
+        if (!fields.containsKey('path')) {
+          final parsedUri = Uri.tryParse(uri);
+          if (parsedUri != null &&
+              parsedUri.scheme == 'file' &&
+              parsedUri.path.isNotEmpty) {
+            fields['path'] = Uri.decodeComponent(parsedUri.path);
+          }
+        }
+      }
       if (plan['type'] == 'items') fields['entries'] = plan['entries'];
       final markdown = AcpJson.string(plan, 'content');
       body = AcpMessageEntry(
         role: body.role,
         order: order,
-        content: [if (markdown != null) AcpTextContent(markdown)],
+        content: [
+          if (markdown != null)
+            AcpTextContent(markdown)
+          else if (plan['type'] == 'file' && uri != null && uri.isNotEmpty)
+            AcpTextContent('Plan file: $uri'),
+        ],
       );
     } else {
       for (final key in const [
@@ -1893,6 +2133,92 @@ class AcpTimelineBuilder {
   int get _maxCoalescedTextChars =>
       math.min(4 * 1024, _limits.maxEntryBytes ~/ 4);
 
+  void _applyMessageUpsert(
+    AcpMessageUpdate update,
+    String? child, {
+    required bool live,
+  }) {
+    final role = _roleFor(update.kind);
+    if (role == null || update.messageId.isEmpty) return;
+    final messageId = update.messageId;
+    final parentToolCallId = child == null
+        ? _claudeParentToolUseId(update.meta)
+        : acpChildGroup(child);
+    if (child == null && role != AcpMessageRole.user) {
+      _clearPendingUserEcho();
+    }
+    if (parentToolCallId == null &&
+        role == AcpMessageRole.user &&
+        _pendingLocalUserMessageId != null &&
+        update.hasContent &&
+        _matchesLocalPromptContent(update.content)) {
+      _clearPendingUserEcho();
+      return;
+    }
+
+    for (var i = _entries.length - 1; i >= 0; i--) {
+      final entry = _entries[i];
+      if (entry is AcpMessageEntry &&
+          entry.role == role &&
+          entry.messageId == messageId &&
+          (entry.parentToolCallId == parentToolCallId ||
+              (parentToolCallId == null &&
+                  acpChildSessionId(entry.parentToolCallId) == null))) {
+        if (!update.hasContent) return;
+        _replaceEntry(
+          i,
+          AcpMessageEntry(
+            role: entry.role,
+            order: entry.order,
+            messageId: entry.messageId,
+            parentToolCallId: entry.parentToolCallId,
+            queued: entry.queued,
+            startedAt: entry.startedAt,
+            content: update.content,
+          ),
+        );
+        _openMessages[child] = (
+          index: i,
+          order: entry.order,
+          plain: update.meta.isEmpty && update.extensions.isEmpty,
+        );
+        return;
+      }
+    }
+
+    final entry = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: role,
+        order: _nextOrder++,
+        messageId: messageId,
+        parentToolCallId: parentToolCallId,
+        startedAt: live ? _clock() : null,
+        content: update.hasContent ? update.content : const <AcpContentBlock>[],
+      ),
+    );
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    _entries.add(entry);
+    _openMessages[child] = (
+      index: _entries.length - 1,
+      order: entry.order,
+      plain: update.meta.isEmpty && update.extensions.isEmpty,
+    );
+  }
+
+  bool _matchesLocalPromptContent(List<AcpContentBlock> incoming) {
+    final pendingId = _pendingLocalUserMessageId;
+    if (pendingId == null) return false;
+    final echo = _promptEchoes[pendingId];
+    if (echo == null || echo.blocks.length != incoming.length) return false;
+    const equality = DeepCollectionEquality();
+    for (var i = 0; i < incoming.length; i++) {
+      if (!equality.equals(echo.blocks[i].toJson(), incoming[i].toJson())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void _applyToolCall(
     AcpToolCallUpdate update, {
     String? child,
@@ -1905,10 +2231,9 @@ class AcpTimelineBuilder {
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
-        final merged = existing.merge(
-          update,
+        final merged = _syncToolCallTerminals(
+          existing.merge(update, child: child, timestamp: timestamp),
           child: child,
-          timestamp: timestamp,
         );
         final absorbed = child == null
             ? _absorbMatchingSyntheticMcpUi(merged)
@@ -1921,10 +2246,10 @@ class AcpTimelineBuilder {
       }
     }
     final order = _nextOrder++;
-    final merged = _newToolCall(
-      id,
-      order,
-    ).merge(update, child: child, timestamp: timestamp);
+    final merged = _syncToolCallTerminals(
+      _newToolCall(id, order).merge(update, child: child, timestamp: timestamp),
+      child: child,
+    );
     final absorbed = child == null
         ? _absorbMatchingSyntheticMcpUi(merged)
         : merged;
@@ -1934,6 +2259,125 @@ class AcpTimelineBuilder {
     _entries.add(entry);
     // A tool call interrupts streaming in its own session.
     _openMessages.remove(child);
+  }
+
+  void _applyToolCallContentChunk(
+    AcpToolCallContentChunkUpdate update, {
+    String? child,
+    DateTime? timestamp,
+  }) {
+    if (update.toolCallId.isEmpty) return;
+    final id = acpScopedToolId(child, update.toolCallId);
+    if (child == null) _clearPendingUserEcho();
+    final existingIndex = _toolCallIndex[id];
+    if (existingIndex != null && existingIndex < _entries.length) {
+      final existing = _entries[existingIndex];
+      if (existing is AcpToolCallEntry) {
+        final updated = _syncToolCallTerminals(
+          existing.appendToolContent(update.content, timestamp: timestamp),
+          child: child,
+        );
+        _replaceEntry(existingIndex, updated);
+        return;
+      }
+    }
+    final order = _nextOrder++;
+    final created = _syncToolCallTerminals(
+      _newToolCall(
+        id,
+        order,
+      ).appendToolContent(update.content, timestamp: timestamp),
+      child: child,
+    );
+    final entry = _boundedToolCall(created);
+    _toolCallIndex[id] = _entries.length;
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    _entries.add(entry);
+    _openMessages.remove(child);
+  }
+
+  String _scopedTerminalKey(String? child, String terminalId) => child == null
+      ? terminalId
+      : 'term\u0000${child.length}:$child$terminalId';
+
+  _MutableDisplayTerminal _ensureTerminal(String? child, String terminalId) {
+    final key = _scopedTerminalKey(child, terminalId);
+    final existing = _terminals[key];
+    if (existing != null) return existing;
+    if (_terminals.length >= _kMaxRetainedTerminals) {
+      _terminals.remove(_terminals.keys.first);
+    }
+    final created = _MutableDisplayTerminal(terminalId);
+    _terminals[key] = created;
+    return created;
+  }
+
+  void _applyTerminalUpdate(AcpTerminalUpdate update, {String? child}) {
+    if (update.terminalId.isEmpty) return;
+    final state = _ensureTerminal(child, update.terminalId);
+    if (update.hasCommand) state.command = update.command;
+    if (update.hasCwd) state.cwd = update.cwd;
+    if (update.hasSize) state.size = update.size;
+    if (update.hasOutput) {
+      state.decoder.replaceBase64Snapshot(update.outputBase64);
+    }
+    if (update.hasExitStatus) {
+      state.exitStatus = update.exitStatus;
+      if (update.exitStatus != null) {
+        state.decoder.flush();
+      }
+    }
+    if (update.hasCapabilities) {
+      state.canCancel = update.canCancel;
+    }
+    _syncTerminalToToolCalls(state.snapshot(), child: child);
+  }
+
+  void _applyTerminalOutputChunk(
+    AcpTerminalOutputChunkUpdate update, {
+    String? child,
+  }) {
+    if (update.terminalId.isEmpty) return;
+    final state = _ensureTerminal(child, update.terminalId);
+    state.decoder.addBase64Chunk(update.data);
+    _syncTerminalToToolCalls(state.snapshot(), child: child);
+  }
+
+  AcpToolCallEntry _syncToolCallTerminals(
+    AcpToolCallEntry entry, {
+    String? child,
+  }) {
+    for (final item in entry.content) {
+      if (item is AcpToolTerminal && item.terminalId.isNotEmpty) {
+        final state = _terminals[_scopedTerminalKey(child, item.terminalId)];
+        if (state != null) {
+          return entry.withDisplayTerminal(state.snapshot());
+        }
+      }
+    }
+    return entry;
+  }
+
+  void _syncTerminalToToolCalls(AcpDisplayTerminal terminal, {String? child}) {
+    final expectedParent = child == null ? null : acpChildGroup(child);
+    for (var i = 0; i < _entries.length; i++) {
+      final entry = _entries[i];
+      if (entry is! AcpToolCallEntry) continue;
+      if (child != null && entry.parentToolCallId != expectedParent) continue;
+      if (child == null && acpChildSessionId(entry.parentToolCallId) != null) {
+        continue;
+      }
+      final matches =
+          entry.streamedTerminalId == terminal.terminalId ||
+          entry.content.any(
+            (item) =>
+                item is AcpToolTerminal &&
+                item.terminalId == terminal.terminalId,
+          );
+      if (matches) {
+        _replaceEntry(i, entry.withDisplayTerminal(terminal));
+      }
+    }
   }
 
   /// If a synthetic `mcp-ui-<eventId>` entry arrived just before this real
@@ -2359,6 +2803,7 @@ class AcpTimelineBuilder {
       locations: locations,
       rawInput: rawInput,
       rawOutput: rawOutput,
+      canCancel: entry.canCancel,
       parentToolCallId: entry.parentToolCallId,
       isSubagent: entry.isSubagent,
       meta: boundedMeta,
@@ -2539,11 +2984,34 @@ class AcpTimelineBuilder {
   }
 
   static AcpMessageRole? _roleFor(String kind) => switch (kind) {
-    'user_message_chunk' => AcpMessageRole.user,
-    'agent_message_chunk' => AcpMessageRole.agent,
-    'agent_thought_chunk' => AcpMessageRole.thought,
+    'user_message_chunk' || 'user_message' => AcpMessageRole.user,
+    'agent_message_chunk' || 'agent_message' => AcpMessageRole.agent,
+    'agent_thought_chunk' || 'agent_thought' => AcpMessageRole.thought,
     _ => null,
   };
+}
+
+final class _MutableDisplayTerminal {
+  _MutableDisplayTerminal(this.terminalId);
+
+  final String terminalId;
+  final AcpV2TerminalDecoder decoder = AcpV2TerminalDecoder();
+  String? command;
+  String? cwd;
+  AcpTerminalSize? size;
+  AcpDisplayTerminalExitStatus? exitStatus;
+  bool canCancel = false;
+
+  AcpDisplayTerminal snapshot() => AcpDisplayTerminal(
+    terminalId: terminalId,
+    command: command,
+    cwd: cwd,
+    size: size,
+    output: decoder.output,
+    outputTruncated: decoder.truncated,
+    exitStatus: exitStatus,
+    canCancel: canCancel,
+  );
 }
 
 bool _isMcpUiToolContent(AcpToolContent item) =>

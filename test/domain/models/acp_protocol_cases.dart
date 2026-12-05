@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 
@@ -651,6 +652,336 @@ void registerAcpProtocolTests() {
       expect(AcpSessionStatus.fromWire(null), AcpSessionStatus.saved);
       expect(AcpAuthState.fromWire('not_required'), AcpAuthState.notRequired);
       expect(AcpAuthState.fromWire('later'), AcpAuthState.unknown);
+    });
+
+    test('detects ACP v2 strictly via info map and parses v2 capabilities', () {
+      // Antigravity returns protocolVersion: 2 with v1 agentInfo/agentCapabilities.
+      final antigravity = AcpInitializeResult.fromJson({
+        'protocolVersion': 2,
+        'agentInfo': {'name': 'antigravity', 'version': '1.0.0'},
+        'agentCapabilities': {
+          'loadSession': true,
+          'mcpCapabilities': {'http': true, 'acp': true},
+          '_meta': {
+            'antigravity': {
+              'systemPrompt': {'append': true},
+            },
+          },
+        },
+      });
+      expect(antigravity.protocolVersion, 2);
+      expect(antigravity.isV2, isFalse);
+      expect(antigravity.agentInfo?.name, 'antigravity');
+      expect(antigravity.agentCapabilities.loadSession, isTrue);
+      expect(antigravity.agentCapabilities.mcp.stdio, isTrue);
+      expect(antigravity.agentCapabilities.mcp.http, isTrue);
+      expect(antigravity.agentCapabilities.mcp.acp, isTrue);
+
+      // True ACP v2 response carries `info` and `capabilities`.
+      final v2 = AcpInitializeResult.fromJson({
+        'protocolVersion': 2,
+        'info': {'name': 'v2-agent', 'title': 'V2 Agent', 'version': '2.0.0'},
+        'capabilities': {
+          'session': {
+            'prompt': {
+              'image': <String, Object?>{},
+              'audio': <String, Object?>{},
+              'embeddedContext': <String, Object?>{},
+              'skill': <String, Object?>{},
+            },
+            'mcp': {
+              'stdio': <String, Object?>{},
+              'http': <String, Object?>{},
+              'acp': <String, Object?>{},
+            },
+            'delete': <String, Object?>{},
+            'additionalDirectories': <String, Object?>{},
+            'systemPrompt': {
+              'mode': {'override': <String, Object?>{}},
+            },
+            'fork': <String, Object?>{},
+            'archive': <String, Object?>{},
+            'status': <String, Object?>{},
+            'options': <String, Object?>{},
+            'title': <String, Object?>{},
+          },
+          'auth': {'status': <String, Object?>{}},
+          'providers': <String, Object?>{},
+        },
+        'authMethods': [
+          {
+            'type': 'terminal',
+            'methodId': 'cli-login',
+            'name': 'CLI Login',
+            'args': ['--login'],
+            'env': [
+              {'name': 'TOKEN_MODE', 'value': 'device'},
+            ],
+          },
+          {
+            'type': 'env_var',
+            'id': 'openai-api-key',
+            'name': 'OpenAI API Key',
+            'vars': [
+              {'name': 'OPENAI_API_KEY', 'label': 'API Key'},
+              {'name': 'OPENAI_BASE_URL', 'secret': false, 'optional': true},
+            ],
+            'link': 'https://platform.openai.com/api-keys',
+          },
+        ],
+      });
+      expect(v2.isV2, isTrue);
+      expect(v2.agentInfo?.name, 'v2-agent');
+      expect(v2.agentCapabilities.loadSession, isTrue);
+      expect(v2.agentCapabilities.session.list, isTrue);
+      expect(v2.agentCapabilities.session.resume, isTrue);
+      expect(v2.agentCapabilities.session.close, isTrue);
+      expect(v2.agentCapabilities.session.delete, isTrue);
+      expect(v2.agentCapabilities.session.additionalDirectories, isTrue);
+      expect(v2.agentCapabilities.session.systemPrompt, isTrue);
+      expect(v2.agentCapabilities.session.fork, isTrue);
+      expect(v2.agentCapabilities.session.archive, isTrue);
+      expect(v2.agentCapabilities.session.status, isTrue);
+      expect(v2.agentCapabilities.session.options, isTrue);
+      expect(v2.agentCapabilities.session.title, isTrue);
+      expect(v2.agentCapabilities.prompt.image, isTrue);
+      expect(v2.agentCapabilities.prompt.audio, isTrue);
+      expect(v2.agentCapabilities.prompt.embeddedContext, isTrue);
+      expect(v2.agentCapabilities.prompt.skill, isTrue);
+      expect(v2.agentCapabilities.mcp.stdio, isTrue);
+      expect(v2.agentCapabilities.mcp.http, isTrue);
+      expect(v2.agentCapabilities.mcp.acp, isTrue);
+      expect(v2.agentCapabilities.auth.logout, isTrue);
+      expect(v2.agentCapabilities.auth.status, isTrue);
+      expect(v2.agentCapabilities.providers, isTrue);
+
+      final terminalMethod = v2.authMethods.first;
+      expect(terminalMethod.id, 'cli-login');
+      expect(terminalMethod.isTerminal, isTrue);
+      expect(terminalMethod.env, {'TOKEN_MODE': 'device'});
+
+      final envVarMethod = v2.authMethods.last;
+      expect(envVarMethod.id, 'openai-api-key');
+      expect(envVarMethod.isEnvVar, isTrue);
+      expect(envVarMethod.vars, hasLength(2));
+      expect(envVarMethod.vars.first.secret, isTrue);
+      expect(envVarMethod.vars.first.optional, isFalse);
+      expect(envVarMethod.vars.last.secret, isFalse);
+      expect(envVarMethod.vars.last.optional, isTrue);
+      expect(
+        envVarMethod.validatedLink,
+        Uri.parse('https://platform.openai.com/api-keys'),
+      );
+
+      // v2 without authMethods does not imply auth.logout, and without mcp
+      // stdio defaults to false.
+      final minimalV2 = AcpInitializeResult.fromJson({
+        'protocolVersion': 2,
+        'info': {'name': 'min', 'version': '1.0.0'},
+        'capabilities': {'session': <String, Object?>{}},
+      });
+      expect(minimalV2.isV2, isTrue);
+      expect(minimalV2.agentCapabilities.loadSession, isTrue);
+      expect(minimalV2.agentCapabilities.session.list, isTrue);
+      expect(minimalV2.agentCapabilities.mcp.stdio, isFalse);
+      expect(minimalV2.agentCapabilities.auth.logout, isFalse);
+    });
+
+    test('parses v2 config options, permissions, security warnings, diffs, and token usage', () {
+      final config = AcpSessionConfigOption.fromJson({
+        'configId': 'model',
+        'name': 'Model',
+        'type': 'select',
+        'currentValue': 'gpt-5',
+        'options': [
+          {
+            'groupId': 'featured',
+            'name': 'Featured',
+            'options': [
+              {'value': 'gpt-5', 'name': 'GPT-5'},
+            ],
+          },
+        ],
+      }) as AcpSelectConfigOption;
+      expect(config.id, 'model');
+      expect(config.groups.single.id, 'featured');
+
+      final longWarning = 'W' * 600;
+      final perm = AcpPermissionRequest.fromJson({
+        'sessionId': 's1',
+        'title': 'Approve shell command',
+        'description': 'Runs tests in workspace',
+        'subject': {
+          'type': 'command',
+          'command': 'dart test',
+          'cwd': '/repo',
+          'toolCallId': 'call_1',
+          'terminalId': 'term_1',
+        },
+        'options': [
+          {
+            'optionId': 'always',
+            'name': 'Always allow',
+            'kind': 'allow_always',
+            '_meta': {
+              'agy.security.warning': {
+                'title': 'Broad scope',
+                'message': longWarning,
+              },
+            },
+          },
+        ],
+      });
+      expect(perm.isV2, isTrue);
+      expect(perm.title, 'Approve shell command');
+      expect(perm.description, 'Runs tests in workspace');
+      expect(perm.subject, isA<AcpCommandPermissionSubject>());
+      final cmdSubject = perm.subject! as AcpCommandPermissionSubject;
+      expect(cmdSubject.command, 'dart test');
+      expect(cmdSubject.cwd, '/repo');
+      expect(cmdSubject.terminalId, 'term_1');
+      expect(perm.toolCall.toolCallId, 'call_1');
+      final warning = perm.options.single.securityWarning;
+      expect(warning, isNotNull);
+      expect(warning!.displayText.length, 515);
+      expect(warning.displayText, endsWith('...'));
+
+      // v2 tool_call permission preserves inner toolCall title separately from prompt title.
+      final toolPerm = AcpPermissionRequest.fromJson({
+        'sessionId': 's1',
+        'title': 'Prompt copy title',
+        'subject': {
+          'type': 'tool_call',
+          'toolCall': {
+            'toolCallId': 'tc_1',
+            'title': 'Edit main.dart',
+            'kind': 'edit',
+          },
+        },
+        'options': [
+          {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+        ],
+      });
+      expect(toolPerm.isV2, isTrue);
+      expect(toolPerm.title, 'Prompt copy title');
+      expect(toolPerm.toolCall.title, 'Edit main.dart');
+
+      // v2 diff with changes + patch.
+      final diff = AcpToolContent.fromJson({
+        'type': 'diff',
+        'changes': [
+          {
+            'operation': 'move',
+            'oldPath': '/repo/a.dart',
+            'path': '/repo/b.dart',
+            'fileType': 'text',
+          },
+        ],
+        'patch': {'format': 'git_patch', 'text': '@@ -1 +1 @@\n-old\n+new\n'},
+      }) as AcpToolDiff;
+      expect(diff.isV2, isTrue);
+      expect(diff.path, '/repo/b.dart');
+      expect(diff.changes.single.operation, 'move');
+      expect(diff.changes.single.oldPath, '/repo/a.dart');
+      expect(diff.patch?.format, 'git_patch');
+
+      // AcpMcpServerConfig with ACP transport & v2 stdio encoding.
+      final acpServer = AcpMcpServerConfig(
+        id: 'local-1',
+        name: 'monkeyssh-tools',
+        transport: AcpMcpServerTransport.acp,
+        serverId: 'monkeyssh:7a72',
+      );
+      expect(acpServer.toAcpJson(isV2: true), {
+        'type': 'acp',
+        'name': 'monkeyssh-tools',
+        'serverId': 'monkeyssh:7a72',
+      });
+      expect(AcpMcpServerValidation.server(acpServer), isNull);
+
+      final stdioServer = AcpMcpServerConfig(
+        id: 'stdio-1',
+        name: 'git',
+        transport: AcpMcpServerTransport.stdio,
+        command: '/usr/bin/mcp-git',
+      );
+      expect(stdioServer.toAcpJson().containsKey('type'), isFalse);
+      expect(stdioServer.toAcpJson(isV2: true)['type'], 'stdio');
+
+      // AcpClientCapabilities withMetaExtras & toV2Json.
+      final caps =
+          const AcpClientCapabilities(
+            terminalAuth: true,
+            elicitationForm: true,
+          ).withMetaExtras({
+            'github.com/copilot': {
+              'events': ['subagent.started'],
+            },
+          });
+      final v2Json = caps.toV2Json();
+      expect(v2Json.containsKey('fs'), isFalse);
+      expect(v2Json.containsKey('terminal'), isFalse);
+      expect(v2Json['auth'], {'terminal': <String, Object?>{}});
+      expect(v2Json['_meta'], {
+        'github.com/copilot': {
+          'events': ['subagent.started'],
+        },
+      });
+    });
+
+    test(
+      'parses v2 synchronous prompt response with stopReason as non-async',
+      () {
+        final syncV2 = AcpPromptResult.fromJson({
+          'stopReason': 'end_turn',
+          'messageId': 'msg-1',
+        }, isV2: true);
+        expect(syncV2.isAsyncAck, isFalse);
+        expect(syncV2.stopReason, AcpStopReason.endTurn);
+        expect(syncV2.messageId, 'msg-1');
+
+        final asyncV2 = AcpPromptResult.fromJson({
+          'messageId': 'msg-2',
+        }, isV2: true);
+        expect(asyncV2.isAsyncAck, isTrue);
+        expect(asyncV2.stopReason, AcpStopReason.pending);
+        expect(asyncV2.messageId, 'msg-2');
+
+        final emptyAsyncV2 = AcpPromptResult.fromJson(
+          const <String, Object?>{},
+          isV2: true,
+        );
+        expect(emptyAsyncV2.isAsyncAck, isTrue);
+        expect(emptyAsyncV2.stopReason, AcpStopReason.pending);
+      },
+    );
+
+    test('env_var validatedLink requires https without userInfo or whitespace/control chars', () {
+      Uri? validate(String? link) => AcpAuthMethod(
+        id: 'api-key',
+        name: 'API Key',
+        type: AcpAuthMethod.envVarType,
+        link: link,
+      ).validatedLink;
+
+      expect(
+        validate('https://platform.openai.com/api-keys'),
+        Uri.parse('https://platform.openai.com/api-keys'),
+      );
+      expect(
+        validate('  HTTPS://example.com/keys?ref=1  '),
+        Uri.parse('HTTPS://example.com/keys?ref=1'),
+      );
+      expect(validate('http://platform.openai.com/api-keys'), isNull);
+      expect(validate('https://user:pass@example.com/keys'), isNull);
+      expect(validate('https://user@example.com/keys'), isNull);
+      expect(validate('https://example.com/has space'), isNull);
+      expect(validate('https://example.com/has\nnewline'), isNull);
+      expect(validate('https://example.com/has\u0000nul'), isNull);
+      expect(validate('https:///no-host'), isNull);
+      expect(validate('javascript:alert(1)'), isNull);
+      expect(validate(''), isNull);
+      expect(validate(null), isNull);
     });
   });
 }
