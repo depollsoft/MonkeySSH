@@ -22,12 +22,14 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     late AgentManagementViewModel model;
     late List<AgentRuntimeInfo> runtimes;
     late bool permitted;
+    late int providerRefreshes;
     late List<String> failures;
     late List<String> bulkFailures;
     setUp(() {
       service = _Service();
       session = _Session();
       permitted = true;
+      providerRefreshes = 0;
       failures = [];
       bulkFailures = [];
       runtimes = [
@@ -74,7 +76,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         },
         canManageAgents: () async => permitted,
         onRuntimesRefreshed: (_) {},
-        onProvidersRefreshed: () {},
+        onProvidersRefreshed: () => providerRefreshes++,
         showActionResult: (_, result) async => failures.add(result.output),
         showBulkFailures: (labels) async => bulkFailures.addAll(labels),
       );
@@ -697,5 +699,34 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         );
       },
     );
+
+    test('failed recheck keeps runtime status and row order intact', () async {
+      final failedRows = [
+        for (final definition in agentCliRuntimeDefinitions.take(3))
+          AgentRuntimeInfo(
+            definition: definition,
+            status: AgentRuntimeStatus.failed,
+            message: 'The host did not run the check. Try again.',
+          ),
+      ];
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) async => failedRows);
+      await model.refresh();
+      final providerRefreshesBefore = providerRefreshes;
+      final beforeIds = model.runtimes.map((r) => r.definition.id).toList();
+      when(() => service.inspect(session, failedRows.first.definition))
+          .thenAnswer((_) async => failedRows.first);
+
+      await model.recheck(failedRows.first);
+
+      expect(model.runtimes.map((r) => r.definition.id), beforeIds);
+      expect(model.runtimes.first.status, AgentRuntimeStatus.failed);
+      expect(providerRefreshes, providerRefreshesBefore);
+      expect(failures, hasLength(1));
+    });
   });
 }
