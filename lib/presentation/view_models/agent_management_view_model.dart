@@ -276,7 +276,8 @@ class AgentManagementViewModel extends ChangeNotifier {
   }) async {
     final id = runtime.definition.id;
     final update = runtime.status == AgentRuntimeStatus.updateAvailable;
-    final output = TerminalTranscript();
+    // The six rows the agent's row shows.
+    final output = TerminalTranscript(rows: 6);
     _change(() {
       queuedActions.remove(id);
       runningActions.add(id);
@@ -292,7 +293,11 @@ class AgentManagementViewModel extends ChangeNotifier {
         current: runtime,
         onOutput: (chunk) {
           if (!mounted) return;
-          _change(() => output.write(chunk));
+          final hadText = output.hasText;
+          output.write(chunk);
+          // The row's terminal view repaints itself. The row only changes
+          // when the output first shows text.
+          if (!hadText && output.hasText) notifyListeners();
         },
       );
     } on Object catch (error) {

@@ -519,10 +519,15 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       });
       final action = model.runAction(runtime);
       await started.future;
+      var notifications = 0;
+      model.addListener(() => notifications++);
       // The frames of the spinner OpenCode's upgrade draws without a TTY.
       output('\x1b[999D\x1b[J◐  Upgrading');
       output('\x1b[999D\x1b[J◓  Upgrading.');
       expect(model.actionOutput[runtime.definition.id]?.text, '◓  Upgrading.');
+      // Only the first text changes the row; the terminal view repaints the
+      // frames after it.
+      expect(notifications, 1);
 
       result.complete(
         const AgentRuntimeActionResult(succeeded: true, output: 'done'),

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:xterm/xterm.dart';
 
 /// Plays command output through a terminal, so a spinner or progress bar that
@@ -6,25 +8,47 @@ import 'package:xterm/xterm.dart';
 ///
 /// Output from a command run without a PTY never had `\n` turned into `\r\n`,
 /// so [write] does that the way a PTY's ONLCR setting would.
+///
+/// The grid stays [columns] wide and [rows] tall. The command never learns
+/// another size, so a redraw is only interpreted right at the size it
+/// assumed; a view showing [terminal] should clip it, not resize it. Resize
+/// requests in the output are ignored too, since they could ask for a grid
+/// of any size.
 class TerminalTranscript {
-  /// Creates an empty transcript that keeps at most [maxLines] rows.
-  TerminalTranscript({int maxLines = 200})
-    : terminal = Terminal(maxLines: maxLines)
-        ..kittyGraphicsEnabled = false
-        ..setCursorVisibleMode(false)
-        ..resize(columns, rows);
+  /// Creates an empty transcript with a [rows]-row grid that keeps at most
+  /// [maxLines] rows, and never fewer than [rows].
+  TerminalTranscript({int maxLines = 200, this.rows = defaultRows})
+    : terminal = _FixedGridTerminal(
+        columns,
+        rows,
+        maxLines: math.max(maxLines, rows),
+      );
 
-  /// Plays [output] in one go and returns its plain text.
-  static String render(String output, {int maxLines = 1000}) =>
-      (TerminalTranscript(maxLines: maxLines)..write(output)).text;
+  /// Plays [output] in one go and returns all of its plain text.
+  static String render(String output) {
+    // Only line breaks, wraps and escapes add rows. A wrap takes half a row
+    // of printed text, a tab, or an escape that moves the cursor, so this
+    // bounds the rows the output can need.
+    var breaks = 0;
+    for (final unit in output.codeUnits) {
+      if (unit == 0x09 || (unit >= 0x0a && unit <= 0x0c) || unit == 0x1b) {
+        breaks++;
+      }
+    }
+    final maxLines = defaultRows + breaks + 2 * output.length ~/ columns + 1;
+    return (TerminalTranscript(maxLines: maxLines)..write(output)).text;
+  }
 
-  /// Initial grid width. Tools without a TTY assume 80 columns; a wider grid
-  /// keeps a long line they redraw in place from wrapping and leaving its
-  /// first row behind on every frame. A view showing [terminal] resizes it.
+  /// Grid width. Tools without a TTY assume 80 columns; a wider grid keeps a
+  /// long line they redraw in place from wrapping and leaving its first row
+  /// behind on every frame.
   static const columns = 120;
 
-  /// Initial grid height, the 24 rows tools assume without a TTY.
-  static const rows = 24;
+  /// The 24 rows tools assume without a TTY.
+  static const defaultRows = 24;
+
+  /// Grid height.
+  final int rows;
 
   /// The terminal the output plays through.
   final Terminal terminal;
@@ -40,11 +64,12 @@ class TerminalTranscript {
     terminal
       ..write(chunk.replaceAll('\n', '\r\n'))
       ..setCursorVisibleMode(false);
+    if (!_hasText) _hasText = text.isNotEmpty;
   }
 
   /// Whether the output has shown any text yet. It stays true once it has, so
   /// a spinner clearing its line between frames does not hide the output.
-  bool get hasText => _hasText = _hasText || text.isNotEmpty;
+  bool get hasText => _hasText;
 
   /// Scrollback and screen as plain text, with soft-wrapped rows joined,
   /// trailing spaces removed and blank lines at either end dropped.
@@ -59,6 +84,9 @@ class TerminalTranscript {
         current.clear();
       }
       current.write(line.getText());
+      if (i + 1 < lines.length && lines[i + 1].isWrapped) {
+        current.write(' ' * _gapBeforeWrap(line, lines[i + 1]));
+      }
     }
     logical.add(current.toString().trimRight());
     final start = logical.indexWhere((line) => line.isNotEmpty);
@@ -66,4 +94,36 @@ class TerminalTranscript {
     final end = logical.lastIndexWhere((line) => line.isNotEmpty);
     return logical.sublist(start, end + 1).join('\n');
   }
+
+  /// Empty cells at the end of [line], which [BufferLine.getText] drops. When
+  /// the line continues on [next] they are a gap inside the text, left by a
+  /// tab or an erase, except the last column a wide character that did not
+  /// fit there left blank.
+  static int _gapBeforeWrap(BufferLine line, BufferLine next) {
+    var end = line.length;
+    while (end > 0 &&
+        line.getCodePoint(end - 1) == 0 &&
+        !(end > 1 && line.getWidth(end - 2) == 2)) {
+      end--;
+    }
+    final gap = line.length - end;
+    return gap > 0 && next.length > 0 && next.getWidth(0) == 2 ? gap - 1 : gap;
+  }
+}
+
+/// A terminal whose grid keeps the size it was created with.
+class _FixedGridTerminal extends Terminal {
+  _FixedGridTerminal(int columns, int rows, {required super.maxLines}) {
+    kittyGraphicsEnabled = false;
+    setCursorVisibleMode(false);
+    super.resize(columns, rows);
+  }
+
+  @override
+  void resize(
+    int newWidth,
+    int newHeight, [
+    int? pixelWidth,
+    int? pixelHeight,
+  ]) {}
 }

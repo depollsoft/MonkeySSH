@@ -1,6 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:xterm/xterm.dart' show TerminalStyle;
+import 'package:xterm/xterm.dart' show TerminalStyle, TerminalTheme;
 
 import '../../app/theme.dart';
 import '../../domain/models/agent_runtime_info.dart';
@@ -1111,10 +1113,11 @@ class _RuntimeRowState extends State<_RuntimeRow> {
   }
 }
 
-/// A running install or update's output in a small read-only terminal sized
-/// to the row, so spinners and progress bars redraw in place. It shows only
-/// the newest rows and lets drags through, so they scroll the page.
-class _ActionOutputTerminal extends StatelessWidget {
+/// A running install or update's output in a small read-only terminal, so
+/// spinners and progress bars redraw in place. It shows the transcript's
+/// whole grid, clipped to the card's width, and lets drags through, so they
+/// scroll the page.
+class _ActionOutputTerminal extends StatefulWidget {
   const _ActionOutputTerminal({
     required this.output,
     required this.label,
@@ -1124,58 +1127,114 @@ class _ActionOutputTerminal extends StatelessWidget {
   final TerminalTranscript output;
   final String label;
 
-  static const _rows = 6;
+  @override
+  State<_ActionOutputTerminal> createState() => _ActionOutputTerminalState();
+}
+
+class _ActionOutputTerminalState extends State<_ActionOutputTerminal> {
+  static const _padding = 6.0;
+
+  // The terminal view repaints on its own. Screen readers get the text at
+  // most once a second, not on every spinner frame.
+  static const _semanticsInterval = Duration(seconds: 1);
+
+  late String _text = widget.output.text;
+  Timer? _semanticsUpdate;
+  late Color _background;
+  late TerminalTheme _theme;
+  late TerminalStyle _textStyle;
+  late double _cellHeight;
 
   @override
-  Widget build(BuildContext context) {
+  void initState() {
+    super.initState();
+    widget.output.terminal.addListener(_outputChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
     final theme = Theme.of(context);
     final terminalTheme = TerminalThemes.defaultThemeForBrightness(
       theme.brightness,
     );
-    const padding = 6.0;
-    final xtermTheme = terminalTheme.toXtermTheme();
-    final textStyle = TerminalStyle.fromTextStyle(
+    _background = terminalTheme.background;
+    _theme = terminalTheme.toXtermTheme();
+    _textStyle = TerminalStyle.fromTextStyle(
       resolveMonospaceTextStyle(
         'JetBrains Mono',
         platform: theme.platform,
         fontSize: 12,
       ),
     );
-    // Exactly [_rows] whole rows: the view rounds its cell height up to a
-    // whole pixel, and any slack above the grid would show part of the row
-    // that scrolled off.
+    // The panel holds exactly the grid's rows: the view rounds its cell
+    // height up to a whole pixel, and any slack above the grid would show
+    // part of the row that scrolled off.
     final painter = MonkeyTerminalPainter(
-      theme: xtermTheme,
-      textStyle: textStyle,
+      theme: _theme,
+      textStyle: _textStyle,
       textScaler: MediaQuery.textScalerOf(context),
     );
-    final cellHeight = painter.cellSize.height;
+    _cellHeight = painter.cellSize.height;
     painter.dispose();
-    return Semantics(
-      container: true,
-      label: '$label output',
-      value: output.text,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        child: ColoredBox(
-          color: terminalTheme.background,
-          child: SizedBox(
-            height: _rows * cellHeight + 2 * padding,
-            child: IgnorePointer(
-              child: MonkeyTerminalView(
-                output.terminal,
-                theme: xtermTheme,
-                textStyle: textStyle,
-                padding: const EdgeInsets.all(padding),
-                readOnly: true,
-                hardwareKeyboardOnly: true,
-              ),
+  }
+
+  @override
+  void didUpdateWidget(_ActionOutputTerminal oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.output != widget.output) {
+      oldWidget.output.terminal.removeListener(_outputChanged);
+      widget.output.terminal.addListener(_outputChanged);
+      _text = widget.output.text;
+    }
+  }
+
+  @override
+  void dispose() {
+    _semanticsUpdate?.cancel();
+    widget.output.terminal.removeListener(_outputChanged);
+    super.dispose();
+  }
+
+  void _outputChanged() {
+    _semanticsUpdate ??= Timer(_semanticsInterval, () {
+      _semanticsUpdate = null;
+      if (mounted) setState(() => _text = widget.output.text);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    // The terminal's own scroller stays out of reach, so assistive scrolling
+    // cannot leave the panel stuck away from the newest rows.
+    excludeSemantics: true,
+    label: '${widget.label} output',
+    value: _text,
+    child: ClipRRect(
+      borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+      child: ColoredBox(
+        color: _background,
+        child: SizedBox(
+          height: widget.output.rows * _cellHeight + 2 * _padding,
+          child: IgnorePointer(
+            child: MonkeyTerminalView(
+              widget.output.terminal,
+              theme: _theme,
+              textStyle: _textStyle,
+              padding: const EdgeInsets.all(_padding),
+              // The command drew for the transcript's width; reflowing it
+              // to the card would leave a redrawn line's wrapped rows
+              // behind.
+              resizeTerminalToViewport: false,
+              readOnly: true,
+              hardwareKeyboardOnly: true,
             ),
           ),
         ),
       ),
-    );
-  }
+    ),
+  );
 }
 
 class _DetailLine extends StatelessWidget {

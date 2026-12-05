@@ -1224,6 +1224,8 @@ void main() {
     );
     final node = tester.getSemantics(panel);
     expect(node.label, '${definition.label} output');
+    // The terminal's own scroller is hidden from screen readers.
+    expect(node.childrenCount, 0);
     expect(node.value, startsWith('line 1\n'));
     expect(node.value, endsWith('line 20\n◓  Updating.'));
 
@@ -1241,6 +1243,61 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(panel, findsNothing);
+    semantics.dispose();
+  });
+
+  testWidgets('live output redraws lines wider than the card in place', (
+    tester,
+  ) async {
+    tester.view
+      ..physicalSize = const Size(400, 500)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final semantics = tester.ensureSemantics();
+    final result = Completer<AgentRuntimeActionResult>();
+    late ValueChanged<String> output;
+    when(
+      () => service.installOrUpdate(
+        session,
+        agentCliRuntimeDefinitions.first,
+        update: true,
+        current: runtimes.first,
+        onOutput: any(named: 'onOutput'),
+      ),
+    ).thenAnswer((invocation) {
+      output = invocation.namedArguments[#onOutput] as ValueChanged<String>;
+      return result.future;
+    });
+    await pumpScreen(tester);
+    await tester.tap(find.byKey(const ValueKey('agent-action-cli:claude')));
+    await pumpFrames(tester);
+
+    // Both lines are wider than the card. The status line arrives before the
+    // panel lays out, the second progress frame after.
+    final status = 'Resolving ${List.filled(5, 'package-name').join(', ')}';
+    String bar(int percent) =>
+        '[${'#' * (percent ~/ 2)}${'.' * (50 - percent ~/ 2)}] $percent%';
+    output('$status\n${bar(10)}');
+    await pumpFrames(tester);
+    output('\r${bar(20)}');
+    // Screen readers get the new text within a second.
+    await tester.pump(const Duration(seconds: 1));
+
+    final panel = find.byKey(const ValueKey('agent-output-cli:claude'));
+    expect(tester.getSemantics(panel).value, '$status\n${bar(20)}');
+    // The panel's top row is where the status line starts.
+    final terminal = tester
+        .widget<MonkeyTerminalView>(
+          find.descendant(of: panel, matching: find.byType(MonkeyTerminalView)),
+        )
+        .terminal;
+    final lines = terminal.lines;
+    expect(lines[lines.length - terminal.viewHeight].getText(), status);
+
+    result.complete(
+      const AgentRuntimeActionResult(succeeded: true, output: 'updated'),
+    );
+    await tester.pumpAndSettle();
     semantics.dispose();
   });
 
