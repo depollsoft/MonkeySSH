@@ -432,59 +432,70 @@ void registerWidgetAcpEntryActionsTests() {
     testWidgets('the corner takes taps where it hangs below its row', (
       tester,
     ) async {
+      final long = '${List.filled(30, 'w').join(' ')} end';
       await _pumpThread(tester, [
-        _reply('msg-1', '${List.filled(30, 'w').join(' ')} end'),
+        _reply('msg-1', long),
         _reply('msg-2', 'Next.'),
       ], textScale: 8 / 15);
       final row = tester.getRect(find.byType(AcpTrailingCorner).first);
+      final next = tester.getRect(find.byType(AcpTrailingCorner).last);
       final corner = tester.getRect(_corner.first);
+      // Both corners reach into the gap between the rows.
       expect(corner.bottom, greaterThan(row.bottom + 4));
+      expect(tester.getRect(_corner.last).top, lessThan(row.bottom + 3));
 
-      // Below the row, in the gap before the next one.
-      await tester.tapAt(Offset(corner.center.dx, row.bottom + 3));
-      await tester.pumpAndSettle();
-      expect(_actions, findsOneWidget);
+      Future<String> copyAt(double y) async {
+        _copies.clear();
+        await tester.tapAt(Offset(corner.center.dx, y));
+        await tester.pumpAndSettle();
+        expect(_actions, findsOneWidget);
+        // The open icons hang at the same height.
+        final copy = tester.getRect(findTooltip('Copy message'));
+        await tester.tapAt(Offset(copy.center.dx, y));
+        await tester.pumpAndSettle();
+        return _copies.single.$1;
+      }
 
-      // The open icons hang there too.
-      final copy = tester.getRect(findTooltip('Copy message'));
-      await tester.tapAt(Offset(copy.center.dx, row.bottom + 3));
-      await tester.pumpAndSettle();
-      expect(_copies, hasLength(1));
+      // The gap belongs to the nearer corner: the row above just below it,
+      // the row below just above it.
+      expect(await copyAt(row.bottom + 3), long);
+      expect(await copyAt(next.top - 1), 'Next.');
     });
 
     testWidgets('text under the corner tap area keeps its taps', (
       tester,
     ) async {
-      final links = <String>[];
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Align(
-            alignment: Alignment.topLeft,
-            child: SizedBox(
-              width: 200,
-              child: AcpTrailingCorner(
-                corner: GestureDetector(
-                  onTap: () => links.add('corner'),
-                  child: const SizedBox(
-                    width: 40,
-                    height: 32,
-                    child: Center(
-                      child: Text('9:42', style: TextStyle(fontSize: 8)),
-                    ),
+      final taps = <String>[];
+      Widget layout({Widget? actions}) => MaterialApp(
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 200,
+            child: AcpTrailingCorner(
+              corner: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => taps.add('corner'),
+                child: const SizedBox(
+                  width: 40,
+                  height: 32,
+                  child: Center(
+                    child: Text('9:42', style: TextStyle(fontSize: 8)),
                   ),
                 ),
-                child: GestureDetector(
-                  onTap: () => links.add('text'),
-                  child: Text(
-                    '${'x' * 20} end',
-                    style: const TextStyle(fontSize: 10, height: 1),
-                  ),
+              ),
+              actions: actions,
+              child: GestureDetector(
+                onTap: () => taps.add('text'),
+                child: Text(
+                  '${'x' * 20} end',
+                  style: const TextStyle(fontSize: 10, height: 1),
                 ),
               ),
             ),
           ),
         ),
       );
+      await tester.pumpWidget(layout());
       final render = tester.renderObject<RenderAcpTrailingCorner>(
         find.byType(AcpTrailingCorner),
       );
@@ -492,12 +503,21 @@ void registerWidgetAcpEntryActionsTests() {
       expect(tester.getSize(find.byType(AcpTrailingCorner)).height, 20);
       // The tap area reaches over the full first line; its glyphs win there.
       await tester.tapAt(const Offset(190, 5));
-      expect(links, ['text']);
+      expect(taps, ['text']);
       await tester.tap(find.text('9:42'));
-      expect(links, ['text', 'corner']);
+      expect(taps, ['text', 'corner']);
       // Beside the short last line there is no text to give way to.
-      await tester.tapAt(const Offset(165, 15));
-      expect(links, ['text', 'corner', 'corner']);
+      await tester.tapAt(const Offset(162, 15));
+      expect(taps, ['text', 'corner', 'corner']);
+
+      // Open actions paint a surface over that text, so it no longer wins.
+      taps.clear();
+      await tester.pumpWidget(
+        layout(actions: const SizedBox(width: 64, height: 32)),
+      );
+      expect(render.debugActionsCoverText, isTrue);
+      await tester.tapAt(const Offset(190, 5));
+      expect(taps, ['corner']);
     });
 
     testWidgets('never reaches over the line above at a small text size', (

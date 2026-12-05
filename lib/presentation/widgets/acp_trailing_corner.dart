@@ -538,7 +538,9 @@ class RenderAcpTrailingCorner extends RenderBox
 
   /// Whether a tap at [position] in the corner's box belongs to the content
   /// under it: outside what the corner draws, and on text or other content.
+  /// Not while the open actions' surface hides that content.
   bool _cornerYields(Offset position, Offset offset, Size size) =>
+      !(_actionsCoverText && _actions != null) &&
       (offset & size).contains(position) &&
       !_cornerVisible.shift(offset).contains(position) &&
       _contentBoxes.any((box) => box.contains(position));
@@ -574,15 +576,33 @@ class RenderAcpTrailingCorner extends RenderBox
     }
     return false;
   }
+
+  /// How far [position] is from the centre of the corner or actions box it
+  /// falls in outside this box; null when it falls in neither.
+  double? overflowDistance(Offset position) {
+    if (!hasSize || size.contains(position)) return null;
+    double? nearest;
+    for (final box in [_corner, _actions]) {
+      if (box == null) continue;
+      final rect =
+          (box.parentData! as AcpTrailingCornerParentData).offset & box.size;
+      if (!rect.contains(position)) continue;
+      final distance = (position - rect.center).distance;
+      if (nearest == null || distance < nearest) nearest = distance;
+    }
+    return nearest;
+  }
 }
 
-/// Lets the corners of the [AcpTrailingCorner]s under [child] take taps
-/// where they reach outside it.
+/// Lets the corners of [AcpTrailingCorner]s take taps where they reach
+/// outside their row. Wrap each row of a list in one.
 ///
 /// A corner on a shared last line adds no height, so its tap area hangs
-/// below its row, and above a one-line row. The boxes between this widget
-/// and the corner drop positions outside their bounds; this one hands them
-/// to the corner directly. Wrap a whole row in it.
+/// below its row, into the gap that belongs to the next row, and above a
+/// one-line row. The boxes between a row and its corner drop positions
+/// outside their bounds. So a tap that nothing in this row takes is offered
+/// to the corners of this row and of the rows before and after it; where
+/// two corners reach the same spot, the nearer one takes it.
 class AcpTrailingCornerOverflow extends SingleChildRenderObjectWidget {
   /// Creates the wrapper.
   const AcpTrailingCornerOverflow({required Widget super.child, super.key});
@@ -594,37 +614,70 @@ class AcpTrailingCornerOverflow extends SingleChildRenderObjectWidget {
 
 /// Render object for [AcpTrailingCornerOverflow].
 class RenderAcpTrailingCornerOverflow extends RenderProxyBox {
-  /// How far outside this box a corner can reach: its tap area is at most
+  /// How far outside its row a corner can reach: its tap area is at most
   /// this much taller than what it draws, on either side.
   static const reach = 16.0;
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     if (super.hitTest(result, position: position)) return true;
-    if (!(const Offset(0, -reach) & Size(size.width, size.height + 2 * reach))
-        .contains(position)) {
-      return false;
-    }
-    var hit = false;
+    final toGlobal = getTransformTo(null);
+    final global = MatrixUtils.transformPoint(toGlobal, position);
+    final candidates = <(double, RenderAcpTrailingCorner, Matrix4)>[];
     void visit(RenderObject node) {
-      if (hit) return;
       if (node is RenderBox && !node.hasSize) return;
       if (node is RenderOffstage && node.offstage) return;
       if (node is RenderAcpTrailingCorner) {
-        hit = result.addWithPaintTransform(
-          transform: node.getTransformTo(this),
-          position: position,
-          hitTest: (result, transformed) =>
-              node.hitTestOverflow(result, position: transformed),
+        final fromGlobal = Matrix4.tryInvert(node.getTransformTo(null));
+        if (fromGlobal == null) return;
+        final distance = node.overflowDistance(
+          MatrixUtils.transformPoint(fromGlobal, global),
         );
+        if (distance != null) {
+          candidates.add((distance, node, fromGlobal.multiplied(toGlobal)));
+        }
         return;
       }
       node.visitChildren(visit);
     }
 
-    visit(this);
-    if (hit) result.add(BoxHitTestEntry(this, position));
-    return hit;
+    for (final row in _rows()) {
+      if (!row.attached || !row.hasSize) continue;
+      final fromGlobal = Matrix4.tryInvert(row.getTransformTo(null));
+      if (fromGlobal == null) continue;
+      final local = MatrixUtils.transformPoint(fromGlobal, global);
+      if ((Offset.zero & row.size).inflate(reach).contains(local)) visit(row);
+    }
+    candidates.sort((a, b) => a.$1.compareTo(b.$1));
+    for (final (_, corner, transform) in candidates) {
+      final hit = result.addWithRawTransform(
+        transform: transform,
+        position: position,
+        hitTest: (result, transformed) =>
+            corner.hitTestOverflow(result, position: transformed),
+      );
+      if (hit) {
+        result.add(BoxHitTestEntry(this, position));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// This row and, in a list, the rows either side of it.
+  Iterable<RenderBox> _rows() sync* {
+    yield this;
+    RenderObject child = this;
+    while (child.parent != null && child.parent is! RenderSliver) {
+      child = child.parent!;
+    }
+    final data = child.parentData;
+    if (child.parent is! RenderSliver ||
+        data is! ContainerParentDataMixin<RenderBox>) {
+      return;
+    }
+    if (data.previousSibling case final previous?) yield previous;
+    if (data.nextSibling case final next?) yield next;
   }
 }
 
