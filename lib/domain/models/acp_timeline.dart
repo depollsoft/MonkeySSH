@@ -284,6 +284,39 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   );
 }
 
+/// Image results reported in typed tool content, before history drops bytes.
+enum AcpToolImageResults {
+  /// No image was reported in typed content.
+  none,
+
+  /// Exactly one image was reported and it is visible to the user.
+  single,
+
+  /// Multiple visible images cannot be paired with a single read location.
+  multiple,
+
+  /// At least one image excludes the user. Raw duplicates have no reliable audience.
+  restricted;
+
+  static AcpToolImageResults _from(List<AcpToolContent> content) {
+    var result = none;
+    for (final item in content) {
+      if (item case AcpToolContentBlock(
+        content: AcpImageContent(:final annotations),
+      )) {
+        final audience = annotations?.audience;
+        if (audience != null &&
+            audience.isNotEmpty &&
+            !audience.contains('user')) {
+          return restricted;
+        }
+        result = result == none ? single : multiple;
+      }
+    }
+    return result;
+  }
+}
+
 /// A single tool call assembled by merging its initial `tool_call` update with
 /// every later `tool_call_update` that shares the same tool-call identifier.
 @immutable
@@ -298,6 +331,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.toolKind,
     this.status,
     List<AcpToolContent> content = const <AcpToolContent>[],
+    AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     this.rawInput,
     this.rawOutput,
@@ -316,6 +350,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.streamedTerminalExitCode,
     this.streamedTerminalSignal,
   }) : content = List<AcpToolContent>.unmodifiable(content),
+       imageResults = imageResults ?? AcpToolImageResults._from(content),
        locations = List<AcpToolLocation>.unmodifiable(locations),
        meta = meta.isEmpty
            ? const <String, Object?>{}
@@ -345,6 +380,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
 
   /// Latest known content payloads.
   final List<AcpToolContent> content;
+
+  /// Count and visibility of image results, retained even when [content] is trimmed.
+  final AcpToolImageResults imageResults;
 
   /// Latest known associated file locations.
   final List<AcpToolLocation> locations;
@@ -525,6 +563,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       status: nextStatus,
       content: nextContent,
       locations: nextLocations,
+      imageResults: update.content == null ? imageResults : null,
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
       parentToolCallId: child == null
@@ -567,6 +606,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status ?? this.status,
     content: content,
     locations: locations,
+    imageResults: imageResults,
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
     parentToolCallId: parentToolCallId,
@@ -596,6 +636,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           reason == other.reason &&
           toolKind == other.toolKind &&
           status == other.status &&
+          imageResults == other.imageResults &&
           const DeepCollectionEquality().equals(rawInput, other.rawInput) &&
           const DeepCollectionEquality().equals(rawOutput, other.rawOutput) &&
           parentToolCallId == other.parentToolCallId &&
@@ -630,6 +671,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     name,
     toolKind,
     status,
+    imageResults,
     const DeepCollectionEquality().hash(rawInput),
     const DeepCollectionEquality().hash(rawOutput),
     parentToolCallId,
@@ -1589,6 +1631,7 @@ class AcpTimelineBuilder {
       toolKind: defaults?.toolKind,
       status: defaults?.status,
       content: defaults?.content ?? const [],
+      imageResults: defaults?.imageResults,
       locations: defaults?.locations ?? const [],
       rawInput: defaults?.rawInput,
       rawOutput: defaults?.rawOutput,
@@ -2308,6 +2351,7 @@ class AcpTimelineBuilder {
       reason: reason,
       toolKind: entry.toolKind,
       status: entry.status,
+      imageResults: entry.imageResults,
       content: [
         for (var i = 0; i < entry.content.length; i++)
           if (keptContent.contains(i)) entry.content[i],
@@ -2706,6 +2750,12 @@ Object? _boundStructuredToolPayload(
     return truncated.isEmpty ? const {'_truncated': true} : truncated;
   }
   if (payload is Map) {
+    if (payload
+        case {'type': 'image', 'annotations': {'audience': final List audience}}
+        when audience.isNotEmpty && !audience.contains('user')) {
+      // Do not trim away the audience but keep the image or its URI.
+      return const {'_truncated': true};
+    }
     final result = <String, Object?>{};
     // Reserve space for `{"_truncated":true}` framing overhead.
     var remaining = maxBytes - 20;
@@ -2745,6 +2795,13 @@ Object? _boundStructuredToolPayload(
       final value = entry.value;
       final Object? boundedValue;
       if (value is String) {
+        // A partial base64 image isn't a smaller image. Keep its metadata so
+        // a file read can still show the original without retaining junk.
+        if (key == 'data' &&
+            payload['type'] == 'image' &&
+            _approximateJsonBytes(value) > valueBudget) {
+          continue;
+        }
         final isOutputField = const {
           'stdout',
           'stderr',

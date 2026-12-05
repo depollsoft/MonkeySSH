@@ -22,6 +22,10 @@ import '../../domain/models/acp_session_state.dart' as d;
 import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_updates.dart' as d;
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/services/remote_file_service.dart'
+    show normalizeSftpAbsolutePath;
+import '../screens/sftp_browser_logic.dart'
+    show isPreviewableImageFileName, isSvgFileName;
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
@@ -765,8 +769,16 @@ AcpImageContent? _mapImage(d.AcpImageContent block) {
   final cached = _sharedMappedImages[block];
   if (cached != null) return cached;
   final uri = block.uri;
-  final data = block.data;
-  final mimeType = block.mimeType.isEmpty ? null : block.mimeType;
+  var data = block.data;
+  var mimeType = block.mimeType.isEmpty ? null : block.mimeType;
+  if (data.startsWith('data:')) {
+    final separator = data.indexOf(',');
+    final header = separator < 0 ? '' : data.substring(5, separator);
+    if (header.toLowerCase().endsWith(';base64')) {
+      mimeType ??= header.substring(0, header.length - ';base64'.length);
+      data = data.substring(separator + 1);
+    }
+  }
   AcpImageContent? image;
   // Preflight the decoded size from the base64 length before ever decoding, so
   // an oversized payload can never force an unbounded allocation into memory.
@@ -914,7 +926,12 @@ AcpToolCallEntry _mapToolCall(
 
   final diffs = <AcpDiff>[];
   final audio = <AcpAudioClip>[];
-  final (images, outputText) = _extractRawToolOutput(entry.rawOutput);
+  final rawOutputForUser =
+      entry.imageResults == d.AcpToolImageResults.restricted
+      ? null
+      : entry.rawOutput;
+  final (images, outputText, trimmedImages, hiddenRawImage) =
+      _extractRawToolOutput(rawOutputForUser);
   final outputBlocks = <String>[];
   final resources = <AcpResourceRef>[];
   final terminalIds = <String>{};
@@ -1038,9 +1055,11 @@ AcpToolCallEntry _mapToolCall(
   final hasInlineMcpUi = rawMcpUiAttachments.any(
     (attachment) => attachment.inlineResource != null,
   );
-  final rawOutputForDisplay = hasInlineMcpUi
-      ? _stripMcpUiResourcesFromRawOutput(entry.rawOutput)
-      : entry.rawOutput;
+  final rawOutputForDisplay = hiddenRawImage
+      ? null
+      : hasInlineMcpUi
+      ? _stripMcpUiResourcesFromRawOutput(rawOutputForUser)
+      : rawOutputForUser;
   final formattedOutput =
       visibleOutputBlocks.isEmpty && images.isEmpty && audio.isEmpty
       ? (identical(rawOutputForDisplay, entry.rawOutput)
@@ -1185,10 +1204,56 @@ AcpToolCallEntry _mapToolCall(
       sessionLinks: sessionLinks.values.toList(growable: false),
       locations: mappedLocations,
       diffs: diffs,
-      images: images,
+      images: _readImagePreviews(entry, presentation, images, trimmedImages),
       audio: audio,
     ),
   );
+}
+
+/// A completed read can outlive its embedded image bytes in bounded history.
+/// Only pair a single result with an unambiguous raster file on this host.
+List<AcpImageContent> _readImagePreviews(
+  d.AcpToolCallEntry entry,
+  AcpToolPresentation? presentation,
+  List<AcpImageContent> images,
+  int trimmedImages,
+) {
+  if (presentation is! AcpReadToolPresentation ||
+      entry.status != d.AcpToolStatus.completed ||
+      images.length + trimmedImages > 1 ||
+      entry.imageResults == d.AcpToolImageResults.restricted ||
+      entry.imageResults == d.AcpToolImageResults.multiple ||
+      (images.isEmpty &&
+          trimmedImages == 0 &&
+          entry.imageResults != d.AcpToolImageResults.single)) {
+    return images;
+  }
+  // Prefer the link the user can open: the input may be relative even when
+  // the agent reports an absolute location for the same file.
+  final path = entry.locations.firstOrNull?.path ?? presentation.filePath;
+  if (path == null ||
+      !isPreviewableImageFileName(path) ||
+      isSvgFileName(path) ||
+      path.startsWith('//') ||
+      path.startsWith(r'\\') ||
+      entry.locations.any((location) => location.path != path)) {
+    return images;
+  }
+  // POSIX paths from tools are literal: do not decode '%' or strip '#'.
+  final uri = path.startsWith('/') ? path : normalizeSftpAbsolutePath(path);
+  if (uri == null) return images;
+  final image = images.firstOrNull;
+  final source = image?.uri;
+  if (source != null &&
+      (source.startsWith('/') || source.startsWith('file:'))) {
+    return images;
+  }
+  final embedded =
+      image?.dataUri ??
+      (source != null && source.startsWith('data:') ? source : null);
+  return [
+    AcpImageContent(uri: uri, dataUri: embedded, mimeType: image?.mimeType),
+  ];
 }
 
 /// [formatAcpToolPayload] memoised per decoded JSON payload object, which the
@@ -1208,39 +1273,40 @@ AcpToolCallEntry _mapToolCall(
   );
 }
 
-(List<AcpImageContent>, List<String>) _extractRawToolOutput(Object? rawOutput) {
+(List<AcpImageContent>, List<String>, int, bool) _extractRawToolOutput(
+  Object? rawOutput,
+) {
   const maxImages = 8;
   const maxNodes = 256;
   final images = <AcpImageContent>[];
   final output = <String>[];
   var visitedNodes = 0;
+  var trimmedImages = 0;
+  var hiddenImage = false;
 
   void visit(Object? value, int depth) {
     if (visitedNodes++ >= maxNodes || value == null || depth > 6) return;
     if (value is Map) {
       final map = value;
       if (map['type']?.toString().toLowerCase() == 'image') {
+        if (map['annotations'] case {'audience': final List audience}
+            when audience.isNotEmpty && !audience.contains('user')) {
+          hiddenImage = true;
+          return;
+        }
         if (images.length >= maxImages) return;
-        var data = map['data'] is String ? map['data']! as String : '';
-        var mimeType = map['mimeType'] is String
+        final data = map['data'] is String ? map['data']! as String : '';
+        final mimeType = map['mimeType'] is String
             ? map['mimeType']! as String
             : (map['mime_type'] is String ? map['mime_type']! as String : '');
         final uri = map['uri'] is String ? map['uri']! as String : null;
-        if (data.startsWith('data:')) {
-          final separator = data.indexOf(',');
-          final header = separator < 0 ? '' : data.substring(5, separator);
-          if (separator >= 0 && header.toLowerCase().endsWith(';base64')) {
-            if (mimeType.isEmpty) {
-              mimeType = header.substring(0, header.length - ';base64'.length);
-            }
-            data = data.substring(separator + 1);
-          }
-        }
         final image = _mapImage(
           d.AcpImageContent(data: data, mimeType: mimeType, uri: uri),
         );
         if (image != null && !images.contains(image)) {
           images.add(image);
+        } else if (image == null && map['_truncated'] == true) {
+          trimmedImages++;
         }
         return;
       }
@@ -1277,7 +1343,7 @@ AcpToolCallEntry _mapToolCall(
   }
 
   visit(rawOutput, 0);
-  return (images, output);
+  return (images, output, trimmedImages, hiddenImage);
 }
 
 bool _isRawMcpUiResourceEntry(Map<Object?, Object?> map) {

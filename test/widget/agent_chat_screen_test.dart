@@ -65,6 +65,7 @@ import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
@@ -2262,6 +2263,72 @@ void main() {
     expect(pillSafeAreas, isNotEmpty);
   });
 
+  testWidgets(
+    'a trimmed Copilot view loads the remote PNG for preview and zoom',
+    (tester) async {
+      const path = '/tmp/capture #1.png';
+      final png = buildTestPng(80, 40);
+      final data = base64Encode([...png, ...List<int>.filled(2048, 0)]);
+      final history =
+          AcpTimelineBuilder(
+            limits: const AcpTimelineLimits(maxEntryBytes: 1024),
+          )..apply(
+            AcpToolCallUpdate(
+              toolCallId: 'view',
+              isInitial: true,
+              title: 'Viewing capture',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: path)],
+              rawInput: const {'path': 'capture #1.png'},
+              rawOutput: {
+                'content': [
+                  {'type': 'image', 'mimeType': 'image/png', 'data': data},
+                ],
+              },
+            ),
+          );
+      final timeline = history.snapshot();
+      expect(timeline.overflowed, isTrue);
+      expect(
+        jsonEncode((timeline.entries.single as AcpToolCallEntry).rawOutput),
+        isNot(contains('"data"')),
+      );
+      final sftp = MockSftpClient();
+      final file = MockSftpFile();
+      when(() => sftp.stat(path))
+          .thenAnswer((_) async => SftpFileAttrs(size: png.length));
+      when(() => sftp.open(path)).thenAnswer((_) async => file);
+      when(file.read).thenAnswer((_) => Stream.value(png));
+      when(file.close).thenAnswer((_) async {});
+
+      await tester.pumpWidget(
+        _wrap(
+          FakeAcpSessionManager(sessions: [fakeAcpSession(timeline: timeline)]),
+          hasActiveSshSession: true,
+          sftpClient: sftp,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final preview = find.byType(AcpInlineImage);
+      expect(
+        find.descendant(of: preview, matching: find.byType(Image)),
+        findsOneWidget,
+      );
+      verify(file.close).called(1);
+      await tester.tap(preview);
+      await tester.pumpAndSettle();
+      expect(find.text('capture #1.png'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(ImageViewerScreen),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('opens an inline image at source resolution for zooming', (
     tester,
   ) async {
@@ -2323,6 +2390,50 @@ void main() {
     );
     final zoomDecode = zoomImage.image as ResizeImage;
     expect((zoomDecode.width, zoomDecode.height), (2048, 128));
+  });
+
+  testWidgets('file image URI preserves a literal colon suffix over SFTP', (
+    tester,
+  ) async {
+    const path = '/tmp/screen #1.png:42';
+    const uri = 'file:///tmp/screen%20%231.png:42';
+    final png = buildTestPng(80, 40);
+    final sftp = MockSftpClient();
+    final file = MockSftpFile();
+    when(() => sftp.stat(path))
+        .thenAnswer((_) async => SftpFileAttrs(size: png.length));
+    when(() => sftp.open(path)).thenAnswer((_) async => file);
+    when(file.read).thenAnswer((_) => Stream.value(png));
+    when(file.close).thenAnswer((_) async {});
+    final session = fakeAcpSession(
+      timeline: AcpTimeline(
+        entries: [
+          AcpMessageEntry(
+            role: AcpMessageRole.user,
+            order: 0,
+            content: const [
+              AcpImageContent(data: '', mimeType: 'image/png', uri: uri),
+            ],
+          ),
+        ],
+      ),
+    );
+    await tester.pumpWidget(
+      _wrap(
+        FakeAcpSessionManager(sessions: [session]),
+        hasActiveSshSession: true,
+        sftpClient: sftp,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(AcpInlineImage),
+        matching: find.byType(Image),
+      ),
+      findsOneWidget,
+    );
+    verify(() => sftp.open(path)).called(1);
   });
 
   testWidgets('renders a persistent session rail on wide layouts', (

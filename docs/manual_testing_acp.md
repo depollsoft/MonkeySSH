@@ -276,6 +276,9 @@ the concurrency choice must not stop an already running session.
 
 - Send a small image, text file, and remote SFTP file. Verify previews, removal,
   retry, and prompt ordering.
+- Ask Copilot to view a remote PNG larger than 512 KiB. Its preview should
+  appear in the tool card without expanding it. Tap the preview to zoom,
+  then expand the tool details and open the original file link.
 - Try an unsupported or oversized attachment. The UI must reject it clearly
   without sending partial content.
 - Confirm image/resource bytes appear only in the intended session and are not

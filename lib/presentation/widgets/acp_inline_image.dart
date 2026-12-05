@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -51,7 +52,9 @@ String acpImageViewerTitle(AcpImageContent image) {
     return 'Image';
   }
   String? name;
-  if (uri.startsWith('/') || uri.startsWith('~')) {
+  if (uri.startsWith('/') ||
+      uri.startsWith('~') ||
+      RegExp('^[A-Za-z]:/').hasMatch(uri)) {
     name = uri.split('/').lastWhere((s) => s.isNotEmpty, orElse: () => '');
   } else {
     try {
@@ -156,6 +159,11 @@ final class _AcpInlineImageCache {
   void clear() {
     _entries.clear();
     _retainedBytes = 0;
+  }
+
+  void remove(String key) {
+    final entry = _entries.remove(key);
+    if (entry != null) _retainedBytes -= entry.retainedBytes;
   }
 }
 
@@ -308,6 +316,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   Uint8List? _bytes;
   int? _decodeWidth;
   int? _decodeHeight;
+  AcpImageContent? _fallback;
 
   /// The decode size of the image being loaded, when it loaded before, so the
   /// loading placeholder takes the size the image will have.
@@ -353,6 +362,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   Future<void> _resolve() async {
     final generation = ++_generation;
     final image = widget.image;
+    _fallback = null;
 
     // Validate decode hints synchronously: hints must be positive.
     final hintW = image.decodeWidth;
@@ -380,7 +390,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       return;
     }
 
-    var cacheKey = _imageCacheKey(image);
+    final cacheKey = _imageCacheKey(image);
     if (cacheKey != null) {
       final cached = _acpInlineImageCache.read(cacheKey);
       if (cached != null) {
@@ -414,21 +424,8 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
         );
         if (_isCurrent(generation) &&
             resolvedBytes == null &&
-            image.dataUri != null &&
-            image.uri != null &&
-            image.uri!.isNotEmpty) {
-          // Remote fallback bytes must never be cached under the encoded data.
-          cacheKey = null;
-          final fallback = AcpImageContent(
-            uri: image.uri,
-            mimeType: image.mimeType,
-            label: image.label,
-            decodeWidth: image.decodeWidth,
-            decodeHeight: image.decodeHeight,
-          );
-          resolvedBytes = fallback.sourceKind == AcpImageSourceKind.dataUri
-              ? await _decodeDataUriBytes(fallback.uri!, generation)
-              : await _resolveBytes(fallback, generation);
+            _state == _ImageState.error) {
+          await _tryFallback(generation);
         }
       case AcpImageSourceKind.fileUri:
       case AcpImageSourceKind.networkUri:
@@ -442,6 +439,34 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       return;
     }
     await _decodeAndReady(resolvedBytes, image, generation, cacheKey);
+  }
+
+  Future<void> _tryFallback(int generation) async {
+    final image = widget.image;
+    final uri = image.uri;
+    if (_fallback != null ||
+        image.dataUri == null ||
+        uri == null ||
+        uri.isEmpty) {
+      return;
+    }
+    final fallback = _fallback = AcpImageContent(
+      uri: uri,
+      mimeType: image.mimeType,
+      label: image.label,
+      decodeWidth: image.decodeWidth,
+      decodeHeight: image.decodeHeight,
+    );
+    final bytes = fallback.sourceKind == AcpImageSourceKind.dataUri
+        ? await _decodeDataUriBytes(uri, generation)
+        : await _resolveBytes(fallback, generation);
+    if (!_isCurrent(generation) || bytes == null) return;
+    if (!_withinLimit(bytes.length)) {
+      _set(_ImageState.tooLarge);
+      return;
+    }
+    // Never cache bytes read from the file under the broken inline payload.
+    await _decodeAndReady(bytes, fallback, generation, null);
   }
 
   Future<Uint8List?> _decodeDataUriBytes(String uri, int generation) async {
@@ -524,6 +549,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
         _set(_ImageState.tooLarge);
       case _DecodeOutcome.invalid:
         _set(_ImageState.error);
+        await _tryFallback(generation);
       case _DecodeOutcome.ok:
         _acpInlineImageSizes.write(
           image,
@@ -726,7 +752,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
         child: onTap == null
             ? constrained
             : InkWell(
-                onTap: () => onTap(widget.image),
+                onTap: () => onTap(_fallback ?? widget.image),
                 borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
                 child: constrained,
               ),
@@ -754,7 +780,10 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   void _failDecodeAfterFrame(int generation) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_isCurrent(generation) && _state == _ImageState.ready) {
+        final key = _imageCacheKey(widget.image);
+        if (_fallback == null && key != null) _acpInlineImageCache.remove(key);
         _set(_ImageState.error);
+        unawaited(_tryFallback(generation));
       }
     });
   }
