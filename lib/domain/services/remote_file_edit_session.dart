@@ -180,9 +180,13 @@ class RemoteFileEditSession {
 
   RemoteFileVersion? _baseline;
   SftpFileAttrs? _checkedAttrs;
+  bool _isNewFile = false;
 
   /// The version the editor's text is based on, once one was accepted.
   RemoteFileVersion? get baseline => _baseline;
+
+  /// Whether this session is creating a brand-new file that did not exist yet.
+  bool get isNewFile => _isNewFile;
 
   /// Reads at most [maxBytes] of the file along with the version they came
   /// from.
@@ -237,6 +241,18 @@ class RemoteFileEditSession {
   void accept(RemoteFileSnapshot snapshot) {
     _baseline = snapshot.version;
     _checkedAttrs = null;
+    _isNewFile = false;
+  }
+
+  /// Marks this session as creating a brand-new file at [remotePath].
+  ///
+  /// [checkForChanges] treats a missing path as unchanged and an existing
+  /// path as a conflict, and [save] refuses to replace a file that appeared
+  /// in the meantime unless forced.
+  void acceptNewFile() {
+    _baseline = null;
+    _checkedAttrs = null;
+    _isNewFile = true;
   }
 
   /// Compares the host's file with the accepted baseline.
@@ -248,6 +264,21 @@ class RemoteFileEditSession {
   /// [remoteEditRehashMaxBytes] are still re-read to catch a same-second
   /// edit.
   Future<RemoteFileChange> checkForChanges(SftpClient sftp) async {
+    if (_isNewFile) {
+      _checkedAttrs = null;
+      final SftpFileAttrs attrs;
+      try {
+        attrs = await sftp.stat(remotePath, followLink: false);
+      } on SftpStatusError catch (error) {
+        if (error.code == SftpStatusCode.noSuchFile) {
+          return RemoteFileChange.unchanged;
+        }
+        rethrow;
+      }
+      return _isNotAFile(attrs) || attrs.isSymbolicLink
+          ? RemoteFileChange.notAFile
+          : RemoteFileChange.modified;
+    }
     final baseline = _baseline;
     if (baseline == null) {
       throw StateError('No baseline version was accepted');
@@ -306,6 +337,23 @@ class RemoteFileEditSession {
     Uint8List bytes, {
     bool force = false,
   }) async {
+    if (_isNewFile) {
+      if (!force) {
+        await _ensureStillMissing(sftp, followLink: false);
+      }
+      await service.replaceFileBytes(
+        sftp: sftp,
+        remotePath: remotePath,
+        bytes: bytes,
+        beforeReplace: force
+            ? null
+            : () => _ensureStillMissing(sftp, followLink: false),
+      );
+      _isNewFile = false;
+      _baseline = RemoteFileVersion.of(bytes);
+      _checkedAttrs = null;
+      return;
+    }
     final checked = force ? null : _checkedAttrs;
     await service.replaceFileBytes(
       sftp: sftp,
@@ -333,6 +381,19 @@ class RemoteFileEditSession {
     _checkedAttrs = null;
   }
 
+  Future<void> _ensureStillMissing(
+    SftpClient sftp, {
+    bool followLink = true,
+  }) async {
+    try {
+      await sftp.stat(remotePath, followLink: followLink);
+    } on SftpStatusError catch (error) {
+      if (error.code == SftpStatusCode.noSuchFile) return;
+      rethrow;
+    }
+    throw const RemoteFileChangedDuringSaveException();
+  }
+
   /// Permission bits for a new file standing in for the loaded one:
   /// the loaded bits, or owner-only access when they are unknown.
   SftpFileMode get _loadedMode => switch (_baseline?.mode) {
@@ -352,25 +413,16 @@ class RemoteFileEditSession {
   /// rename that refuses to. A link whose target is gone counts as missing,
   /// as it does for [checkForChanges], and its target is recreated.
   Future<void> recreate(SftpClient sftp, Uint8List bytes) async {
-    Future<void> ensureStillMissing() async {
-      try {
-        await sftp.stat(remotePath);
-      } on SftpStatusError catch (error) {
-        if (error.code == SftpStatusCode.noSuchFile) return;
-        rethrow;
-      }
-      throw const RemoteFileChangedDuringSaveException();
-    }
-
-    await ensureStillMissing();
+    await _ensureStillMissing(sftp);
     await service.replaceFileBytes(
       sftp: sftp,
       remotePath: remotePath,
       bytes: bytes,
       newFileMode: _loadedMode,
       newFileGroupID: _baseline?.groupID,
-      beforeReplace: ensureStillMissing,
+      beforeReplace: () => _ensureStillMissing(sftp),
     );
+    _isNewFile = false;
     _baseline = _baseline?.written(bytes) ?? RemoteFileVersion.of(bytes);
     _checkedAttrs = null;
   }

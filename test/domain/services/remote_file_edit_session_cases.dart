@@ -831,5 +831,84 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(copyName, endsWith(' (copy)'));
       });
     });
+
+    group('new file sessions', () {
+      const newPath = '/home/demo/fresh.yaml';
+      late InMemorySftpClient server;
+
+      setUp(() {
+        server = InMemorySftpClient();
+      });
+
+      test(
+        'creates a missing file and transitions to normal tracking',
+        () async {
+          final session = RemoteFileEditSession(remotePath: newPath)
+            ..acceptNewFile();
+
+          expect(session.isNewFile, isTrue);
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.unchanged,
+          );
+
+          await session.save(server, _bytes('env: prod\n'));
+
+          expect(session.isNewFile, isFalse);
+          expect(_text(server, newPath), 'env: prod\n');
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.unchanged,
+          );
+        },
+      );
+
+      test(
+        'detects a file, folder, or symlink that appeared on the host',
+        () async {
+          final session = RemoteFileEditSession(remotePath: newPath)
+            ..acceptNewFile();
+
+          server.writeFile(newPath, _bytes('from agent\n'));
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.modified,
+          );
+
+          server
+            ..deleteFile(newPath)
+            ..directories.add(newPath);
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.notAFile,
+          );
+
+          server.directories.remove(newPath);
+          server.links[newPath] = '/home/demo/missing-target';
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.notAFile,
+          );
+        },
+      );
+
+      test('refuses to overwrite a file that appeared unless forced', () async {
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+
+        server.writeFile(newPath, _bytes('agent won\n'));
+
+        await expectLater(
+          session.save(server, _bytes('phone draft\n')),
+          throwsA(isA<RemoteFileChangedDuringSaveException>()),
+        );
+        expect(_text(server, newPath), 'agent won\n');
+        expect(session.isNewFile, isTrue);
+
+        await session.save(server, _bytes('phone draft\n'), force: true);
+        expect(_text(server, newPath), 'phone draft\n');
+        expect(session.isNewFile, isFalse);
+      });
+    });
   });
 }
