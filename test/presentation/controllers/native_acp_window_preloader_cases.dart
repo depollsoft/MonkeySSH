@@ -249,6 +249,90 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(manager.reconnects.single.cwd, '/tracked/parked');
     });
 
+    test(
+      'recovers locally tracked rows missing from the server window list',
+      () async {
+        AcpSessionState lost(String bridgeId) => _session(
+          bridgeId,
+          status: AcpConnectionStatus.detached,
+          attached: false,
+          detachReason: AcpDetachReason.connectionLost,
+        );
+        final first = lost('first');
+        final second = lost('second');
+        manager
+          ..remoteBridges = [
+            _bridge('current'),
+            _bridge('first', sessionId: 'other-session-on-the-bridge'),
+            _bridge('second'),
+            _bridge('manual'),
+            _bridge('untracked'),
+            _bridge(
+              'elsewhere',
+              writer: MonkeyMuxAcpLeaseHolder(
+                label: 'iPad',
+                lastActiveAt: DateTime(2026),
+                stale: true,
+              ),
+            ),
+          ]
+          ..emit(
+            AcpSessionManagerState(
+              sessions: [
+                lost('current'),
+                first,
+                second,
+                lost('gone'),
+                lost('elsewhere'),
+                lost('manual').copyWith(detachReason: AcpDetachReason.user),
+              ],
+            ),
+          );
+        final windows = [_nativeWindow(0, 'current', active: true)];
+        update(windows);
+        await pumpEventQueue();
+        update(windows);
+        await pumpEventQueue();
+
+        expect(reconnectedBridges(), ['current', 'first', 'second']);
+        expect(manager.reconnects[1].acpSessionId, first.key.acpSessionId);
+        expect(manager.reconnects[1].cwd, first.cwd);
+        expect(manager.reconnects[2].acpSessionId, second.key.acpSessionId);
+        expect(manager.reconnectSelectOnSuccess, everyElement(isFalse));
+        final stillWanted = manager.reconnectStillWanted[1]!;
+        expect(stillWanted(), isTrue);
+        manager.emit(AcpSessionManagerState(sessions: [second]));
+        expect(stillWanted(), isFalse);
+      },
+    );
+
+    test(
+      'a server window removed mid-pass does not become a local target',
+      () async {
+        manager
+          ..remoteBridges = [_bridge('removed')]
+          ..emit(
+            AcpSessionManagerState(
+              sessions: [
+                _session(
+                  'removed',
+                  status: AcpConnectionStatus.detached,
+                  attached: false,
+                  detachReason: AcpDetachReason.connectionLost,
+                ),
+              ],
+            ),
+          );
+        final opening = Completer<void>();
+        foregroundOpen = () => opening.isCompleted ? null : opening.future;
+        update([_nativeWindow(1, 'removed')]);
+        update([]);
+        opening.complete();
+        await pumpEventQueue();
+        expect(manager.reconnects, isEmpty);
+      },
+    );
+
     test('waits for the foreground open to finish', () async {
       final opening = Completer<void>();
       foregroundOpen = () => opening.isCompleted ? null : opening.future;

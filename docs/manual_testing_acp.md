@@ -95,6 +95,11 @@ Test on the smallest supported phone size:
 Check VoiceOver/TalkBack labels, Dynamic Type/font scaling, landscape, and
 light/dark mode while completing the same flow.
 
+With an agent that streams reasoning, watch the collapsed thought summary. A
+highlight should sweep across the text until the thought ends. Expand it while
+it streams: only the `Thinking…` label should shimmer, not the reasoning below.
+With Reduce Motion enabled, both should stay still as new text arrives.
+
 ## Resume in place
 
 Use a real agent that has earlier sessions on the host (Claude Code or Codex).
@@ -276,6 +281,9 @@ the concurrency choice must not stop an already running session.
 
 - Send a small image, text file, and remote SFTP file. Verify previews, removal,
   retry, and prompt ordering.
+- Ask Copilot to view a remote PNG larger than 512 KiB. Its preview should
+  appear in the tool card without expanding it. Tap the preview to zoom,
+  then expand the tool details and open the original file link.
 - Try an unsupported or oversized attachment. The UI must reject it clearly
   without sending partial content.
 - Confirm image/resource bytes appear only in the intended session and are not
@@ -298,6 +306,11 @@ the concurrency choice must not stop an already running session.
    session.
 5. Stop the session and confirm its bridge disappears from
    `monkeymux acp list`; reconnect must not resurrect it.
+6. With Pro, keep a tracked chat whose bridge is in `monkeymux acp list` but
+   has no row in the server's window list. Drop SSH and reconnect to that
+   host. The navigator should show the chat attached again without a tap or
+   a change to the selected window. Repeat after explicitly detaching the
+   chat. This time it should stay detached.
 
 ## Real-provider matrix
 

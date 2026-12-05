@@ -17,6 +17,7 @@ void main() {
     expect(title(uri: '/tmp/photo%FF.png'), 'photo%FF.png');
     expect(title(uri: '/tmp/what?#.png'), 'what?#.png');
     expect(title(uri: '~/shots/a b.png'), 'a b.png');
+    expect(title(uri: 'C:/shots/capture #1%20.png'), 'capture #1%20.png');
   });
 
   test('decodes a URI file name', () {
