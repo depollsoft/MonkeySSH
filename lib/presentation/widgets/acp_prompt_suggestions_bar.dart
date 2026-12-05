@@ -199,10 +199,7 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
         key: const ValueKey('acp-prompt-suggestions'),
         // The gutter is outside the scroll view, which takes every drag that
         // starts inside it: one beside the chips scrolls the transcript.
-        padding: EdgeInsets.symmetric(
-          horizontal: gutter,
-          vertical: FluttyTheme.spacingXs,
-        ),
+        padding: EdgeInsets.only(left: gutter, right: gutter, top: 6),
         child: LayoutBuilder(
           builder: (context, constraints) {
             // One suggestion may use the whole row; several share it, and

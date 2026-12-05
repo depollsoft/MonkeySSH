@@ -9,6 +9,240 @@ import 'acp_subagent_controls.dart';
 import 'acp_subagent_row.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
+/// Semantic summary of ongoing activities and subagents for header and chip UI.
+@immutable
+final class AcpOngoingActivitySummary {
+  /// Creates an activity summary.
+  const AcpOngoingActivitySummary({
+    required this.label,
+    required this.icon,
+    required this.needsInput,
+  });
+
+  /// Short summary such as `1 queued`, `2 running`, or `1 subagent · 1 running`.
+  final String label;
+
+  /// Icon representing the highest-priority ongoing work.
+  final IconData icon;
+
+  /// Whether at least one activity needs user attention.
+  final bool needsInput;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpOngoingActivitySummary &&
+          other.label == label &&
+          other.icon == icon &&
+          other.needsInput == needsInput;
+
+  @override
+  int get hashCode => Object.hash(label, icon, needsInput);
+}
+
+/// Computes the header/chip summary for [items] and [agents], or `null` when
+/// there is nothing to show.
+AcpOngoingActivitySummary? resolveAcpOngoingActivitySummary({
+  required List<AcpOngoingItem> items,
+  required List<AcpSubagentTranscriptEntry> agents,
+}) {
+  if (items.isEmpty && agents.isEmpty) return null;
+  final first = items.firstOrNull;
+  final needsInput = first?.phase == AcpActivityPhase.needsInput;
+  final label = [
+    if (agents.isNotEmpty)
+      '${agents.length} ${agents.length == 1 ? 'subagent' : 'subagents'}',
+    if (items.isNotEmpty)
+      acpActivitySummary(items, nameSingleAgent: agents.isEmpty),
+  ].join(' · ');
+  final icon = needsInput
+      ? Icons.pending_actions_outlined
+      : agents.isNotEmpty
+      ? Icons.account_tree_outlined
+      : first?.phase == AcpActivityPhase.plan
+      ? Icons.checklist_rounded
+      : first?.phase == AcpActivityPhase.waiting
+      ? (first?.kind == AcpActivityKind.schedule
+            ? Icons.schedule_outlined
+            : Icons.visibility_outlined)
+      : Icons.graphic_eq_rounded;
+  return AcpOngoingActivitySummary(
+    label: label,
+    icon: icon,
+    needsInput: needsInput,
+  );
+}
+
+/// Scrollable list of active tasks, plans, terminals, and subagents shared by
+/// [AcpOngoingActivityBar] and the MonkeyMux activity bottom sheet.
+class AcpOngoingActivityList extends StatelessWidget {
+  /// Creates an activity list.
+  const AcpOngoingActivityList({
+    required this.items,
+    required this.agents,
+    required this.onOpenAgent,
+    required this.onSelect,
+    this.onStop,
+    this.maxHeight,
+    this.shrinkWrap = true,
+    this.padding = EdgeInsets.zero,
+    this.surfaceColor,
+    super.key,
+  });
+
+  /// Retained child conversations, including finished work.
+  final List<AcpSubagentTranscriptEntry> agents;
+
+  /// Opens the same child window as its parent transcript row.
+  final ValueChanged<AcpSubagentTranscriptEntry> onOpenAgent;
+
+  /// Current activities, with decisions first and checklists last.
+  final List<AcpOngoingItem> items;
+
+  /// Opens the corresponding transcript row, decision or terminal.
+  final ValueChanged<AcpActivityTarget> onSelect;
+
+  /// Stops the subagent with this child session ID; null hides Stop.
+  final ValueChanged<String>? onStop;
+
+  /// Optional maximum height constraint for the list.
+  final double? maxHeight;
+
+  /// Whether the list should shrink-wrap its contents.
+  final bool shrinkWrap;
+
+  /// Padding around the scrollable list.
+  final EdgeInsetsGeometry padding;
+
+  /// Background surface color used to ensure legible secondary text contrast.
+  final Color? surfaceColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final background = surfaceColor ?? colors.surfaceContainerLow;
+    final secondary = legibleColor(
+      Color.lerp(colors.onSurface, background, .32)!,
+      background: background,
+    );
+    // Each listed agent already opens its window. Keep other work, including
+    // tools running inside a child and activities whose history was trimmed.
+    final activities = items
+        .where((item) => item.kind != AcpActivityKind.subagent)
+        .toList();
+    final firstAgent = activities
+        .takeWhile((item) => item.phase == AcpActivityPhase.needsInput)
+        .length;
+    final list = ListView.builder(
+      primary: false,
+      shrinkWrap: shrinkWrap,
+      padding: padding,
+      itemCount: activities.length + agents.length,
+      itemBuilder: (context, index) {
+        if (index >= firstAgent && index < firstAgent + agents.length) {
+          final agent = agents[index - firstAgent];
+          // The bar's Stop reaches a listed agent's row the same
+          // way the transcript's does.
+          return AcpSubagentActions(
+            onStop: onStop,
+            onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
+            child: AcpSubagentRow(
+              agent: agent,
+              surface: background,
+              onTap: () => onOpenAgent(agent),
+            ),
+          );
+        }
+        final item =
+            activities[index < firstAgent ? index : index - agents.length];
+        final icon = switch (item.kind) {
+          AcpActivityKind.subagent => Icons.account_tree_outlined,
+          AcpActivityKind.terminal => Icons.terminal,
+          AcpActivityKind.tool => Icons.build_outlined,
+          AcpActivityKind.decision => Icons.front_hand_outlined,
+          AcpActivityKind.checklist => Icons.checklist_rounded,
+          AcpActivityKind.background => Icons.terminal,
+          AcpActivityKind.watch => Icons.visibility_outlined,
+          AcpActivityKind.schedule => Icons.schedule_outlined,
+        };
+        return InkWell(
+          onTap: () => onSelect(item.target),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AcpCardMetrics.inset,
+              vertical: 8,
+            ),
+            child: Row(
+              children: [
+                AcpCardLeading(
+                  child: Icon(
+                    icon,
+                    size: AcpCardMetrics.leadingExtent,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: AcpCardMetrics.leadingGap),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: item.titleIsCommand
+                            ? FluttyTheme.monoStyle.copyWith(
+                                fontSize: 13,
+                                color: colors.onSurface,
+                              )
+                            : theme.textTheme.bodyMedium?.copyWith(
+                                color: colors.onSurface,
+                                fontWeight: FontWeight.w500,
+                              ),
+                      ),
+                      Text(
+                        item.kind == AcpActivityKind.checklist
+                            ? 'Plan · ${item.detail}'
+                            : _detailWithEnd(context, item),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: secondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                if ((item.sessionId, onStop) case (
+                  final child?,
+                  final stopCallback?,
+                ))
+                  AcpSubagentStopButton(
+                    name: item.title,
+                    stop: item.stop,
+                    onStop: () => stopCallback(child),
+                  ),
+                Icon(
+                  Icons.chevron_right,
+                  size: AcpCardMetrics.disclosureSize,
+                  color: colors.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (maxHeight == null) return list;
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight!),
+      child: list,
+    );
+  }
+}
+
 /// Thumb-reachable overview of the work still visible to this ACP client.
 class AcpOngoingActivityBar extends StatefulWidget {
   /// Creates a disclosure above the composer.
@@ -57,207 +291,83 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
   Widget build(BuildContext context) {
     final items = widget.items;
     final agents = widget.agents;
-    if (items.isEmpty && agents.isEmpty) return const SizedBox.shrink();
+    final summary = resolveAcpOngoingActivitySummary(
+      items: items,
+      agents: agents,
+    );
+    if (summary == null) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final surfaceBase = resolveAcpFloatingSurfaceColor(colors);
-    final secondary = legibleColor(
-      Color.lerp(colors.onSurface, surfaceBase, .32)!,
-      background: surfaceBase,
-    );
-    final first = items.firstOrNull;
-    final needsInput = first?.phase == AcpActivityPhase.needsInput;
-    final summary = [
-      if (agents.isNotEmpty)
-        '${agents.length} ${agents.length == 1 ? 'subagent' : 'subagents'}',
-      if (items.isNotEmpty)
-        acpActivitySummary(items, nameSingleAgent: agents.isEmpty),
-    ].join(' · ');
-    // Each listed agent already opens its window. Keep other work, including
-    // tools running inside a child and activities whose history was trimmed.
-    final activities = items
-        .where((item) => item.kind != AcpActivityKind.subagent)
-        .toList();
-    final firstAgent = activities
-        .takeWhile((item) => item.phase == AcpActivityPhase.needsInput)
-        .length;
-    return Padding(
-      padding: const EdgeInsets.only(top: 6),
-      child: AcpFloatingSurface(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Semantics(
-              button: true,
-              expanded: _expanded,
-              child: InkWell(
-                onTap: () => setState(() => _expanded = !_expanded),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  child: Padding(
-                    // The transcript cards' columns: icon, text and chevron
-                    // line up with every card above the bar.
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AcpCardMetrics.inset,
-                    ),
-                    child: Row(
-                      children: [
-                        AcpCardLeading(
-                          child: Icon(
-                            needsInput
-                                ? Icons.pending_actions_outlined
-                                : agents.isNotEmpty
-                                ? Icons.account_tree_outlined
-                                : first?.phase == AcpActivityPhase.plan
-                                ? Icons.checklist_rounded
-                                : first?.phase == AcpActivityPhase.waiting
-                                ? (first?.kind == AcpActivityKind.schedule
-                                      ? Icons.schedule_outlined
-                                      : Icons.visibility_outlined)
-                                : Icons.graphic_eq_rounded,
-                            size: AcpCardMetrics.leadingExtent,
-                            color: needsInput ? colors.error : colors.primary,
+    // A rounded card the width of the composer surface below it, floating
+    // over the transcript like the composer does.
+    return AcpFloatingSurface(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Semantics(
+            button: true,
+            expanded: _expanded,
+            child: InkWell(
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Padding(
+                  // The transcript cards' columns: icon, text and chevron
+                  // line up with every card above the bar.
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AcpCardMetrics.inset,
+                  ),
+                  child: Row(
+                    children: [
+                      AcpCardLeading(
+                        child: Icon(
+                          summary.icon,
+                          size: AcpCardMetrics.leadingExtent,
+                          color: summary.needsInput
+                              ? colors.error
+                              : colors.primary,
+                        ),
+                      ),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
+                      Expanded(
+                        child: Text(
+                          summary.label,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                        const SizedBox(width: AcpCardMetrics.leadingGap),
-                        Expanded(
-                          child: Text(
-                            summary,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelLarge?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: FluttyTheme.spacingSm),
-                        Icon(
-                          _expanded ? Icons.expand_more : Icons.expand_less,
-                          size: AcpCardMetrics.disclosureSize,
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(width: FluttyTheme.spacingSm),
+                      Icon(
+                        _expanded ? Icons.expand_more : Icons.expand_less,
+                        size: AcpCardMetrics.disclosureSize,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
-            if (_expanded)
-              ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: widget.maxDetailHeight),
-                child: ListView.builder(
-                  primary: false,
-                  shrinkWrap: true,
-                  padding: EdgeInsets.zero,
-                  itemCount: activities.length + agents.length,
-                  itemBuilder: (context, index) {
-                    if (index >= firstAgent &&
-                        index < firstAgent + agents.length) {
-                      final agent = agents[index - firstAgent];
-                      // The bar's Stop reaches a listed agent's row the same
-                      // way the transcript's does.
-                      return AcpSubagentActions(
-                        onStop: widget.onStop,
-                        onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
-                        child: AcpSubagentRow(
-                          agent: agent,
-                          surface: surfaceBase,
-                          onTap: () {
-                            setState(() => _expanded = false);
-                            widget.onOpenAgent(agent);
-                          },
-                        ),
-                      );
-                    }
-                    final item =
-                        activities[index < firstAgent
-                            ? index
-                            : index - agents.length];
-                    final icon = switch (item.kind) {
-                      AcpActivityKind.subagent => Icons.account_tree_outlined,
-                      AcpActivityKind.terminal => Icons.terminal,
-                      AcpActivityKind.tool => Icons.build_outlined,
-                      AcpActivityKind.decision => Icons.front_hand_outlined,
-                      AcpActivityKind.checklist => Icons.checklist_rounded,
-                      AcpActivityKind.background => Icons.terminal,
-                      AcpActivityKind.watch => Icons.visibility_outlined,
-                      AcpActivityKind.schedule => Icons.schedule_outlined,
-                    };
-                    return InkWell(
-                      onTap: () {
-                        setState(() => _expanded = false);
-                        widget.onSelect(item.target);
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: AcpCardMetrics.inset,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: [
-                            AcpCardLeading(
-                              child: Icon(
-                                icon,
-                                size: AcpCardMetrics.leadingExtent,
-                                color: colors.onSurfaceVariant,
-                              ),
-                            ),
-                            const SizedBox(width: AcpCardMetrics.leadingGap),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    item.title,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: item.titleIsCommand
-                                        ? FluttyTheme.monoStyle.copyWith(
-                                            fontSize: 13,
-                                            color: colors.onSurface,
-                                          )
-                                        : theme.textTheme.bodyMedium?.copyWith(
-                                            color: colors.onSurface,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                  ),
-                                  Text(
-                                    item.kind == AcpActivityKind.checklist
-                                        ? 'Plan · ${item.detail}'
-                                        : _detailWithEnd(context, item),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: secondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: FluttyTheme.spacingSm),
-                            if ((item.sessionId, widget.onStop) case (
-                              final child?,
-                              final onStop?,
-                            ))
-                              AcpSubagentStopButton(
-                                name: item.title,
-                                stop: item.stop,
-                                onStop: () => onStop(child),
-                              ),
-                            Icon(
-                              Icons.chevron_right,
-                              size: AcpCardMetrics.disclosureSize,
-                              color: colors.onSurfaceVariant,
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-          ],
-        ),
+          ),
+          if (_expanded)
+            AcpOngoingActivityList(
+              items: items,
+              agents: agents,
+              maxHeight: widget.maxDetailHeight,
+              surfaceColor: resolveAcpFloatingSurfaceColor(colors),
+              onStop: widget.onStop,
+              onOpenAgent: (agent) {
+                setState(() => _expanded = false);
+                widget.onOpenAgent(agent);
+              },
+              onSelect: (target) {
+                setState(() => _expanded = false);
+                widget.onSelect(target);
+              },
+            ),
+        ],
       ),
     );
   }

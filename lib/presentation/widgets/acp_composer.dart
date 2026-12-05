@@ -21,6 +21,7 @@ import 'acp_floating_surface.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import 'acp_turn_recovery_banner.dart';
 import 'keyboard_toolbar.dart' show KeyboardToolbarController;
 import 'terminal_menu_style.dart';
@@ -1249,12 +1250,15 @@ class _AcpComposerState extends State<AcpComposer>
                                         // Folded, the line sits between the buttons.
                                         padding: EdgeInsetsDirectional.only(
                                           start:
-                                              (6 +
+                                              (_composerToolbarInset +
                                                   _composerControlTapDimension -
                                                   10) *
                                               folded,
                                           end:
-                                              (6 + trailingWidth - 10) * folded,
+                                              (_composerToolbarInset +
+                                                  trailingWidth -
+                                                  10) *
+                                              folded,
                                         ),
                                         child: _ComposerReveal(
                                           fraction: unroll,
@@ -1300,13 +1304,15 @@ class _AcpComposerState extends State<AcpComposer>
                               // before send instead of stopping mid-letter. Always
                               // built, so the toolbar after it keeps its element.
                               PositionedDirectional(
-                                end: 6 + trailingWidth + 4,
+                                end: _composerToolbarInset + trailingWidth + 4,
                                 bottom: 0,
                                 width: 24,
                                 height: foldedHeight,
                                 child: IgnorePointer(
                                   child: Opacity(
-                                    opacity: folded,
+                                    opacity: _controller.text.isNotEmpty
+                                        ? folded
+                                        : 0,
                                     child: DecoratedBox(
                                       decoration: BoxDecoration(
                                         gradient: LinearGradient(
@@ -1470,7 +1476,9 @@ class _AcpComposerState extends State<AcpComposer>
 
 const _composerControlTapDimension = 44.0;
 const _composerControlVisualDimension = 38.0;
-const _composerToolbarInset = 6.0;
+// Matches the 4 px bottom toolbar inset so the 38 px circular buttons sit
+// concentric with the 55 px folded capsule ends (8.5 px margin all around).
+const _composerToolbarInset = 4.0;
 
 enum _AcpAddAction { photos, files, audio, remoteFiles }
 
@@ -1964,15 +1972,20 @@ class _EditingQueuedPromptBanner extends StatelessWidget {
         surfaceKey: const ValueKey('acp-editing-queued-banner'),
         child: Padding(
           padding: const EdgeInsetsDirectional.only(
-            start: FluttyTheme.spacingMd,
-            end: FluttyTheme.spacingXs,
+            start: AcpCardMetrics.inset,
           ),
           child: Row(
             children: [
               ExcludeSemantics(
-                child: Icon(Icons.edit_outlined, size: 18, color: accent),
+                child: AcpCardLeading(
+                  child: Icon(
+                    Icons.edit_outlined,
+                    size: AcpCardMetrics.leadingExtent,
+                    color: accent,
+                  ),
+                ),
               ),
-              const SizedBox(width: FluttyTheme.spacingSm),
+              const SizedBox(width: AcpCardMetrics.leadingGap),
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
@@ -1992,11 +2005,26 @@ class _EditingQueuedPromptBanner extends StatelessWidget {
               IconButton(
                 key: const ValueKey('acp-editing-queued-cancel'),
                 tooltip: 'Cancel edit',
-                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      44 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
                 constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        44 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
                 icon: Icon(
                   Icons.close,
-                  size: 18,
+                  size: AcpCardMetrics.disclosureSize,
                   color: scheme.onSurfaceVariant,
                 ),
                 onPressed: onCancel,
@@ -2159,14 +2187,14 @@ class _ErrorBanner extends StatelessWidget {
         // composer's two notes read as one system.
         child: Padding(
           padding: const EdgeInsetsDirectional.only(
-            start: FluttyTheme.spacingMd,
+            start: AcpCardMetrics.inset,
             top: FluttyTheme.spacingXs,
             bottom: FluttyTheme.spacingXs,
           ),
           child: AcpNoticeLayout(
             icon: Icon(
               Icons.error_outline,
-              size: 18,
+              size: AcpCardMetrics.leadingExtent,
               color: scheme.onErrorContainer,
             ),
             message: Padding(
@@ -2200,10 +2228,26 @@ class _ErrorBanner extends StatelessWidget {
                 ),
               IconButton(
                 tooltip: 'Dismiss error',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      48 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
                 constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        48 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
                 icon: Icon(
                   Icons.close,
-                  size: 18,
+                  size: AcpCardMetrics.disclosureSize,
                   color: scheme.onErrorContainer,
                 ),
                 onPressed: onDismiss,

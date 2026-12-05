@@ -8,9 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
-import 'package:monkeyssh/presentation/models/acp_unread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
-import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
 const _surfaceKey = ValueKey('floating-surface');
 
@@ -174,22 +172,15 @@ void main() {
       }
     });
 
+    // The dock's cards hold text buttons in the theme's accent, such as
+    // Reopen on a form the user closed.
     testWidgets("keeps a text button's accent legible", (tester) async {
       for (final (name, theme) in _themes()) {
         await tester.pumpWidget(
           _harness(
-            // Wide enough that Jump shows its label.
-            SizedBox(
-              width: 560,
-              child: AcpUnreadDigestBar(
-                state: const AcpUnreadState(
-                  dividerEntryIndex: 3,
-                  earlierHistoryUnavailable: false,
-                  digest: AcpUnreadDigest(replies: 2),
-                ),
-                onJump: () {},
-                onDismiss: () {},
-              ),
+            AcpFloatingSurface(
+              surfaceKey: _surfaceKey,
+              child: TextButton(onPressed: () {}, child: const Text('Reopen')),
             ),
             theme: theme,
           ),
@@ -197,14 +188,10 @@ void main() {
         await tester.pumpAndSettle();
 
         final fill =
-            (tester
-                        .widget<DecoratedBox>(
-                          find.byKey(const ValueKey('acp-unread-digest')),
-                        )
-                        .decoration
+            (tester.widget<DecoratedBox>(find.byKey(_surfaceKey)).decoration
                     as BoxDecoration)
                 .color!;
-        final label = tester.renderObject<RenderParagraph>(find.text('Jump'));
+        final label = tester.renderObject<RenderParagraph>(find.text('Reopen'));
         final ink = label.text.style!.color!;
         expect(
           _contrastOn(ink, fill),

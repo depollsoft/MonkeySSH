@@ -87,12 +87,14 @@ class AcpTranscriptScrollTracker {
 }
 
 /// Height of the pinned prompt summary that can cover the viewport top.
-const double _stickyPromptHeight = 44;
+const double kAcpThreadStickyPromptHeight = 44;
+
+const double _stickyPromptHeight = kAcpThreadStickyPromptHeight;
 
 /// Shortest viewport that shows the sticky prompt summary. A shorter one,
 /// such as a phone in landscape with its keyboard and find bar up, is left
 /// to the transcript, which the summary would mostly cover.
-const double kAcpThreadStickyPromptMinHeight = 2 * _stickyPromptHeight;
+const double kAcpThreadStickyPromptMinHeight = 2 * kAcpThreadStickyPromptHeight;
 
 /// Shortest viewport that shows the prompt navigation, which is three
 /// 48 pt buttons tall.
@@ -211,6 +213,19 @@ final class AcpThreadUnreadDivider {
   final bool earlierHistoryUnavailable;
 }
 
+/// Where the unread divider currently sits relative to the visible viewport.
+enum AcpUnreadDividerPosition {
+  /// The divider is scrolled above the visible viewport (or covered by the
+  /// sticky prompt header), so an upward jump pill is useful.
+  aboveViewport,
+
+  /// The divider itself is currently visible in the viewport.
+  visible,
+
+  /// The user has scrolled above the divider into earlier history.
+  belowViewport,
+}
+
 /// Renders an ordered list of [AcpTimelineEntry]s as a conversation thread.
 ///
 /// The renderer is suitable for both live streaming and replay. It stays lazy,
@@ -247,6 +262,8 @@ class AcpMessageThread extends StatefulWidget {
     this.searchFocus,
     this.unreadDivider,
     this.unreadJumpSerial = 0,
+    this.onUnreadDividerPositionChanged,
+    this.onStickyPromptVisibilityChanged,
     this.onLastVisibleEntryChanged,
     this.onOpenSubagent,
     this.initialTargetAtTop = false,
@@ -351,6 +368,14 @@ class AcpMessageThread extends StatefulWidget {
   /// requests were already handled.
   final int unreadJumpSerial;
 
+  /// Reports where [unreadDivider] currently sits relative to the visible
+  /// viewport, or `null` when no divider is present.
+  final ValueChanged<AcpUnreadDividerPosition?>? onUnreadDividerPositionChanged;
+
+  /// Reports whether the sticky prompt header at the top of the viewport is
+  /// currently visible, so top floating overlays can clear it.
+  final ValueChanged<bool>? onStickyPromptVisibilityChanged;
+
   /// Reports the last row at least partly on screen, as the user scrolls:
   /// the index and stable ID of the visible entry in this window.
   final void Function(int entryIndex, String rowEntryId)?
@@ -392,6 +417,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   final GlobalKey _centerKey = GlobalKey();
   final GlobalKey _earlierSliverKey = GlobalKey();
   final GlobalKey _forwardSliverKey = GlobalKey();
+  final GlobalKey _unreadDividerKey = GlobalKey();
   ScrollController? _ownedController;
   List<AcpTimelineEntry>? _threadEntries;
   int? _splitBeforeEntryIndex;
@@ -448,6 +474,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _stickyPromptFits = true;
   int _handledUnreadJumpSerial = 0;
   (int, String)? _reportedLastVisibleRow;
+  bool? _reportedStickyPromptVisible;
+  AcpUnreadDividerPosition? _reportedUnreadDividerPosition;
+  bool _hasReportedUnreadDividerPosition = false;
 
   /// The bottom overlay inset the scroll offset accounts for. Set when the
   /// thread mounts, not on first use: the scroll position first asks for the
@@ -1120,6 +1149,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         firstEntryIndex: null,
         awayFromTop: false,
       );
+      _reportStickyPromptVisibility(false);
+      _reportUnreadDividerPosition(null);
       return;
     }
 
@@ -1130,6 +1161,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         firstEntryIndex: null,
         awayFromTop: false,
       );
+      _reportStickyPromptVisibility(false);
+      _reportUnreadDividerPosition(null);
       return;
     }
     final (threadChild, firstVisibleIsTranscript) = topVisible;
@@ -1146,14 +1179,78 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         firstVisibleIsTranscript &&
         promptIndex == entryIndex &&
         threadChild.entry is AcpUserPromptEntry;
+    final nextStickyIndex = promptIsVisible ? null : promptIndex;
+    final stickyVisible =
+        _stickyPromptFits &&
+        nextStickyIndex != null &&
+        nextStickyIndex >= 0 &&
+        nextStickyIndex < widget.entries.length &&
+        widget.entries[nextStickyIndex] is AcpUserPromptEntry;
     _setViewportContext(
-      stickyPromptIndex: promptIsVisible ? null : promptIndex,
+      stickyPromptIndex: nextStickyIndex,
       firstEntryIndex: entryIndex,
       awayFromTop:
           _controller.position.pixels >
           _controller.position.minScrollExtent + 1,
     );
+    _reportStickyPromptVisibility(stickyVisible);
+    _reportUnreadDividerPosition(
+      _resolveUnreadDividerPosition(
+        firstVisibleEntryIndex: entryIndex,
+        stickyHeight: stickyVisible ? _stickyPromptHeight : 0,
+      ),
+    );
     _reportLastVisibleEntry();
+  }
+
+  void _reportStickyPromptVisibility(bool visible) {
+    if (_reportedStickyPromptVisible == visible) return;
+    _reportedStickyPromptVisible = visible;
+    widget.onStickyPromptVisibilityChanged?.call(visible);
+  }
+
+  void _reportUnreadDividerPosition(AcpUnreadDividerPosition? position) {
+    if (_hasReportedUnreadDividerPosition &&
+        _reportedUnreadDividerPosition == position) {
+      return;
+    }
+    _hasReportedUnreadDividerPosition = true;
+    _reportedUnreadDividerPosition = position;
+    widget.onUnreadDividerPositionChanged?.call(position);
+  }
+
+  AcpUnreadDividerPosition? _resolveUnreadDividerPosition({
+    required int firstVisibleEntryIndex,
+    required double stickyHeight,
+  }) {
+    final divider = widget.unreadDivider;
+    if (divider == null) return null;
+    final targetIndex = divider.entryIndex;
+    final threadObject = context.findRenderObject();
+    final threadBox = threadObject is RenderBox && threadObject.hasSize
+        ? threadObject
+        : null;
+    final dividerObject = _unreadDividerKey.currentContext?.findRenderObject();
+    if (threadBox != null &&
+        dividerObject is RenderBox &&
+        dividerObject.attached &&
+        dividerObject.hasSize) {
+      final top = dividerObject
+          .localToGlobal(Offset.zero, ancestor: threadBox)
+          .dy;
+      final bottom = top + dividerObject.size.height;
+      if (bottom <= stickyHeight + 4) {
+        return AcpUnreadDividerPosition.aboveViewport;
+      }
+      if (top >= threadBox.size.height - 4) {
+        return AcpUnreadDividerPosition.belowViewport;
+      }
+      return AcpUnreadDividerPosition.visible;
+    }
+
+    return targetIndex <= firstVisibleEntryIndex
+        ? AcpUnreadDividerPosition.aboveViewport
+        : AcpUnreadDividerPosition.belowViewport;
   }
 
   (AcpThreadChild, bool)? _findTopmostVisibleChild() {
@@ -2250,6 +2347,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           ),
         if (here)
           _UnreadDivider(
+            key: _unreadDividerKey,
             earlierHistoryUnavailable: divider.earlierHistoryUnavailable,
           ),
         child,
@@ -2425,7 +2523,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 );
                 final height = constraints.maxHeight - inset;
                 final gutter = _gutter(constraints.maxWidth);
-                _stickyPromptFits = height >= kAcpThreadStickyPromptMinHeight;
+                final stickyPromptFits =
+                    height >= kAcpThreadStickyPromptMinHeight;
+                if (_stickyPromptFits != stickyPromptFits) {
+                  _stickyPromptFits = stickyPromptFits;
+                  _scheduleStickyUpdate();
+                }
                 return Stack(
                   children: [
                     if (stickyPrompt != null && _stickyPromptFits)
@@ -2797,7 +2900,7 @@ class _SearchMatchHighlight extends StatelessWidget {
 
 /// A labelled rule marking where unread history starts.
 class _UnreadDivider extends StatelessWidget {
-  const _UnreadDivider({required this.earlierHistoryUnavailable});
+  const _UnreadDivider({required this.earlierHistoryUnavailable, super.key});
 
   final bool earlierHistoryUnavailable;
 

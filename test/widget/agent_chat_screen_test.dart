@@ -42,7 +42,9 @@ import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.da
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
+import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
@@ -110,6 +112,8 @@ Widget _wrap(
   ValueChanged<AcpSessionKey>? onSessionChanged,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
   VoidCallback? onExitEmbedded,
+  AcpChatActionsController? chatActions,
+  bool hostsActivityInBottomBar = false,
   SftpClient? sftpClient,
   AcpChatAttachmentActionsBuilder? attachmentActionsBuilder,
   EdgeInsets mediaPadding = EdgeInsets.zero,
@@ -153,6 +157,8 @@ Widget _wrap(
     onSessionChanged: onSessionChanged,
     onSessionRekeyed: onSessionRekeyed,
     onExitEmbedded: onExitEmbedded,
+    chatActions: chatActions,
+    hostsActivityInBottomBar: hostsActivityInBottomBar,
   );
   // An embedded chat leaves the keyboard to the terminal screen, whose
   // Scaffold shrinks the chat above it.
@@ -2559,6 +2565,362 @@ void main() {
       expect(composer(tester).left, 12);
       expect(composer(tester).right, 378);
     });
+
+    testWidgets(
+      'floating unread pill, inline activity bar, and concentric composer '
+      'capsule align cleanly',
+      (tester) async {
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(const Size(427, 800));
+        final key = fakeAcpKey();
+        final source = Object();
+        final registry = AcpLastSeenRegistry();
+        final seen = [
+          AcpMessageEntry(
+            role: AcpMessageRole.user,
+            order: 1,
+            content: const [AcpTextContent('Check alignment')],
+          ),
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 2,
+            content: const [AcpTextContent('Inspecting layout metrics.')],
+          ),
+        ];
+        final firstManager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              promptStatus: AcpPromptStatus.streaming,
+              timeline: AcpTimeline(source: source, entries: seen),
+            ),
+          ],
+        );
+        addTearDown(firstManager.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            firstManager,
+            size: const Size(427, 800),
+            embedded: true,
+            connectOnMount: false,
+            overrides: [
+              acpLastSeenRegistryProvider.overrideWithValue(registry),
+            ],
+          ),
+        );
+        for (var i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+
+        // Unmount to persist the last-seen anchor, then return with enough
+        // unread content to push the divider above the viewport plus a live
+        // tool so both the top pill and inline activity bar are shown.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final secondManager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              promptStatus: AcpPromptStatus.streaming,
+              timeline: AcpTimeline(
+                source: source,
+                entries: [
+                  ...seen,
+                  for (var i = 3; i < 20; i++)
+                    AcpMessageEntry(
+                      role: AcpMessageRole.agent,
+                      order: i,
+                      content: [
+                        AcpTextContent(
+                          'New reply $i while away.\n\nExtra detail paragraph.',
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ).copyWith(
+              liveTools: {
+                'run-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'pending',
+                  title: 'Run tests',
+                ),
+              },
+            ),
+          ],
+        );
+        addTearDown(secondManager.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            secondManager,
+            size: const Size(427, 800),
+            embedded: true,
+            connectOnMount: false,
+            overrides: [
+              acpLastSeenRegistryProvider.overrideWithValue(registry),
+            ],
+          ),
+        );
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+
+        final thread = tester.getRect(find.byType(AcpMessageThread));
+        final unread = tester.getRect(
+          find.byKey(const ValueKey('acp-unread-digest-surface')),
+        );
+        final activity = tester.getRect(find.byType(AcpOngoingActivityBar));
+        final comp = composer(tester);
+
+        // Unread digest floats centered near the top of the transcript, clear
+        // of the bottom dock.
+        expect(unread.top, greaterThanOrEqualTo(thread.top));
+        expect(unread.bottom, lessThan(thread.top + 120));
+        expect(unread.center.dx, closeTo(427 / 2, 1.0));
+        expect(unread.left, greaterThanOrEqualTo(12));
+        expect(unread.right, lessThanOrEqualTo(415));
+
+        expect(activity.left, closeTo(12, 0.01));
+        expect(activity.right, closeTo(415, 0.01));
+        expect(comp.left, closeTo(activity.left, 0.01));
+        expect(comp.right, closeTo(activity.right, 0.01));
+        expect(comp.top - activity.bottom, closeTo(6, 0.01));
+
+        final addCircle = tester.getRect(
+          find.byKey(const ValueKey('acp-add-button-visual')),
+        );
+        final primaryCircle = tester.getRect(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('acp-primary-button-visual')),
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+        final verticalInset = addCircle.top - comp.top;
+        expect(addCircle.size, const Size.square(38));
+        expect(primaryCircle.size, const Size.square(38));
+        expect(addCircle.left - comp.left, closeTo(verticalInset, 0.01));
+        expect(comp.right - primaryCircle.right, closeTo(verticalInset, 0.01));
+        expect(comp.bottom - addCircle.bottom, closeTo(verticalInset, 0.01));
+        expect(
+          comp.bottom - primaryCircle.bottom,
+          closeTo(verticalInset, 0.01),
+        );
+      },
+    );
+
+    testWidgets(
+      'hosts ongoing activity in the bottom bar chip and opens a live sheet '
+      'on tap',
+      (tester) async {
+        final key = fakeAcpKey();
+        final actions = AcpChatActionsController();
+        addTearDown(actions.dispose);
+        final initialSession =
+            fakeAcpSession(
+              key: key,
+              promptStatus: AcpPromptStatus.streaming,
+            ).copyWith(
+              liveTools: {
+                'run-1': AcpLiveTool(
+                  sessionId: key.acpSessionId,
+                  status: 'pending',
+                  title: 'Run tests',
+                ),
+              },
+            );
+        final manager = FakeAcpSessionManager(sessions: [initialSession]);
+        addTearDown(manager.dispose);
+
+        Widget buildHost({required bool showChat}) => _wrap(
+          manager,
+          size: const Size(427, 800),
+          embedded: true,
+          showChat: showChat,
+          connectOnMount: false,
+          chatActions: actions,
+          hostsActivityInBottomBar: true,
+        );
+
+        await tester.pumpWidget(
+          Column(
+            children: [
+              Expanded(child: buildHost(showChat: true)),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: ValueListenableBuilder<AcpChatActivityChip?>(
+                  valueListenable: actions.activityChip,
+                  builder: (_, chip, _) => Text(chip?.label ?? 'no-chip'),
+                ),
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.byType(AcpOngoingActivityBar), findsNothing);
+        final chip = actions.activityChip.value;
+        expect(chip, isNotNull);
+        expect(chip!.label, '1 queued');
+
+        chip.onTap();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(AcpOngoingActivityList), findsOneWidget);
+        expect(find.text('Run tests'), findsOneWidget);
+
+        // Session updates refresh the open sheet live.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initialSession.copyWith(
+                liveTools: {
+                  'run-2': AcpLiveTool(
+                    sessionId: key.acpSessionId,
+                    status: 'in_progress',
+                    title: 'Build release',
+                  ),
+                },
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Run tests'), findsNothing);
+        expect(find.text('Build release'), findsOneWidget);
+        expect(find.text('1 running'), findsOneWidget);
+
+        // Clearing all activity switches the open sheet to its empty state.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initialSession.copyWith(
+                promptStatus: AcpPromptStatus.idle,
+                liveTools: const {},
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('No ongoing activity'), findsOneWidget);
+
+        // Restore live activity, then unmount the chat while the sheet is
+        // still open to verify the sheet route is removed cleanly and detach
+        // clears the chip without triggering locked-tree errors.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initialSession.copyWith(
+                liveTools: {
+                  'run-3': AcpLiveTool(
+                    sessionId: key.acpSessionId,
+                    status: 'in_progress',
+                    title: 'Deploy check',
+                  ),
+                },
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Deploy check'), findsOneWidget);
+
+        await tester.pumpWidget(
+          Column(
+            children: [
+              Expanded(child: buildHost(showChat: false)),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: ValueListenableBuilder<AcpChatActivityChip?>(
+                  valueListenable: actions.activityChip,
+                  builder: (_, value, _) => Text(value?.label ?? 'no-chip'),
+                ),
+              ),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(tester.takeException(), isNull);
+        expect(find.byType(AcpOngoingActivityList), findsNothing);
+        expect(find.text('Deploy check'), findsNothing);
+        expect(actions.activityChip.value, isNull);
+        expect(find.text('no-chip'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'bounds multiline scheduled prompts in the ongoing activity sheet',
+      (tester) async {
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(const Size(375, 667));
+        final key = fakeAcpKey();
+        final actions = AcpChatActionsController();
+        addTearDown(actions.dispose);
+        final multilinePrompt = List.generate(
+          40,
+          (i) => 'Line ${i + 1} of scheduled wakeup',
+        ).join('\n');
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(key: key).copyWith(
+              backgroundWork: AcpBackgroundWork(
+                watches: {
+                  'sched-1': AcpLiveBackgroundWatch(
+                    sessionId: key.acpSessionId,
+                    taskId: 'sched-1',
+                    startedAt: DateTime(2026),
+                    kind: AcpBackgroundWatchKind.schedule,
+                    description: multilinePrompt,
+                  ),
+                },
+              ),
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            size: const Size(375, 667),
+            embedded: true,
+            connectOnMount: false,
+            chatActions: actions,
+            hostsActivityInBottomBar: true,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final chip = actions.activityChip.value;
+        expect(chip, isNotNull);
+        chip!.onTap();
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final list = find.byType(AcpOngoingActivityList);
+        expect(list, findsOneWidget);
+        final listRect = tester.getRect(list);
+        expect(listRect.top, greaterThan(0));
+        expect(listRect.bottom, lessThanOrEqualTo(667));
+        expect(listRect.height, greaterThan(40));
+
+        // Transitioning to the empty state at a large text scale wraps cleanly
+        // without overflowing the narrow sheet row.
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.platformDispatcher.textScaleFactorTestValue = 2.5;
+        await tester.binding.setSurfaceSize(const Size(320, 667));
+        manager.emit(
+          AcpSessionManagerState(sessions: [fakeAcpSession(key: key)]),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('No ongoing activity'), findsOneWidget);
+      },
+    );
 
     const longModel = 'Claude Sonnet 4.5 (1M context)';
     AcpSessionState modelSession({bool morePills = false, String? mode}) =>
@@ -5144,6 +5506,107 @@ void main() {
         semantics.dispose();
       },
     );
+
+    testWidgets('the unread pill stays above the dock in a short chat', (
+      tester,
+    ) async {
+      // A phone in landscape with its keyboard up: the dock leaves less
+      // room above it than the digest's two lines want.
+      const size = Size(320, 120);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.binding.setSurfaceSize(size);
+      final key = fakeAcpKey();
+      final source = Object();
+      final registry = AcpLastSeenRegistry();
+      final seen = [
+        AcpMessageEntry(
+          role: AcpMessageRole.user,
+          order: 1,
+          content: const [AcpTextContent('Check the dock')],
+        ),
+        AcpMessageEntry(
+          role: AcpMessageRole.agent,
+          order: 2,
+          content: const [AcpTextContent('Looking.')],
+        ),
+      ];
+      Future<void> mount(FakeAcpSessionManager manager) async {
+        addTearDown(manager.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            size: size,
+            embedded: true,
+            connectOnMount: false,
+            overrides: [
+              acpLastSeenRegistryProvider.overrideWithValue(registry),
+            ],
+          ),
+        );
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+      }
+
+      await mount(
+        FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              timeline: AcpTimeline(source: source, entries: seen),
+            ),
+          ],
+        ),
+      );
+      // Leave, so the last-seen anchor is kept, then come back to enough
+      // unread work that its digest needs more than one line.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 50));
+      await mount(
+        FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              timeline: AcpTimeline(
+                source: source,
+                entries: [
+                  ...seen,
+                  for (var i = 3; i < 20; i++)
+                    AcpMessageEntry(
+                      role: AcpMessageRole.agent,
+                      order: i,
+                      content: [AcpTextContent('New reply $i while away.')],
+                    ),
+                  for (final (i, kind) in const [
+                    AcpToolKind.edit,
+                    AcpToolKind.execute,
+                    AcpToolKind.read,
+                    AcpToolKind.search,
+                  ].indexed)
+                    AcpToolCallEntry(
+                      toolCallId: 'away-tool-$i',
+                      order: 20 + i,
+                      title: 'Tool $i',
+                      toolKind: kind,
+                      status: AcpToolStatus.completed,
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+
+      final thread = find.byType(AcpMessageThread);
+      final dockTop =
+          tester.getRect(thread).bottom -
+          tester.widget<AcpMessageThread>(thread).bottomOverlayInset;
+      final pill = tester.getRect(
+        find.byKey(const ValueKey('acp-unread-digest-surface')),
+      );
+      expect(pill.bottom, lessThanOrEqualTo(dockTop));
+      expect(tester.takeException(), isNull);
+    });
 
     test(
       'resolveFloatingChatBottomSafeInset hugs iOS home indicator and Android '

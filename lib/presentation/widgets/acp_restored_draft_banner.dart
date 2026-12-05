@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../controllers/acp_composer_controller.dart';
 import 'acp_floating_surface.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Marks a composer draft that came back from storage, so the user knows it
 /// is still unsent and which attachments did not come back.
@@ -92,20 +93,22 @@ class AcpRestoredDraftBanner extends StatelessWidget {
       child: AcpFloatingSurface(
         child: Padding(
           padding: const EdgeInsetsDirectional.only(
-            start: FluttyTheme.spacingMd,
+            start: AcpCardMetrics.inset,
             top: FluttyTheme.spacingXs,
             bottom: FluttyTheme.spacingXs,
           ),
           child: Row(
             children: [
               ExcludeSemantics(
-                child: Icon(
-                  Icons.edit_note_rounded,
-                  size: 20,
-                  color: scheme.onSurfaceVariant,
+                child: AcpCardLeading(
+                  child: Icon(
+                    Icons.edit_note_rounded,
+                    size: AcpCardMetrics.leadingExtent,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
               ),
-              const SizedBox(width: FluttyTheme.spacingSm),
+              const SizedBox(width: AcpCardMetrics.leadingGap),
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
@@ -151,10 +154,26 @@ class AcpRestoredDraftBanner extends StatelessWidget {
               ),
               IconButton(
                 tooltip: 'Hide notice',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      48 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
                 constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        48 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
                 icon: Icon(
                   Icons.close,
-                  size: 18,
+                  size: AcpCardMetrics.disclosureSize,
                   color: scheme.onSurfaceVariant,
                 ),
                 onPressed: onDismiss,

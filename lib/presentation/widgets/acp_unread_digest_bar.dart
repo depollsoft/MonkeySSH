@@ -1,37 +1,37 @@
-/// One-line "since you left" digest above the native chat composer.
+/// Floating top "since you left" pill over the native chat transcript.
 library;
+
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_unread.dart';
-import 'acp_floating_surface.dart';
 
-/// Below this width the Jump action shows only its icon, giving the digest
-/// about 70 pt more room on a phone.
-const double _narrowBarWidth = 400;
-
-/// Side of the square action buttons, the minimum touch target.
+/// Minimum touch target height/width for the pill's actions.
 const double _actionSize = 48;
 
-/// Leading padding, icon and gap before the digest text.
-const double _leadingWidth =
-    FluttyTheme.spacingMd - FluttyTheme.spacingXs + _iconSize + _iconGap;
+/// Transparent vertical tap overhang above and below the visual capsule so a
+/// sleek ~40 pt floating pill still offers 48 pt vertical touch targets.
+const double _pillVerticalOverhang = 4;
 
-const double _iconSize = 18;
+/// Corner radius of the floating capsule (half of a 40 pt single-line pill,
+/// staying a clean rounded card if large text wraps to multiple lines).
+const double _pillRadius = 20;
 
 /// The space after a count, as in "2 replies".
 final RegExp _countGap = RegExp(r'(\d) ');
-const double _iconGap = FluttyTheme.spacingSm;
 
-/// Summarises what arrived since the user left a chat, with a jump to the
-/// unread divider. It sits above the composer, in thumb reach.
+/// Summarises what arrived since the user left a chat as a compact floating
+/// pill at the top of the transcript.
 ///
-/// The digest drops its breakdown of tool calls by kind before it would
-/// wrap past two lines, and moves its actions below the text when even the
-/// shorter line does not fit beside them, as at large text sizes.
+/// When a divider exists to jump to, tapping anywhere on the pill's body
+/// scrolls to it; the trailing close button dismisses the pill without
+/// removing the divider. The digest drops its breakdown of tool calls by kind
+/// to stay on one line when possible, and wraps gracefully at large text
+/// sizes so nothing is truncated.
 class AcpUnreadDigestBar extends StatelessWidget {
-  /// Creates a digest bar for [state].
+  /// Creates a floating unread digest pill for [state].
   const AcpUnreadDigestBar({
     required this.state,
     required this.onJump,
@@ -45,7 +45,7 @@ class AcpUnreadDigestBar extends StatelessWidget {
   /// Scrolls the transcript to the unread divider.
   final VoidCallback onJump;
 
-  /// Hides the bar for the rest of this visit.
+  /// Hides the pill for the rest of this visit.
   final VoidCallback onDismiss;
 
   /// The sentence shown, with or without the tool calls' breakdown by
@@ -60,8 +60,12 @@ class AcpUnreadDigestBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final known = state.digest != null;
-    final style = theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface);
+    final style = theme.textTheme.bodySmall?.copyWith(
+      color: scheme.onSurface,
+      fontWeight: FontWeight.w500,
+    );
     final spoken = messageFor(state);
     // A count never wraps away from what it counts.
     String keepCounts(String text) =>
@@ -72,184 +76,358 @@ class AcpUnreadDigestBar extends StatelessWidget {
     // With the history before it gone, the divider is at the top of what is
     // loaded, so the action says where it goes.
     final toTop = state.earlierHistoryUnavailable;
-    final jumpLabel = toTop ? 'Top' : 'Jump';
     final jumpTooltip = toTop
         ? 'Jump to the oldest loaded message'
         : 'Jump to first unread';
-    // Not a single up arrow, which is the composer's Send just below.
+    // Not a single up arrow, which is the composer's Send at the bottom.
     final jumpIcon = toTop
         ? Icons.vertical_align_top
         : Icons.keyboard_double_arrow_up;
 
-    Widget message({required int preferredLines, required int maxLines}) =>
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final shown =
-                _fits(
-                  context,
-                  full,
-                  style,
-                  constraints.maxWidth,
-                  maxLines: preferredLines,
-                )
-                ? full
-                : short;
-            return Semantics(
-              label: spoken,
-              excludeSemantics: true,
-              child: Text(
-                shown,
-                key: const ValueKey('acp-unread-digest-text'),
-                maxLines: maxLines,
-                overflow: TextOverflow.ellipsis,
-                style: style,
-              ),
-            );
-          },
-        );
-
-    final icon = Icon(
+    final baseSurface = isDark
+        ? scheme.surfaceContainerHighest
+        : scheme.surfaceContainerLowest;
+    final surface = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.08 : 0.05),
+      baseSurface,
+    );
+    final borderColor = Color.alphaBlend(
+      scheme.primary.withValues(alpha: isDark ? 0.34 : 0.26),
+      scheme.outlineVariant,
+    );
+    final jumpColor = legibleColor(scheme.primary, background: surface);
+    final topLabelStyle = (theme.textTheme.labelMedium ?? const TextStyle())
+        .copyWith(color: jumpColor, fontWeight: FontWeight.w700);
+    final leadingIcon = Icon(
+      jumpable
+          ? jumpIcon
+          : (known
+                ? Icons.mark_chat_unread_outlined
+                : Icons.history_toggle_off),
+      size: 16,
+      color: jumpable ? jumpColor : scheme.onSurfaceVariant,
+    );
+    final statusIcon = Icon(
       known ? Icons.mark_chat_unread_outlined : Icons.history_toggle_off,
-      size: _iconSize,
+      size: 16,
       color: scheme.onSurfaceVariant,
     );
+
     final dismiss = IconButton(
       tooltip: 'Dismiss',
+      padding: const EdgeInsetsDirectional.only(end: 2),
       constraints: const BoxConstraints(
         minWidth: _actionSize,
         minHeight: _actionSize,
       ),
-      icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
-      onPressed: onDismiss,
-    );
-    final labelledJump = Tooltip(
-      message: jumpTooltip,
-      child: TextButton.icon(
-        key: const ValueKey('acp-unread-jump'),
-        style: TextButton.styleFrom(
-          minimumSize: const Size(_actionSize, _actionSize),
-        ),
-        onPressed: onJump,
-        icon: Icon(jumpIcon, size: 16),
-        label: Text(jumpLabel),
-      ),
-    );
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        FluttyTheme.spacingSm,
-        6,
-        FluttyTheme.spacingSm,
-        0,
-      ),
-      // A live region announces the bar when it appears. The counts below
-      // are separate nodes (explicitChildNodes), so the live region's label
-      // stays the same while they grow and streaming output is not
-      // re-announced.
-      child: Semantics(
-        container: true,
-        liveRegion: true,
-        explicitChildNodes: true,
-        label: known
-            ? 'Unread since you left'
-            : 'Earlier history not available',
-        // A subtle floating strip above the composer.
-        child: AcpFloatingSurface(
-          surfaceKey: const ValueKey('acp-unread-digest'),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final narrow = constraints.maxWidth < _narrowBarWidth;
-              final jumpWidth = !jumpable
-                  ? 0.0
-                  : narrow
-                  ? _actionSize
-                  : _labelledJumpWidth(context, jumpLabel);
-              final besideActions =
-                  constraints.maxWidth -
-                  _leadingWidth -
-                  _actionSize -
-                  jumpWidth;
-              final inline = _fits(
-                context,
-                short,
-                style,
-                besideActions,
-                maxLines: 3,
-              );
-              if (inline) {
-                return Padding(
-                  padding: const EdgeInsets.only(
-                    left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                  ),
-                  child: Row(
-                    children: [
-                      icon,
-                      const SizedBox(width: _iconGap),
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            vertical: FluttyTheme.spacingXs,
-                          ),
-                          child: message(preferredLines: 2, maxLines: 3),
-                        ),
-                      ),
-                      if (jumpable)
-                        if (narrow)
-                          IconButton(
-                            key: const ValueKey('acp-unread-jump'),
-                            tooltip: jumpTooltip,
-                            constraints: const BoxConstraints(
-                              minWidth: _actionSize,
-                              minHeight: _actionSize,
-                            ),
-                            icon: Icon(
-                              jumpIcon,
-                              size: 18,
-                              color: scheme.primary,
-                            ),
-                            onPressed: onJump,
-                          )
-                        else
-                          labelledJump,
-                      dismiss,
-                    ],
-                  ),
-                );
-              }
-              // Too little room beside the actions: the text takes the full
-              // width and the actions sit on their own row below it.
-              return Padding(
-                padding: const EdgeInsets.only(
-                  left: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                  top: FluttyTheme.spacingSm + FluttyTheme.spacingXs,
-                  right: FluttyTheme.spacingMd - FluttyTheme.spacingXs,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        icon,
-                        const SizedBox(width: _iconGap),
-                        Expanded(
-                          child: message(preferredLines: 3, maxLines: 8),
-                        ),
-                      ],
-                    ),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [if (jumpable) labelledJump, dismiss],
-                    ),
-                  ],
-                ),
-              );
-            },
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(_actionSize, _actionSize),
+        padding: const EdgeInsetsDirectional.only(end: 2),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadiusDirectional.horizontal(
+            end: Radius.circular(_pillRadius),
           ),
         ),
       ),
+      icon: Icon(Icons.close, size: 16, color: scheme.onSurfaceVariant),
+      onPressed: onDismiss,
+    );
+
+    Widget buildInlineMessage(String shown) => Semantics(
+      label: spoken,
+      excludeSemantics: true,
+      child: Text(
+        shown,
+        key: const ValueKey('acp-unread-digest-text'),
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      ),
+    );
+
+    Widget buildElevatedSurface({
+      required Widget child,
+      double verticalInset = _pillVerticalOverhang,
+    }) => Stack(
+      alignment: Alignment.center,
+      children: [
+        Positioned.fill(
+          top: verticalInset,
+          bottom: verticalInset,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(_pillRadius),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.10),
+                    blurRadius: isDark ? 14 : 12,
+                    offset: Offset(0, isDark ? 4 : 3),
+                  ),
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: isDark ? 0.20 : 0.05),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ],
+              ),
+              child: Material(
+                key: const ValueKey('acp-unread-digest-surface'),
+                color: surface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(_pillRadius),
+                  side: BorderSide(color: borderColor),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Material(type: MaterialType.transparency, child: child),
+      ],
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final topBadgeWidth = jumpable && toTop
+            ? _topBadgeWidth(context, topLabelStyle)
+            : 0.0;
+        // Leading padding (14) + icon (16) + gap (6) + trailing gap (12)
+        // + optional "Top" label + 1 px divider + 48 px dismiss target.
+        const fixedChrome = 14 + 16 + 6 + 12 + 1 + _actionSize;
+        final inlineTextWidth =
+            constraints.maxWidth - fixedChrome - topBadgeWidth;
+        final inlineCandidate = _selectInlineText(
+          context,
+          full: full,
+          short: short,
+          style: style,
+          width: inlineTextWidth,
+        );
+        final inline =
+            inlineCandidate != null &&
+            (!constraints.hasBoundedHeight ||
+                math.max(_actionSize, inlineCandidate.height + 20) <=
+                    constraints.maxHeight);
+
+        if (inline) {
+          final bodyContent = ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: _actionSize),
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 12, 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  leadingIcon,
+                  const SizedBox(width: 6),
+                  Flexible(child: buildInlineMessage(inlineCandidate.text)),
+                  if (jumpable && toTop) ...[
+                    const SizedBox(width: 8),
+                    Text('Top', style: topLabelStyle),
+                  ],
+                ],
+              ),
+            ),
+          );
+
+          final interactiveBody = jumpable
+              ? Tooltip(
+                  message: jumpTooltip,
+                  child: Semantics(
+                    button: true,
+                    child: InkWell(
+                      key: const ValueKey('acp-unread-jump'),
+                      customBorder: const RoundedRectangleBorder(
+                        borderRadius: BorderRadiusDirectional.horizontal(
+                          start: Radius.circular(_pillRadius),
+                        ),
+                      ),
+                      onTap: onJump,
+                      child: bodyContent,
+                    ),
+                  ),
+                )
+              : bodyContent;
+
+          // A live region announces the pill when it appears. The counts inside
+          // are separate nodes (explicitChildNodes), so the live region's label
+          // stays the same while they grow and streaming output is not
+          // re-announced.
+          return Semantics(
+            key: const ValueKey('acp-unread-digest'),
+            container: true,
+            liveRegion: true,
+            explicitChildNodes: true,
+            label: known
+                ? 'Unread since you left'
+                : 'Earlier history not available',
+            child: IntrinsicWidth(
+              child: buildElevatedSurface(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(child: interactiveBody),
+                    Container(
+                      width: 1,
+                      height: 18,
+                      color: scheme.outlineVariant.withValues(alpha: 0.7),
+                    ),
+                    dismiss,
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        // Too narrow or large-text for a compact single-row pill: let the
+        // digest span the full card width without truncating any count and
+        // place the jump and dismiss controls on their own row below.
+        const stackedChrome = 14 + 16 + 6 + 14;
+        final stackedTextWidth = constraints.maxWidth - stackedChrome;
+        final stackedShown =
+            _fits(context, full, style, stackedTextWidth, maxLines: 3)
+            ? full
+            : short;
+        final stackedMessage = Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 14, 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: statusIcon,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Semantics(
+                  label: spoken,
+                  excludeSemantics: true,
+                  child: Text(
+                    stackedShown,
+                    key: const ValueKey('acp-unread-digest-text'),
+                    style: style,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+        final pinActions =
+            constraints.hasBoundedHeight &&
+            constraints.maxHeight >= _actionSize * 2 + 12;
+        final scrollWholeCard = constraints.hasBoundedHeight && !pinActions;
+        final stackedColumn = Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (pinActions)
+              Flexible(child: SingleChildScrollView(child: stackedMessage))
+            else
+              stackedMessage,
+            Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 2, 2),
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (jumpable)
+                    Tooltip(
+                      message: jumpTooltip,
+                      child: TextButton.icon(
+                        key: const ValueKey('acp-unread-jump'),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(_actionSize, _actionSize),
+                          foregroundColor: jumpColor,
+                        ),
+                        onPressed: onJump,
+                        icon: Icon(jumpIcon, size: 16),
+                        label: Text(toTop ? 'Top' : 'Jump'),
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: 'Dismiss',
+                    constraints: const BoxConstraints(
+                      minWidth: _actionSize,
+                      minHeight: _actionSize,
+                    ),
+                    icon: Icon(
+                      Icons.close,
+                      size: 16,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    onPressed: onDismiss,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+        return Semantics(
+          key: const ValueKey('acp-unread-digest'),
+          container: true,
+          liveRegion: true,
+          explicitChildNodes: true,
+          label: known
+              ? 'Unread since you left'
+              : 'Earlier history not available',
+          child: buildElevatedSurface(
+            verticalInset: 0,
+            child: scrollWholeCard
+                ? SingleChildScrollView(child: stackedColumn)
+                : stackedColumn,
+          ),
+        );
+      },
     );
   }
+}
+
+/// Picks the richest inline digest copy that fits [width] in at most 3 lines,
+/// together with its laid-out text height, or `null` when it cannot fit.
+({String text, double height})? _selectInlineText(
+  BuildContext context, {
+  required String full,
+  required String short,
+  required TextStyle? style,
+  required double width,
+}) {
+  final fullOneLine = _measureFit(context, full, style, width, maxLines: 1);
+  if (fullOneLine != null) return (text: full, height: fullOneLine);
+  final shortOneLine = _measureFit(context, short, style, width, maxLines: 1);
+  if (shortOneLine != null) return (text: short, height: shortOneLine);
+  final fullTwoLines = _measureFit(context, full, style, width, maxLines: 2);
+  if (fullTwoLines != null) return (text: full, height: fullTwoLines);
+  final shortThreeLines = _measureFit(
+    context,
+    short,
+    style,
+    width,
+    maxLines: 3,
+  );
+  if (shortThreeLines != null) return (text: short, height: shortThreeLines);
+  return null;
+}
+
+/// Height of [text] when it fits [width] in at most [maxLines] lines, or
+/// `null` when it exceeds [maxLines].
+double? _measureFit(
+  BuildContext context,
+  String text,
+  TextStyle? style,
+  double width, {
+  required int maxLines,
+}) {
+  if (width <= 0) return null;
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+    maxLines: maxLines,
+  )..layout(maxWidth: width);
+  final height = painter.didExceedMaxLines ? null : painter.height;
+  painter.dispose();
+  return height;
 }
 
 /// Whether [text] fits [width] in at most [maxLines] lines.
@@ -259,30 +437,17 @@ bool _fits(
   TextStyle? style,
   double width, {
   required int maxLines,
-}) {
-  if (width <= 0) return false;
-  final painter = TextPainter(
-    text: TextSpan(text: text, style: style),
-    textDirection: Directionality.of(context),
-    textScaler: MediaQuery.textScalerOf(context),
-    maxLines: maxLines,
-  )..layout(maxWidth: width);
-  final fits = !painter.didExceedMaxLines;
-  painter.dispose();
-  return fits;
-}
+}) => _measureFit(context, text, style, width, maxLines: maxLines) != null;
 
-/// About how wide the labelled Jump button is: its label, a 16 pt icon, the
-/// gap between them and the button's side padding at their unscaled
-/// sizes, which only shrink as text grows.
-double _labelledJumpWidth(BuildContext context, String label) {
+/// Width of the inline "Top" cue when earlier history is unavailable.
+double _topBadgeWidth(BuildContext context, TextStyle style) {
   final painter = TextPainter(
-    text: TextSpan(text: label, style: Theme.of(context).textTheme.labelLarge),
+    text: TextSpan(text: 'Top', style: style),
     textDirection: Directionality.of(context),
     textScaler: MediaQuery.textScalerOf(context),
     maxLines: 1,
   )..layout();
-  final width = painter.width + 16 + 8 + 2 * 12;
+  final width = painter.width + 8;
   painter.dispose();
-  return width < _actionSize ? _actionSize : width;
+  return width;
 }
