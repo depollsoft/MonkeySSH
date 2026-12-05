@@ -793,9 +793,9 @@ class AcpComposerController extends ChangeNotifier {
     if (!isEditable) {
       return;
     }
-    final isLeadingCommand =
-        _slashQuery == null ||
-        _text.substring(0, _slashQuery!.start).trim().isEmpty;
+    final isLeadingCommand = _slashQuery != null
+        ? _text.substring(0, _slashQuery!.start).trim().isEmpty
+        : _text.trim().isEmpty;
     if (_clientCommands.contains(command)) {
       if (isEditingQueuedPrompt || !isLeadingCommand) {
         return;

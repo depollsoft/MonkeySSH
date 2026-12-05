@@ -2542,6 +2542,7 @@ void registerTerminalScreenSelectionTests() {
         ('/Users █', '│ ~/Code/app', false),
         ('Read /Us', 'ers/me/app/main.dart', true),
         ('Read /Users', '/me/app/main.dart', true),
+        ('ファイル /Users', '/me/app/main.dart', true),
         ('Open /Users/me/lib', '/main.dart', true),
         ('See https://example.com █', '│ /login', true),
         ('See https://example.com', '/login', false),

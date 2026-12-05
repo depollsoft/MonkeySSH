@@ -1059,8 +1059,15 @@ void registerPresentationControllersAcpComposerControllerTests() {
         controller.setText('please /res');
         expect(controller.slashCommands.single, same(agentResume));
 
-        // Direct selection of the client command instance mid-prompt is ignored.
+        // Direct selection of the client command instance mid-prompt is ignored,
+        // both while the slash picker is open and after it is dismissed.
         controller.selectSlashCommand(resume);
+        expect(ran, isEmpty);
+        expect(controller.text, 'please /res');
+
+        controller
+          ..dismissSlash()
+          ..selectSlashCommand(resume);
         expect(ran, isEmpty);
         expect(controller.text, 'please /res');
 

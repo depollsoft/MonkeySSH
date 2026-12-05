@@ -2300,7 +2300,7 @@ String? _leadingTerminalFilePathCandidate(String text) {
       : null;
 }
 
-final _terminalWordCharacterPattern = RegExp('[A-Za-z0-9]');
+final _terminalWordCharacterPattern = RegExp(r'[\p{L}\p{N}]', unicode: true);
 
 bool _hasMeaningfulTextBeforeTrailingTerminalPath(
   String text,
