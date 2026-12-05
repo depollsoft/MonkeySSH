@@ -154,7 +154,16 @@ class _CodexSessionIndexEntry {
   final DateTime? updatedAt;
 }
 
-/// Session discovery adapter for Codex CLI (`~/.codex`).
+/// Resolves the active Codex state root in POSIX shells, honoring a non-blank
+/// `CODEX_HOME` and otherwise falling back to `$HOME/.codex`.
+const _posixCodexRootAssignment =
+    r'CODEX_ROOT=$(printf "%s" "${CODEX_HOME:-}" | '
+    r'sed "s/^[[:space:]]*//; s/[[:space:]]*$//"); '
+    r'while [ "${CODEX_ROOT%/}" != "$CODEX_ROOT" ] && '
+    r'[ "$CODEX_ROOT" != "/" ]; do CODEX_ROOT=${CODEX_ROOT%/}; done; '
+    r'[ -n "$CODEX_ROOT" ] || CODEX_ROOT="$HOME/.codex"; ';
+
+/// Session discovery adapter for Codex CLI (`$CODEX_HOME` or `~/.codex`).
 final class _CodexSessionDiscoveryAdapter
     extends _AgentSessionDiscoveryAdapter {
   @override
@@ -198,16 +207,14 @@ final class _CodexSessionDiscoveryAdapter
                 relativeRoot: '.codex/sessions',
                 includeGlobs: const ['rollout-*.jsonl'],
                 limit: scanLimit,
+                overrideRootEnvironmentVariable: 'CODEX_HOME',
+                overrideRelativeRoot: 'sessions',
               ),
             )
           : await service._exec(
               session,
-              posixListNewestFilesCommand(
-                'find ~/.codex/sessions -name "rollout-*.jsonl" -type f',
-                scanLimit,
-                withSize: true,
-              ),
-              sourceProfile: false,
+              '$_posixCodexRootAssignment'
+              '${posixListNewestFilesCommand(r'find "$CODEX_ROOT/sessions" -name "rollout-*.jsonl" -type f', scanLimit, withSize: true)}',
             );
       if (output.trim().isEmpty) {
         return _ToolDiscoveryResult.success(AgentLaunchTool.codex, []);
@@ -437,13 +444,15 @@ final class _CodexSessionDiscoveryAdapter
               windowsTailFileScript(
                 relativePath: '.codex/session_index.jsonl',
                 lines: scanLimit * 5,
+                overrideRootEnvironmentVariable: 'CODEX_HOME',
+                overrideRelativePath: 'session_index.jsonl',
               ),
             )
           : await service._exec(
               session,
-              'tail -n ${scanLimit * 5} ~/.codex/session_index.jsonl '
-              '2>/dev/null',
-              sourceProfile: false,
+              '$_posixCodexRootAssignment'
+              'tail -n ${scanLimit * 5} '
+              r'"$CODEX_ROOT/session_index.jsonl" 2>/dev/null',
             );
       if (output.trim().isEmpty) {
         return const _CodexSessionIndexResult(entries: {});

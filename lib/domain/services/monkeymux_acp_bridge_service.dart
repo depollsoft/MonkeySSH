@@ -352,7 +352,7 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
     final variable = entry.value;
     return 'if [ "\$c" = ${entry.key} ] && [ -n "\${$variable:-}" ]; then '
         'p=; if [ -f "\$$variable" ] && [ -x "\$$variable" ]; then '
-        'p=\$$variable; fi; fi; ';
+        'p="\$$variable"; fi; fi; ';
   }).join();
   final inner =
       'for c in ${names.join(' ')}; do '

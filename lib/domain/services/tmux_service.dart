@@ -387,19 +387,69 @@ class TmuxService implements RemoteMultiplexerService {
     return _refreshInstalledAgentTools(session);
   }
 
+  /// Returns the cached preferred installed executable for [tool], if a fresh
+  /// tool-detection result is available for [session].
+  String? _cachedPreferredAgentToolExecutable(
+    SshSession session,
+    AgentLaunchTool tool,
+  ) {
+    final cached = _connectionStates[session.connectionId]?.installedAgentTools;
+    if (cached == null ||
+        _now().difference(cached.cachedAt) >= _installedAgentToolsFreshTtl) {
+      return null;
+    }
+    final executable = cached.preferredExecutables[tool];
+    return executable != null && executable.isNotEmpty ? executable : null;
+  }
+
   /// Resolves the preferred installed command name in the remote user's PATH.
   Future<String> resolveAgentToolExecutable(
     SshSession session,
     AgentLaunchTool tool,
   ) async {
+    final cachedExecutable = _cachedPreferredAgentToolExecutable(session, tool);
+    if (cachedExecutable != null) {
+      return cachedExecutable;
+    }
     try {
-      final output = session.remoteIsWindows
-          ? await _execWindowsPowerShell(
-              session,
-              buildWindowsAgentToolDetectionScript(tool: tool),
-            )
-          : await _exec(session, buildAgentToolDetectionCommand(tool: tool));
-      return preferredInstalledAgentExecutable(tool, output);
+      final workspace = MonkeyMuxService.workspaceName(session);
+      final monkeyMux = _monkeyMux;
+      final String output;
+      if (monkeyMux != null && workspace != null) {
+        final command = session.remoteIsWindows
+            ? buildWindowsPowerShellCommand(
+                buildWindowsAgentToolDetectionScript(tool: tool),
+              )
+            : _wrapCommand(session, buildAgentToolDetectionCommand(tool: tool));
+        output = (await monkeyMux.runClientCommand(
+          session,
+          workspace,
+          command,
+        )).output;
+      } else {
+        output = session.remoteIsWindows
+            ? await _execWindowsPowerShell(
+                session,
+                buildWindowsAgentToolDetectionScript(tool: tool),
+              )
+            : await _exec(session, buildAgentToolDetectionCommand(tool: tool));
+      }
+      final resolved = preferredInstalledAgentExecutable(tool, output);
+      final state = _connectionStates[session.connectionId];
+      final cached = state?.installedAgentTools;
+      if (state != null &&
+          cached != null &&
+          parseInstalledAgentTools(output).contains(tool)) {
+        state.installedAgentTools = _CachedInstalledAgentTools(
+          tools: cached.tools,
+          preferredExecutables: Map<AgentLaunchTool, String>.unmodifiable({
+            ...cached.preferredExecutables,
+            tool: resolved,
+          }),
+          cachedAt: cached.cachedAt,
+        );
+      }
+      return resolved;
     } on Object {
       return tool.commandName;
     }
@@ -485,10 +535,17 @@ class TmuxService implements RemoteMultiplexerService {
               );
       }
       final installed = parseInstalledAgentTools(output);
+      final preferredExecutables = <AgentLaunchTool, String>{
+        for (final tool in installed)
+          tool: preferredInstalledAgentExecutable(tool, output),
+      };
       if (_ownsState(session.connectionId, state) &&
           identical(state.installedAgentToolsRequest, request)) {
         state.installedAgentTools = _CachedInstalledAgentTools(
           tools: Set<AgentLaunchTool>.unmodifiable(installed),
+          preferredExecutables: Map<AgentLaunchTool, String>.unmodifiable(
+            preferredExecutables,
+          ),
           cachedAt: _now(),
         );
       }
@@ -1603,14 +1660,26 @@ class TmuxService implements RemoteMultiplexerService {
     // where CLI tools installed via Homebrew/nvm/etc. are available.
     if (command != null && command.trim().isNotEmpty) {
       var launchCommand = command;
-      if (agentTool != null && agentTool.needsExecutableProbe) {
-        final executable = await resolveAgentToolExecutable(session, agentTool);
-        _requireState(session.connectionId, state);
-        launchCommand = replaceDefaultAgentExecutable(
-          command,
+      if (agentTool != null &&
+          agentTool.needsExecutableProbe &&
+          hasDefaultAgentExecutable(command, agentTool)) {
+        final cachedExecutable = _cachedPreferredAgentToolExecutable(
+          session,
           agentTool,
-          executable,
         );
+        final executable =
+            cachedExecutable ??
+            (agentTool.candidateCommandNames.first != agentTool.commandName
+                ? await resolveAgentToolExecutable(session, agentTool)
+                : null);
+        _requireState(session.connectionId, state);
+        if (executable != null) {
+          launchCommand = replaceDefaultAgentExecutable(
+            command,
+            agentTool,
+            executable,
+          );
+        }
       }
       _execTmuxCommandFireAndForget(
         session,
@@ -2668,9 +2737,11 @@ class _CachedInstalledAgentTools {
   const _CachedInstalledAgentTools({
     required this.tools,
     required this.cachedAt,
+    this.preferredExecutables = const <AgentLaunchTool, String>{},
   });
 
   final Set<AgentLaunchTool> tools;
+  final Map<AgentLaunchTool, String> preferredExecutables;
   final DateTime cachedAt;
 }
 
@@ -4517,6 +4588,13 @@ home=\${HOME:-}
 if [ -z "\$home" ]; then
   home=~
 fi
+codex_home=\$(printf '%s' "\${CODEX_HOME:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*\$//')
+while [ "\${codex_home%/}" != "\$codex_home" ] && [ "\$codex_home" != "/" ]; do
+  codex_home=\${codex_home%/}
+done
+if [ -z "\$codex_home" ]; then
+  codex_home=\$home/.codex
+fi
 ps_output=\$(ps -eo pid=,ppid=,comm=,args= 2>/dev/null || true)
 state_dir=\$home/.copilot/session-state
 flutty_arg_value() {
@@ -4764,7 +4842,7 @@ flutty_codex_session_title() {
   file=\$1
   session_id=\$2
   title=
-  index_file=\$home/.codex/session_index.jsonl
+  index_file=\${codex_home:-\$home/.codex}/session_index.jsonl
   if [ -r "\$index_file" ] && [ -n "\$session_id" ]; then
     title=\$(grep -F "\$session_id" "\$index_file" 2>/dev/null |
       grep '"thread_name"' |
@@ -4909,7 +4987,7 @@ flutty_codex_index_resume_match() {
   process_start_epoch=\$2
   [ -n "\$process_cwd" ] || return 0
   case "\$process_start_epoch" in ''|*[!0-9]*) return 0 ;; esac
-  index_file=\$home/.codex/session_index.jsonl
+  index_file=\$codex_home/session_index.jsonl
   [ -r "\$index_file" ] || return 0
   tail -n 80 "\$index_file" 2>/dev/null | awk '{ lines[NR] = \$0 } END { for (i = NR; i > 0; i--) print lines[i] }' |
     while IFS= read -r line; do
@@ -4919,7 +4997,7 @@ flutty_codex_index_resume_match() {
       updated_epoch=\$(flutty_iso8601_epoch "\$updated_at")
       case "\$updated_epoch" in ''|*[!0-9]*) continue ;; esac
       [ "\$updated_epoch" -ge "\$((process_start_epoch - 2))" ] || continue
-      rollout_file=\$(find "\$home/.codex/sessions" -name "*\$session_id*.jsonl" -type f -print -quit 2>/dev/null)
+      rollout_file=\$(find "\$codex_home/sessions" -name "*\$session_id*.jsonl" -type f -print -quit 2>/dev/null)
       [ -r "\$rollout_file" ] || continue
       file_cwd=\$(flutty_codex_rollout_cwd "\$rollout_file")
       [ "\$file_cwd" = "\$process_cwd" ] || continue
@@ -4938,7 +5016,7 @@ flutty_codex_logs_resume_match() {
   [ -n "\$process_cwd" ] || return 0
   case "\$process_start_epoch" in ''|*[!0-9]*) return 0 ;; esac
   case "\$pid" in ''|*[!0-9]*) return 0 ;; esac
-  logs_db=\$home/.codex/logs_2.sqlite
+  logs_db=\$codex_home/logs_2.sqlite
   [ -r "\$logs_db" ] || return 0
   command -v sqlite3 >/dev/null 2>&1 || return 0
   cutoff=\$((process_start_epoch - 2))
@@ -4946,7 +5024,7 @@ flutty_codex_logs_resume_match() {
     awk '!seen[\$0]++' |
     while IFS= read -r session_id; do
       case "\$session_id" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
-      rollout_file=\$(find "\$home/.codex/sessions" -name "*\$session_id*.jsonl" -type f -print -quit 2>/dev/null)
+      rollout_file=\$(find "\$codex_home/sessions" -name "*\$session_id*.jsonl" -type f -print -quit 2>/dev/null)
       [ -r "\$rollout_file" ] || continue
       file_cwd=\$(flutty_codex_rollout_cwd "\$rollout_file")
       [ "\$file_cwd" = "\$process_cwd" ] || continue
@@ -4960,7 +5038,7 @@ flutty_codex_recent_session_match() {
   process_start_epoch=\$2
   [ -n "\$process_cwd" ] || return 0
   case "\$process_start_epoch" in ''|*[!0-9]*) return 0 ;; esac
-  [ -d "\$home/.codex/sessions" ] || return 0
+  [ -d "\$codex_home/sessions" ] || return 0
   # Never assign one cwd-based guess to multiple live Codex panes.
   cwd_pane_count=\$(printf '%s\\n' "\$codex_pane_cwds" | awk -F "\$sep" -v cwd="\$process_cwd" '\$2 == cwd && !seen[\$1]++ { count++ } END { print count + 0 }')
   [ "\$cwd_pane_count" -eq 1 ] || return 0
@@ -4969,7 +5047,7 @@ flutty_codex_recent_session_match() {
     printf '%s\\n' "\$index_match"
     return 0
   fi
-  files=\$(find "\$home/.codex/sessions" -name 'rollout-*.jsonl' -type f -exec ls -1t {} + 2>/dev/null | head -n 30)
+  files=\$(find "\$codex_home/sessions" -name 'rollout-*.jsonl' -type f -exec ls -1t {} + 2>/dev/null | head -n 30)
   [ -n "\$files" ] || return 0
   printf '%s\\n' "\$files" | while IFS= read -r file; do
     [ -r "\$file" ] || continue
@@ -5112,7 +5190,7 @@ flutty_lsof_session_match() {
         flutty_emit_lsof_match "\$session_id" "\$(flutty_claude_session_title "\$path")"
         break
         ;;
-      codex:*/.codex/sessions/*/rollout-*.jsonl)
+      codex:"\$codex_home"/sessions/*/rollout-*.jsonl|codex:*/.codex/sessions/*/rollout-*.jsonl)
         file=\${path##*/}
         file=\${file%.jsonl}
         session_id=\$(printf '%s\\n' "\$file" | sed -nE 's/^.*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\$/\\1/p')
@@ -5250,7 +5328,7 @@ $_agentSessionMetadataAwkToolMatchers
               session_id=\$(flutty_subcommand_arg_value resume "\$command_text")
               if [ -n "\$session_id" ]; then
                 confidence=medium
-                rollout_file=\$(find "\$home/.codex/sessions" -name "*\$session_id*.jsonl" -type f -print -quit 2>/dev/null)
+                rollout_file=\$(find "\$codex_home/sessions" -name "*\$session_id*.jsonl" -type f -print -quit 2>/dev/null)
                 recent_match=\$(flutty_emit_lsof_match "\$session_id" "\$(flutty_codex_session_title "\$rollout_file" "\$session_id")")
               else
                 recent_match=\$(flutty_codex_recent_session_match "\$process_cwd" "\$process_start_epoch" || true)

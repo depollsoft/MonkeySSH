@@ -160,6 +160,7 @@ const _backslashCodeUnit = 0x5C;
 
 final _whitespacePattern = RegExp(r'\s+');
 final _unsafeWindowsShellArgumentPattern = RegExp(r'["%!$`\r\n\u201c-\u201e]');
+final _plainWindowsExecutableTokenPattern = RegExp(r'^[A-Za-z0-9_.-]+$');
 final _unquotedTmuxFlagTokenPattern = RegExp(r'^[A-Za-z0-9_./~:=,+-]+$');
 final _leadingCdCommandPattern = RegExp(
   r'''^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*''',
@@ -397,6 +398,8 @@ String buildAgentToolCommand(
 }) {
   final usesWindowsPowerShellWrapper =
       windows && tool.yoloEnvironment.isNotEmpty;
+  final normalizedExecutable =
+      executable == null || executable == tool.commandName ? null : executable;
   final commandParts = <String>[
     if (!usesWindowsPowerShellWrapper)
       ..._buildAgentToolEnvironmentAssignments(
@@ -404,13 +407,13 @@ String buildAgentToolCommand(
         startInYoloMode: startInYoloMode,
       ),
     if (usesWindowsPowerShellWrapper)
-      '& ${powerShellSingleQuote(executable ?? tool.commandName)}'
-    else if (executable == null)
+      '& ${powerShellSingleQuote(normalizedExecutable ?? tool.commandName)}'
+    else if (normalizedExecutable == null)
       tool.commandName
     else if (windows)
-      _quoteWindowsShellArgument(executable)
+      _formatWindowsExecutableToken(normalizedExecutable)
     else
-      _quoteShellArgument(executable),
+      _quoteShellArgument(normalizedExecutable),
     ...buildAgentGlobalLaunchArguments(
       tool,
       startInYoloMode: startInYoloMode,
@@ -438,14 +441,16 @@ String buildAgentToolCommand(
   return command;
 }
 
-/// Substitutes a detected executable in a generated agent command.
-///
-/// An explicitly chosen executable or path is left intact.
-String replaceDefaultAgentExecutable(
-  String command,
-  AgentLaunchTool tool,
-  String executable,
-) {
+/// Returns whether [command] starts with the default [AgentLaunchTool.commandName]
+/// token (after any leading `cd ... &&` or environment assignments).
+bool hasDefaultAgentExecutable(String command, AgentLaunchTool tool) {
+  final offset = _agentExecutableOffset(command);
+  final name = RegExp.escape(tool.commandName);
+  return RegExp('^(?:$name|\'$name\'|"$name")(?=\\s|\$)')
+      .hasMatch(command.substring(offset));
+}
+
+int _agentExecutableOffset(String command) {
   var offset = 0;
   while (true) {
     final rest = command.substring(offset);
@@ -457,6 +462,18 @@ String replaceDefaultAgentExecutable(
     if (prefix == null) break;
     offset += prefix.end;
   }
+  return offset;
+}
+
+/// Substitutes a detected executable in a generated agent command.
+///
+/// An explicitly chosen executable or path is left intact.
+String replaceDefaultAgentExecutable(
+  String command,
+  AgentLaunchTool tool,
+  String executable,
+) {
+  final offset = _agentExecutableOffset(command);
   final name = RegExp.escape(tool.commandName);
   final token = RegExp('^(?:$name|\'$name\'|"$name")(?=\\s|\$)')
       .firstMatch(command.substring(offset));
@@ -534,6 +551,7 @@ String buildAgentResumeCommand(
   String sessionId, {
   bool startInYoloMode = false,
   bool windows = false,
+  String? executable,
 }) {
   final descriptor = agentDescriptorFor(tool);
   final usesWindowsPowerShellWrapper =
@@ -543,6 +561,8 @@ String buildAgentResumeCommand(
       : windows
       ? _quoteWindowsShellArgument
       : _quoteShellArgument;
+  final normalizedExecutable =
+      executable == null || executable == tool.commandName ? null : executable;
   final commandParts = <String>[
     if (!usesWindowsPowerShellWrapper)
       ..._buildAgentToolEnvironmentAssignments(
@@ -550,9 +570,13 @@ String buildAgentResumeCommand(
         startInYoloMode: startInYoloMode,
       ),
     if (usesWindowsPowerShellWrapper)
-      '& ${powerShellSingleQuote(tool.commandName)}'
+      '& ${powerShellSingleQuote(normalizedExecutable ?? tool.commandName)}'
+    else if (normalizedExecutable == null)
+      tool.commandName
+    else if (windows)
+      _formatWindowsExecutableToken(normalizedExecutable)
     else
-      tool.commandName,
+      _quoteShellArgument(normalizedExecutable),
     ...tool.launchArguments,
     if (startInYoloMode) ...tool.yoloArguments,
     ...descriptor.resume.buildArguments(sessionId, quoteArg: quoteArg),
@@ -652,6 +676,11 @@ String _quoteShellPath(String value) {
 }
 
 String _quoteShellArgument(String value) => shellEscapePosixArg(value);
+
+String _formatWindowsExecutableToken(String value) =>
+    _plainWindowsExecutableTokenPattern.hasMatch(value)
+    ? value
+    : _quoteWindowsShellArgument(value);
 
 String _quoteWindowsShellArgument(String value) {
   if (value.contains(_unsafeWindowsShellArgumentPattern)) {

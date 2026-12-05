@@ -325,6 +325,106 @@ esac
           expect(metadata[42]?.confidence, AgentSessionConfidence.medium);
         }
       });
+
+      test(
+        'Codex active-session metadata honors CODEX_HOME over default ~/.codex',
+        () async {
+          final probe = await _CodexProbe.create();
+          addTearDown(() => probe.home.delete(recursive: true));
+          final customRoot = Directory('${probe.home.path}/custom-codex');
+          const customOpenId = '33333333-3333-4333-8333-333333333333';
+          const customResumeId = '44444444-4444-4444-8444-444444444444';
+          final customSessions = await Directory(
+            '${customRoot.path}/sessions/2026/09/08',
+          ).create(recursive: true);
+          for (final id in [customOpenId, customResumeId]) {
+            await File('${customSessions.path}/rollout-$id.jsonl')
+                .writeAsString(
+                  '${jsonEncode({
+                    'type': 'session_meta',
+                    'payload': {'id': id, 'cwd': '/workspace'},
+                  })}\n',
+                );
+          }
+          await File('${customRoot.path}/session_index.jsonl').writeAsString(
+            [
+              jsonEncode({
+                'id': customOpenId,
+                'thread_name': 'Custom open thread',
+                'updated_at': DateTime.now().toUtc().toIso8601String(),
+              }),
+              jsonEncode({
+                'id': customResumeId,
+                'thread_name': 'Custom resumed thread',
+                'updated_at': '2020-01-01T00:00:00Z',
+              }),
+            ].join('\n'),
+          );
+
+          await probe.processes([
+            '42 1 codex codex',
+            '43 1 codex codex resume $customResumeId',
+          ]);
+          await File('${probe.home.path}/open-42').writeAsString(
+            '${customSessions.path}/rollout-$customOpenId.jsonl\n',
+          );
+
+          final result = await Process.run(
+            '/bin/sh',
+            [
+              '-c',
+              buildAgentActiveSessionMetadataCommand(const {42, 43}),
+            ],
+            environment: {
+              'HOME': probe.home.path,
+              'CODEX_HOME': '${customRoot.path}/',
+              'PATH': '${probe.bin}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: result.stderr.toString());
+          expect(result.stderr.toString(), isEmpty);
+          final metadata = parseAgentActiveSessionMetadataOutput(
+            result.stdout.toString(),
+            const {42, 43},
+          );
+          expect(metadata[42]?.sessionId, customOpenId);
+          expect(metadata[42]?.title, 'Custom open thread');
+          expect(metadata[42]?.confidence, AgentSessionConfidence.high);
+          expect(metadata[43]?.sessionId, customResumeId);
+          expect(metadata[43]?.title, 'Custom resumed thread');
+          expect(metadata[43]?.confidence, AgentSessionConfidence.medium);
+
+          // Without an open rollout or resume argument, recent index/rollout
+          // matching also reads from CODEX_HOME instead of ~/.codex.
+          await File('${probe.home.path}/open-42').delete();
+          await probe.processes(['42 1 codex codex']);
+          final recentResult = await Process.run(
+            '/bin/sh',
+            [
+              '-c',
+              buildAgentActiveSessionMetadataCommand(const {42}),
+            ],
+            environment: {
+              'HOME': probe.home.path,
+              'CODEX_HOME': customRoot.path,
+              'PATH': '${probe.bin}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(
+            recentResult.exitCode,
+            0,
+            reason: recentResult.stderr.toString(),
+          );
+          final recentMeta = parseAgentActiveSessionMetadataOutput(
+            recentResult.stdout.toString(),
+            const {42},
+          );
+          expect(recentMeta[42]?.sessionId, customOpenId);
+          expect(recentMeta[42]?.title, 'Custom open thread');
+        },
+      );
     }, skip: Platform.isWindows ? 'Requires a POSIX shell' : false);
   });
 }

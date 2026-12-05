@@ -1646,13 +1646,15 @@ class AcpTimelineBuilder {
     final parentToolCallId = child == null
         ? acpMetaParentToolCallId(update.meta)
         : acpChildGroup(child);
+    final isSubagentTurn = child != null || acpMetaIsSubagentTurn(update.meta);
     final block = update.content;
-    if (parentToolCallId == null &&
+    if (!isSubagentTurn &&
         role == AcpMessageRole.user &&
         _consumePromptEcho(block, messageId)) {
       return;
     }
     if (child == null &&
+        !isSubagentTurn &&
         role == AcpMessageRole.user &&
         _shouldSuppressUserEcho(messageId)) {
       return;

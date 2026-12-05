@@ -1,4 +1,10 @@
+import 'dart:convert';
+
 import 'acp_json.dart';
+
+/// Maximum UTF-8 byte length accepted for a parent tool-call/use identifier in
+/// ACP `_meta`, kept in parity with MonkeyMux (`acp_bridge_background.go`).
+const acpMaxParentToolCallIdBytes = 256;
 
 /// Reserved ACP protocol `_meta` keys that hold transport/UI payloads rather
 /// than provider-specific metadata namespaces.
@@ -43,16 +49,18 @@ const _toolNameKeys = <String>['toolName', 'tool_name'];
 
 const _toolResponseKeys = <String>['toolResponse', 'tool_response'];
 
-/// Iterates every non-empty nested provider-namespace object in [meta],
-/// skipping ACP protocol-reserved maps ([acpProtocolToolMetaKeys]).
+/// Iterates every non-empty nested provider-namespace object in [meta] in
+/// deterministic sorted-key order, skipping ACP protocol-reserved maps
+/// ([acpProtocolToolMetaKeys]).
 Iterable<MapEntry<String, AcpJsonMap>> acpProviderToolMetaNamespaces(
   AcpJsonMap meta,
 ) sync* {
-  for (final entry in meta.entries) {
-    if (acpProtocolToolMetaKeys.contains(entry.key)) continue;
-    final nested = AcpJson.object(entry.value);
+  final keys = meta.keys.toList(growable: false)..sort();
+  for (final key in keys) {
+    if (acpProtocolToolMetaKeys.contains(key)) continue;
+    final nested = AcpJson.object(meta[key]);
     if (nested != null && nested.isNotEmpty) {
-      yield MapEntry(entry.key, nested);
+      yield MapEntry(key, nested);
     }
   }
 }
@@ -90,6 +98,12 @@ bool acpMetaIsSubagent(AcpJsonMap meta) {
   }
   return false;
 }
+
+/// Returns whether [meta] marks an update as belonging to a subagent turn —
+/// either via an explicit boolean `subagent: true` flag or a valid bounded
+/// parent tool-call/use ID string — matching MonkeyMux's prompt-echo rule.
+bool acpMetaIsSubagentTurn(AcpJsonMap meta) =>
+    acpMetaIsSubagent(meta) || acpMetaParentToolCallId(meta) != null;
 
 /// Extracts the raw structured tool-response value from [meta], checking
 /// top-level keys first and then any nested provider namespace.
@@ -147,11 +161,14 @@ String? _firstNonBlankString(AcpJsonMap map, List<String> keys) {
 String? _firstIdentifier(AcpJsonMap map, List<String> keys) {
   for (final key in keys) {
     final value = map[key];
-    if (value is String &&
-        value.isNotEmpty &&
-        value.length <= acpMaxIdentifierCharacters) {
-      return value;
+    if (value is! String) continue;
+    final trimmed = value.trim();
+    if (trimmed.isEmpty ||
+        trimmed.length > acpMaxParentToolCallIdBytes ||
+        utf8.encode(trimmed).length > acpMaxParentToolCallIdBytes) {
+      continue;
     }
+    return trimmed;
   }
   return null;
 }

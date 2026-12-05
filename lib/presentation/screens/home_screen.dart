@@ -3822,11 +3822,27 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getPreferencesForHost(session.hostId);
     if (!mounted) return;
 
+    final tool = info.tool ?? agentDescriptorForLabel(info.toolName)?.tool;
+    String? executable;
+    if (tool != null && tool.needsExecutableProbe) {
+      try {
+        final resolved = await ref
+            .read(tmuxServiceProvider)
+            .resolveAgentToolExecutable(session, tool);
+        if (resolved != tool.commandName) {
+          executable = resolved;
+        }
+      } on Object {
+        // Fall back to the canonical command name if resolution fails.
+      }
+      if (!mounted) return;
+    }
     final discovery = ref.read(agentSessionDiscoveryServiceProvider);
     final command = discovery.buildResumeCommand(
       info,
       startInYoloMode: cliLaunchPreferences.startInYoloMode,
       windows: session.remoteIsWindows,
+      executable: executable,
     );
     await _serviceForBackend(_badge.muxBackend).createWindow(
       session,

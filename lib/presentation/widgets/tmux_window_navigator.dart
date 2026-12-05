@@ -774,10 +774,9 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   BuildContext? anchorContext,
   bool useTerminalOnlyContextMenu = false,
   bool logTelemetry = false,
-}) {
-  final installedToolsFuture = ref
-      .read(tmuxServiceProvider)
-      .detectInstalledAgentTools(session);
+}) async {
+  final tmuxService = ref.read(tmuxServiceProvider);
+  final installedToolsFuture = tmuxService.detectInstalledAgentTools(session);
   if (logTelemetry) {
     unawaited(
       installedToolsFuture
@@ -803,31 +802,60 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   final nativeAcpProviderIds = remoteMuxBackend == RemoteMuxBackend.monkeyMux
       ? builtinNativeAcpProvidersByTool()
       : const <AgentLaunchTool, String>{};
-  if (useTerminalOnlyContextMenu && anchorContext != null) {
-    return showTmuxNewWindowContextMenu(
-      context: context,
-      anchorContext: anchorContext,
-      startClisInYoloMode: startClisInYoloMode,
-      installedToolsFuture: installedToolsFuture,
-      preferredTool: preferredTool,
-      windows: session.remoteIsWindows,
-    );
+  final action = await (useTerminalOnlyContextMenu && anchorContext != null
+      ? showTmuxNewWindowContextMenu(
+          context: context,
+          anchorContext: anchorContext,
+          startClisInYoloMode: startClisInYoloMode,
+          installedToolsFuture: installedToolsFuture,
+          preferredTool: preferredTool,
+          windows: session.remoteIsWindows,
+        )
+      : showTmuxNewWindowPicker(
+          context: context,
+          isProUser: isProUser,
+          startClisInYoloMode: startClisInYoloMode,
+          agentWindowModePreference: agentWindowModePreference,
+          installedToolsFuture: installedToolsFuture,
+          preferredTool: preferredTool,
+          nativeAcpProviderIds: nativeAcpProviderIds,
+          // An any-agent chat is the agents of a handoff taking turns, so it is
+          // offered with it.
+          offerAnyAgent:
+              remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+              ref.read(acpAgentHandoffNotifierProvider),
+          windows: session.remoteIsWindows,
+        ));
+  if (action is TmuxNewWindowAction && action.agentTool != null) {
+    final tool = action.agentTool!;
+    if (tool.needsExecutableProbe) {
+      String? resolved;
+      try {
+        final candidate = await tmuxService.resolveAgentToolExecutable(
+          session,
+          tool,
+        );
+        if (candidate != tool.commandName) {
+          resolved = candidate;
+        }
+      } on Object {
+        // Fall back to the canonical command name if resolution fails.
+      }
+      if (resolved != null) {
+        return TmuxNewWindowAction(
+          command: buildAgentToolCommand(
+            tool,
+            startInYoloMode: startClisInYoloMode,
+            windows: session.remoteIsWindows,
+            executable: resolved,
+          ),
+          windowName: action.windowName,
+          agentTool: tool,
+        );
+      }
+    }
   }
-  return showTmuxNewWindowPicker(
-    context: context,
-    isProUser: isProUser,
-    startClisInYoloMode: startClisInYoloMode,
-    agentWindowModePreference: agentWindowModePreference,
-    installedToolsFuture: installedToolsFuture,
-    preferredTool: preferredTool,
-    nativeAcpProviderIds: nativeAcpProviderIds,
-    // An any-agent chat is the agents of a handoff taking turns, so it is
-    // offered with it.
-    offerAnyAgent:
-        remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
-        ref.read(acpAgentHandoffNotifierProvider),
-    windows: session.remoteIsWindows,
-  );
+  return action;
 }
 
 /// An action selected from the tmux navigator.
@@ -944,13 +972,20 @@ class TmuxResumeAcpSessionAction extends TmuxNavigatorAction {
 /// Resume an AI tool session in a new tmux window.
 class TmuxResumeSessionAction extends TmuxNavigatorAction {
   /// Creates a new [TmuxResumeSessionAction].
-  const TmuxResumeSessionAction(this.resumeCommand, {this.workingDirectory});
+  const TmuxResumeSessionAction(
+    this.resumeCommand, {
+    this.workingDirectory,
+    this.agentTool,
+  });
 
   /// The full resume command to run.
   final String resumeCommand;
 
   /// The working directory to start in.
   final String? workingDirectory;
+
+  /// The coding agent being resumed, when known.
+  final AgentLaunchTool? agentTool;
 }
 
 /// Open a contextual MonkeySSH Pro paywall from the mux navigator.
@@ -2666,13 +2701,32 @@ class _MuxRecentSessionsSectionState
         return;
       }
     }
+    String? executable;
+    if (tool != null && tool.needsExecutableProbe) {
+      try {
+        final resolved = await ref
+            .read(tmuxServiceProvider)
+            .resolveAgentToolExecutable(widget.session, tool);
+        if (resolved != tool.commandName) {
+          executable = resolved;
+        }
+      } on Object {
+        // Fall back to the canonical command name if resolution fails.
+      }
+      if (!mounted) return;
+    }
     final command = _discovery.buildResumeCommand(
       info,
       startInYoloMode: widget.startClisInYoloMode,
       windows: widget.session.remoteIsWindows,
+      executable: executable,
     );
     widget.onAction(
-      TmuxResumeSessionAction(command, workingDirectory: info.workingDirectory),
+      TmuxResumeSessionAction(
+        command,
+        workingDirectory: info.workingDirectory,
+        agentTool: tool,
+      ),
     );
   }
 

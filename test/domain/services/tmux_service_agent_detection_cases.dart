@@ -251,8 +251,9 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           expect(command, contains('summary'));
           expect(command, contains('.claude'));
           expect(command, contains('.codex'));
+          expect(command, contains('CODEX_HOME'));
           expect(command, contains('.gemini/antigravity-cli'));
-          expect(command, contains(r'find "$home/.codex/sessions"'));
+          expect(command, contains(r'find "$codex_home/sessions"'));
           expect(command, contains('session_index.jsonl'));
           expect(command, contains('logs_2.sqlite'));
           expect(command, contains(r'sqlite3 "$logs_db"'));
@@ -868,6 +869,122 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           ).called(1);
         },
       );
+
+      test('detectInstalledAgentTools caches secondary executables for resolveAgentToolExecutable', () async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        final session =
+            SshSession(
+                connectionId: 883,
+                hostId: 3,
+                client: client,
+                config: const SshConnectionConfig(
+                  hostname: 'win.example.com',
+                  port: 22,
+                  username: 'dev',
+                ),
+              )
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'main';
+        final monkeyMux = _MockMonkeyMuxService();
+        final service = TmuxService(monkeyMux: monkeyMux);
+        addTearDown(() => service.clearCache(883));
+
+        when(
+          () => monkeyMux.runClientCommand(
+            session,
+            'main',
+            any(),
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer(
+          (_) async => const TerminalClientCommandResult(
+            output:
+                'C:/tools/opencode2.exe\n'
+                'C:/tools/github-copilot.cmd\n',
+            exitCode: 0,
+          ),
+        );
+
+        final tools = await service.detectInstalledAgentTools(session);
+        expect(tools, {AgentLaunchTool.openCode, AgentLaunchTool.copilotCli});
+
+        // Both secondary-only tools resolve from the detection cache with no
+        // extra remote round-trip.
+        expect(
+          await service.resolveAgentToolExecutable(
+            session,
+            AgentLaunchTool.openCode,
+          ),
+          'opencode2',
+        );
+        expect(
+          await service.resolveAgentToolExecutable(
+            session,
+            AgentLaunchTool.copilotCli,
+          ),
+          'github-copilot',
+        );
+        verify(
+          () => monkeyMux.runClientCommand(
+            session,
+            'main',
+            any(),
+            priority: any(named: 'priority'),
+          ),
+        ).called(1);
+      });
+
+      test('resolveAgentToolExecutable probes secondary-only hosts when cache is cold', () async {
+        final client = MockSshClient();
+        final session =
+            SshSession(
+                connectionId: 884,
+                hostId: 4,
+                client: client,
+                config: const SshConnectionConfig(
+                  hostname: 'unix.example.com',
+                  port: 22,
+                  username: 'dev',
+                ),
+              )
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work';
+        final monkeyMux = _MockMonkeyMuxService();
+        final service = TmuxService(monkeyMux: monkeyMux);
+        addTearDown(() => service.clearCache(884));
+
+        when(
+          () => monkeyMux.runClientCommand(
+            session,
+            'work',
+            any(),
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer(
+          (_) async => const TerminalClientCommandResult(
+            output: '/usr/local/bin/github-copilot\n',
+            exitCode: 0,
+          ),
+        );
+
+        expect(
+          await service.resolveAgentToolExecutable(
+            session,
+            AgentLaunchTool.copilotCli,
+          ),
+          'github-copilot',
+        );
+        verify(
+          () => monkeyMux.runClientCommand(
+            session,
+            'work',
+            any(that: contains('github-copilot')),
+            priority: any(named: 'priority'),
+          ),
+        ).called(1);
+      });
     });
   });
 }

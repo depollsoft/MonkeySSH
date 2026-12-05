@@ -353,6 +353,32 @@ exit 7;
           ),
         );
       });
+
+      test(
+        'honors a non-empty environment override instead of USERPROFILE',
+        () {
+          final script = windowsTailFileScript(
+            relativePath: '.codex/session_index.jsonl',
+            lines: 100,
+            overrideRootEnvironmentVariable: 'CODEX_HOME',
+            overrideRelativePath: 'session_index.jsonl',
+          );
+          expect(
+            script,
+            contains(
+              r"Join-Path $env:USERPROFILE '.codex/session_index.jsonl'",
+            ),
+          );
+          expect(script, contains(r'$__flOverrideBase=$env:CODEX_HOME;'));
+          expect(
+            script,
+            contains(
+              r'if(![string]::IsNullOrWhiteSpace([string]$__flOverrideBase)){'
+              r"$__flPath=Join-Path ([string]$__flOverrideBase).Trim() 'session_index.jsonl'}",
+            ),
+          );
+        },
+      );
     });
 
     group('windowsOpenCodeSessionListScript', () {

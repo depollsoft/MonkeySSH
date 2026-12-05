@@ -6,6 +6,45 @@ import 'command_names.dart';
 /// ID prefix shared by every built-in ACP provider.
 const kAgentBuiltinAcpProviderIdPrefix = 'builtin:';
 
+/// Stable identifiers for built-in ACP providers.
+abstract final class AcpBuiltinProviderIds {
+  /// GitHub Copilot CLI.
+  static const copilotCli = '${kAgentBuiltinAcpProviderIdPrefix}copilot-cli';
+
+  /// Claude Agent SDK ACP adapter.
+  static const claudeAgent =
+      '${kAgentBuiltinAcpProviderIdPrefix}claude-agent-acp';
+
+  /// Codex ACP adapter.
+  static const codex = '${kAgentBuiltinAcpProviderIdPrefix}codex-acp';
+
+  /// OpenCode CLI.
+  static const openCode = '${kAgentBuiltinAcpProviderIdPrefix}opencode';
+
+  /// Cursor Agent's native ACP server.
+  static const cursorAgent =
+      '${kAgentBuiltinAcpProviderIdPrefix}cursor-agent-acp';
+
+  /// Antigravity CLI's built-in ACP server.
+  static const antigravity =
+      '${kAgentBuiltinAcpProviderIdPrefix}antigravity-acp';
+
+  /// Pi's standalone ACP adapter.
+  static const pi = '${kAgentBuiltinAcpProviderIdPrefix}pi-acp';
+
+  /// Community ACP adapter for Meta Muse Code.
+  static const museCode = '${kAgentBuiltinAcpProviderIdPrefix}muse-code';
+
+  /// xAI Grok Build's official ACP stdio server.
+  static const grokBuild = '${kAgentBuiltinAcpProviderIdPrefix}grok-build';
+
+  /// Nous Research Hermes ACP server.
+  static const hermes = '${kAgentBuiltinAcpProviderIdPrefix}hermes-acp';
+
+  /// OpenClaw ACP server.
+  static const openClaw = '${kAgentBuiltinAcpProviderIdPrefix}openclaw-acp';
+}
+
 /// Provider ID for MonkeyMux's "any agent" native chat.
 const kAgentAnyProviderId = '${kAgentBuiltinAcpProviderIdPrefix}any-agent';
 
@@ -290,9 +329,13 @@ final class AgentIdentitySpec {
   /// Display label used for this agent's built-in ACP provider.
   String get effectiveAcpLabel => acpLabel ?? label;
 
-  /// Whether the preferred executable differs from [commandName] and requires
-  /// probing the host for the installed binary.
-  bool get needsExecutableProbe => candidateCommandNames.first != commandName;
+  /// Whether this tool has multiple candidate command names (or a preferred
+  /// candidate that differs from [commandName]), requiring host executable
+  /// resolution before rendering launch or resume commands.
+  bool get needsExecutableProbe =>
+      candidateCommandNames.length > 1 ||
+      (candidateCommandNames.isNotEmpty &&
+          candidateCommandNames.first != commandName);
 
   /// Matching discovered-session provider label, or `null` when unsupported.
   String? get discoveredSessionToolName =>
@@ -547,10 +590,11 @@ extension AgentLaunchToolPresentation on AgentLaunchTool {
   List<String> get candidateCommandNames =>
       descriptor.identity.candidateCommandNames;
 
-  /// Whether the preferred executable for this tool differs from
-  /// [commandName], so a launch should probe the host for the binary that is
-  /// actually installed (for example `opencode2` versus `opencode`) instead of
-  /// assuming the canonical name.
+  /// Whether this tool has multiple candidate command names (or a preferred
+  /// candidate that differs from [commandName]), so launches and resumes
+  /// should probe the host for the binary that is actually installed (for
+  /// example `opencode2` versus `opencode`, or `github-copilot` versus
+  /// `copilot`) instead of assuming the canonical name.
   bool get needsExecutableProbe => descriptor.identity.needsExecutableProbe;
 
   /// Matching discovered-session provider name, if this tool supports recent
@@ -622,7 +666,7 @@ final _claudeDescriptor = AgentDescriptor(
     wireId: 'claude',
     usageId: 'claude',
     handoffId: 'claude',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}claude-agent-acp',
+    acpProviderId: AcpBuiltinProviderIds.claudeAgent,
     label: 'Claude Code',
     pushLabel: 'Claude Code',
     acpLabel: 'Claude Agent',
@@ -658,7 +702,7 @@ final _copilotDescriptor = AgentDescriptor(
     wireId: 'copilot',
     usageId: 'copilot',
     handoffId: 'copilot',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}copilot-cli',
+    acpProviderId: AcpBuiltinProviderIds.copilotCli,
     label: 'Copilot CLI',
     pushLabel: 'Copilot',
     acpTelemetryCategory: 'copilot_cli',
@@ -692,7 +736,7 @@ final _codexDescriptor = AgentDescriptor(
     wireId: 'codex',
     usageId: 'codex',
     handoffId: 'codex',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}codex-acp',
+    acpProviderId: AcpBuiltinProviderIds.codex,
     label: 'Codex',
     pushLabel: 'Codex',
     acpTelemetryCategory: 'codex',
@@ -732,7 +776,7 @@ final _openCodeDescriptor = AgentDescriptor(
     wireId: 'opencode',
     usageId: 'opencode',
     handoffId: 'opencode',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}opencode',
+    acpProviderId: AcpBuiltinProviderIds.openCode,
     label: 'OpenCode',
     pushLabel: 'OpenCode',
     acpTelemetryCategory: 'opencode',
@@ -767,7 +811,7 @@ final _antigravityDescriptor = AgentDescriptor(
     wireId: 'antigravity',
     usageId: 'antigravity',
     handoffId: 'antigravity',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}antigravity-acp',
+    acpProviderId: AcpBuiltinProviderIds.antigravity,
     label: 'Antigravity',
     pushLabel: 'Antigravity',
     acpTelemetryCategory: 'antigravity',
@@ -803,7 +847,7 @@ final _cursorAgentDescriptor = AgentDescriptor(
     wireId: 'cursor-agent',
     usageId: 'cursor',
     handoffId: 'cursor',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}cursor-agent-acp',
+    acpProviderId: AcpBuiltinProviderIds.cursorAgent,
     label: 'Cursor Agent',
     pushLabel: 'Cursor Agent',
     acpTelemetryCategory: 'cursor_agent',
@@ -833,7 +877,7 @@ final _piDescriptor = AgentDescriptor(
     wireId: 'pi',
     usageId: 'pi',
     handoffId: 'pi',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}pi-acp',
+    acpProviderId: AcpBuiltinProviderIds.pi,
     label: 'Pi',
     pushLabel: 'Pi',
     acpTelemetryCategory: 'pi',
@@ -869,7 +913,7 @@ final _hermesDescriptor = AgentDescriptor(
     wireId: 'hermes',
     usageId: 'hermes',
     handoffId: 'hermes',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}hermes-acp',
+    acpProviderId: AcpBuiltinProviderIds.hermes,
     label: 'Hermes',
     pushLabel: 'Hermes',
     acpTelemetryCategory: 'hermes',
@@ -903,7 +947,7 @@ final _openclawDescriptor = AgentDescriptor(
     wireId: 'openclaw',
     usageId: 'openclaw',
     handoffId: 'openclaw',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}openclaw-acp',
+    acpProviderId: AcpBuiltinProviderIds.openClaw,
     label: 'OpenClaw',
     pushLabel: 'OpenClaw',
     acpTelemetryCategory: 'openclaw',
@@ -940,7 +984,7 @@ final _grokBuildDescriptor = AgentDescriptor(
     wireId: 'grok',
     usageId: 'grok',
     handoffId: 'grok',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}grok-build',
+    acpProviderId: AcpBuiltinProviderIds.grokBuild,
     label: 'Grok Build',
     pushLabel: 'Grok',
     acpTelemetryCategory: 'grok_build',
@@ -979,7 +1023,7 @@ final _museCodeDescriptor = AgentDescriptor(
     wireId: 'muse',
     usageId: 'muse',
     handoffId: 'muse',
-    acpProviderId: '${kAgentBuiltinAcpProviderIdPrefix}muse-code',
+    acpProviderId: AcpBuiltinProviderIds.museCode,
     label: 'Muse Code',
     pushLabel: 'Muse Code',
     acpTelemetryCategory: 'muse_code',

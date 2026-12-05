@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -524,5 +527,53 @@ void registerDomainModelsAgentUsageRingsTests() {
         }
       },
     );
+    test('Muse 10,080-minute current window alongside weekly preserves the weekly ring', () async {
+      final nodeCheck = await Process.run(
+        Platform.isWindows ? 'where' : 'which',
+        ['node'],
+      );
+      const probeScript =
+          "const {museUsage}=require('./assets/scripts/agent_usage_probe.cjs'); "
+          'const res=museUsage({ '
+          'window:{usedPercent:20,windowDurationMins:10080}, '
+          'weekly:{usedPercent:60}}); '
+          'console.log(JSON.stringify({id:"muse",status:"available",...res}));';
+      final payloadJson = nodeCheck.exitCode == 0
+          ? () {
+              final probeRun = Process.runSync('node', ['-e', probeScript]);
+              expect(probeRun.exitCode, 0, reason: '${probeRun.stderr}');
+              return (probeRun.stdout as String).trim();
+            }()
+          : jsonEncode({
+              'id': 'muse',
+              'status': 'available',
+              'windows': [
+                {'label': 'Current window', 'usedPercent': 20},
+                {'label': 'Weekly', 'usedPercent': 60},
+              ],
+            });
+
+      final usage = parseAgentUsageOutput(
+        '__monkeyssh_usage__=$payloadJson',
+        checkedAt: now,
+      )['muse']!;
+      expect(usage.windows.map((w) => w.label).toList(), [
+        'Current window',
+        'Weekly',
+      ]);
+      final rings = project(usage, tool: AgentLaunchTool.museCode)!;
+      expect(rings.shortTerm, isNull);
+      expect(rings.weekly, 40.0);
+      expect(rings.segments, [(label: 'weekly', remaining: 40.0)]);
+
+      // When only a 10,080-minute current window is reported, it still
+      // projects onto the weekly ring.
+      final soloUsage = snapshot(const [
+        AgentUsageWindow(label: 'Weekly', usedPercent: 20),
+      ]);
+      final soloRings = project(soloUsage, tool: AgentLaunchTool.museCode)!;
+      expect(soloRings.shortTerm, isNull);
+      expect(soloRings.weekly, 80.0);
+    });
   });
 }

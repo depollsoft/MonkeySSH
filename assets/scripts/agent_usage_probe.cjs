@@ -719,13 +719,18 @@ function museUsage(data) {
   const usage = data?.usage && typeof data.usage === 'object' ? data.usage : data;
   const windows = [];
   const current = usage?.window;
+  const hasWeekly = number(usage?.weekly?.usedPercent) != null;
   if (number(current?.usedPercent) != null) {
+    const durationLabel = formatWindowDuration(current.windowDurationMins, 'Current window');
     windows.push({
-      label: formatWindowDuration(current.windowDurationMins, 'Current window'),
+      // Keep Muse's rolling window distinct from its separate weekly bucket so
+      // a 10,080-minute current window never collides on `'Weekly'` and hides
+      // the weekly ring.
+      label: hasWeekly && durationLabel === 'Weekly' ? 'Current window' : durationLabel,
       usedPercent: current.usedPercent, resetsAt: milliseconds(current.resetsAtMs),
     });
   }
-  if (number(usage?.weekly?.usedPercent) != null) {
+  if (hasWeekly) {
     windows.push({label: 'Weekly', usedPercent: usage.weekly.usedPercent, resetsAt: milliseconds(usage.weekly.resetsAtMs)});
   }
   return windows.length ? {windows} : {windows: [], status: 'notReported'};

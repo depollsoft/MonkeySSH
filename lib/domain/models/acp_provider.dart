@@ -9,6 +9,8 @@ import 'agent_catalog.dart';
 import 'agent_launch_preset.dart';
 import 'command_names.dart';
 
+export 'agent_catalog.dart' show AcpBuiltinProviderIds;
+
 part 'acp_custom_provider.dart';
 
 /// ID prefix shared by every built-in ACP provider.
@@ -16,42 +18,6 @@ const acpBuiltinProviderIdPrefix = kAgentBuiltinAcpProviderIdPrefix;
 
 const _listEquality = ListEquality<String>();
 const _mapEquality = MapEquality<String, String>();
-
-/// Stable identifiers for built-in ACP providers.
-abstract final class AcpBuiltinProviderIds {
-  /// GitHub Copilot CLI.
-  static const copilotCli = '${acpBuiltinProviderIdPrefix}copilot-cli';
-
-  /// Claude Agent SDK ACP adapter.
-  static const claudeAgent = '${acpBuiltinProviderIdPrefix}claude-agent-acp';
-
-  /// Codex ACP adapter.
-  static const codex = '${acpBuiltinProviderIdPrefix}codex-acp';
-
-  /// OpenCode CLI.
-  static const openCode = '${acpBuiltinProviderIdPrefix}opencode';
-
-  /// Cursor Agent's native ACP server.
-  static const cursorAgent = '${acpBuiltinProviderIdPrefix}cursor-agent-acp';
-
-  /// Antigravity CLI's built-in ACP server.
-  static const antigravity = '${acpBuiltinProviderIdPrefix}antigravity-acp';
-
-  /// Pi's standalone ACP adapter.
-  static const pi = '${acpBuiltinProviderIdPrefix}pi-acp';
-
-  /// Community ACP adapter for Meta Muse Code.
-  static const museCode = '${acpBuiltinProviderIdPrefix}muse-code';
-
-  /// xAI Grok Build's official ACP stdio server.
-  static const grokBuild = '${acpBuiltinProviderIdPrefix}grok-build';
-
-  /// Nous Research Hermes ACP server.
-  static const hermes = '${acpBuiltinProviderIdPrefix}hermes-acp';
-
-  /// OpenClaw ACP server.
-  static const openClaw = '${acpBuiltinProviderIdPrefix}openclaw-acp';
-}
 
 /// Provider of an "any agent" chat: one native chat answered by whichever
 /// installed agent's model is selected, turn by turn.

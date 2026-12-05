@@ -54,6 +54,7 @@ import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/powershell_test_helpers.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
@@ -766,10 +767,13 @@ void registerTmuxWindowNavigatorTests() {
             AgentWindowModePreference.preferTerminal,
         bool yolo = false,
         AgentLaunchTool? tool,
+        TmuxService? tmuxService,
         ValueChanged<TmuxNavigatorAction>? onAction,
       }) => ProviderScope(
         overrides: [
           agentSessionDiscoveryServiceProvider.overrideWithValue(discovery),
+          if (tmuxService != null)
+            tmuxServiceProvider.overrideWithValue(tmuxService),
         ],
         child: MaterialApp(
           home: Scaffold(
@@ -971,6 +975,99 @@ void registerTmuxWindowNavigatorTests() {
               'codex --yolo resume "win-live-session"',
             );
             expect(terminal.workingDirectory, r'C:\Users\demo\project');
+          },
+        );
+
+        testWidgets(
+          'resolves secondary executables before rendering resume commands inBar=$inBar',
+          (tester) async {
+            final winClient = MockSshClient();
+            when(() => winClient.remoteVersion)
+                .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+            session = SshSession(
+              connectionId: 22,
+              hostId: 1,
+              client: winClient,
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'demo',
+              ),
+            );
+            final tmux = _MockTmuxService();
+            when(
+              () => tmux.resolveAgentToolExecutable(
+                session,
+                AgentLaunchTool.openCode,
+              ),
+            ).thenAnswer((_) async => 'opencode2');
+            const openCodeSession = ToolSessionInfo(
+              toolName: 'OpenCode',
+              sessionId: 'ses_win_oc2',
+              workingDirectory: r'C:\Users\demo\project',
+              summary: 'Windows OpenCode 2 session',
+            );
+            final realDiscovery = AgentSessionDiscoveryService();
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+              ),
+            ).thenAnswer(
+              (invocation) => Stream.value(
+                DiscoveredSessionsResult(
+                  sessions: invocation.namedArguments[#toolName] == 'OpenCode'
+                      ? const [openCodeSession]
+                      : const [],
+                  attemptedTools: const ['OpenCode'],
+                ),
+              ),
+            );
+            when(
+              () => discovery.buildResumeCommand(
+                openCodeSession,
+                startInYoloMode: true,
+                windows: true,
+                executable: 'opencode2',
+              ),
+            ).thenAnswer(
+              (_) => realDiscovery.buildResumeCommand(
+                openCodeSession,
+                startInYoloMode: true,
+                windows: true,
+                executable: 'opencode2',
+              ),
+            );
+
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [],
+                yolo: true,
+                tool: AgentLaunchTool.openCode,
+                tmuxService: tmux,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('OpenCode'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Windows OpenCode 2 session'));
+            await tester.pumpAndSettle();
+
+            expect(action, isA<TmuxResumeSessionAction>());
+            final resumed = action! as TmuxResumeSessionAction;
+            expect(resumed.agentTool, AgentLaunchTool.openCode);
+            expect(
+              decodeEncodedPowerShell(resumed.resumeCommand),
+              r"""$env:OPENCODE_PERMISSION='{"*":"allow"}'; & 'opencode2' --auto --session 'ses_win_oc2'""",
+            );
           },
         );
 
@@ -2865,6 +2962,82 @@ void registerTmuxWindowNavigatorTests() {
           ),
         );
       });
+
+      testWidgets(
+        'pickTmuxNewWindowAction resolves secondary executables for Windows OpenCode and POSIX Copilot',
+        (tester) async {
+          for (final (windows, tool, resolvedExecutable) in [
+            (true, AgentLaunchTool.openCode, 'opencode2'),
+            (false, AgentLaunchTool.copilotCli, 'github-copilot'),
+          ]) {
+            final client = MockSshClient();
+            when(() => client.remoteVersion).thenReturn(
+              windows
+                  ? 'SSH-2.0-OpenSSH_for_Windows_9.5'
+                  : 'SSH-2.0-OpenSSH_9.6',
+            );
+            final testSession = SshSession(
+              connectionId: windows ? 301 : 302,
+              hostId: 1,
+              client: client,
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'demo',
+              ),
+            );
+            final mockTmux = _MockTmuxService();
+            when(() => mockTmux.detectInstalledAgentTools(testSession))
+                .thenAnswer((_) async => {tool});
+            when(() => mockTmux.resolveAgentToolExecutable(testSession, tool))
+                .thenAnswer((_) async => resolvedExecutable);
+
+            TmuxNavigatorAction? picked;
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [tmuxServiceProvider.overrideWithValue(mockTmux)],
+                child: MaterialApp(
+                  home: Scaffold(
+                    body: Consumer(
+                      builder: (context, ref, _) => TextButton(
+                        onPressed: () async {
+                          picked = await pickTmuxNewWindowAction(
+                            context: context,
+                            ref: ref,
+                            session: testSession,
+                            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+                            isProUser: true,
+                            startClisInYoloMode: false,
+                            agentWindowModePreference:
+                                AgentWindowModePreference.preferTerminal,
+                          );
+                        },
+                        child: const Text('Pick'),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.tap(find.text('Pick'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text(tool.label));
+            await tester.pumpAndSettle();
+
+            expect(picked, isA<TmuxNewWindowAction>());
+            final created = picked! as TmuxNewWindowAction;
+            expect(created.agentTool, tool);
+            if (windows) {
+              expect(
+                decodeEncodedPowerShell(created.command!),
+                "& 'opencode2'",
+              );
+            } else {
+              expect(created.command, "'github-copilot'");
+            }
+          }
+        },
+      );
 
       testWidgets(
         'renders the terminal window snapshot before its refresh returns',

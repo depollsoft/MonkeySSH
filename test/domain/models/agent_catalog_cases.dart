@@ -46,6 +46,28 @@ void registerDomainModelsAgentCatalogTests() {
       };
       expect(builtinProvidersById, hasLength(agents.length));
 
+      // Built-in provider ID constants stay identical to the catalog entries.
+      const canonicalProviderIds = <AgentLaunchTool, String>{
+        AgentLaunchTool.claudeCode: AcpBuiltinProviderIds.claudeAgent,
+        AgentLaunchTool.copilotCli: AcpBuiltinProviderIds.copilotCli,
+        AgentLaunchTool.codex: AcpBuiltinProviderIds.codex,
+        AgentLaunchTool.openCode: AcpBuiltinProviderIds.openCode,
+        AgentLaunchTool.antigravity: AcpBuiltinProviderIds.antigravity,
+        AgentLaunchTool.cursorAgent: AcpBuiltinProviderIds.cursorAgent,
+        AgentLaunchTool.pi: AcpBuiltinProviderIds.pi,
+        AgentLaunchTool.hermes: AcpBuiltinProviderIds.hermes,
+        AgentLaunchTool.openclaw: AcpBuiltinProviderIds.openClaw,
+        AgentLaunchTool.grokBuild: AcpBuiltinProviderIds.grokBuild,
+        AgentLaunchTool.museCode: AcpBuiltinProviderIds.museCode,
+      };
+      expect(canonicalProviderIds, hasLength(AgentLaunchTool.values.length));
+      for (final MapEntry(:key, :value) in canonicalProviderIds.entries) {
+        expect(
+          identical(agentDescriptorFor(key).identity.acpProviderId, value),
+          isTrue,
+        );
+      }
+
       final checkedAt = DateTime.utc(2026, 12);
       for (var index = 0; index < agents.length; index++) {
         final entry = agents[index];
@@ -370,8 +392,72 @@ void registerDomainModelsAgentCatalogTests() {
           ),
           'muse --yolo resume --last',
         );
+
+        final openCode2Windows = buildAgentResumeCommand(
+          AgentLaunchTool.openCode,
+          'ses_saved',
+          startInYoloMode: true,
+          windows: true,
+          executable: 'opencode2',
+        );
+        expect(
+          decodeEncodedPowerShell(openCode2Windows),
+          r"""$env:OPENCODE_PERMISSION='{"*":"allow"}'; & 'opencode2' --auto --session 'ses_saved'""",
+        );
+        expect(
+          buildAgentToolCommand(
+            AgentLaunchTool.copilotCli,
+            executable: 'github-copilot',
+          ),
+          "'github-copilot'",
+        );
+        expect(
+          buildAgentToolCommand(
+            AgentLaunchTool.copilotCli,
+            windows: true,
+            executable: 'github-copilot',
+          ),
+          'github-copilot',
+        );
+        expect(
+          buildAgentResumeCommand(
+            AgentLaunchTool.copilotCli,
+            'sess-123',
+            executable: 'github-copilot',
+          ),
+          "'github-copilot' --resume 'sess-123'",
+        );
+        expect(
+          buildAgentResumeCommand(
+            AgentLaunchTool.copilotCli,
+            'sess-123',
+            windows: true,
+            executable: 'github-copilot',
+          ),
+          'github-copilot --resume "sess-123"',
+        );
       },
     );
+
+    test('needsExecutableProbe is true for every tool with multiple candidate names', () {
+      for (final descriptor in agentCatalog) {
+        final expected =
+            descriptor.identity.candidateCommandNames.length > 1 ||
+            descriptor.identity.candidateCommandNames.first !=
+                descriptor.identity.commandName;
+        expect(
+          descriptor.tool.needsExecutableProbe,
+          expected,
+          reason: 'mismatch for ${descriptor.tool.name}',
+        );
+      }
+      expect(AgentLaunchTool.copilotCli.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.openCode.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.claudeCode.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.codex.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.antigravity.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.hermes.needsExecutableProbe, isTrue);
+    });
 
     test(
       'TelemetryService allowlists all 11 agent labels and any_agent',

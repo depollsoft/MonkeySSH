@@ -927,6 +927,23 @@ test('Muse usage reads the subscription window and weekly allowance', () => {
   assert.deepEqual(museUsage(usage), expected);
   assert.deepEqual(museUsage({usage}), expected);
   assert.equal(museUsage({usage: {...usage, window: {...usage.window, windowDurationMins: 180}}}).windows[0].label, '180 minutes');
+  // A 7-day rolling current window alongside a separate weekly bucket stays
+  // distinct so Dart's single-match `'Weekly'` ring selector preserves weekly.
+  assert.deepEqual(
+    museUsage({
+      window: {usedPercent: 20, resetsAtMs: 1793001800000, windowDurationMins: 10080},
+      weekly: {usedPercent: 60, resetsAtMs: 1793500000000},
+    }),
+    {windows: [
+      {label: 'Current window', usedPercent: 20, resetsAt: new Date(1793001800000).toISOString()},
+      {label: 'Weekly', usedPercent: 60, resetsAt: new Date(1793500000000).toISOString()},
+    ]},
+  );
+  // Without a separate weekly field, a 10,080-minute current window keeps `'Weekly'`.
+  assert.deepEqual(
+    museUsage({window: {usedPercent: 20, resetsAtMs: 1793001800000, windowDurationMins: 10080}}),
+    {windows: [{label: 'Weekly', usedPercent: 20, resetsAt: new Date(1793001800000).toISOString()}]},
+  );
   for (const empty of [{}, null, {usage: {}}, {window: {usedPercent: 'x'}}]) {
     assert.deepEqual(museUsage(empty), {windows: [], status: 'notReported'});
   }

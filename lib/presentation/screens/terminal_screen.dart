@@ -6004,7 +6004,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         agentPreset.tool.needsExecutableProbe &&
         host.autoConnectSnippetId == null &&
         resolvedStoredCommand != null) {
-      final executable = await _tmuxService.resolveAgentToolExecutable(
+      final executable = await _resolveAgentExecutableForLaunch(
         session,
         agentPreset.tool,
       );
@@ -6012,9 +6012,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         agentPreset,
         startInYoloMode: _startClisInYoloMode,
         windows: session.remoteIsWindows,
-        executable: executable == agentPreset.tool.commandName
-            ? null
-            : executable,
+        executable: executable,
       );
       if (!mounted || !identical(_shell, shell)) return;
     }
@@ -6144,9 +6142,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     try {
       if (!mounted || !identical(_shell, shell)) return;
       final tool = launch.preset.tool;
-      final executable = tool.needsExecutableProbe
-          ? await _tmuxService.resolveAgentToolExecutable(session, tool)
-          : null;
+      final executable = await _resolveAgentExecutableForLaunch(session, tool);
       if (!mounted || !identical(_shell, shell)) return;
       final String command;
       try {
@@ -6154,7 +6150,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           launch.preset,
           startInYoloMode: _startClisInYoloMode,
           windows: session.remoteIsWindows,
-          executable: executable == tool.commandName ? null : executable,
+          executable: executable,
         );
       } on FormatException {
         return;
@@ -7133,10 +7129,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return null;
     }
 
-    final executable =
-        session.remoteIsWindows && preset.tool.needsExecutableProbe
-        ? await _tmuxService.resolveAgentToolExecutable(session, preset.tool)
-        : null;
+    final executable = await _resolveAgentExecutableForLaunch(
+      session,
+      preset.tool,
+    );
     final launchCommand = buildAgentToolCommand(
       preset.tool,
       additionalArguments: preset.additionalArguments,
@@ -9193,6 +9189,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           pendingNavigationGeneration = navigationGeneration;
           var launchCommand = command;
           var launchWindowName = windowName;
+          String? launchProfileArgument;
           if (agentTool?.supportsLaunchProfiles ?? false) {
             final provider = acpBuiltinProviderForTool(agentTool!);
             if (provider != null) {
@@ -9207,21 +9204,36 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   navigationGeneration != _nativeAcpNavigationGeneration) {
                 return;
               }
-              launchCommand = buildAgentToolCommand(
-                agentTool,
-                startInYoloMode: _startClisInYoloMode,
-                launchProfile: profile.argument,
-                windows: session.remoteIsWindows,
-              );
+              launchProfileArgument = profile.argument;
               if (profile.showInTitle) {
                 launchWindowName = '${agentTool.label} · ${profile.label}';
               }
+            }
+          }
+          if (agentTool != null) {
+            final executable = await _resolveAgentExecutableForLaunch(
+              session,
+              agentTool,
+            );
+            if (!mounted ||
+                navigationGeneration != _nativeAcpNavigationGeneration) {
+              return;
+            }
+            if (executable != null || launchProfileArgument != null) {
+              launchCommand = buildAgentToolCommand(
+                agentTool,
+                startInYoloMode: _startClisInYoloMode,
+                launchProfile: launchProfileArgument,
+                windows: session.remoteIsWindows,
+                executable: executable,
+              );
             }
           }
           await _createTmuxWindow(
             session,
             command: launchCommand,
             name: launchWindowName,
+            agentTool: agentTool,
           );
           if (!mounted ||
               navigationGeneration != _nativeAcpNavigationGeneration) {
@@ -9304,6 +9316,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         case TmuxResumeSessionAction(
           :final resumeCommand,
           :final workingDirectory,
+          :final agentTool,
         ):
           final navigationGeneration = _beginNativeAcpNavigation();
           pendingNavigationGeneration = navigationGeneration;
@@ -9311,13 +9324,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             session,
             command: resumeCommand,
             workingDirectory: workingDirectory,
+            agentTool: agentTool,
           );
           if (!mounted ||
               navigationGeneration != _nativeAcpNavigationGeneration) {
             return;
           }
           _showTerminalViewport();
-          final tool = agentLaunchToolForCommandText(resumeCommand);
+          final tool =
+              agentTool ?? agentLaunchToolForCommandText(resumeCommand);
           unawaited(
             ref
                 .read(telemetryServiceProvider)
@@ -9685,6 +9700,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (adapterLaunch.terminal) {
       final tool = agentToolForBuiltinAcpProviderId(providerId);
       if (tool != null) {
+        final executable = await _resolveAgentExecutableForLaunch(
+          session,
+          tool,
+        );
+        if (!mounted) return;
         final profile = adapterLaunch.profile;
         final windowName = profile != null && profile.showInTitle
             ? '${tool.label} · ${profile.label}'
@@ -9696,9 +9716,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             startInYoloMode: _startClisInYoloMode,
             launchProfile: profile?.argument,
             windows: session.remoteIsWindows,
+            executable: executable,
           ),
           workingDirectory: workingDirectory,
           name: windowName,
+          agentTool: tool,
         );
       }
       return;
@@ -9809,11 +9831,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                           ? 'Unlock keychain'
                           : 'Copy sign-in',
                       onPressed: () {
+                        final formattedAuthCommand =
+                            formatAcpTerminalAuthCommand(
+                              authCommand,
+                              windows: session.remoteIsWindows,
+                            );
                         if (unlocksKeychain) {
                           unawaited(
                             _createTmuxWindow(
                               session,
-                              command: authCommand.argv.join(' '),
+                              command: formattedAuthCommand,
                               name: 'Unlock keychain',
                               workingDirectory: workingDirectory,
                             ),
@@ -9822,7 +9849,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                         }
                         unawaited(
                           Clipboard.setData(
-                            ClipboardData(text: authCommand.argv.join(' ')),
+                            ClipboardData(text: formattedAuthCommand),
                           ),
                         );
                       },
@@ -11206,6 +11233,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _scheduleTerminalSizeRefresh();
   }
 
+  Future<String?> _resolveAgentExecutableForLaunch(
+    SshSession session,
+    AgentLaunchTool tool,
+  ) async {
+    if (!tool.needsExecutableProbe) return null;
+    try {
+      final executable = await _tmuxService.resolveAgentToolExecutable(
+        session,
+        tool,
+      );
+      return executable == tool.commandName ? null : executable;
+    } on Object {
+      return null;
+    }
+  }
+
   /// Creates a new tmux window via exec channel, then reattaches the visible
   /// terminal if tmux is no longer in the foreground there.
   ///
@@ -11217,6 +11260,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? command,
     String? name,
     String? workingDirectory,
+    AgentLaunchTool? agentTool,
   }) async {
     final sessionName = _tmuxSessionName;
     if (sessionName == null) return;
@@ -11252,7 +11296,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       if (!mounted) return;
     }
-    final tool = agentLaunchToolForCommandText(command);
+    final tool = agentTool ?? agentLaunchToolForCommandText(command);
     await backend.createWindow(
       command: command,
       name: name,

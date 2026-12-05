@@ -1231,7 +1231,7 @@ void main() {
       expect(find.text('Unlock Mac keychain'), findsNothing);
       await tester.tap(find.text('Open Terminal'));
       await tester.pumpAndSettle();
-      expect(copiedText, 'cursor-agent login');
+      expect(copiedText, '/Users/demo/.local/bin/cursor-agent login');
     });
 
     testWidgets('copies monkeymux cursor-agent-auth for keychainLocked on '

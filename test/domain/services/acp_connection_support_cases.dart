@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
@@ -12,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
@@ -71,7 +73,7 @@ void registerAcpConnectionSupportTests() {
               providerId: AcpBuiltinProviderIds.openCode,
               session: session,
             );
-            expect(command?.argv, [executable, 'auth', 'login']);
+            expect(command?.argv, ['$prefix/$executable', 'auth', 'login']);
             expect(probes, 1);
           },
         );
@@ -205,10 +207,18 @@ void registerAcpConnectionSupportTests() {
       (
         AcpBuiltinProviderIds.copilotCli,
         'github-copilot',
-        ['github-copilot', 'login'],
+        ['/opt/tools/github-copilot', 'login'],
       ),
-      (AcpBuiltinProviderIds.copilotCli, 'copilot', ['copilot', 'login']),
-      (AcpBuiltinProviderIds.hermes, 'hermes-agent', ['hermes-agent']),
+      (
+        AcpBuiltinProviderIds.copilotCli,
+        'copilot',
+        ['/opt/tools/copilot', 'login'],
+      ),
+      (
+        AcpBuiltinProviderIds.hermes,
+        'hermes-agent',
+        ['/opt/tools/hermes-agent'],
+      ),
       // A provider whose sign-in executable is not a probe candidate keeps
       // its declared command even when the probe finds nothing.
       (
@@ -1091,7 +1101,7 @@ void registerAcpConnectionSupportTests() {
           session: session,
           errorKind: AcpSessionErrorKind.authenticationRequired,
         );
-        expect(signIn?.argv, ['agent', 'login']);
+        expect(signIn?.argv, ['/opt/tools/agent', 'login']);
 
         final unlock = await resolveAcpTerminalAuthCommand(
           providerId: AcpBuiltinProviderIds.cursorAgent,
@@ -1108,5 +1118,150 @@ void registerAcpConnectionSupportTests() {
         expect(copilotKeychain, isNull);
       },
     );
+
+    testWidgets(
+      'Muse sign-in recovery preserves MUSE_CODE_EXECUTABLE path with spaces and quotes it when copying',
+      (tester) async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      'muse-code-acp\u001f/opt/tools/muse-code-acp\n'
+                      'muse\u001f/opt/My Tools/muse\n'
+                      '$acpExecutableProbeCompleteMarker\n',
+                    ),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        final session = SshSession(
+          connectionId: 94,
+          hostId: 7,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+
+        final resolved = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.museCode,
+          session: session,
+        );
+        expect(resolved?.argv, ['/opt/My Tools/muse', 'login']);
+        expect(
+          formatAcpTerminalAuthCommand(resolved!),
+          "'/opt/My Tools/muse' login",
+        );
+
+        final sshService = MockSshService();
+        when(() => sshService.getSessionsForHost(7)).thenReturn([session]);
+        final monkeyMuxService = MockMonkeyMuxService();
+        String? copied;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                copied = (call.arguments as Map)['text'] as String?;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null);
+        });
+
+        late WidgetRef capturedRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              sshServiceProvider.overrideWithValue(sshService),
+              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) {
+                    capturedRef = ref;
+                    return const SizedBox();
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await copyAcpTerminalAuthCommand(
+          tester.element(find.byType(Scaffold)),
+          capturedRef,
+          providerId: AcpBuiltinProviderIds.museCode,
+          hostId: 7,
+        );
+        expect(copied, "'/opt/My Tools/muse' login");
+      },
+    );
+
+    test('formatAcpTerminalAuthCommand quotes POSIX and Windows recovery paths safely', () {
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: "/opt/Bob's Tools/muse",
+            arguments: const ['login'],
+          ),
+        ),
+        "'/opt/Bob'\"'\"'s Tools/muse' login",
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: '/opt/tools/opencode2',
+            arguments: const ['auth', 'login'],
+          ),
+        ),
+        '/opt/tools/opencode2 auth login',
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: 'C:/tools/opencode2.exe',
+            arguments: const ['auth', 'login'],
+          ),
+          windows: true,
+        ),
+        r'C:\tools\opencode2.exe auth login',
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: 'C:/Program Files/My Tools/muse.exe',
+            arguments: const ['login'],
+          ),
+          windows: true,
+        ),
+        'powershell -NoProfile -Command '
+        r'''"& 'C:\Program Files\My Tools\muse.exe' login"''',
+      );
+      final withDollar = formatAcpTerminalAuthCommand(
+        AcpLaunchCommand(
+          executable: r'C:/My $Tools/muse.exe',
+          arguments: const ['login'],
+        ),
+        windows: true,
+      );
+      expect(
+        decodeEncodedPowerShell(withDollar),
+        r"& 'C:\My $Tools\muse.exe' login",
+      );
+    });
   });
 }

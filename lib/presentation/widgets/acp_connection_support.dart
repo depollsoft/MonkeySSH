@@ -22,7 +22,9 @@ import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/monkeymux_service.dart';
+import '../../domain/services/shell_quoting.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/windows_remote_powershell.dart';
 import 'acp_concurrency_choice.dart';
 import 'connection_attempt_dialog.dart';
 
@@ -89,9 +91,10 @@ AcpLaunchCommand? acpTerminalAuthCommandFor(
 /// provider's keychain-unlock command instead of its sign-in command. When the
 /// chosen command's executable is one of the provider's probe candidates (for
 /// example `opencode` vs `opencode2`, `copilot` vs `github-copilot`,
-/// `cursor-agent` vs `agent`), the first candidate installed on the host is
-/// substituted so the copied command runs there. Any other command is returned
-/// as declared.
+/// `cursor-agent` vs `agent`) or a probed dependency/override executable (for
+/// example Muse's `muse` via `MUSE_CODE_EXECUTABLE`), the resolved executable
+/// path installed on the host is substituted so the copied command runs even
+/// when installed outside `PATH`. Any other command is returned as declared.
 Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   required String providerId,
   SshSession? session,
@@ -103,16 +106,34 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   if (command == null || session == null) {
     return command;
   }
-  final candidates = provider!.executableProbe.candidateExecutableNames;
-  if (!candidates.contains(command.executable)) {
+  final probe = provider!.executableProbe;
+  final candidates = probe.candidateExecutableNames;
+  final isCandidate = candidates.contains(command.executable);
+  final isDependency =
+      probe.requiredExecutableNames.contains(command.executable) ||
+      probe.executableOverrideEnvironmentVariables.containsKey(
+        command.executable,
+      );
+  if (!isCandidate && !isDependency) {
     return command;
   }
   try {
     final found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
-    for (final candidate in candidates) {
-      if (found.containsKey(candidate)) {
+    if (isCandidate) {
+      for (final candidate in candidates) {
+        final resolvedPath = found[candidate];
+        if (resolvedPath != null && resolvedPath.isNotEmpty) {
+          return AcpLaunchCommand(
+            executable: resolvedPath,
+            arguments: command.arguments,
+          );
+        }
+      }
+    } else {
+      final resolvedPath = found[command.executable];
+      if (resolvedPath != null && resolvedPath.isNotEmpty) {
         return AcpLaunchCommand(
-          executable: candidate,
+          executable: resolvedPath,
           arguments: command.arguments,
         );
       }
@@ -121,6 +142,50 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
     // Keep the normal recovery action available if the probe cannot complete.
   }
   return command;
+}
+
+final _plainPosixAuthToken = RegExp(r'^[A-Za-z0-9_./:@%+=,-]+$');
+final _plainWindowsAuthToken = RegExp(r'^[A-Za-z0-9_.:\\/-]+$');
+final _unsafeWindowsDoubleQuotedCommandChars = RegExp(r'["%!$`\r\n]');
+
+/// Formats [command] as a shell command for pasting or running in the remote
+/// terminal, shell-quoting executables and arguments whose paths contain spaces
+/// or shell metacharacters.
+String formatAcpTerminalAuthCommand(
+  AcpLaunchCommand command, {
+  bool windows = false,
+}) {
+  if (!windows) {
+    return command.argv
+        .map(
+          (token) => _plainPosixAuthToken.hasMatch(token)
+              ? token
+              : shellEscapePosixArg(token),
+        )
+        .join(' ');
+  }
+  final executable =
+      RegExp('^[A-Za-z]:/').hasMatch(command.executable) ||
+          command.executable.startsWith('//')
+      ? command.executable.replaceAll('/', r'\')
+      : command.executable;
+  final argv = <String>[executable, ...command.arguments];
+  if (argv.every(_plainWindowsAuthToken.hasMatch)) {
+    return argv.join(' ');
+  }
+  final psInvocation = [
+    '&',
+    powerShellSingleQuote(executable),
+    for (final arg in command.arguments)
+      if (_plainWindowsAuthToken.hasMatch(arg))
+        arg
+      else
+        powerShellSingleQuote(arg),
+  ].join(' ');
+  if (_unsafeWindowsDoubleQuotedCommandChars.hasMatch(psInvocation)) {
+    return buildWindowsPowerShellCommand(psInvocation);
+  }
+  return 'powershell -NoProfile -Command "$psInvocation"';
 }
 
 /// Copies the provider's terminal recovery command for [hostId] to the
@@ -147,7 +212,14 @@ Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
     return command;
   }
   final messenger = ScaffoldMessenger.of(context);
-  await Clipboard.setData(ClipboardData(text: command.argv.join(' ')));
+  await Clipboard.setData(
+    ClipboardData(
+      text: formatAcpTerminalAuthCommand(
+        command,
+        windows: session?.remoteIsWindows ?? false,
+      ),
+    ),
+  );
   final message = errorKind == AcpSessionErrorKind.keychainLocked
       ? 'Keychain unlock command copied — run it in the terminal.'
       : 'Sign-in command copied — run it in the terminal.';

@@ -1711,6 +1711,7 @@ class AgentSessionDiscoveryService {
     ToolSessionInfo info, {
     bool startInYoloMode = false,
     bool windows = false,
+    String? executable,
   }) {
     final tool = info.tool ?? _agentLaunchToolForSessionToolName(info.toolName);
     final resume = tool == null
@@ -1720,6 +1721,7 @@ class AgentSessionDiscoveryService {
             info.sessionId,
             startInYoloMode: startInYoloMode,
             windows: windows,
+            executable: executable,
           );
 
     final dir = info.workingDirectory;
@@ -2107,7 +2109,11 @@ class AgentSessionDiscoveryService {
             workingDirectory.isEmpty
         ? ''
         : 'cd ${shellEscapePosix(workingDirectory)} && ';
-    if (!tool.needsExecutableProbe) {
+    final candidates = provider.executableProbe.candidateExecutableNames;
+    final needsProbe =
+        candidates.length > 1 ||
+        (candidates.isNotEmpty && candidates.first != command.executable);
+    if (!needsProbe) {
       final base = args.isEmpty
           ? command.executable
           : '${command.executable} $args';
@@ -2115,8 +2121,8 @@ class AgentSessionDiscoveryService {
     }
     final variableName = '__fl_${tool.commandName}';
     final resolution =
-        '$variableName=${tool.commandName}; for __fl_candidate in '
-        '${tool.candidateCommandNames.join(' ')}; do '
+        '$variableName=${command.executable}; for __fl_candidate in '
+        '${candidates.join(' ')}; do '
         r'if command -v "$__fl_candidate" >/dev/null 2>&1; then '
         '$variableName="\$__fl_candidate"; break; fi; done;';
     final suffix = args.isEmpty ? '' : ' $args';
@@ -2973,15 +2979,39 @@ String windowsListNewestFilesScript({
 
 /// Builds a PowerShell script that emits the last [lines] lines of
 /// `%USERPROFILE%\<relativePath>`, mirroring `tail -n <lines> <file>`.
+///
+/// When [overrideRootEnvironmentVariable] is non-empty on the remote, its
+/// [overrideRelativePath] replaces `%USERPROFILE%\<relativePath>`, mirroring
+/// `${VAR:-fallback}` semantics on POSIX.
 @visibleForTesting
 String windowsTailFileScript({
   required String relativePath,
   required int lines,
+  String? overrideRootEnvironmentVariable,
+  String? overrideRelativePath,
 }) {
+  if ((overrideRootEnvironmentVariable == null) !=
+      (overrideRelativePath == null)) {
+    throw ArgumentError(
+      'overrideRootEnvironmentVariable and overrideRelativePath must be set together',
+    );
+  }
   final body = StringBuffer()
     ..write(r'$__flPath=Join-Path $env:USERPROFILE ')
     ..write(powerShellSingleQuote(relativePath))
-    ..write(';')
+    ..write(';');
+  if (overrideRootEnvironmentVariable != null) {
+    final overrideRootLiteral = _windowsEnvironmentVariableArrayLiteral([
+      overrideRootEnvironmentVariable,
+    ]);
+    body
+      ..write('\$__flOverrideBase=$overrideRootLiteral;')
+      ..write(r'if(![string]::IsNullOrWhiteSpace([string]$__flOverrideBase)){')
+      ..write(r'$__flPath=Join-Path ([string]$__flOverrideBase).Trim() ')
+      ..write(powerShellSingleQuote(overrideRelativePath!))
+      ..write('}');
+  }
+  body
     ..write(r'if(Test-Path -LiteralPath $__flPath -PathType Leaf){')
     ..write(r'$__flLines=@(Get-Content -LiteralPath $__flPath -Tail ')
     ..write('$lines')
