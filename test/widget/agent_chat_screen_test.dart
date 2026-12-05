@@ -108,7 +108,7 @@ class _SteeringChatManager extends FakeAcpSessionManager {
 
   final AcpSteeringOutcome? outcome;
   final bool stillQueued;
-  final steered = <(AcpSessionKey, String)>[];
+  final steered = <(AcpSessionKey, String, int?)>[];
 
   @override
   Future<AcpPromptResult> prompt(
@@ -135,9 +135,10 @@ class _SteeringChatManager extends FakeAcpSessionManager {
   @override
   Future<AcpSteeringOutcome?> steerQueuedPrompt(
     AcpSessionKey key,
-    String localMessageId,
-  ) async {
-    steered.add((key, localMessageId));
+    String localMessageId, {
+    int? expectedTurnToken,
+  }) async {
+    steered.add((key, localMessageId, expectedTurnToken));
     if (!stillQueued) {
       final session = state.byKeyValue(key.value)!;
       emit(
@@ -4988,6 +4989,7 @@ void main() {
   for (final (outcome, stillQueued) in [
     (AcpSteeringOutcome.injected, true),
     (AcpSteeringOutcome.declined, true),
+    (AcpSteeringOutcome.declined, false),
     (null, true),
     (null, false),
   ]) {
@@ -4996,6 +4998,7 @@ void main() {
     ) async {
       final session = fakeAcpSession(promptStatus: AcpPromptStatus.streaming)
           .copyWith(
+            activeTurnToken: 7,
             initialization: const AcpInitializeResult(
               protocolVersion: 1,
               meta: {'steering': true},
@@ -5035,12 +5038,13 @@ void main() {
       );
       expect(manager.steered.single.$1, session.key);
       expect(manager.steered.single.$2, isNotEmpty);
+      expect(manager.steered.single.$3, 7);
       expect(
         find.text(
           'This turn couldn’t take the message. It will send in queue order.',
         ),
-        outcome == AcpSteeringOutcome.declined ||
-                (outcome == null && stillQueued)
+        stillQueued &&
+                (outcome == AcpSteeringOutcome.declined || outcome == null)
             ? findsOneWidget
             : findsNothing,
       );

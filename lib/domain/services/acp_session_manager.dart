@@ -1305,11 +1305,14 @@ class AcpSessionManager {
     );
   }
 
-  /// Offers a queued prompt to the running turn. A stale tap has no outcome.
+  /// Offers a queued prompt to the running turn. A stale tap or a turn that
+  /// has already moved on from [expectedTurnToken] has no outcome.
   Future<AcpSteeringOutcome?> steerQueuedPrompt(
     AcpSessionKey key,
-    String localMessageId,
-  ) async => _controllerFor(key)?.steerQueuedPrompt(localMessageId);
+    String localMessageId, {
+    int? expectedTurnToken,
+  }) async => _controllerFor(key)
+      ?.steerQueuedPrompt(localMessageId, expectedTurnToken: expectedTurnToken);
 
   /// Cancels one queued prompt before it reaches the agent.
   ///
@@ -4372,6 +4375,7 @@ class _SessionController {
   var _queuedPromptBytes = 0;
   var _promptActive = false;
   _QueuedAcpPrompt? _activePrompt;
+  var _activeTurnToken = 0;
   var _detachedTurnInFlight = false;
   var _detachedTurnRefreshesSetup = true;
   Timer? _detachedTurnStatusTimer;
@@ -4632,9 +4636,11 @@ class _SessionController {
     _applyReceivedSessionUpdates();
     _timelineBuilder.appendLocalUserPrompt([AcpTextContent(prompt.text)]);
     final ownTurnRunning = _promptActive;
+    if (!ownTurnRunning) _activeTurnToken++;
     _update(
       (s) => s.copyWith(
         promptStatus: AcpPromptStatus.streaming,
+        activeTurnToken: _activeTurnToken,
         clearLastStopReason: true,
         lastActivityAt: _clock(),
         timeline: _timelineBuilder.snapshot(),
@@ -4868,6 +4874,7 @@ class _SessionController {
         enabled: _autoApprovePermissions,
       );
       _syncAllowedRoots();
+      if (reattachingActiveTurn) _activeTurnToken++;
       _update(
         (s) => s.copyWith(
           status:
@@ -4878,6 +4885,9 @@ class _SessionController {
           promptStatus: reattachingActiveTurn
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
+          activeTurnToken: reattachingActiveTurn
+              ? _activeTurnToken
+              : s.activeTurnToken,
           lastActivityAt: _clock(),
         ),
         key: _key,
@@ -6854,9 +6864,14 @@ class _SessionController {
     return true;
   }
 
-  Future<AcpSteeringOutcome?> steerQueuedPrompt(String messageId) async {
+  Future<AcpSteeringOutcome?> steerQueuedPrompt(
+    String messageId, {
+    int? expectedTurnToken,
+  }) async {
     if (_disposed ||
         !_state.canSteerQueuedPrompt ||
+        (expectedTurnToken != null &&
+            _state.activeTurnToken != expectedTurnToken) ||
         _state.editingQueuedMessageId == messageId ||
         !_holdsAttachment ||
         _historyReplayPublicationHeld ||
@@ -6967,6 +6982,7 @@ class _SessionController {
           _state.attached) {
         final queued = _promptQueue.removeFirst();
         _activePrompt = queued;
+        final turnToken = ++_activeTurnToken;
         _queuedPromptBytes -= queued.encodedBytes;
         _applyReceivedSessionUpdates();
         final dispatchedTimeline = _timelineBuilder
@@ -6980,6 +6996,7 @@ class _SessionController {
           (s) => s.copyWith(
             backgroundWork: _effectiveBackgroundWork(),
             promptStatus: AcpPromptStatus.streaming,
+            activeTurnToken: turnToken,
             clearLastStopReason: true,
             clearError: true,
             lastActivityAt: _clock(),
@@ -7561,6 +7578,7 @@ class _SessionController {
         }
       }
       _setupStatus = null;
+      if (detachedTurnRunning) _activeTurnToken++;
       _update((s) {
         final promoted =
             s.status == AcpConnectionStatus.connecting ||
@@ -7570,6 +7588,9 @@ class _SessionController {
           promptStatus: detachedTurnRunning
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
+          activeTurnToken: detachedTurnRunning
+              ? _activeTurnToken
+              : s.activeTurnToken,
           clearError: promoted,
           clearDetachReason: promoted,
         );

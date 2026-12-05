@@ -2544,8 +2544,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                     controls: _buildQuickConfigControls(
                                       session,
                                     ),
-                                    onSteerQueuedPrompt: (key, id) =>
-                                        unawaited(_steerQueuedPrompt(key, id)),
+                                    onSteerQueuedPrompt:
+                                        (key, id, {expectedTurnToken}) =>
+                                            unawaited(
+                                              _steerQueuedPrompt(
+                                                key,
+                                                id,
+                                                expectedTurnToken:
+                                                    expectedTurnToken,
+                                              ),
+                                            ),
                                     useBottomSafeArea: false,
                                   ),
                                 ),
@@ -4515,10 +4523,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   Future<void> _steerQueuedPrompt(
     AcpSessionKey key,
-    String localMessageId,
-  ) async {
+    String localMessageId, {
+    int? expectedTurnToken,
+  }) async {
     final manager = ref.read(acpSessionManagerProvider);
-    final outcome = await manager.steerQueuedPrompt(key, localMessageId);
+    final outcome = await manager.steerQueuedPrompt(
+      key,
+      localMessageId,
+      expectedTurnToken: expectedTurnToken,
+    );
     if (!mounted || _key != key) return;
     final stillQueued =
         manager.state
@@ -4527,8 +4540,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             .queuedPrompts
             .any((prompt) => prompt.messageId == localMessageId) ??
         false;
-    if (outcome == AcpSteeringOutcome.declined ||
-        (outcome == null && stillQueued)) {
+    if (stillQueued &&
+        (outcome == AcpSteeringOutcome.declined || outcome == null)) {
       _showSnack(
         'This turn couldn’t take the message. It will send in queue order.',
       );

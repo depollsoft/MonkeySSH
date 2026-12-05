@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' show lerpDouble;
+import 'dart:ui' show PointerDeviceKind, lerpDouble;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -320,7 +321,14 @@ class AcpComposer extends StatefulWidget {
   final bool? collapsesWhenUnfocused;
 
   /// Offers a newly queued draft to the active turn.
-  final void Function(AcpSessionKey key, String localMessageId)?
+  ///
+  /// When [expectedTurnToken] is provided, steering is attempted only while
+  /// the session is still running that turn.
+  final void Function(
+    AcpSessionKey key,
+    String localMessageId, {
+    int? expectedTurnToken,
+  })?
   onSteerQueuedPrompt;
 
   @override
@@ -948,21 +956,42 @@ class _AcpComposerState extends State<AcpComposer>
     _focusNode.requestFocus();
   }
 
-  Future<void> _handlePrimaryAction({bool steer = false}) async {
+  Future<void> _handlePrimaryAction({AcpSteeringTarget? steerTarget}) async {
     if (!_controller.canSend) return;
-    final onQueued = steer ? widget.onSteerQueuedPrompt : null;
-    await _controller.send(onQueued: onQueued);
+    if (steerTarget != null &&
+        !_controller.matchesSteeringSession(steerTarget)) {
+      return;
+    }
+    final expectedSessionKey = steerTarget?.sessionKey;
+    void Function(AcpSessionKey key, String localMessageId)? onQueued;
+    if (steerTarget != null && widget.onSteerQueuedPrompt != null) {
+      final callback = widget.onSteerQueuedPrompt!;
+      onQueued = (key, id) {
+        if (_controller.matchesSteeringTarget(steerTarget)) {
+          callback(key, id, expectedTurnToken: steerTarget.turnToken);
+        }
+      };
+    }
+    await _controller.send(
+      expectedSessionKey: expectedSessionKey,
+      onQueued: onQueued,
+    );
     if (!mounted) return;
+    if (steerTarget != null &&
+        !_controller.matchesSteeringSession(steerTarget)) {
+      return;
+    }
     final error = _controller.error;
     if (error != null &&
         error.isUploadRecoverable &&
         _controller.attachments.isNotEmpty) {
-      await _confirmRemoteUpload(onQueued: onQueued);
+      await _confirmRemoteUpload(steerTarget: steerTarget, onQueued: onQueued);
     }
   }
 
   Future<void> _handleSteeringAction() async {
-    if (!_controller.canSteerDraft || widget.onSteerQueuedPrompt == null) {
+    final target = _controller.captureSteeringTarget();
+    if (target == null || widget.onSteerQueuedPrompt == null) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(
           content: Text('Cannot steer this turn. Your message is still here.'),
@@ -970,7 +999,7 @@ class _AcpComposerState extends State<AcpComposer>
       );
       return;
     }
-    await _handlePrimaryAction(steer: true);
+    await _handlePrimaryAction(steerTarget: target);
   }
 
   Future<void> _stopActiveTurn() => _controller.cancel();
@@ -1031,6 +1060,7 @@ class _AcpComposerState extends State<AcpComposer>
   }
 
   Future<void> _confirmRemoteUpload({
+    AcpSteeringTarget? steerTarget,
     void Function(AcpSessionKey key, String localMessageId)? onQueued,
   }) async {
     final confirmed = await showDialog<bool>(
@@ -1056,8 +1086,18 @@ class _AcpComposerState extends State<AcpComposer>
     if (confirmed != true || !mounted) {
       return;
     }
+    if (steerTarget != null &&
+        !_controller.matchesSteeringSession(steerTarget)) {
+      if (_controller.error?.isUploadRecoverable ?? false) {
+        _controller.clearError();
+      }
+      return;
+    }
     _controller.enableRemoteUploadFallback();
-    await _controller.send(onQueued: onQueued);
+    await _controller.send(
+      expectedSessionKey: steerTarget?.sessionKey,
+      onQueued: onQueued,
+    );
   }
 
   @override
@@ -2064,7 +2104,7 @@ class _EditingQueuedPromptBanner extends StatelessWidget {
   }
 }
 
-class _PrimaryActionButton extends StatelessWidget {
+class _PrimaryActionButton extends StatefulWidget {
   const _PrimaryActionButton({
     required this.activity,
     required this.canSend,
@@ -2094,54 +2134,211 @@ class _PrimaryActionButton extends StatelessWidget {
   final VoidCallback? onSteer;
 
   @override
+  State<_PrimaryActionButton> createState() => _PrimaryActionButtonState();
+}
+
+class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
+  final MenuController _menuController = MenuController();
+  late final FocusNode _buttonFocusNode = FocusNode(
+    debugLabel: 'acp primary action button',
+    onKeyEvent: _handleButtonKeyEvent,
+  );
+  late final FocusNode _steerItemFocusNode = FocusNode(
+    debugLabel: 'acp steer menu item',
+    onKeyEvent: _handleMenuItemKeyEvent,
+  );
+  FocusScopeNode? _menuScope;
+  bool _openedByKeyboard = false;
+  int? _steerablePressPointer;
+  bool _steerableEligibilityLost = false;
+
+  @override
+  void didUpdateWidget(covariant _PrimaryActionButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_steerablePressPointer != null &&
+        oldWidget.onSteer != null &&
+        widget.onSteer == null) {
+      _steerableEligibilityLost = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _buttonFocusNode.dispose();
+    _steerItemFocusNode.dispose();
+    super.dispose();
+  }
+
+  bool _isContextMenuKey(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey == LogicalKeyboardKey.contextMenu) {
+      return true;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    return event.logicalKey == LogicalKeyboardKey.f10 &&
+        keyboard.isShiftPressed &&
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed;
+  }
+
+  KeyEventResult _handleButtonKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isContextMenuKey(event)) return KeyEventResult.ignored;
+    if (_menuController.isOpen) {
+      _menuController.close();
+      return KeyEventResult.handled;
+    }
+    if (widget.onSteer == null) return KeyEventResult.ignored;
+    _openMenu(fromKeyboard: true);
+    return KeyEventResult.handled;
+  }
+
+  KeyEventResult _handleMenuItemKeyEvent(FocusNode node, KeyEvent event) {
+    if (_isContextMenuKey(event) && _menuController.isOpen) {
+      _menuController.close();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _openMenu({required bool fromKeyboard}) {
+    if (_menuController.isOpen) {
+      _menuController.close();
+      return;
+    }
+    _openedByKeyboard = fromKeyboard;
+    _menuScope = null;
+    _menuController.open();
+    if (!fromKeyboard) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_openedByKeyboard || !_menuController.isOpen) return;
+      if (_steerItemFocusNode.canRequestFocus) {
+        _steerItemFocusNode.requestFocus();
+        _menuScope = _steerItemFocusNode.enclosingScope;
+      }
+    });
+  }
+
+  void _openMenuFromPointerOrA11y() => _openMenu(fromKeyboard: false);
+
+  void _handleMenuOpen() {
+    AcpComposerSelectorScope.maybeOf(context)?.onSelectorOpened();
+  }
+
+  void _handleMenuClose() {
+    final restoreFocus = _openedByKeyboard;
+    final menuScope = _menuScope;
+    _openedByKeyboard = false;
+    _menuScope = null;
+    AcpComposerSelectorScope.maybeOf(context)?.onSelectorClosed();
+    if (!restoreFocus || !_buttonFocusNode.canRequestFocus) {
+      return;
+    }
+    final isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? true;
+    if (!isCurrentRoute) {
+      return;
+    }
+    final primary = FocusManager.instance.primaryFocus;
+    final focusStillInMenuOrLost =
+        primary == null ||
+        primary == _steerItemFocusNode ||
+        (menuScope != null && primary == menuScope) ||
+        primary == _buttonFocusNode.enclosingScope;
+    if (focusStillInMenuOrLost) {
+      _buttonFocusNode.requestFocus();
+    }
+  }
+
+  void _handlePointerDown(PointerDownEvent event) {
+    final isPrimaryPress =
+        event.kind == PointerDeviceKind.touch ||
+        event.kind == PointerDeviceKind.stylus ||
+        (event.buttons & kPrimaryButton) != 0;
+    if (!isPrimaryPress) return;
+    if (widget.onSteer != null) {
+      _steerablePressPointer = event.pointer;
+      _steerableEligibilityLost = false;
+    } else {
+      _steerablePressPointer = null;
+      _steerableEligibilityLost = false;
+    }
+  }
+
+  void _handlePointerEnd(PointerEvent event) {
+    if (event.pointer != _steerablePressPointer) return;
+    final pointer = event.pointer;
+    scheduleMicrotask(() {
+      if (!mounted || _steerablePressPointer != pointer) return;
+      setState(() {
+        _steerablePressPointer = null;
+        _steerableEligibilityLost = false;
+      });
+    });
+  }
+
+  void _handleLongPress() {
+    if (_steerableEligibilityLost || widget.onSteer == null) return;
+    _openMenu(fromKeyboard: false);
+  }
+
+  void _handleTap(VoidCallback action) {
+    if (_steerableEligibilityLost) return;
+    action();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final busy = activity != AcpComposerActivity.idle;
-    final queueing = busy && (canSend || shellMode || editingQueued);
+    final busy = widget.activity != AcpComposerActivity.idle;
+    final queueing =
+        busy && (widget.canSend || widget.shellMode || widget.editingQueued);
     final stopping = busy && !queueing;
-    final enabled = stopping ? canCancel : canSend;
-    final label = editingQueued
+    final enabled = stopping ? widget.canCancel : widget.canSend;
+    final label = widget.editingQueued
         ? 'Save edit'
-        : shellMode
+        : widget.shellMode
         ? 'Run command'
         : stopping
         ? 'Stop active turn'
-        : (queueing || queuesUntilReady ? 'Queue message' : 'Send');
-    final backgroundColor = editingQueued
+        : (queueing || widget.queuesUntilReady ? 'Queue message' : 'Send');
+    final backgroundColor = widget.editingQueued
         ? scheme.primary
-        : shellMode
+        : widget.shellMode
         ? scheme.tertiary
         : (stopping ? scheme.surfaceContainerHighest : scheme.primary);
-    final foregroundColor = editingQueued
+    final foregroundColor = widget.editingQueued
         ? scheme.onPrimary
-        : shellMode
+        : widget.shellMode
         ? scheme.onTertiary
         : (stopping ? scheme.error : scheme.onPrimary);
-    final icon = editingQueued
+    final icon = widget.editingQueued
         ? Icons.check_rounded
-        : shellMode
+        : widget.shellMode
         ? Icons.play_arrow_rounded
         : stopping
         ? Icons.stop_rounded
-        : (queueing || queuesUntilReady)
+        : (queueing || widget.queuesUntilReady)
         ? Icons.schedule_send_rounded
         : Icons.arrow_upward_rounded;
-    final iconSize = editingQueued
+    final iconSize = widget.editingQueued
         ? 20.0
-        : shellMode
+        : widget.shellMode
         ? 21.0
         : stopping
         ? 18.0
-        : (queueing || queuesUntilReady)
+        : (queueing || widget.queuesUntilReady)
         ? 18.0
         : 20.0;
-    final onPressed = enabled ? (stopping ? onStop : onSend) : null;
-    final selector = AcpComposerSelectorScope.maybeOf(context);
+    final action = enabled ? (stopping ? widget.onStop : widget.onSend) : null;
+    final onPressed = action == null ? null : () => _handleTap(action);
+    final keepLongPressRecognizer =
+        widget.onSteer != null || _steerablePressPointer != null;
     return MenuAnchor(
+      controller: _menuController,
       childFocusNode: TerminalMenuStyles.anchorFocusNode,
       animated: true,
-      onOpen: selector?.onSelectorOpened,
-      onClose: selector?.onSelectorClosed,
+      onOpen: _handleMenuOpen,
+      onClose: _handleMenuClose,
       alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
       style: TerminalMenuStyles.overflowMenuStyle(
         context,
@@ -2150,46 +2347,46 @@ class _PrimaryActionButton extends StatelessWidget {
       menuChildren: [
         TextFieldTapRegion(
           child: MenuItemButton(
+            focusNode: _steerItemFocusNode,
             requestFocusOnHover: false,
             style: TerminalMenuStyles.overflowItemButtonStyle(context),
             leadingIcon: const Icon(Icons.turn_right_rounded),
-            onPressed: onSteer,
+            onPressed: widget.onSteer,
             child: const Text('Steer now'),
           ),
         ),
       ],
-      builder: (context, menu, _) {
-        void openMenu() {
-          if (menu.isOpen) {
-            menu.close();
-          } else {
-            menu.open();
-          }
-        }
-
-        return Semantics(
-          button: true,
-          enabled: enabled,
+      builder: (context, _, _) => MergeSemantics(
+        child: Semantics(
           label: label,
-          onTap: onPressed,
-          onLongPress: onSteer == null ? null : openMenu,
-          onLongPressHint: onSteer == null ? null : 'Show send options',
-          child: ExcludeSemantics(
-            child: Tooltip(
-              message: label,
-              triggerMode: onSteer == null
-                  ? TooltipTriggerMode.longPress
-                  : TooltipTriggerMode.manual,
+          onLongPress: widget.onSteer == null
+              ? null
+              : _openMenuFromPointerOrA11y,
+          onLongPressHint: widget.onSteer == null ? null : 'Show send options',
+          child: Tooltip(
+            message: label,
+            excludeFromSemantics: true,
+            triggerMode: keepLongPressRecognizer
+                ? TooltipTriggerMode.manual
+                : TooltipTriggerMode.longPress,
+            child: Listener(
+              onPointerDown: _handlePointerDown,
+              onPointerUp: _handlePointerEnd,
+              onPointerCancel: _handlePointerEnd,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
+                excludeFromSemantics: true,
                 onTap: onPressed,
-                onLongPress: onSteer == null ? null : openMenu,
-                onSecondaryTap: onSteer == null ? null : openMenu,
+                onLongPress: keepLongPressRecognizer ? _handleLongPress : null,
+                onSecondaryTap: widget.onSteer == null
+                    ? null
+                    : _openMenuFromPointerOrA11y,
                 child: SizedBox.square(
                   dimension: _composerControlTapDimension,
                   child: Center(
                     child: IconButton.filled(
                       key: const ValueKey('acp-primary-button-visual'),
+                      focusNode: _buttonFocusNode,
                       padding: EdgeInsets.zero,
                       constraints: const BoxConstraints.tightFor(
                         width: _composerControlVisualDimension,
@@ -2217,8 +2414,8 @@ class _PrimaryActionButton extends StatelessWidget {
               ),
             ),
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 }
