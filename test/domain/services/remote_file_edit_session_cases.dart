@@ -840,28 +840,27 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         server = InMemorySftpClient();
       });
 
-      test(
-        'creates a missing file and transitions to normal tracking',
-        () async {
-          final session = RemoteFileEditSession(remotePath: newPath)
-            ..acceptNewFile();
+      test('creates a missing file with owner-only permissions and transitions to normal tracking', () async {
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
 
-          expect(session.isNewFile, isTrue);
-          expect(
-            await session.checkForChanges(server),
-            RemoteFileChange.unchanged,
-          );
+        expect(session.isNewFile, isTrue);
+        expect(
+          await session.checkForChanges(server),
+          RemoteFileChange.unchanged,
+        );
 
-          await session.save(server, _bytes('env: prod\n'));
+        await session.save(server, _bytes('env: prod\n'));
 
-          expect(session.isNewFile, isFalse);
-          expect(_text(server, newPath), 'env: prod\n');
-          expect(
-            await session.checkForChanges(server),
-            RemoteFileChange.unchanged,
-          );
-        },
-      );
+        expect(session.isNewFile, isFalse);
+        expect(_text(server, newPath), 'env: prod\n');
+        expect(server.modes[newPath], 0x180);
+        expect(server.modeAtFirstWrite.values, everyElement(0x180));
+        expect(
+          await session.checkForChanges(server),
+          RemoteFileChange.unchanged,
+        );
+      });
 
       test(
         'detects a file, folder, or symlink that appeared on the host',
@@ -896,7 +895,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         final session = RemoteFileEditSession(remotePath: newPath)
           ..acceptNewFile();
 
-        server.writeFile(newPath, _bytes('agent won\n'));
+        server.writeFile(newPath, _bytes('agent won\n'), mode: 0x1A4);
 
         await expectLater(
           session.save(server, _bytes('phone draft\n')),
@@ -907,7 +906,78 @@ void registerDomainServicesRemoteFileEditSessionTests() {
 
         await session.save(server, _bytes('phone draft\n'), force: true);
         expect(_text(server, newPath), 'phone draft\n');
+        expect(server.modes[newPath], 0x1A4);
         expect(session.isNewFile, isFalse);
+      });
+
+      test('detects a concurrent writer replacing the placeholder on posix and non-posix rename hosts', () async {
+        for (final posix in [true, false]) {
+          final host = InMemorySftpClient()..posixRename = posix;
+          host.afterWrite = (path) {
+            if (path.endsWith('/new')) {
+              host.writeFile(newPath, _bytes('concurrent\n'));
+            }
+          };
+          final session = RemoteFileEditSession(remotePath: newPath)
+            ..acceptNewFile();
+
+          await expectLater(
+            session.save(host, _bytes('phone draft\n')),
+            throwsA(isA<RemoteFileChangedDuringSaveException>()),
+          );
+          expect(_text(host, newPath), 'concurrent\n');
+          expect(session.isNewFile, isTrue);
+          expect(
+            host.directories.where((d) => d.contains('.monkeyssh-save-')),
+            isEmpty,
+          );
+        }
+
+        // Also verify a non-posix-rename host succeeds cleanly when uncontested.
+        final nonPosix = InMemorySftpClient()..posixRename = false;
+        final cleanSession = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+        await cleanSession.save(nonPosix, _bytes('clean\n'));
+        expect(_text(nonPosix, newPath), 'clean\n');
+        expect(nonPosix.modes[newPath], 0x180);
+        expect(
+          nonPosix.directories.where((d) => d.contains('.monkeyssh-save-')),
+          isEmpty,
+        );
+      });
+
+      test('in-place fallback enforces owner-only creation and never truncates an existing file', () async {
+        // Host denies scratch mkdir and creates files as 0644 -> refused before write.
+        server
+          ..createMode = 0x1A4
+          ..mkdirFailure = SftpStatusError(
+            SftpStatusCode.permissionDenied,
+            'no mkdir',
+          );
+        final wideSession = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+        await expectLater(
+          wideSession.save(server, _bytes('secret\n')),
+          throwsA(isA<RemoteFileRefusedException>()),
+        );
+        expect(server.files.containsKey(newPath), isFalse);
+        expect(server.writes, isEmpty);
+
+        // Host creates files as 0600 -> in-place exclusive create succeeds.
+        server.createMode = 0x180;
+        await wideSession.save(server, _bytes('secret\n'));
+        expect(_text(server, newPath), 'secret\n');
+        expect(server.modes[newPath], 0x180);
+
+        // Another session racing against that existing file fails without truncating it.
+        final racing = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+        await expectLater(
+          racing.save(server, _bytes('clobber\n')),
+          throwsA(isA<RemoteFileChangedDuringSaveException>()),
+        );
+        expect(_text(server, newPath), 'secret\n');
+        expect(racing.isNewFile, isTrue);
       });
     });
   });

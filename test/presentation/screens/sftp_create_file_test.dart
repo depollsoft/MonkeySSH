@@ -610,6 +610,96 @@ void main() {
         await _tearDown(tester);
       },
     );
+
+    testWidgets(
+      'add sheet aborts action if navigation changes the folder while it is open',
+      (tester) async {
+        final listdirGate = Completer<void>();
+        final server = _GatedInMemorySftpClient(
+          listdirGates: {'$_home/sub': listdirGate},
+        )..directories.add('$_home/sub');
+        final ssh = ClosableMockSshClient();
+        when(ssh.sftp).thenAnswer((_) async => server);
+        final session = SshSession(
+          connectionId: 7,
+          hostId: 1,
+          client: ssh,
+          config: const SshConnectionConfig(
+            hostname: 'demo.example.com',
+            port: 22,
+            username: 'demo',
+          ),
+        );
+        addTearDown(session.close);
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              activeSessionsProvider.overrideWith(
+                () => TestActiveSessionsNotifier(sessions: [session]),
+              ),
+              monetizationServiceProvider.overrideWithValue(
+                createMockMonetizationService(),
+              ),
+              monetizationStateProvider.overrideWith(
+                (ref) => Stream.value(freeMonetizationState),
+              ),
+            ],
+            child: MaterialApp(
+              theme: FluttyTheme.dark,
+              home: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(findTooltip('Add to folder'));
+        await tester.pumpAndSettle();
+        expect(find.text('add to folder'), findsOneWidget);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              activeSessionsProvider.overrideWith(
+                () => TestActiveSessionsNotifier(sessions: [session]),
+              ),
+              monetizationServiceProvider.overrideWithValue(
+                createMockMonetizationService(),
+              ),
+              monetizationStateProvider.overrideWith(
+                (ref) => Stream.value(freeMonetizationState),
+              ),
+            ],
+            child: MaterialApp(
+              theme: FluttyTheme.dark,
+              home: const SftpScreen(
+                hostId: 1,
+                connectionId: 7,
+                initialPath: '$_home/sub',
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        listdirGate.complete();
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('New folder'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Create Folder'), findsNothing);
+        await _tearDown(tester);
+      },
+    );
   });
 }
 

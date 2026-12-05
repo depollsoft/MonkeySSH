@@ -338,17 +338,25 @@ class RemoteFileEditSession {
     bool force = false,
   }) async {
     if (_isNewFile) {
-      if (!force) {
-        await _ensureStillMissing(sftp, followLink: false);
+      if (force) {
+        await service.replaceFileBytes(
+          sftp: sftp,
+          remotePath: remotePath,
+          bytes: bytes,
+          newFileMode: remoteUploadFileMode,
+        );
+      } else {
+        try {
+          await service.createFileBytes(
+            sftp: sftp,
+            remotePath: remotePath,
+            bytes: bytes,
+            newFileMode: remoteUploadFileMode,
+          );
+        } on RemoteFileAlreadyExistsException {
+          throw const RemoteFileChangedDuringSaveException();
+        }
       }
-      await service.replaceFileBytes(
-        sftp: sftp,
-        remotePath: remotePath,
-        bytes: bytes,
-        beforeReplace: force
-            ? null
-            : () => _ensureStillMissing(sftp, followLink: false),
-      );
       _isNewFile = false;
       _baseline = RemoteFileVersion.of(bytes);
       _checkedAttrs = null;
@@ -381,12 +389,9 @@ class RemoteFileEditSession {
     _checkedAttrs = null;
   }
 
-  Future<void> _ensureStillMissing(
-    SftpClient sftp, {
-    bool followLink = true,
-  }) async {
+  Future<void> _ensureStillMissing(SftpClient sftp) async {
     try {
-      await sftp.stat(remotePath, followLink: followLink);
+      await sftp.stat(remotePath);
     } on SftpStatusError catch (error) {
       if (error.code == SftpStatusCode.noSuchFile) return;
       rethrow;

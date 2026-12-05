@@ -2061,11 +2061,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (_sftp == null || _batchRunning || _isLoading) {
       return;
     }
+    final targetDirectory = _currentPath;
     final action = await showSftpAddActionSheet(
       context,
-      directoryPath: _displaySftpPath(_currentPath),
+      directoryPath: _displaySftpPath(targetDirectory),
     );
-    if (!mounted || action == null) {
+    if (!mounted ||
+        action == null ||
+        _sftp == null ||
+        _batchRunning ||
+        _isLoading ||
+        _currentPath != targetDirectory) {
       return;
     }
     switch (action) {
