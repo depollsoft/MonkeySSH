@@ -462,6 +462,73 @@ void registerWidgetAcpEntryActionsTests() {
       expect(await copyAt(next.top - 1), 'Next.');
     });
 
+    testWidgets('a corner reaching into the row above leaves its taps', (
+      tester,
+    ) async {
+      FluttyTheme.debugUseSystemFonts = true;
+      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.light,
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(400, 800),
+              textScaler: TextScaler.linear(8 / 15),
+            ),
+            child: Scaffold(
+              body: AcpMessageThread(
+                entries: [
+                  _reply('msg-1', '${List.filled(60, 'w').join(' ')} end'),
+                  _reply('msg-2', 'Next.'),
+                ],
+                entryActions: AcpEntryActions(
+                  onCopy: (text, label) {},
+                  now: () => _now,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final row = tester.getRect(find.byType(AcpTrailingCorner).first);
+      final below = tester.getRect(_corner.last);
+      // The second reply's tap area reaches up into the first reply.
+      expect(below.top, lessThan(row.bottom));
+      // A tap there is the first reply's: its own corner opens, not the
+      // second's.
+      await tester.tapAt(Offset(below.center.dx, row.bottom - 1));
+      await tester.pumpAndSettle();
+      final rows = find.byType(AcpTrailingCorner);
+      expect(
+        find.descendant(of: rows.first, matching: _actions),
+        findsOneWidget,
+      );
+      expect(find.descendant(of: rows.last, matching: _actions), findsNothing);
+    });
+
+    testWidgets('a prompt bubble keeps the corner inside its border', (
+      tester,
+    ) async {
+      for (final scale in [8 / 15, 1.0]) {
+        await _pumpThread(tester, [
+          AcpUserPromptEntry(
+            id: 'msg-0',
+            startedAt: _sent,
+            parts: [AcpTextPart('${List.filled(21, 'w').join(' ')} end')],
+          ),
+        ], textScale: scale);
+        expect(_layout(tester).debugSharesLastLine, isTrue, reason: '$scale');
+        final bubble = tester.getRect(find.byType(AcpUserPromptView));
+        final corner = tester.getRect(_corner);
+        expect(corner.bottom, lessThanOrEqualTo(bubble.bottom));
+        expect(corner.top, greaterThanOrEqualTo(bubble.top));
+      }
+    });
+
     testWidgets('text under the corner tap area keeps its taps', (
       tester,
     ) async {
