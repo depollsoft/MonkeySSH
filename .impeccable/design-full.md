@@ -368,7 +368,7 @@ dark surfaces, use a tonal step or a Hairline border instead.
 - **Popup Menu / Tooltip:** Raised Slate, Hairline border, 12px / 8px radius.
 - **Snackbar:** Floating, 12px radius, auto-contrasting text.
 - **Floating chat dock:** The native chat's composer and the cards stacked on
-  it (activity, unread digest, search, approvals, notices, suggestion chips)
+  it (activity, search, approvals, notices, suggestion chips)
   float over the transcript, which scrolls behind them. On dark the dock is
   Raised Slate, like the transcript cards: muted text and accent text are
   tuned to reach 4.5:1 on that tone, and fall under it on a lighter one. A
