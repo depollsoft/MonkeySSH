@@ -105,6 +105,11 @@ class AcpUnreadDigestBar extends StatelessWidget {
       size: 16,
       color: jumpable ? jumpColor : scheme.onSurfaceVariant,
     );
+    final statusIcon = Icon(
+      known ? Icons.mark_chat_unread_outlined : Icons.history_toggle_off,
+      size: 16,
+      color: scheme.onSurfaceVariant,
+    );
 
     final dismiss = IconButton(
       tooltip: 'Dismiss',
@@ -127,7 +132,7 @@ class AcpUnreadDigestBar extends StatelessWidget {
       onPressed: onDismiss,
     );
 
-    Widget buildMessage(double maxTextWidth) {
+    Widget buildInlineMessage(double maxTextWidth) {
       final shown = _fits(context, full, style, maxTextWidth, maxLines: 1)
           ? full
           : _fits(context, short, style, maxTextWidth, maxLines: 1)
@@ -141,12 +146,53 @@ class AcpUnreadDigestBar extends StatelessWidget {
         child: Text(
           shown,
           key: const ValueKey('acp-unread-digest-text'),
-          maxLines: 6,
+          maxLines: 3,
           overflow: TextOverflow.ellipsis,
           style: style,
         ),
       );
     }
+
+    Widget buildElevatedSurface({
+      required Widget child,
+      double verticalInset = _pillVerticalOverhang,
+    }) => Stack(
+      alignment: Alignment.center,
+      children: [
+        Positioned.fill(
+          top: verticalInset,
+          bottom: verticalInset,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(_pillRadius),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.10),
+                    blurRadius: isDark ? 14 : 12,
+                    offset: Offset(0, isDark ? 4 : 3),
+                  ),
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: isDark ? 0.20 : 0.05),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ],
+              ),
+              child: Material(
+                key: const ValueKey('acp-unread-digest-surface'),
+                color: surface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(_pillRadius),
+                  side: BorderSide(color: borderColor),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Material(type: MaterialType.transparency, child: child),
+      ],
+    );
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -156,54 +202,95 @@ class AcpUnreadDigestBar extends StatelessWidget {
         // Leading padding (14) + icon (16) + gap (6) + trailing gap (12)
         // + optional "Top" label + 1 px divider + 48 px dismiss target.
         const fixedChrome = 14 + 16 + 6 + 12 + 1 + _actionSize;
-        final availableTextWidth =
-            (constraints.maxWidth - fixedChrome - topBadgeWidth).clamp(
-              48.0,
-              double.infinity,
-            );
-
-        final bodyContent = ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: _actionSize),
-          child: Padding(
-            padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 12, 10),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                leadingIcon,
-                const SizedBox(width: 6),
-                Flexible(child: buildMessage(availableTextWidth)),
-                if (jumpable && toTop) ...[
-                  const SizedBox(width: 8),
-                  Text('Top', style: topLabelStyle),
-                ],
-              ],
-            ),
-          ),
+        final inlineTextWidth =
+            constraints.maxWidth - fixedChrome - topBadgeWidth;
+        final inline = _fits(
+          context,
+          short,
+          style,
+          inlineTextWidth,
+          maxLines: 3,
         );
 
-        final interactiveBody = jumpable
-            ? Tooltip(
-                message: jumpTooltip,
-                child: Semantics(
-                  button: true,
-                  child: InkWell(
-                    key: const ValueKey('acp-unread-jump'),
-                    customBorder: const RoundedRectangleBorder(
-                      borderRadius: BorderRadiusDirectional.horizontal(
-                        start: Radius.circular(_pillRadius),
-                      ),
-                    ),
-                    onTap: onJump,
-                    child: bodyContent,
-                  ),
-                ),
-              )
-            : bodyContent;
+        if (inline) {
+          final bodyContent = ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: _actionSize),
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 12, 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  leadingIcon,
+                  const SizedBox(width: 6),
+                  Flexible(child: buildInlineMessage(inlineTextWidth)),
+                  if (jumpable && toTop) ...[
+                    const SizedBox(width: 8),
+                    Text('Top', style: topLabelStyle),
+                  ],
+                ],
+              ),
+            ),
+          );
 
-        // A live region announces the pill when it appears. The counts inside
-        // are separate nodes (explicitChildNodes), so the live region's label
-        // stays the same while they grow and streaming output is not
-        // re-announced.
+          final interactiveBody = jumpable
+              ? Tooltip(
+                  message: jumpTooltip,
+                  child: Semantics(
+                    button: true,
+                    child: InkWell(
+                      key: const ValueKey('acp-unread-jump'),
+                      customBorder: const RoundedRectangleBorder(
+                        borderRadius: BorderRadiusDirectional.horizontal(
+                          start: Radius.circular(_pillRadius),
+                        ),
+                      ),
+                      onTap: onJump,
+                      child: bodyContent,
+                    ),
+                  ),
+                )
+              : bodyContent;
+
+          // A live region announces the pill when it appears. The counts inside
+          // are separate nodes (explicitChildNodes), so the live region's label
+          // stays the same while they grow and streaming output is not
+          // re-announced.
+          return Semantics(
+            key: const ValueKey('acp-unread-digest'),
+            container: true,
+            liveRegion: true,
+            explicitChildNodes: true,
+            label: known
+                ? 'Unread since you left'
+                : 'Earlier history not available',
+            child: IntrinsicWidth(
+              child: buildElevatedSurface(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(child: interactiveBody),
+                    Container(
+                      width: 1,
+                      height: 18,
+                      color: scheme.outlineVariant.withValues(alpha: 0.7),
+                    ),
+                    dismiss,
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        // Too narrow or large-text for a compact single-row pill: let the
+        // digest span the full card width without truncating any count and
+        // place the jump and dismiss controls on their own row below.
+        const stackedChrome = 14 + 16 + 6 + 14;
+        final stackedTextWidth = constraints.maxWidth - stackedChrome;
+        final stackedShown =
+            _fits(context, full, style, stackedTextWidth, maxLines: 3)
+            ? full
+            : short;
         return Semantics(
           key: const ValueKey('acp-unread-digest'),
           container: true,
@@ -212,57 +299,73 @@ class AcpUnreadDigestBar extends StatelessWidget {
           label: known
               ? 'Unread since you left'
               : 'Earlier history not available',
-          child: IntrinsicWidth(
-            child: Stack(
-              alignment: Alignment.center,
+          child: buildElevatedSurface(
+            verticalInset: 0,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Positioned.fill(
-                  top: _pillVerticalOverhang,
-                  bottom: _pillVerticalOverhang,
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(_pillRadius),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(
-                              alpha: isDark ? 0.36 : 0.10,
-                            ),
-                            blurRadius: isDark ? 14 : 12,
-                            offset: Offset(0, isDark ? 4 : 3),
-                          ),
-                          BoxShadow(
-                            color: Colors.black.withValues(
-                              alpha: isDark ? 0.20 : 0.05,
-                            ),
-                            blurRadius: 3,
-                            offset: const Offset(0, 1),
-                          ),
-                        ],
+                Padding(
+                  padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 14, 4),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: statusIcon,
                       ),
-                      child: Material(
-                        key: const ValueKey('acp-unread-digest-surface'),
-                        color: surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(_pillRadius),
-                          side: BorderSide(color: borderColor),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Semantics(
+                          label: spoken,
+                          excludeSemantics: true,
+                          child: Text(
+                            stackedShown,
+                            key: const ValueKey('acp-unread-digest-text'),
+                            style: style,
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                   ),
                 ),
-                Material(
-                  type: MaterialType.transparency,
+                Padding(
+                  padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 2, 2),
                   child: Row(
-                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.end,
                     children: [
-                      Flexible(child: interactiveBody),
-                      Container(
-                        width: 1,
-                        height: 18,
-                        color: scheme.outlineVariant.withValues(alpha: 0.7),
+                      if (jumpable)
+                        Flexible(
+                          child: Tooltip(
+                            message: jumpTooltip,
+                            child: TextButton.icon(
+                              key: const ValueKey('acp-unread-jump'),
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(
+                                  _actionSize,
+                                  _actionSize,
+                                ),
+                                foregroundColor: jumpColor,
+                              ),
+                              onPressed: onJump,
+                              icon: Icon(jumpIcon, size: 16),
+                              label: Text(toTop ? 'Top' : 'Jump'),
+                            ),
+                          ),
+                        ),
+                      IconButton(
+                        tooltip: 'Dismiss',
+                        constraints: const BoxConstraints(
+                          minWidth: _actionSize,
+                          minHeight: _actionSize,
+                        ),
+                        icon: Icon(
+                          Icons.close,
+                          size: 16,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        onPressed: onDismiss,
                       ),
-                      dismiss,
                     ],
                   ),
                 ),

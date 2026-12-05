@@ -2606,8 +2606,7 @@ void main() {
         final key = fakeAcpKey();
         final actions = AcpChatActionsController();
         addTearDown(actions.dispose);
-        final manager = FakeAcpSessionManager(
-          sessions: [
+        final initialSession =
             fakeAcpSession(
               key: key,
               promptStatus: AcpPromptStatus.streaming,
@@ -2619,24 +2618,24 @@ void main() {
                   title: 'Run tests',
                 ),
               },
-            ),
-          ],
-        );
+            );
+        final manager = FakeAcpSessionManager(sessions: [initialSession]);
         addTearDown(manager.dispose);
+
+        Widget buildHost({required bool showChat}) => _wrap(
+          manager,
+          size: const Size(427, 800),
+          embedded: true,
+          showChat: showChat,
+          connectOnMount: false,
+          chatActions: actions,
+          hostsActivityInBottomBar: true,
+        );
 
         await tester.pumpWidget(
           Column(
             children: [
-              Expanded(
-                child: _wrap(
-                  manager,
-                  size: const Size(427, 800),
-                  embedded: true,
-                  connectOnMount: false,
-                  chatActions: actions,
-                  hostsActivityInBottomBar: true,
-                ),
-              ),
+              Expanded(child: buildHost(showChat: true)),
               Directionality(
                 textDirection: TextDirection.ltr,
                 child: ValueListenableBuilder<AcpChatActivityChip?>(
@@ -2660,23 +2659,142 @@ void main() {
         expect(find.byType(AcpOngoingActivityList), findsOneWidget);
         expect(find.text('Run tests'), findsOneWidget);
 
-        // Close sheet, then unmount chat while the listener stays mounted to
-        // verify detach clears the chip without triggering locked-tree errors.
-        await tester.tapAt(const Offset(10, 10));
-        await tester.pump(const Duration(milliseconds: 300));
+        // Session updates refresh the open sheet live.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initialSession.copyWith(
+                liveTools: {
+                  'run-2': AcpLiveTool(
+                    sessionId: key.acpSessionId,
+                    status: 'in_progress',
+                    title: 'Build release',
+                  ),
+                },
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Run tests'), findsNothing);
+        expect(find.text('Build release'), findsOneWidget);
+        expect(find.text('1 running'), findsOneWidget);
+
+        // Clearing all activity switches the open sheet to its empty state.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initialSession.copyWith(
+                promptStatus: AcpPromptStatus.idle,
+                liveTools: const {},
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('No ongoing activity'), findsOneWidget);
+
+        // Restore live activity, then unmount the chat while the sheet is
+        // still open to verify the sheet route is removed cleanly and detach
+        // clears the chip without triggering locked-tree errors.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initialSession.copyWith(
+                liveTools: {
+                  'run-3': AcpLiveTool(
+                    sessionId: key.acpSessionId,
+                    status: 'in_progress',
+                    title: 'Deploy check',
+                  ),
+                },
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Deploy check'), findsOneWidget);
+
         await tester.pumpWidget(
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: ValueListenableBuilder<AcpChatActivityChip?>(
-              valueListenable: actions.activityChip,
-              builder: (_, value, _) => Text(value?.label ?? 'no-chip'),
-            ),
+          Column(
+            children: [
+              Expanded(child: buildHost(showChat: false)),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: ValueListenableBuilder<AcpChatActivityChip?>(
+                  valueListenable: actions.activityChip,
+                  builder: (_, value, _) => Text(value?.label ?? 'no-chip'),
+                ),
+              ),
+            ],
           ),
         );
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
         expect(tester.takeException(), isNull);
+        expect(find.byType(AcpOngoingActivityList), findsNothing);
+        expect(find.text('Deploy check'), findsNothing);
         expect(actions.activityChip.value, isNull);
         expect(find.text('no-chip'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'bounds multiline scheduled prompts in the ongoing activity sheet',
+      (tester) async {
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(const Size(375, 667));
+        final key = fakeAcpKey();
+        final actions = AcpChatActionsController();
+        addTearDown(actions.dispose);
+        final multilinePrompt = List.generate(
+          40,
+          (i) => 'Line ${i + 1} of scheduled wakeup',
+        ).join('\n');
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(key: key).copyWith(
+              backgroundWork: AcpBackgroundWork(
+                watches: {
+                  'sched-1': AcpLiveBackgroundWatch(
+                    sessionId: key.acpSessionId,
+                    taskId: 'sched-1',
+                    startedAt: DateTime(2026),
+                    kind: AcpBackgroundWatchKind.schedule,
+                    description: multilinePrompt,
+                  ),
+                },
+              ),
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            size: const Size(375, 667),
+            embedded: true,
+            connectOnMount: false,
+            chatActions: actions,
+            hostsActivityInBottomBar: true,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final chip = actions.activityChip.value;
+        expect(chip, isNotNull);
+        chip!.onTap();
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final list = find.byType(AcpOngoingActivityList);
+        expect(list, findsOneWidget);
+        final listRect = tester.getRect(list);
+        expect(listRect.top, greaterThan(0));
+        expect(listRect.bottom, lessThanOrEqualTo(667));
+        expect(listRect.height, greaterThan(40));
       },
     );
 

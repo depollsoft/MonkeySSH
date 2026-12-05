@@ -1665,100 +1665,119 @@ void registerTmuxWindowNavigatorTests() {
               usageRings: rings,
               initiallyExpanded: false,
             );
-            final handle = find.byKey(const ValueKey('tmux-handle-bar'));
-            final terminalBar = tester.getRect(handle);
-            final terminalRing = tester.getRect(
-              find.descendant(
-                of: handle,
-                matching: find.byType(SplitUsageRing),
-              ),
-            );
-            final terminalLabel = tester.getRect(
-              find.descendant(of: handle, matching: find.byType(Text)).first,
-            );
-            final terminalChevron = tester.getRect(
-              find.descendant(
-                of: handle,
-                matching: find.byIcon(Icons.expand_less),
-              ),
-            );
-            final terminalCardLeft =
-                terminalBar.left +
-                kAcpMessageThreadPadding.left +
-                AcpCardMetrics.inset;
-            expect(terminalRing.size, const Size.square(28));
-            expect(terminalRing.left, moreOrLessEquals(terminalCardLeft));
-            expect(
-              terminalLabel.left - terminalRing.right,
-              moreOrLessEquals(AcpCardMetrics.leadingGap),
-            );
-            expect(
-              terminalBar.right - terminalChevron.right,
-              moreOrLessEquals(
-                kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
-              ),
-            );
+            final semantics = tester.ensureSemantics();
+            try {
+              final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+              final terminalBar = tester.getRect(handle);
+              final terminalRing = tester.getRect(
+                find.descendant(
+                  of: handle,
+                  matching: find.byType(SplitUsageRing),
+                ),
+              );
+              final terminalLabel = tester.getRect(
+                find.descendant(of: handle, matching: find.byType(Text)).first,
+              );
+              final terminalChevron = tester.getRect(
+                find.descendant(
+                  of: handle,
+                  matching: find.byIcon(Icons.expand_less),
+                ),
+              );
+              final terminalCardLeft =
+                  terminalBar.left +
+                  kAcpMessageThreadPadding.left +
+                  AcpCardMetrics.inset;
+              expect(terminalRing.size, const Size.square(28));
+              expect(terminalRing.left, moreOrLessEquals(terminalCardLeft));
+              expect(
+                terminalLabel.left - terminalRing.right,
+                moreOrLessEquals(AcpCardMetrics.leadingGap),
+              );
+              expect(
+                terminalBar.right - terminalChevron.right,
+                moreOrLessEquals(
+                  kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
+                ),
+              );
+              final terminalToggle = tester.getSemantics(
+                find.bySemanticsLabel(RegExp('^tmux windows:')),
+              );
+              expect(
+                terminalToggle.value,
+                '5-hour: 74 percent remaining; weekly: 58 percent remaining',
+              );
 
-            // Unmount before switching ProviderScope overrides for the native
-            // ACP chat with a 32 pt usage ring.
-            await tester.pumpWidget(const SizedBox.shrink());
-            await tester.pumpAndSettle();
+              // Unmount before switching ProviderScope overrides for the native
+              // ACP chat with a 32 pt usage ring.
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pumpAndSettle();
 
-            final nativeKey = fakeAcpKey(
-              hostId: session.hostId,
-              providerId: AcpBuiltinProviderIds.claudeAgent,
-            );
-            final acpManager = FakeAcpSessionManager(
-              sessions: [fakeAcpSession(key: nativeKey)],
-            );
-            addTearDown(acpManager.dispose);
-            await pumpBar(
-              tester,
-              activeMuxBackend: RemoteMuxBackend.monkeyMux,
-              activeNativeAcpSessionKey: nativeKey,
-              acpManager: acpManager,
-              usageRings: rings,
-              initiallyExpanded: false,
-            );
-            final nativeBar = tester.getRect(handle);
-            final nativeRing = tester.getRect(
-              find.descendant(
-                of: handle,
-                matching: find.byType(SplitUsageRing),
-              ),
-            );
-            final nativeLabel = tester.getRect(
-              find.descendant(of: handle, matching: find.byType(Text)).first,
-            );
-            final nativeChevron = tester.getRect(
-              find.descendant(
-                of: handle,
-                matching: find.byIcon(Icons.expand_less),
-              ),
-            );
-            final nativeCardLeft =
-                nativeBar.left +
-                kAcpMessageThreadPadding.left +
-                AcpCardMetrics.inset;
-            expect(nativeRing.size, const Size.square(32));
-            expect(nativeRing.left, moreOrLessEquals(nativeCardLeft));
-            expect(
-              nativeLabel.left - nativeRing.right,
-              moreOrLessEquals(AcpCardMetrics.leadingGap),
-            );
-            expect(
-              nativeBar.right - nativeChevron.right,
-              moreOrLessEquals(
-                kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
-              ),
-            );
+              final nativeKey = fakeAcpKey(
+                hostId: session.hostId,
+                providerId: AcpBuiltinProviderIds.claudeAgent,
+              );
+              final acpManager = FakeAcpSessionManager(
+                sessions: [fakeAcpSession(key: nativeKey)],
+              );
+              addTearDown(acpManager.dispose);
+              await pumpBar(
+                tester,
+                activeMuxBackend: RemoteMuxBackend.monkeyMux,
+                activeNativeAcpSessionKey: nativeKey,
+                acpManager: acpManager,
+                usageRings: rings,
+                initiallyExpanded: false,
+              );
+              final nativeBar = tester.getRect(handle);
+              final nativeRing = tester.getRect(
+                find.descendant(
+                  of: handle,
+                  matching: find.byType(SplitUsageRing),
+                ),
+              );
+              final nativeLabel = tester.getRect(
+                find.descendant(of: handle, matching: find.byType(Text)).first,
+              );
+              final nativeChevron = tester.getRect(
+                find.descendant(
+                  of: handle,
+                  matching: find.byIcon(Icons.expand_less),
+                ),
+              );
+              final nativeCardLeft =
+                  nativeBar.left +
+                  kAcpMessageThreadPadding.left +
+                  AcpCardMetrics.inset;
+              expect(nativeRing.size, const Size.square(32));
+              expect(nativeRing.left, moreOrLessEquals(nativeCardLeft));
+              expect(
+                nativeLabel.left - nativeRing.right,
+                moreOrLessEquals(AcpCardMetrics.leadingGap),
+              );
+              expect(
+                nativeBar.right - nativeChevron.right,
+                moreOrLessEquals(
+                  kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
+                ),
+              );
+              final nativeToggle = tester.getSemantics(
+                find.bySemanticsLabel(RegExp('^tmux windows:')),
+              );
+              expect(
+                nativeToggle.value,
+                '5-hour: 74 percent remaining; weekly: 58 percent remaining',
+              );
+            } finally {
+              semantics.dispose();
+            }
           },
         );
 
-        testWidgets(
-          'collapsed handle bar renders a compact native activity chip beside '
-          'the chevron',
-          (tester) async {
+        testWidgets('collapsed handle bar renders a compact native activity chip beside '
+            'the chevron', (tester) async {
+          final semantics = tester.ensureSemantics();
+          try {
             final nativeKey = fakeAcpKey(hostId: session.hostId);
             final acpManager = FakeAcpSessionManager(
               sessions: [fakeAcpSession(key: nativeKey)],
@@ -1810,15 +1829,91 @@ void registerTmuxWindowNavigatorTests() {
             // Chip hugs its label right beside the chevron without stretching.
             expect(chevronRect.left - chipRect.right, closeTo(8, 2));
 
-            await tester.tap(chip);
+            // Both the activity chip and handle toggle expose independent
+            // screen-reader tap actions.
+            final chipSemanticsFinder = find.bySemanticsLabel(
+              'Ongoing activity: 1 queued',
+            );
+            expect(
+              tester.getSemantics(chipSemanticsFinder),
+              matchesSemantics(
+                isButton: true,
+                hasTapAction: true,
+                label: 'Ongoing activity: 1 queued',
+                hint: 'Show active tasks and subagents',
+              ),
+            );
+            final toggleSemanticsFinder = find.bySemanticsLabel(
+              RegExp('^tmux windows:'),
+            );
+            final toggleLabel = tester
+                .getSemantics(toggleSemanticsFinder)
+                .label;
+            expect(
+              tester.getSemantics(toggleSemanticsFinder),
+              matchesSemantics(
+                isButton: true,
+                hasToggledState: true,
+                hasTapAction: true,
+                label: toggleLabel,
+                hint: 'Double tap to show tmux windows',
+              ),
+            );
+
+            // Activating the chip via assistive tech invokes the chip without
+            // expanding the window list.
+            final chipSemanticsNode = find.semantics.byLabel(
+              'Ongoing activity: 1 queued',
+            );
+            final toggleSemanticsNode = find.semantics.byLabel(
+              RegExp('^tmux windows:'),
+            );
+            tester.semantics.tap(chipSemanticsNode);
             await tester.pumpAndSettle();
             expect(chipTaps, 1);
+            expect(
+              tester.getSemantics(toggleSemanticsFinder),
+              matchesSemantics(
+                isButton: true,
+                hasToggledState: true,
+                hasTapAction: true,
+                label: toggleLabel,
+                hint: 'Double tap to show tmux windows',
+              ),
+            );
+
+            // Activating the handle toggle via assistive tech expands the bar
+            // without invoking the chip.
+            tester.semantics.tap(toggleSemanticsNode);
+            await tester.pumpAndSettle();
+            expect(chipTaps, 1);
+            expect(
+              tester.getSemantics(toggleSemanticsFinder),
+              matchesSemantics(
+                isButton: true,
+                hasToggledState: true,
+                isToggled: true,
+                hasTapAction: true,
+                label: toggleLabel,
+                hint: 'Double tap to collapse the tmux window list',
+              ),
+            );
+
+            // Collapse again and verify pointer taps on the chip work too.
+            tester.semantics.tap(toggleSemanticsNode);
+            await tester.pumpAndSettle();
+
+            await tester.tap(chip);
+            await tester.pumpAndSettle();
+            expect(chipTaps, 2);
 
             actions.updateActivityChip(owner, null);
             await tester.pumpAndSettle();
             expect(chip, findsNothing);
-          },
-        );
+          } finally {
+            semantics.dispose();
+          }
+        });
 
         // While its program waits on the user, a window's bell goes to the
         // slot the push for that request uses (one notification on Android)

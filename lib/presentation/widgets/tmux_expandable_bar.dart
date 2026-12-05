@@ -1803,92 +1803,101 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         ? widget.nativeChatActions?.activityChip
         : null;
 
-    Widget buildRow(AcpChatActivityChip? activityChip) => Semantics(
-      button: true,
-      toggled: _expanded,
-      explicitChildNodes: activityChip != null,
-      label: 'tmux windows: ${presentation.label}',
-      hint: _expanded
-          ? 'Double tap to collapse the tmux window list'
-          : 'Double tap to show tmux windows',
-      child: Tooltip(
-        message: presentation.tooltip,
-        child: GestureDetector(
-          key: const ValueKey('tmux-handle-bar'),
-          behavior: HitTestBehavior.opaque,
-          onTap: _toggleExpanded,
-          child: SizedBox(
-            height: _TmuxExpandableBar.handleHeight,
-            child: Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal:
-                    kAcpMessageThreadPadding.left + AcpCardMetrics.inset,
-              ),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final maxChipWidth = (constraints.maxWidth * 0.48).clamp(
-                    88.0,
-                    190.0,
-                  );
-                  return Row(
-                    children: [
-                      ExcludeSemantics(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minWidth: AcpCardMetrics.leadingExtent,
-                            minHeight: AcpCardMetrics.leadingExtent,
-                          ),
-                          child: Center(
-                            widthFactor: 1,
-                            heightFactor: 1,
-                            child: presentation.icon,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: AcpCardMetrics.leadingGap),
-                      Expanded(
-                        child: ExcludeSemantics(
-                          child: Text(
-                            presentation.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w600,
+    Widget buildRow(AcpChatActivityChip? activityChip) => GestureDetector(
+      key: const ValueKey('tmux-handle-bar'),
+      behavior: HitTestBehavior.opaque,
+      excludeFromSemantics: true,
+      onTap: _toggleExpanded,
+      child: SizedBox(
+        height: _TmuxExpandableBar.handleHeight,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: kAcpMessageThreadPadding.left + AcpCardMetrics.inset,
+          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final maxChipWidth = (constraints.maxWidth * 0.48).clamp(
+                88.0,
+                190.0,
+              );
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      container: true,
+                      button: true,
+                      toggled: _expanded,
+                      onTap: _toggleExpanded,
+                      label: 'tmux windows: ${presentation.label}',
+                      hint: _expanded
+                          ? 'Double tap to collapse the tmux window list'
+                          : 'Double tap to show tmux windows',
+                      child: Tooltip(
+                        message: presentation.tooltip,
+                        child: Row(
+                          children: [
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: AcpCardMetrics.leadingExtent,
+                                minHeight: AcpCardMetrics.leadingExtent,
+                              ),
+                              child: Center(
+                                widthFactor: 1,
+                                heightFactor: 1,
+                                child: presentation.icon,
+                              ),
                             ),
-                          ),
+                            const SizedBox(width: AcpCardMetrics.leadingGap),
+                            Expanded(
+                              child: ExcludeSemantics(
+                                child: Text(
+                                  presentation.label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                      if (activityChip != null) ...[
-                        const SizedBox(width: FluttyTheme.spacingSm),
-                        ConstrainedBox(
-                          constraints: BoxConstraints(maxWidth: maxChipWidth),
-                          child: _TmuxHandleActivityChip(
-                            chip: activityChip,
-                            onTap: () {
-                              collapseIfExpanded();
-                              activityChip.onTap();
-                            },
-                          ),
-                        ),
-                      ],
-                      const SizedBox(width: FluttyTheme.spacingSm),
-                      ExcludeSemantics(
-                        child: AnimatedRotation(
-                          duration: const Duration(milliseconds: 300),
-                          turns: _expanded ? 0.5 : 0,
-                          child: Icon(
-                            Icons.expand_less,
-                            size: AcpCardMetrics.disclosureSize,
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
+                    ),
+                  ),
+                  if (activityChip != null) ...[
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: maxChipWidth),
+                      child: _TmuxHandleActivityChip(
+                        chip: activityChip,
+                        onTap: () {
+                          collapseIfExpanded();
+                          activityChip.onTap();
+                        },
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  ExcludeSemantics(
+                    child: Center(
+                      widthFactor: 1,
+                      child: AnimatedRotation(
+                        duration: const Duration(milliseconds: 300),
+                        turns: _expanded ? 0.5 : 0,
+                        child: Icon(
+                          Icons.expand_less,
+                          size: AcpCardMetrics.disclosureSize,
+                          color: theme.colorScheme.onSurfaceVariant,
                         ),
                       ),
-                    ],
-                  );
-                },
-              ),
-            ),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -2632,6 +2641,7 @@ class _TmuxHandleActivityChip extends StatelessWidget {
     return Semantics(
       container: true,
       button: true,
+      onTap: onTap,
       label: 'Ongoing activity: ${chip.label}',
       hint: 'Show active tasks and subagents',
       child: ExcludeSemantics(

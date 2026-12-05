@@ -423,6 +423,80 @@ void registerAcpUnreadWidgetTests() {
       },
     );
 
+    testWidgets(
+      'at 320 pt and 2x text a partial digest stacks without truncating',
+      (tester) async {
+        var jumped = false;
+        var dismissed = false;
+        const partial = AcpUnreadDigest(
+          replies: 2,
+          toolCalls: {AcpToolKind.edit: 2, AcpToolKind.execute: 2},
+          failedToolCalls: 1,
+          reportedFileChanges: 2,
+          pendingRequests: 1,
+          sessionError: true,
+          partial: true,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(320, 800),
+                textScaler: TextScaler.linear(2),
+              ),
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.topCenter,
+                  child: SizedBox(
+                    width: 296,
+                    child: AcpUnreadDigestBar(
+                      state: const AcpUnreadState(
+                        dividerEntryIndex: 0,
+                        earlierHistoryUnavailable: true,
+                        digest: partial,
+                      ),
+                      onJump: () => jumped = true,
+                      onDismiss: () => dismissed = true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        final text = find.byKey(const ValueKey('acp-unread-digest-text'));
+        final textWidget = tester.widget<Text>(text);
+        final shown = textWidget.data!;
+        expect(_shownDigest(tester), contains('1 request waiting'));
+        expect(_shownDigest(tester), endsWith('2 reported file changes'));
+        final painter = TextPainter(
+          text: TextSpan(text: shown, style: textWidget.style),
+          textDirection: TextDirection.ltr,
+          textScaler: const TextScaler.linear(2),
+          maxLines: textWidget.maxLines,
+        )..layout(maxWidth: tester.getSize(text).width);
+        expect(painter.didExceedMaxLines, isFalse);
+        painter.dispose();
+
+        final jump = find.byKey(const ValueKey('acp-unread-jump'));
+        final dismiss = findTooltip('Dismiss');
+        expect(find.text('Top'), findsOneWidget);
+        expect(tester.getSize(jump).height, greaterThanOrEqualTo(48));
+        expect(tester.getSize(dismiss).height, greaterThanOrEqualTo(48));
+        // Actions stack below the text rather than squeezing it.
+        expect(
+          tester.getTopLeft(jump).dy,
+          greaterThanOrEqualTo(tester.getBottomLeft(text).dy),
+        );
+        await tester.tap(jump);
+        await tester.tap(dismiss);
+        expect(jumped, isTrue);
+        expect(dismissed, isTrue);
+      },
+    );
+
     testWidgets('returning to a chat shows the divider and digest; jumping '
         'lands on the first unread item', (tester) async {
       final registry = AcpLastSeenRegistry();
