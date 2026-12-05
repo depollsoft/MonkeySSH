@@ -1207,7 +1207,6 @@ class RemoteFileService {
         }
       } on Object {
         await _cleanUpQuietly(file.close());
-        await _removeEmptyRegularFileQuietly(sftp, remotePath);
         rethrow;
       }
       return _writeAndClose(file, Stream<List<int>>.value(bytes), null);
@@ -1290,42 +1289,6 @@ class RemoteFileService {
     } finally {
       if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
       await _cleanUpQuietly(sftp.rmdir(scratch));
-    }
-  }
-
-  Future<bool> _isEmptyRegularFile(SftpClient sftp, String path) async {
-    final SftpFileAttrs attrs;
-    try {
-      attrs = await sftp.stat(path, followLink: false);
-    } on SftpStatusError catch (error) {
-      if (error.code == SftpStatusCode.noSuchFile) return false;
-      rethrow;
-    }
-    if (attrs.mode != null && !attrs.isFile) return false;
-    if (attrs.size case final size?) return size == 0;
-    final file = await sftp.open(path);
-    try {
-      return (await file.readBytes(length: 1)).isEmpty;
-    } finally {
-      await file.close();
-    }
-  }
-
-  Future<void> _removeEmptyRegularFileQuietly(
-    SftpClient sftp,
-    String path,
-  ) async {
-    try {
-      if (await _isEmptyRegularFile(sftp, path)) {
-        await sftp.remove(path);
-      }
-    } on Object catch (error) {
-      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
-      DiagnosticsLogService.instance.warning(
-        'sftp.upload',
-        'cleanup_failed',
-        fields: {'errorType': error.runtimeType},
-      );
     }
   }
 

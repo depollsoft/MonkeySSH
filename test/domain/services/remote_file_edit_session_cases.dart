@@ -976,8 +976,9 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         );
       });
 
-      test('in-place fallback enforces owner-only creation and never truncates an existing file', () async {
-        // Host denies scratch mkdir and creates files as 0644 -> refused before write.
+      test('in-place fallback enforces owner-only creation and never truncates or deletes a target', () async {
+        // Host denies scratch mkdir and creates files as 0644 -> refused before
+        // writing any content, without removing the public target path.
         server
           ..createMode = 0x1A4
           ..mkdirFailure = SftpStatusError(
@@ -990,23 +991,26 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           wideSession.save(server, _bytes('secret\n')),
           throwsA(isA<RemoteFileRefusedException>()),
         );
-        expect(server.files.containsKey(newPath), isFalse);
+        expect(server.files[newPath], isEmpty);
         expect(server.writes, isEmpty);
 
-        // Host creates files as 0600 -> in-place exclusive create succeeds.
+        // Host creates files as 0600 -> in-place exclusive create succeeds on a fresh path.
+        const privatePath = '/home/demo/private.yaml';
         server.createMode = 0x180;
-        await wideSession.save(server, _bytes('secret\n'));
-        expect(_text(server, newPath), 'secret\n');
-        expect(server.modes[newPath], 0x180);
+        final privateSession = RemoteFileEditSession(remotePath: privatePath)
+          ..acceptNewFile();
+        await privateSession.save(server, _bytes('secret\n'));
+        expect(_text(server, privatePath), 'secret\n');
+        expect(server.modes[privatePath], 0x180);
 
         // Another session racing against that existing file fails without truncating it.
-        final racing = RemoteFileEditSession(remotePath: newPath)
+        final racing = RemoteFileEditSession(remotePath: privatePath)
           ..acceptNewFile();
         await expectLater(
           racing.save(server, _bytes('clobber\n')),
           throwsA(isA<RemoteFileChangedDuringSaveException>()),
         );
-        expect(_text(server, newPath), 'secret\n');
+        expect(_text(server, privatePath), 'secret\n');
         expect(racing.isNewFile, isTrue);
       });
     });
