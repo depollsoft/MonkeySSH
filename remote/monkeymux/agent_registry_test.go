@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -113,6 +114,9 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 			if got := agentToolFromCommandName(command); got != agent.WireID {
 				t.Errorf("agentToolFromCommandName(%q) = %q, want %q", command, got, agent.WireID)
 			}
+			if descriptor.launch.executable != "" && !slices.Contains(descriptor.launch.executableSearchOrder, command) {
+				t.Errorf("%s executableSearchOrder = %v, missing contract command %q", agent.WireID, descriptor.launch.executableSearchOrder, command)
+			}
 		}
 		for _, alias := range agent.TitleAliases {
 			if !slices.Contains(descriptor.identity.titles, alias) {
@@ -131,6 +135,12 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 	slices.Sort(contractTools)
 	if !reflect.DeepEqual(gotTools, contractTools) {
 		t.Fatalf("agentTools = %v, contract agents = %v", gotTools, contractTools)
+	}
+	if got := agentRegistry["opencode"].launch.executableSearchOrder; len(got) == 0 || got[0] != "opencode2" {
+		t.Fatalf("opencode executableSearchOrder = %v, want opencode2 first", got)
+	}
+	if got := agentRegistry["copilot"].launch.executableSearchOrder; !reflect.DeepEqual(got, []string{"copilot", "github-copilot"}) {
+		t.Fatalf("copilot executableSearchOrder = %v, want [copilot github-copilot]", got)
 	}
 }
 
@@ -342,6 +352,35 @@ func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T
 	if nativeWin.agentSessionID != "" {
 		t.Fatalf("refreshProcessMetadata bound CLI session %q onto native ACP window", nativeWin.agentSessionID)
 	}
+
+	// 5. agentSessionIDTakenLocked skips native ACP windows even if CLI fields
+	// were populated, because native chats own their sessions via the bridge.
+	nativeWithID := &muxWindow{
+		id:                        "@4",
+		cwd:                       cwd,
+		name:                      "Cursor Agent",
+		agentTool:                 "cursor-agent",
+		agentToolConfirmed:        true,
+		agentSessionID:            cliSessionID,
+		agentSessionAssigned:      true,
+		agentSessionIdentityExact: true,
+		nativeAcpBridgeID:         bridgeID,
+		nativeAcpProviderID:       cursorAgentAcpProviderID,
+	}
+	cliCheckWin := &muxWindow{
+		id:                 "@5",
+		cwd:                cwd,
+		name:               "cursor-agent",
+		agentTool:          "cursor-agent",
+		agentToolConfirmed: true,
+	}
+	server.windows = []*muxWindow{nativeWithID, cliCheckWin}
+	server.mu.Lock()
+	taken := server.agentSessionIDTakenLocked("cursor-agent", cliSessionID, cliCheckWin)
+	server.mu.Unlock()
+	if taken {
+		t.Fatal("agentSessionIDTakenLocked was blocked by native ACP window")
+	}
 }
 
 func TestRestoreShellGuardConfirmsLiveAgentsAndRejectsExitedStaleTitles(t *testing.T) {
@@ -498,6 +537,11 @@ func TestPushTitleSuppressionUsesRegistryAndShellNames(t *testing.T) {
 	}{
 		{"", "bash scripts"},
 		{"", "sh deploy"},
+		{"", "src/fish"},
+		{"claude", "repo/sh"},
+		{"", "opt/bin/sh"},
+		{"", `C:\work\fish`},
+		{"", `tools\zsh`},
 		{"grok", "Fix billing test"},
 		{"claude", "Refactor auth"},
 	}
@@ -985,5 +1029,132 @@ func TestJsonStringFieldFromFileBoundedWhenFieldAbsent(t *testing.T) {
 	}
 	if got := jsonStringFieldFromFile(normalFile, "cwd"); got != "/inside-bounds" {
 		t.Fatalf("normal header cwd = %q, want /inside-bounds", got)
+	}
+}
+
+func TestNativeAcpRestorePredicateUnifiedAcrossPaths(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	cwd := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previousTable := processTableForMetadata
+	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
+	t.Cleanup(func() { processTableForMetadata = previousTable })
+
+	const validBridge = "0123456789abcdef0123456789abcdef"
+	const staleSession = "11111111-1111-4111-8111-111111111111"
+
+	cases := []struct {
+		name       string
+		bridgeID   string
+		providerID string
+		wantNative bool
+	}{
+		{"valid bridge and provider", validBridge, "builtin:codex-acp", true},
+		{"valid bridge with empty optional provider", validBridge, "", true},
+		{"provider without bridge", "", "builtin:codex-acp", false},
+		{"provider with invalid bridge", "not-a-bridge", "builtin:codex-acp", false},
+		{"bridge with NUL in provider", validBridge, "bad\x00provider", false},
+		{"bridge with oversized provider", validBridge, strings.Repeat("a", 129), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := &serverRestore{Windows: []restoreWindowState{{
+				ID:                  "@1",
+				Name:                "Codex",
+				Cwd:                 cwd,
+				CurrentCommand:      "codex",
+				AgentTool:           "codex",
+				AgentToolConfirmed:  true,
+				AgentSessionID:      staleSession,
+				NativeAcpBridgeID:   tc.bridgeID,
+				NativeAcpProviderID: tc.providerID,
+			}}}
+			if got := isNativeAcpRestoreWindow(restore.Windows[0]); got != tc.wantNative {
+				t.Fatalf("isNativeAcpRestoreWindow = %v, want %v", got, tc.wantNative)
+			}
+			enrichRestoreWithAgentSessionIDs(restore)
+			opts := createWindowOptionsForRestore(restore.Windows[0], false)
+			gotNativeOpts := opts.nativeAcpBridgeID != ""
+			if gotNativeOpts != tc.wantNative {
+				t.Fatalf("createWindowOptionsForRestore native=%v, want %v (opts=%+v)", gotNativeOpts, tc.wantNative, opts)
+			}
+			if !tc.wantNative && (restore.Windows[0].AgentSessionID != "" || opts.agentSessionID != "") {
+				t.Fatalf("malformed native state retained stale AgentSessionID: state=%q opts=%q", restore.Windows[0].AgentSessionID, opts.agentSessionID)
+			}
+		})
+	}
+}
+
+func TestCanonicalAgentCommandNamePreservesStaticAliasesAndCollapsesPatterns(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"claude", "claude"},
+		{"claude-code", "claude-code"},
+		{"codex", "codex"},
+		{"codex-cli", "codex-cli"},
+		{"copilot", "copilot"},
+		{"github-copilot", "github-copilot"},
+		{"opencode2", "opencode2"},
+		{"opencode", "opencode"},
+		{"open-code", "open-code"},
+		{"agy", "agy"},
+		{"antigravity", "antigravity"},
+		{"antigravity-cli", "antigravity-cli"},
+		{"muse", "muse"},
+		{"muse-bin-1.3.0-R3233.1", "muse"},
+		{"muse-code-acp", "muse"},
+	}
+	for _, tc := range cases {
+		if got := canonicalAgentCommandName(tc.input); got != tc.want {
+			t.Errorf("canonicalAgentCommandName(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+	// Cursor's generic "agent" binary matches only under a cursor-agent/versions/ path.
+	for _, args := range []string{
+		"/Users/demo/.local/share/cursor-agent/versions/2026.04.01/agent --resume abc",
+		`C:\Users\demo\AppData\Local\cursor-agent\versions\2026.04.01\agent.exe --resume abc`,
+	} {
+		if got := agentCommandNameFromProcessArgs(args); got != "cursor-agent" {
+			t.Errorf("agentCommandNameFromProcessArgs(%q) = %q, want cursor-agent", args, got)
+		}
+	}
+	for _, bare := range []string{"agent", "/usr/local/bin/agent --status"} {
+		if got := agentCommandNameFromProcessArgs(bare); got != "" {
+			t.Errorf("agentCommandNameFromProcessArgs(%q) = %q, want empty", bare, got)
+		}
+		if got := agentToolFromCommandName(bare); got != "" {
+			t.Errorf("agentToolFromCommandName(%q) = %q, want empty", bare, got)
+		}
+	}
+}
+
+func TestAntigravityRestoreResolvesAlternateExecutableOnPath(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	name := "antigravity"
+	stub := "#!/bin/sh\nexit 0\n"
+	if runtime.GOOS == "windows" {
+		name += ".bat"
+		stub = "@echo off\r\nexit /b 0\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts := createWindowOptionsForRestore(restoreWindowState{
+		Name:               "Antigravity",
+		CurrentCommand:     "antigravity",
+		AgentTool:          "antigravity",
+		AgentToolConfirmed: true,
+		AgentSessionID:     "conv-123",
+	}, false)
+	if !strings.Contains(opts.command, "antigravity") || strings.Contains(opts.command, "agy") {
+		t.Fatalf("antigravity-only host restore command = %q, want antigravity without agy", opts.command)
 	}
 }

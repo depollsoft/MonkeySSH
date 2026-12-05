@@ -163,7 +163,7 @@ type agentSessionSpec struct {
 	// last-activity timestamps when session paths are not yet recorded.
 	needsWindowActivity bool
 	// customRestoreDiscovery overrides generic restore session discovery.
-	customRestoreDiscovery func(restore *serverRestore, processes map[int]processInfo, panePids map[int]struct{})
+	customRestoreDiscovery func(restore *serverRestore, processes map[int]processInfo, panePids map[int]struct{}, cache *restoreOverrideCache)
 }
 
 type agentTitleSpec struct {
@@ -223,10 +223,11 @@ func init() {
 				acpProviderIDs:     []string{"builtin:muse-code"},
 			},
 			launch: agentLaunchSpec{
-				executable:      "muse",
-				permissionFlags: "--yolo",
-				resumeArgument:  "resume",
-				continueArgs:    "resume --last",
+				executable:            "muse",
+				executableSearchOrder: []string{"muse"},
+				permissionFlags:       "--yolo",
+				resumeArgument:        "resume",
+				continueArgs:          "resume --last",
 			},
 			sessions: &agentSessionSpec{
 				sessionIDPattern:  agentIdentityUUIDPattern,
@@ -422,7 +423,7 @@ func init() {
 		"cursor-agent": {
 			identity: agentIdentitySpec{
 				commandNames:          []string{"cursor-agent"},
-				processArgSubstrings:  []string{"cursor-agent/versions/"},
+				processArgSubstrings:  []string{"cursor-agent/versions/", `cursor-agent\versions\`},
 				titles:                []string{"cursor agent", "cursor-agent", "cursor cli"},
 				titlePrefixes:         []string{"cursor agent "},
 				extraPushTitleAliases: []string{"cursor"},
@@ -540,6 +541,10 @@ func init() {
 
 	for _, tool := range agentTools {
 		descriptor := agentRegistry[tool]
+		if descriptor.launch.executable != "" && len(descriptor.launch.executableSearchOrder) == 0 {
+			descriptor.launch.executableSearchOrder = slices.Clone(descriptor.identity.commandNames)
+			agentRegistry[tool] = descriptor
+		}
 		aliases := map[string]bool{
 			tool:                               true,
 			strings.ReplaceAll(tool, "-", " "): true,

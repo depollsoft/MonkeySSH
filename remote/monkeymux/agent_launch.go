@@ -225,10 +225,26 @@ func writeAgentLaunchFile(directory, relative, source string) (string, error) {
 	return path, os.Rename(file.Name(), path)
 }
 
+func envEntryMatchesKey(entry, key string, caseInsensitive bool) bool {
+	entryKey, _, ok := strings.Cut(entry, "=")
+	if !ok {
+		return false
+	}
+	if caseInsensitive {
+		return strings.EqualFold(entryKey, key)
+	}
+	return entryKey == key
+}
+
 func withAgentLaunchEnvironment(env []string, key, value string) []string {
+	return withAgentLaunchEnvironmentForOS(env, key, value, runtime.GOOS)
+}
+
+func withAgentLaunchEnvironmentForOS(env []string, key, value, goos string) []string {
+	caseInsensitive := goos == "windows"
 	result := make([]string, 0, len(env)+1)
 	for _, entry := range env {
-		if !strings.HasPrefix(entry, key+"=") {
+		if !envEntryMatchesKey(entry, key, caseInsensitive) {
 			result = append(result, entry)
 		}
 	}
@@ -238,8 +254,13 @@ func withAgentLaunchEnvironment(env []string, key, value string) []string {
 // withDefaultAgentLaunchEnvironment sets key only when the caller's
 // environment left it unset, so an explicit user value always wins.
 func withDefaultAgentLaunchEnvironment(env []string, key, value string) []string {
+	return withDefaultAgentLaunchEnvironmentForOS(env, key, value, runtime.GOOS)
+}
+
+func withDefaultAgentLaunchEnvironmentForOS(env []string, key, value, goos string) []string {
+	caseInsensitive := goos == "windows"
 	for _, entry := range env {
-		if strings.HasPrefix(entry, key+"=") {
+		if envEntryMatchesKey(entry, key, caseInsensitive) {
 			return env
 		}
 	}

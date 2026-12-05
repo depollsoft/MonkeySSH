@@ -910,6 +910,13 @@ func TestDiscoverPiSessionsAssignsTwoKnownNodeProcessesMutually(t *testing.T) {
 			201: `C:\Program Files\nodejs\node.exe`,
 		},
 	)
+	stubWindowsProcessCommandLineForTest(
+		t,
+		map[int][]string{
+			200: {`C:\Program Files\nodejs\node.exe`, `C:\Users\demo\AppData\Roaming\npm\node_modules\@mariozechner\pi-coding-agent\dist\cli.js`},
+			201: {`C:\Program Files\nodejs\node.exe`, `C:\Users\demo\AppData\Roaming\npm\node_modules\@mariozechner\pi-coding-agent\dist\cli.js`},
+		},
+	)
 	restore := &serverRestore{Windows: []restoreWindowState{
 		{PanePid: 100, CurrentCommand: "cmd.exe", AgentTool: "pi", Cwd: project},
 		{PanePid: 101, CurrentCommand: "powershell.exe", AgentTool: "pi", Cwd: project},
@@ -1519,31 +1526,49 @@ func TestDiscoverPiSessionsExcludesNativeBridgeWindowInSameDirectory(t *testing.
 		t.Fatalf("terminal Pi pane failed single-window fallback alongside native Pi chat: %+v", restore.Windows[1])
 	}
 
-	// Native window carrying only NativeAcpProviderID is also excluded.
-	restoreProviderOnly := &serverRestore{Windows: []restoreWindowState{
+	// Malformed state with NativeAcpProviderID but missing/invalid
+	// NativeAcpBridgeID is NOT treated as a native window by either
+	// isNativeAcpRestoreWindow or createWindowOptionsForRestore, so enrichment
+	// runs normally and clears any stale carried AgentSessionID.
+	restoreMalformed := &serverRestore{Windows: []restoreWindowState{
 		{
 			ID:                  "@1",
 			Name:                "Pi",
-			Cwd:                 project,
+			Cwd:                 filepath.Join(root, "empty"),
+			CurrentCommand:      "pi",
 			AgentTool:           "pi",
 			AgentToolConfirmed:  true,
+			AgentSessionID:      "stale-pi-session",
 			NativeAcpProviderID: "builtin:pi-acp",
 		},
 		{
-			ID:                       "@2",
-			Name:                     "Pi",
-			Cwd:                      project,
-			CurrentCommand:           "pi",
-			AgentTool:                "pi",
-			AgentToolConfirmed:       true,
-			LastActivityEpochSeconds: activity.Unix(),
+			ID:                  "@2",
+			Name:                "Pi",
+			Cwd:                 filepath.Join(root, "empty"),
+			CurrentCommand:      "pi",
+			AgentTool:           "pi",
+			AgentToolConfirmed:  true,
+			AgentSessionID:      "stale-pi-session-2",
+			NativeAcpBridgeID:   "not-a-valid-bridge-id",
+			NativeAcpProviderID: "builtin:pi-acp",
 		},
 	}}
-	got := discoverPiSessions(restoreProviderOnly, nil, nil)
-	if _, ok := got[0]; ok {
-		t.Fatalf("provider-only native Pi window was discovered: %#v", got[0])
+	for _, w := range restoreMalformed.Windows {
+		if isNativeAcpRestoreWindow(w) {
+			t.Fatalf("malformed native state classified as native: %+v", w)
+		}
 	}
-	if got[1].sessionID != "terminal-pi-session" || got[1].sessionPath != path {
-		t.Fatalf("terminal Pi pane alongside provider-only native window = %#v", got[1])
+	enrichRestoreWithAgentSessionIDs(restoreMalformed)
+	for i, w := range restoreMalformed.Windows {
+		if w.AgentSessionID != "" {
+			t.Fatalf("malformed state %d retained stale AgentSessionID %q", i, w.AgentSessionID)
+		}
+		opts := createWindowOptionsForRestore(w, false)
+		if opts.nativeAcpBridgeID != "" || opts.nativeAcpProviderID != "" {
+			t.Fatalf("malformed state %d restored via native path: %+v", i, opts)
+		}
+		if opts.agentSessionID != "" {
+			t.Fatalf("malformed state %d carried stale session into terminal restore: %+v", i, opts)
+		}
 	}
 }

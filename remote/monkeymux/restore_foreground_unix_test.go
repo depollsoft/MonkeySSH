@@ -12,12 +12,17 @@ import (
 
 func stubWindowsActiveConsoleForTest(_ *testing.T, _ map[int][]int, _ map[int]string) {}
 
+func stubWindowsProcessCommandLineForTest(_ *testing.T, _ map[int][]string) {}
+
 func TestParseUnixProcessTableWithAndWithoutTpgid(t *testing.T) {
 	t.Parallel()
 	withTpgid := parseUnixProcessTable(
 		"  100     1   100   101 -zsh -zsh\n"+
 			"  101   100   101   101 codex codex --yolo\n"+
-			"  102     1   102    -1 daemon /usr/sbin/daemon\n",
+			"  102     1   102    -1 daemon /usr/sbin/daemon\n"+
+			"  103   100   103     - wrapper /usr/bin/env codex\n"+
+			"  104   103   104     ? helper /usr/local/bin/helper\n"+
+			"  105   104   105   105 codex codex --yolo\n",
 		true,
 	)
 	if withTpgid[100].tpgid != 101 || withTpgid[100].pgid != 100 || withTpgid[100].comm != "-zsh" {
@@ -28,6 +33,15 @@ func TestParseUnixProcessTableWithAndWithoutTpgid(t *testing.T) {
 	}
 	if withTpgid[102].tpgid != 0 {
 		t.Fatalf("negative tpgid not clamped to 0: %+v", withTpgid[102])
+	}
+	if proc, ok := withTpgid[103]; !ok || proc.tpgid != 0 || proc.ppid != 100 || proc.comm != "wrapper" {
+		t.Fatalf("unparsable dash tpgid entry = (%+v, %v), want kept with tpgid=0", proc, ok)
+	}
+	if proc, ok := withTpgid[104]; !ok || proc.tpgid != 0 || proc.ppid != 103 || proc.comm != "helper" {
+		t.Fatalf("unparsable question tpgid entry = (%+v, %v), want kept with tpgid=0", proc, ok)
+	}
+	if depth := processDepthFromAncestor(withTpgid, 105, 100); depth != 3 {
+		t.Fatalf("processDepthFromAncestor through unparsable-tpgid parents = %d, want 3", depth)
 	}
 
 	withoutTpgid := parseUnixProcessTable("  100 1 100 zsh -zsh\n", false)

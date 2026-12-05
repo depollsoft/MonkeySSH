@@ -105,6 +105,7 @@ type piSessionTitleReader struct {
 	cwd         string
 	resolved    string
 	pathChecked time.Time
+	lastTitle   string
 }
 
 func (reader *piSessionTitleReader) readTitle(_, sessionID, sessionPath, cwd string, now time.Time) string {
@@ -120,21 +121,40 @@ func (reader *piSessionTitleReader) readTitle(_, sessionID, sessionPath, cwd str
 		reader.cwd = cwd
 		reader.resolved = ""
 		reader.pathChecked = time.Time{}
+		reader.lastTitle = ""
 	}
+	lookedUp := false
 	if reader.resolved == "" && (reader.pathChecked.IsZero() || now.Sub(reader.pathChecked) >= nativeAgentSessionLookupInterval) {
 		reader.pathChecked = now
 		reader.resolved = piSessionFileForSession(cwd, sessionID)
+		lookedUp = true
+	}
+	if reader.resolved == "" {
+		if lookedUp {
+			reader.lastTitle = ""
+		}
+		return reader.lastTitle
 	}
 	title, err := reader.scan.titleWithErr(reader.resolved)
+	if err == nil {
+		reader.lastTitle = title
+		return title
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		reader.resolved = ""
-		if reader.pathChecked.IsZero() || now.Sub(reader.pathChecked) >= nativeAgentSessionLookupInterval {
+		if !lookedUp {
 			reader.pathChecked = now
 			reader.resolved = piSessionFileForSession(cwd, sessionID)
 			if reader.resolved != "" {
-				title, _ = reader.scan.titleWithErr(reader.resolved)
+				if movedTitle, movedErr := reader.scan.titleWithErr(reader.resolved); movedErr == nil {
+					reader.lastTitle = movedTitle
+					return movedTitle
+				}
 			}
 		}
+		// Keep the last title until the next scheduled lookup confirms the
+		// session file did not merely disappear transiently during a move.
+		return reader.lastTitle
 	}
 	return title
 }

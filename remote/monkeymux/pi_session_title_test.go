@@ -308,42 +308,50 @@ func TestPiSessionTitleReaderRecoversAfterFileMoves(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Within the lookup rate-limit interval, open failure invalidates the stale
-	// cached path without immediately rescanning the directories.
+	// Moving the file to the cwd bucket recovers immediately on the next read
+	// with no blank gap, even within nativeAgentSessionLookupInterval.
 	t1 := t0.Add(time.Second)
-	if got := reader.readTitle("", sessionID, "", cwd, t1); got != "" {
-		t.Fatalf("rate-limited title after move = %q, want empty", got)
-	}
-	if reader.resolved != "" {
-		t.Fatalf("stale resolved path was not cleared: %q", reader.resolved)
-	}
-
-	// Once the rate-limit interval elapses, lookup re-resolves the moved file
-	// in the cwd bucket and recovers the title.
-	t2 := t0.Add(nativeAgentSessionLookupInterval)
-	if got := reader.readTitle("", sessionID, "", cwd, t2); got != "Initial root title" {
-		t.Fatalf("recovered title after move = %q, want Initial root title", got)
+	if got := reader.readTitle("", sessionID, "", cwd, t1); got != "Initial root title" {
+		t.Fatalf("immediate title after move = %q, want Initial root title", got)
 	}
 	if reader.resolved != bucketPath {
-		t.Fatalf("re-resolved path = %q, want %q", reader.resolved, bucketPath)
+		t.Fatalf("re-resolved path after move = %q, want %q", reader.resolved, bucketPath)
 	}
 
 	// Appended renames at the new path continue to be tailed incrementally.
 	appendPiTitleTestRecords(t, bucketPath, `{"type":"session_info","name":"Moved bucket title"}`+"\n")
-	if got := reader.readTitle("", sessionID, "", cwd, t2.Add(time.Second)); got != "Moved bucket title" {
+	if got := reader.readTitle("", sessionID, "", cwd, t1.Add(time.Second)); got != "Moved bucket title" {
 		t.Fatalf("renamed title at moved path = %q, want Moved bucket title", got)
 	}
 
-	// Moving again after the rate-limit interval has already elapsed recovers
-	// immediately on the next poll.
+	// Moving again after the rate-limit interval has already elapsed also
+	// recovers immediately on the next poll.
 	if err := os.Rename(bucketPath, rootPath); err != nil {
 		t.Fatal(err)
 	}
-	t3 := t2.Add(nativeAgentSessionLookupInterval)
-	if got := reader.readTitle("", sessionID, "", cwd, t3); got != "Moved bucket title" {
+	t2 := t1.Add(nativeAgentSessionLookupInterval)
+	if got := reader.readTitle("", sessionID, "", cwd, t2); got != "Moved bucket title" {
 		t.Fatalf("immediate recovery after elapsed interval = %q, want Moved bucket title", got)
 	}
 	if reader.resolved != rootPath {
 		t.Fatalf("re-resolved root path = %q, want %q", reader.resolved, rootPath)
+	}
+
+	// If the session file disappears transiently without a replacement yet,
+	// keep the last title during the lookup interval (no blank flicker) and
+	// clear once the next scheduled interval lookup confirms it is gone.
+	if err := os.Remove(rootPath); err != nil {
+		t.Fatal(err)
+	}
+	t3 := t2.Add(time.Second)
+	if got := reader.readTitle("", sessionID, "", cwd, t3); got != "Moved bucket title" {
+		t.Fatalf("transiently missing title = %q, want preserved last title", got)
+	}
+	if reader.resolved != "" {
+		t.Fatalf("stale resolved path was not cleared: %q", reader.resolved)
+	}
+	t4 := t3.Add(nativeAgentSessionLookupInterval)
+	if got := reader.readTitle("", sessionID, "", cwd, t4); got != "" {
+		t.Fatalf("permanently removed session title after interval = %q, want empty", got)
 	}
 }

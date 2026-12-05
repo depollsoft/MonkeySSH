@@ -1113,46 +1113,204 @@ func readProcessTable() map[int]processInfo {
 var (
 	windowsConsoleProcessListForRestore = queryWindowsConsoleProcessList
 	windowsProcessExecutableForRestore  = queryWindowsProcessExecutable
+	windowsProcessCommandLineForRestore = windowsProcessCommandLine
 )
 
+func windowsExecutableBaseName(imagePath string) string {
+	trimmed := strings.Trim(strings.TrimSpace(imagePath), `"'`)
+	if trimmed == "" {
+		return ""
+	}
+	if index := strings.LastIndexAny(trimmed, `\/`); index >= 0 {
+		trimmed = trimmed[index+1:]
+	}
+	return trimmed
+}
+
+func windowsExecutableCommandName(imagePath string) string {
+	lower := strings.ToLower(windowsExecutableBaseName(imagePath))
+	lower = strings.TrimSuffix(lower, ".exe")
+	lower = strings.TrimSuffix(lower, ".js")
+	return lower
+}
+
+func windowsExecutableMatchesTool(imagePath, tool string) bool {
+	if tool == "" {
+		return false
+	}
+	name := windowsExecutableCommandName(imagePath)
+	if name == "" || strings.ContainsAny(name, " \t\r\n") {
+		return false
+	}
+	return agentToolFromCommandName(name) == tool
+}
+
+func isMonkeyMuxExecutablePath(value string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(value), `"'`)
+	if trimmed == "" {
+		return false
+	}
+	if windowsExecutableCommandName(trimmed) == "monkeymux" {
+		return true
+	}
+	if self, err := os.Executable(); err == nil && self != "" {
+		if strings.EqualFold(filepath.Clean(trimmed), filepath.Clean(self)) {
+			return true
+		}
+	}
+	return false
+}
+
+func windowsProcessArgvForRestore(
+	pid int,
+	processes map[int]processInfo,
+	cache *restoreOverrideCache,
+) []string {
+	argv := cache.processCommandLine(pid, windowsProcessCommandLineForRestore)
+	if len(argv) > 0 {
+		return argv
+	}
+	if proc, ok := processes[pid]; ok {
+		if fields := strings.Fields(proc.args); len(fields) > 1 {
+			return fields
+		}
+	}
+	return nil
+}
+
+func isWindowsMonkeyMuxConsoleHelper(
+	pid int,
+	panePID int,
+	processes map[int]processInfo,
+	cache *restoreOverrideCache,
+) bool {
+	if pid <= 0 {
+		return true
+	}
+	if pid == os.Getpid() || isTrackedConsoleInputModeReaderPID(pid) {
+		return true
+	}
+	argv := windowsProcessArgvForRestore(pid, processes, cache)
+	executable := cache.processExecutable(pid, windowsProcessExecutableForRestore)
+	comm := ""
+	if proc, ok := processes[pid]; ok {
+		comm = proc.comm
+	}
+	isMonkeyMuxExe := isMonkeyMuxExecutablePath(executable) || isMonkeyMuxExecutablePath(comm)
+	if len(argv) >= 2 && strings.HasPrefix(argv[1], "--internal-") {
+		if isMonkeyMuxExe || isMonkeyMuxExecutablePath(argv[0]) ||
+			argv[1] == consoleInputModeCommand || argv[1] == consoleProcessListCommand {
+			return true
+		}
+	}
+	// During an upgrade, the outgoing server's console-input reader attaches to
+	// the pane's console from outside the pane's process tree (its parent is the
+	// old server, not panePID). Even when command-line query fails, a MonkeyMux
+	// executable outside panePID's subtree is a server helper, never a user
+	// command running inside the pane.
+	if isMonkeyMuxExe && processDepthFromAncestor(processes, pid, panePID) < 0 {
+		return true
+	}
+	return false
+}
+
+func windowsCommandLineMatchesTool(argv []string, tool string) bool {
+	if len(argv) == 0 || tool == "" {
+		return false
+	}
+	if windowsExecutableMatchesTool(argv[0], tool) {
+		return true
+	}
+	runtimeName := strings.TrimRight(windowsExecutableCommandName(argv[0]), "0123456789.")
+	if runtimeName == "" || strings.ContainsAny(runtimeName, " \t\r\n") || !isGenericRuntimeCommandName(runtimeName) {
+		return false
+	}
+	checkedFirstScript := false
+	for _, arg := range argv[1:] {
+		if agentToolFromProcessArgsSubstring(strings.ToLower(arg)) == tool {
+			return true
+		}
+		if !checkedFirstScript && !strings.HasPrefix(arg, "-") {
+			checkedFirstScript = true
+			if windowsExecutableMatchesTool(arg, tool) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // restoreProcessConfirmsAgentOverride requires active console-process
-// attachment and executable evidence matching tool before overriding a known
-// Windows shell command during restore. Detached/background processes are not
-// attached to the pane's console, and non-active console processes do not
-// supersede the current foreground console process.
+// attachment and executable/process evidence matching tool before overriding a
+// known Windows shell command during restore. MonkeyMux's own internal console
+// helpers are excluded first, and leaf selection is order-independent because
+// GetConsoleProcessList does not guarantee foreground-first ordering.
 func restoreProcessConfirmsAgentOverride(
 	window restoreWindowState,
 	processes map[int]processInfo,
 	candidate processInfo,
 	tool string,
+	cache *restoreOverrideCache,
 ) bool {
-	consolePIDs := windowsConsoleProcessListForRestore(window.PanePid)
+	consolePIDs := cache.consoleProcessList(window.PanePid, windowsConsoleProcessListForRestore)
 	if len(consolePIDs) == 0 {
 		return false
 	}
-	attached := false
+	attached := make(map[int]struct{}, len(consolePIDs))
 	for _, pid := range consolePIDs {
-		if pid == candidate.pid {
-			attached = true
-			break
+		if isWindowsMonkeyMuxConsoleHelper(pid, window.PanePid, processes, cache) {
+			continue
+		}
+		attached[pid] = struct{}{}
+	}
+	if _, ok := attached[candidate.pid]; !ok {
+		return false
+	}
+	leaves := make([]int, 0, len(attached))
+	for pid := range attached {
+		hasAttachedDescendant := false
+		for other := range attached {
+			if other != pid && processDepthFromAncestor(processes, other, pid) > 0 {
+				hasAttachedDescendant = true
+				break
+			}
+		}
+		if !hasAttachedDescendant {
+			leaves = append(leaves, pid)
 		}
 	}
-	if !attached {
+	if len(leaves) == 0 {
 		return false
 	}
-	activePID := consolePIDs[0]
-	if candidate.pid != activePID && processDepthFromAncestor(processes, activePID, candidate.pid) <= 0 {
-		return false
+	for _, leaf := range leaves {
+		if leaf != candidate.pid && processDepthFromAncestor(processes, leaf, candidate.pid) <= 0 {
+			return false
+		}
 	}
-	executable := windowsProcessExecutableForRestore(candidate.pid)
-	if agentToolFromCommandName(executable) == tool {
+	executable := cache.processExecutable(candidate.pid, windowsProcessExecutableForRestore)
+	if windowsExecutableMatchesTool(executable, tool) {
 		return true
 	}
-	// On Windows, Pi runs under node.exe without package-path argv in Toolhelp.
-	// Allow the active console runtime process only for an already-known Pi pane.
-	return tool == "pi" &&
-		agentToolFromCommandName(window.AgentTool) == "pi" &&
-		isGenericRuntimeCommandName(executable)
+	if agentToolFromProcessArgsSubstring(strings.ToLower(executable)) == tool {
+		return true
+	}
+	// On Windows, Pi runs under node.exe. Require tool-specific process evidence
+	// (package/script path in command line or an open Pi session file) instead of
+	// trusting stale window.AgentTool metadata for any foreground node.exe; this
+	// also confirms title-identified Pi panes whose stored AgentTool is empty.
+	exeName := windowsExecutableCommandName(executable)
+	if exeName == "" || strings.ContainsAny(exeName, " \t\r\n") || !isGenericRuntimeCommandName(exeName) {
+		return false
+	}
+	if windowsCommandLineMatchesTool(windowsProcessArgvForRestore(candidate.pid, processes, cache), tool) {
+		return true
+	}
+	if tool == "pi" {
+		if _, ok := piSessionFromOpenFiles(candidate.pid); ok {
+			return true
+		}
+	}
+	return false
 }
 
 type memoryStatusEx struct {

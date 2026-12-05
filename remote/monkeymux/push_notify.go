@@ -1794,7 +1794,7 @@ func pushTitleCandidate(value string, agent string) string {
 	lowered := strings.ToLower(title)
 	if lowered == "" ||
 		pushGenericTitles[lowered] ||
-		(!strings.ContainsRune(lowered, ' ') && isShellCommandName(lowered)) ||
+		(!strings.ContainsAny(lowered, " /\\") && isShellCommandName(lowered)) ||
 		pushHostTitlePattern.MatchString(lowered) ||
 		pushStatusTitlePattern.MatchString(lowered) {
 		return ""

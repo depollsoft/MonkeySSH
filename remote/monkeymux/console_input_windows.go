@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -69,9 +70,43 @@ func init() {
 
 type consoleInputModeReader struct {
 	cmd    *exec.Cmd
+	pid    int
 	input  io.WriteCloser
 	output io.ReadCloser
 	reader *bufio.Reader
+}
+
+var (
+	consoleInputModeReaderPIDsMu sync.Mutex
+	consoleInputModeReaderPIDs   = map[int]struct{}{}
+)
+
+func trackConsoleInputModeReaderPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	consoleInputModeReaderPIDsMu.Lock()
+	consoleInputModeReaderPIDs[pid] = struct{}{}
+	consoleInputModeReaderPIDsMu.Unlock()
+}
+
+func untrackConsoleInputModeReaderPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	consoleInputModeReaderPIDsMu.Lock()
+	delete(consoleInputModeReaderPIDs, pid)
+	consoleInputModeReaderPIDsMu.Unlock()
+}
+
+func isTrackedConsoleInputModeReaderPID(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	consoleInputModeReaderPIDsMu.Lock()
+	_, ok := consoleInputModeReaderPIDs[pid]
+	consoleInputModeReaderPIDsMu.Unlock()
+	return ok
 }
 
 func startConsoleInputModeReader(pid uint32) (*consoleInputModeReader, error) {
@@ -98,7 +133,12 @@ func startConsoleInputModeReader(pid uint32) (*consoleInputModeReader, error) {
 		_ = output.Close()
 		return nil, err
 	}
-	return &consoleInputModeReader{cmd: cmd, input: input, output: output, reader: bufio.NewReader(output)}, nil
+	readerPID := 0
+	if cmd.Process != nil {
+		readerPID = cmd.Process.Pid
+		trackConsoleInputModeReaderPID(readerPID)
+	}
+	return &consoleInputModeReader{cmd: cmd, pid: readerPID, input: input, output: output, reader: bufio.NewReader(output)}, nil
 }
 
 func (r *consoleInputModeReader) close() {
@@ -106,6 +146,7 @@ func (r *consoleInputModeReader) close() {
 	_ = r.output.Close()
 	_ = r.cmd.Process.Kill()
 	_ = r.cmd.Wait()
+	untrackConsoleInputModeReaderPID(r.pid)
 }
 
 func (p *winPty) closeConsoleInputModeReader() {

@@ -219,8 +219,8 @@ type piRestoreSession struct {
 	identityExact bool
 }
 
-func piRestoreDiscovery(restore *serverRestore, processes map[int]processInfo, panePids map[int]struct{}) {
-	applyPiRestoreSessions(restore, discoverPiSessions(restore, processes, panePids))
+func piRestoreDiscovery(restore *serverRestore, processes map[int]processInfo, panePids map[int]struct{}, cache *restoreOverrideCache) {
+	applyPiRestoreSessions(restore, discoverPiSessionsWithCache(restore, processes, panePids, cache))
 }
 
 func applyPiRestoreSessions(restore *serverRestore, sessions map[int]piRestoreSession) {
@@ -253,6 +253,15 @@ func discoverPiSessions(
 	processes map[int]processInfo,
 	panePids map[int]struct{},
 ) map[int]piRestoreSession {
+	return discoverPiSessionsWithCache(restore, processes, panePids, &restoreOverrideCache{})
+}
+
+func discoverPiSessionsWithCache(
+	restore *serverRestore,
+	processes map[int]processInfo,
+	panePids map[int]struct{},
+	cache *restoreOverrideCache,
+) map[int]piRestoreSession {
 	if restore == nil {
 		return nil
 	}
@@ -278,7 +287,7 @@ func discoverPiSessions(
 			}
 		}
 	}
-	piProcesses := piProcessesByPaneForRestore(processes, panePids, piPanePids, shellOverrideWindows)
+	piProcesses := piProcessesByPaneForRestore(processes, panePids, piPanePids, shellOverrideWindows, cache)
 	sessions := map[int]piRestoreSession{}
 	processStarts := map[int]time.Time{}
 	livePiWindows := map[int]bool{}
@@ -919,7 +928,7 @@ func piProcessesByPane(
 	panePids map[int]struct{},
 	knownPiPanePids map[int]struct{},
 ) map[int]processInfo {
-	return piProcessesByPaneForRestore(processes, panePids, knownPiPanePids, nil)
+	return piProcessesByPaneForRestore(processes, panePids, knownPiPanePids, nil, nil)
 }
 
 func piProcessesByPaneForRestore(
@@ -927,6 +936,7 @@ func piProcessesByPaneForRestore(
 	panePids map[int]struct{},
 	knownPiPanePids map[int]struct{},
 	shellOverrideWindows map[int]restoreWindowState,
+	cache *restoreOverrideCache,
 ) map[int]processInfo {
 	return uniqueShallowestProcessesByPaneMatching(
 		processes,
@@ -938,7 +948,7 @@ func piProcessesByPaneForRestore(
 				return false
 			}
 			if window, needsOverride := shellOverrideWindows[panePid]; needsOverride {
-				return restoreProcessConfirmsAgentOverride(window, processes, process, "pi")
+				return restoreProcessConfirmsAgentOverride(window, processes, process, "pi", cache)
 			}
 			return true
 		},

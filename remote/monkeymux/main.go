@@ -3957,6 +3957,57 @@ func normalizeCapturedReplayHistory(history []byte) []byte {
 	return append([]byte(nil), history...)
 }
 
+type restoreOverrideCache struct {
+	windowsConsolePIDs map[int][]int
+	executables        map[int]string
+	commandLines       map[int][]string
+}
+
+func (c *restoreOverrideCache) consoleProcessList(panePID int, query func(int) []int) []int {
+	if c == nil {
+		return query(panePID)
+	}
+	if c.windowsConsolePIDs == nil {
+		c.windowsConsolePIDs = map[int][]int{}
+	}
+	if pids, ok := c.windowsConsolePIDs[panePID]; ok {
+		return pids
+	}
+	pids := query(panePID)
+	c.windowsConsolePIDs[panePID] = pids
+	return pids
+}
+
+func (c *restoreOverrideCache) processExecutable(pid int, query func(int) string) string {
+	if c == nil {
+		return query(pid)
+	}
+	if c.executables == nil {
+		c.executables = map[int]string{}
+	}
+	if exe, ok := c.executables[pid]; ok {
+		return exe
+	}
+	exe := query(pid)
+	c.executables[pid] = exe
+	return exe
+}
+
+func (c *restoreOverrideCache) processCommandLine(pid int, query func(int) []string) []string {
+	if c == nil {
+		return query(pid)
+	}
+	if c.commandLines == nil {
+		c.commandLines = map[int][]string{}
+	}
+	if argv, ok := c.commandLines[pid]; ok {
+		return argv
+	}
+	argv := query(pid)
+	c.commandLines[pid] = argv
+	return argv
+}
+
 func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	if restore == nil {
 		return
@@ -3964,6 +4015,7 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	defer protectLiveAgentSessionInference(restore)()
 	defer protectProvisionalAgentSessionBindings(restore)()
 	defer protectExactAgentSessionBindings(restore)()
+	overrideCache := &restoreOverrideCache{}
 	panePids := map[int]struct{}{}
 	paneWorkingDirectories := map[int]string{}
 	customTools := map[string]bool{}
@@ -3991,7 +4043,7 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	}
 	for _, tool := range agentTools {
 		if customTools[tool] {
-			agentRegistry[tool].sessions.customRestoreDiscovery(restore, processes, panePids)
+			agentRegistry[tool].sessions.customRestoreDiscovery(restore, processes, panePids, overrideCache)
 		}
 	}
 	// Confirm live agent processes running inside a shell pane (e.g. a user-typed
@@ -4018,7 +4070,7 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 						return false
 					}
 					if window, needsOverride := shellOverrideWindows[panePid]; needsOverride {
-						return restoreProcessConfirmsAgentOverride(window, processes, process, tool)
+						return restoreProcessConfirmsAgentOverride(window, processes, process, tool, overrideCache)
 					}
 					return true
 				},
@@ -4174,8 +4226,8 @@ func readBoundedLineInto(reader *bufio.Reader, limit int, scratch []byte) ([]byt
 }
 
 func isNativeAcpRestoreWindow(window restoreWindowState) bool {
-	return strings.TrimSpace(window.NativeAcpBridgeID) != "" ||
-		strings.TrimSpace(window.NativeAcpProviderID) != ""
+	return validAcpBridgeID(window.NativeAcpBridgeID) &&
+		validateAcpProviderID(window.NativeAcpProviderID) == nil
 }
 
 func restoreWindowHasKnownShellCommand(window restoreWindowState) bool {
@@ -5074,8 +5126,7 @@ func createWindowOptionsForRestore(
 	state restoreWindowState,
 	startInYoloMode bool,
 ) createWindowOptions {
-	if validAcpBridgeID(state.NativeAcpBridgeID) &&
-		validateAcpProviderID(state.NativeAcpProviderID) == nil {
+	if isNativeAcpRestoreWindow(state) {
 		args, _ := nativeAcpWindowArguments(state.NativeAcpBridgeID)
 		agentTool := nativeAgentToolForProvider(state.NativeAcpProviderID)
 		return createWindowOptions{
@@ -5104,17 +5155,25 @@ func createWindowOptionsForRestore(
 	var env []string
 	if agentTool != "" {
 		// Relaunch the executable that was actually running when it is an
-		// alias of the tool (e.g. opencode2) rather than the canonical
-		// launcher. CurrentCommand is canonicalized to the tool name for
-		// tools that do not keep aliases, so those fall back to the default.
+		// alias of the tool (e.g. opencode2, codex-cli, claude-code) rather
+		// than the canonical launcher. Non-wrapped tools with multiple CLI
+		// aliases (such as antigravity) also fall back to the installed
+		// executable from executableSearchOrder when no alias was captured.
 		executable := ""
+		launchSpec := agentRegistry[agentTool].launch
 		if name := cleanProcessCommandName(state.CurrentCommand); name != "" &&
 			name != agentTool &&
-			name != agentRegistry[agentTool].launch.executable &&
+			name != launchSpec.executable &&
 			agentToolFromCommandName(name) == agentTool {
 			executable = name
 		}
-		launchSpec := agentRegistry[agentTool].launch
+		if executable == "" && !launchSpec.wrappedLaunch && len(launchSpec.executableSearchOrder) > 1 {
+			if resolved, _, err := resolveAgentExecutableFromOrder(launchSpec.executableSearchOrder, launchSpec.executable); err == nil &&
+				resolved != "" &&
+				resolved != launchSpec.executable {
+				executable = resolved
+			}
+		}
 		launch := ""
 		if launchSpec.customLaunchCommand != nil {
 			launch = launchSpec.customLaunchCommand(state, startInYoloMode)
@@ -17396,6 +17455,9 @@ func agentCommandNameFromProcessArgs(args string) string {
 		return ""
 	}
 	for _, token := range strings.Fields(trimmed) {
+		if strings.HasPrefix(token, "@") {
+			continue
+		}
 		command := cleanProcessCommandName(token)
 		if agentToolFromCommandName(command) != "" {
 			return canonicalAgentCommandName(command)
@@ -17427,7 +17489,14 @@ func monkeyMuxAgentLaunchCommand(command string) string {
 }
 
 func agentLaunchEnvironment(tool string, startInYoloMode bool) []string {
-	if !startInYoloMode {
+	return agentLaunchEnvironmentForOS(tool, startInYoloMode, runtime.GOOS)
+}
+
+func agentLaunchEnvironmentForOS(tool string, startInYoloMode bool, goos string) []string {
+	// On Unix, agentLaunchCommand sets yoloEnvKey inline for the agent command
+	// only. Putting it on cmd.Env would leak YOLO permissions into
+	// holdAgentWindowCommand's `exec $SHELL -i` fallback shell.
+	if goos != "windows" || !startInYoloMode {
 		return nil
 	}
 	launch := agentRegistry[tool].launch
@@ -17484,13 +17553,20 @@ func agentResumeCommand(tool string, sessionID string, startInYoloMode bool, exe
 }
 
 func canonicalAgentCommandName(command string) string {
+	cleaned := cleanProcessCommandName(command)
 	tool := agentToolFromCommandName(command)
-	if tool != "" && agentRegistry[tool].identity.preserveExecutableAlias {
-		// CurrentCommand is also serialized into restore state. Keep the alias
-		// so a resumed pane launches the same CLI as its fresh fallback.
-		return cleanProcessCommandName(command)
+	if tool != "" {
+		descriptor := agentRegistry[tool]
+		if descriptor.identity.preserveExecutableAlias ||
+			slices.Contains(descriptor.launch.executableSearchOrder, strings.ToLower(cleaned)) {
+			// CurrentCommand is also serialized into restore state. Keep static
+			// CLI aliases (e.g. opencode2, codex-cli, claude-code) so restore
+			// relaunches the same CLI as before, while collapsing dynamic
+			// binaries (e.g. muse-bin-*) and ACP-only adapters to the tool id.
+			return cleaned
+		}
 	}
-	return firstNonEmptyString(tool, cleanProcessCommandName(command))
+	return firstNonEmptyString(tool, cleaned)
 }
 
 // resumeCommandWithFreshFallback wraps a restored agent's --resume command

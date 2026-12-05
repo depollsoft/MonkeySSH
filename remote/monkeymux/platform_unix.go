@@ -947,11 +947,7 @@ func parseUnixProcessTable(output string, hasTpgid bool) map[int]processInfo {
 		}
 		tpgid := 0
 		if hasTpgid {
-			parsedTpgid, err := strconv.Atoi(fields[3])
-			if err != nil {
-				continue
-			}
-			if parsedTpgid > 0 {
+			if parsedTpgid, err := strconv.Atoi(fields[3]); err == nil && parsedTpgid > 0 {
 				tpgid = parsedTpgid
 			}
 		}
@@ -1012,6 +1008,7 @@ func restoreProcessConfirmsAgentOverride(
 	processes map[int]processInfo,
 	candidate processInfo,
 	_ string,
+	_ *restoreOverrideCache,
 ) bool {
 	return processInForegroundGroup(processes, window.PanePid, candidate.pid)
 }
