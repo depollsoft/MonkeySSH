@@ -192,12 +192,7 @@ class _AcpAgentWorkSheetState extends State<AcpAgentWorkSheet> {
             labelStyle: headerTitleStyle,
             monoStyle: mono.copyWith(fontSize: 13),
           )
-        : buildAcpActivitySummarySpan(
-            label: 'Tasks',
-            counter: widget.board.counterLabel,
-            labelStyle: headerTitleStyle,
-            monoStyle: mono.copyWith(fontSize: 13),
-          );
+        : TextSpan(text: 'Tasks', style: headerTitleStyle);
 
     final maxHeight = MediaQuery.sizeOf(context).height * 0.62;
     final sections = <Widget>[];

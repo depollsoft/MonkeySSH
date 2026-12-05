@@ -127,22 +127,28 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
         ? Duration.zero
         : const Duration(milliseconds: 160);
 
+    final showPrimaryHeader = !widget.compact || !current.isChecklist;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildPrimaryHeader(
-          context,
-          taskList: current,
-          theme: theme,
-          scheme: scheme,
-          secondary: secondary,
-          mono: mono,
-        ),
+        if (showPrimaryHeader)
+          _buildPrimaryHeader(
+            context,
+            taskList: current,
+            theme: theme,
+            scheme: scheme,
+            secondary: secondary,
+            mono: mono,
+          ),
         if (current.isChecklist) ...[
           Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: AcpCardMetrics.inset,
+            padding: EdgeInsets.fromLTRB(
+              AcpCardMetrics.inset,
+              widget.compact ? 8 : 0,
+              AcpCardMetrics.inset,
+              0,
             ),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(1),
@@ -154,7 +160,7 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
               ),
             ),
           ),
-          const SizedBox(height: 6),
+          SizedBox(height: widget.compact ? 4 : 6),
           if (widget.compact)
             _buildCompactChecklist(
               context,
@@ -463,6 +469,7 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
             activeAccent: activeAccent,
             mono: mono,
             maxLines: 2,
+            verticalPadding: 4,
           ),
         if (hasMore && widget.onExpandAll != null)
           Semantics(
@@ -1040,6 +1047,7 @@ class _TaskStepRow extends StatelessWidget {
     required this.activeAccent,
     required this.mono,
     this.maxLines = 3,
+    this.verticalPadding = 6,
     super.key,
   });
 
@@ -1050,6 +1058,7 @@ class _TaskStepRow extends StatelessWidget {
   final Color activeAccent;
   final TextStyle mono;
   final int maxLines;
+  final double verticalPadding;
 
   @override
   Widget build(BuildContext context) {
@@ -1072,9 +1081,9 @@ class _TaskStepRow extends StatelessWidget {
       ].join(', '),
       excludeSemantics: true,
       child: Padding(
-        padding: const EdgeInsets.symmetric(
+        padding: EdgeInsets.symmetric(
           horizontal: AcpCardMetrics.inset,
-          vertical: 6,
+          vertical: verticalPadding,
         ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
