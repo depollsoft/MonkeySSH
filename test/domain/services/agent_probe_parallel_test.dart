@@ -69,13 +69,18 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
           // implicitly on Windows, so make that platform difference explicit.
           script = script.replaceAll('& npm ', '& npm.ps1 ');
         }
+        final probeFile = File('${root.path}/probe.ps1');
+        // Prefix with a UTF-8 BOM so Windows PowerShell 5.1 reads UTF-8 paths
+        // reliably when launched via -File (avoiding CreateProcess's 32 KiB
+        // command-line limit when re-encoding an uncompressed test script).
+        await probeFile.writeAsString('\uFEFF$script');
         final result = await Process.run(ps!, [
           '-NoProfile',
           '-NonInteractive',
           '-ExecutionPolicy',
           'Bypass',
-          '-EncodedCommand',
-          encodePowerShellCommand(script),
+          '-File',
+          probeFile.path,
         ]).timeout(const Duration(seconds: 30));
         expect(result.exitCode, 0, reason: '${result.stderr}');
         if (metadata) {
