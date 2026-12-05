@@ -4919,6 +4919,9 @@ final class _PendingV2Turn {
   bool _steerEchoPriorTurnActive = false;
   bool _consumedBySteerAck = false;
   _V2TurnOutcome? bufferedFastIdleOutcome;
+  _V2TurnOutcome? _settledOutcome;
+
+  _V2TurnOutcome? get settledOutcome => _settledOutcome;
 
   void markConsumedBySteerAck() {
     consumedByPriorTurn = true;
@@ -5570,6 +5573,7 @@ final class _PendingV2Turn {
 
   void settle(_V2TurnOutcome outcome) {
     if (!completer.isCompleted) {
+      _settledOutcome = outcome;
       completer.complete(outcome);
     }
   }
@@ -5726,6 +5730,7 @@ class _SessionController {
   _QueuedAcpPrompt? _activePrompt;
   var _activeTurnToken = 0;
   var _detachedTurnInFlight = false;
+  var _detachedTurnObservedIdle = false;
   var _detachedTurnRefreshesSetup = true;
   Timer? _detachedTurnStatusTimer;
   Timer? _recentPersistTimer;
@@ -7791,7 +7796,9 @@ class _SessionController {
           !priorTurn.completer.isCompleted &&
           priorTurn.bufferedFastIdleOutcome == null;
     }
-    return _detachedTurnInFlight && !steerTurn.sawPriorForegroundIdle;
+    return _detachedTurnInFlight &&
+        !_detachedTurnObservedIdle &&
+        !steerTurn.sawPriorForegroundIdle;
   }
 
   void _observeLiveRootSteerUpdate(AcpSessionUpdate update) {
@@ -7906,6 +7913,9 @@ class _SessionController {
 
     if (update.state == AcpSessionExecutionState.running ||
         update.state == AcpSessionExecutionState.requiresAction) {
+      if (_detachedTurnInFlight && _pendingV2SteerTurn == null) {
+        _detachedTurnObservedIdle = false;
+      }
       if (matchesPending &&
           !priorTurnSupersededBySteer &&
           !pending.inserted &&
@@ -7928,6 +7938,9 @@ class _SessionController {
     }
 
     if (update.state != AcpSessionExecutionState.idle) return;
+    if (_detachedTurnInFlight && !matchesPending) {
+      _detachedTurnObservedIdle = true;
+    }
 
     if (matchesPending || matchesSteer) {
       final outcome =
@@ -9206,9 +9219,13 @@ class _SessionController {
     final steerTurn = _PendingV2Turn(
       attachment: steerAttachment,
       // When an owned Turn 1 is active, _pendingV2Turn absorbs Turn 1's idle.
-      // For a detached turn (no _pendingV2Turn), the first idle may belong to
-      // that detached turn rather than a newly started Turn 2.
-      wasForegroundActiveAtDispatch: activeV2Turn == null,
+      // For an active detached turn (no _pendingV2Turn and no idle observed
+      // yet), the first idle may belong to that detached turn rather than a
+      // newly started Turn 2.
+      wasForegroundActiveAtDispatch:
+          activeV2Turn == null &&
+          _detachedTurnInFlight &&
+          !_detachedTurnObservedIdle,
       priorV2Turn: activeV2Turn,
       priorLocalMessageId: active?.localMessageId,
       steerLocalMessageId: messageId,
@@ -9257,6 +9274,12 @@ class _SessionController {
             _update((s) => s.copyWith(timeline: reconciledTimeline));
           }
         },
+        onErrorReceived: (error) {
+          if (identical(_pendingV2SteerTurn, steerTurn)) {
+            _pendingV2SteerTurn = null;
+          }
+          steerTurn.settle(_V2TurnOutcome.error(error));
+        },
       );
       remoteMessageId = ackOrResult.messageId;
       outcome = AcpSteeringOutcome.injected;
@@ -9288,8 +9311,8 @@ class _SessionController {
       }
       if ((adoptedTurn != null || adoptedSyncResult != null) &&
           _promptActive &&
-          activeV2Turn != null &&
-          (activeV2Turn.completer.isCompleted ||
+          (activeV2Turn == null ||
+              activeV2Turn.completer.isCompleted ||
               activeV2Turn.bufferedFastIdleOutcome != null)) {
         // Turn 1 already finished (either settled its v2 completer or buffered
         // its fast idle awaiting Turn 1's own acknowledgement). Wait for
@@ -9374,6 +9397,10 @@ class _SessionController {
           timeline = _timelineBuilder.snapshot();
         }
         if (adoptedSyncResult case final syncResult?) {
+          if (_detachedTurnInFlight &&
+              (steerTurn.sawPriorForegroundIdle || _detachedTurnObservedIdle)) {
+            _stopDetachedTurnMonitor(keepPendingSetupRefresh: true);
+          }
           final endedTimeline = _endPromptTurn();
           _update(
             (s) => s.copyWith(
@@ -9390,13 +9417,25 @@ class _SessionController {
           if (!queued.completer.isCompleted) {
             queued.completer.complete(syncResult);
           }
-          unawaited(_drainPromptQueue());
+          if (_detachedTurnRefreshesSetup) {
+            unawaited(
+              _refreshDetachedSetupIfPending(steerAttachment)
+                  .whenComplete(_drainPromptQueue),
+            );
+          } else {
+            unawaited(_drainPromptQueue());
+          }
         } else if (adoptedTurn != null &&
             !_promptActive &&
-            !_detachedTurnInFlight &&
+            (!_detachedTurnInFlight ||
+                adoptedTurn.sawPriorForegroundIdle ||
+                _detachedTurnObservedIdle) &&
             identical(attachment, steerAttachment) &&
             _holdsAttachment &&
             _state.attached) {
+          if (_detachedTurnInFlight) {
+            _stopDetachedTurnMonitor(keepPendingSetupRefresh: true);
+          }
           _adoptV2SteerTurn(
             queued,
             adoptedTurn,
@@ -9429,10 +9468,22 @@ class _SessionController {
     _promptDrainDone = drainDone;
     _activePrompt = queued;
     final turnToken = ++_activeTurnToken;
-    if (!v2Turn.completer.isCompleted) {
-      _pendingV2Turn = v2Turn;
+    // Adopt a fresh completion tracker so repeated steer adoptions do not
+    // retain an unbounded chain of completed predecessors or echo matchers.
+    final adopted =
+        _PendingV2Turn(
+            attachment: promptAttachment,
+            wasForegroundActiveAtDispatch: false,
+          )
+          ..sent = true
+          ..inserted = true;
+    final existingOutcome =
+        v2Turn.settledOutcome ?? v2Turn.bufferedFastIdleOutcome;
+    if (existingOutcome != null) {
+      adopted.settle(existingOutcome);
+    } else {
+      _pendingV2Turn = adopted;
     }
-    v2Turn.inserted = true;
     if (_backgroundWork.endAgentTurn()) {
       _unpromptedTurnGeneration++;
     }
@@ -9448,16 +9499,10 @@ class _SessionController {
         timeline: timeline,
       ),
     );
-    if (v2Turn.bufferedFastIdleOutcome case final fastOutcome?) {
-      if (identical(_pendingV2Turn, v2Turn)) {
-        _pendingV2Turn = null;
-      }
-      v2Turn.settle(fastOutcome);
-    }
     unawaited(
       _finishAdoptedV2Turn(
         queued,
-        v2Turn,
+        adopted,
         promptAttachment: promptAttachment,
         drainDone: drainDone,
       ),
@@ -9476,6 +9521,17 @@ class _SessionController {
         Error.throwWithStackTrace(turnError, StackTrace.current);
       }
       final result = outcome.result!;
+      await _refreshDetachedSetupIfPending(promptAttachment);
+      if (_disposed ||
+          !identical(attachment, promptAttachment) ||
+          !_holdsAttachment ||
+          !_state.attached ||
+          _state.status == AcpConnectionStatus.detached) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.complete(result);
+        }
+        return;
+      }
       final endedTimeline = _endPromptTurn();
       _update(
         (s) => s.copyWith(
@@ -9516,6 +9572,17 @@ class _SessionController {
       }
       if (error is AcpRequestCancelledException) {
         const result = AcpPromptResult(stopReason: AcpStopReason.cancelled);
+        await _refreshDetachedSetupIfPending(promptAttachment);
+        if (_disposed ||
+            !identical(attachment, promptAttachment) ||
+            !_holdsAttachment ||
+            !_state.attached ||
+            _state.status == AcpConnectionStatus.detached) {
+          if (!queued.completer.isCompleted) {
+            queued.completer.complete(result);
+          }
+          return;
+        }
         final endedTimeline = _endPromptTurn();
         _update(
           (s) => s.copyWith(
@@ -9796,6 +9863,14 @@ class _SessionController {
                 if (reconciledTimeline != null && !_disposed) {
                   _update((s) => s.copyWith(timeline: reconciledTimeline));
                 }
+              }
+            },
+            onErrorReceived: (error) {
+              if (v2Turn != null) {
+                if (identical(_pendingV2Turn, v2Turn)) {
+                  _pendingV2Turn = null;
+                }
+                v2Turn.settle(_V2TurnOutcome.error(error));
               }
             },
           );
@@ -10584,6 +10659,7 @@ class _SessionController {
   void _startDetachedTurnMonitor({bool refreshSetup = true}) {
     _stopDetachedTurnMonitor();
     _detachedTurnInFlight = true;
+    _detachedTurnObservedIdle = false;
     _detachedTurnRefreshesSetup = refreshSetup;
     final generation = _detachedTurnMonitorGeneration;
     _scheduleDetachedTurnStatusPoll(generation);
@@ -10657,11 +10733,44 @@ class _SessionController {
     }
   }
 
-  void _stopDetachedTurnMonitor() {
+  void _stopDetachedTurnMonitor({bool keepPendingSetupRefresh = false}) {
     _detachedTurnInFlight = false;
+    _detachedTurnObservedIdle = false;
+    if (!keepPendingSetupRefresh) {
+      _detachedTurnRefreshesSetup = false;
+    }
     _detachedTurnMonitorGeneration++;
     _detachedTurnStatusTimer?.cancel();
     _detachedTurnStatusTimer = null;
+  }
+
+  Future<void> _refreshDetachedSetupIfPending(
+    _BridgeAttachment promptAttachment,
+  ) async {
+    if (!_detachedTurnRefreshesSetup ||
+        _disposed ||
+        _pendingV2SteerTurn != null ||
+        _state.steeringMessageId != null ||
+        !identical(attachment, promptAttachment) ||
+        !_holdsAttachment ||
+        !_state.attached ||
+        _state.status != AcpConnectionStatus.ready) {
+      return;
+    }
+    _detachedTurnRefreshesSetup = false;
+    final init = promptAttachment.initialization;
+    if (init == null) return;
+    try {
+      await _establishSession(_key.acpSessionId, init);
+    } on Object catch (error) {
+      // The remote turn is already complete and the session is usable.
+      // Missing setup controls are preferable to disrupting or failing it.
+      _diagnostics.debug(
+        'acp.session',
+        'detached_setup_refresh_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
   }
 
   AcpConnectionStatus _connectedStatusFor(AcpSessionState state) =>

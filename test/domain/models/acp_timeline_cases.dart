@@ -2531,6 +2531,138 @@ void registerDomainModelsAcpTimelineTests() {
           [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
         );
       });
+
+      test('releases echo reconciliation payloads once authoritative while preserving deduplication and edits', () {
+        final builder = AcpTimelineBuilder();
+        final largePrompt = 'x' * 4096;
+        final localId = builder.appendLocalUserPrompt([
+          AcpTextContent(largePrompt),
+        ]);
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': largePrompt},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': '$largePrompt (edited pre-ack)'},
+              ],
+            }),
+          );
+        expect(builder.debugRetainedEchoCacheBytes, greaterThan(4096));
+
+        builder.correlatePromptRemoteMessageId(localId, 'srv-1');
+        expect(builder.debugRetainedEchoCacheBytes, 0);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), localId);
+
+        // Post-ACK edits still target the correlated local entry without
+        // retaining reconciliation payloads.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-1',
+            'content': [
+              {'type': 'text', 'text': 'post-ack edit'},
+            ],
+          }),
+        );
+        expect(builder.debugRetainedEchoCacheBytes, 0);
+        final messages = builder
+            .snapshot()
+            .entries
+            .whereType<AcpMessageEntry>()
+            .toList();
+        expect(messages, hasLength(1));
+        expect(messages.single.messageId, localId);
+        expect(
+          messages.single.content
+              .whereType<AcpTextContent>()
+              .map((b) => b.text)
+              .join(),
+          'post-ack edit',
+        );
+      });
+
+      test('bounds speculative and displaced echo reconciliation cache bytes to maxTotalBytes', () {
+        const limits = AcpTimelineLimits(
+          maxEntryBytes: 256,
+          maxTotalBytes: 2048,
+        );
+        final builder = AcpTimelineBuilder(limits: limits);
+        final ids = <String>[];
+        for (var i = 0; i < 8; i++) {
+          final text = 'prompt-$i-${'a' * 600}';
+          final localId = builder.appendLocalUserPrompt([AcpTextContent(text)]);
+          ids.add(localId);
+          builder
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'user_message',
+                'messageId': 'srv-$i',
+                'content': [
+                  {'type': 'text', 'text': text},
+                ],
+              }),
+            )
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'user_message',
+                'messageId': 'srv-$i',
+                'content': [
+                  {'type': 'text', 'text': 'edited-$i-${'b' * 600}'},
+                ],
+              }),
+            );
+          expect(
+            builder.debugRetainedEchoCacheBytes,
+            lessThanOrEqualTo(limits.maxTotalBytes),
+          );
+        }
+        // ID deduplication mappings survive even after older reconciliation
+        // payloads are shed to stay within the budget.
+        for (var i = 0; i < ids.length; i++) {
+          expect(builder.localUserMessageIdForEchoedRemoteId('srv-$i'), ids[i]);
+        }
+
+        // Displacing a large speculative echo into `_displacedEchoes` also
+        // stays bounded by `maxTotalBytes`.
+        final displacedBuilder = AcpTimelineBuilder(limits: limits);
+        final first = displacedBuilder.appendLocalUserPrompt([
+          AcpTextContent('d' * 600),
+        ]);
+        displacedBuilder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-wrong',
+              'content': [
+                {'type': 'text', 'text': 'd' * 600},
+              ],
+            }),
+          )
+          ..correlatePromptRemoteMessageId(first, 'srv-real')
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-wrong',
+              'content': [
+                {'type': 'text', 'text': 'e' * 3000},
+              ],
+            }),
+          );
+        expect(
+          displacedBuilder.debugRetainedEchoCacheBytes,
+          lessThanOrEqualTo(limits.maxTotalBytes),
+        );
+      });
     });
   });
 }

@@ -815,9 +815,10 @@ final class AcpClient {
   /// request, or failed partway through writing it; a failure before it
   /// means the agent never saw the prompt.
   ///
-  /// [onResponseReceived], when provided, runs synchronously when the
-  /// JSON-RPC response frame is decoded, in wire order relative to subsequent
-  /// `session/update` notifications in the same transport read.
+  /// [onResponseReceived] and [onErrorReceived], when provided, run
+  /// synchronously when the JSON-RPC response frame is decoded, in wire order
+  /// relative to subsequent `session/update` notifications and responses in the
+  /// same transport read.
   ///
   /// In ACP v2, returns an immediate asynchronous insertion acknowledgement
   /// (`isAsyncAck == true`, optional `messageId`), while turn completion
@@ -830,6 +831,7 @@ final class AcpClient {
     Duration? timeout,
     void Function()? onSent,
     void Function(AcpPromptResult result)? onResponseReceived,
+    void Function(Object error)? onErrorReceived,
   }) async {
     final result = await connection.request(
       'session/prompt',
@@ -846,16 +848,23 @@ final class AcpClient {
       // so the generic short control-request deadline is a false timeout here.
       noTimeout: timeout == null,
       onWriteStarted: onSent,
-      onResult: onResponseReceived == null
+      onResult: onResponseReceived == null && onErrorReceived == null
           ? null
           : (rawResult) {
               final object = AcpJson.object(rawResult);
               if (object != null) {
-                onResponseReceived(
+                onResponseReceived?.call(
                   AcpPromptResult.fromJson(object, isV2: isV2),
+                );
+              } else {
+                onErrorReceived?.call(
+                  const AcpProtocolException(
+                    'ACP response result must be an object',
+                  ),
                 );
               }
             },
+      onError: onErrorReceived,
     );
     return AcpPromptResult.fromJson(_requireObject(result), isV2: isV2);
   }

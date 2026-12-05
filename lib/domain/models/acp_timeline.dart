@@ -1419,15 +1419,59 @@ final class AcpPendingPromptEcho {
 final class _EchoedRemoteUserMessage {
   _EchoedRemoteUserMessage({
     required this.localMessageId,
-    required this.originalLocalContent,
+    List<AcpContentBlock>? originalLocalContent,
     this.authoritative = false,
-    this.editedContent,
-  });
+    List<AcpContentBlock>? editedContent,
+  }) : _originalLocalContent = authoritative || originalLocalContent == null
+           ? null
+           : List<AcpContentBlock>.unmodifiable(originalLocalContent),
+       _editedContent = authoritative || editedContent == null
+           ? null
+           : List<AcpContentBlock>.unmodifiable(editedContent) {
+    _retainedBytes =
+        _approximateBlocksBytes(_originalLocalContent) +
+        _approximateBlocksBytes(_editedContent);
+  }
 
   String localMessageId;
-  final List<AcpContentBlock> originalLocalContent;
   bool authoritative;
-  List<AcpContentBlock>? editedContent;
+  List<AcpContentBlock>? _originalLocalContent;
+  List<AcpContentBlock>? _editedContent;
+  int _retainedBytes = 0;
+
+  List<AcpContentBlock>? get originalLocalContent => _originalLocalContent;
+  List<AcpContentBlock>? get editedContent => _editedContent;
+  int get retainedBytes => _retainedBytes;
+
+  void setEditedContent(List<AcpContentBlock>? blocks) {
+    if (authoritative || blocks == null) {
+      _editedContent = null;
+    } else {
+      _editedContent = List<AcpContentBlock>.unmodifiable(blocks);
+    }
+    _retainedBytes =
+        _approximateBlocksBytes(_originalLocalContent) +
+        _approximateBlocksBytes(_editedContent);
+  }
+
+  void markAuthoritative() {
+    authoritative = true;
+    releasePayloads();
+  }
+
+  void releasePayloads() {
+    _originalLocalContent = null;
+    _editedContent = null;
+    _retainedBytes = 0;
+  }
+
+  static int _approximateBlocksBytes(List<AcpContentBlock>? blocks) {
+    if (blocks == null) return 0;
+    return blocks.fold<int>(
+      0,
+      (total, block) => total + approximateContentBlockBytes(block),
+    );
+  }
 }
 
 final class _DisplacedRemoteUserEcho {
@@ -1435,6 +1479,8 @@ final class _DisplacedRemoteUserEcho {
 
   final _EchoedRemoteUserMessage binding;
   final _PromptEcho? partialEcho;
+
+  int get retainedBytes => binding.retainedBytes + (partialEcho?.bytes ?? 0);
 }
 
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
@@ -1624,6 +1670,11 @@ class AcpTimelineBuilder {
   String? localUserMessageIdForEchoedRemoteId(String remoteMessageId) =>
       _echoedRemoteUserMessages[remoteMessageId]?.localMessageId;
 
+  /// Approximate bytes currently retained by speculative and displaced user
+  /// echo reconciliation caches (authoritative bindings release payloads).
+  @visibleForTesting
+  int get debugRetainedEchoCacheBytes => _retainedEchoCacheBytes();
+
   /// Associates a local prompt with its acknowledged [remoteMessageId] so
   /// pending echoes disambiguate immediately and any speculative prior
   /// bindings (including pre-acknowledgement edits) are reconciled.
@@ -1667,7 +1718,7 @@ class AcpTimelineBuilder {
     if (displacedMatch == null &&
         bindingForR != null &&
         bindingForR.localMessageId == localMessageId) {
-      bindingForR.authoritative = true;
+      bindingForR.markAuthoritative();
     }
 
     if (claimingR || displacedRemoteId != null) {
@@ -1718,28 +1769,34 @@ class AcpTimelineBuilder {
           authoritative: true,
         );
       } else if (displacedRemoteId != null && bindingForL != null) {
-        if (bindingForL.editedContent != null) {
-          timelineChanged |= _setLocalUserEntryContent(
-            localMessageId,
-            bindingForL.originalLocalContent,
-          );
-        }
-        if (_hasLocalUserPrompt(localMessageId)) {
-          _promptEchoes[localMessageId] =
-              _PromptEcho(bindingForL.originalLocalContent)
-                ..remoteId = remoteMessageId
-                ..remoteIdAuthoritative = true;
+        final displacedOriginal = bindingForL.originalLocalContent;
+        if (displacedOriginal != null) {
+          if (bindingForL.editedContent != null) {
+            timelineChanged |= _setLocalUserEntryContent(
+              localMessageId,
+              displacedOriginal,
+            );
+          }
+          if (_hasLocalUserPrompt(localMessageId)) {
+            _promptEchoes[localMessageId] = _PromptEcho(displacedOriginal)
+              ..remoteId = remoteMessageId
+              ..remoteIdAuthoritative = true;
+          }
         }
       }
 
       if (stolenFromLocalId != null && bindingForR != null) {
+        final stolenOriginal = bindingForR.originalLocalContent;
+        final displacedOriginal = bindingForL?.originalLocalContent;
         if (displacedRemoteId != null &&
             bindingForL != null &&
+            displacedOriginal != null &&
+            stolenOriginal != null &&
             _canLocalAdoptRemote(
               stolenFromLocalId,
               displacedRemoteId,
-              bindingForL.originalLocalContent,
-              expectedContent: bindingForR.originalLocalContent,
+              displacedOriginal,
+              expectedContent: stolenOriginal,
             )) {
           timelineChanged |= _attachEchoToLocal(
             localMessageId: stolenFromLocalId,
@@ -1754,10 +1811,10 @@ class AcpTimelineBuilder {
           bindingForL = null;
           displacedPartial = null;
         } else {
-          if (bindingForR.editedContent != null) {
+          if (bindingForR.editedContent != null && stolenOriginal != null) {
             timelineChanged |= _setLocalUserEntryContent(
               stolenFromLocalId,
-              bindingForR.originalLocalContent,
+              stolenOriginal,
             );
           }
           if (_pendingLocalUserMessageId == stolenFromLocalId &&
@@ -1765,55 +1822,60 @@ class AcpTimelineBuilder {
             _suppressingUserEcho = false;
             _suppressedUserEchoMessageId = null;
           }
-          if (_hasLocalUserPrompt(stolenFromLocalId)) {
+          if (_hasLocalUserPrompt(stolenFromLocalId) &&
+              stolenOriginal != null) {
             final stolenAuthId =
                 _authoritativeRemoteIdsByLocal[stolenFromLocalId];
             if (localUnusedPending != null &&
                 _contentBlocksEqual(
                   localUnusedPending.blocks,
-                  bindingForR.originalLocalContent,
+                  stolenOriginal,
                 ) &&
                 (stolenAuthId == null ||
                     localUnusedPending.remoteId == stolenAuthId)) {
               _promptEchoes[stolenFromLocalId] = localUnusedPending;
             } else {
-              _promptEchoes[stolenFromLocalId] =
-                  _PromptEcho(bindingForR.originalLocalContent)
-                    ..remoteId = stolenAuthId
-                    ..remoteIdAuthoritative = stolenAuthId != null;
+              _promptEchoes[stolenFromLocalId] = _PromptEcho(stolenOriginal)
+                ..remoteId = stolenAuthId
+                ..remoteIdAuthoritative = stolenAuthId != null;
             }
           }
         }
       }
 
       if (displacedRemoteId != null && bindingForL != null) {
-        final recipient = _findPendingEchoRecipient(
-          displacedRemoteId,
-          bindingForL.originalLocalContent,
-          excludingLocalId: localMessageId,
-        );
-        if (recipient != null) {
-          _promptEchoes.remove(recipient);
-          _ambiguousEchoes.remove(recipient);
-          if (_ambiguousEchoes.length == 1 &&
-              _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
-            _commitEcho(_ambiguousEchoes.entries.single);
-            timelineChanged = true;
-          }
-          timelineChanged |= _attachEchoToLocal(
-            localMessageId: recipient,
-            remoteMessageId: displacedRemoteId,
-            binding: bindingForL,
-            partialEcho: displacedPartial,
-            authoritative:
-                _authoritativeRemoteIdsByLocal[recipient] == displacedRemoteId,
-          );
-        } else {
-          _rememberDisplacedEcho(
+        final displacedOriginal =
+            bindingForL.originalLocalContent ?? displacedPartial?.blocks;
+        if (displacedOriginal != null) {
+          final recipient = _findPendingEchoRecipient(
             displacedRemoteId,
-            bindingForL,
-            displacedPartial,
+            displacedOriginal,
+            excludingLocalId: localMessageId,
           );
+          if (recipient != null) {
+            _promptEchoes.remove(recipient);
+            _ambiguousEchoes.remove(recipient);
+            if (_ambiguousEchoes.length == 1 &&
+                _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
+              _commitEcho(_ambiguousEchoes.entries.single);
+              timelineChanged = true;
+            }
+            timelineChanged |= _attachEchoToLocal(
+              localMessageId: recipient,
+              remoteMessageId: displacedRemoteId,
+              binding: bindingForL,
+              partialEcho: displacedPartial,
+              authoritative:
+                  _authoritativeRemoteIdsByLocal[recipient] ==
+                  displacedRemoteId,
+            );
+          } else {
+            _rememberDisplacedEcho(
+              displacedRemoteId,
+              bindingForL,
+              displacedPartial,
+            );
+          }
         }
       }
     }
@@ -1956,8 +2018,10 @@ class AcpTimelineBuilder {
     var changed = _promoteQueuedPromptIfPresent(localMessageId);
     final desiredContent = partialEcho == null
         ? (binding.editedContent ?? binding.originalLocalContent)
-        : binding.originalLocalContent;
-    changed |= _setLocalUserEntryContent(localMessageId, desiredContent);
+        : (binding.originalLocalContent ?? partialEcho.blocks);
+    if (desiredContent != null) {
+      changed |= _setLocalUserEntryContent(localMessageId, desiredContent);
+    }
     if (partialEcho != null) {
       partialEcho
         ..remoteId = remoteMessageId
@@ -2002,6 +2066,7 @@ class AcpTimelineBuilder {
     _PromptEcho? partialEcho,
   ) {
     _displacedEchoes.remove(remoteMessageId);
+    if (binding.originalLocalContent == null && partialEcho == null) return;
     while (_displacedEchoes.length >= _kMaxDisplacedEchoes) {
       _displacedEchoes.remove(_displacedEchoes.keys.first);
     }
@@ -2013,12 +2078,13 @@ class AcpTimelineBuilder {
       ),
       partialEcho: partialEcho,
     );
+    _enforceEchoCacheBudget();
   }
 
   void _rememberEchoedRemoteUserMessage(
     String remoteMessageId,
     String localMessageId, {
-    required List<AcpContentBlock> originalLocalContent,
+    List<AcpContentBlock>? originalLocalContent,
     bool authoritative = false,
     List<AcpContentBlock>? editedContent,
   }) {
@@ -2031,14 +2097,41 @@ class AcpTimelineBuilder {
     }
     _echoedRemoteUserMessages[remoteMessageId] = _EchoedRemoteUserMessage(
       localMessageId: localMessageId,
-      originalLocalContent: List<AcpContentBlock>.unmodifiable(
-        originalLocalContent,
-      ),
+      originalLocalContent: originalLocalContent,
       authoritative: authoritative,
-      editedContent: editedContent == null
-          ? null
-          : List<AcpContentBlock>.unmodifiable(editedContent),
+      editedContent: editedContent,
     );
+    if (!authoritative) {
+      _enforceEchoCacheBudget();
+    }
+  }
+
+  int _retainedEchoCacheBytes() {
+    var total = 0;
+    for (final binding in _echoedRemoteUserMessages.values) {
+      total += binding.retainedBytes;
+    }
+    for (final displaced in _displacedEchoes.values) {
+      total += displaced.retainedBytes;
+    }
+    return total;
+  }
+
+  void _enforceEchoCacheBudget() {
+    var total = _retainedEchoCacheBytes();
+    if (total <= _limits.maxTotalBytes) return;
+    while (_displacedEchoes.isNotEmpty && total > _limits.maxTotalBytes) {
+      final oldestKey = _displacedEchoes.keys.first;
+      total -= _displacedEchoes.remove(oldestKey)!.retainedBytes;
+    }
+    if (total <= _limits.maxTotalBytes) return;
+    for (final binding in _echoedRemoteUserMessages.values) {
+      if (total <= _limits.maxTotalBytes) break;
+      final bytes = binding.retainedBytes;
+      if (bytes == 0) continue;
+      binding.releasePayloads();
+      total -= bytes;
+    }
   }
 
   void _forgetEchoedRemoteUserMessageIds(String localMessageId) {
@@ -2769,13 +2862,15 @@ class AcpTimelineBuilder {
         _displacedEchoes.containsKey(update.messageId)) {
       if (update.hasContent) {
         final displaced = _displacedEchoes[update.messageId]!;
-        displaced.binding.editedContent =
-            _contentBlocksEqual(
-              update.content,
-              displaced.binding.originalLocalContent,
-            )
-            ? null
-            : List<AcpContentBlock>.unmodifiable(update.content);
+        final original = displaced.binding.originalLocalContent;
+        if (original != null) {
+          displaced.binding.setEditedContent(
+            _contentBlocksEqual(update.content, original)
+                ? null
+                : update.content,
+          );
+          _enforceEchoCacheBudget();
+        }
       }
       return;
     }
@@ -2813,14 +2908,18 @@ class AcpTimelineBuilder {
             content: update.content,
           ),
         );
-        if (correlatedBinding != null) {
-          correlatedBinding.editedContent =
-              _contentBlocksEqual(
-                update.content,
-                correlatedBinding.originalLocalContent,
-              )
-              ? null
-              : List<AcpContentBlock>.unmodifiable(update.content);
+        if (correlatedBinding != null &&
+            !correlatedBinding.authoritative &&
+            correlatedBinding.originalLocalContent != null) {
+          correlatedBinding.setEditedContent(
+            _contentBlocksEqual(
+                  update.content,
+                  correlatedBinding.originalLocalContent!,
+                )
+                ? null
+                : update.content,
+          );
+          _enforceEchoCacheBudget();
         }
         if (correlatedMessageId != null &&
             _promptEchoes[correlatedMessageId]?.remoteId == update.messageId) {
