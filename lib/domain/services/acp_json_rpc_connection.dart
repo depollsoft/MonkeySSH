@@ -673,8 +673,19 @@ final class AcpJsonRpcConnection {
       return;
     }
     final result = message['result'];
-    pending.onResult?.call(result);
-    pending.completer.complete(result);
+    if (pending.onResult case final onResult?) {
+      try {
+        onResult(result);
+      } on Object catch (error, stackTrace) {
+        if (!pending.completer.isCompleted) {
+          pending.completer.completeError(error, stackTrace);
+        }
+        return;
+      }
+    }
+    if (!pending.completer.isCompleted) {
+      pending.completer.complete(result);
+    }
   }
 
   bool _removePending(_PendingResponse pending) {

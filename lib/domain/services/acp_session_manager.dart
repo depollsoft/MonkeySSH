@@ -8284,10 +8284,13 @@ class _SessionController {
     }
     _remoteToLocalUserMessageIds[correlationKey] = localMessageId;
     if (sessionId == _key.acpSessionId) {
-      _timelineBuilder.correlatePromptRemoteMessageId(
+      final reconciled = _timelineBuilder.correlatePromptRemoteMessageId(
         localMessageId,
         remoteMessageId,
       );
+      if (reconciled != null && !_disposed) {
+        _update((s) => s.copyWith(timeline: reconciled));
+      }
     }
   }
 
@@ -9172,19 +9175,27 @@ class _SessionController {
         queued.content,
       ))
         () {
-          final preExistingRemoteId =
-              (pending.remoteMessageId != null &&
-                  pending.remoteMessageId!.isNotEmpty &&
-                  pending.remoteMessageId != pending.localMessageId)
+          final authoritativeRemoteId = _remoteIdForLocalUserPrompt(
+            pending.localMessageId,
+          );
+          final hasPendingRemoteId =
+              pending.remoteMessageId != null &&
+              pending.remoteMessageId!.isNotEmpty &&
+              pending.remoteMessageId != pending.localMessageId;
+          final preExistingRemoteId = hasPendingRemoteId
               ? pending.remoteMessageId
-              : _remoteIdForLocalUserPrompt(pending.localMessageId);
+              : authoritativeRemoteId;
+          final isAuthoritative = hasPendingRemoteId
+              ? (pending.remoteMessageIdAuthoritative ||
+                    authoritativeRemoteId == pending.remoteMessageId)
+              : authoritativeRemoteId != null;
           return _V2SteerChunkEcho(
             queued.content,
             localMessageId: pending.localMessageId,
             index: pending.index,
             textOffset: pending.textOffset,
             remoteId: preExistingRemoteId,
-            remoteIdAuthoritative: preExistingRemoteId != null,
+            remoteIdAuthoritative: isAuthoritative,
             fromAmbiguousOther: pending.fromAmbiguousOther,
           );
         }(),
@@ -9223,24 +9234,27 @@ class _SessionController {
           steerTurn.sent = true;
         },
         onResponseReceived: (result) {
+          AcpTimeline? reconciledTimeline;
           if (sessionId == _key.acpSessionId) {
             if (result.messageId case final remoteId?
                 when remoteId.isNotEmpty) {
-              _timelineBuilder.correlatePromptRemoteMessageId(
-                messageId,
-                remoteId,
-              );
+              reconciledTimeline = _timelineBuilder
+                  .correlatePromptRemoteMessageId(messageId, remoteId);
               steerTurn.bindSteerRemoteMessageId(remoteId);
             }
           }
-          if (!result.isAsyncAck || steerTurn.consumedByPriorTurn) return;
-          if (_isPriorTurnActiveForSteer(steerTurn)) {
-            steerTurn.markConsumedBySteerAck();
-          } else {
-            steerTurn.inserted = true;
-            if (steerTurn.bufferedFastIdleOutcome case final fastOutcome?) {
-              steerTurn.settle(fastOutcome);
+          if (result.isAsyncAck && !steerTurn.consumedByPriorTurn) {
+            if (_isPriorTurnActiveForSteer(steerTurn)) {
+              steerTurn.markConsumedBySteerAck();
+            } else {
+              steerTurn.inserted = true;
+              if (steerTurn.bufferedFastIdleOutcome case final fastOutcome?) {
+                steerTurn.settle(fastOutcome);
+              }
             }
+          }
+          if (reconciledTimeline != null && !_disposed) {
+            _update((s) => s.copyWith(timeline: reconciledTimeline));
           }
         },
       );
@@ -9766,10 +9780,11 @@ class _SessionController {
               }
               if (result.messageId case final remoteId?
                   when remoteId.isNotEmpty) {
-                _timelineBuilder.correlatePromptRemoteMessageId(
-                  queued.localMessageId,
-                  remoteId,
-                );
+                final reconciledTimeline = _timelineBuilder
+                    .correlatePromptRemoteMessageId(
+                      queued.localMessageId,
+                      remoteId,
+                    );
                 final pendingSteer = _pendingV2SteerTurn;
                 if (pendingSteer != null &&
                     queued.localMessageId != pendingSteer.steerLocalMessageId) {
@@ -9777,6 +9792,9 @@ class _SessionController {
                     queued.localMessageId,
                     remoteId,
                   );
+                }
+                if (reconciledTimeline != null && !_disposed) {
+                  _update((s) => s.copyWith(timeline: reconciledTimeline));
                 }
               }
             },

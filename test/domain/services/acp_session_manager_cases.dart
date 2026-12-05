@@ -5222,6 +5222,103 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect((await third).stopReason, AcpStopReason.endTurn);
       });
 
+      test('ACP v2 identical steer repairs reversed pre-ACK full echoes and edits in timeline on ACK', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('same text')]);
+        String? steerId;
+        final steered = local.prompt(key, const [
+          AcpTextContent('same text'),
+        ], onQueued: (id) => steerId = id);
+        await _pump();
+
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+        expect(server.heldPromptCount, 2);
+
+        // Steer echo (srv-2) and its pre-ACK edit arrive first, followed by
+        // original echo (srv-1), all before either prompt ACK.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'same text'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'steered (edited)'},
+            ],
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-1',
+            'content': [
+              {'type': 'text', 'text': 'same text'},
+            ],
+          });
+        await _pump();
+
+        // Turn 1 ACK (srv-1) repairs the timeline immediately even before
+        // Turn 1 goes idle.
+        server.ackNextV2Prompt(messageId: 'srv-1');
+        await _pump();
+
+        List<(AcpMessageRole, String)> userMessages() => local.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.content
+                    .whereType<AcpTextContent>()
+                    .map((b) => b.text)
+                    .join(),
+              ),
+            )
+            .toList();
+
+        expect(userMessages(), [
+          (AcpMessageRole.user, 'same text'),
+          (AcpMessageRole.user, 'steered (edited)'),
+        ]);
+
+        // Steer ACK (srv-2) and post-ACK edit on srv-1 target the original
+        // prompt, not the steered one.
+        server
+          ..ackNextV2Prompt(messageId: 'srv-2')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-1',
+            'content': [
+              {'type': 'text', 'text': 'original (edited)'},
+            ],
+          })
+          ..pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        expect((await first).stopReason, AcpStopReason.endTurn);
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+
+        expect(userMessages(), [
+          (AcpMessageRole.user, 'original (edited)'),
+          (AcpMessageRole.user, 'steered (edited)'),
+        ]);
+      });
+
       test('ACP v2 identical steer ignores subagent tool updates so original echo is not mistaken for steer', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
         final local = buildManagerWith(

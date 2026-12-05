@@ -2274,6 +2274,263 @@ void registerDomainModelsAcpTimelineTests() {
           ],
         );
       });
+
+      test('reconciles reversed pre-ACK full echoes and edits when original ACKs first', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
+          // Steer's full echo (srv-2) arrives first and speculatively binds to
+          // original, then a pre-ACK edit on srv-2 overwrites original, then
+          // original's full echo (srv-1) arrives and speculatively binds to
+          // steered.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited pre-ack)'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          );
+
+        final repaired = builder.correlatePromptRemoteMessageId(
+          original,
+          'srv-1',
+        );
+        expect(repaired, isNotNull);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), original);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-2'), steered);
+        expect(
+          repaired!.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+
+        // Steer ACK confirms the already-repaired binding without changing
+        // visible entries; subsequent edits target the right prompts.
+        expect(
+          builder.correlatePromptRemoteMessageId(steered, 'srv-2'),
+          isNull,
+        );
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'original (edited post-ack)'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited post-ack)'},
+              ],
+            }),
+          );
+
+        expect(
+          builder
+              .snapshot()
+              .entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [
+            (original, 'original (edited post-ack)'),
+            (steered, 'steered (edited post-ack)'),
+          ],
+        );
+      });
+
+      test('reconciles reversed pre-ACK full echoes and edits when steer ACKs first', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited pre-ack)'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          );
+
+        final repaired = builder.correlatePromptRemoteMessageId(
+          steered,
+          'srv-2',
+        );
+        expect(repaired, isNotNull);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), original);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-2'), steered);
+        expect(
+          repaired!.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+      });
+
+      test('reconciles single reversed pre-ACK full echo and edit before original echoes', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited pre-ack)'},
+              ],
+            }),
+          );
+
+        // Original ACKs as srv-1 before srv-1 has echoed: original is restored,
+        // steered adopts srv-2 and its edit, and srv-1's later echo is
+        // suppressed cleanly instead of duplicating original.
+        final repaired = builder.correlatePromptRemoteMessageId(
+          original,
+          'srv-1',
+        );
+        expect(repaired, isNotNull);
+        expect(repaired!.queuedPrompts, isEmpty);
+        expect(
+          repaired.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-1',
+            'content': [
+              {'type': 'text', 'text': 'same prompt'},
+            ],
+          }),
+        );
+        expect(
+          builder
+              .snapshot()
+              .entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+      });
     });
   });
 }

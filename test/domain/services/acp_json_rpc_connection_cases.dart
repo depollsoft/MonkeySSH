@@ -613,6 +613,58 @@ void registerDomainServicesAcpJsonRpcConnectionTests() {
         },
       );
 
+      test('completes the request with callback error when onResult throws and keeps processing later frames', () async {
+        final transport = _MemoryTransport();
+        final connection = AcpJsonRpcConnection(transport: transport);
+        addTearDown(connection.close);
+        final failing = connection.request(
+          'first',
+          id: 1,
+          noTimeout: true,
+          onResult: (_) => throw StateError('callback failed'),
+        );
+        final succeeding = connection.request('second', id: 2, noTimeout: true);
+        final notificationFuture = connection.notifications.first;
+        final failureExpectation = expectLater(
+          failing,
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              'callback failed',
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        // Deliver the throwing response, a notification, and the second
+        // response in a single transport read chunk.
+        transport.add(
+          utf8.encode(
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 1,
+              'result': {'ok': true},
+            })}\n'
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'method': 'session/update',
+              'params': {'sessionId': 's-1'},
+            })}\n'
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 2,
+              'result': {'second': true},
+            })}\n',
+          ),
+        );
+
+        await failureExpectation;
+        expect((await notificationFuture).method, 'session/update');
+        expect(await succeeding, {'second': true});
+        expect(connection.isClosed, isFalse);
+      });
+
       test(
         'rejects an error response without an integer code as protocol data',
         () async {
