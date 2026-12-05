@@ -418,6 +418,7 @@ final class AcpSessionState {
     List<AcpBackgroundWorkRef> v2BackgroundWork =
         const <AcpBackgroundWorkRef>[],
     this.lastStopReason,
+    this.activeTurnToken = 0,
     this.steeringMessageId,
     this.editingQueuedMessageId,
     this.promptStatus = AcpPromptStatus.idle,
@@ -563,6 +564,9 @@ final class AcpSessionState {
 
   /// Current prompt turn status.
   final AcpPromptStatus promptStatus;
+
+  /// Monotonic token identifying the active prompt turn on this session.
+  final int activeTurnToken;
 
   /// Local prompt awaiting a steering acknowledgement, if any.
   final String? steeringMessageId;
@@ -720,6 +724,7 @@ final class AcpSessionState {
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
+    int? activeTurnToken,
     String? steeringMessageId,
     bool clearSteeringMessageId = false,
     String? editingQueuedMessageId,
@@ -775,6 +780,7 @@ final class AcpSessionState {
         ? null
         : (lastStopReason ?? this.lastStopReason),
     promptStatus: promptStatus ?? this.promptStatus,
+    activeTurnToken: activeTurnToken ?? this.activeTurnToken,
     steeringMessageId: clearSteeringMessageId
         ? null
         : steeringMessageId ?? this.steeringMessageId,
@@ -829,6 +835,7 @@ final class AcpSessionState {
           lastTurnUsage == other.lastTurnUsage &&
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
+          activeTurnToken == other.activeTurnToken &&
           steeringMessageId == other.steeringMessageId &&
           editingQueuedMessageId == other.editingQueuedMessageId &&
           transportState == other.transportState &&
@@ -888,6 +895,7 @@ final class AcpSessionState {
     permissionPolicy,
     Object.hash(
       promptStatus,
+      activeTurnToken,
       steeringMessageId,
       editingQueuedMessageId,
       lastTurnUsage,

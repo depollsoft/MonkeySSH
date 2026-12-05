@@ -2520,6 +2520,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                                     controls: _buildQuickConfigControls(
                                       session,
                                     ),
+                                    onSteerQueuedPrompt:
+                                        (key, id, {expectedTurnToken}) =>
+                                            unawaited(
+                                              _steerQueuedPrompt(
+                                                key,
+                                                id,
+                                                expectedTurnToken:
+                                                    expectedTurnToken,
+                                              ),
+                                            ),
+                                    onSteerFallbackToQueue:
+                                        _notifySteerFallbackIfQueued,
                                     useBottomSafeArea: false,
                                   ),
                                 ),
@@ -2846,18 +2858,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               // layout; Steer is disabled instead.
               onSteerQueuedPrompt:
                   session.initialization?.supportsSteering ?? false
-                  ? (id) async {
-                      final outcome = await ref
-                          .read(acpSessionManagerProvider)
-                          .steerQueuedPrompt(session.key, id);
-                      if (outcome == AcpSteeringOutcome.declined &&
-                          mounted &&
-                          _key == session.key) {
-                        _showSnack(
-                          'This turn couldn’t take the message. It will send in queue order.',
-                        );
-                      }
-                    }
+                  ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
                   : null,
               canSteerQueuedPrompt: session.canSteerQueuedPrompt,
               steeringMessageId: session.steeringMessageId,
@@ -4513,6 +4514,39 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         _showSnack(error.message);
       case AcpSessionLaunchBlocked():
         break;
+    }
+  }
+
+  Future<void> _steerQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId, {
+    int? expectedTurnToken,
+  }) async {
+    final manager = ref.read(acpSessionManagerProvider);
+    final outcome = await manager.steerQueuedPrompt(
+      key,
+      localMessageId,
+      expectedTurnToken: expectedTurnToken,
+    );
+    if (outcome == AcpSteeringOutcome.declined || outcome == null) {
+      _notifySteerFallbackIfQueued(key, localMessageId);
+    }
+  }
+
+  void _notifySteerFallbackIfQueued(AcpSessionKey key, String localMessageId) {
+    if (!mounted || _key != key) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    final stillQueued =
+        manager.state
+            .byKeyValue(key.value)
+            ?.timeline
+            .queuedPrompts
+            .any((prompt) => prompt.messageId == localMessageId) ??
+        false;
+    if (stillQueued) {
+      _showSnack(
+        'This turn couldn’t take the message. It will send in queue order.',
+      );
     }
   }
 

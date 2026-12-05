@@ -976,6 +976,80 @@ void registerPresentationControllersAcpComposerControllerTests() {
       });
 
       test(
+        'pausing sending during attachment preparation aborts submission and '
+        'keeps the draft',
+        () async {
+          final manager = RecordingAcpSessionManager();
+          final uploadGate = Completer<void>();
+          final controller =
+              _controller(
+                  manager,
+                  uploaderBuilder: () => _GatedUploader(gate: uploadGate),
+                )
+                ..setText('keep for handoff')
+                ..addAttachment(
+                  AcpAttachmentCandidate.memory(
+                    name: 'shot.png',
+                    bytes: _png(),
+                    mimeType: 'image/png',
+                  ),
+                )
+                ..enableRemoteUploadFallback();
+          addTearDown(controller.dispose);
+
+          final firstSend = controller.send();
+          await Future<void>.delayed(Duration.zero);
+          expect(controller.activity, AcpComposerActivity.preparing);
+
+          // Pausing cancels preparation and clears upload errors while keeping
+          // the draft intact.
+          controller.sendingPaused = true;
+          uploadGate.complete();
+          expect(await firstSend, isFalse);
+          expect(manager.prompts, isEmpty);
+          expect(controller.text, 'keep for handoff');
+          expect(controller.attachments, hasLength(1));
+          expect(controller.error, isNull);
+
+          // Even when preparation finishes normally after sending was paused
+          // and resumed (for example, a failed handoff), the stale send must
+          // not submit to the old session.
+          controller.sendingPaused = false;
+          final streamStarted = Completer<void>();
+          final streamGate = Completer<void>();
+          final secondController =
+              _controller(manager, session: _session(embeddedContext: true))
+                ..setText('stale prepare')
+                ..addAttachment(
+                  AcpAttachmentCandidate.localFile(
+                    name: 'note.txt',
+                    mimeType: 'text/plain',
+                    sizeBytes: 5,
+                    openRead: () async* {
+                      streamStarted.complete();
+                      await streamGate.future;
+                      yield const <int>[104, 101, 108, 108, 111];
+                    },
+                  ),
+                );
+          addTearDown(secondController.dispose);
+
+          final secondSend = secondController.send();
+          await streamStarted.future;
+          secondController
+            ..sendingPaused = true
+            ..sendingPaused = false;
+          streamGate.complete();
+
+          expect(await secondSend, isFalse);
+          expect(manager.prompts, isEmpty);
+          expect(secondController.text, 'stale prepare');
+          expect(secondController.attachments, hasLength(1));
+          expect(secondController.error, isNull);
+        },
+      );
+
+      test(
         'a longer word or a removed client command still reaches the agent',
         () async {
           final manager = RecordingAcpSessionManager();
