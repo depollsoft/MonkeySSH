@@ -10,6 +10,7 @@ import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_surface.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
@@ -883,9 +884,10 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
         ? 'Attached context from ${contexts.length} MCP app(s)'
         : titles.join(', ');
 
-    final fillColor = Color.alphaBlend(
-      scheme.primary.withValues(alpha: isDark ? 0.11 : 0.06),
-      scheme.surfaceContainerHigh,
+    final fillColor = resolveAcpFloatingSurfaceColor(
+      scheme,
+      tint: scheme.primary,
+      tintOpacity: isDark ? 0.11 : 0.06,
     );
     final borderColor = Color.alphaBlend(
       scheme.primary.withValues(alpha: isDark ? 0.34 : 0.24),
@@ -909,14 +911,10 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
         ),
         child: Tooltip(
           message: tooltipText,
-          child: Material(
-            key: const ValueKey('acp-mcp-ui-model-context-bar'),
+          child: AcpFloatingSurface(
+            surfaceKey: const ValueKey('acp-mcp-ui-model-context-bar'),
             color: fillColor,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              side: BorderSide(color: borderColor),
-            ),
-            clipBehavior: Clip.antiAlias,
+            borderColor: borderColor,
             child: Padding(
               padding: const EdgeInsetsDirectional.only(
                 start: AcpCardMetrics.inset,

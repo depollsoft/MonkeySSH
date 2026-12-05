@@ -7,6 +7,7 @@ import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_content.dart';
 import '../../domain/models/acp_updates.dart';
 import '../controllers/acp_composer_controller.dart';
+import 'acp_floating_surface.dart';
 import 'scroll_edge_fade.dart';
 
 /// Most suggestions offered at once; the agent orders them most likely first.
@@ -188,49 +189,63 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
         }
       }
 
+      // The chips float over the transcript with the composer below them, so
+      // they take its fill and hairline, and its shadow on a light theme.
+      final scheme = Theme.of(context).colorScheme;
+      final chipBackground = resolveAcpFloatingSurfaceColor(scheme);
+      final chipBorder = resolveAcpFloatingBorderColor(scheme);
+      final chipElevation = scheme.brightness == Brightness.dark ? 0.0 : 1.0;
       return Padding(
         key: const ValueKey('acp-prompt-suggestions'),
-        padding: const EdgeInsets.only(top: 6),
+        // The gutter is outside the scroll view, which takes every drag that
+        // starts inside it: one beside the chips scrolls the transcript.
+        padding: EdgeInsets.only(left: gutter, right: gutter, top: 6),
         child: LayoutBuilder(
           builder: (context, constraints) {
             // One suggestion may use the whole row; several share it, and
             // the row scrolls when they do not fit.
-            final innerWidth = math.max<double>(
-              0,
-              constraints.maxWidth - gutter * 2,
-            );
+            final innerWidth = constraints.maxWidth;
             final maxChipWidth = offered.length == 1
                 ? innerWidth
                 : math.min<double>(320, innerWidth * .8);
-            return ScrollEdgeFade(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: EdgeInsets.symmetric(horizontal: gutter),
-                child: Row(
-                  children: [
-                    for (var i = 0; i < offered.length; i++) ...[
-                      if (i > 0) const SizedBox(width: FluttyTheme.spacingSm),
-                      ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: maxChipWidth),
-                        child: Semantics(
-                          button: true,
-                          label: 'Suggested prompt: ${offered[i].text}',
-                          excludeSemantics: true,
-                          // Excluding the chip's own semantics drops its tap
-                          // action, so expose the same selection here.
-                          onTap: () => select(offered[i]),
-                          child: ActionChip(
-                            label: Text(
-                              offered[i].text.replaceAll(RegExp(r'\s+'), ' '),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+            // Aligned, so the scroll view is as wide as its chips and the
+            // rest of the row stays open to the transcript too.
+            return Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: ScrollEdgeFade(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < offered.length; i++) ...[
+                        if (i > 0) const SizedBox(width: FluttyTheme.spacingSm),
+                        ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: maxChipWidth),
+                          child: Semantics(
+                            button: true,
+                            label: 'Suggested prompt: ${offered[i].text}',
+                            excludeSemantics: true,
+                            // Excluding the chip's own semantics drops its tap
+                            // action, so expose the same selection here.
+                            onTap: () => select(offered[i]),
+                            child: ActionChip(
+                              backgroundColor: chipBackground,
+                              surfaceTintColor: Colors.transparent,
+                              side: BorderSide(color: chipBorder),
+                              elevation: chipElevation,
+                              shadowColor: Colors.black,
+                              label: Text(
+                                offered[i].text.replaceAll(RegExp(r'\s+'), ' '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              onPressed: () => select(offered[i]),
                             ),
-                            onPressed: () => select(offered[i]),
                           ),
                         ),
-                      ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             );

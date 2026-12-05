@@ -51,6 +51,7 @@ import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
@@ -4983,6 +4984,808 @@ void main() {
     expect(manager.cancelledQueuedIds, [secondId]);
     expect(find.text('second queued'), findsNothing);
     expect(find.text('first queued updated'), findsOneWidget);
+  });
+
+  group('floating composer and expanders over transcript', () {
+    AcpSessionState longSessionWithActivity() =>
+        fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              for (var i = 0; i < 30; i++)
+                AcpMessageEntry(
+                  order: i,
+                  role: i.isEven ? AcpMessageRole.user : AcpMessageRole.agent,
+                  messageId: 'float-$i',
+                  content: [
+                    AcpTextContent('Floating transcript entry $i ' * 3),
+                  ],
+                ),
+            ],
+          ),
+        ).copyWith(
+          childStates: const {
+            'scout': (
+              status: 'running',
+              title: 'Background review',
+              description: 'Explore',
+              canCancel: true,
+              stopping: false,
+            ),
+          },
+        );
+
+    for (final embedded in [true, false]) {
+      final mode = embedded ? 'embedded native window' : 'standalone screen';
+
+      testWidgets(
+        '$mode scrolls transcript behind floating expander and composer while '
+        'clearing them at the bottom',
+        (tester) async {
+          const size = Size(390, 800);
+          const bottomSafeArea = 34.0;
+          tester.view
+            ..physicalSize = size
+            ..devicePixelRatio = 1;
+          final manager = FakeAcpSessionManager(
+            sessions: [longSessionWithActivity()],
+          );
+          addTearDown(() {
+            tester.view
+              ..resetPhysicalSize()
+              ..resetDevicePixelRatio();
+            manager.dispose();
+          });
+
+          await tester.pumpWidget(
+            _wrap(
+              manager,
+              embedded: embedded,
+              mediaPadding: const EdgeInsets.only(bottom: bottomSafeArea),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+
+          final scrollViewRect = tester.getRect(find.byType(CustomScrollView));
+          final activityRect = tester.getRect(
+            find.byType(AcpOngoingActivityBar),
+          );
+          final composerRect = tester.getRect(find.byType(AcpComposer));
+
+          // The scroll viewport runs all the way to the bottom behind the
+          // floating activity expander, composer, and safe area.
+          expect(scrollViewRect.bottom, closeTo(size.height, 0.5));
+          expect(scrollViewRect.bottom, greaterThan(activityRect.top));
+          expect(
+            scrollViewRect.bottom,
+            greaterThanOrEqualTo(composerRect.bottom),
+          );
+          if (!embedded) {
+            expect(
+              composerRect.bottom,
+              closeTo(size.height - bottomSafeArea, 0.5),
+            );
+          }
+
+          // At the bottom of the thread, the newest entry sits clear above the
+          // floating activity expander and composer.
+          final newest = find
+              .textContaining(
+                'Floating transcript entry 29',
+                findRichText: true,
+              )
+              .last;
+          expect(
+            tester.getRect(newest).bottom,
+            lessThanOrEqualTo(activityRect.top),
+          );
+
+          // Scrolling up moves newer entries down behind the floating controls
+          // and keeps Jump to latest clear above the activity expander.
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, 120),
+          );
+          await tester.pumpAndSettle();
+
+          expect(tester.getRect(newest).bottom, greaterThan(activityRect.top));
+          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
+          expect(jumpRect.bottom, lessThanOrEqualTo(activityRect.top));
+        },
+      );
+    }
+
+    testWidgets(
+      'expanding and collapsing the activity bar keeps the newest line anchored',
+      (tester) async {
+        final manager = FakeAcpSessionManager(
+          sessions: [longSessionWithActivity()],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager, embedded: true));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final scrollable = find.descendant(
+          of: find.byType(AcpMessageThread),
+          matching: find.byType(Scrollable),
+        );
+        final position = tester
+            .state<ScrollableState>(scrollable.first)
+            .position;
+        final panel = find.byType(AcpOngoingActivityBar);
+        final newest = find
+            .textContaining('Floating transcript entry 29', findRichText: true)
+            .last;
+
+        // While following tail, expanding keeps the newest entry clear above
+        // the expanded bar in the same frame.
+        final collapsedHeight = tester.getSize(panel).height;
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(tester.getSize(panel).height, greaterThan(collapsedHeight));
+        expect(
+          tester.getRect(newest).bottom,
+          lessThanOrEqualTo(tester.getRect(panel).top),
+        );
+
+        // Collapse again and scroll up off the tail.
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pumpAndSettle();
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, 140));
+        await tester.pumpAndSettle();
+        final fromEnd = position.maxScrollExtent - position.pixels;
+        expect(fromEnd, greaterThan(50));
+
+        // Expanding and collapsing while scrolled up preserves distance from
+        // the unobscured bottom edge.
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
+      },
+    );
+
+    testWidgets(
+      'transparent gutters pass scrolls to the transcript while the opaque '
+      'composer surface blocks taps from reaching hidden rows',
+      (tester) async {
+        const size = Size(1200, 800);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(size);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 25; i++) ...[
+                    AcpMessageEntry(
+                      order: i * 2,
+                      role: AcpMessageRole.user,
+                      messageId: 'hit-u-$i',
+                      content: [AcpTextContent('Question $i')],
+                    ),
+                    AcpToolCallEntry(
+                      toolCallId: 'tool-$i',
+                      order: i * 2 + 1,
+                      title: 'Tool action $i',
+                      status: AcpToolStatus.completed,
+                      content: [
+                        AcpToolContentBlock(
+                          content: AcpTextContent('Hidden tool output $i'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, size: size, embedded: true, preferredFontSize: 8),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final scrollable = find.descendant(
+          of: find.byType(AcpMessageThread),
+          matching: find.byType(Scrollable),
+        );
+        final position = tester
+            .state<ScrollableState>(scrollable.first)
+            .position;
+        final composerSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        // Wide layout has a generous transparent gutter to the left of the
+        // floating composer.
+        expect(composerSurface.left, greaterThan(40));
+
+        // Dragging vertically in the transparent gutter beside the composer
+        // scrolls the transcript behind it.
+        final beforeDrag = position.pixels;
+        expect(beforeDrag, greaterThan(100));
+        await tester.dragFrom(
+          Offset(composerSurface.left / 2, composerSurface.center.dy),
+          const Offset(0, 120),
+        );
+        await tester.pumpAndSettle();
+        expect(position.pixels, lessThan(beforeDrag - 20));
+
+        // Scroll so a collapsed tool card sits directly behind the composer
+        // surface, then tap empty space inside the composer surface and verify
+        // the hidden tool card does not expand.
+        final hiddenTool = find.text('Tool action 24').last;
+        final hiddenRect = tester.getRect(hiddenTool);
+        position.jumpTo(
+          (position.pixels + (hiddenRect.center.dy - composerSurface.center.dy))
+              .clamp(position.minScrollExtent, position.maxScrollExtent),
+        );
+        await tester.pump();
+        final alignedToolRect = tester.getRect(hiddenTool);
+        expect(alignedToolRect.center.dy, greaterThan(composerSurface.top));
+        expect(alignedToolRect.center.dy, lessThan(composerSurface.bottom));
+        expect(find.text('Hidden tool output 24'), findsNothing);
+        // Tap inside the composer's bottom-center toolbar dead space right over
+        // the hidden tool card (bottom of surface avoids focusing the TextField
+        // at the top while still overlapping the tool card).
+        await tester.tapAt(
+          Offset(composerSurface.center.dx, alignedToolRect.center.dy),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Hidden tool output 24'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'space beside the suggestion chips passes scrolls to the transcript',
+      (tester) async {
+        const size = Size(1200, 800);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(size);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 40; i++)
+                    AcpMessageEntry(
+                      order: i,
+                      role: i.isEven
+                          ? AcpMessageRole.user
+                          : AcpMessageRole.agent,
+                      messageId: 'chips-$i',
+                      content: [AcpTextContent('Transcript entry $i ' * 3)],
+                    ),
+                ],
+              ),
+            ).copyWith(
+              promptSuggestions: const [
+                AcpPromptSuggestion(prompt: [AcpTextContent('Open a PR')]),
+              ],
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, size: size, embedded: true, preferredFontSize: 8),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final position = tester
+            .state<ScrollableState>(
+              find
+                  .descendant(
+                    of: find.byType(AcpMessageThread),
+                    matching: find.byType(Scrollable),
+                  )
+                  .first,
+            )
+            .position;
+        final chip = tester.getRect(find.byType(ActionChip));
+        final composer = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        // A wide layout: a gutter before the chip, and the rest of the row
+        // after it is empty.
+        expect(chip.left, greaterThan(40));
+        expect(composer.right - chip.right, greaterThan(40));
+
+        for (final dx in [chip.left / 2, (chip.right + composer.right) / 2]) {
+          final before = position.pixels;
+          expect(before, greaterThan(100));
+          await tester.dragFrom(
+            Offset(dx, chip.center.dy),
+            const Offset(0, 60),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            position.pixels,
+            lessThan(before - 20),
+            reason: 'a drag at x=$dx should scroll the transcript',
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'the gap below a pending permission card passes scrolls to the transcript',
+      (tester) async {
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 40; i++)
+                    AcpMessageEntry(
+                      order: i,
+                      role: i.isEven
+                          ? AcpMessageRole.user
+                          : AcpMessageRole.agent,
+                      messageId: 'pending-gap-$i',
+                      content: [AcpTextContent('Transcript entry $i ' * 3)],
+                    ),
+                ],
+              ),
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: 'req-gap',
+                  sessionId: 'session-1',
+                  toolCallId: 'tool-gap',
+                  options: const [
+                    AcpPermissionOption(
+                      id: 'allow-1',
+                      name: 'Allow once',
+                      kind: AcpPermissionOptionKind.allowOnce,
+                    ),
+                  ],
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager, embedded: true));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final position = tester
+            .state<ScrollableState>(
+              find
+                  .descendant(
+                    of: find.byType(AcpMessageThread),
+                    matching: find.byType(Scrollable),
+                  )
+                  .first,
+            )
+            .position;
+        final panel = tester.getRect(find.byType(AcpPermissionSurface));
+        final card = tester.getRect(
+          find
+              .descendant(
+                of: find.byType(AcpPermissionSurface),
+                matching: find.byType(AcpFloatingSurface),
+              )
+              .first,
+        );
+        // The panel keeps a gap under its last card.
+        expect(panel.bottom - card.bottom, greaterThanOrEqualTo(6));
+
+        final before = position.pixels;
+        expect(before, greaterThan(100));
+        await tester.dragFrom(
+          Offset(card.center.dx, (card.bottom + panel.bottom) / 2),
+          const Offset(0, 60),
+        );
+        await tester.pumpAndSettle();
+        expect(position.pixels, lessThan(before - 20));
+      },
+    );
+
+    testWidgets(
+      'a tool card the dock covers is hidden from screen readers and scrolls '
+      'clear of the dock when one asks for it',
+      (tester) async {
+        const size = Size(1200, 800);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(size);
+        final semantics = tester.ensureSemantics();
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 25; i++) ...[
+                    AcpMessageEntry(
+                      order: i * 2,
+                      role: AcpMessageRole.user,
+                      messageId: 'a11y-u-$i',
+                      content: [AcpTextContent('Question $i')],
+                    ),
+                    AcpToolCallEntry(
+                      toolCallId: 'a11y-tool-$i',
+                      order: i * 2 + 1,
+                      title: 'Tool action $i',
+                      status: AcpToolStatus.completed,
+                      content: [
+                        AcpToolContentBlock(
+                          content: AcpTextContent('Tool output $i'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ).copyWith(
+              childStates: const {
+                'scout': (
+                  status: 'running',
+                  title: 'Background review',
+                  description: 'Explore',
+                  canCancel: true,
+                  stopping: false,
+                ),
+              },
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, size: size, embedded: true, preferredFontSize: 8),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final thread = find.byType(AcpMessageThread);
+        double dockTop() =>
+            tester.getRect(thread).bottom -
+            tester.widget<AcpMessageThread>(thread).bottomOverlayInset;
+        Finder card(int index) =>
+            find.bySemanticsLabel(RegExp('^Tool action $index,'));
+        bool hidden(Finder finder) =>
+            tester.semantics.find(finder).flagsCollection.isHidden;
+
+        // Scroll up until the last card sits wholly behind the dock.
+        await tester.drag(
+          find.byType(CustomScrollView),
+          Offset(0, dockTop() + 40 - tester.getRect(card(24)).top),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.getRect(card(24)).top, greaterThan(dockTop()));
+        expect(
+          tester.getRect(card(24)).bottom,
+          lessThan(tester.getRect(thread).bottom),
+        );
+        expect(tester.getRect(card(23)).bottom, lessThan(dockTop()));
+
+        expect(hidden(card(24)), isTrue);
+        expect(hidden(card(23)), isFalse);
+        expect(hidden(find.byType(AcpComposer)), isFalse);
+        expect(
+          tester.semantics.find(find.byType(TextField)).rect.isEmpty,
+          isFalse,
+        );
+
+        // The boundary follows the dock when it grows.
+        final collapsedDockTop = dockTop();
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(dockTop(), lessThan(collapsedDockTop - 20));
+        expect(tester.getRect(card(24)).top, greaterThan(dockTop()));
+        expect(tester.getRect(card(24)).top, lessThan(collapsedDockTop));
+        expect(hidden(card(24)), isTrue);
+
+        // A screen reader that focuses the covered card asks for it to be
+        // shown. It lands above the dock, not behind it.
+        tester.semantics.showOnScreen(
+          find.semantics.byLabel(RegExp('^Tool action 24,')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.getRect(card(24)).bottom,
+          lessThanOrEqualTo(dockTop() + 0.5),
+        );
+        expect(hidden(card(24)), isFalse);
+        semantics.dispose();
+      },
+    );
+
+    testWidgets('the unread pill stays above the dock in a short chat', (
+      tester,
+    ) async {
+      // A phone in landscape with its keyboard up: the dock leaves less
+      // room above it than the digest's two lines want.
+      const size = Size(320, 120);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.binding.setSurfaceSize(size);
+      final key = fakeAcpKey();
+      final source = Object();
+      final registry = AcpLastSeenRegistry();
+      final seen = [
+        AcpMessageEntry(
+          role: AcpMessageRole.user,
+          order: 1,
+          content: const [AcpTextContent('Check the dock')],
+        ),
+        AcpMessageEntry(
+          role: AcpMessageRole.agent,
+          order: 2,
+          content: const [AcpTextContent('Looking.')],
+        ),
+      ];
+      Future<void> mount(FakeAcpSessionManager manager) async {
+        addTearDown(manager.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            size: size,
+            embedded: true,
+            connectOnMount: false,
+            overrides: [
+              acpLastSeenRegistryProvider.overrideWithValue(registry),
+            ],
+          ),
+        );
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+      }
+
+      await mount(
+        FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              timeline: AcpTimeline(source: source, entries: seen),
+            ),
+          ],
+        ),
+      );
+      // Leave, so the last-seen anchor is kept, then come back to enough
+      // unread work that its digest needs more than one line.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 50));
+      await mount(
+        FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: key,
+              timeline: AcpTimeline(
+                source: source,
+                entries: [
+                  ...seen,
+                  for (var i = 3; i < 20; i++)
+                    AcpMessageEntry(
+                      role: AcpMessageRole.agent,
+                      order: i,
+                      content: [AcpTextContent('New reply $i while away.')],
+                    ),
+                  for (final (i, kind) in const [
+                    AcpToolKind.edit,
+                    AcpToolKind.execute,
+                    AcpToolKind.read,
+                    AcpToolKind.search,
+                  ].indexed)
+                    AcpToolCallEntry(
+                      toolCallId: 'away-tool-$i',
+                      order: 20 + i,
+                      title: 'Tool $i',
+                      toolKind: kind,
+                      status: AcpToolStatus.completed,
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+
+      final thread = find.byType(AcpMessageThread);
+      final dockTop =
+          tester.getRect(thread).bottom -
+          tester.widget<AcpMessageThread>(thread).bottomOverlayInset;
+      final pill = tester.getRect(
+        find.byKey(const ValueKey('acp-unread-digest-surface')),
+      );
+      expect(pill.bottom, lessThanOrEqualTo(dockTop));
+      expect(tester.takeException(), isNull);
+    });
+
+    test(
+      'resolveFloatingChatBottomSafeInset hugs iOS home indicator and Android '
+      'gesture bar while preserving 3-button navigation clearance',
+      () {
+        // Face ID iPhone / iPhone Duo portrait (34 pt) → 8 pt SafeArea + 8 pt
+        // composer margin = 16 pt total clearance from the bottom edge.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 34),
+              viewPadding: EdgeInsets.only(bottom: 34),
+            ),
+            platform: TargetPlatform.iOS,
+          ),
+          8,
+        );
+        // iOS landscape (21 pt) and iPad (20 pt) stay at 16 pt total too.
+        for (final inset in [20.0, 21.0]) {
+          expect(
+            resolveFloatingChatBottomSafeInset(
+              MediaQueryData(
+                padding: EdgeInsets.only(bottom: inset),
+                viewPadding: EdgeInsets.only(bottom: inset),
+              ),
+              platform: TargetPlatform.iOS,
+            ),
+            8,
+          );
+        }
+        // Keyboard reveal rides smoothly: composer stays at 16 pt while the
+        // keyboard climbs the bottom 8 pt, then lifts 1:1 with 8 pt gap.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 30),
+              viewPadding: EdgeInsets.only(bottom: 34),
+            ),
+            platform: TargetPlatform.iOS,
+          ),
+          4,
+        );
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 26),
+              viewPadding: EdgeInsets.only(bottom: 34),
+            ),
+            platform: TargetPlatform.iOS,
+          ),
+          0,
+        );
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(viewPadding: EdgeInsets.only(bottom: 34)),
+            platform: TargetPlatform.iOS,
+          ),
+          0,
+        );
+
+        // Android gesture navigation (24 dp with edge back-gesture insets)
+        // trims to 16 dp total clearance.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 24),
+              viewPadding: EdgeInsets.only(bottom: 24),
+              systemGestureInsets: EdgeInsets.fromLTRB(24, 0, 24, 32),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          8,
+        );
+
+        // A short bottom inset with no back-gesture insets may be a compact
+        // button bar, so it keeps its full clearance too.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 24),
+              viewPadding: EdgeInsets.only(bottom: 24),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          24,
+        );
+
+        // Android 3-button navigation keeps full system bar clearance even
+        // mid-keyboard-animation when padding.bottom drops temporarily.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 48),
+              viewPadding: EdgeInsets.only(bottom: 48),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          48,
+        );
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 18),
+              viewPadding: EdgeInsets.only(bottom: 48),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          18,
+        );
+      },
+    );
+
+    testWidgets(
+      'standalone iOS chat tucks floating composer 16 pt from the bottom edge '
+      'above the home indicator and preserves focus when the keyboard opens',
+      (tester) async {
+        const size = Size(390, 800);
+        tester.view
+          ..physicalSize = size
+          ..devicePixelRatio = 1;
+        final manager = FakeAcpSessionManager(
+          sessions: [longSessionWithActivity()],
+        );
+        final keyboardInset = ValueNotifier<double>(0);
+        addTearDown(() {
+          keyboardInset.dispose();
+          tester.view
+            ..resetPhysicalSize()
+            ..resetDevicePixelRatio();
+          manager.dispose();
+        });
+
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            mediaPadding: const EdgeInsets.only(bottom: 34),
+            keyboardInset: keyboardInset,
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final composerSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        final activityRect = tester.getRect(find.byType(AcpOngoingActivityBar));
+        expect(size.height - composerSurface.bottom, closeTo(16, 0.5));
+        expect(composerSurface.left, closeTo(12, 0.5));
+        final newest = find
+            .textContaining('Floating transcript entry 29', findRichText: true)
+            .last;
+        expect(
+          tester.getRect(newest).bottom,
+          lessThanOrEqualTo(activityRect.top),
+        );
+
+        // Focusing the composer and opening the keyboard drives padding.bottom
+        // from 34 -> 0; the composer must stay mounted, focused, and sit 8 pt
+        // above the keyboard.
+        await _openComposer(tester);
+        await tester.enterText(find.byType(TextField), 'Keep focus');
+        await tester.pump();
+        keyboardInset.value = 300;
+        await tester.pumpAndSettle();
+
+        final field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.focusNode?.hasFocus, isTrue);
+        expect(find.text('Keep focus'), findsOneWidget);
+        final liftedSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        expect(
+          size.height - 300 - liftedSurface.bottom,
+          closeTo(FluttyTheme.spacingSm, 0.5),
+        );
+      },
+    );
   });
 
   testWidgets(

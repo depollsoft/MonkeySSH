@@ -12,13 +12,22 @@ import 'cursor_block.dart';
 /// Opens a child conversation and previews its current tool activity.
 class AcpSubagentRow extends StatelessWidget {
   /// Creates a summary for the latest snapshot of [agent].
-  const AcpSubagentRow({required this.agent, required this.onTap, super.key});
+  const AcpSubagentRow({
+    required this.agent,
+    required this.onTap,
+    this.surface,
+    super.key,
+  });
 
   /// Child conversation to identify.
   final AcpSubagentTranscriptEntry agent;
 
   /// Opens the child window.
   final VoidCallback? onTap;
+
+  /// The fill the row sits on, which its status colors are made legible
+  /// against. The page's when null.
+  final Color? surface;
 
   @override
   Widget build(BuildContext context) {
@@ -66,10 +75,11 @@ class AcpSubagentRow extends StatelessWidget {
         lowerStatus == 'working';
     final isFailed = lowerStatus == 'failed' || lowerStatus == 'error';
     final isCompleted = lowerStatus == 'completed' || lowerStatus == 'done';
+    final background = surface ?? colors.surface;
     final statusColor = isRunning
-        ? legibleColor(colors.primary, background: colors.surface)
+        ? legibleColor(colors.primary, background: background)
         : isFailed
-        ? legibleColor(colors.error, background: colors.surface)
+        ? legibleColor(colors.error, background: background)
         : colors.onSurfaceVariant;
     final leading = isRunning
         ? CursorBlock(color: statusColor, size: 10)

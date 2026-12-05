@@ -271,6 +271,7 @@ class AcpMessageThread extends StatefulWidget {
     this.initialScrollAnchor,
     this.onScrollAnchorChanged,
     this.entryActions,
+    this.bottomOverlayInset = 0,
   });
 
   /// The ordered timeline entries to render.
@@ -402,6 +403,12 @@ class AcpMessageThread extends StatefulWidget {
   /// The actions menu under top-level entries: copy, time and fork points.
   final AcpEntryActions? entryActions;
 
+  /// Height of floating controls overlaying the bottom edge of the thread.
+  ///
+  /// Added to the trailing scroll padding so the newest message can scroll
+  /// clear above the overlay while scrolled content flows behind it.
+  final double bottomOverlayInset;
+
   @override
   State<AcpMessageThread> createState() => _AcpMessageThreadState();
 }
@@ -471,12 +478,45 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   AcpUnreadDividerPosition? _reportedUnreadDividerPosition;
   bool _hasReportedUnreadDividerPosition = false;
 
+  /// The bottom overlay inset the scroll offset accounts for. Set when the
+  /// thread mounts, not on first use: the scroll position first asks for the
+  /// inset's change after the inset has changed.
+  double _settledBottomInset = 0;
+  bool _bottomInsetSettleScheduled = false;
+
   ScrollController get _controller =>
       widget.controller ?? (_ownedController ??= ScrollController());
+
+  double _takeBottomInsetDelta() {
+    final delta = widget.bottomOverlayInset - _settledBottomInset;
+    _settledBottomInset = widget.bottomOverlayInset;
+    return delta;
+  }
+
+  /// Has the scroll position consult its physics in the next layout.
+  ///
+  /// It does so by itself only when its extents or its viewport changed.
+  /// While history is on screen above a tail shorter than the viewport, a
+  /// taller or shorter dock changes neither, and the end would not be kept.
+  void _requestBottomInsetCorrection() {
+    if (widget.shrinkWrap || !_controller.hasClients) return;
+    final position = _controller.position;
+    if (position.hasPixels) position.correctBy(0);
+  }
+
+  void _scheduleBottomInsetSettle() {
+    if (_bottomInsetSettleScheduled) return;
+    _bottomInsetSettleScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _bottomInsetSettleScheduled = false;
+      if (mounted) _settledBottomInset = widget.bottomOverlayInset;
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    _settledBottomInset = widget.bottomOverlayInset;
     _syncThreadChildren();
     _controller.addListener(_scheduleStickyUpdate);
     _scheduleStickyUpdate();
@@ -491,6 +531,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   void didUpdateWidget(covariant AcpMessageThread oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncThreadChildren();
+    if (oldWidget.bottomOverlayInset != widget.bottomOverlayInset) {
+      _requestBottomInsetCorrection();
+      _scheduleBottomInsetSettle();
+    }
     if (!oldWidget.followTail && widget.followTail) {
       _userOwnsScrollPosition = false;
       _setTargetAtViewportTop(false);
@@ -1265,30 +1309,36 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final report = widget.onLastVisibleEntryChanged;
     if (report == null) return;
     (int, String)? lastVisible;
+    final inset = widget.bottomOverlayInset;
 
     final forwardSliver = _forwardSliverKey.currentContext?.findRenderObject();
-    if (forwardSliver is RenderSliverMultiBoxAdaptor &&
-        forwardSliver.firstChild != null &&
-        (forwardSliver.geometry?.paintExtent ?? 0) > 0.5) {
-      final viewportBottom =
-          forwardSliver.constraints.scrollOffset +
-          forwardSliver.constraints.remainingPaintExtent;
-      for (
-        var child = forwardSliver.firstChild;
-        child != null;
-        child = forwardSliver.childAfter(child)
-      ) {
-        final top = forwardSliver.childScrollOffset(child) ?? 0;
-        if (top >= viewportBottom) break;
-        final index = forwardSliver.indexOf(child);
-        if (index >= 0 && index < _forwardChildren.length) {
-          final row = _forwardChildren[index];
-          lastVisible = _lastVisibleEntryForRow(
-            row,
-            rowBox: child,
-            rowTop: top,
-            viewportBottom: viewportBottom,
-          );
+    var forwardRemainingPaint = 0.0;
+    if (forwardSliver is RenderSliverMultiBoxAdaptor) {
+      forwardRemainingPaint = forwardSliver.constraints.remainingPaintExtent;
+      if (forwardSliver.firstChild != null &&
+          (forwardSliver.geometry?.paintExtent ?? 0) > 0.5) {
+        final unobscuredPaint = forwardRemainingPaint - inset;
+        if (unobscuredPaint > 0.5) {
+          final viewportBottom =
+              forwardSliver.constraints.scrollOffset + unobscuredPaint;
+          for (
+            var child = forwardSliver.firstChild;
+            child != null;
+            child = forwardSliver.childAfter(child)
+          ) {
+            final top = forwardSliver.childScrollOffset(child) ?? 0;
+            if (top >= viewportBottom) break;
+            final index = forwardSliver.indexOf(child);
+            if (index >= 0 && index < _forwardChildren.length) {
+              final row = _forwardChildren[index];
+              lastVisible = _lastVisibleEntryForRow(
+                row,
+                rowBox: child,
+                rowTop: top,
+                viewportBottom: viewportBottom,
+              );
+            }
+          }
         }
       }
     }
@@ -1299,7 +1349,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       if (earlierSliver is RenderSliverMultiBoxAdaptor &&
           earlierSliver.firstChild != null &&
           (earlierSliver.geometry?.paintExtent ?? 0) > 0.5) {
-        final viewportBottom = earlierSliver.constraints.scrollOffset;
+        final viewportBottom =
+            earlierSliver.constraints.scrollOffset +
+            math.max<double>(0, inset - forwardRemainingPaint);
         for (
           var child = earlierSliver.firstChild;
           child != null;
@@ -2351,15 +2403,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 builder: (context, constraints) {
                   final gutter = _gutter(constraints.maxWidth);
                   final resolvedPadding = widget.padding.resolve(direction);
+                  final effectiveBottomPadding =
+                      resolvedPadding.bottom + widget.bottomOverlayInset;
                   final forwardPadding = hasEarlierSliver
                       ? EdgeInsets.fromLTRB(
                           resolvedPadding.left + gutter,
                           0,
                           resolvedPadding.right + gutter,
-                          resolvedPadding.bottom,
+                          effectiveBottomPadding,
                         )
-                      : widget.padding.add(
-                          EdgeInsets.symmetric(horizontal: gutter),
+                      : EdgeInsets.fromLTRB(
+                          resolvedPadding.left + gutter,
+                          resolvedPadding.top,
+                          resolvedPadding.right + gutter,
+                          effectiveBottomPadding,
                         );
                   return CustomScrollView(
                     controller: _controller,
@@ -2374,6 +2431,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         : ViewportEndAnchoredScrollPhysics(
                             parent: widget.physics,
                             anchorsEnd: _anchorsViewportEnd,
+                            takeBottomInsetDelta: _takeBottomInsetDelta,
                             // The keyboard closing pulled the view back to the
                             // content's end, moving the target down from the
                             // top: the end is what to keep from then on.
@@ -2390,27 +2448,30 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             resolvedPadding.right + gutter,
                             0,
                           ),
-                          sliver: ScrollAnchoringSliverList(
-                            key: _earlierSliverKey,
-                            deferOffscreenReverseLayout: true,
-                            deferLayout: _awaitingInitialTailJump,
-                            delegate: _LazyEarlierSliverChildDelegate(
-                              _buildEarlierListChild,
-                              estimateChildCount: () =>
-                                  _estimatedEarlierChildCount,
-                              findChildIndexCallback: (key) =>
-                                  key is ValueKey<String>
-                                  ? _earlierChildIndexByKey[key.value]
-                                  : null,
-                              semanticIndexCallback: (_, localIndex) {
-                                final chronological =
-                                    _estimatedEarlierChildCount -
-                                    1 -
-                                    localIndex;
-                                return chronological >= 0
-                                    ? chronological
-                                    : null;
-                              },
+                          sliver: _SliverRevealAboveBottomOverlay(
+                            bottomInset: widget.bottomOverlayInset,
+                            sliver: ScrollAnchoringSliverList(
+                              key: _earlierSliverKey,
+                              deferOffscreenReverseLayout: true,
+                              deferLayout: _awaitingInitialTailJump,
+                              delegate: _LazyEarlierSliverChildDelegate(
+                                _buildEarlierListChild,
+                                estimateChildCount: () =>
+                                    _estimatedEarlierChildCount,
+                                findChildIndexCallback: (key) =>
+                                    key is ValueKey<String>
+                                    ? _earlierChildIndexByKey[key.value]
+                                    : null,
+                                semanticIndexCallback: (_, localIndex) {
+                                  final chronological =
+                                      _estimatedEarlierChildCount -
+                                      1 -
+                                      localIndex;
+                                  return chronological >= 0
+                                      ? chronological
+                                      : null;
+                                },
+                              ),
                             ),
                           ),
                         ),
@@ -2419,28 +2480,31 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         padding: forwardPadding,
                         // An image that loads above the viewport keeps the
                         // reader's place instead of pushing the lines down.
-                        sliver: ScrollAnchoringSliverList(
-                          key: _forwardSliverKey,
-                          delegate: SliverChildBuilderDelegate(
-                            _buildForwardListChild,
-                            childCount: forwardChildCount,
-                            semanticIndexOffset: earlierSemanticCount,
-                            semanticIndexCallback: (_, localIndex) =>
-                                localIndex < _forwardChildren.length
-                                ? localIndex
-                                : null,
-                            findChildIndexCallback: (key) {
-                              if (key ==
-                                  const ValueKey<String>(
-                                    'acp-message-thread-footer',
-                                  )) {
-                                return hasFooterRow
-                                    ? forwardChildCount - 1
-                                    : null;
-                              }
-                              if (key is! ValueKey<String>) return null;
-                              return _forwardChildIndexByKey[key.value];
-                            },
+                        sliver: _SliverRevealAboveBottomOverlay(
+                          bottomInset: widget.bottomOverlayInset,
+                          sliver: ScrollAnchoringSliverList(
+                            key: _forwardSliverKey,
+                            delegate: SliverChildBuilderDelegate(
+                              _buildForwardListChild,
+                              childCount: forwardChildCount,
+                              semanticIndexOffset: earlierSemanticCount,
+                              semanticIndexCallback: (_, localIndex) =>
+                                  localIndex < _forwardChildren.length
+                                  ? localIndex
+                                  : null,
+                              findChildIndexCallback: (key) {
+                                if (key ==
+                                    const ValueKey<String>(
+                                      'acp-message-thread-footer',
+                                    )) {
+                                  return hasFooterRow
+                                      ? forwardChildCount - 1
+                                      : null;
+                                }
+                                if (key is! ValueKey<String>) return null;
+                                return _forwardChildIndexByKey[key.value];
+                              },
+                            ),
                           ),
                         ),
                       ),
@@ -2453,7 +2517,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           Positioned.fill(
             child: LayoutBuilder(
               builder: (context, constraints) {
-                final height = constraints.maxHeight;
+                final inset = widget.bottomOverlayInset.clamp(
+                  0.0,
+                  constraints.maxHeight,
+                );
+                final height = constraints.maxHeight - inset;
                 final gutter = _gutter(constraints.maxWidth);
                 final stickyPromptFits =
                     height >= kAcpThreadStickyPromptMinHeight;
@@ -2476,7 +2544,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                       ),
                     if ((userPromptCount > 1 || _awayFromTop) &&
                         height >= kAcpThreadPromptNavigationMinHeight)
-                      Positioned.fill(
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        bottom: inset,
                         child: Align(
                           alignment: Alignment.centerRight,
                           child: Padding(
@@ -2531,6 +2603,60 @@ class _LazyEarlierSliverChildDelegate extends SliverChildBuilderDelegate {
 
   @override
   int? get estimatedChildCount => estimateChildCount();
+}
+
+/// Shows a row its sliver holds clear of [bottomInset], the strip at the
+/// viewport's end that floating chrome covers.
+///
+/// A screen reader asks for the row it focuses to be shown on screen, and so
+/// does a text field that takes focus. The viewport counts its whole height
+/// as showing, so the request grows by the covered strip before it gets
+/// there.
+class _SliverRevealAboveBottomOverlay extends SingleChildRenderObjectWidget {
+  const _SliverRevealAboveBottomOverlay({
+    required this.bottomInset,
+    required Widget sliver,
+  }) : super(child: sliver);
+
+  final double bottomInset;
+
+  @override
+  _RenderSliverRevealAboveBottomOverlay createRenderObject(
+    BuildContext context,
+  ) => _RenderSliverRevealAboveBottomOverlay()..bottomInset = bottomInset;
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSliverRevealAboveBottomOverlay renderObject,
+  ) {
+    renderObject.bottomInset = bottomInset;
+  }
+}
+
+class _RenderSliverRevealAboveBottomOverlay extends RenderProxySliver {
+  double bottomInset = 0;
+
+  @override
+  void showOnScreen({
+    RenderObject? descendant,
+    Rect? rect,
+    Duration duration = Duration.zero,
+    Curve curve = Curves.ease,
+  }) {
+    final bounds = rect ?? (descendant ?? this).paintBounds;
+    super.showOnScreen(
+      descendant: descendant,
+      rect: Rect.fromLTRB(
+        bounds.left,
+        bounds.top,
+        bounds.right,
+        bounds.bottom + bottomInset,
+      ),
+      duration: duration,
+      curve: curve,
+    );
+  }
 }
 
 class _UserPromptNavigation extends StatelessWidget {

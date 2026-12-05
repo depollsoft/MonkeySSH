@@ -87,6 +87,17 @@ void registerWidgetAcpRestoredDraftBannerTests() {
       final banner = tester.getRect(find.byType(AcpRestoredDraftBanner));
       final field = tester.getRect(find.byType(TextField));
       expect(banner.bottom, lessThanOrEqualTo(field.top));
+      final surface = tester.widget<DecoratedBox>(
+        find
+            .descendant(
+              of: find.byType(AcpRestoredDraftBanner),
+              matching: find.byType(DecoratedBox),
+            )
+            .first,
+      );
+      final decoration = surface.decoration as BoxDecoration;
+      expect(decoration.color, isNotNull);
+      expect(decoration.color!.a, 1.0);
       await tester.pump(const Duration(seconds: 2));
       expect(manager.prompts, isEmpty);
     });

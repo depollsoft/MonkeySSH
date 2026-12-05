@@ -17,6 +17,7 @@ import '../controllers/acp_composer_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import 'acp_attachment_strip.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
@@ -1053,16 +1054,15 @@ class _AcpComposerState extends State<AcpComposer>
         final queueing =
             busy && (_controller.canSend || shellMode || editingQueued);
         final isDark = theme.brightness == Brightness.dark;
-        final composerSurface = shellMode
-            ? Color.lerp(
-                scheme.surfaceContainerHigh,
-                scheme.tertiary,
-                isDark ? 0.06 : 0.08,
-              )!
-            : scheme.surfaceContainerHigh;
+        final composerSurface = resolveAcpFloatingSurfaceColor(
+          scheme,
+          tint: shellMode ? scheme.tertiary : null,
+          tintOpacity: shellMode ? (isDark ? 0.06 : 0.08) : 0,
+        );
+        final restingBorderColor = resolveAcpFloatingBorderColor(scheme);
         final unfocusedBorderColor = shellMode
-            ? Color.lerp(scheme.outlineVariant, scheme.tertiary, 0.45)!
-            : scheme.outlineVariant;
+            ? Color.lerp(restingBorderColor, scheme.tertiary, 0.45)!
+            : restingBorderColor;
         final focusedBorderColor = shellMode ? scheme.tertiary : scheme.primary;
         final expansion = _expansionCurve.value;
         final folded = 1 - expansion;
@@ -1184,20 +1184,16 @@ class _AcpComposerState extends State<AcpComposer>
                     onSelectorOpened: _onSelectorOpened,
                     onSelectorClosed: _onSelectorClosed,
                     child: TextFieldTapRegion(
-                      child: DecoratedBox(
-                        key: const ValueKey('acp-composer-surface'),
-                        decoration: BoxDecoration(
-                          color: composerSurface,
-                          borderRadius: BorderRadius.circular(radius),
-                          border: Border.all(
-                            color: Color.lerp(
-                              unfocusedBorderColor,
-                              focusedBorderColor,
-                              emphasis,
-                            )!,
-                            width: borderWidth,
-                          ),
+                      child: AcpFloatingSurface(
+                        surfaceKey: const ValueKey('acp-composer-surface'),
+                        borderRadius: BorderRadius.circular(radius),
+                        color: composerSurface,
+                        borderColor: Color.lerp(
+                          unfocusedBorderColor,
+                          focusedBorderColor,
+                          emphasis,
                         ),
+                        borderWidth: borderWidth,
                         // The add and send buttons hold one place, bottom-anchored,
                         // in both states: folded, the field shares their row;
                         // opening lifts it above them while the toolbar row opens
@@ -1967,19 +1963,13 @@ class _EditingQueuedPromptBanner extends StatelessWidget {
     final scheme = theme.colorScheme;
     final accent = legibleColor(
       scheme.primary,
-      background: scheme.surfaceContainerHighest,
+      background: resolveAcpFloatingSurfaceColor(scheme),
     );
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Material(
-        key: const ValueKey('acp-editing-queued-banner'),
-        color: scheme.surfaceContainerHighest,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          side: BorderSide(color: scheme.outlineVariant),
-        ),
-        clipBehavior: Clip.antiAlias,
+      child: AcpFloatingSurface(
+        surfaceKey: const ValueKey('acp-editing-queued-banner'),
         child: Padding(
           padding: const EdgeInsetsDirectional.only(
             start: AcpCardMetrics.inset,
@@ -2190,13 +2180,9 @@ class _ErrorBanner extends StatelessWidget {
     return Semantics(
       liveRegion: true,
       container: true,
-      child: Material(
+      child: AcpFloatingSurface(
         color: scheme.errorContainer,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          side: BorderSide(color: scheme.error.withAlpha(90)),
-        ),
-        clipBehavior: Clip.antiAlias,
+        borderColor: scheme.error.withAlpha(90),
         // Same frame and dismiss target as the restored-draft note, so the
         // composer's two notes read as one system.
         child: Padding(

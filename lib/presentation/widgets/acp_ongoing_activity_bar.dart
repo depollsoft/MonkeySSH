@@ -4,6 +4,7 @@ import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_timeline.dart';
+import 'acp_floating_surface.dart';
 import 'acp_subagent_controls.dart';
 import 'acp_subagent_row.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
@@ -148,6 +149,7 @@ class AcpOngoingActivityList extends StatelessWidget {
             onOpen: AcpSubagentActions.maybeOf(context)?.onOpen,
             child: AcpSubagentRow(
               agent: agent,
+              surface: background,
               onTap: () => onOpenAgent(agent),
             ),
           );
@@ -296,15 +298,9 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
     if (summary == null) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    return Material(
-      color: colors.surfaceContainerLow,
-      // A rounded card the width of the composer surface below it, instead of
-      // a full-bleed slab against the composer's rounded outline.
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-        side: BorderSide(color: colors.outlineVariant),
-      ),
-      clipBehavior: Clip.antiAlias,
+    // A rounded card the width of the composer surface below it, floating
+    // over the transcript like the composer does.
+    return AcpFloatingSurface(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -360,6 +356,7 @@ class _AcpOngoingActivityBarState extends State<AcpOngoingActivityBar> {
               items: items,
               agents: agents,
               maxHeight: widget.maxDetailHeight,
+              surfaceColor: resolveAcpFloatingSurfaceColor(colors),
               onStop: widget.onStop,
               onOpenAgent: (agent) {
                 setState(() => _expanded = false);

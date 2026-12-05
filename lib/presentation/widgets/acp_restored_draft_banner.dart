@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../controllers/acp_composer_controller.dart';
+import 'acp_floating_surface.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Marks a composer draft that came back from storage, so the user knows it
@@ -89,15 +90,7 @@ class AcpRestoredDraftBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Material(
-        // Hairline only, no fill: the note annotates the draft below and
-        // stays quieter than the composer it describes.
-        color: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          side: BorderSide(color: scheme.outlineVariant),
-        ),
-        clipBehavior: Clip.antiAlias,
+      child: AcpFloatingSurface(
         child: Padding(
           padding: const EdgeInsetsDirectional.only(
             start: AcpCardMetrics.inset,

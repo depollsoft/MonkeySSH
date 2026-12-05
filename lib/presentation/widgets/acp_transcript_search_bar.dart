@@ -10,6 +10,7 @@ import '../../app/theme.dart';
 import '../controllers/acp_transcript_search_controller.dart';
 import '../models/acp_transcript_search.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 
 /// A compact search field with match count, older/newer navigation and the
 /// active match's context, placed at the bottom of the chat in thumb reach.
@@ -22,15 +23,19 @@ class AcpTranscriptSearchBar extends StatefulWidget {
   const AcpTranscriptSearchBar({
     required this.controller,
     this.gutter = 0,
+    this.bottomPadding = 0,
     super.key,
   });
 
   /// The search state to display and drive.
   final AcpTranscriptSearchController controller;
 
-  /// Extra side padding that lines the bar's contents up with a wide chat's
-  /// centred reading column while the bar itself spans the pane.
+  /// Extra side padding that lines the bar up with a wide chat's centred
+  /// reading column.
   final double gutter;
+
+  /// Space left beneath the floating bar when nothing sits below it.
+  final double bottomPadding;
 
   @override
   State<AcpTranscriptSearchBar> createState() => _AcpTranscriptSearchBarState();
@@ -156,18 +161,20 @@ class _AcpTranscriptSearchBarState extends State<AcpTranscriptSearchBar> {
                 capped: result.capped,
               )
             : ('', false);
-        return Material(
-          key: const ValueKey('acp-transcript-search-bar'),
-          color: scheme.surfaceContainerHigh,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              border: Border(top: BorderSide(color: scheme.outlineVariant)),
-            ),
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+            FluttyTheme.spacingMd + widget.gutter,
+            6,
+            FluttyTheme.spacingMd + widget.gutter,
+            widget.bottomPadding,
+          ),
+          child: AcpFloatingSurface(
+            surfaceKey: const ValueKey('acp-transcript-search-bar'),
             child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                FluttyTheme.spacingSm + widget.gutter,
+              padding: const EdgeInsets.fromLTRB(
+                FluttyTheme.spacingSm,
                 FluttyTheme.spacingXs,
-                FluttyTheme.spacingXs + widget.gutter,
+                FluttyTheme.spacingXs,
                 FluttyTheme.spacingXs,
               ),
               child: Column(

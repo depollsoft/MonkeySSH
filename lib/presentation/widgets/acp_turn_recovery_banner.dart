@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../controllers/acp_turn_recovery.dart';
+import 'acp_floating_surface.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// A compact notice above the composer with an Edit action.
@@ -62,14 +63,8 @@ class AcpTurnRecoveryBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Material(
-        key: const ValueKey('acp-turn-recovery-banner'),
-        color: scheme.surfaceContainerHighest,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          side: BorderSide(color: scheme.outlineVariant),
-        ),
-        clipBehavior: Clip.antiAlias,
+      child: AcpFloatingSurface(
+        surfaceKey: const ValueKey('acp-turn-recovery-banner'),
         child: Padding(
           padding: const EdgeInsetsDirectional.only(
             start: AcpCardMetrics.inset,

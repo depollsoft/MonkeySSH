@@ -6,6 +6,7 @@ import '../../app/theme.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_device_label.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 
 /// Describes how long ago [lastActiveAt] was, such as `active 3 min ago`.
 String formatAcpWriterActivity(DateTime lastActiveAt, DateTime now) {
@@ -74,8 +75,8 @@ class AcpWriterLeaseBanner extends StatefulWidget {
   /// This device's own label; defaults to [currentAcpDeviceLabel].
   final String? localDeviceLabel;
 
-  /// Extra side padding that lines the banner's contents up with a wide
-  /// chat's centred reading column while the banner itself spans the pane.
+  /// Extra side padding that lines the banner up with a wide chat's centred
+  /// reading column.
   final double gutter;
 
   @override
@@ -272,50 +273,54 @@ class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
         ),
       ),
     );
-    return Semantics(
-      container: true,
-      explicitChildNodes: true,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHigh,
-          border: Border(top: BorderSide(color: scheme.outlineVariant)),
-        ),
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: FluttyTheme.spacingMd + widget.gutter,
-            vertical: FluttyTheme.spacingSm,
-          ),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              // With large text on a phone the button would squeeze the
-              // device name into a sliver; put it under the text instead.
-              final scale = MediaQuery.textScalerOf(context).scale(1);
-              if (constraints.maxWidth / scale < _stackBelowWidth) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        FluttyTheme.spacingMd + widget.gutter,
+        6,
+        FluttyTheme.spacingMd + widget.gutter,
+        0,
+      ),
+      child: Semantics(
+        container: true,
+        explicitChildNodes: true,
+        child: AcpFloatingSurface(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: FluttyTheme.spacingSm,
+            ),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                // With large text on a phone the button would squeeze the
+                // device name into a sliver; put it under the text instead.
+                final scale = MediaQuery.textScalerOf(context).scale(1);
+                if (constraints.maxWidth / scale < _stackBelowWidth) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          icon,
+                          const SizedBox(width: FluttyTheme.spacingSm),
+                          Expanded(child: labels),
+                        ],
+                      ),
+                      const SizedBox(height: FluttyTheme.spacingSm),
+                      button,
+                    ],
+                  );
+                }
+                return Row(
                   children: [
-                    Row(
-                      children: [
-                        icon,
-                        const SizedBox(width: FluttyTheme.spacingSm),
-                        Expanded(child: labels),
-                      ],
-                    ),
-                    const SizedBox(height: FluttyTheme.spacingSm),
+                    icon,
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    Expanded(child: labels),
+                    const SizedBox(width: FluttyTheme.spacingSm),
                     button,
                   ],
                 );
-              }
-              return Row(
-                children: [
-                  icon,
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  Expanded(child: labels),
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  button,
-                ],
-              );
-            },
+              },
+            ),
           ),
         ),
       ),
