@@ -396,6 +396,14 @@ class AcpComposerController extends ChangeNotifier {
                 (_attachments.isEmpty || _session!.initialization != null)));
   }
 
+  /// Whether this draft can be offered to the active turn as a steer.
+  bool get canSteerDraft =>
+      canSend &&
+      !isEditingQueuedPrompt &&
+      !isShellCommandMode &&
+      _clientCommandForDraft() == null &&
+      (_session?.canSteerQueuedPrompt ?? false);
+
   /// Whether sending is held while the chat hands over to another session.
   bool get sendingPaused => _sendingPaused;
 
@@ -585,6 +593,7 @@ class AcpComposerController extends ChangeNotifier {
         (previous?.initialization == null) !=
             (session?.initialization == null) ||
         previous?.promptStatus != session?.promptStatus ||
+        previous?.canSteerQueuedPrompt != session?.canSteerQueuedPrompt ||
         previousPrompt?.image != prompt?.image ||
         previousPrompt?.audio != prompt?.audio ||
         previousPrompt?.embeddedContext != prompt?.embeddedContext;
@@ -964,8 +973,11 @@ class AcpComposerController extends ChangeNotifier {
   ///
   /// Returns `true` as soon as the prompt is accepted into the bounded local
   /// session queue, or `false` when preparation/submission failed before it
-  /// could be queued.
-  Future<bool> send() async {
+  /// could be queued. [onQueued] receives the submitted session and local
+  /// message identifier, if the prompt entered the queue.
+  Future<bool> send({
+    void Function(AcpSessionKey key, String localMessageId)? onQueued,
+  }) async {
     if (!canSend) {
       return false;
     }
@@ -1162,9 +1174,10 @@ class AcpComposerController extends ChangeNotifier {
 
     String? queuedMessageId;
     final Future<AcpPromptResult> promptFuture;
+    final submittedKey = sessionKey;
     try {
       promptFuture = _manager.promptWithMcpUiModelContext(
-        sessionKey,
+        submittedKey,
         content,
         onQueued: (id) => queuedMessageId = id,
       );
@@ -1205,6 +1218,9 @@ class AcpComposerController extends ChangeNotifier {
         localMessageId: queuedMessageId,
       ),
     );
+    if (queuedMessageId case final id?) {
+      onQueued?.call(submittedKey, id);
+    }
     return true;
   }
 

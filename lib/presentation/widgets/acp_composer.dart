@@ -10,6 +10,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
+import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/diagnostics_log_service.dart';
@@ -293,6 +294,7 @@ class AcpComposer extends StatefulWidget {
     this.controls,
     this.useBottomSafeArea = true,
     this.collapsesWhenUnfocused,
+    this.onSteerQueuedPrompt,
   });
 
   /// The controller holding composer state and behaviour.
@@ -316,6 +318,10 @@ class AcpComposer extends StatefulWidget {
   /// the full composer compete for a short screen. A desktop keeps the full
   /// composer, so a click into the transcript does not move it.
   final bool? collapsesWhenUnfocused;
+
+  /// Offers a newly queued draft to the active turn.
+  final void Function(AcpSessionKey key, String localMessageId)?
+  onSteerQueuedPrompt;
 
   @override
   State<AcpComposer> createState() => _AcpComposerState();
@@ -942,16 +948,29 @@ class _AcpComposerState extends State<AcpComposer>
     _focusNode.requestFocus();
   }
 
-  Future<void> _handlePrimaryAction() async {
+  Future<void> _handlePrimaryAction({bool steer = false}) async {
     if (!_controller.canSend) return;
-    await _controller.send();
+    final onQueued = steer ? widget.onSteerQueuedPrompt : null;
+    await _controller.send(onQueued: onQueued);
     if (!mounted) return;
     final error = _controller.error;
     if (error != null &&
         error.isUploadRecoverable &&
         _controller.attachments.isNotEmpty) {
-      await _confirmRemoteUpload();
+      await _confirmRemoteUpload(onQueued: onQueued);
     }
+  }
+
+  Future<void> _handleSteeringAction() async {
+    if (!_controller.canSteerDraft || widget.onSteerQueuedPrompt == null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('Cannot steer this turn. Your message is still here.'),
+        ),
+      );
+      return;
+    }
+    await _handlePrimaryAction(steer: true);
   }
 
   Future<void> _stopActiveTurn() => _controller.cancel();
@@ -1011,7 +1030,9 @@ class _AcpComposerState extends State<AcpComposer>
     );
   }
 
-  Future<void> _confirmRemoteUpload() async {
+  Future<void> _confirmRemoteUpload({
+    void Function(AcpSessionKey key, String localMessageId)? onQueued,
+  }) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1036,7 +1057,7 @@ class _AcpComposerState extends State<AcpComposer>
       return;
     }
     _controller.enableRemoteUploadFallback();
-    await _controller.send();
+    await _controller.send(onQueued: onQueued);
   }
 
   @override
@@ -1453,6 +1474,12 @@ class _AcpComposerState extends State<AcpComposer>
                                         editingQueued: editingQueued,
                                         onSend: _handlePrimaryAction,
                                         onStop: _stopActiveTurn,
+                                        onSteer:
+                                            _controller.canSteerDraft &&
+                                                widget.onSteerQueuedPrompt !=
+                                                    null
+                                            ? _handleSteeringAction
+                                            : null,
                                       ),
                                     ],
                                   ),
@@ -2047,6 +2074,7 @@ class _PrimaryActionButton extends StatelessWidget {
     required this.editingQueued,
     required this.onSend,
     required this.onStop,
+    required this.onSteer,
   });
 
   final AcpComposerActivity activity;
@@ -2063,6 +2091,7 @@ class _PrimaryActionButton extends StatelessWidget {
   final bool editingQueued;
   final VoidCallback onSend;
   final VoidCallback onStop;
+  final VoidCallback? onSteer;
 
   @override
   Widget build(BuildContext context) {
@@ -2106,35 +2135,90 @@ class _PrimaryActionButton extends StatelessWidget {
         : (queueing || queuesUntilReady)
         ? 18.0
         : 20.0;
-    return Semantics(
-      button: true,
-      enabled: enabled,
-      label: label,
-      child: SizedBox.square(
-        dimension: _composerControlTapDimension,
-        child: Center(
-          child: IconButton.filled(
-            key: const ValueKey('acp-primary-button-visual'),
-            tooltip: label,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(
-              width: _composerControlVisualDimension,
-              height: _composerControlVisualDimension,
-            ),
-            style: IconButton.styleFrom(
-              minimumSize: const Size.square(_composerControlVisualDimension),
-              maximumSize: const Size.square(_composerControlVisualDimension),
-              padding: EdgeInsets.zero,
-              backgroundColor: backgroundColor,
-              foregroundColor: foregroundColor,
-              disabledBackgroundColor: scheme.surfaceContainerHighest,
-              disabledForegroundColor: scheme.onSurfaceVariant.withAlpha(110),
-            ),
-            onPressed: enabled ? (stopping ? onStop : onSend) : null,
-            icon: Icon(icon, size: iconSize),
+    final onPressed = enabled ? (stopping ? onStop : onSend) : null;
+    final selector = AcpComposerSelectorScope.maybeOf(context);
+    return MenuAnchor(
+      childFocusNode: TerminalMenuStyles.anchorFocusNode,
+      animated: true,
+      onOpen: selector?.onSelectorOpened,
+      onClose: selector?.onSelectorClosed,
+      alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
+      style: TerminalMenuStyles.overflowMenuStyle(
+        context,
+        minimumSize: const Size(170, 0),
+      ).copyWith(alignment: AlignmentDirectional.bottomEnd),
+      menuChildren: [
+        TextFieldTapRegion(
+          child: MenuItemButton(
+            requestFocusOnHover: false,
+            style: TerminalMenuStyles.overflowItemButtonStyle(context),
+            leadingIcon: const Icon(Icons.turn_right_rounded),
+            onPressed: onSteer,
+            child: const Text('Steer now'),
           ),
         ),
-      ),
+      ],
+      builder: (context, menu, _) {
+        void openMenu() {
+          if (menu.isOpen) {
+            menu.close();
+          } else {
+            menu.open();
+          }
+        }
+
+        return Semantics(
+          button: true,
+          enabled: enabled,
+          label: label,
+          onTap: onPressed,
+          onLongPress: onSteer == null ? null : openMenu,
+          onLongPressHint: onSteer == null ? null : 'Show send options',
+          child: ExcludeSemantics(
+            child: Tooltip(
+              message: label,
+              triggerMode: onSteer == null
+                  ? TooltipTriggerMode.longPress
+                  : TooltipTriggerMode.manual,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onPressed,
+                onLongPress: onSteer == null ? null : openMenu,
+                onSecondaryTap: onSteer == null ? null : openMenu,
+                child: SizedBox.square(
+                  dimension: _composerControlTapDimension,
+                  child: Center(
+                    child: IconButton.filled(
+                      key: const ValueKey('acp-primary-button-visual'),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(
+                        width: _composerControlVisualDimension,
+                        height: _composerControlVisualDimension,
+                      ),
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size.square(
+                          _composerControlVisualDimension,
+                        ),
+                        maximumSize: const Size.square(
+                          _composerControlVisualDimension,
+                        ),
+                        padding: EdgeInsets.zero,
+                        backgroundColor: backgroundColor,
+                        foregroundColor: foregroundColor,
+                        disabledBackgroundColor: scheme.surfaceContainerHighest,
+                        disabledForegroundColor: scheme.onSurfaceVariant
+                            .withAlpha(110),
+                      ),
+                      onPressed: onPressed,
+                      icon: Icon(icon, size: iconSize),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -76,6 +76,7 @@ import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
+import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
 
@@ -96,6 +97,59 @@ class _ChildWorkspaceManager extends FakeAcpSessionManager {
   @override
   String? childWorkingDirectory(AcpSessionKey key, String child) =>
       child == 'nested' ? '/work/child' : null;
+}
+
+class _SteeringChatManager extends FakeAcpSessionManager {
+  _SteeringChatManager(
+    AcpSessionState session,
+    this.outcome, {
+    this.stillQueued = true,
+  }) : super(sessions: [session]);
+
+  final AcpSteeringOutcome? outcome;
+  final bool stillQueued;
+  final steered = <(AcpSessionKey, String)>[];
+
+  @override
+  Future<AcpPromptResult> prompt(
+    AcpSessionKey key,
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
+    sentPrompts.add(List<AcpContentBlock>.of(content));
+    sentPromptKeys.add(key);
+    final timeline = AcpTimelineBuilder();
+    final id = timeline.appendLocalUserPrompt(content, queued: true);
+    final session = state.byKeyValue(key.value)!;
+    emit(
+      AcpSessionManagerState(
+        sessions: [session.copyWith(timeline: timeline.snapshot())],
+      ),
+    );
+    onQueued?.call(id);
+    return Future.value(
+      const AcpPromptResult(stopReason: AcpStopReason.endTurn),
+    );
+  }
+
+  @override
+  Future<AcpSteeringOutcome?> steerQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+  ) async {
+    steered.add((key, localMessageId));
+    if (!stillQueued) {
+      final session = state.byKeyValue(key.value)!;
+      emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(timeline: AcpTimelineBuilder().snapshot()),
+          ],
+        ),
+      );
+    }
+    return outcome;
+  }
 }
 
 Widget _wrap(
@@ -3557,7 +3611,7 @@ void main() {
         text,
       );
       await tester.pump();
-      await tester.tap(find.byTooltip('Send'));
+      await tester.tap(findTooltip('Send'));
       await tester.pumpAndSettle();
     }
 
@@ -3609,10 +3663,7 @@ void main() {
       expect(
         tester
             .widget<IconButton>(
-              find.ancestor(
-                of: find.byTooltip('Send'),
-                matching: find.byType(IconButton),
-              ),
+              find.byKey(const ValueKey('acp-primary-button-visual')),
             )
             .onPressed,
         isNull,
@@ -4933,6 +4984,68 @@ void main() {
       expect(tester.getSize(surface).height, 55);
     },
   );
+
+  for (final (outcome, stillQueued) in [
+    (AcpSteeringOutcome.injected, true),
+    (AcpSteeringOutcome.declined, true),
+    (null, true),
+    (null, false),
+  ]) {
+    testWidgets('chat steers a new draft: $outcome, queued: $stillQueued', (
+      tester,
+    ) async {
+      final session = fakeAcpSession(promptStatus: AcpPromptStatus.streaming)
+          .copyWith(
+            initialization: const AcpInitializeResult(
+              protocolVersion: 1,
+              meta: {'steering': true},
+            ),
+          );
+      final manager = _SteeringChatManager(
+        session,
+        outcome,
+        stillQueued: stillQueued,
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          overrides: [
+            settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final field = find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, 'change direction');
+      await tester.pump();
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pumpAndSettle();
+
+      expect(manager.sentPromptKeys, [session.key]);
+      expect(
+        (manager.sentPrompts.single.single as AcpTextContent).text,
+        'change direction',
+      );
+      expect(manager.steered.single.$1, session.key);
+      expect(manager.steered.single.$2, isNotEmpty);
+      expect(
+        find.text(
+          'This turn couldn’t take the message. It will send in queue order.',
+        ),
+        outcome == AcpSteeringOutcome.declined ||
+                (outcome == null && stillQueued)
+            ? findsOneWidget
+            : findsNothing,
+      );
+    });
+  }
 
   testWidgets('queued messages can be edited in-place and cancelled from the '
       'chat screen', (tester) async {

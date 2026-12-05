@@ -3673,6 +3673,78 @@ void registerDomainServicesAcpSessionManagerTests() {
         }
       });
 
+      for (final outcome in ['injected', 'promptRequired']) {
+        test(
+          'steers a composer draft with $outcome and preserves queue order',
+          () async {
+            final server = _FakeAcpServer(supportsSteering: true)
+              ..holdPrompts = true;
+            final local = buildManagerWith(
+              _FakeConnector(serverFactory: (_, _) => server),
+            );
+            final launch = await local.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.codex,
+              cwd: '/repo',
+            );
+            final key = (launch as AcpSessionLaunchStarted).key;
+            final active = local.prompt(key, const [AcpTextContent('active')]);
+            final earlier = local.prompt(key, const [
+              AcpTextContent('earlier'),
+            ]);
+            final composer = AcpComposerController(
+              manager: local,
+              sessionKey: key,
+              initialSession: local.state.byKeyValue(key.value),
+            )..setText('change direction');
+            addTearDown(composer.dispose);
+
+            Future<AcpSteeringOutcome?>? steering;
+            expect(
+              await composer.send(
+                onQueued: (submittedKey, id) {
+                  steering = local.steerQueuedPrompt(submittedKey, id);
+                },
+              ),
+              isTrue,
+            );
+            await _pump();
+            expect(server.steeringRequests.single['prompt'], [
+              const AcpTextContent('change direction').toJson(),
+            ]);
+            expect(server.promptInputs, hasLength(1));
+
+            server.steeringGate.complete(outcome);
+            expect(
+              await steering,
+              outcome == 'injected'
+                  ? AcpSteeringOutcome.injected
+                  : AcpSteeringOutcome.declined,
+            );
+            server.completeNextPrompt();
+            await active;
+            await _pump();
+            expect(server.promptInputs.last, [
+              const AcpTextContent('earlier').toJson(),
+            ]);
+            server.completeNextPrompt();
+            await earlier;
+            await _pump();
+            if (outcome == 'promptRequired') {
+              expect(server.promptInputs.last, [
+                const AcpTextContent('change direction').toJson(),
+              ]);
+              server.completeNextPrompt();
+              await _pump();
+            }
+            expect(
+              server.promptInputs,
+              hasLength(outcome == 'injected' ? 2 : 3),
+            );
+          },
+        );
+      }
+
       test(
         'an injected steer stays consumed when the original prompt is refused',
         () async {
