@@ -521,3 +521,113 @@ func TestAcpBackgroundWorkClearsCopilotAsyncShellOnExitStopAndMissingShell(t *te
 		t.Fatalf("after list_bash completing job-, commands = %+v, want only taskId=job", cmds)
 	}
 }
+
+func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 5, 7, 20, 0, 0, time.UTC)
+	bridge := &acpBridge{
+		id:        "bg-agy",
+		state:     "running",
+		clients:   map[string]*acpBridgeClient{},
+		done:      make(chan struct{}),
+		startedAt: now,
+		now:       func() time.Time { return now },
+	}
+	t.Cleanup(func() { close(bridge.done) })
+
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "pending",
+		Capabilities: []string{acpBackgroundWorkCapability},
+	})
+	defer peer.Close()
+	_ = readTestAcpFrame(t, reader, peer) // hello
+	_ = readTestAcpFrame(t, reader, peer) // replay_end
+
+	readSnap := func() []acpBackgroundWatchItem {
+		t.Helper()
+		frame := readTestAcpFrame(t, reader, peer)
+		if frame.Type != "output" || frame.Sequence != 0 {
+			t.Fatalf("expected unsequenced snapshot frame, got %+v", frame)
+		}
+		var rpc struct {
+			Method string `json:"method"`
+			Params struct {
+				Watches []acpBackgroundWatchItem `json:"watches"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(frame.Data, &rpc); err != nil {
+			t.Fatalf("unmarshal snapshot: %v", err)
+		}
+		if rpc.Method != acpBackgroundWorkSnapshotMethod {
+			t.Fatalf("method = %q, want %q", rpc.Method, acpBackgroundWorkSnapshotMethod)
+		}
+		return rpc.Params.Watches
+	}
+
+	// Failed swarm add never broadcasts a snapshot.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"bad_add","name":"swarm","status":"in_progress","rawInput":{"action":"add","name":"scout","model":"bad"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"bad_add","name":"swarm","status":"failed","rawInput":{"action":"add","name":"scout","model":"bad"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+
+	// Completed swarm add broadcasts live swarm watch.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_scout","name":"swarm","status":"completed","rawInput":{"action":"add","name":"scout","brief":"Hello"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches := readSnap()
+	if len(watches) != 1 || watches[0].Kind != "swarm" || watches[0].TaskID != "swarm:scout" || watches[0].Description != "scout" {
+		t.Fatalf("after swarm add, watches = %+v", watches)
+	}
+
+	// Add swarm monitor + sharded review group.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_mon","name":"swarm","status":"completed","rawInput":{"action":"add","name":"monitor","brief":"Watch stalls"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_rev","name":"swarm","status":"completed","rawInput":{"action":"add","name":"review","tasks":["a.go","b.go"]}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 3 || watches[2].Description != "review (×2)" {
+		t.Fatalf("after sharded add, watches = %+v", watches)
+	}
+
+	// Antigravity schedule (no rawOutput) and run_workflow show while in_progress
+	// and clear immediately when status transitions to completed.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"agy_sched","name":"schedule","status":"in_progress","rawInput":{"DurationSeconds":120,"Prompt":"Check CI"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 4 || watches[3].Kind != "schedule" {
+		t.Fatalf("after agy schedule in_progress, watches = %+v", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"agy_sched","name":"schedule","status":"completed","rawInput":{"DurationSeconds":120,"Prompt":"Check CI"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 3 {
+		t.Fatalf("after agy schedule completed (killed/fired), watches = %+v, want 3", watches)
+	}
+
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"agy_wf","name":"run_workflow","status":"in_progress","rawInput":{"Description":"Run fan-out","WaitMsBeforeAsync":0}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 4 || watches[3].Kind != "workflow" || watches[3].Description != "Run fan-out" {
+		t.Fatalf("after run_workflow in_progress, watches = %+v", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"agy_wf","name":"run_workflow","status":"completed","rawInput":{"Description":"Run fan-out","WaitMsBeforeAsync":0}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 3 {
+		t.Fatalf("after run_workflow completed, watches = %+v, want 3", watches)
+	}
+
+	// Kill scout & review, and post coordinator `[done]` to clear monitor.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"kill_scout","name":"swarm","status":"completed","rawInput":{"action":"kill","name":"scout"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"kill_rev","name":"swarm","status":"completed","rawInput":{"action":"kill","name":"review"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"post_done","name":"post_message","status":"completed","rawInput":{"text":"[done] Complete"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 0 {
+		t.Fatalf("after killing workers and posting [done], watches = %+v, want empty", watches)
+	}
+}

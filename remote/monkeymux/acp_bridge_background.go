@@ -301,7 +301,19 @@ func (t *acpBackgroundTracker) observeTool(
 		}
 	}
 
-	if watch, ok := view.watch(); ok && (view.status == "completed" || view.status == "in_progress" || view.status == "paused") {
+	watch, hasWatch := view.watch()
+	watchActive := false
+	if hasWatch {
+		switch {
+		case watch.activeOnlyWhileRunning:
+			watchActive = view.status == "in_progress" || view.status == "paused"
+		case watch.startsOnlyWhenCompleted:
+			watchActive = view.status == "completed"
+		default:
+			watchActive = view.status == "completed" || view.status == "in_progress" || view.status == "paused"
+		}
+	}
+	if watchActive {
 		existing, hasExisting := t.watches[key]
 		startedAt := now.UTC()
 		if hasExisting && existing.StartedAtMs > 0 {
@@ -366,8 +378,8 @@ func (t *acpBackgroundTracker) observeTool(
 	}
 
 	_, hasCmd := t.commands[key]
-	_, hasWatch := t.watches[key]
-	if !finished || hasCmd || hasWatch {
+	_, hasLiveWatch := t.watches[key]
+	if !finished || hasCmd || hasLiveWatch {
 		t.putCall(key, view)
 	} else {
 		t.removeCall(key)
@@ -534,7 +546,7 @@ func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(item
 	if len(t.watches) > 0 {
 		kept := t.watchOrder[:0]
 		for _, key := range t.watchOrder {
-			if item, ok := t.watches[key]; ok && item.TaskID == taskID &&
+			if item, ok := t.watches[key]; ok && acpMatchesStoppedTaskID(item.TaskID, taskID) &&
 				(sameScope == nil || sameScope(item.SessionID)) {
 				delete(t.watches, key)
 				if _, hasCmd := t.commands[key]; !hasCmd {
@@ -548,6 +560,29 @@ func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(item
 		t.watchOrder = kept
 	}
 	return removed
+}
+
+func acpMatchesStoppedTaskID(itemTaskID, stoppedTaskID string) bool {
+	if itemTaskID == stoppedTaskID {
+		return true
+	}
+	if !strings.HasPrefix(stoppedTaskID, "swarm:") {
+		return false
+	}
+	prefix := stoppedTaskID + "-"
+	if !strings.HasPrefix(itemTaskID, prefix) {
+		return false
+	}
+	suffix := itemTaskID[len(prefix):]
+	if suffix == "" {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *acpBackgroundToolView) merge(
@@ -652,14 +687,16 @@ type acpBackgroundCommandFacts struct {
 }
 
 type acpBackgroundWatchFacts struct {
-	taskID             string
-	kind               string
-	description        string
-	scheduleExpression string
-	timeout            time.Duration
-	scheduledForMs     int64
-	persistent         bool
-	recurring          bool
+	taskID                  string
+	kind                    string
+	description             string
+	scheduleExpression      string
+	timeout                 time.Duration
+	scheduledForMs          int64
+	persistent              bool
+	recurring               bool
+	activeOnlyWhileRunning  bool
+	startsOnlyWhenCompleted bool
 }
 
 func (v *acpBackgroundToolView) resultTexts() [3]string {
@@ -759,6 +796,9 @@ func (v *acpBackgroundToolView) watch() (acpBackgroundWatchFacts, bool) {
 	if w, ok := v.monitorWatch(); ok {
 		return w, true
 	}
+	if w, ok := v.swarmWatch(); ok {
+		return w, true
+	}
 	if w, ok := v.scheduleWakeupWatch(); ok {
 		return w, true
 	}
@@ -773,6 +813,30 @@ func (v *acpBackgroundToolView) watch() (acpBackgroundWatchFacts, bool) {
 
 func (v *acpBackgroundToolView) monitorWatch() (acpBackgroundWatchFacts, bool) {
 	norm := strings.ToLower(strings.TrimSpace(v.name))
+	if norm == "swarm_wait" {
+		id := strings.TrimSpace(v.toolCallID)
+		if id == "" {
+			return acpBackgroundWatchFacts{}, false
+		}
+		mentionsOnly := true
+		if b, ok := v.input["mentions_only"].(bool); ok && !b {
+			mentionsOnly = false
+		}
+		if b, ok := v.input["mentionsOnly"].(bool); ok && !b {
+			mentionsOnly = false
+		}
+		desc := "Swarm board"
+		if !mentionsOnly {
+			desc = "Swarm board updates"
+		}
+		return acpBackgroundWatchFacts{
+			taskID:                 id,
+			kind:                   "monitor",
+			description:            desc,
+			persistent:             true,
+			activeOnlyWhileRunning: true,
+		}, true
+	}
 	trimmedTitle := strings.ToLower(strings.TrimSpace(v.title))
 	started := v.leadingMatch(acpWatchStartedPattern)
 	isMonitorName := norm == "monitor"
@@ -853,17 +917,18 @@ func (v *acpBackgroundToolView) scheduleWakeupWatch() (acpBackgroundWatchFacts, 
 	if isGenericSchedule && timeout <= 0 && scheduledForMs <= 0 {
 		return acpBackgroundWatchFacts{}, false
 	}
-	taskID := acpFirstIdentifier(resp, "taskId", "task_id", "TaskId", "id")
-	if taskID == "" {
+	explicitTaskID := acpFirstIdentifier(resp, "taskId", "task_id", "TaskId", "id")
+	if explicitTaskID == "" {
 		if m := acpIDParenPattern.FindStringSubmatch(text); len(m) > 1 {
-			taskID = m[1]
+			explicitTaskID = m[1]
 		}
 	}
-	if taskID == "" {
+	if explicitTaskID == "" {
 		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
-			taskID = m[1]
+			explicitTaskID = m[1]
 		}
 	}
+	taskID := explicitTaskID
 	if taskID == "" {
 		taskID = strings.TrimSpace(v.toolCallID)
 	}
@@ -872,11 +937,45 @@ func (v *acpBackgroundToolView) scheduleWakeupWatch() (acpBackgroundWatchFacts, 
 	}
 	desc := strings.TrimSpace(acpFirstString(v.input, "reason", "description", "Prompt", "prompt"))
 	return acpBackgroundWatchFacts{
-		taskID:         taskID,
-		kind:           "schedule",
-		description:    desc,
-		timeout:        timeout,
-		scheduledForMs: scheduledForMs,
+		taskID:                 taskID,
+		kind:                   "schedule",
+		description:            desc,
+		timeout:                timeout,
+		scheduledForMs:         scheduledForMs,
+		activeOnlyWhileRunning: isGenericSchedule && explicitTaskID == "" && scheduledForMs <= 0,
+	}, true
+}
+
+func (v *acpBackgroundToolView) swarmWatch() (acpBackgroundWatchFacts, bool) {
+	if strings.ToLower(strings.TrimSpace(v.name)) != "swarm" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	action := strings.ToLower(strings.TrimSpace(acpFirstString(v.input, "action", "Action")))
+	if action != "add" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	workerName := strings.TrimSpace(acpMapString(v.input, "name"))
+	if workerName == "" {
+		return acpBackgroundWatchFacts{}, false
+	}
+	tasksCount := acpFirstInt64(v.input, "tasksCount")
+	copies := acpFirstInt64(v.input, "n")
+	groupCount := int64(1)
+	if tasksCount > 1 {
+		groupCount = tasksCount
+	} else if copies > 1 {
+		groupCount = copies
+	}
+	desc := workerName
+	if groupCount > 1 {
+		desc = workerName + " (×" + strconv.FormatInt(groupCount, 10) + ")"
+	}
+	return acpBackgroundWatchFacts{
+		taskID:                  "swarm:" + strings.ToLower(workerName),
+		kind:                    "swarm",
+		description:             desc,
+		persistent:              true,
+		startsOnlyWhenCompleted: true,
 	}, true
 }
 
@@ -897,17 +996,18 @@ func (v *acpBackgroundToolView) cronWatch() (acpBackgroundWatchFacts, bool) {
 		cronExpr = strings.TrimSpace(acpMapString(resp, "cron"))
 	}
 	text := v.joinedResultText()
-	taskID := acpFirstIdentifier(resp, "id", "jobId", "job_id", "taskId", "task_id", "TaskId")
-	if taskID == "" {
+	explicitTaskID := acpFirstIdentifier(resp, "id", "jobId", "job_id", "taskId", "task_id", "TaskId")
+	if explicitTaskID == "" {
 		if m := acpIDParenPattern.FindStringSubmatch(text); len(m) > 1 {
-			taskID = m[1]
+			explicitTaskID = m[1]
 		}
 	}
-	if taskID == "" {
+	if explicitTaskID == "" {
 		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
-			taskID = m[1]
+			explicitTaskID = m[1]
 		}
 	}
+	taskID := explicitTaskID
 	if taskID == "" {
 		taskID = strings.TrimSpace(v.toolCallID)
 	}
@@ -929,51 +1029,58 @@ func (v *acpBackgroundToolView) cronWatch() (acpBackgroundWatchFacts, bool) {
 	}
 	desc := strings.TrimSpace(acpFirstString(v.input, "prompt", "Prompt", "description"))
 	return acpBackgroundWatchFacts{
-		taskID:             taskID,
-		kind:               "cron",
-		description:        desc,
-		scheduleExpression: cronExpr,
-		timeout:            timeout,
-		persistent:         recurring || timeout == 0,
-		recurring:          recurring,
+		taskID:                 taskID,
+		kind:                   "cron",
+		description:            desc,
+		scheduleExpression:     cronExpr,
+		timeout:                timeout,
+		persistent:             recurring || timeout == 0,
+		recurring:              recurring,
+		activeOnlyWhileRunning: isScheduleCron && explicitTaskID == "",
 	}, true
 }
 
 func (v *acpBackgroundToolView) workflowWatch() (acpBackgroundWatchFacts, bool) {
 	norm := strings.ToLower(strings.TrimSpace(v.name))
+	isRunWorkflow := norm == "run_workflow"
 	resp := v.responseMap()
 	workflowName := strings.TrimSpace(acpFirstString(v.input, "workflow_name", "workflowName"))
 	if workflowName == "" {
 		workflowName = strings.TrimSpace(acpFirstString(resp, "workflowName", "workflow_name"))
 	}
-	if norm != "workflow" && workflowName == "" {
+	if norm != "workflow" && !isRunWorkflow && workflowName == "" {
 		return acpBackgroundWatchFacts{}, false
 	}
 	text := v.joinedResultText()
-	taskID := acpFirstIdentifier(resp, "taskId", "task_id")
-	if taskID == "" {
+	explicitTaskID := acpFirstIdentifier(resp, "taskId", "task_id")
+	if explicitTaskID == "" {
 		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
-			taskID = m[1]
+			explicitTaskID = m[1]
 		}
 	}
+	taskID := explicitTaskID
 	if taskID == "" {
 		taskID = strings.TrimSpace(v.toolCallID)
 	}
 	if taskID == "" {
 		return acpBackgroundWatchFacts{}, false
 	}
-	desc := strings.TrimSpace(acpMapString(v.input, "description"))
+	desc := strings.TrimSpace(acpFirstString(v.input, "Description", "description"))
 	if desc == "" {
 		desc = workflowName
+	}
+	if desc == "" {
+		desc = acpPathBasename(acpMapString(v.input, "ScriptPath"))
 	}
 	if desc == "" {
 		desc = strings.TrimSpace(v.title)
 	}
 	return acpBackgroundWatchFacts{
-		taskID:      taskID,
-		kind:        "workflow",
-		description: desc,
-		persistent:  true,
+		taskID:                 taskID,
+		kind:                   "workflow",
+		description:            desc,
+		persistent:             true,
+		activeOnlyWhileRunning: isRunWorkflow && explicitTaskID == "",
 	}, true
 }
 
@@ -985,6 +1092,15 @@ func (v *acpBackgroundToolView) stoppedTaskID() string {
 	normTitle := strings.ToLower(strings.TrimSpace(v.title))
 	hasCommand := acpMapString(v.input, "command") != ""
 	action := strings.ToLower(strings.TrimSpace(acpFirstString(v.input, "Action", "action")))
+	if norm == "swarm" && action == "kill" {
+		if target := strings.TrimSpace(acpMapString(v.input, "name")); target != "" {
+			return "swarm:" + strings.ToLower(target)
+		}
+		return ""
+	}
+	if norm == "post_message" && acpMapBool(v.input, "postDone") {
+		return "swarm:monitor"
+	}
 	stopTool := norm == "taskstop" ||
 		norm == "killshell" ||
 		norm == "killbash" ||
@@ -1268,13 +1384,37 @@ func acpSlimInputMap(input map[string]any) map[string]any {
 		"reason", "prompt", "Prompt",
 		"cron", "CronExpression", "cronExpression", "recurring", "durable",
 		"IsDaemon", "isDaemon", "TimerCondition", "timerCondition",
-		"workflow_name", "workflowName", "Action", "action",
+		"workflow_name", "workflowName", "Description", "ScriptPath",
+		"Action", "action", "name", "n", "mentions_only", "mentionsOnly",
 	} {
 		if value, ok := acpSlimValue(input[key]); ok {
 			slim[key] = value
 		}
 	}
+	if tasks, ok := input["tasks"].([]any); ok && len(tasks) > 0 {
+		slim["tasksCount"] = float64(len(tasks))
+	}
+	if text, ok := input["text"].(string); ok && strings.HasPrefix(strings.ToLower(strings.TrimLeft(text, " \t\r\n")), "[done]") {
+		slim["postDone"] = true
+	}
 	return slim
+}
+
+func acpPathBasename(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	slash := strings.LastIndexByte(trimmed, '/')
+	backslash := strings.LastIndexByte(trimmed, '\\')
+	cut := slash
+	if backslash > cut {
+		cut = backslash
+	}
+	if cut >= 0 {
+		trimmed = trimmed[cut+1:]
+	}
+	return strings.TrimSpace(trimmed)
 }
 
 func acpSlimValue(value any) (any, bool) {

@@ -261,5 +261,87 @@ void registerAcpBackgroundActivityTests() {
       expect(scheduleItems.single.phase, AcpActivityPhase.waiting);
       expect(acpActivitySummary(scheduleItems), 'Scheduled: Check deploy');
     });
+
+    test('presents live Antigravity swarm workers with distinct summary, '
+        'header status, and active tool card badge', () {
+      final swarmTimeline = _timeline([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_add',
+          'name': 'swarm',
+          'title': 'Run swarm',
+          'kind': 'other',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'scout', 'brief': 'Check'},
+        },
+      ]);
+      final singleSwarm = _session(
+        swarmTimeline,
+        work: AcpBackgroundWork(
+          watches: {
+            'call_swarm_add': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'swarm:scout',
+              kind: AcpBackgroundWatchKind.swarm,
+              description: 'scout',
+              startedAt: _started,
+            ),
+          },
+        ),
+      );
+      final card = _card(singleSwarm);
+      expect(card.status, p.AcpToolStatus.running);
+      expect(card.backgroundStatusLabel, 'in swarm');
+      expect(card.completedAt, isNull);
+      expect(acpSessionActivityDisplay(singleSwarm).label, 'swarm');
+      expect(acpSessionActivityDisplay(singleSwarm).isReady, isTrue);
+
+      final singleItems = acpOngoingActivity(
+        singleSwarm,
+        mapAcpSessionTimeline(singleSwarm),
+        const [],
+      );
+      expect(singleItems.single.kind, AcpActivityKind.swarm);
+      expect(singleItems.single.phase, AcpActivityPhase.waiting);
+      expect(singleItems.single.title, 'Swarm: scout');
+      expect(singleItems.single.detail, 'Swarm · Active');
+      expect(acpActivitySummary(singleItems), 'Swarm: scout');
+
+      final multiSwarm = _session(
+        swarmTimeline,
+        work: AcpBackgroundWork(
+          watches: {
+            'call_swarm_add': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'swarm:scout',
+              kind: AcpBackgroundWatchKind.swarm,
+              description: 'scout',
+              startedAt: _started,
+            ),
+            'call_swarm_2': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'swarm:verifier',
+              kind: AcpBackgroundWatchKind.swarm,
+              description: 'verifier',
+              startedAt: _started,
+            ),
+            'call_wait': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'call_wait',
+              description: 'Swarm board',
+              startedAt: _started,
+            ),
+          },
+        ),
+      );
+      expect(acpSessionActivityDisplay(multiSwarm).label, '2 swarm');
+      expect(acpSessionActivityDisplay(multiSwarm).isReady, isTrue);
+      final multiItems = acpOngoingActivity(
+        multiSwarm,
+        mapAcpSessionTimeline(multiSwarm),
+        const [],
+      );
+      expect(acpActivitySummary(multiItems), '2 swarm · 1 watching');
+    });
   });
 }

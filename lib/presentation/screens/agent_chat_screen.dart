@@ -29,6 +29,8 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
+import '../../domain/models/acp_background_work.dart'
+    show AcpBackgroundWatchKind;
 import '../../domain/models/acp_composer_draft.dart';
 import '../../domain/models/acp_content.dart'
     show AcpContentBlock, AcpTextContent;
@@ -4007,9 +4009,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final title = acpSessionDisplayTitle(session);
     final activeForeground =
         session.hasActiveWork || session.promptStatus != AcpPromptStatus.idle;
+    final hasSwarm = session.backgroundWork.watches.values.any(
+      (watch) => watch.kind == AcpBackgroundWatchKind.swarm,
+    );
     final message = activeForeground
         ? '${session.providerLabel} is still working on the remote host. '
               'Stopping ends the active turn and shuts down the remote session.'
+        : hasSwarm
+        ? '${session.providerLabel} still has active swarm workers on the '
+              'remote host. Stopping ends them and shuts down the remote '
+              'session.'
         : '${session.providerLabel} still has active monitors or scheduled '
               'tasks on the remote host. Stopping ends them and shuts down the '
               'remote session.';

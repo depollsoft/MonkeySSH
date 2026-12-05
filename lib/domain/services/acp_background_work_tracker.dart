@@ -349,20 +349,36 @@ class AcpBackgroundWorkTracker {
     final existingWatch = watches[id];
     final snapshotBackedWatch =
         existingWatch != null && _snapshotWatchIds.contains(id);
+    final completedRunningOnlyWatch =
+        watch != null &&
+        watch.activeOnlyWhileRunning &&
+        status == AcpToolStatus.completed;
     final watchActive =
-        status == AcpToolStatus.completed ||
-        status == AcpToolStatus.inProgress ||
-        status == AcpToolStatus.paused ||
-        (snapshotBackedWatch && status == null);
+        watch != null &&
+        (watch.activeOnlyWhileRunning
+            ? (status == AcpToolStatus.inProgress ||
+                  status == AcpToolStatus.paused ||
+                  (snapshotBackedWatch && status == null))
+            : watch.startsOnlyWhenCompleted
+            ? (status == AcpToolStatus.completed ||
+                  (snapshotBackedWatch && status == null))
+            : (status == AcpToolStatus.completed ||
+                  status == AcpToolStatus.inProgress ||
+                  status == AcpToolStatus.paused ||
+                  (snapshotBackedWatch && status == null)));
     if (status == AcpToolStatus.failed ||
         status == AcpToolStatus.cancelled ||
-        view.isDisqualifiedWatch) {
+        view.isDisqualifiedWatch ||
+        completedRunningOnlyWatch) {
       final removed = watches.remove(id) != null;
       _snapshotWatchIds.remove(id);
-      if (view.isDisqualifiedWatch || watch != null || removed) {
+      if (view.isDisqualifiedWatch ||
+          completedRunningOnlyWatch ||
+          watch != null ||
+          removed) {
         _recordExcluded(_excludedWatchIds, id);
       }
-    } else if (watch != null && watchActive) {
+    } else if (watchActive) {
       final now = _clock();
       final startedAt = existingWatch?.startedAt ?? now;
       final DateTime? expiresAt;
@@ -428,7 +444,7 @@ class AcpBackgroundWorkTracker {
       );
       watches.removeWhere(
         (_, item) =>
-            item.taskId == stopped &&
+            _matchesStoppedTaskId(item.taskId, stopped) &&
             (sameScope == null || sameScope(item.sessionId)),
       );
     }
@@ -495,6 +511,20 @@ class AcpBackgroundWorkTracker {
     while (excluded.length > _maxTrackedCalls) {
       excluded.remove(excluded.first);
     }
+  }
+
+  static bool _matchesStoppedTaskId(String itemTaskId, String stoppedTaskId) {
+    if (itemTaskId == stoppedTaskId) return true;
+    if (!stoppedTaskId.startsWith('swarm:')) return false;
+    final prefix = '$stoppedTaskId-';
+    if (!itemTaskId.startsWith(prefix)) return false;
+    final suffix = itemTaskId.substring(prefix.length);
+    if (suffix.isEmpty) return false;
+    for (var i = 0; i < suffix.length; i++) {
+      final code = suffix.codeUnitAt(i);
+      if (code < 0x30 || code > 0x39) return false;
+    }
+    return true;
   }
 
   static void _trim(Map<String, Object> items) {

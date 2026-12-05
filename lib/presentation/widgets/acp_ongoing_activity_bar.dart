@@ -320,9 +320,11 @@ AcpOngoingActivitySummary? resolveAcpOngoingActivitySummary({
       : first?.phase == AcpActivityPhase.plan
       ? Icons.checklist_rounded
       : first?.phase == AcpActivityPhase.waiting
-      ? (first?.kind == AcpActivityKind.schedule
-            ? Icons.schedule_outlined
-            : Icons.visibility_outlined)
+      ? (switch (first?.kind) {
+          AcpActivityKind.schedule => Icons.schedule_outlined,
+          AcpActivityKind.swarm => Icons.hub_outlined,
+          _ => Icons.visibility_outlined,
+        })
       : Icons.graphic_eq_rounded;
   return AcpOngoingActivitySummary(
     label: label,
@@ -423,6 +425,7 @@ class AcpOngoingActivityList extends StatelessWidget {
           AcpActivityKind.background => Icons.terminal,
           AcpActivityKind.watch => Icons.visibility_outlined,
           AcpActivityKind.schedule => Icons.schedule_outlined,
+          AcpActivityKind.swarm => Icons.hub_outlined,
         };
         return InkWell(
           onTap: () => onSelect(item.target),

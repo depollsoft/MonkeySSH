@@ -108,6 +108,20 @@ List<AcpOngoingItem> acpBackgroundActivity(
             until: until,
           ),
         );
+      case AcpBackgroundWatchKind.swarm:
+        final title = description == null
+            ? 'Swarm worker'
+            : 'Swarm: $description';
+        const detail = 'Swarm · Active';
+        items.add(
+          AcpOngoingItem(
+            AcpActivityKind.swarm,
+            AcpActivityPhase.waiting,
+            title,
+            detail,
+            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+          ),
+        );
     }
   }
   return items;

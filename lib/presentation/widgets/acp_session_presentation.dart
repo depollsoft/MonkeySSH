@@ -67,18 +67,22 @@ final class AcpActivitySnapshot {
     required this.completedPlanItemCount,
     this.watchingCount = 0,
     this.scheduledCount = 0,
+    this.swarmCount = 0,
   });
 
   /// Extracts presentation-relevant fields without retaining transcript data.
   factory AcpActivitySnapshot.fromSession(AcpSessionState session) {
     var watchingCount = 0;
     var scheduledCount = 0;
+    var swarmCount = 0;
     for (final watch in session.backgroundWork.watches.values) {
-      if (watch.kind == AcpBackgroundWatchKind.schedule ||
-          watch.kind == AcpBackgroundWatchKind.cron) {
-        scheduledCount++;
-      } else {
-        watchingCount++;
+      switch (watch.kind) {
+        case AcpBackgroundWatchKind.schedule || AcpBackgroundWatchKind.cron:
+          scheduledCount++;
+        case AcpBackgroundWatchKind.swarm:
+          swarmCount++;
+        case AcpBackgroundWatchKind.monitor || AcpBackgroundWatchKind.workflow:
+          watchingCount++;
       }
     }
     return AcpActivitySnapshot(
@@ -95,6 +99,7 @@ final class AcpActivitySnapshot {
           .length,
       watchingCount: watchingCount,
       scheduledCount: scheduledCount,
+      swarmCount: swarmCount,
     );
   }
 
@@ -123,6 +128,9 @@ final class AcpActivitySnapshot {
   /// Live scheduled wakeups or session-scoped cron jobs waiting to fire.
   final int scheduledCount;
 
+  /// Live swarm workers spawned on this session.
+  final int swarmCount;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -134,7 +142,8 @@ final class AcpActivitySnapshot {
           planItemCount == other.planItemCount &&
           completedPlanItemCount == other.completedPlanItemCount &&
           watchingCount == other.watchingCount &&
-          scheduledCount == other.scheduledCount;
+          scheduledCount == other.scheduledCount &&
+          swarmCount == other.swarmCount;
 
   @override
   int get hashCode => Object.hash(
@@ -146,6 +155,7 @@ final class AcpActivitySnapshot {
     completedPlanItemCount,
     watchingCount,
     scheduledCount,
+    swarmCount,
   );
 }
 
@@ -274,6 +284,16 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
 
   switch (snapshot.promptStatus) {
     case AcpPromptStatus.idle when !snapshot.activeWork:
+      if (snapshot.swarmCount > 0) {
+        return AcpStatusDisplay(
+          label: snapshot.swarmCount == 1
+              ? 'swarm'
+              : '${snapshot.swarmCount} swarm',
+          icon: Icons.hub_outlined,
+          tone: AcpStatusTone.active,
+          isReady: true,
+        );
+      }
       if (snapshot.watchingCount > 0) {
         return const AcpStatusDisplay(
           label: 'watching',

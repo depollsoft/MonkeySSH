@@ -68,8 +68,14 @@ const _inputKeys = <String>[
   'timerCondition',
   'workflow_name',
   'workflowName',
+  'Description',
+  'ScriptPath',
   'Action',
   'action',
+  'name',
+  'n',
+  'mentions_only',
+  'mentionsOnly',
 ];
 
 // Result texts that announce background work. They must open a result, so
@@ -135,7 +141,10 @@ enum AcpBackgroundWatchKind {
   schedule('schedule'),
 
   /// Recurring or session-scoped cron job (`CronCreate`, `schedule` cron).
-  cron('cron');
+  cron('cron'),
+
+  /// Live swarm worker spawned by an orchestrator such as Antigravity's `swarm`.
+  swarm('swarm');
 
   const AcpBackgroundWatchKind(this.wireName);
 
@@ -147,6 +156,7 @@ enum AcpBackgroundWatchKind {
     'workflow' => workflow,
     'schedule' => schedule,
     'cron' => cron,
+    'swarm' => swarm,
     _ => monitor,
   };
 }
@@ -206,6 +216,8 @@ final class AcpBackgroundWatchFacts {
     this.hasExplicitTaskId = true,
     this.hasExplicitPersistence = false,
     this.hasExplicitRecurring = false,
+    this.activeOnlyWhileRunning = false,
+    this.startsOnlyWhenCompleted = false,
   });
 
   /// Agent task id that stop requests name (falls back to the tool call id
@@ -244,6 +256,15 @@ final class AcpBackgroundWatchFacts {
   /// Whether [recurring] was explicitly stated by the tool's metadata or kind
   /// rather than defaulted.
   final bool hasExplicitRecurring;
+
+  /// Whether the provider holds this tool call `in_progress` for its entire
+  /// lifetime and reports `completed` when it fires, finishes, or is killed
+  /// (for example Antigravity's `schedule`, `run_workflow`, and `swarm_wait`).
+  final bool activeOnlyWhileRunning;
+
+  /// Whether this background worker only becomes active once the spawn tool
+  /// call succeeds (for example Antigravity's `swarm(action: "add")`).
+  final bool startsOnlyWhenCompleted;
 }
 
 /// The parts of one tool call that background work is recognized from.
@@ -526,11 +547,30 @@ final class AcpBackgroundToolView {
         input['isDaemon'] == true;
   }
 
-  /// The watch, workflow, or scheduled wait this call started, or `null`.
+  /// The watch, workflow, swarm worker, or scheduled wait this call started,
+  /// or `null`.
   AcpBackgroundWatchFacts? get watch =>
-      _monitorWatch ?? _scheduleWakeupWatch ?? _cronWatch ?? _workflowWatch;
+      _monitorWatch ??
+      _swarmWatch ??
+      _scheduleWakeupWatch ??
+      _cronWatch ??
+      _workflowWatch;
 
   AcpBackgroundWatchFacts? get _monitorWatch {
+    if (_normalizedName == 'swarm_wait') {
+      final id = _nonBlank(toolCallId);
+      if (id == null) return null;
+      final mentionsOnly =
+          input['mentions_only'] != false && input['mentionsOnly'] != false;
+      return AcpBackgroundWatchFacts(
+        taskId: id,
+        description: mentionsOnly ? 'Swarm board' : 'Swarm board updates',
+        persistent: true,
+        hasExplicitTaskId: false,
+        hasExplicitPersistence: true,
+        activeOnlyWhileRunning: true,
+      );
+    }
     final text = _resultText;
     final started = _leading(_watchStartedPattern);
     final trimmedTitle = title?.trim().toLowerCase() ?? '';
@@ -626,6 +666,33 @@ final class AcpBackgroundToolView {
       timeout: timeout,
       scheduledFor: scheduledFor,
       hasExplicitTaskId: explicitTaskId != null,
+      activeOnlyWhileRunning:
+          isGenericSchedule && explicitTaskId == null && scheduledFor == null,
+    );
+  }
+
+  AcpBackgroundWatchFacts? get _swarmWatch {
+    if (_normalizedName != 'swarm') return null;
+    final action =
+        (AcpJson.string(input, 'action') ?? AcpJson.string(input, 'Action'))
+            ?.trim()
+            .toLowerCase();
+    if (action != 'add') return null;
+    final workerName = _nonBlank(AcpJson.string(input, 'name'));
+    if (workerName == null) return null;
+    final tasksCount = _integer(input['tasksCount']);
+    final copies = _integer(input['n']);
+    final groupCount = tasksCount != null && tasksCount > 1
+        ? tasksCount
+        : (copies != null && copies > 1 ? copies : 1);
+    final label = groupCount > 1 ? '$workerName (×$groupCount)' : workerName;
+    return AcpBackgroundWatchFacts(
+      taskId: 'swarm:${workerName.toLowerCase()}',
+      kind: AcpBackgroundWatchKind.swarm,
+      description: label,
+      persistent: true,
+      hasExplicitPersistence: true,
+      startsOnlyWhenCompleted: true,
     );
   }
 
@@ -687,11 +754,13 @@ final class AcpBackgroundToolView {
       hasExplicitTaskId: explicitTaskId != null,
       hasExplicitPersistence: explicitRecurring,
       hasExplicitRecurring: explicitRecurring,
+      activeOnlyWhileRunning: isScheduleCron && explicitTaskId == null,
     );
   }
 
   AcpBackgroundWatchFacts? get _workflowWatch {
     final tool = _normalizedName;
+    final isRunWorkflow = tool == 'run_workflow';
     final response = _responseOrJson;
     final workflowName = _nonBlank(
       AcpJson.string(input, 'workflow_name') ??
@@ -699,7 +768,9 @@ final class AcpBackgroundToolView {
           AcpJson.string(response, 'workflowName') ??
           AcpJson.string(response, 'workflow_name'),
     );
-    if (tool != 'workflow' && workflowName == null) return null;
+    if (tool != 'workflow' && !isRunWorkflow && workflowName == null) {
+      return null;
+    }
     final explicitTaskId =
         AcpJson.identifier(response, 'taskId') ??
         AcpJson.identifier(response, 'task_id') ??
@@ -710,12 +781,15 @@ final class AcpBackgroundToolView {
       taskId: taskId,
       kind: AcpBackgroundWatchKind.workflow,
       description:
+          _nonBlank(AcpJson.string(input, 'Description')) ??
           _nonBlank(AcpJson.string(input, 'description')) ??
           workflowName ??
+          _pathBasename(AcpJson.string(input, 'ScriptPath')) ??
           _nonBlank(title),
       persistent: true,
       hasExplicitTaskId: explicitTaskId != null,
       hasExplicitPersistence: true,
+      activeOnlyWhileRunning: isRunWorkflow && explicitTaskId == null,
     );
   }
 
@@ -734,6 +808,15 @@ final class AcpBackgroundToolView {
         (AcpJson.string(input, 'Action') ?? AcpJson.string(input, 'action'))
             ?.trim()
             .toLowerCase();
+    if (tool == 'swarm' && action == 'kill') {
+      final target = _nonBlank(AcpJson.string(input, 'name'));
+      return target == null ? null : 'swarm:${target.toLowerCase()}';
+    }
+    if (tool == 'post_message' && input['postDone'] == true) {
+      // A coordinator's bare `[done]` post signals the swarm stall monitor to
+      // go dormant.
+      return 'swarm:monitor';
+    }
     final stopTool =
         tool == 'taskstop' ||
         tool == 'killshell' ||
@@ -1420,7 +1503,27 @@ List<String> _mergeUniqueUnboundedIds(
 AcpJsonMap? _slimInput(Object? rawInput) {
   final input = AcpJson.object(rawInput);
   if (input == null) return null;
-  return {for (final key in _inputKeys) key: ?_slimValue(input[key])};
+  final slim = <String, Object?>{
+    for (final key in _inputKeys) key: ?_slimValue(input[key]),
+  };
+  if (input['tasks'] case final List<Object?> tasks when tasks.isNotEmpty) {
+    slim['tasksCount'] = tasks.length;
+  }
+  if (input['text'] case final String text
+      when text.trimLeft().toLowerCase().startsWith('[done]')) {
+    slim['postDone'] = true;
+  }
+  return slim;
+}
+
+String? _pathBasename(String? path) {
+  final trimmed = _nonBlank(path);
+  if (trimmed == null) return null;
+  final slash = trimmed.lastIndexOf('/');
+  final backslash = trimmed.lastIndexOf(r'\');
+  final cut = slash > backslash ? slash : backslash;
+  final name = cut >= 0 ? trimmed.substring(cut + 1) : trimmed;
+  return _nonBlank(name);
 }
 
 Object? _slimValue(Object? value) => switch (value) {

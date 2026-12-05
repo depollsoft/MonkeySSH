@@ -1467,6 +1467,7 @@ String _watchStatusLabel(d.AcpBackgroundWatchKind kind) => switch (kind) {
   d.AcpBackgroundWatchKind.workflow => 'in background',
   d.AcpBackgroundWatchKind.schedule ||
   d.AcpBackgroundWatchKind.cron => 'scheduled',
+  d.AcpBackgroundWatchKind.swarm => 'in swarm',
 };
 
 /// Formats opaque ACP tool input/output as bounded, YAML-like text and reports

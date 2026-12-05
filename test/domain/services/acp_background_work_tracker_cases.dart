@@ -933,5 +933,161 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       harness.elapse(const Duration(seconds: 8));
       expect(harness.tracker.state.agentTurn, isFalse);
     });
+
+    test('tracks Antigravity swarm workers, swarm_wait, run_workflow, and '
+        'in-progress schedule lifecycle accurately', () {
+      // Failed swarm add (e.g. invalid model) never appears as a live worker.
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'add_bad',
+            'name': 'swarm',
+            'status': 'in_progress',
+            'rawInput': {'action': 'add', 'name': 'scout', 'model': 'bad'},
+          },
+        ], promptOpen: true);
+      expect(harness.tracker.state.watches, isEmpty);
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_bad',
+          'name': 'swarm',
+          'status': 'failed',
+          'rawInput': {'action': 'add', 'name': 'scout', 'model': 'bad'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, isEmpty);
+
+      // Successful swarm adds create persistent swarm watches.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_scout',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'scout', 'brief': 'Check'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_w1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'worker-1', 'brief': 'Slice 1'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_w2',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'worker-2', 'brief': 'Slice 2'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_wdocs',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'worker-docs', 'brief': 'Docs'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_mon',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'monitor', 'brief': 'Stall'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(5));
+      expect(
+        harness.tracker.state.watches['add_scout']?.kind,
+        AcpBackgroundWatchKind.swarm,
+      );
+
+      // swarm_wait, run_workflow, and agy schedule show while in_progress and
+      // clear immediately on completed (without rawOutput).
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'wait_1',
+          'name': 'swarm_wait',
+          'status': 'in_progress',
+          'rawInput': {'since': 1},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'wf_1',
+          'name': 'run_workflow',
+          'status': 'in_progress',
+          'rawInput': {'Description': 'Review PR', 'WaitMsBeforeAsync': 0},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'sched_1',
+          'name': 'schedule',
+          'status': 'in_progress',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Ping'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(8));
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'wait_1',
+          'name': 'swarm_wait',
+          'status': 'completed',
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'wf_1',
+          'name': 'run_workflow',
+          'status': 'completed',
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'sched_1',
+          'name': 'schedule',
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(5));
+      expect(harness.tracker.state.watches.containsKey('wait_1'), isFalse);
+      expect(harness.tracker.state.watches.containsKey('wf_1'), isFalse);
+      expect(harness.tracker.state.watches.containsKey('sched_1'), isFalse);
+
+      // Killing "worker" removes worker-1 and worker-2 while sparing worker-docs.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_group',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'worker'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_scout',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'scout'},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches.keys,
+        unorderedEquals(['add_wdocs', 'add_mon']),
+      );
+
+      // Coordinator's bare `[done]` post clears the stall monitor.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'post_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '[done] Shipped'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.keys, ['add_wdocs']);
+    });
   });
 }

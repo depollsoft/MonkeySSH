@@ -883,5 +883,160 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(mismatchedReadTail.exitedCommandTaskIds, isEmpty);
     });
+
+    test('recognizes Antigravity swarm workers, swarm_wait, run_workflow, '
+        'in-progress schedule lifecycle, and swarm stop/done signals', () {
+      // Single swarm worker add.
+      final scout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_add',
+          'name': 'swarm',
+          'kind': 'other',
+          'title': 'Run swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'scout',
+            'brief': 'Check parser tests',
+          },
+        },
+      ]).watch!;
+      expect(scout.kind, AcpBackgroundWatchKind.swarm);
+      expect(scout.taskId, 'swarm:scout');
+      expect(scout.description, 'scout');
+      expect(scout.persistent, isTrue);
+      expect(scout.startsOnlyWhenCompleted, isTrue);
+
+      // Sharded swarm worker group reports group size.
+      final sharded = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_shard',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'review',
+            'brief': 'Review slice',
+            'tasks': ['a.dart', 'b.dart', 'c.dart'],
+          },
+        },
+      ]).watch!;
+      expect(sharded.kind, AcpBackgroundWatchKind.swarm);
+      expect(sharded.taskId, 'swarm:review');
+      expect(sharded.description, 'review (×3)');
+
+      // Non-add swarm actions (models, status, title) do not create watches.
+      final statusCall = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_status',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'status'},
+        },
+      ]);
+      expect(statusCall.watch, isNull);
+      expect(statusCall.stoppedTaskId, isNull);
+
+      // swarm(action: kill) produces a namespaced swarm task id.
+      final killScout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_kill',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'scout'},
+        },
+      ]);
+      expect(killScout.stoppedTaskId, 'swarm:scout');
+
+      // Coordinator's bare `[done]` post quiets the swarm monitor, while a
+      // worker's `@coordinator [done]` post does not.
+      final coordinatorDone = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '[done] All tests pass'},
+        },
+      ]);
+      expect(coordinatorDone.stoppedTaskId, 'swarm:monitor');
+      final workerDone = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_worker_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '@coordinator [done] finished slice'},
+        },
+      ]);
+      expect(workerDone.stoppedTaskId, isNull);
+
+      // swarm_wait is a running-only passive watch.
+      final wait = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wait',
+          'name': 'swarm_wait',
+          'status': 'in_progress',
+          'rawInput': {'since': 4, 'mentions_only': false},
+        },
+      ]).watch!;
+      expect(wait.kind, AcpBackgroundWatchKind.monitor);
+      expect(wait.description, 'Swarm board updates');
+      expect(wait.activeOnlyWhileRunning, isTrue);
+
+      // Antigravity run_workflow is active only while in_progress.
+      final wf = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wf',
+          'name': 'run_workflow',
+          'status': 'in_progress',
+          'rawInput': {
+            'Description': 'Fan out code review',
+            'Script': 'result = 42',
+            'WaitMsBeforeAsync': 0,
+          },
+        },
+      ]).watch!;
+      expect(wf.kind, AcpBackgroundWatchKind.workflow);
+      expect(wf.description, 'Fan out code review');
+      expect(wf.activeOnlyWhileRunning, isTrue);
+
+      // Antigravity schedule without rawOutput is active only while running.
+      final agySchedule = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_sched',
+          'name': 'schedule',
+          'status': 'in_progress',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check CI'},
+        },
+      ]).watch!;
+      expect(agySchedule.kind, AcpBackgroundWatchKind.schedule);
+      expect(agySchedule.activeOnlyWhileRunning, isTrue);
+      expect(agySchedule.timeout, const Duration(seconds: 120));
+
+      // Bridge snapshot parses swarm kind cleanly.
+      final snap = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_swarm_add',
+            'taskId': 'swarm:scout',
+            'kind': 'swarm',
+            'description': 'scout',
+            'startedAtMs': 1764850000000,
+          },
+        ],
+      })!;
+      expect(snap.watches.single.watch.kind, AcpBackgroundWatchKind.swarm);
+      expect(snap.watches.single.watch.description, 'scout');
+    });
   });
 }
