@@ -266,14 +266,16 @@ void registerWidgetAcpEntryActionsTests() {
       await _pumpThread(tester, [
         for (var i = 0; i < 30; i++) _reply('msg-$i', 'Reply number $i.'),
       ]);
-      await _open(tester, _corner.last);
+      // The last row on screen; rows kept alive below it are out of reach.
+      final onScreen = _corner.hitTestable();
+      await _open(tester, onScreen.last);
       expect(_actions, findsOneWidget);
       // Dragged from the corner itself, so no tap lands outside it.
-      await tester.drag(_corner.last, const Offset(0, 120));
+      await tester.drag(onScreen.last, const Offset(0, 120));
       await tester.pumpAndSettle();
       expect(_actions, findsNothing);
 
-      await _open(tester, _corner.last);
+      await _open(tester, onScreen.last);
       expect(_actions, findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
@@ -392,6 +394,89 @@ void registerWidgetAcpEntryActionsTests() {
       expect(_layout(tester).debugSharesLastLine, isFalse);
     });
 
+    testWidgets('shares the short last line of a wrapped reply', (
+      tester,
+    ) async {
+      // From the smallest chat text size up: the time adds no row.
+      for (final scale in [8 / 15, 0.8, 1.0, 1.3]) {
+        await _pumpThread(tester, [
+          _reply('msg-1', '${List.filled(30, 'w').join(' ')} end'),
+        ], textScale: scale);
+        expect(_layout(tester).debugSharesLastLine, isTrue, reason: '$scale');
+        final text = tester.getRect(find.byType(SelectableText).last);
+        final time = tester.getRect(_time);
+        final row = tester.getRect(find.byType(AcpTrailingCorner));
+        expect(row.bottom, text.bottom, reason: '$scale');
+        expect(time.bottom, lessThanOrEqualTo(text.bottom), reason: '$scale');
+        final paragraph = tester.allRenderObjects
+            .whereType<RenderEditable>()
+            .single;
+        final lines = [
+          for (final box in paragraph.getBoxesForSelection(
+            TextSelection(
+              baseOffset: 0,
+              extentOffset: paragraph.plainText.length,
+            ),
+          ))
+            MatrixUtils.transformRect(
+              paragraph.getTransformTo(null),
+              box.toRect(),
+            ),
+        ];
+        for (final line in lines) {
+          expect(line.overlaps(time), isFalse, reason: '$scale: $line');
+        }
+      }
+    });
+
+    testWidgets('text under the corner tap area keeps its taps', (
+      tester,
+    ) async {
+      final links = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 200,
+              child: AcpTrailingCorner(
+                corner: GestureDetector(
+                  onTap: () => links.add('corner'),
+                  child: const SizedBox(
+                    width: 40,
+                    height: 32,
+                    child: Center(
+                      child: Text('9:42', style: TextStyle(fontSize: 8)),
+                    ),
+                  ),
+                ),
+                child: GestureDetector(
+                  onTap: () => links.add('text'),
+                  child: Text(
+                    '${'x' * 20} end',
+                    style: const TextStyle(fontSize: 10, height: 1),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final render = tester.renderObject<RenderAcpTrailingCorner>(
+        find.byType(AcpTrailingCorner),
+      );
+      expect(render.debugSharesLastLine, isTrue);
+      expect(tester.getSize(find.byType(AcpTrailingCorner)).height, 20);
+      // The tap area reaches over the full first line; its glyphs win there.
+      await tester.tapAt(const Offset(190, 5));
+      expect(links, ['text']);
+      await tester.tap(find.text('9:42'));
+      expect(links, ['text', 'corner']);
+      // Beside the short last line there is no text to give way to.
+      await tester.tapAt(const Offset(165, 15));
+      expect(links, ['text', 'corner', 'corner']);
+    });
+
     testWidgets('never reaches over the line above at a small text size', (
       tester,
     ) async {
@@ -403,9 +488,9 @@ void registerWidgetAcpEntryActionsTests() {
           parts: [AcpTextPart('${List.filled(21, 'w').join(' ')} end')],
         ),
       ], textScale: 8 / 15);
-      final corner = tester.getRect(_corner);
+      final time = tester.getRect(_time);
       for (final line in _glyphBoxes(tester)) {
-        expect(line.overlaps(corner), isFalse, reason: '$line vs $corner');
+        expect(line.overlaps(time), isFalse, reason: '$line vs $time');
       }
     });
 
