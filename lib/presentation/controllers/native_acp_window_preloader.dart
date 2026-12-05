@@ -28,6 +28,20 @@ Future<void> _endOfFrame() => SchedulerBinding.instance.endOfFrame;
 /// polls the event loop until it can.
 const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 
+// A navigator row can be a server window or a tracked chat without one.
+class _PreloadTarget {
+  _PreloadTarget.window(TmuxWindow this.window) : localKey = null;
+  _PreloadTarget.local(AcpSessionKey this.localKey) : window = null;
+
+  final TmuxWindow? window;
+  final AcpSessionKey? localKey;
+
+  String get bridgeId => localKey?.bridgeId ?? window!.nativeAcpBridgeId!;
+  String get providerId => localKey?.providerId ?? window!.nativeAcpProviderId!;
+  (String, String, String?) get identity =>
+      (bridgeId, providerId, localKey?.acpSessionId);
+}
+
 /// Attaches a connection's native agent windows one at a time, so a window
 /// shows its conversation as soon as the user selects it.
 ///
@@ -48,7 +62,8 @@ const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 /// session was detached because the host's connection ended. One the user
 /// detached, or the app lock detached, waits for the user, wherever and
 /// whenever that happened. Each window is tried once per preloader and
-/// connection.
+/// connection. Tracked chats without a server window are also recovered
+/// after connection loss, by their own session key.
 class NativeAcpWindowPreloader {
   /// Creates a preloader for one terminal screen.
   ///
@@ -89,8 +104,9 @@ class NativeAcpWindowPreloader {
   List<TmuxWindow> _windows = const <TmuxWindow>[];
   String _fallbackWorkingDirectory = '~';
 
-  // Windows tried on this connection, by bridge and provider.
-  final Set<(String, String)> _handled = <(String, String)>{};
+  final _handled = <(String, String, String?)>{};
+  // A server window that closes mid-pass isn't a new local-only chat.
+  final _listedBridges = <String>{};
   var _generation = 0;
   var _running = false;
   var _disposed = false;
@@ -110,10 +126,12 @@ class NativeAcpWindowPreloader {
       _connectionId = connectionId;
       _hostId = hostId;
       _handled.clear();
+      _listedBridges.clear();
       _generation++;
       _running = false;
     }
     _windows = List<TmuxWindow>.unmodifiable(windows);
+    _listedBridges.addAll(windows.map((w) => w.nativeAcpBridgeId).nonNulls);
     _fallbackWorkingDirectory = fallbackWorkingDirectory;
     if (_running || _candidates().isEmpty || !_canPreload(connectionId)) {
       return;
@@ -147,32 +165,54 @@ class NativeAcpWindowPreloader {
 
   /// Whether this device has no session for the window, or one the lost
   /// connection detached.
-  bool _needsAttach(String bridgeId, String providerId) {
+  bool _needsAttach(_PreloadTarget target) {
+    final key = target.localKey;
+    if (key != null) {
+      return !_listedBridges.contains(key.bridgeId) &&
+          _lostConnection(_manager.state.byKeyValue(key.value));
+    }
     final hostId = _hostId;
     if (hostId == null) return false;
     final tracked = _manager.state.sessions.where(
       (session) =>
           session.key.hostId == hostId &&
-          session.key.bridgeId == bridgeId &&
-          session.key.providerId == providerId,
+          session.key.bridgeId == target.bridgeId &&
+          session.key.providerId == target.providerId,
     );
     if (tracked.isEmpty) return true;
     if (tracked.any((session) => session.isLive)) return false;
-    final session = tracked.first;
-    return session.status == AcpConnectionStatus.detached &&
-        session.remoteWriter == null &&
-        session.detachReason == AcpDetachReason.connectionLost;
+    return _lostConnection(tracked.first);
   }
 
+  static bool _lostConnection(AcpSessionState? session) =>
+      session != null &&
+      session.status == AcpConnectionStatus.detached &&
+      session.remoteWriter == null &&
+      session.detachReason == AcpDetachReason.connectionLost;
+
   /// Native windows not tried yet that need an attach.
-  List<TmuxWindow> _candidates() => [
-    for (final window in _windows)
-      if (window.nativeAcpBridgeId case final bridgeId?)
-        if (window.nativeAcpProviderId case final providerId?)
-          if (!_handled.contains((bridgeId, providerId)) &&
-              _needsAttach(bridgeId, providerId))
-            window,
-  ];
+  List<_PreloadTarget> _candidates() {
+    final candidates = <_PreloadTarget>[];
+    for (final window in _windows) {
+      if (!window.isNativeAcp) continue;
+      final target = _PreloadTarget.window(window);
+      if (!_handled.contains(target.identity) && _needsAttach(target)) {
+        candidates.add(target);
+      }
+    }
+    for (final session in _manager.state.sessions) {
+      final key = session.key;
+      if (key.hostId != _hostId ||
+          key.acpSessionId.isEmpty ||
+          _listedBridges.contains(key.bridgeId) ||
+          !_lostConnection(session)) {
+        continue;
+      }
+      final target = _PreloadTarget.local(key);
+      if (!_handled.contains(target.identity)) candidates.add(target);
+    }
+    return candidates;
+  }
 
   Future<void> _run(int generation) async {
     try {
@@ -240,38 +280,41 @@ class NativeAcpWindowPreloader {
     if (!_isCurrent(generation)) return false;
     final bridgeById = {for (final bridge in bridges) bridge.id: bridge};
 
-    final targets = <(TmuxWindow, MonkeyMuxAcpBridgeMetadata)>[];
+    final targets = <(_PreloadTarget, MonkeyMuxAcpBridgeMetadata)>[];
     // Only windows that existed when the list was asked for can be judged
     // by it; one that appeared since is looked at next time.
-    for (final window in candidates) {
-      if (_handled.contains(_identity(window))) continue;
-      final bridge = bridgeById[window.nativeAcpBridgeId];
+    for (final target in candidates) {
+      final bridge = bridgeById[target.bridgeId];
       if (bridge == null || !_canResume(bridge)) {
         // A gone bridge needs the user: reopening it starts a new process.
-        _handled.add(_identity(window));
+        _handled.add(target.identity);
         _logSkipped(hostId, bridge == null ? 'bridge_missing' : 'bridge_ended');
       } else if (_heldByAnotherDevice(bridge)) {
-        _handled.add(_identity(window));
+        _handled.add(target.identity);
         _logSkipped(hostId, 'held_elsewhere');
       } else {
-        targets.add((window, bridge));
+        targets.add((target, bridge));
       }
     }
     if (targets.isEmpty) return true;
     targets.sort(_byPriority);
-    final (window, bridge) = targets.first;
-    final identity = _identity(window);
-    final (bridgeId, providerId) = identity;
-
-    final tracked = _manager.state.sessions.firstWhereOrNull(
-      (session) =>
-          session.key.hostId == hostId &&
-          session.key.bridgeId == bridgeId &&
-          session.key.providerId == providerId,
-    );
+    final (target, bridge) = targets.first;
+    final identity = target.identity;
+    final (bridgeId, providerId, localSessionId) = identity;
+    final localKey = target.localKey;
+    final tracked = localKey == null
+        ? _manager.state.sessions.firstWhereOrNull(
+            (session) =>
+                session.key.hostId == hostId &&
+                session.key.bridgeId == bridgeId &&
+                session.key.providerId == providerId,
+          )
+        : _manager.state.byKeyValue(localKey.value);
     final bridgeSessionId = bridge.sessionId?.trim();
     AcpRecentSessionRef? recent;
-    if ((bridgeSessionId?.isEmpty ?? true) && tracked == null) {
+    if (localKey == null &&
+        (bridgeSessionId?.isEmpty ?? true) &&
+        tracked == null) {
       try {
         recent = (await _manager.loadRecentSessions()).firstWhereOrNull(
           (candidate) =>
@@ -289,9 +332,11 @@ class NativeAcpWindowPreloader {
       }
       if (!_isCurrent(generation)) return false;
     }
-    final acpSessionId = (bridgeSessionId?.isNotEmpty ?? false)
-        ? bridgeSessionId!
-        : tracked?.key.acpSessionId ?? recent?.acpSessionId;
+    final acpSessionId =
+        localSessionId ??
+        ((bridgeSessionId?.isNotEmpty ?? false)
+            ? bridgeSessionId!
+            : tracked?.key.acpSessionId ?? recent?.acpSessionId);
     // The app may have locked or gone to the background during the lookups,
     // and the user may have opened or detached this window meanwhile.
     final connectionId = _connectionId!;
@@ -299,7 +344,7 @@ class NativeAcpWindowPreloader {
       _logSkipped(hostId, 'paused');
       return false;
     }
-    if (!_needsAttach(bridgeId, providerId)) {
+    if (!_needsAttach(target)) {
       _handled.add(identity);
       _logSkipped(hostId, 'attached');
       return true;
@@ -324,10 +369,15 @@ class NativeAcpWindowPreloader {
 
     final cwd =
         _firstNonEmpty([
-          bridge.cwd,
-          tracked?.cwd,
+          if (localKey == null) ...[
+            bridge.cwd,
+            tracked?.cwd,
+          ] else ...[
+            tracked?.cwd,
+            bridge.cwd,
+          ],
           recent?.cwd,
-          window.currentPath,
+          target.window?.currentPath,
         ]) ??
         _fallbackWorkingDirectory;
     final AcpSessionLaunchResult result;
@@ -347,11 +397,13 @@ class NativeAcpWindowPreloader {
         stillWanted: () =>
             _isCurrent(generation) &&
             _canPreload(connectionId) &&
-            _windows.any(
-              (listed) =>
-                  listed.nativeAcpBridgeId == bridgeId &&
-                  listed.nativeAcpProviderId == providerId,
-            ),
+            (localKey != null
+                ? _needsAttach(target)
+                : _windows.any(
+                    (listed) =>
+                        listed.nativeAcpBridgeId == bridgeId &&
+                        listed.nativeAcpProviderId == providerId,
+                  )),
       );
     } on Object catch (error) {
       _diagnostics.debug(
@@ -394,18 +446,27 @@ class NativeAcpWindowPreloader {
   }
 
   int _byPriority(
-    (TmuxWindow, MonkeyMuxAcpBridgeMetadata) a,
-    (TmuxWindow, MonkeyMuxAcpBridgeMetadata) b,
+    (_PreloadTarget, MonkeyMuxAcpBridgeMetadata) a,
+    (_PreloadTarget, MonkeyMuxAcpBridgeMetadata) b,
   ) {
-    final (windowA, bridgeA) = a;
-    final (windowB, bridgeB) = b;
-    if (windowA.isActive != windowB.isActive) return windowA.isActive ? -1 : 1;
+    final (targetA, bridgeA) = a;
+    final (targetB, bridgeB) = b;
+    final activeA = targetA.window?.isActive ?? false;
+    final activeB = targetB.window?.isActive ?? false;
+    if (activeA != activeB) return activeA ? -1 : 1;
     final waitingA = bridgeA.pendingRequestCount > 0;
     final waitingB = bridgeB.pendingRequestCount > 0;
     if (waitingA != waitingB) return waitingA ? -1 : 1;
     final recency = bridgeB.lastActivity.compareTo(bridgeA.lastActivity);
     if (recency != 0) return recency;
-    return windowA.index.compareTo(windowB.index);
+    final indexA = targetA.window?.index;
+    final indexB = targetB.window?.index;
+    if (indexA == null && indexB == null) {
+      return targetA.localKey!.value.compareTo(targetB.localKey!.value);
+    }
+    if (indexA == null) return 1;
+    if (indexB == null) return -1;
+    return indexA.compareTo(indexB);
   }
 
   /// Whether a client other than this device holds the input. A lease of
@@ -433,9 +494,6 @@ class NativeAcpWindowPreloader {
         MonkeyMuxAcpProviderState.running ||
         MonkeyMuxAcpProviderState.unknown => true,
       };
-
-  static (String, String) _identity(TmuxWindow window) =>
-      (window.nativeAcpBridgeId!, window.nativeAcpProviderId!);
 
   static String? _firstNonEmpty(Iterable<String?> values) {
     for (final value in values) {

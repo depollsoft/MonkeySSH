@@ -306,6 +306,11 @@ the concurrency choice must not stop an already running session.
    session.
 5. Stop the session and confirm its bridge disappears from
    `monkeymux acp list`; reconnect must not resurrect it.
+6. With Pro, keep a tracked chat whose bridge is in `monkeymux acp list` but
+   has no row in the server's window list. Drop SSH and reconnect to that
+   host. The navigator should show the chat attached again without a tap or
+   a change to the selected window. Repeat after explicitly detaching the
+   chat. This time it should stay detached.
 
 ## Real-provider matrix
 
