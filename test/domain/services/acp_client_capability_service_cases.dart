@@ -230,6 +230,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           ).capabilities.toJson(),
           {
             '_meta': {
+              'steering': {'supported': true},
               'subagent-transcript': true,
               'terminal-auth': true,
               'terminal_output': true,

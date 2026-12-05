@@ -4938,4 +4938,47 @@ void main() {
       },
     );
   });
+
+  testWidgets(
+    'tapping Reconnect while reconnecting triggers an immediate retry with '
+    'resetAttempts',
+    (tester) async {
+      final session = fakeAcpSession(status: AcpConnectionStatus.reconnecting);
+      final manager = FakeAcpSessionManager(sessions: [session]);
+      await tester.pumpWidget(_wrap(manager));
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Chat actions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Reconnect'));
+      await tester.pumpAndSettle();
+
+      expect(manager.retryReconnectCalls, [
+        (key: session.key.value, resetAttempts: false),
+        (key: session.key.value, resetAttempts: true),
+      ]);
+    },
+  );
+
+  testWidgets(
+    'forced Reconnect on a new session without an id does not detach it',
+    (tester) async {
+      final session = fakeAcpSession(
+        key: fakeAcpKey(acpSessionId: ''),
+        status: AcpConnectionStatus.reconnecting,
+      );
+      final manager = FakeAcpSessionManager(sessions: [session])
+        ..retryReconnectResult = false;
+      await tester.pumpWidget(_wrap(manager, routeKey: session.key));
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Chat actions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Reconnect'));
+      await tester.pumpAndSettle();
+
+      expect(manager.detached, isEmpty);
+      expect(manager.retryReconnectCalls.last.resetAttempts, isTrue);
+    },
+  );
 }

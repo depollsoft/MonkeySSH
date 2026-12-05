@@ -232,6 +232,11 @@ void registerAcpClientTests() {
       });
       expect(
         ((initializeParams['clientCapabilities'] as Map?)?['_meta']
+            as Map?)?['steering'],
+        {'supported': true},
+      );
+      expect(
+        ((initializeParams['clientCapabilities'] as Map?)?['_meta']
             as Map?)?['subagent-transcript'],
         isTrue,
       );

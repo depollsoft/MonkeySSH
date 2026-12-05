@@ -351,6 +351,9 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
 
   /// `takeOver` flags passed to [connect] in order.
   final List<bool> takeOvers = <bool>[];
+  final Map<String, bool> isTransportConnectedByBridge = <String, bool>{};
+  final List<({String bridgeId, bool resetAttempts})> reconnectNowCalls = [];
+  bool reconnectNowResult = true;
 
   /// Optional completers gating [AcpBridgeSession.close] per bridge ID.
   final Map<String, Completer<void>> closeGates = <String, Completer<void>>{};
@@ -454,6 +457,15 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,
       supportsAgentHandoff: () => supportsAgentHandoff,
+      isTransportConnected: () =>
+          isTransportConnectedByBridge[bridgeId] ?? false,
+      reconnectNow: ({bool resetAttempts = false}) {
+        reconnectNowCalls.add((
+          bridgeId: bridgeId,
+          resetAttempts: resetAttempts,
+        ));
+        return reconnectNowResult;
+      },
       beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         final gate = closeGates[bridgeId];

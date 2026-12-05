@@ -1997,14 +1997,16 @@ void registerDomainServicesMonkeymuxServiceTests() {
         expect(windows, hasLength(1));
         expect(windows.single.name, 'Codex');
 
-        // A channel that opens after its attempt was abandoned is closed rather
+        // A channel that opens after its attempt timed out is destroyed rather
         // than installed over the live one.
         final abandoned = _buildSilentControlSession(
           StreamController<Uint8List>(),
         );
+        final underlying = MockUnderlyingSshChannel();
+        when(() => abandoned.channel).thenReturn(underlying);
         neverOpens.complete(abandoned);
         await pumpEventQueue();
-        verify(abandoned.close).called(1);
+        verify(underlying.destroy).called(1);
 
         await reconnectController.close();
         await service.clearCache(903);
@@ -2113,6 +2115,213 @@ void registerDomainServicesMonkeymuxServiceTests() {
         await stdoutController.close();
         await service.clearCache(906);
       });
+
+      testWidgets(
+        'queued command waits for channel open timeout instead of aborting at '
+        'response timeout',
+        (tester) async {
+          final client = MockSshClient();
+          final installer = _MockMonkeyMuxInstaller();
+          final session = _buildSession(client, connectionId: 907);
+          final opening = Completer<SSHSession>();
+          final stdoutController = StreamController<Uint8List>();
+          final controlSession = _buildSilentControlSession(stdoutController);
+          final requests = <Map<String, Object?>>[];
+
+          when(() => installer.ensureInstalled(session))
+              .thenAnswer((_) async => _fakeInstallation);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) => opening.future);
+          when(() => controlSession.write(any())).thenAnswer((invocation) {
+            final data = invocation.positionalArguments.single as List<int>;
+            requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
+          });
+
+          // Response timeout is 100ms, so _channelOpenTimeout is 200ms.
+          final service = MonkeyMuxService(
+            installer: installer,
+            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+            controlResponseTimeout: const Duration(milliseconds: 100),
+          )..watchWindowChanges(session, 'work');
+
+          final windowsFuture = service.listWindows(session, 'work');
+          // Advance past the 100ms response timeout while SSH exec is still
+          // opening (150ms < 200ms open timeout). The request must survive.
+          await tester.pump(const Duration(milliseconds: 150));
+          expect(requests, isEmpty);
+
+          opening.complete(controlSession);
+          await tester.pump();
+          expect(requests, hasLength(1));
+
+          // Once written, the response timeout (100ms) applies from send time,
+          // so answering at 50ms succeeds.
+          await tester.pump(const Duration(milliseconds: 50));
+          _respondToWindowListRequest(
+            stdoutController,
+            requests.single,
+            terminalBracketedPasteMode: false,
+          );
+          final windows = await windowsFuture;
+          expect(windows, hasLength(1));
+          verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
+
+          await tester.runAsync(() async {
+            await stdoutController.close();
+            await service.clearCache(907);
+          });
+        },
+      );
+
+      testWidgets(
+        'delayed helper preparation does not cut into the SSH open deadline',
+        (tester) async {
+          final client = MockSshClient();
+          final installer = _MockMonkeyMuxInstaller();
+          final session = _buildSession(client, connectionId: 909);
+          final installGate = Completer<MonkeyMuxInstallation>();
+          final opening = Completer<SSHSession>();
+          final stdoutController = StreamController<Uint8List>();
+          final controlSession = _buildSilentControlSession(stdoutController);
+          final requests = <Map<String, Object?>>[];
+
+          when(() => installer.ensureInstalled(session))
+              .thenAnswer((_) => installGate.future);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) => opening.future);
+          when(() => controlSession.write(any())).thenAnswer((invocation) {
+            final data = invocation.positionalArguments.single as List<int>;
+            requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
+          });
+
+          // Response timeout is 100ms, so _channelOpenTimeout is 200ms and the
+          // outer backstop is 300ms.
+          final service = MonkeyMuxService(
+            installer: installer,
+            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+            controlResponseTimeout: const Duration(milliseconds: 100),
+          )..watchWindowChanges(session, 'work');
+
+          final windowsFuture = service.listWindows(session, 'work');
+          // Helper preparation takes 70ms, then SSH open takes 170ms (< 200ms
+          // open timeout, total 240ms > 200ms).
+          await tester.pump(const Duration(milliseconds: 70));
+          installGate.complete(_fakeInstallation);
+          await tester.pump(const Duration(milliseconds: 170));
+          expect(requests, isEmpty);
+
+          opening.complete(controlSession);
+          await tester.pump();
+          expect(requests, hasLength(1));
+
+          _respondToWindowListRequest(
+            stdoutController,
+            requests.single,
+            terminalBracketedPasteMode: false,
+          );
+          expect(await windowsFuture, hasLength(1));
+
+          await tester.runAsync(() async {
+            await stdoutController.close();
+            await service.clearCache(909);
+          });
+        },
+      );
+
+      test(
+        'normal-priority run_command timeout keeps a live control channel and '
+        'active ACP streams',
+        () async {
+          final client = MockSshClient();
+          final installer = _MockMonkeyMuxInstaller();
+          final session = _buildSession(client, connectionId: 908)
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          final stdoutController = StreamController<Uint8List>();
+          final controlSession = _buildSilentControlSession(stdoutController);
+          final requests = <Map<String, Object?>>[];
+
+          when(() => installer.ensureInstalled(session))
+              .thenAnswer((_) async => _fakeInstallation);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => controlSession);
+          when(() => controlSession.write(any())).thenAnswer((invocation) {
+            final data = invocation.positionalArguments.single as List<int>;
+            final request =
+                jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+            requests.add(request);
+            if (request['type'] == 'ping' ||
+                request['type'] == 'acp_stream_open') {
+              stdoutController.add(
+                Uint8List.fromList(
+                  utf8.encode(
+                    '${jsonEncode({
+                      'type': 'hello',
+                      'version': '0.1.271',
+                      'capabilities': ['acp-stream-v1'],
+                    })}\n'
+                    '${jsonEncode({'type': 'ok', 'id': request['id']})}\n',
+                  ),
+                ),
+              );
+            }
+          });
+
+          final service = MonkeyMuxService(
+            installer: installer,
+            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+            controlResponseTimeout: const Duration(milliseconds: 80),
+          );
+          final readyEvents =
+              <({int hostId, int connectionId, String sessionName})>[];
+          final readySub = MonkeyMuxService.controlChannelReady.listen(
+            readyEvents.add,
+          );
+          addTearDown(readySub.cancel);
+
+          final acpStream = await service.openAcpStream(session, 'a' * 32);
+          expect(acpStream, isNotNull);
+          var acpClosed = false;
+          final acpSub = acpStream!.output.listen(
+            (_) {},
+            onDone: () => acpClosed = true,
+          );
+          addTearDown(acpSub.cancel);
+          expect(
+            readyEvents.any(
+              (event) =>
+                  event.connectionId == 908 && event.sessionName == 'work',
+            ),
+            isTrue,
+          );
+
+          // Normal-priority run_command stalls while the channel keeps
+          // receiving other traffic.
+          final slowCommand = service.runClientCommand(
+            session,
+            'work',
+            'pbpaste',
+          );
+          final listFuture = service.listWindows(session, 'work');
+          for (var turn = 0; turn < 100 && requests.length < 4; turn++) {
+            await Future<void>.value();
+          }
+          _respondToWindowListRequest(
+            stdoutController,
+            requests.lastWhere((request) => request['type'] == 'list_windows'),
+            terminalBracketedPasteMode: false,
+          );
+          expect(await listFuture, hasLength(1));
+
+          await expectLater(slowCommand, throwsA(isA<TimeoutException>()));
+          expect(acpClosed, isFalse);
+          verifyNever(controlSession.close);
+
+          acpStream.close();
+          await stdoutController.close();
+          await service.clearCache(908);
+        },
+      );
 
       test('runClientCommand forwards stdin, timeoutMs, and keepPartialOutput and reports timedOut', () async {
         final client = MockSshClient();
