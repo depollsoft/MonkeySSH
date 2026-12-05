@@ -9266,14 +9266,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             workingDirectory: workingDirectory,
           );
         case TmuxCloseAcpSessionAction(:final key):
+          final manager = ref.read(acpSessionManagerProvider);
+          final resolvedKey = manager.resolveCurrentKey(key);
           final closeNavigationGeneration = _nativeAcpNavigationGeneration;
           final closeRecovery = _beginNativeAcpCloseRecovery(
             session,
-            key,
+            resolvedKey,
             bridgeWide: false,
           );
           try {
-            await ref.read(acpSessionManagerProvider).stopSession(key);
+            await manager.stopSession(key);
           } on Object {
             _cancelNativeAcpCloseRecovery(closeRecovery);
             rethrow;
@@ -9283,7 +9285,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             closeRecovery.closeConfirmed = true;
             await _restoreViewportAfterNativeAcpClose(
               session,
-              key,
+              resolvedKey,
               navigationGeneration: closeNavigationGeneration,
             );
           }

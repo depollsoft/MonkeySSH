@@ -13687,6 +13687,36 @@ void registerTerminalScreenTests({required int partIndex}) {
                       gateTerminalWindowSelection =
                           navigationDuringTerminalSwitch ||
                           terminalSwitchFailure;
+                      if (individualRekeyDuringClose) {
+                        acpManager
+                          ..recordSessionKeySuccessor(
+                            closingKey,
+                            namedClosingKey,
+                          )
+                          ..emit(
+                            AcpSessionManagerState(
+                              sessions: [
+                                fakeAcpSession(
+                                  key: namedClosingKey,
+                                  title: 'Closing chat',
+                                ),
+                                fakeAcpSession(
+                                  key: replacementKey,
+                                  title: 'Remaining chat',
+                                ),
+                                fakeAcpSession(
+                                  key: newerKey,
+                                  title: 'Newer chat',
+                                ),
+                              ],
+                            ),
+                          );
+                        await _settle(tester);
+                        expect(
+                          session.activeNativeAcpSessionKey,
+                          namedClosingKey,
+                        );
+                      }
                       await tester.tap(
                         find.widgetWithText(FilledButton, 'Close window'),
                       );
@@ -13720,24 +13750,26 @@ void registerTerminalScreenTests({required int partIndex}) {
                             .onTap();
                         await tester.pump();
                       } else {
-                        acpManager.emit(
-                          AcpSessionManagerState(
-                            sessions: [
-                              fakeAcpSession(
-                                key: namedClosingKey,
-                                title: 'Closing chat',
-                              ),
-                              fakeAcpSession(
-                                key: replacementKey,
-                                title: 'Remaining chat',
-                              ),
-                              fakeAcpSession(
-                                key: newerKey,
-                                title: 'Newer chat',
-                              ),
-                            ],
-                          ),
-                        );
+                        if (!individualRekeyDuringClose) {
+                          acpManager.emit(
+                            AcpSessionManagerState(
+                              sessions: [
+                                fakeAcpSession(
+                                  key: namedClosingKey,
+                                  title: 'Closing chat',
+                                ),
+                                fakeAcpSession(
+                                  key: replacementKey,
+                                  title: 'Remaining chat',
+                                ),
+                                fakeAcpSession(
+                                  key: newerKey,
+                                  title: 'Newer chat',
+                                ),
+                              ],
+                            ),
+                          );
+                        }
                         await _settle(tester);
                         expect(
                           session.activeNativeAcpSessionKey,
