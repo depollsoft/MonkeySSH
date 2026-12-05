@@ -910,27 +910,30 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(session.isNewFile, isFalse);
       });
 
-      test('detects a concurrent writer replacing the placeholder on posix and non-posix rename hosts', () async {
+      test('detects a concurrent writer (including an empty file) during staging on posix and non-posix rename hosts without deleting it', () async {
         for (final posix in [true, false]) {
-          final host = InMemorySftpClient()..posixRename = posix;
-          host.afterWrite = (path) {
-            if (path.endsWith('/new')) {
-              host.writeFile(newPath, _bytes('concurrent\n'));
-            }
-          };
-          final session = RemoteFileEditSession(remotePath: newPath)
-            ..acceptNewFile();
+          for (final concurrentContent in ['concurrent\n', '']) {
+            final host = InMemorySftpClient()..posixRename = posix;
+            host.afterWrite = (path) {
+              if (path.endsWith('/new')) {
+                host.writeFile(newPath, _bytes(concurrentContent));
+              }
+            };
+            final session = RemoteFileEditSession(remotePath: newPath)
+              ..acceptNewFile();
 
-          await expectLater(
-            session.save(host, _bytes('phone draft\n')),
-            throwsA(isA<RemoteFileChangedDuringSaveException>()),
-          );
-          expect(_text(host, newPath), 'concurrent\n');
-          expect(session.isNewFile, isTrue);
-          expect(
-            host.directories.where((d) => d.contains('.monkeyssh-save-')),
-            isEmpty,
-          );
+            await expectLater(
+              session.save(host, _bytes('phone draft\n')),
+              throwsA(isA<RemoteFileChangedDuringSaveException>()),
+            );
+            expect(host.files.containsKey(newPath), isTrue);
+            expect(_text(host, newPath), concurrentContent);
+            expect(session.isNewFile, isTrue);
+            expect(
+              host.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          }
         }
 
         // Also verify a non-posix-rename host succeeds cleanly when uncontested.
@@ -942,6 +945,33 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(nonPosix.modes[newPath], 0x180);
         expect(
           nonPosix.directories.where((d) => d.contains('.monkeyssh-save-')),
+          isEmpty,
+        );
+      });
+
+      test('closes staged handle and cleans scratch when non-SftpStatusError occurs during setup', () async {
+        final closedPaths = <String>[];
+        server
+          ..afterClose = closedPaths.add
+          ..afterFstat = (path) {
+            if (path.endsWith('/new')) {
+              server.setStatFailure = StateError('unexpected failure');
+            }
+          };
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+
+        await expectLater(
+          session.save(server, _bytes('draft\n')),
+          throwsA(isA<StateError>()),
+        );
+        expect(
+          closedPaths.where((path) => path.endsWith('/new')),
+          hasLength(1),
+        );
+        expect(server.files.containsKey(newPath), isFalse);
+        expect(
+          server.directories.where((d) => d.contains('.monkeyssh-save-')),
           isEmpty,
         );
       });

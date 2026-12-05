@@ -1152,15 +1152,15 @@ class RemoteFileService {
   /// Creates a new file at [remotePath] with [bytes] only if no entry exists
   /// there yet.
   ///
-  /// Reserves [remotePath] with an exclusive create (`O_CREAT | O_EXCL`) so a
-  /// concurrently created file, folder, or symlink is never overwritten or
-  /// truncated, throwing [RemoteFileAlreadyExistsException] when the name is
-  /// taken. Content is staged inside a private (0700) scratch directory with
+  /// Content is staged inside a private (0700) scratch directory with
   /// [newFileMode] (defaulting to [remoteUploadFileMode]) applied before any
-  /// bytes are written, then renamed over the reserved empty placeholder. When
-  /// the directory denies scratch creation or scratch `setStat`, this falls
-  /// back to writing into the already-open exclusive handle after verifying
-  /// the server did not open it with wider permissions than [newFileMode].
+  /// bytes are written, then published via [SftpClient.renameNoReplace]
+  /// (`SSH_FXP_RENAME`), which refuses existing destinations without creating
+  /// or deleting a placeholder at [remotePath]. When the directory denies
+  /// scratch creation or scratch/staged `setStat`, this falls back to an
+  /// exclusive in-place create (`O_CREAT | O_EXCL`) after verifying the server
+  /// did not open the file with wider permissions than [newFileMode]. Throws
+  /// [RemoteFileAlreadyExistsException] when an entry already exists.
   Future<void> createFileBytes({
     required SftpClient sftp,
     required String remotePath,
@@ -1169,79 +1169,85 @@ class RemoteFileService {
     int? newFileGroupID,
   }) async {
     final targetMode = newFileMode ?? remoteUploadFileMode;
-    final SftpFile placeholder;
-    try {
-      placeholder = await sftp.open(
-        remotePath,
-        mode:
-            SftpFileOpenMode.write |
-            SftpFileOpenMode.create |
-            SftpFileOpenMode.exclusive,
-      );
-    } on SftpStatusError catch (error) {
-      // SFTP v3 reports an existing name (file, directory, or symlink) as a
-      // generic failure.
-      if (error.code == SftpStatusCode.failure &&
-          await exists(sftp, remotePath)) {
-        throw const RemoteFileAlreadyExistsException();
-      }
-      rethrow;
+    if (await exists(sftp, remotePath)) {
+      throw const RemoteFileAlreadyExistsException();
     }
 
-    var placeholderOpen = true;
-    var completed = false;
     Future<void> writeInPlace() async {
-      final created = await _createdFileAttrs(sftp, placeholder, remotePath);
-      final applied = await applyNewRemoteFileAccess(
-        setStat: placeholder.setStat,
-        created: created,
-        permissions: targetMode.value,
-        groupID: newFileGroupID,
-      );
-      if (_openedWiderThan(created, applied)) {
-        throw const RemoteFileRefusedException(
-          'New files on this host start with wider access than allowed.',
-        );
-      }
-      placeholderOpen = false;
-      await _writeAndClose(placeholder, Stream<List<int>>.value(bytes), null);
-      completed = true;
-    }
-
-    try {
-      final scratch =
-          '${remotePath.substring(0, remotePath.lastIndexOf('/') + 1)}'
-          '.monkeyssh-save-'
-          '${Random.secure().nextInt(1 << 32).toRadixString(16)}';
-      final private = SftpFileAttrs(mode: remoteUploadDirectoryMode);
+      final SftpFile file;
       try {
-        await sftp.mkdir(scratch, private);
-      } on SftpStatusError catch (error) {
-        if (error.code != SftpStatusCode.permissionDenied &&
-            error.code != SftpStatusCode.opUnsupported) {
-          rethrow;
-        }
-        return await writeInPlace();
-      }
-
-      final temporaryPath = '$scratch/new';
-      var temporaryExists = false;
-      try {
-        try {
-          // A server may ignore mkdir's mode. The directory is still empty, so
-          // making it private now leaves nothing to race.
-          await sftp.setStat(scratch, private);
-        } on SftpStatusError {
-          return await writeInPlace();
-        }
-        final temporaryFile = await sftp.open(
-          temporaryPath,
+        file = await sftp.open(
+          remotePath,
           mode:
               SftpFileOpenMode.write |
               SftpFileOpenMode.create |
               SftpFileOpenMode.exclusive,
         );
-        temporaryExists = true;
+      } on SftpStatusError catch (error) {
+        // SFTP v3 reports an existing name (file, directory, or symlink) as a
+        // generic failure.
+        if (error.code == SftpStatusCode.failure &&
+            await exists(sftp, remotePath)) {
+          throw const RemoteFileAlreadyExistsException();
+        }
+        rethrow;
+      }
+      try {
+        final created = await _createdFileAttrs(sftp, file, remotePath);
+        final applied = await applyNewRemoteFileAccess(
+          setStat: file.setStat,
+          created: created,
+          permissions: targetMode.value,
+          groupID: newFileGroupID,
+        );
+        if (_openedWiderThan(created, applied)) {
+          throw const RemoteFileRefusedException(
+            'New files on this host start with wider access than allowed.',
+          );
+        }
+      } on Object {
+        await _cleanUpQuietly(file.close());
+        await _removeEmptyRegularFileQuietly(sftp, remotePath);
+        rethrow;
+      }
+      return _writeAndClose(file, Stream<List<int>>.value(bytes), null);
+    }
+
+    final scratch =
+        '${remotePath.substring(0, remotePath.lastIndexOf('/') + 1)}'
+        '.monkeyssh-save-'
+        '${Random.secure().nextInt(1 << 32).toRadixString(16)}';
+    final private = SftpFileAttrs(mode: remoteUploadDirectoryMode);
+    try {
+      await sftp.mkdir(scratch, private);
+    } on SftpStatusError catch (error) {
+      if (error.code != SftpStatusCode.permissionDenied &&
+          error.code != SftpStatusCode.opUnsupported) {
+        rethrow;
+      }
+      return writeInPlace();
+    }
+
+    final temporaryPath = '$scratch/new';
+    var temporaryExists = false;
+    try {
+      try {
+        // A server may ignore mkdir's mode. The directory is still empty, so
+        // making it private now leaves nothing to race.
+        await sftp.setStat(scratch, private);
+      } on SftpStatusError {
+        return await writeInPlace();
+      }
+      final temporaryFile = await sftp.open(
+        temporaryPath,
+        mode:
+            SftpFileOpenMode.write |
+            SftpFileOpenMode.create |
+            SftpFileOpenMode.exclusive,
+      );
+      temporaryExists = true;
+      var temporaryFileOpen = true;
+      try {
         try {
           await applyNewRemoteFileAccess(
             setStat: temporaryFile.setStat,
@@ -1254,85 +1260,36 @@ class RemoteFileService {
             groupID: newFileGroupID,
           );
         } on SftpStatusError {
+          temporaryFileOpen = false;
           await _cleanUpQuietly(temporaryFile.close());
           return await writeInPlace();
         }
+        temporaryFileOpen = false;
         await _writeAndClose(
           temporaryFile,
           Stream<List<int>>.value(bytes),
           null,
         );
-
-        // Restrict the empty placeholder best-effort and close it before
-        // renaming (some servers refuse renaming over an open handle).
-        try {
-          await placeholder.setStat(SftpFileAttrs(mode: targetMode));
-        } on SftpStatusError {
-          // Content lands via the private staged file in `scratch`.
-        }
-        placeholderOpen = false;
-        await placeholder.close();
-
-        Future<void> ensurePlaceholder() async {
-          if (!await _isEmptyRegularFile(sftp, remotePath)) {
-            throw const RemoteFileAlreadyExistsException();
-          }
-        }
-
-        await ensurePlaceholder();
-        try {
-          await sftp.rename(temporaryPath, remotePath);
-        } on SftpStatusError catch (error) {
-          if (error.code != SftpStatusCode.failure) rethrow;
-          // Without posix-rename the placeholder name must be free first. The
-          // refused rename was another round trip, so check it again.
-          await ensurePlaceholder();
-          final asidePath = '$scratch/placeholder';
-          await sftp.rename(remotePath, asidePath);
-          try {
-            await sftp.rename(temporaryPath, remotePath);
-          } on Object catch (renameError) {
-            final collided =
-                renameError is SftpStatusError &&
-                renameError.code == SftpStatusCode.failure &&
-                await exists(sftp, remotePath);
-            if (collided) {
-              await _cleanUpQuietly(sftp.remove(asidePath));
-              throw const RemoteFileAlreadyExistsException();
-            }
-            var restored = false;
-            try {
-              await sftp.rename(asidePath, remotePath);
-              restored = true;
-            } on Object catch (restoreError) {
-              if (restoreError is! Exception &&
-                  !isExpectedSshOperationError(restoreError)) {
-                rethrow;
-              }
-              DiagnosticsLogService.instance.warning(
-                'sftp.upload',
-                'cleanup_failed',
-                fields: {'errorType': restoreError.runtimeType},
-              );
-            }
-            if (!restored) {
-              await _cleanUpQuietly(sftp.remove(asidePath));
-            }
-            rethrow;
-          }
-          await _cleanUpQuietly(sftp.remove(asidePath));
-        }
-        temporaryExists = false;
-        completed = true;
       } finally {
-        if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
-        await _cleanUpQuietly(sftp.rmdir(scratch));
+        if (temporaryFileOpen) {
+          await _cleanUpQuietly(temporaryFile.close());
+        }
       }
+
+      try {
+        await sftp.renameNoReplace(temporaryPath, remotePath);
+      } on SftpStatusError catch (error) {
+        // SFTP v3 SSH_FXP_RENAME reports an existing destination as failure.
+        if (error.code == SftpStatusCode.failure &&
+            await exists(sftp, remotePath)) {
+          throw const RemoteFileAlreadyExistsException();
+        }
+        rethrow;
+      }
+      temporaryExists = false;
     } finally {
-      if (placeholderOpen) await _cleanUpQuietly(placeholder.close());
-      if (!completed) {
-        await _removeEmptyPlaceholderQuietly(sftp, remotePath);
-      }
+      if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
+      await _cleanUpQuietly(sftp.rmdir(scratch));
     }
   }
 
@@ -1354,7 +1311,7 @@ class RemoteFileService {
     }
   }
 
-  Future<void> _removeEmptyPlaceholderQuietly(
+  Future<void> _removeEmptyRegularFileQuietly(
     SftpClient sftp,
     String path,
   ) async {
