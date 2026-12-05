@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.288"
+	monkeyMuxVersion                  = "0.1.289"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -96,6 +96,7 @@ const (
 	runCommandTimeout                 = 20 * time.Second
 	maxRunCommandTimeout              = 120 * time.Second
 	runCommandOptionsCapability       = "run-command-options-v1"
+	runCommandWindowsRawCmdCapability = "run-command-windows-raw-cmd-v1"
 	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
 	attachTransitionTimeout           = 3 * time.Second
@@ -386,6 +387,7 @@ var capabilities = []string{
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
 	runCommandOptionsCapability,
+	runCommandWindowsRawCmdCapability,
 }
 
 var (

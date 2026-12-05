@@ -436,15 +436,27 @@ class ShellCompletionService {
     }
   }
 
+  Future<bool> _supportsWindowsRawRunCommand(
+    MonkeyMuxService monkeyMux,
+    SshSession session,
+    String workspace,
+  ) async {
+    try {
+      return await monkeyMux.supportsWindowsRawRunCommand(session, workspace);
+    } on Object {
+      return false;
+    }
+  }
+
   Future<List<String>> _runHistoryCommand(
     SshSession session,
     ShellCompletionInvocation invocation,
   ) async {
     final workspace = MonkeyMuxService.workspaceName(session);
     final monkeyMux = _monkeyMux;
-    final useMonkeyMux = monkeyMux != null && workspace != null;
+    final hasMonkeyMux = monkeyMux != null && workspace != null;
     final command = session.remoteIsWindows
-        ? (useMonkeyMux
+        ? (hasMonkeyMux
               ? buildCompactWindowsPowerShellCommand(
                   buildWindowsShellHistoryScript(invocation),
                 )
@@ -453,7 +465,15 @@ class ShellCompletionService {
                 ))
         : buildShellHistoryRemoteCommand(invocation);
     try {
-      if (useMonkeyMux) {
+      if (monkeyMux != null &&
+          workspace != null &&
+          (!session.remoteIsWindows ||
+              !command.contains('"') ||
+              await _supportsWindowsRawRunCommand(
+                monkeyMux,
+                session,
+                workspace,
+              ))) {
         final result = await monkeyMux
             .runClientCommand(
               session,
@@ -536,9 +556,9 @@ class ShellCompletionService {
 
     final workspace = MonkeyMuxService.workspaceName(session);
     final monkeyMux = _monkeyMux;
-    final useMonkeyMux = monkeyMux != null && workspace != null;
+    final hasMonkeyMux = monkeyMux != null && workspace != null;
     final command = session.remoteIsWindows
-        ? (useMonkeyMux
+        ? (hasMonkeyMux
               ? buildCompactWindowsPowerShellCommand(
                   buildWindowsShellCompletionScript(invocation),
                 )
@@ -547,7 +567,15 @@ class ShellCompletionService {
                 ))
         : buildShellCompletionRemoteCommand(invocation);
     try {
-      if (useMonkeyMux) {
+      if (monkeyMux != null &&
+          workspace != null &&
+          (!session.remoteIsWindows ||
+              !command.contains('"') ||
+              await _supportsWindowsRawRunCommand(
+                monkeyMux,
+                session,
+                workspace,
+              ))) {
         final result = await monkeyMux
             .runClientCommand(session, workspace, command, timeout: timeout)
             .timeout(timeout);

@@ -1251,9 +1251,18 @@ class AgentManagementService {
         probeOutput.output,
         expectedRevision: revision,
       );
-      final snapshot =
-          parseAgentBatchProbeOutput(probeOutput.output)[definition.id] ??
-          const AgentProbeSnapshot();
+      final snapshot = parseAgentBatchProbeOutput(
+        probeOutput.output,
+      )[definition.id];
+      // Every agent prints a record, installed or not. Missing output means the
+      // remote probe did not run, not that the agent was uninstalled.
+      if (snapshot == null) {
+        return AgentRuntimeInfo(
+          definition: definition,
+          status: AgentRuntimeStatus.failed,
+          message: 'The host did not run the check. Try again.',
+        );
+      }
       AgentMetadataSnapshot? metadata;
       if (snapshot.executablePath != null) {
         try {
@@ -2383,6 +2392,19 @@ class AgentManagementService {
     }
   }
 
+  Future<bool> _supportsWindowsRawRunCommand(
+    SshSession session,
+    String workspace,
+  ) async {
+    final monkeyMux = _monkeyMux;
+    if (monkeyMux == null) return false;
+    try {
+      return await monkeyMux.supportsWindowsRawRunCommand(session, workspace);
+    } on Object {
+      return false;
+    }
+  }
+
   Future<AgentRuntimeActionResult> _run(
     SshSession session,
     String command, {
@@ -2402,11 +2424,16 @@ class AgentManagementService {
     final workspace = MonkeyMuxService.workspaceName(session);
     final hasMonkeyMux =
         _monkeyMux != null && workspace != null && runTimeout != null;
+    final needsWindowsRawCmd = session.remoteIsWindows && command.contains('"');
+    final canUseMonkeyMux =
+        hasMonkeyMux &&
+        (!needsWindowsRawCmd ||
+            await _supportsWindowsRawRunCommand(session, workspace));
     final needsRunOptions =
         input != null ||
         keepPartialOutputOnTimeout ||
         (runTimeout != null && runTimeout > _monkeyMuxRunCommandTimeout);
-    if (hasMonkeyMux && onOutput == null) {
+    if (canUseMonkeyMux && onOutput == null) {
       if (!needsRunOptions) {
         return _runViaMonkeyMux(
           session,
@@ -2433,7 +2460,7 @@ class AgentManagementService {
         );
       }
     }
-    final canFallbackToLegacyMonkeyMux = hasMonkeyMux && input == null;
+    final canFallbackToLegacyMonkeyMux = canUseMonkeyMux && input == null;
     try {
       return await session.runQueuedExec(() async {
         if (shouldContinue != null &&

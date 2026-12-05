@@ -4524,6 +4524,8 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final monkeyMux = _MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
           .thenAnswer((_) async => true);
+      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
+          .thenAnswer((_) async => true);
 
       final batchOutput = [
         for (final def in agentRuntimeDefinitions) ...[
@@ -4605,6 +4607,8 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final monkeyMux = _MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
           .thenAnswer((_) async => false);
+      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
+          .thenAnswer((_) async => true);
       final batchOutput = [
         for (final def in agentRuntimeDefinitions) ...[
           '__monkeyssh_agent_runtime__=${def.id}',
@@ -4647,6 +4651,105 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(claude.installedVersion, '2.1.1');
       verify(() => monkeyMux.runClientCommand(session, 'main', any()))
           .called(greaterThanOrEqualTo(1));
+    });
+
+    test('bypasses MonkeyMux for quoted Windows probes when helper lacks raw cmd support', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final batchOutput = [
+        for (final def in agentRuntimeDefinitions) ...[
+          '__monkeyssh_agent_runtime__=${def.id}',
+          if (def.kind == AgentRuntimeKind.cli) ...[
+            '__monkeyssh_agent_path__=C:\\Users\\developer\\AppData\\Roaming\\npm\\${def.executableNames.first}.cmd',
+            '__monkeyssh_agent_version__=2.1.1',
+          ],
+          '__monkeyssh_agent_runtime_end__',
+        ],
+      ].join('\n');
+      final executed = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.first as String;
+            executed.add(command);
+            if (decodeEncodedPowerShell(command)
+                .contains('MONKEYSSH_USAGE_PROBE')) {
+              final stdinController = StreamController<Uint8List>();
+              stdinController.stream.listen((_) {});
+              addTearDown(stdinController.close);
+              final exec = _execOutput(
+                '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":10}]}\n',
+              ) as _MockExecSession;
+              when(() => exec.stdin).thenReturn(stdinController.sink);
+              return exec;
+            }
+            return _execOutput(batchOutput);
+          });
+
+      final session = _remoteSession(client, connectionId: 913)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
+          .thenAnswer((_) async => true);
+      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
+          .thenAnswer((_) async => false);
+
+      final service = _unlockedManagementService(
+        _MockDiscovery(),
+        monkeyMux: monkeyMux,
+      );
+      final runtimes = await service.refreshAll(session);
+      final installedClis = runtimes
+          .where((r) => r.definition.kind == AgentRuntimeKind.cli)
+          .toList();
+      final claude = installedClis.firstWhere(
+        (r) => r.definition.id == 'cli:claude',
+      );
+      expect(claude.status, AgentRuntimeStatus.installed);
+      expect(claude.installedVersion, '2.1.1');
+
+      final usage = await service.readUsage(session, installedClis);
+      expect(usage['cli:claude']?.status, AgentUsageStatus.available);
+
+      final rechecked = await service.inspect(session, claude.definition);
+      expect(rechecked.status, AgentRuntimeStatus.installed);
+
+      verifyNever(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+        ),
+      );
+      expect(executed, everyElement(contains('"')));
+    });
+
+    test('inspect fails instead of reporting notInstalled when probe emits no record', () async {
+      final client = MockSshClient();
+      var response = '& ([scriptblock]::Create(...))\n';
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => _execOutput(response));
+      final session = _remoteSession(client, connectionId: 914);
+      final service = _unlockedManagementService(_MockDiscovery());
+      final claude = agentCliRuntimeDefinitions.first;
+
+      final missingRecord = await service.inspect(session, claude);
+      expect(missingRecord.status, AgentRuntimeStatus.failed);
+      expect(
+        missingRecord.message,
+        'The host did not run the check. Try again.',
+      );
+
+      response =
+          '__monkeyssh_agent_runtime__=${claude.id}\n'
+          '__monkeyssh_agent_runtime_end__\n';
+      final genuinelyAbsent = await service.inspect(session, claude);
+      expect(genuinelyAbsent.status, AgentRuntimeStatus.notInstalled);
     });
 
     test('generalizes repair message, self-managed install methods, retired '

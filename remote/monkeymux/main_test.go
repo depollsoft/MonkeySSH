@@ -12621,6 +12621,9 @@ func TestControlRunCommandOptions(t *testing.T) {
 	if !slices.Contains(hello.Capabilities, runCommandOptionsCapability) {
 		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandOptionsCapability)
 	}
+	if !slices.Contains(hello.Capabilities, runCommandWindowsRawCmdCapability) {
+		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandWindowsRawCmdCapability)
+	}
 	if response := readResponse(); response.Type != "window_list" {
 		t.Fatalf("second response type = %q, want window_list", response.Type)
 	}
