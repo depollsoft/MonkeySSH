@@ -658,7 +658,7 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(missingShell.exitedCommandTaskIds, ['gone_bg']);
 
-      // list_bash reports already-completed shells.
+      // list_bash reports already-completed shells, including IDs ending in `-`.
       final listBash = _view([
         {
           'sessionUpdate': 'tool_call',
@@ -676,6 +676,8 @@ void registerDomainModelsAcpBackgroundWorkTests() {
                     'Active shell sessions:\n'
                     '  shellId: done_bg, pid: 123, mode: async, '
                     'status: completed (exit code: 0), elapsed: 4s\n'
+                    '  shellId: job-, pid: 125, mode: async, '
+                    'status: completed (exit code: 0), elapsed: 1s\n'
                     '  shellId: live_bg, pid: 124, mode: async, '
                     'status: running, elapsed: 2s',
               },
@@ -683,7 +685,7 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           ],
         },
       ]);
-      expect(listBash.exitedCommandTaskIds, ['done_bg']);
+      expect(listBash.exitedCommandTaskIds, ['done_bg', 'job-']);
 
       // list_bash with 50 completed shells exceeds the 4096-char head limit;
       // completed IDs must be extracted before truncation in both merge() and

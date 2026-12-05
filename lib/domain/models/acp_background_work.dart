@@ -101,7 +101,7 @@ final _copilotShellExitTailPattern = RegExp(
   caseSensitive: false,
 );
 final _copilotListExitedShellPattern = RegExp(
-  r'\bshellId:\s*([A-Za-z0-9_-]+)\b[^\n]*\bstatus:\s*'
+  r'\bshellId:[ \t]*([A-Za-z0-9_-]+)[,\t ][^\n]*\bstatus:[ \t]*'
   r'(?:completed|exited|stopped|failed|killed)\b',
   caseSensitive: false,
 );

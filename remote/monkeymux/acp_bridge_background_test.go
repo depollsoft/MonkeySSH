@@ -504,4 +504,20 @@ func TestAcpBackgroundWorkClearsCopilotAsyncShellOnExitStopAndMissingShell(t *te
 	if cmds = readSnap(); len(cmds) != 0 {
 		t.Fatalf("after list_bash with 50 completed shells (>4096 chars), commands = %+v, want empty", cmds)
 	}
+
+	// 9. list_bash with a trailing-hyphen shellId clears job- without
+	// backtracking to clear a separate running shell named job.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_job_live","title":"sleep 60","kind":"execute","status":"completed","rawInput":{"command":"sleep 60","mode":"async","shellId":"job"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_job_hyphen","title":"sleep 1","kind":"execute","status":"completed","rawInput":{"command":"sleep 1","mode":"async","shellId":"job-"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 2 {
+		t.Fatalf("expected 2 active jobs (job and job-), got %+v", cmds)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_list_hyphen","title":"Listing shell sessions","kind":"read","status":"completed","rawInput":{},"content":[{"type":"content","content":{"type":"text","text":"Active shell sessions:\n  shellId: job-, pid: 401, mode: async, status: completed (exit code: 0), elapsed: 1s\n  shellId: job, pid: 402, mode: async, status: running, elapsed: 2s"}}]}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 1 || cmds[0].TaskID != "job" {
+		t.Fatalf("after list_bash completing job-, commands = %+v, want only taskId=job", cmds)
+	}
 }

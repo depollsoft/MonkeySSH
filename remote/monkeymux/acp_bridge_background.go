@@ -40,7 +40,7 @@ var (
 		`(?i)<(?:detached command with )?shellId:\s*([A-Za-z0-9_-]+)\s+(?:completed|exited|finished) with (?:(?:exit )?code\s+-?\d+|signal\s+[A-Za-z0-9_-]+)>\s*$`,
 	)
 	acpCopilotListExitedShellPattern = regexp.MustCompile(
-		`(?i)\bshellId:\s*([A-Za-z0-9_-]+)\b[^\n]*\bstatus:\s*(?:completed|exited|stopped|failed|killed)\b`,
+		`(?i)\bshellId:[ \t]*([A-Za-z0-9_-]+)[,\t ][^\n]*\bstatus:[ \t]*(?:completed|exited|stopped|failed|killed)\b`,
 	)
 	acpWatchStartedPattern = regexp.MustCompile(
 		`(?i)^\s*monitor started \(task ([A-Za-z0-9_-]+)`,
