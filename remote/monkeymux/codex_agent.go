@@ -126,29 +126,73 @@ func codexSessionsDirectory(home string) string {
 	return filepath.Join(home, ".codex", "sessions")
 }
 
+const (
+	codexRecentSessionsLimit      = 30
+	codexRecentSessionsInspectCap = 60
+)
+
+var decodeCodexRolloutFile = defaultDecodeCodexRolloutFile
+
+func defaultDecodeCodexRolloutFile(path string) (string, string) {
+	return codexSessionIDFromRolloutFile(path), normalizedMetadataPath(codexRolloutWorkingDirectory(path))
+}
+
 func readCodexSessionCandidates(home string) []agentSessionCandidate {
 	root := codexSessionsDirectory(home)
 	if root == "" {
 		return nil
 	}
 	return readCachedSessionFiles(root, 0, isCodexRolloutPath, func(path string) (string, string) {
-		return codexSessionIDFromRolloutFile(path), normalizedMetadataPath(codexRolloutWorkingDirectory(path))
+		return decodeCodexRolloutFile(path)
 	})
 }
 
 func codexRecentSessions() []recentAgentSession {
 	home, _ := os.UserHomeDir()
-	candidates := readCodexSessionCandidates(home)
-	slices.SortFunc(candidates, func(a, b agentSessionCandidate) int {
-		return b.updated.Compare(a.updated)
-	})
-	if len(candidates) > 30 {
-		candidates = candidates[:30]
+	root := codexSessionsDirectory(home)
+	if root == "" {
+		return nil
 	}
-	sessions := make([]recentAgentSession, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.id != "" {
-			sessions = append(sessions, recentAgentSession{candidate.id, candidate.cwd, candidate.updated})
+	type rolloutFile struct {
+		path string
+		info os.FileInfo
+	}
+	var files []rolloutFile
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry == nil || entry.IsDir() || !isCodexRolloutPath(path) {
+			return nil
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		files = append(files, rolloutFile{path: path, info: info})
+		return nil
+	})
+	slices.SortFunc(files, func(a, b rolloutFile) int {
+		return cmp.Or(b.info.ModTime().Compare(a.info.ModTime()), cmp.Compare(a.path, b.path))
+	})
+	agentSessionFileCache.Lock()
+	cached := agentSessionFileCache.roots[root]
+	agentSessionFileCache.Unlock()
+	sessions := make([]recentAgentSession, 0, min(len(files), codexRecentSessionsLimit))
+	inspected := 0
+	for _, file := range files {
+		if len(sessions) >= codexRecentSessionsLimit || inspected >= codexRecentSessionsInspectCap {
+			break
+		}
+		inspected++
+		var id, cwd string
+		if meta, ok := cached[file.path]; ok &&
+			os.SameFile(meta.info, file.info) &&
+			meta.info.Size() == file.info.Size() &&
+			meta.info.ModTime().Equal(file.info.ModTime()) {
+			id, cwd = meta.id, meta.cwd
+		} else {
+			id, cwd = decodeCodexRolloutFile(file.path)
+		}
+		if id != "" {
+			sessions = append(sessions, recentAgentSession{id, cwd, file.info.ModTime()})
 		}
 	}
 	return sessions

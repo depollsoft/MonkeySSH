@@ -1110,6 +1110,51 @@ func readProcessTable() map[int]processInfo {
 	return processes
 }
 
+var (
+	windowsConsoleProcessListForRestore = queryWindowsConsoleProcessList
+	windowsProcessExecutableForRestore  = queryWindowsProcessExecutable
+)
+
+// restoreProcessConfirmsAgentOverride requires active console-process
+// attachment and executable evidence matching tool before overriding a known
+// Windows shell command during restore. Detached/background processes are not
+// attached to the pane's console, and non-active console processes do not
+// supersede the current foreground console process.
+func restoreProcessConfirmsAgentOverride(
+	window restoreWindowState,
+	processes map[int]processInfo,
+	candidate processInfo,
+	tool string,
+) bool {
+	consolePIDs := windowsConsoleProcessListForRestore(window.PanePid)
+	if len(consolePIDs) == 0 {
+		return false
+	}
+	attached := false
+	for _, pid := range consolePIDs {
+		if pid == candidate.pid {
+			attached = true
+			break
+		}
+	}
+	if !attached {
+		return false
+	}
+	activePID := consolePIDs[0]
+	if candidate.pid != activePID && processDepthFromAncestor(processes, activePID, candidate.pid) <= 0 {
+		return false
+	}
+	executable := windowsProcessExecutableForRestore(candidate.pid)
+	if agentToolFromCommandName(executable) == tool {
+		return true
+	}
+	// On Windows, Pi runs under node.exe without package-path argv in Toolhelp.
+	// Allow the active console runtime process only for an already-known Pi pane.
+	return tool == "pi" &&
+		agentToolFromCommandName(window.AgentTool) == "pi" &&
+		isGenericRuntimeCommandName(executable)
+}
+
 type memoryStatusEx struct {
 	length               uint32
 	memoryLoad           uint32

@@ -1214,17 +1214,27 @@ func acpMetaToolName(meta map[string]any) string {
 func acpMetaToolResponse(meta map[string]any) map[string]any {
 	for _, scope := range acpMetaScopes(meta) {
 		for _, key := range []string{"toolResponse", "tool_response"} {
-			if resp, ok := scope[key].(map[string]any); ok && resp != nil {
+			value, ok := scope[key]
+			if !ok || value == nil {
+				continue
+			}
+			if resp, ok := value.(map[string]any); ok && resp != nil {
 				return acpSlimResponseMap(resp)
 			}
+			return nil
 		}
 	}
 	return nil
 }
 
+// acpMaxParentToolCallIdBytes matches acpMaxParentToolCallIdBytes in
+// lib/domain/models/acp_tool_meta.dart.
+const acpMaxParentToolCallIdBytes = 256
+
 // acpMetaIsSubagent reports whether an ACP update's _meta marks a subagent
-// turn (either via a non-empty parent tool-call/use ID alias or an explicit
-// subagent: true flag, at top level or under any non-protocol provider namespace).
+// turn (either via an explicit boolean subagent: true flag or a valid bounded
+// parent tool-call/use ID string, at top level or under any non-protocol
+// provider namespace).
 func acpMetaIsSubagent(meta map[string]any) bool {
 	parentKeys := []string{
 		"parentToolCallId",
@@ -1234,16 +1244,12 @@ func acpMetaIsSubagent(meta map[string]any) bool {
 	}
 	for _, scope := range acpMetaScopes(meta) {
 		for _, key := range parentKeys {
-			value, ok := scope[key]
-			if !ok || value == nil {
+			text, ok := scope[key].(string)
+			if !ok {
 				continue
 			}
-			switch typed := value.(type) {
-			case string:
-				if strings.TrimSpace(typed) != "" {
-					return true
-				}
-			default:
+			trimmed := strings.TrimSpace(text)
+			if trimmed != "" && len(trimmed) <= acpMaxParentToolCallIdBytes {
 				return true
 			}
 		}

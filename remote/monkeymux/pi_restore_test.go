@@ -897,11 +897,19 @@ func TestDiscoverPiSessionsAssignsTwoKnownNodeProcessesMutually(t *testing.T) {
 	// Windows Toolhelp exposes node.exe but not its package-path argv. The
 	// known Pi pane classification still lets the closest runtime participate.
 	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		101: {pid: 101, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "node.exe", args: "node.exe"},
-		201: {pid: 201, ppid: 101, comm: "node.exe", args: "node.exe"},
+		100: {pid: 100, ppid: 1, pgid: 100, tpgid: 200, comm: "zsh", args: "zsh"},
+		101: {pid: 101, ppid: 1, pgid: 101, tpgid: 201, comm: "zsh", args: "zsh"},
+		200: {pid: 200, ppid: 100, pgid: 200, tpgid: 200, comm: "node.exe", args: "node.exe"},
+		201: {pid: 201, ppid: 101, pgid: 201, tpgid: 201, comm: "node.exe", args: "node.exe"},
 	}
+	stubWindowsActiveConsoleForTest(
+		t,
+		map[int][]int{100: {200, 100}, 101: {201, 101}},
+		map[int]string{
+			200: `C:\Program Files\nodejs\node.exe`,
+			201: `C:\Program Files\nodejs\node.exe`,
+		},
+	)
 	restore := &serverRestore{Windows: []restoreWindowState{
 		{PanePid: 100, CurrentCommand: "cmd.exe", AgentTool: "pi", Cwd: project},
 		{PanePid: 101, CurrentCommand: "powershell.exe", AgentTool: "pi", Cwd: project},
@@ -1466,5 +1474,76 @@ func TestEnrichRestoreWithWindowActivityUsesStableWindowIdentity(t *testing.T) {
 	}
 	if restoreNeedsWindowActivity(restore) {
 		t.Fatal("enriched Pi restore still requests window activity")
+	}
+}
+
+func TestDiscoverPiSessionsExcludesNativeBridgeWindowInSameDirectory(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", root)
+	project := filepath.Join(root, "project")
+	activity := time.Now().UTC().Truncate(time.Second)
+	path := filepath.Join(root, "project", "terminal-pi.jsonl")
+	writePiTestSession(t, path, "terminal-pi-session", project, activity)
+
+	previousTable := processTableForMetadata
+	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
+	t.Cleanup(func() { processTableForMetadata = previousTable })
+
+	restore := &serverRestore{Windows: []restoreWindowState{
+		{
+			ID:                  "@1",
+			Name:                "Pi",
+			Cwd:                 project,
+			CurrentCommand:      "monkeymux acp wait 0123456789abcdef0123456789abcdef",
+			AgentTool:           "pi",
+			AgentToolConfirmed:  true,
+			NativeAcpBridgeID:   "0123456789abcdef0123456789abcdef",
+			NativeAcpProviderID: "builtin:pi-acp",
+		},
+		{
+			ID:                       "@2",
+			Name:                     "Pi",
+			Cwd:                      project,
+			CurrentCommand:           "pi",
+			AgentTool:                "pi",
+			AgentToolConfirmed:       true,
+			LastActivityEpochSeconds: activity.Unix(),
+		},
+	}}
+
+	enrichRestoreWithAgentSessionIDs(restore)
+	if restore.Windows[0].AgentSessionID != "" || restore.Windows[0].AgentSessionPath != "" {
+		t.Fatalf("native Pi bridge window was assigned terminal session: %+v", restore.Windows[0])
+	}
+	if restore.Windows[1].AgentSessionID != "terminal-pi-session" || restore.Windows[1].AgentSessionPath != path {
+		t.Fatalf("terminal Pi pane failed single-window fallback alongside native Pi chat: %+v", restore.Windows[1])
+	}
+
+	// Native window carrying only NativeAcpProviderID is also excluded.
+	restoreProviderOnly := &serverRestore{Windows: []restoreWindowState{
+		{
+			ID:                  "@1",
+			Name:                "Pi",
+			Cwd:                 project,
+			AgentTool:           "pi",
+			AgentToolConfirmed:  true,
+			NativeAcpProviderID: "builtin:pi-acp",
+		},
+		{
+			ID:                       "@2",
+			Name:                     "Pi",
+			Cwd:                      project,
+			CurrentCommand:           "pi",
+			AgentTool:                "pi",
+			AgentToolConfirmed:       true,
+			LastActivityEpochSeconds: activity.Unix(),
+		},
+	}}
+	got := discoverPiSessions(restoreProviderOnly, nil, nil)
+	if _, ok := got[0]; ok {
+		t.Fatalf("provider-only native Pi window was discovered: %#v", got[0])
+	}
+	if got[1].sessionID != "terminal-pi-session" || got[1].sessionPath != path {
+		t.Fatalf("terminal Pi pane alongside provider-only native window = %#v", got[1])
 	}
 }

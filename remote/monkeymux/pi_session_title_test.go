@@ -275,3 +275,75 @@ func TestQuietTitleRefreshTitlesNativePiWindows(t *testing.T) {
 		t.Fatalf("native snapshot title = %q", snapshots[0].AgentSessionTitle)
 	}
 }
+
+func TestPiSessionTitleReaderRecoversAfterFileMoves(t *testing.T) {
+	sessionDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", sessionDir)
+	cwd := filepath.Join(t.TempDir(), "project")
+	sessionID := "01a0f9cd-03d9-75cd-9ffa-8b89ede923c4"
+	fileName := "2026-10-01T23-29-17-785Z_" + sessionID + ".jsonl"
+
+	rootPath := filepath.Join(sessionDir, fileName)
+	appendPiTitleTestRecords(t, rootPath,
+		piTitleTestHeader,
+		`{"type":"message","message":{"role":"user","content":"Initial root title"}}`+"\n",
+	)
+
+	var reader piSessionTitleReader
+	t0 := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	if got := reader.readTitle("", sessionID, "", cwd, t0); got != "Initial root title" {
+		t.Fatalf("initial title = %q, want Initial root title", got)
+	}
+	if reader.resolved != rootPath {
+		t.Fatalf("resolved = %q, want %q", reader.resolved, rootPath)
+	}
+
+	// Move the file from the root dir into the cwd bucket keeping the same session ID.
+	bucket := filepath.Join(sessionDir, piEncodedSessionDirName(cwd))
+	if err := os.MkdirAll(bucket, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bucketPath := filepath.Join(bucket, fileName)
+	if err := os.Rename(rootPath, bucketPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Within the lookup rate-limit interval, open failure invalidates the stale
+	// cached path without immediately rescanning the directories.
+	t1 := t0.Add(time.Second)
+	if got := reader.readTitle("", sessionID, "", cwd, t1); got != "" {
+		t.Fatalf("rate-limited title after move = %q, want empty", got)
+	}
+	if reader.resolved != "" {
+		t.Fatalf("stale resolved path was not cleared: %q", reader.resolved)
+	}
+
+	// Once the rate-limit interval elapses, lookup re-resolves the moved file
+	// in the cwd bucket and recovers the title.
+	t2 := t0.Add(nativeAgentSessionLookupInterval)
+	if got := reader.readTitle("", sessionID, "", cwd, t2); got != "Initial root title" {
+		t.Fatalf("recovered title after move = %q, want Initial root title", got)
+	}
+	if reader.resolved != bucketPath {
+		t.Fatalf("re-resolved path = %q, want %q", reader.resolved, bucketPath)
+	}
+
+	// Appended renames at the new path continue to be tailed incrementally.
+	appendPiTitleTestRecords(t, bucketPath, `{"type":"session_info","name":"Moved bucket title"}`+"\n")
+	if got := reader.readTitle("", sessionID, "", cwd, t2.Add(time.Second)); got != "Moved bucket title" {
+		t.Fatalf("renamed title at moved path = %q, want Moved bucket title", got)
+	}
+
+	// Moving again after the rate-limit interval has already elapsed recovers
+	// immediately on the next poll.
+	if err := os.Rename(bucketPath, rootPath); err != nil {
+		t.Fatal(err)
+	}
+	t3 := t2.Add(nativeAgentSessionLookupInterval)
+	if got := reader.readTitle("", sessionID, "", cwd, t3); got != "Moved bucket title" {
+		t.Fatalf("immediate recovery after elapsed interval = %q, want Moved bucket title", got)
+	}
+	if reader.resolved != rootPath {
+		t.Fatalf("re-resolved root path = %q, want %q", reader.resolved, rootPath)
+	}
+}

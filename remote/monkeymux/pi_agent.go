@@ -109,14 +109,16 @@ func monkeyMuxPiAgentLaunchCommand() string {
 }
 
 func piRewriteLaunchCommand(command string) (string, bool) {
-	trimmed := strings.TrimSpace(command)
-	if trimmed == "pi" {
-		return monkeyMuxPiAgentLaunchCommand(), true
+	offset := agentLaunchExecutableOffset(command)
+	wordOffset := skipPowerShellCallOperator(command, offset)
+	word, end := agentLaunchShellWord(command[wordOffset:])
+	if end == 0 || strings.ContainsAny(command[wordOffset:wordOffset+end], "~$`*?[]{}") {
+		return "", false
 	}
-	if strings.HasPrefix(trimmed, "pi ") {
-		return monkeyMuxPiAgentLaunchCommand() + trimmed[len("pi"):], true
+	if word != "pi" {
+		return "", false
 	}
-	return "", false
+	return command[:offset] + monkeyMuxPiAgentLaunchCommand() + command[wordOffset+end:], true
 }
 
 func piLaunchCommand(sessionDir string) string {
@@ -223,7 +225,7 @@ func piRestoreDiscovery(restore *serverRestore, processes map[int]processInfo, p
 
 func applyPiRestoreSessions(restore *serverRestore, sessions map[int]piRestoreSession) {
 	for i := range restore.Windows {
-		if agentToolCandidateForRestore(restore.Windows[i]) != "pi" {
+		if isNativeAcpRestoreWindow(restore.Windows[i]) || agentToolCandidateForRestore(restore.Windows[i]) != "pi" {
 			continue
 		}
 		restore.Windows[i].AgentSessionID = ""
@@ -256,7 +258,7 @@ func discoverPiSessions(
 	}
 	used := map[string]bool{}
 	for _, window := range restore.Windows {
-		if agentToolForRestore(window) == "pi" {
+		if isNativeAcpRestoreWindow(window) || agentToolForRestore(window) == "pi" {
 			continue
 		}
 		if id := strings.TrimSpace(window.AgentSessionID); id != "" {
@@ -264,12 +266,19 @@ func discoverPiSessions(
 		}
 	}
 	piPanePids := map[int]struct{}{}
+	shellOverrideWindows := map[int]restoreWindowState{}
 	for _, window := range restore.Windows {
+		if isNativeAcpRestoreWindow(window) {
+			continue
+		}
 		if window.PanePid > 0 && agentToolCandidateForRestore(window) == "pi" {
 			piPanePids[window.PanePid] = struct{}{}
+			if restoreWindowHasKnownShellCommand(window) {
+				shellOverrideWindows[window.PanePid] = window
+			}
 		}
 	}
-	piProcesses := piProcessesByPane(processes, panePids, piPanePids)
+	piProcesses := piProcessesByPaneForRestore(processes, panePids, piPanePids, shellOverrideWindows)
 	sessions := map[int]piRestoreSession{}
 	processStarts := map[int]time.Time{}
 	livePiWindows := map[int]bool{}
@@ -280,7 +289,7 @@ func discoverPiSessions(
 	}
 	fallbackWindows := map[fallbackKey][]int{}
 	for i, window := range restore.Windows {
-		if agentToolCandidateForRestore(window) != "pi" {
+		if isNativeAcpRestoreWindow(window) || agentToolCandidateForRestore(window) != "pi" {
 			continue
 		}
 		process, hasProcess := piProcesses[window.PanePid]
@@ -288,6 +297,9 @@ func discoverPiSessions(
 			continue
 		}
 		if hasProcess {
+			if strings.TrimSpace(restore.Windows[i].AgentTool) == "" {
+				restore.Windows[i].AgentTool = "pi"
+			}
 			restore.Windows[i].AgentToolConfirmed = true
 			livePiWindows[i] = true
 		}
@@ -907,11 +919,30 @@ func piProcessesByPane(
 	panePids map[int]struct{},
 	knownPiPanePids map[int]struct{},
 ) map[int]processInfo {
-	return uniqueShallowestProcessesByPane(processes, panePids, func(panePid int, command string) bool {
-		_, knownPiPane := knownPiPanePids[panePid]
-		return agentToolFromCommandName(command) == "pi" ||
-			(knownPiPane && isGenericRuntimeCommandName(command))
-	})
+	return piProcessesByPaneForRestore(processes, panePids, knownPiPanePids, nil)
+}
+
+func piProcessesByPaneForRestore(
+	processes map[int]processInfo,
+	panePids map[int]struct{},
+	knownPiPanePids map[int]struct{},
+	shellOverrideWindows map[int]restoreWindowState,
+) map[int]processInfo {
+	return uniqueShallowestProcessesByPaneMatching(
+		processes,
+		panePids,
+		func(panePid int, process processInfo, command string) bool {
+			_, knownPiPane := knownPiPanePids[panePid]
+			if agentToolFromCommandName(command) != "pi" &&
+				!(knownPiPane && isGenericRuntimeCommandName(command)) {
+				return false
+			}
+			if window, needsOverride := shellOverrideWindows[panePid]; needsOverride {
+				return restoreProcessConfirmsAgentOverride(window, processes, process, "pi")
+			}
+			return true
+		},
+	)
 }
 
 func piSessionFromProcessArgs(args string, cwd string) (piSessionEntry, bool) {

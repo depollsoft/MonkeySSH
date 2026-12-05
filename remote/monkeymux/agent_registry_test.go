@@ -3,12 +3,15 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -291,7 +294,7 @@ func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T
 	server.mu.Lock()
 	server.bindAgentSessionCandidatesLocked(cliWin, cliWatch, []agentSessionCandidate{
 		{id: cliSessionID, cwd: normalizedMetadataPath(cwd), created: time.Now()},
-	}, "", nil, time.Now())
+	}, "", decodedOpenPathEvidence{}, time.Now())
 	server.mu.Unlock()
 	if cliWin.agentSessionID != cliSessionID || !cliWin.agentSessionIdentityExact {
 		t.Fatalf("native ACP sibling blocked CLI creation-time fallback: id=%q exact=%v", cliWin.agentSessionID, cliWin.agentSessionIdentityExact)
@@ -374,14 +377,19 @@ func TestRestoreShellGuardConfirmsLiveAgentsAndRejectsExitedStaleTitles(t *testi
 	processTableForMetadata = func() map[int]processInfo {
 		return map[int]processInfo{
 			// Pane 100: live claude running inside a Windows shell (pwsh.exe).
-			100: {pid: 100, ppid: 1, comm: "pwsh.exe", args: "pwsh.exe"},
-			101: {pid: 101, ppid: 100, comm: "claude", args: "claude"},
+			100: {pid: 100, ppid: 1, pgid: 100, tpgid: 101, comm: "pwsh.exe", args: "pwsh.exe"},
+			101: {pid: 101, ppid: 100, pgid: 101, tpgid: 101, comm: "claude", args: "claude"},
 			// Pane 200: exited claude back at zsh with stale pane title.
-			200: {pid: 200, ppid: 1, comm: "zsh", args: "-zsh"},
+			200: {pid: 200, ppid: 1, pgid: 200, tpgid: 200, comm: "zsh", args: "-zsh"},
 			// Pane 300: live hermes running directly as foreground with shell command fallback.
-			300: {pid: 300, ppid: 1, comm: "zsh", args: "-zsh"},
+			300: {pid: 300, ppid: 1, pgid: 300, tpgid: 300, comm: "zsh", args: "-zsh"},
 		}
 	}
+	stubWindowsActiveConsoleForTest(
+		t,
+		map[int][]int{100: {101, 100}},
+		map[int]string{101: `C:\Users\demo\.local\bin\claude.exe`},
+	)
 	processStartedAtForMetadata = func(int) time.Time { return started }
 	processOpenFilePathsForMetadata = func(pid int) []string {
 		if pid == 101 {
@@ -710,6 +718,61 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 		t.Fatal("protocol-only acpMetaIsSubagent = true, want false")
 	}
 
+	// Multi-namespace alphabetical precedence matches Dart (aVendor before zVendor).
+	vendorPrecedenceMeta := map[string]any{
+		"zVendor": map[string]any{
+			"toolName":     "Bash",
+			"toolResponse": map[string]any{"taskId": "B"},
+		},
+		"aVendor": map[string]any{
+			"toolName":     "Read",
+			"toolResponse": map[string]any{"taskId": "A"},
+		},
+	}
+	for i := 0; i < 20; i++ {
+		if got := acpMetaToolName(vendorPrecedenceMeta); got != "Read" {
+			t.Fatalf("vendor precedence acpMetaToolName = %q, want Read", got)
+		}
+		if resp := acpMetaToolResponse(vendorPrecedenceMeta); resp["taskId"] != "A" {
+			t.Fatalf("vendor precedence acpMetaToolResponse = %#v, want taskId=A", resp)
+		}
+	}
+
+	// Scalar top-level or earlier-namespace toolResponse must stop and return nil
+	// instead of falling through to a later nested map (parity with Dart).
+	scalarTopLevelMeta := map[string]any{
+		"toolResponse": "ok",
+		"aVendor": map[string]any{
+			"toolResponse": map[string]any{"taskId": "nested-should-not-win"},
+		},
+	}
+	if resp := acpMetaToolResponse(scalarTopLevelMeta); resp != nil {
+		t.Fatalf("scalar top-level toolResponse = %#v, want nil", resp)
+	}
+	scalarEarlierNamespaceMeta := map[string]any{
+		"aVendor": map[string]any{
+			"toolResponse": 42,
+		},
+		"zVendor": map[string]any{
+			"toolResponse": map[string]any{"taskId": "later-should-not-win"},
+		},
+	}
+	if resp := acpMetaToolResponse(scalarEarlierNamespaceMeta); resp != nil {
+		t.Fatalf("scalar earlier-namespace toolResponse = %#v, want nil", resp)
+	}
+	// Explicit null toolResponse still falls through to a later nested map.
+	nullTopLevelMeta := map[string]any{
+		"toolResponse": nil,
+		"aVendor": map[string]any{
+			"toolResponse": map[string]any{"taskId": "nested-after-null"},
+		},
+	}
+	if resp := acpMetaToolResponse(nullTopLevelMeta); resp["taskId"] != "nested-after-null" {
+		t.Fatalf("null top-level toolResponse = %#v, want taskId=nested-after-null", resp)
+	}
+
+	// Valid boundary: exact 256-byte parentToolCallId is accepted.
+	maxValidID := strings.Repeat("a", acpMaxParentToolCallIdBytes)
 	subagentMetas := []string{
 		`{"subagent":true}`,
 		`{"claudeCode":{"subagent":true}}`,
@@ -719,6 +782,7 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 		`{"parent_tool_use_id":"toolu_2"}`,
 		`{"parentToolCallId":"call_1"}`,
 		`{"parent_tool_call_id":"call_2"}`,
+		`{"parentToolCallId":"` + maxValidID + `"}`,
 		`{"claudeCode":{"parentToolUseId":"toolu_3"}}`,
 		`{"claudeCode":{"parentToolCallId":"call_3"}}`,
 		`{"customAgent":{"parentToolCallId":"call_4"}}`,
@@ -732,12 +796,37 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 			t.Errorf("subagent chunk with _meta=%s was incorrectly consumed as user prompt echo", metaJSON)
 		}
 	}
-	// Non-subagent chunk with subagent=false, null parent IDs, and protocol maps still consumes echo.
-	bridge := &acpBridge{}
-	bridge.expectPromptEchoLocked("sess-1", "req-1", false, []json.RawMessage{json.RawMessage(`{"type":"text","text":"hello"}`)})
-	normalFrame := json.RawMessage(`{"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"},"_meta":{"subagent":false,"ui":{"subagent":true,"parentToolCallId":"ignored"},"claudeCode":{"parentToolUseId":null,"parentToolCallId":""}}}}}`)
-	if !bridge.consumePromptEchoLocked("sess-1", normalFrame) {
-		t.Fatal("normal user prompt echo with subagent=false was not consumed")
+
+	// Non-subagent chunks — including false/non-string parent IDs, empty/whitespace
+	// strings, oversized (>256-byte) strings, and protocol maps — must NOT be
+	// classified as subagent turns and MUST still suppress prompt echoes.
+	oversized300 := strings.Repeat("x", 300)
+	oversizedUTF8 := strings.Repeat("é", 129) // 258 UTF-8 bytes (> 256)
+	nonSubagentMetas := []string{
+		`{"subagent":false,"ui":{"subagent":true,"parentToolCallId":"ignored"},"claudeCode":{"parentToolUseId":null,"parentToolCallId":""}}`,
+		`{"parentToolCallId":false}`,
+		`{"parentToolCallId":true}`,
+		`{"parentToolCallId":123}`,
+		`{"parentToolCallId":""}`,
+		`{"parentToolCallId":"   "}`,
+		`{"parentToolCallId":"` + oversized300 + `"}`,
+		`{"parentToolCallId":"` + oversizedUTF8 + `"}`,
+		`{"aVendor":{"parent_tool_use_id":false,"parent_tool_call_id":"` + oversized300 + `"}}`,
+	}
+	for _, metaJSON := range nonSubagentMetas {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(metaJSON), &parsed); err != nil {
+			t.Fatalf("unmarshal %s: %v", metaJSON, err)
+		}
+		if acpMetaIsSubagent(parsed) {
+			t.Errorf("acpMetaIsSubagent(%s) = true, want false", metaJSON)
+		}
+		bridge := &acpBridge{}
+		bridge.expectPromptEchoLocked("sess-1", "req-1", false, []json.RawMessage{json.RawMessage(`{"type":"text","text":"hello"}`)})
+		frame := json.RawMessage(`{"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"},"_meta":` + metaJSON + `}}}`)
+		if !bridge.consumePromptEchoLocked("sess-1", frame) {
+			t.Errorf("normal user prompt echo with _meta=%s was not consumed", metaJSON)
+		}
 	}
 }
 
@@ -766,5 +855,135 @@ func TestAcpPreflightRoutesThroughRegistry(t *testing.T) {
 	}
 	if otherErr := validateAcpProviderEnvironment("builtin:claude-agent-acp"); otherErr != nil {
 		t.Fatalf("claude preflight = %v, want nil", otherErr)
+	}
+}
+
+func TestCodexColdRestorePreselectsRecentRolloutsByMtime(t *testing.T) {
+	codexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+	sessionsDir := filepath.Join(codexHome, "sessions", "2026", "12", "05")
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const total = 45
+	baseTime := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
+	paths := make([]string, total)
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("11111111-1111-4111-8111-%012d", i)
+		path := filepath.Join(sessionsDir, fmt.Sprintf("rollout-2026-12-05T00-00-%02d-%s.jsonl", i, id))
+		content := fmt.Sprintf(`{"type":"session_meta","payload":{"id":"%s","cwd":%q}}`+"\n", id, cwd)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := baseTime.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		paths[i] = path
+	}
+
+	var decodedMu sync.Mutex
+	decoded := map[string]bool{}
+	originalDecode := decodeCodexRolloutFile
+	decodeCodexRolloutFile = func(path string) (string, string) {
+		decodedMu.Lock()
+		decoded[path] = true
+		decodedMu.Unlock()
+		return originalDecode(path)
+	}
+	t.Cleanup(func() { decodeCodexRolloutFile = originalDecode })
+
+	// Cold cache: codexRecentSessions must pre-select by mtime and only open the
+	// newest 30 rollouts, never opening the 15 older rollouts.
+	sessions := codexRecentSessions()
+	if len(sessions) != codexRecentSessionsLimit {
+		t.Fatalf("codexRecentSessions returned %d sessions, want %d", len(sessions), codexRecentSessionsLimit)
+	}
+	if len(decoded) != codexRecentSessionsLimit {
+		t.Fatalf("cold restore decoded %d rollouts, want %d", len(decoded), codexRecentSessionsLimit)
+	}
+	for i := 0; i < total-codexRecentSessionsLimit; i++ {
+		if decoded[paths[i]] {
+			t.Fatalf("cold restore opened old rollout %q beyond recent window", paths[i])
+		}
+	}
+	// Newest session must be first.
+	wantNewest := fmt.Sprintf("11111111-1111-4111-8111-%012d", total-1)
+	if sessions[0].id != wantNewest {
+		t.Fatalf("newest session = %q, want %q", sessions[0].id, wantNewest)
+	}
+
+	// Add 2 newer rollouts without a valid session ID: bounded headroom should
+	// still return 30 valid sessions without opening the oldest rollouts.
+	for j := 0; j < 2; j++ {
+		badPath := filepath.Join(sessionsDir, fmt.Sprintf("rollout-2026-12-05T99-99-9%d-noid.jsonl", j))
+		if err := os.WriteFile(badPath, []byte(`{"type":"event","note":"no id"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := baseTime.Add(time.Duration(total+1+j) * time.Minute)
+		if err := os.Chtimes(badPath, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decoded = map[string]bool{}
+	sessions = codexRecentSessions()
+	if len(sessions) != codexRecentSessionsLimit {
+		t.Fatalf("codexRecentSessions with invalid heads returned %d, want %d", len(sessions), codexRecentSessionsLimit)
+	}
+	if len(decoded) != codexRecentSessionsLimit+2 {
+		t.Fatalf("decoded %d rollouts with 2 invalid heads, want %d", len(decoded), codexRecentSessionsLimit+2)
+	}
+	if decoded[paths[0]] {
+		t.Fatal("cold restore opened oldest rollout despite bounded headroom")
+	}
+
+	// Live binding baseline still performs the full walk across all rollouts.
+	candidates := readCodexSessionCandidates("")
+	if len(candidates) != total+2 {
+		t.Fatalf("readCodexSessionCandidates returned %d, want %d", len(candidates), total+2)
+	}
+}
+
+func TestJsonStringFieldFromFileBoundedWhenFieldAbsent(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// 1. Line cap: cwd placed past jsonStringFieldScanMaxLines is not scanned.
+	manyLines := filepath.Join(dir, "many-lines.jsonl")
+	var b strings.Builder
+	for i := 0; i < jsonStringFieldScanMaxLines+20; i++ {
+		b.WriteString(`{"type":"note","i":1}` + "\n")
+	}
+	b.WriteString(`{"cwd":"/beyond-line-cap"}` + "\n")
+	if err := os.WriteFile(manyLines, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := jsonStringFieldFromFile(manyLines, "cwd"); got != "" {
+		t.Fatalf("scanned past line cap and found %q", got)
+	}
+
+	// 2. Byte cap: cwd placed past sessionFileScanChunkBytes is not scanned.
+	largeFile := filepath.Join(dir, "large.jsonl")
+	filler := `{"type":"blob","data":"` + strings.Repeat("a", 64*1024) + `"}` + "\n"
+	content := strings.Repeat(filler, 6) + `{"cwd":"/beyond-byte-cap"}` + "\n"
+	if err := os.WriteFile(largeFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := jsonStringFieldFromFile(largeFile, "cwd"); got != "" {
+		t.Fatalf("scanned past byte cap and found %q", got)
+	}
+
+	// 3. Normal header within bounds is found immediately.
+	normalFile := filepath.Join(dir, "normal.jsonl")
+	if err := os.WriteFile(normalFile, []byte(`{"type":"session_meta","payload":{"cwd":"/inside-bounds"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := jsonStringFieldFromFile(normalFile, "cwd"); got != "/inside-bounds" {
+		t.Fatalf("normal header cwd = %q, want /inside-bounds", got)
 	}
 }

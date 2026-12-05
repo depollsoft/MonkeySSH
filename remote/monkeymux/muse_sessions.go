@@ -63,12 +63,14 @@ func museSessionIDFromOpenPath(_, path string) string {
 	return museSessionIDFromPath(path)
 }
 
+var readMuseSessionMetadataForOpenPath = readMuseSessionMetadata
+
 func museDirectOpenPathIdentity(path string) (string, bool) {
 	id := museSessionIDFromPath(path)
 	if id == "" {
 		return "", false
 	}
-	if _, valid := readMuseSessionMetadata(path, id); !valid {
+	if _, valid := readMuseSessionMetadataForOpenPath(path, id); !valid {
 		return "", true
 	}
 	return id, false

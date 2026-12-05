@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,10 +34,15 @@ type piSessionTitleScan struct {
 }
 
 func (scan *piSessionTitleScan) title(path string) string {
-	scan.tail.readLimit(path, piSessionMetadataRecordLimitBytes, true, func() {
+	title, _ := scan.titleWithErr(path)
+	return title
+}
+
+func (scan *piSessionTitleScan) titleWithErr(path string) (string, error) {
+	err := scan.tail.readLimit(path, piSessionMetadataRecordLimitBytes, true, func() {
 		scan.sawHeader, scan.valid, scan.name, scan.firstPrompt = false, false, "", ""
 	}, scan.observe)
-	return scan.label()
+	return scan.label(), err
 }
 
 func (scan *piSessionTitleScan) observe(line []byte, truncated bool) {
@@ -119,7 +125,18 @@ func (reader *piSessionTitleReader) readTitle(_, sessionID, sessionPath, cwd str
 		reader.pathChecked = now
 		reader.resolved = piSessionFileForSession(cwd, sessionID)
 	}
-	return reader.scan.title(reader.resolved)
+	title, err := reader.scan.titleWithErr(reader.resolved)
+	if errors.Is(err, os.ErrNotExist) {
+		reader.resolved = ""
+		if reader.pathChecked.IsZero() || now.Sub(reader.pathChecked) >= nativeAgentSessionLookupInterval {
+			reader.pathChecked = now
+			reader.resolved = piSessionFileForSession(cwd, sessionID)
+			if reader.resolved != "" {
+				title, _ = reader.scan.titleWithErr(reader.resolved)
+			}
+		}
+	}
+	return title
 }
 
 // piUserMessageText joins the text parts of a Pi user message the way the

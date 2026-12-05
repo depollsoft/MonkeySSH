@@ -342,8 +342,21 @@ func agentLaunchShellWord(command string) (string, int) {
 	return word.String(), len(command)
 }
 
+func skipPowerShellCallOperator(command string, offset int) int {
+	if runtime.GOOS != "windows" || offset >= len(command) || command[offset] != '&' {
+		return offset
+	}
+	rest := command[offset+1:]
+	trimmed := strings.TrimLeftFunc(rest, unicode.IsSpace)
+	if len(trimmed) == 0 || len(trimmed) == len(rest) {
+		return offset
+	}
+	return len(command) - len(trimmed)
+}
+
 func agentLaunchToolFromCommand(command string) string {
-	rest := command[agentLaunchExecutableOffset(command):]
+	offset := skipPowerShellCallOperator(command, agentLaunchExecutableOffset(command))
+	rest := command[offset:]
 	word, end := agentLaunchShellWord(rest)
 	if cleanProcessCommandName(word) != "agent-launch" {
 		rest = strings.TrimSpace(rest[end:])
@@ -361,10 +374,11 @@ func agentLaunchToolFromCommand(command string) string {
 
 func rewriteAgentLaunchCommand(command string) string {
 	offset := agentLaunchExecutableOffset(command)
-	word, end := agentLaunchShellWord(command[offset:])
+	wordOffset := skipPowerShellCallOperator(command, offset)
+	word, end := agentLaunchShellWord(command[wordOffset:])
 	// This parser does not expand shell words. Keep expansion-bearing paths
 	// in the shell rather than passing a literal path to --executable.
-	if strings.ContainsAny(command[offset:offset+end], "~$`*?[]{}") {
+	if strings.ContainsAny(command[wordOffset:wordOffset+end], "~$`*?[]{}") {
 		return command
 	}
 	tool := agentToolFromCommandName(filepath.Base(word))
@@ -381,7 +395,11 @@ func rewriteAgentLaunchCommand(command string) string {
 	}
 	invocation += " agent-launch " + tool
 	if word != tool {
-		invocation += " --executable " + shellQuote(word)
+		quoted, ok := shellArgument(word)
+		if !ok {
+			return command
+		}
+		invocation += " --executable " + quoted
 	}
-	return command[:offset] + invocation + command[offset+end:]
+	return command[:offset] + invocation + command[wordOffset+end:]
 }

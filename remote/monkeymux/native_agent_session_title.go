@@ -174,16 +174,16 @@ type jsonlTail struct {
 }
 
 func (tail *jsonlTail) read(path string, reset func(), observe func(line []byte, truncated bool)) {
-	tail.readLimit(path, nativeAgentTitleRecordLimitBytes, false, reset, observe)
+	_ = tail.readLimit(path, nativeAgentTitleRecordLimitBytes, false, reset, observe)
 }
 
-func (tail *jsonlTail) readLimit(path string, limit int, resetOnOpenError bool, reset func(), observe func(line []byte, truncated bool)) {
+func (tail *jsonlTail) readLimit(path string, limit int, resetOnOpenError bool, reset func(), observe func(line []byte, truncated bool)) error {
 	if path != tail.path {
 		*tail = jsonlTail{path: path}
 		reset()
 	}
 	if path == "" {
-		return
+		return nil
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -191,22 +191,22 @@ func (tail *jsonlTail) readLimit(path string, limit int, resetOnOpenError bool, 
 			*tail = jsonlTail{path: path}
 			reset()
 		}
-		return
+		return err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return
+		return nil
 	}
 	if info.Size() < tail.offset {
 		*tail = jsonlTail{path: path}
 		reset()
 	}
 	if info.Size() == tail.offset {
-		return
+		return nil
 	}
 	if _, err := file.Seek(tail.offset, io.SeekStart); err != nil {
-		return
+		return nil
 	}
 	reader := bufio.NewReaderSize(io.LimitReader(file, info.Size()-tail.offset), 64*1024)
 	for {
@@ -224,4 +224,5 @@ func (tail *jsonlTail) readLimit(path string, limit int, resetOnOpenError bool, 
 			observe(line, truncated)
 		}
 	}
+	return nil
 }

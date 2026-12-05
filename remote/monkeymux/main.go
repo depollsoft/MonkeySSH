@@ -3461,7 +3461,7 @@ func enrichRestoreWithAgentCommandLines(restore *serverRestore) {
 	}
 	for i := range restore.Windows {
 		window := &restore.Windows[i]
-		if window.NativeAcpBridgeID != "" {
+		if isNativeAcpRestoreWindow(*window) {
 			continue
 		}
 		tool := agentToolCandidateForRestore(*window)
@@ -3969,7 +3969,7 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	customTools := map[string]bool{}
 	candidateTools := map[string]bool{}
 	for _, window := range restore.Windows {
-		if window.NativeAcpBridgeID != "" {
+		if isNativeAcpRestoreWindow(window) {
 			continue
 		}
 		candidateTool := agentToolCandidateForRestore(window)
@@ -3997,13 +3997,35 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	// Confirm live agent processes running inside a shell pane (e.g. a user-typed
 	// agent on Windows or a Unix agent whose foreground is a subshell) before
 	// running session discovery, while leaving exited agents with stale titles
-	// unconfirmed so agentToolForRestore downgrades them to plain shells.
+	// and background jobs in a shell pane unconfirmed so agentToolForRestore
+	// downgrades them to plain shells.
 	if len(processes) > 0 {
+		shellOverrideWindows := map[int]restoreWindowState{}
+		for _, window := range restore.Windows {
+			if isNativeAcpRestoreWindow(window) || window.PanePid <= 0 {
+				continue
+			}
+			if restoreWindowHasKnownShellCommand(window) {
+				shellOverrideWindows[window.PanePid] = window
+			}
+		}
 		for tool := range candidateTools {
-			live := agentProcessesByPane(processes, panePids, tool)
+			live := uniqueShallowestProcessesByPaneMatching(
+				processes,
+				panePids,
+				func(panePid int, process processInfo, command string) bool {
+					if agentToolFromCommandName(command) != tool {
+						return false
+					}
+					if window, needsOverride := shellOverrideWindows[panePid]; needsOverride {
+						return restoreProcessConfirmsAgentOverride(window, processes, process, tool)
+					}
+					return true
+				},
+			)
 			for i := range restore.Windows {
 				window := &restore.Windows[i]
-				if window.NativeAcpBridgeID != "" || window.PanePid <= 0 || agentToolCandidateForRestore(*window) != tool {
+				if isNativeAcpRestoreWindow(*window) || window.PanePid <= 0 || agentToolCandidateForRestore(*window) != tool {
 					continue
 				}
 				if _, ok := live[window.PanePid]; ok {
@@ -4017,7 +4039,7 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	}
 	tools := map[string]bool{}
 	for _, window := range restore.Windows {
-		if window.NativeAcpBridgeID != "" {
+		if isNativeAcpRestoreWindow(window) {
 			continue
 		}
 		if tool := agentToolForRestore(window); tool != "" && !customTools[tool] {
@@ -4031,7 +4053,7 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 		}
 	}
 	for i := range restore.Windows {
-		if restore.Windows[i].NativeAcpBridgeID != "" {
+		if isNativeAcpRestoreWindow(restore.Windows[i]) {
 			continue
 		}
 		tool := agentToolForRestore(restore.Windows[i])
@@ -4151,6 +4173,17 @@ func readBoundedLineInto(reader *bufio.Reader, limit int, scratch []byte) ([]byt
 	}
 }
 
+func isNativeAcpRestoreWindow(window restoreWindowState) bool {
+	return strings.TrimSpace(window.NativeAcpBridgeID) != "" ||
+		strings.TrimSpace(window.NativeAcpProviderID) != ""
+}
+
+func restoreWindowHasKnownShellCommand(window restoreWindowState) bool {
+	return strings.TrimSpace(window.CurrentCommand) != "" &&
+		isShellCommandName(window.CurrentCommand) &&
+		!window.AgentToolConfirmed
+}
+
 func agentToolCandidateForRestore(window restoreWindowState) string {
 	// Explicit metadata is authoritative, including confirmed plain shells.
 	// Do not replace a retired tool with one guessed from a window's label.
@@ -4192,11 +4225,12 @@ func agentToolRestoredAsShell(window restoreWindowState) bool {
 }
 
 type processInfo struct {
-	pid  int
-	ppid int
-	pgid int
-	comm string
-	args string
+	pid   int
+	ppid  int
+	pgid  int
+	tpgid int
+	comm  string
+	args  string
 }
 
 type processTableCache struct {
@@ -4261,6 +4295,20 @@ func uniqueShallowestProcessesByPane(
 	panePids map[int]struct{},
 	match func(panePid int, command string) bool,
 ) map[int]processInfo {
+	return uniqueShallowestProcessesByPaneMatching(
+		processes,
+		panePids,
+		func(panePid int, _ processInfo, command string) bool {
+			return match(panePid, command)
+		},
+	)
+}
+
+func uniqueShallowestProcessesByPaneMatching(
+	processes map[int]processInfo,
+	panePids map[int]struct{},
+	match func(panePid int, process processInfo, command string) bool,
+) map[int]processInfo {
 	selected := map[int]processInfo{}
 	minimumDepth := map[int]int{}
 	minimumDepthCount := map[int]int{}
@@ -4270,7 +4318,7 @@ func uniqueShallowestProcessesByPane(
 			continue
 		}
 		command := commandNameFromProcessFields(process.comm, process.args)
-		if !match(panePid, command) {
+		if !match(panePid, process, command) {
 			continue
 		}
 		depth := processDepthFromAncestor(processes, process.pid, panePid)
@@ -4524,16 +4572,23 @@ func unixDatabaseTime(value string) time.Time {
 	}
 }
 
+const jsonStringFieldScanMaxLines = 256
+
 func jsonStringFieldFromFile(path string, field string) string {
 	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		if value := jsonStringFieldFromLine(scanner.Text(), field); value != "" {
+	reader := bufio.NewReaderSize(io.LimitReader(file, sessionFileScanChunkBytes), 64*1024)
+	var scratch []byte
+	for lines := 0; lines < jsonStringFieldScanMaxLines; lines++ {
+		line, _, _, readErr := readBoundedLineInto(reader, sessionFileScanChunkBytes, scratch)
+		if readErr != nil {
+			break
+		}
+		scratch = line
+		if value := jsonStringFieldFromLine(string(line), field); value != "" {
 			return value
 		}
 	}
@@ -5046,6 +5101,7 @@ func createWindowOptionsForRestore(
 		state.AgentSessionIdentityExact = false
 	}
 	command := ""
+	var env []string
 	if agentTool != "" {
 		// Relaunch the executable that was actually running when it is an
 		// alias of the tool (e.g. opencode2) rather than the canonical
@@ -5072,6 +5128,8 @@ func createWindowOptionsForRestore(
 				launch = launchedCommandForRestore(state)
 			}
 			state.AgentSessionID = ""
+		} else {
+			env = agentLaunchEnvironment(agentTool, startInYoloMode)
 		}
 		command = launch
 		if sessionID := strings.TrimSpace(state.AgentSessionID); sessionID != "" {
@@ -5091,6 +5149,9 @@ func createWindowOptionsForRestore(
 					monkeyMuxAgentLaunchCommand(launch),
 				)
 			}
+		}
+		if strings.TrimSpace(command) == "" {
+			env = nil
 		}
 	} else {
 		// A program the helper does not know as an agent starts again from the
@@ -5120,6 +5181,7 @@ func createWindowOptionsForRestore(
 	resume := programResumeForRestore(state, agentTool)
 	if resume != nil {
 		command = ""
+		env = nil
 		state.Cwd = resume.Cwd
 		if state.Cwd == "" {
 			state.Cwd, _ = os.UserHomeDir()
@@ -5133,6 +5195,7 @@ func createWindowOptionsForRestore(
 		name:                      firstNonEmptyString(state.Name, state.PaneTitle, state.CurrentCommand, "shell"),
 		cwd:                       state.Cwd,
 		command:                   command,
+		env:                       env,
 		programResume:             resume,
 		launchCommand:             state.LaunchCommand,
 		restoreCommand:            state.RestoreCommand,
@@ -5179,6 +5242,7 @@ type createWindowOptions struct {
 	cwd                       string
 	command                   string
 	args                      []string
+	env                       []string
 	launchCommand             string
 	restoreCommand            string
 	history                   []byte
@@ -5322,10 +5386,16 @@ func (s *muxServer) createWindowWithStarter(
 	if programResumeEnabled() {
 		resumeToken = newProgramResumeToken()
 	}
-	cmd.Env = withProgramResumeToken(
+	env := withProgramResumeToken(
 		withForwardedAgentSocket(terminalEnvironment(os.Environ())),
 		resumeToken,
 	)
+	for _, entry := range options.env {
+		if key, value, ok := strings.Cut(entry, "="); ok && key != "" {
+			env = withAgentLaunchEnvironment(env, key, value)
+		}
+	}
+	cmd.Env = env
 
 	s.mu.Lock()
 	if s.closed {
@@ -17356,6 +17426,17 @@ func monkeyMuxAgentLaunchCommand(command string) string {
 	return rewriteAgentLaunchCommand(command)
 }
 
+func agentLaunchEnvironment(tool string, startInYoloMode bool) []string {
+	if !startInYoloMode {
+		return nil
+	}
+	launch := agentRegistry[tool].launch
+	if launch.yoloEnvKey == "" {
+		return nil
+	}
+	return []string{launch.yoloEnvKey + "=" + launch.yoloEnvValue}
+}
+
 func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string) string {
 	launch := agentRegistry[tool].launch
 	if launch.customLaunchCommand != nil {
@@ -17364,7 +17445,7 @@ func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string
 	command := launch.executable
 	if len(executables) > 0 && executables[0] != "" {
 		var ok bool
-		command, ok = shellArgument(executables[0])
+		command, ok = shellExecutableCommand(executables[0])
 		if !ok {
 			return ""
 		}
@@ -17376,7 +17457,7 @@ func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string
 		if launch.permissionFlags != "" {
 			command += " " + launch.permissionFlags
 		}
-		if launch.yoloEnvKey != "" {
+		if launch.yoloEnvKey != "" && runtime.GOOS != "windows" {
 			command = launch.yoloEnvKey + "=" + shellQuote(launch.yoloEnvValue) + " " + command
 		}
 	}

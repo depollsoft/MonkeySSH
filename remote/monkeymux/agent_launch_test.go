@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -101,12 +102,18 @@ func TestAgentLaunchCommandRewriting(t *testing.T) {
 		{"./bin/codex --yolo", invocation + " agent-launch codex --executable " + shellQuote("./bin/codex") + " --yolo"},
 		{"pi --session saved", invocation + " pi-agent --session saved"},
 		{"pi", invocation + " pi-agent"},
+		{"cd '/repo' && pi --session abc", "cd '/repo' && " + invocation + " pi-agent --session abc"},
+		{"cd '/repo' && PI_CODING_AGENT_SESSION_DIR='/tmp/s' pi --session abc", "cd '/repo' && PI_CODING_AGENT_SESSION_DIR='/tmp/s' " + invocation + " pi-agent --session abc"},
+		{"A=1 pi", "A=1 " + invocation + " pi-agent"},
 	} {
 		if got := monkeyMuxAgentLaunchCommand(tc.command); got != tc.want {
 			t.Errorf("rewrite %q = %q; want %q", tc.command, got, tc.want)
 		}
+		if got := monkeyMuxAgentLaunchCommand(tc.want); got != tc.want {
+			t.Errorf("rewrapped %q as %q", tc.want, got)
+		}
 	}
-	for _, command := range []string{"", "  ", "agy --conversation X", "unknown --resume X", "echo claude", "A=claude unknown", "cd /tmp && unknown codex", "monkeymux pi-agent --session X", "A=1 pi", "'unterminated claude", "~/bin/claude --resume X", "$HOME/bin/claude --resume X", "`pwd`/claude", "/opt/*/claude", `"$HOME/bin/claude"`} {
+	for _, command := range []string{"", "  ", "agy --conversation X", "unknown --resume X", "echo claude", "A=claude unknown", "cd /tmp && unknown codex", "monkeymux pi-agent --session X", "cd '/repo' && monkeymux pi-agent --session abc", "/opt/bin/pi --session abc", "~/bin/pi", "$HOME/bin/pi", "`pwd`/pi", "'unterminated claude", "~/bin/claude --resume X", "$HOME/bin/claude --resume X", "`pwd`/claude", "/opt/*/claude", `"$HOME/bin/claude"`} {
 		if got := monkeyMuxAgentLaunchCommand(command); got != command {
 			t.Errorf("changed unsupported command %q to %q", command, got)
 		}
@@ -794,4 +801,86 @@ func unsetenvForTest(t *testing.T, key string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Setenv(key, value) })
+}
+
+func TestCopilotAgentLaunchFallbackExecutableSearchOrder(t *testing.T) {
+	wantOrder := []string{"copilot", "github-copilot"}
+	if got := agentRegistry["copilot"].launch.executableSearchOrder; !reflect.DeepEqual(got, wantOrder) {
+		t.Fatalf("copilot executableSearchOrder = %q, want %q", got, wantOrder)
+	}
+
+	bin := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("PATH", bin)
+
+	aliasName := "github-copilot"
+	primaryName := "copilot"
+	if runtime.GOOS == "windows" {
+		aliasName += ".bat"
+		primaryName += ".bat"
+	}
+	stub := "#!/bin/sh\nprintf 'ran:%s:%s\\n' \"$0\" \"$*\"\n"
+	if runtime.GOOS == "windows" {
+		stub = "@echo off\r\necho ran\r\n"
+	}
+	aliasPath := filepath.Join(bin, aliasName)
+	if err := os.WriteFile(aliasPath, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only github-copilot installed -> resolves github-copilot.
+	name, resolved, err := resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
+	if err != nil {
+		t.Fatalf("resolveAgentExecutableFromOrder(github-copilot-only): %v", err)
+	}
+	if name != "github-copilot" || resolved != aliasPath {
+		t.Fatalf("resolved = (%q, %q), want (github-copilot, %q)", name, resolved, aliasPath)
+	}
+
+	if runtime.GOOS != "windows" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], "agent-launch", "copilot", "--resume", "abc")
+		output, runErr := cmd.CombinedOutput()
+		cancel()
+		if runErr != nil {
+			t.Fatalf("agent-launch copilot on github-copilot-only host failed: %v\noutput: %s", runErr, output)
+		}
+		if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), "--resume abc") {
+			t.Fatalf("unexpected github-copilot output: %q", output)
+		}
+	}
+
+	// When copilot is also installed, copilot takes precedence.
+	primaryPath := filepath.Join(bin, primaryName)
+	if err := os.WriteFile(primaryPath, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name, resolved, err = resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
+	if err != nil {
+		t.Fatalf("resolveAgentExecutableFromOrder(both): %v", err)
+	}
+	if name != "copilot" || resolved != primaryPath {
+		t.Fatalf("resolved with both = (%q, %q), want (copilot, %q)", name, resolved, primaryPath)
+	}
+}
+
+func TestCreateWindowWithStarterAppliesOptionsEnv(t *testing.T) {
+	t.Parallel()
+	server := newMuxServer("options-env-test")
+	var captured *exec.Cmd
+	opts := createWindowOptions{
+		name:    "OpenCode",
+		command: "opencode --auto",
+		env:     []string{`OPENCODE_PERMISSION={"*":"allow"}`},
+	}
+	_, _ = server.createWindowWithStarter(opts, func(cmd *exec.Cmd, _, _ int) (muxPty, muxProcess, error) {
+		captured = cmd
+		return nil, nil, os.ErrInvalid
+	})
+	if captured == nil {
+		t.Fatal("starter was not called")
+	}
+	if !slices.Contains(captured.Env, `OPENCODE_PERMISSION={"*":"allow"}`) {
+		t.Fatalf("cmd.Env missing structured OPENCODE_PERMISSION: %q", captured.Env)
+	}
 }

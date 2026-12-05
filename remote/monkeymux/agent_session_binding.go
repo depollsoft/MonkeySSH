@@ -299,8 +299,9 @@ func exactAgentSessionForProcess(tool, cwd string, process processInfo, processe
 			openPaths = append(openPaths, processOpenFilePathsForMetadata(pid)...)
 		}
 	}
+	openEvidence := decodeOpenPathEvidence(tool, openPaths)
 	s := &muxServer{windows: []*muxWindow{w}}
-	s.bindAgentSessionCandidatesLocked(w, watch, candidates, agentSessionIDFromArgs(tool, process.args), openPaths, time.Now())
+	s.bindAgentSessionCandidatesLocked(w, watch, candidates, agentSessionIDFromArgs(tool, process.args), openEvidence, time.Now())
 	return w
 }
 
@@ -597,6 +598,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 	}
 	candidates = excludeForeignAgentSessions(tool, candidates, agentProcessTree(processes, process.pid), fallbackWatch, assignedID)
 	argsID := agentSessionIDFromArgs(tool, process.args)
+	openEvidence := decodeOpenPathEvidence(tool, openPaths)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.windowByIDLocked(windowID) != w || w.closed || w.agentSessionWatch != watch {
@@ -621,7 +623,46 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 	}
 	watch.pid, watch.pidStarted, watch.lastPoll = process.pid, started, now
 	watch.processPIDs, watch.toolPIDs = processPIDs, toolPIDs
-	s.bindAgentSessionCandidatesLocked(w, watch, candidates, argsID, openPaths, now)
+	s.bindAgentSessionCandidatesLocked(w, watch, candidates, argsID, openEvidence, now)
+}
+
+type decodedOpenPathEvidence struct {
+	openNormalized map[string]bool
+	direct         []agentSessionCandidate
+	invalid        map[string]bool
+}
+
+// decodeOpenPathEvidence decodes direct open-file session metadata off the
+// server mutex so filesystem I/O (such as scanning Muse session files on a slow
+// or network-mounted store) never blocks unrelated window or control operations.
+func decodeOpenPathEvidence(tool string, openPaths []string) decodedOpenPathEvidence {
+	evidence := decodedOpenPathEvidence{
+		openNormalized: make(map[string]bool, len(openPaths)),
+	}
+	sessions := agentRegistry[tool].sessions
+	var directFn func(string) (string, bool)
+	if sessions != nil {
+		directFn = sessions.directOpenPathIdentity
+	}
+	for _, path := range openPaths {
+		normalized := normalizedMetadataPath(path)
+		evidence.openNormalized[normalized] = true
+		if directFn == nil {
+			continue
+		}
+		id, reject := directFn(path)
+		if reject {
+			if evidence.invalid == nil {
+				evidence.invalid = map[string]bool{}
+			}
+			evidence.invalid[normalized] = true
+			continue
+		}
+		if id != "" {
+			evidence.direct = append(evidence.direct, agentSessionCandidate{id: id, path: path})
+		}
+	}
+	return evidence
 }
 
 func (s *muxServer) exactAgentSessionOwnerLocked(tool, id string, except *muxWindow) bool {
@@ -644,30 +685,20 @@ func agentSessionCandidatesForDirectory(tool, cwd string, candidates []agentSess
 	return sessions.filterForCwd(normalizedMetadataPath(cwd), candidates)
 }
 
-func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentSessionWatch, candidates []agentSessionCandidate, argsID string, openPaths []string, now time.Time) {
+func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentSessionWatch, candidates []agentSessionCandidate, argsID string, openEvidence decodedOpenPathEvidence, now time.Time) {
 	sessions := agentRegistry[watch.tool].sessions
 	followChanges := sessions != nil && sessions.followSessionChanges
 	if watch.done || watch.exited || w.closed || (w.agentSessionIdentityExact && !followChanges) {
 		return
 	}
-	open := map[string]bool{}
-	for _, path := range openPaths {
-		open[normalizedMetadataPath(path)] = true
-	}
+	open := openEvidence.openNormalized
 	eligible, direct, registries := map[string]agentSessionCandidate{}, map[string]agentSessionCandidate{}, map[string]agentSessionCandidate{}
-	invalidOpenPaths := map[string]bool{}
+	invalidOpenPaths := openEvidence.invalid
 	// An open path is exact even if it lives outside the default home or was
-	// unlinked after opening. Decode it with the same readers as store entries.
-	if sessions != nil && sessions.directOpenPathIdentity != nil {
-		for _, path := range openPaths {
-			id, reject := sessions.directOpenPathIdentity(path)
-			if reject {
-				invalidOpenPaths[normalizedMetadataPath(path)] = true
-				continue
-			}
-			if id != "" && !s.exactAgentSessionOwnerLocked(watch.tool, id, w) {
-				direct[id] = agentSessionCandidate{id: id, path: path}
-			}
+	// unlinked after opening. Evidence was pre-decoded off s.mu.
+	for _, candidate := range openEvidence.direct {
+		if candidate.id != "" && !s.exactAgentSessionOwnerLocked(watch.tool, candidate.id, w) {
+			direct[candidate.id] = candidate
 		}
 	}
 	var confirmed, locked agentSessionCandidate

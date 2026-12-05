@@ -901,15 +901,36 @@ func readProcessTable() map[int]processInfo {
 		ctx,
 		"ps",
 		"-eo",
-		"pid=,ppid=,pgid=,comm=,args=",
+		"pid=,ppid=,pgid=,tpgid=,comm=,args=",
 	).Output()
+	hasTpgid := true
+	if err != nil && ctx.Err() == nil {
+		// Fall back when a minimal ps implementation does not support tpgid=.
+		output, err = exec.CommandContext(
+			ctx,
+			"ps",
+			"-eo",
+			"pid=,ppid=,pgid=,comm=,args=",
+		).Output()
+		hasTpgid = false
+	}
 	if err != nil || ctx.Err() != nil {
 		return nil
 	}
+	return parseUnixProcessTable(string(output), hasTpgid)
+}
+
+func parseUnixProcessTable(output string, hasTpgid bool) map[int]processInfo {
+	minFields := 4
+	commIndex := 3
+	if hasTpgid {
+		minFields = 5
+		commIndex = 4
+	}
 	processes := map[int]processInfo{}
-	for _, line := range strings.Split(string(output), "\n") {
+	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 4 {
+		if len(fields) < minFields {
 			continue
 		}
 		pid, err := strconv.Atoi(fields[0])
@@ -924,19 +945,75 @@ func readProcessTable() map[int]processInfo {
 		if err != nil {
 			continue
 		}
+		tpgid := 0
+		if hasTpgid {
+			parsedTpgid, err := strconv.Atoi(fields[3])
+			if err != nil {
+				continue
+			}
+			if parsedTpgid > 0 {
+				tpgid = parsedTpgid
+			}
+		}
 		args := ""
-		if len(fields) > 4 {
-			args = strings.Join(fields[4:], " ")
+		if len(fields) > commIndex+1 {
+			args = strings.Join(fields[commIndex+1:], " ")
 		}
 		processes[pid] = processInfo{
-			pid:  pid,
-			ppid: ppid,
-			pgid: pgid,
-			comm: fields[3],
-			args: args,
+			pid:   pid,
+			ppid:  ppid,
+			pgid:  pgid,
+			tpgid: tpgid,
+			comm:  fields[commIndex],
+			args:  args,
 		}
 	}
 	return processes
+}
+
+// processInForegroundGroup reports whether candidatePID (or a descendant of it)
+// belongs to the controlling terminal's foreground process group (tpgid) for
+// panePID. Requires positive tpgid evidence so a background job or missing tty
+// metadata cannot override a known shell command during restore.
+func processInForegroundGroup(processes map[int]processInfo, panePID int, candidatePID int) bool {
+	candidate, ok := processes[candidatePID]
+	if !ok || candidate.pgid <= 0 {
+		return false
+	}
+	tpgid := candidate.tpgid
+	if pane, ok := processes[panePID]; ok && pane.tpgid > 0 {
+		if tpgid > 0 && tpgid != pane.tpgid {
+			return false
+		}
+		tpgid = pane.tpgid
+	}
+	if tpgid <= 0 {
+		return false
+	}
+	if candidate.pgid == tpgid {
+		return true
+	}
+	for _, proc := range processes {
+		if proc.pgid != tpgid {
+			continue
+		}
+		if proc.tpgid > 0 && proc.tpgid != tpgid {
+			continue
+		}
+		if processDepthFromAncestor(processes, proc.pid, candidatePID) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func restoreProcessConfirmsAgentOverride(
+	window restoreWindowState,
+	processes map[int]processInfo,
+	candidate processInfo,
+	_ string,
+) bool {
+	return processInForegroundGroup(processes, window.PanePid, candidate.pid)
 }
 
 // detectSystemMemoryBytes returns total physical memory in bytes, or 0 when it
