@@ -622,7 +622,11 @@ class _AcpComposerState extends State<AcpComposer>
       return;
     }
     final caret = selection.isValid ? selection.baseOffset : next.length;
-    _controller.setText(next, caret: caret);
+    _controller.setText(
+      next,
+      caret: caret,
+      selectionCollapsed: !selection.isValid || selection.isCollapsed,
+    );
   }
 
   /// The offset of a single `\n` the user just typed into [previous], if that

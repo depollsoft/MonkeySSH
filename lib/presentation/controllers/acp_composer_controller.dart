@@ -225,6 +225,7 @@ class AcpComposerController extends ChangeNotifier {
   var _sendingPaused = false;
   var _text = '';
   var _caret = 0;
+  var _selectionCollapsed = true;
   final List<AcpComposerAttachment> _attachments = <AcpComposerAttachment>[];
   var _nextAttachmentId = 0;
 
@@ -418,16 +419,19 @@ class AcpComposerController extends ChangeNotifier {
   bool get isEditable => !_disposed && _sendState == _SendState.idle;
 
   /// Updates the composer text and caret, recomputing the slash query.
-  void setText(String value, {int? caret}) {
+  void setText(String value, {int? caret, bool selectionCollapsed = true}) {
     if (!isEditable) {
       return;
     }
     final nextCaret = (caret ?? value.length).clamp(0, value.length);
-    if (value == _text && nextCaret == _caret) {
+    if (value == _text &&
+        nextCaret == _caret &&
+        selectionCollapsed == _selectionCollapsed) {
       return;
     }
     _text = value;
     _caret = nextCaret;
+    _selectionCollapsed = selectionCollapsed;
     _clearRestoredNoticeWhenEmpty();
     _recomputeSlash();
     notifyListeners();
@@ -454,6 +458,7 @@ class AcpComposerController extends ChangeNotifier {
       final hadText = _text.trim().isNotEmpty;
       _text = hadText ? '${draft.text}\n\n$_text' : draft.text;
       _caret = hadText ? _text.length : draft.caret.clamp(0, _text.length);
+      _selectionCollapsed = true;
     }
     final room = (limits.maxCount - _attachments.length).clamp(
       0,
@@ -733,6 +738,7 @@ class AcpComposerController extends ChangeNotifier {
     _onShellCommand = onRun;
     if (_disposed) return;
     if (hadHandler != (onRun != null)) {
+      _recomputeSlash();
       notifyListeners();
     }
   }
@@ -772,27 +778,36 @@ class AcpComposerController extends ChangeNotifier {
   void _runClientCommand(AcpAvailableCommand command) {
     _text = '';
     _caret = 0;
+    _selectionCollapsed = true;
     _recomputeSlash();
     notifyListeners();
     _onClientCommand?.call(command);
   }
 
-  /// Inserts [command] for the active leading slash token, or runs it when
-  /// it is one of this app's own commands.
+  /// Inserts [command] for the active slash token, or runs it when it is one
+  /// of this app's own commands at the start of the prompt.
   void selectSlashCommand(AcpAvailableCommand command) {
     if (!isEditable) {
       return;
     }
+    final isLeadingCommand =
+        _slashQuery == null ||
+        _text.substring(0, _slashQuery!.start).trim().isEmpty;
     if (_clientCommands.contains(command)) {
-      if (isEditingQueuedPrompt) {
+      if (isEditingQueuedPrompt || !isLeadingCommand) {
         return;
       }
       _runClientCommand(command);
       return;
     }
-    final insertion = applySlashCommand(fullText: _text, command: command);
+    final insertion = applySlashCommand(
+      fullText: _text,
+      command: command,
+      caret: _caret,
+    );
     _text = insertion.text;
     _caret = insertion.caret;
+    _selectionCollapsed = true;
     _recomputeSlash();
     notifyListeners();
   }
@@ -848,6 +863,7 @@ class AcpComposerController extends ChangeNotifier {
     if (tracked != null) {
       _text = tracked.text;
       _caret = _text.length;
+      _selectionCollapsed = true;
       _attachments.addAll(
         tracked.attachments.map(
           (attachment) => attachment.copyWith(
@@ -874,6 +890,7 @@ class AcpComposerController extends ChangeNotifier {
       }
       _text = textParts.join('\n\n');
       _caret = _text.length;
+      _selectionCollapsed = true;
       _editingPreservedBlocks = List<AcpContentBlock>.unmodifiable(preserved);
     }
     _recomputeSlash();
@@ -931,6 +948,7 @@ class AcpComposerController extends ChangeNotifier {
     if (stashed != null) {
       _text = stashed.text;
       _caret = stashed.caret.clamp(0, _text.length);
+      _selectionCollapsed = true;
       _attachments
         ..clear()
         ..addAll(stashed.attachments);
@@ -942,6 +960,7 @@ class AcpComposerController extends ChangeNotifier {
     } else {
       _text = '';
       _caret = 0;
+      _selectionCollapsed = true;
       _attachments.clear();
       _restoredDraftNotice = null;
       _lastRestore = null;
@@ -985,6 +1004,7 @@ class AcpComposerController extends ChangeNotifier {
         }
         _text = '';
         _caret = 0;
+        _selectionCollapsed = true;
         _error = null;
         _clearRestoredNoticeWhenEmpty();
         _recomputeSlash();
@@ -1183,6 +1203,7 @@ class AcpComposerController extends ChangeNotifier {
     }
     _text = '';
     _caret = 0;
+    _selectionCollapsed = true;
     _attachments.clear();
     _error = null;
     if (_turnRecovery?.withdrawnBySend ?? false) _turnRecovery = null;
@@ -1567,6 +1588,7 @@ class AcpComposerController extends ChangeNotifier {
     );
     _text = merged.text;
     _caret = merged.caret;
+    _selectionCollapsed = true;
     _reportRestore();
     _lastRestore = merged.lastRestore;
   }
@@ -1617,6 +1639,7 @@ class AcpComposerController extends ChangeNotifier {
     if (snapshotText.isNotEmpty) {
       _text = _text.trim().isEmpty ? snapshotText : '$snapshotText\n\n$_text';
       _caret = _text.length;
+      _selectionCollapsed = true;
     }
     final currentIds = _attachments.map((attachment) => attachment.id).toSet();
     _attachments.insertAll(
@@ -1727,6 +1750,11 @@ class AcpComposerController extends ChangeNotifier {
   }
 
   void _recomputeSlash() {
+    if (isShellCommandMode || !_selectionCollapsed) {
+      _slashQuery = null;
+      _slashCommands = const <AcpAvailableCommand>[];
+      return;
+    }
     final textBeforeCaret = _text.substring(0, _caret.clamp(0, _text.length));
     final query = parseSlashQuery(textBeforeCaret);
     _slashQuery = query;
@@ -1734,7 +1762,8 @@ class AcpComposerController extends ChangeNotifier {
       _slashCommands = const <AcpAvailableCommand>[];
       return;
     }
-    final clientCommands = isEditingQueuedPrompt
+    final isLeadingCommand = _text.substring(0, query.start).trim().isEmpty;
+    final clientCommands = isEditingQueuedPrompt || !isLeadingCommand
         ? const <AcpAvailableCommand>[]
         : _clientCommands;
     final clientNames = {for (final command in clientCommands) command.name};

@@ -543,6 +543,58 @@ void registerWidgetAcpComposerTests() {
       expect(controller.text, '/debug \t');
     });
 
+    testWidgets(
+      'mid-prompt slash picker completes at the caret without clobbering text',
+      (tester) async {
+        final controller = _makeController(
+          _RecordingManager(),
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(
+                name: 'deploy',
+                description: 'Deploy the build',
+              ),
+              AcpAvailableCommand(
+                name: 'review',
+                description: 'Review changes',
+              ),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        await _pump(tester, controller);
+
+        final fieldFinder = find.byType(TextField);
+        await tester.tap(fieldFinder);
+        await tester.enterText(fieldFinder, 'Please /dep');
+        await tester.pump();
+        expect(find.text('/deploy'), findsOneWidget);
+
+        await tester.tap(find.text('/deploy'));
+        await tester.pump();
+        expect(controller.text, 'Please /deploy ');
+        expect(controller.caret, 'Please /deploy '.length);
+        expect(find.text('Deploy the build'), findsNothing);
+
+        // Moving the caret back onto an earlier slash token reopens the picker
+        // and replaces only that token.
+        tester
+            .widget<TextField>(fieldFinder)
+            .controller!
+            .value = const TextEditingValue(
+          text: 'Use /rev then /deploy',
+          selection: TextSelection.collapsed(offset: 8),
+        );
+        await tester.pump();
+        expect(find.text('/review'), findsOneWidget);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        expect(controller.text, 'Use /review then /deploy');
+        expect(controller.caret, 'Use /review '.length);
+      },
+    );
+
     testWidgets('large system paste becomes a removable text chip', (
       tester,
     ) async {

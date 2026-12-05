@@ -1004,6 +1004,103 @@ void registerPresentationControllersAcpComposerControllerTests() {
           );
         },
       );
+
+      test('autocompletes and inserts agent commands mid-prompt', () async {
+        final manager = RecordingAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+              AcpAvailableCommand(name: 'review', description: 'Review'),
+            ],
+          ),
+        )..setText('Please /dep and check tests', caret: 'Please /dep'.length);
+        addTearDown(controller.dispose);
+
+        expect(controller.isSlashActive, isTrue);
+        expect(controller.slashCommands.single.name, 'deploy');
+
+        controller.selectSlashCommand(controller.slashCommands.single);
+        expect(controller.text, 'Please /deploy and check tests');
+        expect(controller.caret, 'Please /deploy '.length);
+        expect(controller.isSlashActive, isFalse);
+
+        expect(await controller.send(), isTrue);
+        expect(
+          (manager.prompts.single.single as AcpTextContent).text,
+          'Please /deploy and check tests',
+        );
+      });
+
+      test('scopes client commands to the start of the prompt and keeps '
+          'same-named agent commands usable mid-prompt', () async {
+        final manager = RecordingAcpSessionManager();
+        final ran = <String>[];
+        const agentResume = AcpAvailableCommand(
+          name: 'resume',
+          description: 'Agent resume',
+        );
+        final controller =
+            _controller(
+              manager,
+              session: _session(commands: const [agentResume]),
+            )..setClientCommands(const [
+              resume,
+            ], (command) => ran.add(command.name));
+        addTearDown(controller.dispose);
+
+        // Leading whitespace still resolves to the client command.
+        controller.setText('  /res');
+        expect(controller.slashCommands.single, same(resume));
+
+        // Mid-prompt excludes the client command so the draft is never wiped,
+        // while allowing the agent's own command to insert as text.
+        controller.setText('please /res');
+        expect(controller.slashCommands.single, same(agentResume));
+
+        // Direct selection of the client command instance mid-prompt is ignored.
+        controller.selectSlashCommand(resume);
+        expect(ran, isEmpty);
+        expect(controller.text, 'please /res');
+
+        controller.selectSlashCommand(agentResume);
+        expect(controller.text, 'please /resume ');
+        expect(ran, isEmpty);
+
+        expect(await controller.send(), isTrue);
+        expect(ran, isEmpty);
+        expect(
+          (manager.prompts.single.single as AcpTextContent).text,
+          'please /resume',
+        );
+      });
+
+      test('suppresses slash autocomplete in shell mode and non-collapsed '
+          'selections', () {
+        final manager = RecordingAcpSessionManager();
+        final controller =
+            _controller(
+                manager,
+                session: _session(
+                  commands: const [
+                    AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+                  ],
+                ),
+              )
+              ..setShellCommandHandler((_) => true)
+              ..setText('!ls /dep');
+        addTearDown(controller.dispose);
+
+        expect(controller.isShellCommandMode, isTrue);
+        expect(controller.isSlashActive, isFalse);
+
+        controller.setText('please /dep', selectionCollapsed: false);
+        expect(controller.isSlashActive, isFalse);
+
+        controller.setText('please /dep');
+        expect(controller.isSlashActive, isTrue);
+      });
     });
 
     test('reports upload progress on the affected attachment', () async {
