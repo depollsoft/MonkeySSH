@@ -4362,6 +4362,62 @@ void registerTerminalScreenTests({required int partIndex}) {
       });
 
       testWidgets(
+        'chat overflow submenus open beside their parent on a phone',
+        (tester) async {
+          tester.view
+            ..physicalSize = const Size(390, 844)
+            ..devicePixelRatio = 1;
+          addTearDown(() {
+            tester.view
+              ..resetPhysicalSize()
+              ..resetDevicePixelRatio();
+          });
+          final key = fakeAcpKey(hostId: host.id);
+          final manager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(
+                key: key,
+                capabilities: const AcpAgentCapabilities(
+                  loadSession: true,
+                  auth: AcpAuthCapabilities(logout: true),
+                ),
+              ),
+            ],
+          );
+          addTearDown(manager.dispose);
+          session.activeNativeAcpSessionKey = key;
+          addTearDown(() => session.activeNativeAcpSessionKey = null);
+          await pumpScreen(tester, acpSessionManager: manager);
+          await openTerminalOverflowMenu(tester);
+          await _settle(tester);
+
+          for (final (submenu, action) in [
+            ('Manage session', 'Sign out of Copilot CLI'),
+            ('Options', 'Change theme'),
+          ]) {
+            final trigger = terminalSubmenuButton(submenu);
+            final parent = tester.getRect(trigger);
+            await tester.tap(trigger);
+            await _settle(tester);
+
+            final item = terminalMenuItemButton(action);
+            final child = tester.getRect(item);
+            expect(child.right, lessThanOrEqualTo(parent.left));
+            expect(child.left, greaterThanOrEqualTo(0));
+            expect(
+              tester
+                  .renderObject<RenderParagraph>(find.text(action))
+                  .didExceedMaxLines,
+              isFalse,
+            );
+            expect(item.hitTestable(), findsOneWidget);
+            expect(trigger.hitTestable(), findsOneWidget);
+          }
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'terminal overflow groups actions into terminal, workspace, options, '
         'and destructive disconnect',
         (tester) async {
@@ -20104,7 +20160,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
-        'terminal overflow menu uses a cascading menu anchor on desktop',
+        'terminal overflow menu cascades beside the Paste row on desktop',
         (tester) async {
           await pumpScreen(tester);
 
@@ -20112,7 +20168,13 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           await openTerminalOverflowMenu(tester);
 
-          expect(terminalSubmenuButton('Options'), findsOneWidget);
+          final trigger = terminalSubmenuButton('Paste');
+          await tester.tap(trigger);
+          await _settle(tester);
+          expect(
+            tester.getTopRight(terminalMenuItemButton('Paste files')).dx,
+            lessThanOrEqualTo(tester.getTopLeft(trigger).dx),
+          );
         },
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
       );

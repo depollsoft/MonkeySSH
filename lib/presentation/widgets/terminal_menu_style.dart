@@ -90,12 +90,12 @@ class TerminalMenuStyles {
   /// the same hairline border.
   static MenuStyle overflowMenuStyle(
     BuildContext context, {
-    Size? minimumSize,
-    Size? maximumSize,
+    double? maxHeight,
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
+    final maxWidth = _overflowMenuMaxWidth(context);
     return MenuStyle(
       backgroundColor: WidgetStatePropertyAll<Color>(surfaceColor(context)),
       elevation: WidgetStatePropertyAll<double>(isDark ? 0 : 1),
@@ -111,13 +111,24 @@ class TerminalMenuStyles {
       padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
         EdgeInsets.symmetric(vertical: overflowMenuVerticalPadding),
       ),
-      minimumSize: minimumSize == null
-          ? null
-          : WidgetStatePropertyAll<Size>(minimumSize),
-      maximumSize: maximumSize == null
-          ? null
-          : WidgetStatePropertyAll<Size>(maximumSize),
+      minimumSize: WidgetStatePropertyAll(Size(maxWidth.clamp(0.0, 224.0), 0)),
+      maximumSize: WidgetStatePropertyAll(
+        Size(maxWidth, maxHeight ?? double.infinity),
+      ),
     );
+  }
+
+  // Leave room for both panels so Material can flip a submenu to the other
+  // side of its trigger instead of clamping it over the parent.
+  static double _overflowMenuMaxWidth(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final available =
+        media.size.width -
+        media.padding.horizontal -
+        media.viewInsets.horizontal -
+        2 * screenMargin -
+        cascadeGap;
+    return (available / 2).clamp(0.0, 280.0);
   }
 
   /// Returns the shared terminal menu button style.
@@ -147,6 +158,11 @@ class TerminalMenuStyles {
     bool destructive = false,
   }) => ButtonStyle(
     minimumSize: const WidgetStatePropertyAll<Size>(Size(0, itemHeight)),
+    // SubmenuButton lays its contents out at their intrinsic width even
+    // when the outer menu is constrained. Wrap labels inside the panel.
+    maximumSize: WidgetStatePropertyAll(
+      Size(_overflowMenuMaxWidth(context), double.infinity),
+    ),
     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
     padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
       EdgeInsets.symmetric(horizontal: itemHorizontalPadding),
