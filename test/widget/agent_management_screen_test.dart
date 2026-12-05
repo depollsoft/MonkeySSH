@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
+import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 
 import '../helpers/mocks.dart';
 
@@ -1173,6 +1174,133 @@ void main() {
           service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
     ).called(2);
   });
+  testWidgets('live update output plays in a small terminal', (tester) async {
+    tester.view
+      ..physicalSize = const Size(400, 500)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final semantics = tester.ensureSemantics();
+    final definition = agentCliRuntimeDefinitions.first;
+    final result = Completer<AgentRuntimeActionResult>();
+    late ValueChanged<String> output;
+    when(
+      () => service.installOrUpdate(
+        session,
+        definition,
+        update: true,
+        current: runtimes.first,
+        onOutput: any(named: 'onOutput'),
+      ),
+    ).thenAnswer((invocation) {
+      output = invocation.namedArguments[#onOutput] as ValueChanged<String>;
+      return result.future;
+    });
+    await pumpScreen(tester);
+    final panel = find.byKey(const ValueKey('agent-output-cli:claude'));
+
+    await tester.tap(find.byKey(const ValueKey('agent-action-cli:claude')));
+    await pumpFrames(tester);
+    expect(panel, findsNothing);
+
+    for (var i = 1; i <= 20; i++) {
+      output('line $i\n');
+    }
+    output('\x1b[999D\x1b[J◐  Updating');
+    output('\x1b[999D\x1b[J◓  Updating.');
+    await pumpFrames(tester);
+    expect(
+      find.descendant(of: panel, matching: find.byType(MonkeyTerminalView)),
+      findsOneWidget,
+    );
+    // Six whole rows and no slack above them, where part of the row that
+    // scrolled off would show.
+    final view = tester.state<MonkeyTerminalViewState>(
+      find.descendant(of: panel, matching: find.byType(MonkeyTerminalView)),
+    );
+    expect(view.widget.terminal.viewHeight, 6);
+    expect(
+      tester.getSize(panel).height,
+      6 * view.renderTerminal.cellSize.height + 12,
+    );
+    final node = tester.getSemantics(panel);
+    expect(node.label, '${definition.label} output');
+    // The terminal's own scroller is hidden from screen readers.
+    expect(node.childrenCount, 0);
+    expect(node.value, startsWith('line 1\n'));
+    expect(node.value, endsWith('line 20\n◓  Updating.'));
+
+    // The panel shows only the newest rows; a drag on it scrolls the page.
+    final page = tester.state<ScrollableState>(
+      find.ancestor(of: panel, matching: find.byType(Scrollable)).first,
+    );
+    expect(page.position.maxScrollExtent, greaterThan(0));
+    await tester.drag(panel, const Offset(0, -80));
+    await pumpFrames(tester);
+    expect(page.position.pixels, greaterThan(0));
+
+    result.complete(
+      const AgentRuntimeActionResult(succeeded: true, output: 'updated'),
+    );
+    await tester.pumpAndSettle();
+    expect(panel, findsNothing);
+    semantics.dispose();
+  });
+
+  testWidgets('live output redraws lines wider than the card in place', (
+    tester,
+  ) async {
+    tester.view
+      ..physicalSize = const Size(400, 500)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final semantics = tester.ensureSemantics();
+    final result = Completer<AgentRuntimeActionResult>();
+    late ValueChanged<String> output;
+    when(
+      () => service.installOrUpdate(
+        session,
+        agentCliRuntimeDefinitions.first,
+        update: true,
+        current: runtimes.first,
+        onOutput: any(named: 'onOutput'),
+      ),
+    ).thenAnswer((invocation) {
+      output = invocation.namedArguments[#onOutput] as ValueChanged<String>;
+      return result.future;
+    });
+    await pumpScreen(tester);
+    await tester.tap(find.byKey(const ValueKey('agent-action-cli:claude')));
+    await pumpFrames(tester);
+
+    // Both lines are wider than the card. The status line arrives before the
+    // panel lays out, the second progress frame after.
+    final status = 'Resolving ${List.filled(5, 'package-name').join(', ')}';
+    String bar(int percent) =>
+        '[${'#' * (percent ~/ 2)}${'.' * (50 - percent ~/ 2)}] $percent%';
+    output('$status\n${bar(10)}');
+    await pumpFrames(tester);
+    output('\r${bar(20)}');
+    // Screen readers get the new text within a second.
+    await tester.pump(const Duration(seconds: 1));
+
+    final panel = find.byKey(const ValueKey('agent-output-cli:claude'));
+    expect(tester.getSemantics(panel).value, '$status\n${bar(20)}');
+    // The panel's top row is where the status line starts.
+    final terminal = tester
+        .widget<MonkeyTerminalView>(
+          find.descendant(of: panel, matching: find.byType(MonkeyTerminalView)),
+        )
+        .terminal;
+    final lines = terminal.lines;
+    expect(lines[lines.length - terminal.viewHeight].getText(), status);
+
+    result.complete(
+      const AgentRuntimeActionResult(succeeded: true, output: 'updated'),
+    );
+    await tester.pumpAndSettle();
+    semantics.dispose();
+  });
+
   for (final returnsFailure in [false, true]) {
     testWidgets(
       'recheck ${returnsFailure ? 'returned failure' : 'exception'} shows an error dialog and restores the row',
