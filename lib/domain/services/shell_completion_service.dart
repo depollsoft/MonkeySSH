@@ -439,10 +439,13 @@ class ShellCompletionService {
   Future<bool> _supportsWindowsRawRunCommand(
     MonkeyMuxService monkeyMux,
     SshSession session,
-    String workspace,
-  ) async {
+    String workspace, {
+    required Duration timeout,
+  }) async {
     try {
-      return await monkeyMux.supportsWindowsRawRunCommand(session, workspace);
+      return await monkeyMux
+          .supportsWindowsRawRunCommand(session, workspace)
+          .timeout(timeout);
     } on Object {
       return false;
     }
@@ -473,6 +476,7 @@ class ShellCompletionService {
                 monkeyMux,
                 session,
                 workspace,
+                timeout: historyTimeout,
               ))) {
         final result = await monkeyMux
             .runClientCommand(
@@ -575,6 +579,7 @@ class ShellCompletionService {
                 monkeyMux,
                 session,
                 workspace,
+                timeout: timeout,
               ))) {
         final result = await monkeyMux
             .runClientCommand(session, workspace, command, timeout: timeout)

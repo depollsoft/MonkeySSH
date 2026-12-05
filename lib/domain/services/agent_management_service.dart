@@ -2381,12 +2381,15 @@ class AgentManagementService {
 
   Future<bool> _supportsMonkeyMuxRunOptions(
     SshSession session,
-    String workspace,
-  ) async {
+    String workspace, {
+    required Duration timeout,
+  }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return false;
     try {
-      return await monkeyMux.supportsRunCommandOptions(session, workspace);
+      return await monkeyMux
+          .supportsRunCommandOptions(session, workspace)
+          .timeout(timeout);
     } on Object {
       return false;
     }
@@ -2394,12 +2397,15 @@ class AgentManagementService {
 
   Future<bool> _supportsWindowsRawRunCommand(
     SshSession session,
-    String workspace,
-  ) async {
+    String workspace, {
+    required Duration timeout,
+  }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return false;
     try {
-      return await monkeyMux.supportsWindowsRawRunCommand(session, workspace);
+      return await monkeyMux
+          .supportsWindowsRawRunCommand(session, workspace)
+          .timeout(timeout);
     } on Object {
       return false;
     }
@@ -2428,7 +2434,11 @@ class AgentManagementService {
     final canUseMonkeyMux =
         hasMonkeyMux &&
         (!needsWindowsRawCmd ||
-            await _supportsWindowsRawRunCommand(session, workspace));
+            await _supportsWindowsRawRunCommand(
+              session,
+              workspace,
+              timeout: runTimeout,
+            ));
     final needsRunOptions =
         input != null ||
         keepPartialOutputOnTimeout ||
@@ -2444,7 +2454,11 @@ class AgentManagementService {
           shouldContinue: shouldContinue,
         );
       }
-      if (await _supportsMonkeyMuxRunOptions(session, workspace)) {
+      if (await _supportsMonkeyMuxRunOptions(
+        session,
+        workspace,
+        timeout: runTimeout,
+      )) {
         return _runViaMonkeyMux(
           session,
           workspace,

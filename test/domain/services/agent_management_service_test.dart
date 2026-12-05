@@ -4729,6 +4729,60 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(executed, everyElement(contains('"')));
     });
 
+    test('bounds MonkeyMux capability lookup so a stalled channel falls back to SSH exec', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      const inspectOutput =
+          '__monkeyssh_agent_runtime__=cli:claude\n'
+          '__monkeyssh_agent_path__=C:\\Users\\dev\\.local\\bin\\claude.exe\n'
+          '__monkeyssh_agent_version__=2.1.1\n'
+          '__monkeyssh_agent_runtime_end__\n';
+      final executed = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            executed.add(invocation.positionalArguments.first as String);
+            return _execOutput(inspectOutput);
+          });
+
+      final session = _remoteSession(client, connectionId: 915)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
+          .thenAnswer((_) => Completer<bool>().future);
+
+      final service = _unlockedManagementService(
+        _MockDiscovery(),
+        monkeyMux: monkeyMux,
+        timeouts: const AgentProbeTimeouts(
+          batchProbe: Duration(milliseconds: 50),
+          metadataProbe: Duration(milliseconds: 50),
+          defaultRun: Duration(milliseconds: 50),
+        ),
+      );
+      final claude = agentCliRuntimeDefinitions.firstWhere(
+        (d) => d.id == 'cli:claude',
+      );
+      final rechecked = await service
+          .inspect(session, claude)
+          .timeout(const Duration(seconds: 2));
+      expect(rechecked.status, AgentRuntimeStatus.installed);
+      expect(rechecked.installedVersion, '2.1.1');
+      expect(executed, hasLength(2));
+      verifyNever(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+        ),
+      );
+    });
+
     test('inspect fails instead of reporting notInstalled when probe emits no record', () async {
       final client = MockSshClient();
       var response = '& ([scriptblock]::Create(...))\n';
