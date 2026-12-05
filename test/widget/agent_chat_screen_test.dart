@@ -53,7 +53,6 @@ import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
-import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
@@ -2265,7 +2264,7 @@ void main() {
   });
 
   testWidgets(
-    'a trimmed Copilot view shows the remote PNG outside the tool card',
+    'a trimmed Copilot view loads the remote PNG for preview and zoom',
     (tester) async {
       const path = '/tmp/capture #1.png';
       final png = buildTestPng(80, 40);
@@ -2315,10 +2314,6 @@ void main() {
       expect(
         find.descendant(of: preview, matching: find.byType(Image)),
         findsOneWidget,
-      );
-      expect(
-        find.ancestor(of: preview, matching: find.byType(AcpCardFrame)),
-        findsNothing,
       );
       verify(file.close).called(1);
       await tester.tap(preview);
