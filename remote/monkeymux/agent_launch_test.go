@@ -248,8 +248,8 @@ func TestPrepareAgentLaunch(t *testing.T) {
 					}
 				}
 			}
-			if !reflect.DeepEqual(compareEnv, wantEnv) || launch.replacedTUIConfig != (tool == "opencode") {
-				t.Errorf("%s environment = %q, replacement = %v", tool, launch.env, launch.replacedTUIConfig)
+			if !reflect.DeepEqual(compareEnv, wantEnv) || (len(launch.warnings) > 0) != (tool == "opencode") {
+				t.Errorf("%s environment = %q, warnings = %q", tool, launch.env, launch.warnings)
 			}
 			if !reflect.DeepEqual(args, originalArgs) || !reflect.DeepEqual(env, originalEnv) {
 				t.Fatal("preparation mutated caller input")
@@ -257,7 +257,7 @@ func TestPrepareAgentLaunch(t *testing.T) {
 		}
 	}
 	launch, err := prepareAgentLaunch("opencode", nil, []string{"A=1"}, executable)
-	if err != nil || launch.replacedTUIConfig {
+	if err != nil || len(launch.warnings) > 0 {
 		t.Fatalf("reported nonexistent TUI config replacement: %+v, %v", launch, err)
 	}
 }
@@ -616,8 +616,8 @@ func TestPrepareOpenCodeTUIConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if launch.replacedTUIConfig != (tc.set && !tc.merged) {
-				t.Fatalf("replacement notice = %v", launch.replacedTUIConfig)
+			if (len(launch.warnings) > 0) != (tc.set && !tc.merged) {
+				t.Fatalf("warnings = %q", launch.warnings)
 			}
 			path := strings.TrimPrefix(launch.env[0], "OPENCODE_TUI_CONFIG=")
 			if !tc.merged && filepath.Base(path) != "monkeymux-opencode-tui.json" {
@@ -668,8 +668,8 @@ func TestPrepareOpenCodeTUIConfig(t *testing.T) {
 			}
 			// Reusing the merged config must not add the plugin a second time.
 			again, err := prepareAgentLaunch("opencode", nil, launch.env, "/monkeymux")
-			if err != nil || again.replacedTUIConfig {
-				t.Fatalf("repeated merge: %v, notice=%v", err, again.replacedTUIConfig)
+			if err != nil || len(again.warnings) > 0 {
+				t.Fatalf("repeated merge: %v, warnings=%q", err, again.warnings)
 			}
 			repeated, err := os.ReadFile(path)
 			if err != nil || !bytes.Equal(data, repeated) {

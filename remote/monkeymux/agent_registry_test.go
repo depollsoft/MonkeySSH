@@ -1,6 +1,17 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"errors"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+)
 
 func TestAgentRegistryKeysAreDistinct(t *testing.T) {
 	t.Parallel()
@@ -10,22 +21,22 @@ func TestAgentRegistryKeysAreDistinct(t *testing.T) {
 	commandNames, providerIDs, titles := map[string]string{}, map[string]string{}, map[string]string{}
 	for _, tool := range agentTools {
 		descriptor, ok := agentRegistry[tool]
-		if !ok || len(descriptor.commandNames) == 0 {
+		if !ok || len(descriptor.identity.commandNames) == 0 {
 			t.Fatalf("%s has no registry entry with command names", tool)
 		}
-		for _, name := range descriptor.commandNames {
+		for _, name := range descriptor.identity.commandNames {
 			if owner, dup := commandNames[name]; dup {
 				t.Errorf("command name %q claimed by %s and %s", name, owner, tool)
 			}
 			commandNames[name] = tool
 		}
-		for _, id := range descriptor.acpProviderIDs {
+		for _, id := range descriptor.identity.acpProviderIDs {
 			if owner, dup := providerIDs[id]; dup {
 				t.Errorf("provider %q claimed by %s and %s", id, owner, tool)
 			}
 			providerIDs[id] = tool
 		}
-		for _, title := range append(append([]string(nil), descriptor.titles...), descriptor.titlePrefixes...) {
+		for _, title := range append(append([]string(nil), descriptor.identity.titles...), descriptor.identity.titlePrefixes...) {
 			if owner, dup := titles[title]; dup {
 				t.Errorf("title %q claimed by %s and %s", title, owner, tool)
 			}
@@ -33,8 +44,657 @@ func TestAgentRegistryKeysAreDistinct(t *testing.T) {
 		}
 	}
 	for tool, descriptor := range agentRegistry {
-		if (descriptor.hookIdentity != nil) && !descriptor.wrappedLaunch {
+		if descriptor.hooks != nil && descriptor.hooks.hookIdentity != nil && !descriptor.launch.wrappedLaunch {
 			t.Errorf("%s has an identity hook but is not launched through agent-launch", tool)
 		}
+	}
+}
+
+func TestAgentRegistryMatchesSharedContract(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join("..", "..", "docs", "agent-contract.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var contract struct {
+		SchemaVersion       int               `json:"schemaVersion"`
+		AnyAgentProviderID  string            `json:"anyAgentProviderId"`
+		SteeringMinVersions map[string]string `json:"steeringMinVersions"`
+		PiUsageProviders    map[string]string `json:"piUsageProviders"`
+		Agents              []struct {
+			WireID        string   `json:"wireId"`
+			AcpProviderID string   `json:"acpProviderId"`
+			CommandNames  []string `json:"commandNames"`
+			TitleAliases  []string `json:"titleAliases"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal(raw, &contract); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	if contract.SchemaVersion != 1 {
+		t.Fatalf("schemaVersion = %d, want 1", contract.SchemaVersion)
+	}
+	if contract.AnyAgentProviderID != anyAgentProviderID {
+		t.Fatalf("anyAgentProviderID = %q, contract has %q", anyAgentProviderID, contract.AnyAgentProviderID)
+	}
+	if !maps.Equal(acpSteeringMinVersions, contract.SteeringMinVersions) {
+		t.Fatalf("acpSteeringMinVersions = %v, contract has %v", acpSteeringMinVersions, contract.SteeringMinVersions)
+	}
+	contractPiProviders := make(map[string]bool, len(contract.PiUsageProviders))
+	for provider := range contract.PiUsageProviders {
+		contractPiProviders[provider] = true
+	}
+	if !maps.Equal(piAllowedUsageProviders, contractPiProviders) {
+		t.Fatalf("piAllowedUsageProviders = %v, contract has %v", piAllowedUsageProviders, contractPiProviders)
+	}
+
+	contractTools := make([]string, 0, len(contract.Agents))
+	for _, agent := range contract.Agents {
+		contractTools = append(contractTools, agent.WireID)
+		descriptor, ok := agentRegistry[agent.WireID]
+		if !ok {
+			t.Errorf("contract agent %q is missing from agentRegistry", agent.WireID)
+			continue
+		}
+		if !slices.Contains(descriptor.identity.acpProviderIDs, agent.AcpProviderID) {
+			t.Errorf("%s acpProviderIDs = %v, missing contract provider %q", agent.WireID, descriptor.identity.acpProviderIDs, agent.AcpProviderID)
+		}
+		if got := nativeAgentToolForProvider(agent.AcpProviderID); got != agent.WireID {
+			t.Errorf("nativeAgentToolForProvider(%q) = %q, want %q", agent.AcpProviderID, got, agent.WireID)
+		}
+		for _, command := range agent.CommandNames {
+			if !slices.Contains(descriptor.identity.commandNames, command) {
+				t.Errorf("%s commandNames = %v, missing contract command %q", agent.WireID, descriptor.identity.commandNames, command)
+			}
+			if got := agentToolFromCommandName(command); got != agent.WireID {
+				t.Errorf("agentToolFromCommandName(%q) = %q, want %q", command, got, agent.WireID)
+			}
+		}
+		for _, alias := range agent.TitleAliases {
+			if !slices.Contains(descriptor.identity.titles, alias) {
+				t.Errorf("%s titles = %v, missing contract title alias %q", agent.WireID, descriptor.identity.titles, alias)
+			}
+			if got := agentToolFromTerminalTitle(alias); got != agent.WireID {
+				t.Errorf("agentToolFromTerminalTitle(%q) = %q, want %q", alias, got, agent.WireID)
+			}
+			if !agentPushTitleSuppressed(agent.WireID, alias) {
+				t.Errorf("push title alias %q not suppressed for %s", alias, agent.WireID)
+			}
+		}
+	}
+	gotTools := slices.Clone(agentTools)
+	slices.Sort(gotTools)
+	slices.Sort(contractTools)
+	if !reflect.DeepEqual(gotTools, contractTools) {
+		t.Fatalf("agentTools = %v, contract agents = %v", gotTools, contractTools)
+	}
+}
+
+func TestGrokAndResumeArgumentRecognition(t *testing.T) {
+	t.Parallel()
+	if got := agentToolFromCommandName("grok"); got != "grok" {
+		t.Fatalf("agentToolFromCommandName(grok) = %q, want grok", got)
+	}
+	for _, title := range []string{"grok", "Grok Build", "Grok Build - refactor"} {
+		if got := agentToolFromTerminalTitle(title); got != "grok" {
+			t.Fatalf("agentToolFromTerminalTitle(%q) = %q, want grok", title, got)
+		}
+	}
+	if agentToolRelaunchable("grok") {
+		t.Fatal("grok should restore via recorded command/launchCommand rather than a fixed launcher")
+	}
+
+	cases := []struct {
+		tool string
+		args string
+		want string
+	}{
+		{"grok", "grok --resume abc-123", "abc-123"},
+		{"grok", "grok --load=session-9", "session-9"},
+		{"grok", "grok -r sess42", "sess42"},
+		{"grok", "grok --resume --yolo", ""},
+		{"grok", "grok --resume --yolo --load sess99", "sess99"},
+		{"pi", "pi --session-id sess_pi_1", "sess_pi_1"},
+		{"hermes", "hermes -r hermes-7", "hermes-7"},
+		{"hermes", "hermes --resume=hermes-8", "hermes-8"},
+		{"hermes", "hermes --resume --continue", ""},
+		{"openclaw", "openclaw tui --session oc-1", "oc-1"},
+		{"muse", "muse resume --last", ""},
+	}
+	for _, tc := range cases {
+		if got := agentSessionIDFromArgs(tc.tool, tc.args); got != tc.want {
+			t.Errorf("agentSessionIDFromArgs(%q, %q) = %q, want %q", tc.tool, tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestNativeAcpWindowResolvesCanonicalAgentTool(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		providerID string
+		name       string
+		want       string
+	}{
+		{"builtin:cursor-agent-acp", "Cursor Agent", "cursor-agent"},
+		{"builtin:grok-build", "Grok Build", "grok"},
+		{"builtin:claude-agent-acp", "Claude Agent", "claude"},
+		{"builtin:muse-code", "Muse Code", "muse"},
+		{"builtin:hermes-acp", "Hermes", "hermes"},
+		{"builtin:openclaw-acp", "OpenClaw", "openclaw"},
+		{anyAgentProviderID, "Any Agent", ""},
+		{anyAgentProviderID, "Claude", ""},
+		{anyAgentProviderID, "Pi", ""},
+		{"custom:my-agent", "My Agent", ""},
+		{"custom:my-agent", "Codex", ""},
+	}
+	for _, tc := range cases {
+		opts := createWindowOptions{
+			name:                tc.name,
+			nativeAcpBridgeID:   "0123456789abcdef0123456789abcdef",
+			nativeAcpProviderID: tc.providerID,
+		}
+		tool, confirmed := newWindowAgentTool(opts, tc.name)
+		if tool != tc.want || confirmed != (tc.want != "") {
+			t.Errorf("newWindowAgentTool(%q, %q) = (%q, %v), want (%q, %v)", tc.providerID, tc.name, tool, confirmed, tc.want, tc.want != "")
+		}
+
+		// Even a window created directly without agentTool pre-populated resolves
+		// strictly from nativeAcpProviderID in snapshots, push views, and restore
+		// options, and non-builtin providers never misclassify from title/name or
+		// stale agentTool metadata.
+		window := &muxWindow{
+			id:                  "@1",
+			name:                tc.name,
+			paneTitle:           tc.name,
+			agentTool:           "claude",
+			command:             "monkeymux acp wait 0123456789abcdef0123456789abcdef",
+			nativeAcpBridgeID:   "0123456789abcdef0123456789abcdef",
+			nativeAcpProviderID: tc.providerID,
+		}
+		server := &muxServer{session: "test", windows: []*muxWindow{window}}
+		snap := server.snapshotLocked(window)
+		if snap.AgentTool != tc.want || snap.AgentToolConfirmed != (tc.want != "") {
+			t.Errorf("snapshotLocked(%q, %q) = (%q, %v), want (%q, %v)", tc.providerID, tc.name, snap.AgentTool, snap.AgentToolConfirmed, tc.want, tc.want != "")
+		}
+		view := server.pushView(nil)
+		if got := view.agents[window.id]; got != tc.want {
+			t.Errorf("pushView(%q, %q) agent = %q, want %q", tc.providerID, tc.name, got, tc.want)
+		}
+		restored := createWindowOptionsForRestore(restoreWindowState{
+			Name:                tc.name,
+			PaneTitle:           tc.name,
+			AgentTool:           "claude",
+			NativeAcpBridgeID:   "0123456789abcdef0123456789abcdef",
+			NativeAcpProviderID: tc.providerID,
+		}, false)
+		if restored.agentTool != tc.want || restored.agentToolConfirmed != (tc.want != "") {
+			t.Errorf("createWindowOptionsForRestore(%q, %q) = (%q, %v), want (%q, %v)", tc.providerID, tc.name, restored.agentTool, restored.agentToolConfirmed, tc.want, tc.want != "")
+		}
+	}
+}
+
+func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	cwd := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	server := &muxServer{session: "test"}
+
+	// 1. prepareAgentSessionWatch must skip native ACP windows.
+	watch, done := server.prepareAgentSessionWatch("cursor-agent", cwd, createWindowOptions{
+		nativeAcpBridgeID:   bridgeID,
+		nativeAcpProviderID: cursorAgentAcpProviderID,
+	})
+	done()
+	if watch != nil || server.agentSessionBindings.pending != 0 {
+		t.Fatalf("native ACP window created watch=%v pending=%d, want nil/0", watch, server.agentSessionBindings.pending)
+	}
+
+	// 2. refreshAgentSessionBinding must not probe processTableForMetadata for native ACP windows.
+	nativeWin := &muxWindow{
+		id:                  "@1",
+		cwd:                 cwd,
+		name:                "Cursor Agent",
+		nativeAcpBridgeID:   bridgeID,
+		nativeAcpProviderID: cursorAgentAcpProviderID,
+	}
+	cliWin := &muxWindow{
+		id:        "@2",
+		cwd:       cwd,
+		name:      "cursor-agent",
+		agentTool: "cursor-agent",
+	}
+	server.windows = []*muxWindow{nativeWin, cliWin}
+
+	probed := false
+	previousTable := processTableForMetadata
+	processTableForMetadata = func() map[int]processInfo {
+		probed = true
+		return map[int]processInfo{}
+	}
+	t.Cleanup(func() { processTableForMetadata = previousTable })
+	server.refreshAgentSessionBinding(nativeWin.id)
+	if probed {
+		t.Fatal("refreshAgentSessionBinding probed process table for native ACP window")
+	}
+
+	// 3. An open native ACP window in the same cwd must not block CLI creation-time
+	// fallback or Cursor periodic fallback for a sibling CLI window.
+	started := time.Now().Add(-time.Second)
+	cliWatch := newAgentSessionWatch("cursor-agent", cwd, started, nil)
+	cliWin.agentSessionWatch = cliWatch
+	const cliSessionID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	server.mu.Lock()
+	server.bindAgentSessionCandidatesLocked(cliWin, cliWatch, []agentSessionCandidate{
+		{id: cliSessionID, cwd: normalizedMetadataPath(cwd), created: time.Now()},
+	}, "", nil, time.Now())
+	server.mu.Unlock()
+	if cliWin.agentSessionID != cliSessionID || !cliWin.agentSessionIdentityExact {
+		t.Fatalf("native ACP sibling blocked CLI creation-time fallback: id=%q exact=%v", cliWin.agentSessionID, cliWin.agentSessionIdentityExact)
+	}
+
+	cliFallbackWin := &muxWindow{
+		id:        "@3",
+		cwd:       cwd,
+		name:      "cursor-agent",
+		agentTool: "cursor-agent",
+	}
+	server.windows = []*muxWindow{nativeWin, cliFallbackWin}
+	server.mu.Lock()
+	allowed := server.allowAgentSessionFallbackLocked(cliFallbackWin, "cursor-agent", cliSessionID)
+	server.mu.Unlock()
+	if !allowed {
+		t.Fatal("native ACP sibling blocked allowAgentSessionFallbackLocked for CLI window")
+	}
+
+	// 4. refreshProcessMetadata must not run periodicFallback (Cursor chat binding)
+	// on a native ACP window even when a recent chat exists in the same cwd.
+	chatDir := filepath.Join(home, ".cursor", "chats", "hash1", cliSessionID)
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"cwd":         cwd,
+		"createdAtMs": time.Now().UnixMilli(),
+		"updatedAtMs": time.Now().UnixMilli(),
+		"isSubagent":  false,
+	})
+	if err := os.WriteFile(filepath.Join(chatDir, "meta.json"), meta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previousStarted := processStartedAtForMetadata
+	processStartedAtForMetadata = func(int) time.Time { return time.Now().Add(-5 * time.Second) }
+	t.Cleanup(func() { processStartedAtForMetadata = previousStarted })
+	nativeWin.pty = &recordingPty{}
+	nativeWin.foregroundPid = 400
+	nativeWin.foregroundCommand = "monkeymux"
+	nativeWin.foregroundCommandPid = 400
+	nativeWin.lastForegroundCommandRefresh = time.Now()
+	server.windows = []*muxWindow{nativeWin}
+	server.refreshProcessMetadata(nativeWin.id)
+	if nativeWin.agentSessionID != "" {
+		t.Fatalf("refreshProcessMetadata bound CLI session %q onto native ACP window", nativeWin.agentSessionID)
+	}
+}
+
+func TestRestoreShellGuardConfirmsLiveAgentsAndRejectsExitedStaleTitles(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	cwd := filepath.Join(t.TempDir(), "project")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const claudeID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	projectDir := filepath.Join(home, ".claude", "projects", claudeEncodedProjectDirName(normalizedMetadataPath(cwd)))
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(projectDir, claudeID+".jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"cwd":"`+cwd+`"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	started := time.Now().Add(-2 * time.Second)
+	previousTable := processTableForMetadata
+	previousStarted := processStartedAtForMetadata
+	previousOpenFiles := processOpenFilePathsForMetadata
+	previousCwd := processWorkingDirectoryForMetadata
+	previousCmdLine := processCommandLineForRestore
+	t.Cleanup(func() {
+		processTableForMetadata = previousTable
+		processStartedAtForMetadata = previousStarted
+		processOpenFilePathsForMetadata = previousOpenFiles
+		processWorkingDirectoryForMetadata = previousCwd
+		processCommandLineForRestore = previousCmdLine
+	})
+	processTableForMetadata = func() map[int]processInfo {
+		return map[int]processInfo{
+			// Pane 100: live claude running inside a Windows shell (pwsh.exe).
+			100: {pid: 100, ppid: 1, comm: "pwsh.exe", args: "pwsh.exe"},
+			101: {pid: 101, ppid: 100, comm: "claude", args: "claude"},
+			// Pane 200: exited claude back at zsh with stale pane title.
+			200: {pid: 200, ppid: 1, comm: "zsh", args: "-zsh"},
+			// Pane 300: live hermes running directly as foreground with shell command fallback.
+			300: {pid: 300, ppid: 1, comm: "zsh", args: "-zsh"},
+		}
+	}
+	processStartedAtForMetadata = func(int) time.Time { return started }
+	processOpenFilePathsForMetadata = func(pid int) []string {
+		if pid == 101 {
+			return []string{transcript}
+		}
+		return nil
+	}
+	processWorkingDirectoryForMetadata = func(int) string { return cwd }
+	processCommandLineForRestore = func(pid int) []string {
+		if pid == 300 {
+			return []string{"/usr/bin/python3", "/home/demo/.local/bin/hermes", "-p", "work"}
+		}
+		return nil
+	}
+
+	restore := &serverRestore{
+		Windows: []restoreWindowState{
+			{
+				ID:             "@1",
+				Name:           "pwsh",
+				Cwd:            cwd,
+				CurrentCommand: "pwsh.exe",
+				PaneTitle:      "Claude Code",
+				PanePid:        100,
+			},
+			{
+				ID:             "@2",
+				Name:           "zsh",
+				Cwd:            cwd,
+				CurrentCommand: "zsh",
+				PaneTitle:      "Claude Code",
+				PanePid:        200,
+			},
+			{
+				ID:             "@3",
+				Name:           "hermes",
+				Cwd:            cwd,
+				CurrentCommand: "zsh",
+				PaneTitle:      "Hermes Agent",
+				PanePid:        300,
+			},
+		},
+	}
+
+	enrichRestoreWithAgentSessionIDs(restore)
+	enrichRestoreWithAgentCommandLines(restore)
+
+	// Pane 100: live claude under shell confirmed and bound.
+	if got := agentToolForRestore(restore.Windows[0]); got != "claude" {
+		t.Fatalf("live claude under shell: agentToolForRestore = %q, want claude", got)
+	}
+	if !restore.Windows[0].AgentToolConfirmed || restore.Windows[0].AgentSessionID != claudeID {
+		t.Fatalf("live claude under shell: confirmed=%v sessionID=%q, want true/%q",
+			restore.Windows[0].AgentToolConfirmed, restore.Windows[0].AgentSessionID, claudeID)
+	}
+	// Pane 200: exited claude with stale title downgraded to plain shell.
+	if got := agentToolForRestore(restore.Windows[1]); got != "" {
+		t.Fatalf("exited claude with stale title: agentToolForRestore = %q, want empty", got)
+	}
+	if restore.Windows[1].AgentToolConfirmed || restore.Windows[1].AgentSessionID != "" {
+		t.Fatalf("exited claude with stale title: confirmed=%v sessionID=%q, want false/empty",
+			restore.Windows[1].AgentToolConfirmed, restore.Windows[1].AgentSessionID)
+	}
+	// Pane 300: live hermes command line confirmed and preserved.
+	if got := agentToolForRestore(restore.Windows[2]); got != "hermes" {
+		t.Fatalf("live hermes command line: agentToolForRestore = %q, want hermes", got)
+	}
+	if !restore.Windows[2].AgentToolConfirmed || len(restore.Windows[2].CommandLine) == 0 {
+		t.Fatalf("live hermes command line: confirmed=%v cmdline=%v", restore.Windows[2].AgentToolConfirmed, restore.Windows[2].CommandLine)
+	}
+}
+
+func TestPushTitleSuppressionUsesRegistryAndShellNames(t *testing.T) {
+	t.Parallel()
+	suppressed := []struct {
+		agent string
+		title string
+	}{
+		{"claude", "Claude Agent"},
+		{"claude", "Claude Code"},
+		{"copilot", "Copilot CLI"},
+		{"copilot", "GitHub Copilot"},
+		{"opencode", "Open Code"},
+		{"pi", "π"},
+		{"hermes", "Hermes Agent"},
+		{"openclaw", "OpenClaw TUI"},
+		{"grok", "Grok Build"},
+		{"cursor-agent", "Cursor"},
+		{"cursor-agent", "Cursor Agent"},
+		{"muse", "Muse Code"},
+		{"", "dash"},
+		{"", "tcsh"},
+		{"", "nu"},
+		{"", "elvish"},
+		{"", "xonsh"},
+		{"", "cmd.exe"},
+	}
+	for _, tc := range suppressed {
+		if got := pushTitleCandidate(tc.title, tc.agent); got != "" {
+			t.Errorf("pushTitleCandidate(%q, %q) = %q, want empty", tc.title, tc.agent, got)
+		}
+	}
+	kept := []struct {
+		agent string
+		title string
+	}{
+		{"", "bash scripts"},
+		{"", "sh deploy"},
+		{"grok", "Fix billing test"},
+		{"claude", "Refactor auth"},
+	}
+	for _, tc := range kept {
+		if got := pushTitleCandidate(tc.title, tc.agent); got != tc.title {
+			t.Errorf("pushTitleCandidate(%q, %q) = %q, want %q", tc.title, tc.agent, got, tc.title)
+		}
+	}
+}
+
+func TestOpenCodeV2CustomDBLiveBindingAndForeignOwnership(t *testing.T) {
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("SQLite CLI is unavailable")
+	}
+	dataHome := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("OPENCODE_DB", "v2-custom.db")
+	db := filepath.Join(dataHome, "opencode", "v2-custom.db")
+	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const createdMs = int64(1783405350000)
+	const updatedMs = int64(1783405355000)
+	query := "CREATE TABLE session_v2 (id TEXT, directory TEXT, time_updated INTEGER, time_created INTEGER, parent_id TEXT, time_archived INTEGER);" +
+		"INSERT INTO session_v2 VALUES ('ses_v2root','/work/app',1783405355000,1783405350000,NULL,NULL);"
+	if output, err := exec.Command(sqlite, db, query).CombinedOutput(); err != nil {
+		t.Fatalf("fixture: %v, %s", err, output)
+	}
+
+	candidates := readAgentSessionCandidates("opencode")
+	if len(candidates) != 1 || candidates[0].id != "ses_v2root" {
+		t.Fatalf("candidates = %+v, want ses_v2root", candidates)
+	}
+	if candidates[0].created.UnixMilli() != createdMs || candidates[0].updated.UnixMilli() != updatedMs {
+		t.Fatalf("timestamps = (created %d, updated %d), want (%d, %d)",
+			candidates[0].created.UnixMilli(), candidates[0].updated.UnixMilli(), createdMs, updatedMs)
+	}
+	for _, path := range []string{db, db + "-wal", db + "-shm"} {
+		if got := openCodeSessionIDFromOpenPath("", normalizedMetadataPath(path)); got != foreignOwnershipAnySession {
+			t.Errorf("openCodeSessionIDFromOpenPath(%q) = %q, want %q", path, got, foreignOwnershipAnySession)
+		}
+	}
+}
+
+func TestCodexCustomHomeLiveBindingAndRestoreDiscovery(t *testing.T) {
+	setTestHomeDir(t, t.TempDir())
+	codexHome := filepath.Join(t.TempDir(), "custom-codex")
+	t.Setenv("CODEX_HOME", codexHome)
+
+	const sessionID = "11111111-2222-4333-8444-555555555555"
+	cwd := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rolloutDir := filepath.Join(codexHome, "sessions", "2026", "12", "05")
+	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rollout := filepath.Join(rolloutDir, "rollout-2026-12-05T00-00-00-"+sessionID+".jsonl")
+	line, _ := json.Marshal(map[string]any{"id": sessionID, "cwd": cwd})
+	if err := os.WriteFile(rollout, append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if !isCodexRolloutPath(rollout) {
+		t.Fatalf("isCodexRolloutPath(%q) = false, want true", rollout)
+	}
+	// Symlinked CODEX_HOME (e.g. /tmp vs /private/tmp on macOS) must also match
+	// resolved paths reported by lsof.
+	symlinkHome := filepath.Join(t.TempDir(), "codex-link")
+	if err := os.Symlink(codexHome, symlinkHome); err == nil {
+		t.Setenv("CODEX_HOME", symlinkHome)
+		if !isCodexRolloutPath(rollout) {
+			t.Fatalf("isCodexRolloutPath(%q) via symlinked CODEX_HOME = false, want true", rollout)
+		}
+		unlinkedPath := filepath.Join(rolloutDir, "rollout-2026-12-05T00-00-01-"+sessionID+".jsonl")
+		if !isCodexRolloutPath(unlinkedPath) {
+			t.Fatalf("isCodexRolloutPath(%q) for unlinked file via symlinked CODEX_HOME = false, want true", unlinkedPath)
+		}
+		t.Setenv("CODEX_HOME", codexHome)
+	}
+	candidates := readAgentSessionCandidates("codex")
+	if len(candidates) != 1 || candidates[0].id != sessionID || candidates[0].cwd != normalizedMetadataPath(cwd) {
+		t.Fatalf("readAgentSessionCandidates(codex) = %+v", candidates)
+	}
+	recent := codexRecentSessions()
+	if len(recent) != 1 || recent[0].id != sessionID {
+		t.Fatalf("codexRecentSessions() = %+v", recent)
+	}
+}
+
+func TestCursorSubagentExcludedFromRecentAndPeriodicFallback(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	cwd := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	writeChat := func(chatID string, updatedAt time.Time, subagent bool) {
+		dir := filepath.Join(home, ".cursor", "chats", "hash1", chatID)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := json.Marshal(map[string]any{
+			"cwd":         cwd,
+			"createdAtMs": updatedAt.UnixMilli(),
+			"updatedAtMs": updatedAt.UnixMilli(),
+			"isSubagent":  subagent,
+		})
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), meta, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const rootID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const subID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	writeChat(rootID, now.Add(-time.Second), false)
+	writeChat(subID, now, true)
+
+	recent := cursorRecentSessions()
+	if len(recent) != 1 || recent[0].id != rootID {
+		t.Fatalf("cursorRecentSessions() = %+v, want only root %s", recent, rootID)
+	}
+	previousTable := processTableForMetadata
+	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
+	t.Cleanup(func() { processTableForMetadata = previousTable })
+	if got := cursorPeriodicSessionFallback(cwd, now.Add(-5*time.Second)); got != rootID {
+		t.Fatalf("cursorPeriodicSessionFallback() = %q, want %q", got, rootID)
+	}
+}
+
+func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
+	t.Parallel()
+	topMeta := map[string]any{
+		"toolName":     "Bash",
+		"toolResponse": map[string]any{"taskId": "task-1", "secret": "ignored"},
+	}
+	if got := acpMetaToolName(topMeta); got != "Bash" {
+		t.Fatalf("top-level acpMetaToolName = %q, want Bash", got)
+	}
+	if resp := acpMetaToolResponse(topMeta); resp["taskId"] != "task-1" || resp["secret"] != nil {
+		t.Fatalf("top-level acpMetaToolResponse = %#v", resp)
+	}
+	nestedMeta := map[string]any{
+		"claudeCode": map[string]any{
+			"toolName":     "Agent",
+			"toolResponse": map[string]any{"backgroundTaskId": "bg-2"},
+		},
+	}
+	if got := acpMetaToolName(nestedMeta); got != "Agent" {
+		t.Fatalf("nested acpMetaToolName = %q, want Agent", got)
+	}
+	if resp := acpMetaToolResponse(nestedMeta); resp["backgroundTaskId"] != "bg-2" {
+		t.Fatalf("nested acpMetaToolResponse = %#v", resp)
+	}
+
+	subagentMetas := []string{
+		`{"subagent":true}`,
+		`{"claudeCode":{"subagent":true}}`,
+		`{"parentToolUseId":"toolu_1"}`,
+		`{"parent_tool_use_id":"toolu_2"}`,
+		`{"claudeCode":{"parentToolUseId":"toolu_3"}}`,
+	}
+	for _, metaJSON := range subagentMetas {
+		bridge := &acpBridge{}
+		bridge.expectPromptEchoLocked("sess-1", "req-1", false, []json.RawMessage{json.RawMessage(`{"type":"text","text":"hello"}`)})
+		frame := json.RawMessage(`{"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"},"_meta":` + metaJSON + `}}}`)
+		if bridge.consumePromptEchoLocked("sess-1", frame) {
+			t.Errorf("subagent chunk with _meta=%s was incorrectly consumed as user prompt echo", metaJSON)
+		}
+	}
+	// Non-subagent chunk with subagent=false and parentToolUseId=null still consumes echo.
+	bridge := &acpBridge{}
+	bridge.expectPromptEchoLocked("sess-1", "req-1", false, []json.RawMessage{json.RawMessage(`{"type":"text","text":"hello"}`)})
+	normalFrame := json.RawMessage(`{"params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"},"_meta":{"subagent":false,"claudeCode":{"parentToolUseId":null}}}}}`)
+	if !bridge.consumePromptEchoLocked("sess-1", normalFrame) {
+		t.Fatal("normal user prompt echo with subagent=false was not consumed")
+	}
+}
+
+func TestAcpPreflightRoutesThroughRegistry(t *testing.T) {
+	previousGOOS := acpRuntimeGOOS
+	previousProbe := cursorAgentKeychainProbe
+	acpRuntimeGOOS = "darwin"
+	cursorAgentKeychainProbe = func() int { return 36 }
+	t.Cleanup(func() {
+		acpRuntimeGOOS = previousGOOS
+		cursorAgentKeychainProbe = previousProbe
+	})
+	t.Setenv("CURSOR_API_KEY", "")
+	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
+
+	err := validateAcpProviderEnvironment(cursorAgentAcpProviderID)
+	if !errors.Is(err, errCursorAgentKeychainLocked) {
+		t.Fatalf("err = %v, want errCursorAgentKeychainLocked", err)
+	}
+	var preflightErr *acpProviderPreflightError
+	if !errors.As(err, &preflightErr) {
+		t.Fatalf("err type = %T, want *acpProviderPreflightError", err)
+	}
+	if err.Error() != "Cursor Agent login keychain is locked" {
+		t.Fatalf("wire error text = %q", err.Error())
+	}
+	if otherErr := validateAcpProviderEnvironment("builtin:claude-agent-acp"); otherErr != nil {
+		t.Fatalf("claude preflight = %v, want nil", otherErr)
 	}
 }

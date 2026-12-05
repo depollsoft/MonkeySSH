@@ -7,58 +7,192 @@ import (
 	"time"
 )
 
+// anyAgentProviderID is the built-in ACP multi-agent router provider id.
+// Keep aligned with docs/agent-contract.json.
+const anyAgentProviderID = "builtin:any-agent"
+
+// acpSteeringMinVersions lists the minimum backend ACP adapter versions that
+// support mid-turn prompt steering for builtin:any-agent.
+// Keep aligned with docs/agent-contract.json.
+var acpSteeringMinVersions = map[string]string{
+	"@agentclientprotocol/codex-acp":        "2.4.0",
+	"@agentclientprotocol/claude-agent-acp": "0.64.0",
+}
+
+// piAllowedUsageProviders are the model provider ids MonkeyMux exposes as
+// window metadata for Pi usage tracking.
+// Keep aligned with docs/agent-contract.json.
+var piAllowedUsageProviders = map[string]bool{
+	"anthropic":          true,
+	"openai":             true,
+	"openai-codex":       true,
+	"github-copilot":     true,
+	"google-antigravity": true,
+	"google-gemini-cli":  true,
+	"openrouter":         true,
+	"nous":               true,
+}
+
 // agentDescriptor is everything MonkeyMux knows about one supported agent CLI.
-// Each field feeds one lookup; a nil or empty field means the agent is
-// deliberately outside that feature, so the lookups below read absence as
-// "not supported" rather than consulting a second table.
+// Each optional sub-struct feeds one feature area; a nil sub-struct or empty
+// field means the agent is deliberately outside that feature, so lookups read
+// absence as "not supported" rather than consulting a second table.
 type agentDescriptor struct {
-	// commandNames are the lowercase process basenames (without .exe or .js)
-	// that identify the agent; commandNamePattern matches generated names.
-	commandNames       []string
-	commandNamePattern *regexp.Regexp
-	// titles and titlePrefixes classify a normalized terminal title: an exact
-	// match or a prefix (which ends in the separator that follows the name).
-	titles        []string
-	titlePrefixes []string
-	// launch is how a restore relaunches or resumes the agent. An empty
-	// executable means the window restores as a plain shell instead.
-	launch agentLaunchSpec
-	// sessionIDPattern validates ids in the agent's session store.
-	sessionIDPattern *regexp.Regexp
-	// resumeArgPatterns extract a session id from a running process's argv.
-	resumeArgPatterns []*regexp.Regexp
-	// fileBacked agents write sessions as files MonkeyMux watches and binds.
-	fileBacked bool
-	// wrappedLaunch agents start through `monkeymux agent-launch <tool>`.
-	wrappedLaunch bool
-	// hookIdentity accepts or rejects one agent-identity-hook payload and
-	// fills in the id and file the hook reports; nil means no hook.
-	hookIdentity func(hook agentHookPayload, identity *agentIdentity) bool
-	// hookNotifyArgument agents also report a turn through a JSON argument.
-	hookNotifyArgument bool
-	// acpProviderIDs are the built-in ACP provider ids that host the agent.
-	acpProviderIDs []string
-	// nativeTitle reads a native window's label from the agent's own session
-	// store; nil means the native window keeps its ACP name.
-	nativeTitle func(state *nativeAgentTitleState, home, sessionID string, now time.Time) string
+	identity     agentIdentitySpec
+	launch       agentLaunchSpec
+	hooks        *agentHookSpec
+	sessions     *agentSessionSpec
+	titles       *agentTitleSpec
+	lifecycle    *agentLifecycleSpec
+	acpPreflight func() error
 	// wheelProfile governs wheel acceleration for a TUI that ramps scroll
 	// speed itself. It is keyed on the agent only because that is how the
 	// window learns which TUI it runs.
 	wheelProfile *wheelAccelerationProfile
 }
 
+type agentIdentitySpec struct {
+	// commandNames are the lowercase process basenames (without .exe or .js)
+	// that identify the agent; commandNamePattern matches generated names.
+	commandNames       []string
+	commandNamePattern *regexp.Regexp
+	// processArgSubstrings are lowercase substrings in a process's command line
+	// that identify wrapped or Node/Python invocations of the agent.
+	processArgSubstrings []string
+	// titles and titlePrefixes classify a normalized terminal title: an exact
+	// match or a prefix (which ends in the separator that follows the name).
+	titles        []string
+	titlePrefixes []string
+	// extraPushTitleAliases are additional normalized names suppressed in push
+	// notifications beyond titles, commandNames, and the canonical tool id.
+	extraPushTitleAliases []string
+	// acpProviderIDs are the built-in ACP provider ids (builtin:...) that host
+	// the agent.
+	acpProviderIDs []string
+	// preserveExecutableAlias keeps the running command alias (e.g. opencode2)
+	// in CurrentCommand instead of collapsing it to the canonical tool id.
+	preserveExecutableAlias bool
+}
+
 type agentLaunchSpec struct {
-	executable       string
-	permissionFlags  string
-	resumeArgument   string
-	supportsContinue bool
+	// executable is how a restore relaunches or resumes the agent. An empty
+	// executable (without customLaunchCommand) means the window restores from
+	// recorded CommandLine/LaunchCommand or as a plain shell.
+	executable            string
+	executableSearchOrder []string
+	permissionFlags       string
+	yoloEnvKey            string
+	yoloEnvValue          string
+	resumeArgument        string
+	// continueArgs is appended to launch when resuming with "_continue".
+	continueArgs string
+	// relaunchContinueArg is appended when relaunching from a recorded
+	// CommandLine unless argvResumes reports the command line already resumes.
+	relaunchContinueArg string
+	argvResumes         func(argv []string) bool
+	// wrappedLaunch agents start through `monkeymux agent-launch <tool>`.
+	wrappedLaunch       bool
+	prepareLaunch       func(ctx *agentLaunchContext) (prefix []string, env []string, err error)
+	assignSessionIDFlag string
+	sessionIDBlockers   []string
+	// rewriteLaunchCommand rewrites a user launch command before
+	// rewriteAgentLaunchCommand runs (e.g. Pi's `monkeymux pi-agent` wrapper).
+	rewriteLaunchCommand func(command string) (string, bool)
+	customLaunchCommand  func(state restoreWindowState, startInYoloMode bool) string
+	customResumeCommand  func(state restoreWindowState, sessionID string, startInYoloMode bool) string
+}
+
+type agentHookSpec struct {
+	// hookIdentity accepts or rejects one agent-identity-hook payload and
+	// fills in the id and file the hook reports; nil means no hook.
+	hookIdentity func(hook agentHookPayload, identity *agentIdentity) bool
+	// hookNotifyArgument agents also report a turn through a JSON argument.
+	hookNotifyArgument bool
+	// osc1337Prefix and osc1337Handler handle agent-specific OSC 1337 identity
+	// markers (beyond the generic MonkeyMuxAgent= marker).
+	osc1337Prefix  string
+	osc1337Handler func(w *muxWindow, value string)
+}
+
+type agentSessionOwner struct {
+	id  string
+	pid int
+}
+
+type agentSessionSpec struct {
+	// sessionIDPattern validates ids in the agent's session store.
+	sessionIDPattern *regexp.Regexp
+	// resumeArgPatterns extract a session id from a running process's argv.
+	resumeArgPatterns []*regexp.Regexp
+	// fileBacked agents write sessions as files MonkeyMux watches and binds.
+	fileBacked bool
+	// existsInStore checks whether a provisional assigned session id has been
+	// persisted on disk under home.
+	existsInStore func(home, id string) bool
+	// readCandidates reads all current store entries for live session watching.
+	readCandidates func(home string) []agentSessionCandidate
+	// readExactCandidates reads only exact-ownership store entries (e.g. PID
+	// registries, locks, or validated top-level conversations) for process
+	// snapshots.
+	readExactCandidates func(home string) []agentSessionCandidate
+	// recentSessionsProvider returns a same-directory recent-session lookup for
+	// restore fallback.
+	recentSessionsProvider func() func(string) []recentAgentSession
+	// filterForCwd filters store candidates against a pane's working directory
+	// before taking s.mu (e.g. Claude's encoded-dir + relocation check).
+	filterForCwd func(cwd string, candidates []agentSessionCandidate) []agentSessionCandidate
+	// probeOpenFiles enables open-file probing for live process ownership.
+	probeOpenFiles bool
+	// sessionIDFromOpenPath maps an open file path to a session id (or
+	// foreignOwnershipAnySession) for foreign-ownership exclusion.
+	sessionIDFromOpenPath func(home, path string) string
+	// directOpenPathIdentity extracts a direct session id from an open file
+	// path during live binding. Returning reject=true rejects the open file's
+	// path even if cached candidates exist and suppresses argv-only fallback.
+	directOpenPathIdentity func(path string) (id string, reject bool)
+	// foreignOwners supplies exact PID->session ownership without lsof probing.
+	foreignOwners func(home string) []agentSessionOwner
+	// followSessionChanges keeps the live watch active after an exact bind so
+	// in-pane rotations (/clear, /fork) update via readRegistryForPID.
+	followSessionChanges bool
+	readRegistryForPID   func(home string, pid int) agentSessionCandidate
+	// periodicFallback resolves an unbound window's session id during periodic
+	// metadata refreshes.
+	periodicFallback func(workspace string, processStarted time.Time) string
+	// needsWindowActivity marks agents whose restore discovery needs window
+	// last-activity timestamps when session paths are not yet recorded.
+	needsWindowActivity bool
+	// customRestoreDiscovery overrides generic restore session discovery.
+	customRestoreDiscovery func(restore *serverRestore, processes map[int]processInfo, panePids map[int]struct{})
+}
+
+type agentTitleSpec struct {
+	newReader func() agentSessionTitleReader
+	// titleInTerminalWindows enables store-based title lookups in terminal
+	// windows as well as native ACP windows.
+	titleInTerminalWindows bool
+}
+
+type agentLifecycleSpec struct {
+	// gracefulShutdown returns a shutdown runner for a CLI window when this
+	// agent needs custom teardown on the current platform, or nil to fall back
+	// to standard hangup/kill.
+	gracefulShutdown func(window *muxWindow) func(deadline time.Time)
+	// wrapRestoreResume wraps a restored CLI resume command before fresh
+	// fallback.
+	wrapRestoreResume func(sessionID, resume string) string
+	// postRestoreWatch starts any post-restore watcher for a restored window.
+	postRestoreWatch func(s *muxServer, window *muxWindow, options createWindowOptions)
 }
 
 var (
 	agentIdentityUUIDPattern        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	agentIdentityOpenCodePattern    = regexp.MustCompile(`^ses_[A-Za-z0-9]{1,60}$`)
 	resumeFlagArgumentPattern       = regexp.MustCompile(`(?:^|\s)--resume(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))`)
+	shortResumeFlagArgumentPattern  = regexp.MustCompile(`(?:^|\s)-r\s+(?:"([^"]+)"|'([^']+)'|(\S+))`)
+	loadFlagArgumentPattern         = regexp.MustCompile(`(?:^|\s)--load(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	sessionFlagArgumentPattern      = regexp.MustCompile(`(?:^|\s)--session(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))`)
+	sessionIDFlagArgumentPattern    = regexp.MustCompile(`(?:^|\s)--session-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	conversationFlagArgumentPattern = regexp.MustCompile(`(?:^|\s)--conversation(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	resumeSubcommandArgumentPattern = regexp.MustCompile(`(?:^|\s)resume\s+(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	museResumeArgumentPattern       = regexp.MustCompile(`(?:^|\s)resume\s+(?:"([^"-][^"]*)"|'([^'-][^']*)'|([^-\s]\S*))`)
@@ -67,203 +201,362 @@ var (
 // agentTools orders the registry for lookups that scan it.
 var agentTools = []string{
 	"muse", "claude", "copilot", "codex", "opencode", "antigravity",
-	"cursor-agent", "pi", "hermes", "openclaw",
+	"cursor-agent", "pi", "hermes", "openclaw", "grok",
 }
 
-var agentRegistry = map[string]agentDescriptor{
-	"muse": {
-		commandNames:       []string{"muse", "muse.cmd", "muse-code-acp", "muse-code-acp.cmd"},
-		commandNamePattern: museBinaryNamePattern,
-		titles:             []string{"muse", "muse code"},
-		titlePrefixes:      []string{"muse code "},
-		launch:             agentLaunchSpec{"muse", "--yolo", "resume", true},
-		sessionIDPattern:   agentIdentityUUIDPattern,
-		resumeArgPatterns:  []*regexp.Regexp{museResumeArgumentPattern},
-		fileBacked:         true,
-	},
-	"claude": {
-		commandNames:      []string{"claude", "claude-code"},
-		titles:            []string{"claude", "claude code"},
-		titlePrefixes:     []string{"claude code "},
-		launch:            agentLaunchSpec{"claude", "--dangerously-skip-permissions", "--resume", false},
-		sessionIDPattern:  agentIdentityUUIDPattern,
-		resumeArgPatterns: []*regexp.Regexp{resumeFlagArgumentPattern},
-		fileBacked:        true,
-		wrappedLaunch:     true,
-		hookIdentity: func(hook agentHookPayload, _ *agentIdentity) bool {
-			return hook.Event == "SessionStart" && hook.AgentID == ""
-		},
-		acpProviderIDs: []string{"claude-agent-acp"},
-		nativeTitle: func(state *nativeAgentTitleState, home, sessionID string, now time.Time) string {
-			return state.claude.title(home, sessionID, now)
-		},
-	},
-	"copilot": {
-		commandNames:      []string{"copilot", "github-copilot"},
-		titles:            []string{"copilot", "copilot cli"},
-		titlePrefixes:     []string{"copilot cli "},
-		launch:            agentLaunchSpec{"copilot", "--yolo", "--resume", false},
-		sessionIDPattern:  agentIdentityUUIDPattern,
-		resumeArgPatterns: []*regexp.Regexp{resumeFlagArgumentPattern},
-		fileBacked:        true,
-		wrappedLaunch:     true,
-		hookIdentity: func(hook agentHookPayload, identity *agentIdentity) bool {
-			if hook.Source != "startup" && hook.Source != "resume" && hook.Source != "new" {
-				return false
-			}
-			identity.ID, identity.File = hook.CopilotSessionID, ""
-			return true
-		},
-		acpProviderIDs: []string{"copilot-cli"},
-		nativeTitle: func(state *nativeAgentTitleState, home, sessionID string, _ time.Time) string {
-			return state.copilot.title(home, sessionID)
-		},
-		// Copilot CLI moves three rows per plain wheel report and one row when
-		// Alt (SGR bit 8) is set. Setting Alt on touch-marked SGR reports gives
-		// touch drags one-row tracking while leaving desktop mouse wheels at
-		// Copilot's three-row step.
-		wheelProfile: &wheelAccelerationProfile{
-			touchWheelModifier: 8,
-		},
-	},
-	"codex": {
-		commandNames:      []string{"codex", "codex-cli"},
-		titles:            []string{"codex"},
-		titlePrefixes:     []string{"codex "},
-		launch:            agentLaunchSpec{"codex", "--yolo", "resume", false},
-		sessionIDPattern:  agentIdentityUUIDPattern,
-		resumeArgPatterns: []*regexp.Regexp{resumeSubcommandArgumentPattern},
-		fileBacked:        true,
-		wrappedLaunch:     true,
-		hookIdentity: func(hook agentHookPayload, _ *agentIdentity) bool {
-			// /clear and /fork (Codex 0.155+) start a new thread in the same
-			// pane. compact keeps the thread, so it carries nothing new.
-			// Subagents report SubagentStart, not SessionStart.
-			if hook.Event != "SessionStart" {
-				return false
-			}
-			switch hook.Source {
-			case "startup", "resume", "clear", "fork":
-				return true
-			}
-			return false
-		},
-		hookNotifyArgument: true,
-		acpProviderIDs:     []string{"codex-acp"},
-		nativeTitle: func(state *nativeAgentTitleState, home, sessionID string, now time.Time) string {
-			return state.codex.title(codexHomeDirectory(home), sessionID, now)
-		},
-	},
-	"opencode": {
-		commandNames:      []string{"opencode", "opencode2", "open-code"},
-		titles:            []string{"opencode", "open code"},
-		titlePrefixes:     []string{"opencode "},
-		launch:            agentLaunchSpec{"opencode", "--auto", "--session", true},
-		sessionIDPattern:  agentIdentityOpenCodePattern,
-		resumeArgPatterns: []*regexp.Regexp{sessionFlagArgumentPattern},
-		fileBacked:        true,
-		wrappedLaunch:     true,
-		acpProviderIDs:    []string{"opencode"},
-	},
-	"antigravity": {
-		commandNames:      []string{"agy", "antigravity", "antigravity-cli"},
-		titles:            []string{"agy", "antigravity"},
-		titlePrefixes:     []string{"agy ", "antigravity "},
-		launch:            agentLaunchSpec{"agy", "--dangerously-skip-permissions", "--conversation", true},
-		sessionIDPattern:  agentIdentityUUIDPattern,
-		resumeArgPatterns: []*regexp.Regexp{conversationFlagArgumentPattern},
-		fileBacked:        true,
-		acpProviderIDs:    []string{"antigravity-acp"},
-		nativeTitle: func(state *nativeAgentTitleState, home, sessionID string, _ time.Time) string {
-			return state.antigravity.title(home, sessionID)
-		},
-		wheelProfile: &wheelAccelerationProfile{
-			window: 150 * time.Millisecond,
-			speed: func(count int) int {
-				// Integer square root, bounded by the TUI's maximum speed.
-				speed := 1
-				for speed < 12 && speed*speed <= count {
-					speed++
-				}
-				return speed
-			},
-			// agy 1.3+ moves at most a third of its conversation viewport per
-			// report (ConversationModel.scrollWheel, still in 1.4.12). The
-			// viewport is the pane minus agy's input box and status line, four
-			// rows when idle.
-			rowCap: func(paneRows int) int {
-				return max((paneRows-4)/3, 1)
-			},
-		},
-	},
-	"cursor-agent": {
-		commandNames:      []string{"cursor-agent"},
-		titles:            []string{"cursor agent", "cursor-agent", "cursor cli"},
-		titlePrefixes:     []string{"cursor agent "},
-		launch:            agentLaunchSpec{"cursor-agent", "--force", "--resume", true},
-		sessionIDPattern:  agentIdentityUUIDPattern,
-		resumeArgPatterns: []*regexp.Regexp{resumeFlagArgumentPattern},
-		fileBacked:        true,
-		wrappedLaunch:     true,
-		hookIdentity: func(hook agentHookPayload, identity *agentIdentity) bool {
-			if hook.Event != "sessionStart" || (len(hook.Background) != 0 && string(hook.Background) != "false") {
-				return false
-			}
-			if identity.ID == "" {
-				identity.ID = hook.ConversationID
-			}
-			return true
-		},
-		acpProviderIDs: []string{"cursor-agent-acp"},
-	},
-	"pi": {
-		// Pi launches through `monkeymux pi-agent` (see agentLaunchCommand)
-		// and labels its native windows through piSessionTitle.
-		commandNames:      []string{"pi", "pi-agent"},
-		titles:            []string{"pi", "π"},
-		titlePrefixes:     []string{"pi - ", "π - "},
-		sessionIDPattern:  safePiSessionIDPattern,
-		resumeArgPatterns: []*regexp.Regexp{sessionFlagArgumentPattern},
-		acpProviderIDs:    []string{"pi-acp"},
-	},
-	"hermes": {
-		commandNames: []string{"hermes", "hermes-agent"},
-		// The Ink TUI ramps its wheel speed; see hermes_wheel.go. Its
-		// classic CLI does not track the mouse, so it is never governed.
-		// A few overlays, such as /agents, step once per report without
-		// the ramp. Hermes gives no sign of which view has the wheel, so
-		// there a fast drag moves fewer items than it asked for and a
-		// reversal moves two; the transcript is what a drag scrolls.
-		wheelProfile: &wheelAccelerationProfile{
-			// Hermes keeps ramping while reports are at most 40 whole
-			// milliseconds apart. A gap on that edge then reads as
-			// continuing the ramp, which can only under-scroll.
-			window:           41 * time.Millisecond,
-			processSpeed:     hermesWheelSpeedForProcessGroup,
-			deferredReversal: true,
-			// Hermes stays in precision mode while reports are under 80
-			// whole milliseconds apart (ui-tui/src/lib/precisionWheel.ts).
-			precisionSticky: 80 * time.Millisecond,
-		},
-	},
-	"openclaw": {
-		commandNames: []string{"openclaw"},
-	},
-}
+var agentRegistry map[string]agentDescriptor
 
 var (
-	agentToolByCommandName = map[string]string{}
-	agentToolByProvider    = map[string]string{}
+	agentToolByCommandName   = map[string]string{}
+	agentToolByProvider      = map[string]string{}
+	agentPushTitleAliasIndex = map[string]map[string]bool{}
 )
 
 func init() {
+	agentRegistry = map[string]agentDescriptor{
+		"muse": {
+			identity: agentIdentitySpec{
+				commandNames:       []string{"muse", "muse.cmd", "muse-code-acp", "muse-code-acp.cmd"},
+				commandNamePattern: museBinaryNamePattern,
+				titles:             []string{"muse", "muse code"},
+				titlePrefixes:      []string{"muse code "},
+				acpProviderIDs:     []string{"builtin:muse-code"},
+			},
+			launch: agentLaunchSpec{
+				executable:      "muse",
+				permissionFlags: "--yolo",
+				resumeArgument:  "resume",
+				continueArgs:    "resume --last",
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:  agentIdentityUUIDPattern,
+				resumeArgPatterns: []*regexp.Regexp{museResumeArgumentPattern},
+				fileBacked:        true,
+				readCandidates:    readMuseSessionCandidatesForHome,
+				recentSessionsProvider: func() func(string) []recentAgentSession {
+					return storedSessionsByDirectory(normalizedMetadataPath, museRecentSessions)
+				},
+				probeOpenFiles:         true,
+				sessionIDFromOpenPath:  museSessionIDFromOpenPath,
+				directOpenPathIdentity: museDirectOpenPathIdentity,
+			},
+		},
+		"claude": {
+			identity: agentIdentitySpec{
+				commandNames:          []string{"claude", "claude-code"},
+				processArgSubstrings:  []string{"@anthropic-ai/claude-code", "/claude-code/"},
+				titles:                []string{"claude", "claude code"},
+				titlePrefixes:         []string{"claude code "},
+				extraPushTitleAliases: []string{"claude agent"},
+				acpProviderIDs:        []string{"builtin:claude-agent-acp"},
+			},
+			launch: agentLaunchSpec{
+				executable:          "claude",
+				permissionFlags:     "--dangerously-skip-permissions",
+				resumeArgument:      "--resume",
+				wrappedLaunch:       true,
+				prepareLaunch:       claudePrepareLaunch,
+				assignSessionIDFlag: "--session-id",
+				sessionIDBlockers:   []string{"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"},
+			},
+			hooks: &agentHookSpec{
+				hookIdentity: claudeHookIdentity,
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:       agentIdentityUUIDPattern,
+				resumeArgPatterns:      []*regexp.Regexp{resumeFlagArgumentPattern},
+				fileBacked:             true,
+				existsInStore:          claudeSessionExistsInStore,
+				readCandidates:         readClaudeSessionCandidates,
+				readExactCandidates:    readClaudeSessionRegistry,
+				recentSessionsProvider: claudeRecentSessionsProvider,
+				filterForCwd:           claudeFilterCandidatesForCwd,
+				probeOpenFiles:         true,
+				directOpenPathIdentity: claudeDirectOpenPathIdentity,
+				foreignOwners:          claudeForeignOwners,
+				followSessionChanges:   true,
+				readRegistryForPID:     claudeFollowRegistryForPID,
+			},
+			titles: &agentTitleSpec{
+				newReader: func() agentSessionTitleReader { return &claudeSessionTitleScan{} },
+			},
+		},
+		"copilot": {
+			identity: agentIdentitySpec{
+				commandNames:   []string{"copilot", "github-copilot"},
+				titles:         []string{"copilot", "copilot cli", "github copilot"},
+				titlePrefixes:  []string{"copilot cli "},
+				acpProviderIDs: []string{"builtin:copilot-cli"},
+			},
+			launch: agentLaunchSpec{
+				executable:          "copilot",
+				permissionFlags:     "--yolo",
+				resumeArgument:      "--resume",
+				wrappedLaunch:       true,
+				prepareLaunch:       copilotPrepareLaunch,
+				assignSessionIDFlag: "--session-id",
+				sessionIDBlockers:   []string{"--resume", "--continue", "--session-id"},
+			},
+			hooks: &agentHookSpec{
+				hookIdentity: copilotHookIdentity,
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:    agentIdentityUUIDPattern,
+				resumeArgPatterns:   []*regexp.Regexp{resumeFlagArgumentPattern},
+				fileBacked:          true,
+				existsInStore:       copilotSessionExistsInStore,
+				readCandidates:      readCopilotSessionCandidates,
+				readExactCandidates: readCopilotSessionCandidates,
+				recentSessionsProvider: func() func(string) []recentAgentSession {
+					return storedSessionsByDirectory(normalizedWorkingDirectory, copilotRecentSessions)
+				},
+				foreignOwners: copilotForeignOwners,
+			},
+			titles: &agentTitleSpec{
+				newReader: func() agentSessionTitleReader { return &copilotWorkspaceTitle{} },
+			},
+			wheelProfile: copilotWheelProfile,
+		},
+		"codex": {
+			identity: agentIdentitySpec{
+				commandNames:         []string{"codex", "codex-cli"},
+				processArgSubstrings: []string{"@openai/codex", "/codex/bin/codex", "/codex.js"},
+				titles:               []string{"codex"},
+				titlePrefixes:        []string{"codex "},
+				acpProviderIDs:       []string{"builtin:codex-acp"},
+			},
+			launch: agentLaunchSpec{
+				executable:      "codex",
+				permissionFlags: "--yolo",
+				resumeArgument:  "resume",
+				wrappedLaunch:   true,
+				prepareLaunch:   codexPrepareLaunch,
+			},
+			hooks: &agentHookSpec{
+				hookIdentity:       codexHookIdentity,
+				hookNotifyArgument: true,
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:  agentIdentityUUIDPattern,
+				resumeArgPatterns: []*regexp.Regexp{resumeSubcommandArgumentPattern},
+				fileBacked:        true,
+				readCandidates:    readCodexSessionCandidates,
+				recentSessionsProvider: func() func(string) []recentAgentSession {
+					return storedSessionsByDirectory(normalizedMetadataPath, codexRecentSessions)
+				},
+				probeOpenFiles:         true,
+				sessionIDFromOpenPath:  codexSessionIDFromOpenPath,
+				directOpenPathIdentity: codexDirectOpenPathIdentity,
+			},
+			titles: &agentTitleSpec{
+				newReader: func() agentSessionTitleReader { return &codexSessionTitleScan{} },
+			},
+			lifecycle: &agentLifecycleSpec{
+				gracefulShutdown:  codexGracefulShutdown,
+				wrapRestoreResume: codexResumeGateCommand,
+				postRestoreWatch:  (*muxServer).watchRestoredCodexResume,
+			},
+		},
+		"opencode": {
+			identity: agentIdentitySpec{
+				commandNames:            []string{"opencode2", "opencode", "open-code"},
+				titles:                  []string{"opencode", "open code"},
+				titlePrefixes:           []string{"opencode "},
+				acpProviderIDs:          []string{"builtin:opencode"},
+				preserveExecutableAlias: true,
+			},
+			launch: agentLaunchSpec{
+				executable:            "opencode",
+				executableSearchOrder: []string{"opencode2", "opencode", "open-code"},
+				permissionFlags:       "--auto",
+				yoloEnvKey:            "OPENCODE_PERMISSION",
+				yoloEnvValue:          `{"*":"allow"}`,
+				resumeArgument:        "--session",
+				continueArgs:          "--continue",
+				wrappedLaunch:         true,
+				prepareLaunch:         openCodePrepareLaunch,
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:  agentIdentityOpenCodePattern,
+				resumeArgPatterns: []*regexp.Regexp{sessionFlagArgumentPattern},
+				fileBacked:        true,
+				readCandidates:    readOpenCodeSessionCandidates,
+				recentSessionsProvider: func() func(string) []recentAgentSession {
+					return storedSessionsByDirectory(normalizedMetadataPath, openCodeRecentSessions)
+				},
+				sessionIDFromOpenPath: openCodeSessionIDFromOpenPath,
+			},
+		},
+		"antigravity": {
+			identity: agentIdentitySpec{
+				commandNames:   []string{"agy", "antigravity", "antigravity-cli"},
+				titles:         []string{"agy", "antigravity"},
+				titlePrefixes:  []string{"agy ", "antigravity "},
+				acpProviderIDs: []string{"builtin:antigravity-acp"},
+			},
+			launch: agentLaunchSpec{
+				executable:      "agy",
+				permissionFlags: "--dangerously-skip-permissions",
+				resumeArgument:  "--conversation",
+				continueArgs:    "--continue",
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:    agentIdentityUUIDPattern,
+				resumeArgPatterns:   []*regexp.Regexp{conversationFlagArgumentPattern},
+				fileBacked:          true,
+				readCandidates:      readAntigravitySessionCandidates,
+				readExactCandidates: readAntigravityConversationCandidates,
+				recentSessionsProvider: func() func(string) []recentAgentSession {
+					return storedSessionsByDirectory(normalizedAgentWorkspacePath, antigravityRecentSessions)
+				},
+				probeOpenFiles:        true,
+				sessionIDFromOpenPath: antigravitySessionIDFromOpenPath,
+			},
+			titles: &agentTitleSpec{
+				newReader:              func() agentSessionTitleReader { return &antigravityConversationTitle{} },
+				titleInTerminalWindows: true,
+			},
+			wheelProfile: antigravityWheelProfile,
+		},
+		"cursor-agent": {
+			identity: agentIdentitySpec{
+				commandNames:          []string{"cursor-agent"},
+				processArgSubstrings:  []string{"cursor-agent/versions/"},
+				titles:                []string{"cursor agent", "cursor-agent", "cursor cli"},
+				titlePrefixes:         []string{"cursor agent "},
+				extraPushTitleAliases: []string{"cursor"},
+				acpProviderIDs:        []string{cursorAgentAcpProviderID},
+			},
+			launch: agentLaunchSpec{
+				executable:          "cursor-agent",
+				permissionFlags:     "--force",
+				resumeArgument:      "--resume",
+				continueArgs:        "--continue",
+				wrappedLaunch:       true,
+				prepareLaunch:       cursorPrepareLaunch,
+				assignSessionIDFlag: "--new-session-id",
+				sessionIDBlockers:   []string{"--resume", "--continue", "--new-session-id"},
+			},
+			hooks: &agentHookSpec{
+				hookIdentity: cursorHookIdentity,
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:  agentIdentityUUIDPattern,
+				resumeArgPatterns: []*regexp.Regexp{resumeFlagArgumentPattern},
+				fileBacked:        true,
+				existsInStore:     cursorSessionExistsInStore,
+				readCandidates:    readCursorSessionCandidates,
+				recentSessionsProvider: func() func(string) []recentAgentSession {
+					return storedSessionsByDirectory(normalizedAgentWorkspacePath, cursorRecentSessions)
+				},
+				sessionIDFromOpenPath: cursorSessionIDFromOpenPath,
+				periodicFallback:      cursorPeriodicSessionFallback,
+			},
+			acpPreflight: cursorAgentAcpPreflight,
+		},
+		"pi": {
+			// Pi launches through `monkeymux pi-agent` and labels both terminal and
+			// native windows from its session JSONL.
+			identity: agentIdentitySpec{
+				commandNames: []string{"pi", "pi-agent"},
+				processArgSubstrings: []string{
+					"@earendil-works/pi-coding-agent",
+					`@earendil-works\pi-coding-agent`,
+					"@mariozechner/pi-coding-agent",
+					`@mariozechner\pi-coding-agent`,
+				},
+				titles:         []string{"pi", "π"},
+				titlePrefixes:  []string{"pi - ", "π - "},
+				acpProviderIDs: []string{"builtin:pi-acp"},
+			},
+			launch: agentLaunchSpec{
+				rewriteLaunchCommand: piRewriteLaunchCommand,
+				customLaunchCommand: func(state restoreWindowState, _ bool) string {
+					return piLaunchCommand(state.AgentSessionDir)
+				},
+				customResumeCommand: func(state restoreWindowState, sessionID string, _ bool) string {
+					return piResumeCommand(sessionID, state.AgentSessionDir, state.AgentSessionPath)
+				},
+			},
+			hooks: &agentHookSpec{
+				osc1337Prefix:  monkeyMuxPiIdentityOSCPrefix,
+				osc1337Handler: (*muxWindow).applyPiIdentityPayloadLocked,
+			},
+			sessions: &agentSessionSpec{
+				sessionIDPattern:       safePiSessionIDPattern,
+				resumeArgPatterns:      []*regexp.Regexp{sessionFlagArgumentPattern, sessionIDFlagArgumentPattern},
+				needsWindowActivity:    true,
+				customRestoreDiscovery: piRestoreDiscovery,
+			},
+			titles: &agentTitleSpec{
+				newReader:              func() agentSessionTitleReader { return &piSessionTitleReader{} },
+				titleInTerminalWindows: true,
+			},
+		},
+		"hermes": {
+			identity: agentIdentitySpec{
+				commandNames:   []string{"hermes", "hermes-agent"},
+				titles:         []string{"hermes", "hermes agent"},
+				titlePrefixes:  []string{"hermes ", "hermes agent "},
+				acpProviderIDs: []string{"builtin:hermes-acp"},
+			},
+			launch: agentLaunchSpec{
+				relaunchContinueArg: "--continue",
+				argvResumes:         hermesCommandLineResumes,
+			},
+			sessions: &agentSessionSpec{
+				resumeArgPatterns: []*regexp.Regexp{resumeFlagArgumentPattern, shortResumeFlagArgumentPattern},
+			},
+			wheelProfile: hermesWheelAccelerationProfile,
+		},
+		"openclaw": {
+			identity: agentIdentitySpec{
+				commandNames:   []string{"openclaw"},
+				titles:         []string{"openclaw", "openclaw tui"},
+				titlePrefixes:  []string{"openclaw ", "openclaw tui "},
+				acpProviderIDs: []string{"builtin:openclaw-acp"},
+			},
+			sessions: &agentSessionSpec{
+				resumeArgPatterns: []*regexp.Regexp{sessionFlagArgumentPattern},
+			},
+		},
+		"grok": {
+			identity: agentIdentitySpec{
+				commandNames:   []string{"grok"},
+				titles:         []string{"grok", "grok build"},
+				titlePrefixes:  []string{"grok ", "grok build "},
+				acpProviderIDs: []string{"builtin:grok-build"},
+			},
+			sessions: &agentSessionSpec{
+				resumeArgPatterns: []*regexp.Regexp{
+					resumeFlagArgumentPattern,
+					loadFlagArgumentPattern,
+					shortResumeFlagArgumentPattern,
+				},
+			},
+		},
+	}
+
 	for _, tool := range agentTools {
 		descriptor := agentRegistry[tool]
-		for _, name := range descriptor.commandNames {
-			agentToolByCommandName[name] = tool
+		aliases := map[string]bool{
+			tool:                               true,
+			strings.ReplaceAll(tool, "-", " "): true,
 		}
-		for _, providerID := range descriptor.acpProviderIDs {
-			agentToolByProvider[providerID] = tool
+		for _, name := range descriptor.identity.commandNames {
+			agentToolByCommandName[name] = tool
+			aliases[name] = true
+		}
+		for _, title := range descriptor.identity.titles {
+			aliases[title] = true
+		}
+		for _, extra := range descriptor.identity.extraPushTitleAliases {
+			aliases[extra] = true
+		}
+		agentPushTitleAliasIndex[tool] = aliases
+		for _, providerID := range descriptor.identity.acpProviderIDs {
+			normalized := strings.TrimPrefix(strings.TrimSpace(providerID), "builtin:")
+			agentToolByProvider[normalized] = tool
 		}
 	}
 }
@@ -277,8 +570,19 @@ func agentToolFromCommandName(command string) string {
 		return tool
 	}
 	for _, tool := range agentTools {
-		if pattern := agentRegistry[tool].commandNamePattern; pattern != nil && pattern.MatchString(normalized) {
+		if pattern := agentRegistry[tool].identity.commandNamePattern; pattern != nil && pattern.MatchString(normalized) {
 			return tool
+		}
+	}
+	return ""
+}
+
+func agentToolFromProcessArgsSubstring(loweredArgs string) string {
+	for _, tool := range agentTools {
+		for _, substring := range agentRegistry[tool].identity.processArgSubstrings {
+			if strings.Contains(loweredArgs, substring) {
+				return tool
+			}
 		}
 	}
 	return ""
@@ -288,11 +592,11 @@ func agentToolFromTerminalTitle(title string) string {
 	normalized := strings.ToLower(strings.Join(strings.Fields(title), " "))
 	normalized = strings.Trim(normalized, "·-: ")
 	for _, tool := range agentTools {
-		descriptor := agentRegistry[tool]
-		if slices.Contains(descriptor.titles, normalized) {
+		identity := agentRegistry[tool].identity
+		if slices.Contains(identity.titles, normalized) {
 			return tool
 		}
-		for _, prefix := range descriptor.titlePrefixes {
+		for _, prefix := range identity.titlePrefixes {
 			if strings.HasPrefix(normalized, prefix) {
 				return tool
 			}
@@ -307,15 +611,62 @@ func nativeAgentToolForProvider(providerID string) string {
 	return agentToolByProvider[strings.TrimPrefix(strings.TrimSpace(providerID), "builtin:")]
 }
 
+func agentDescriptorForProvider(providerID string) (agentDescriptor, bool) {
+	tool := nativeAgentToolForProvider(providerID)
+	if tool == "" {
+		return agentDescriptor{}, false
+	}
+	descriptor, ok := agentRegistry[tool]
+	return descriptor, ok
+}
+
+func agentPushTitleSuppressed(agent, loweredTitle string) bool {
+	if agent == "" {
+		return false
+	}
+	if aliases := agentPushTitleAliasIndex[agent]; aliases != nil {
+		return aliases[loweredTitle]
+	}
+	return loweredTitle == agent || loweredTitle == strings.ReplaceAll(agent, "-", " ")
+}
+
 func agentSessionIDValid(tool, id string) bool {
-	pattern := agentRegistry[tool].sessionIDPattern
-	return pattern != nil && pattern.MatchString(id)
+	sessions := agentRegistry[tool].sessions
+	return sessions != nil && sessions.sessionIDPattern != nil && sessions.sessionIDPattern.MatchString(id)
 }
 
 func fileBackedAgent(tool string) bool {
-	return agentRegistry[tool].fileBacked
+	sessions := agentRegistry[tool].sessions
+	return sessions != nil && sessions.fileBacked
 }
 
 func agentLaunchToolSupported(tool string) bool {
-	return agentRegistry[tool].wrappedLaunch
+	return agentRegistry[tool].launch.wrappedLaunch
+}
+
+// agentToolRelaunchable reports whether this agent has a fixed launch entry a
+// restore can start it from. Agents without one (such as Hermes, OpenClaw, and
+// Grok) restart from their recorded command line (commandLineRelaunchCommand)
+// or the command the app launched them with (launchedCommandForRestore), and
+// restore as a plain shell when there is neither.
+func agentToolRelaunchable(tool string) bool {
+	launch := agentRegistry[tool].launch
+	return launch.executable != "" || launch.customLaunchCommand != nil
+}
+
+func agentSessionIDFromArgs(tool string, args string) string {
+	sessions := agentRegistry[tool].sessions
+	if sessions == nil {
+		return ""
+	}
+	for _, pattern := range sessions.resumeArgPatterns {
+		for _, match := range pattern.FindAllStringSubmatch(args, -1) {
+			for _, group := range match[1:] {
+				if value := strings.TrimSpace(group); value != "" && !strings.HasPrefix(value, "-") {
+					return value
+				}
+			}
+		}
+	}
+	return ""
 }

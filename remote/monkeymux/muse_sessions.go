@@ -59,6 +59,34 @@ type museSessionCache struct {
 	entries map[string]museSessionCacheEntry
 }
 
+func museSessionIDFromOpenPath(_, path string) string {
+	return museSessionIDFromPath(path)
+}
+
+func museDirectOpenPathIdentity(path string) (string, bool) {
+	id := museSessionIDFromPath(path)
+	if id == "" {
+		return "", false
+	}
+	if _, valid := readMuseSessionMetadata(path, id); !valid {
+		return "", true
+	}
+	return id, false
+}
+
+func museRecentSessions() []recentAgentSession {
+	candidates := readMuseSessionCandidates()
+	sessions := make([]recentAgentSession, 0, len(candidates))
+	for _, entry := range candidates {
+		sessions = append(sessions, recentAgentSession{entry.id, entry.cwd, entry.updated})
+	}
+	return sessions
+}
+
+func readMuseSessionCandidatesForHome(_ string) []agentSessionCandidate {
+	return readMuseSessionCandidates()
+}
+
 func readMuseSessionCandidates() []agentSessionCandidate {
 	museSessionMetadataCache.Lock()
 	defer museSessionMetadataCache.Unlock()
@@ -106,6 +134,7 @@ func (cache *museSessionCache) read(root string, readMetadata func(string, strin
 				return filepath.SkipDir
 			}
 			candidate.created = info.ModTime()
+			candidate.updated = info.ModTime()
 			cached = museSessionCacheEntry{info: info, candidate: candidate}
 		}
 		next[logPath] = cached

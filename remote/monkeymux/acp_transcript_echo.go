@@ -214,11 +214,7 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 			Update struct {
 				MessageID string          `json:"messageId"`
 				Content   json.RawMessage `json:"content"`
-				Meta      struct {
-					ClaudeCode struct {
-						ParentToolUseID json.RawMessage `json:"parentToolUseId"`
-					} `json:"claudeCode"`
-				} `json:"_meta"`
+				Meta      map[string]any  `json:"_meta"`
 			} `json:"update"`
 		} `json:"params"`
 	}
@@ -226,7 +222,7 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 		return false
 	}
 	update := notification.Params.Update
-	if len(update.Meta.ClaudeCode.ParentToolUseID) > 0 && string(update.Meta.ClaudeCode.ParentToolUseID) != "null" {
+	if acpMetaIsSubagent(update.Meta) {
 		// A subagent's prompt, not the user's.
 		return false
 	}

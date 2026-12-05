@@ -938,24 +938,74 @@ func (v *acpBackgroundToolView) stoppedTaskID() string {
 	return ""
 }
 
+// acpProviderMetaNamespaces are the nested _meta maps where ACP adapters
+// carry provider-specific tool and subagent metadata.
+var acpProviderMetaNamespaces = []string{"claudeCode"}
+
+func acpMetaLookup(meta map[string]any, keys ...string) (any, bool) {
+	if len(meta) == 0 {
+		return nil, false
+	}
+	for _, key := range keys {
+		if value, ok := meta[key]; ok && value != nil {
+			return value, true
+		}
+	}
+	for _, namespace := range acpProviderMetaNamespaces {
+		nested, ok := meta[namespace].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range keys {
+			if value, ok := nested[key]; ok && value != nil {
+				return value, true
+			}
+		}
+	}
+	return nil, false
+}
+
 func acpMetaToolName(meta map[string]any) string {
-	claude, ok := meta["claudeCode"].(map[string]any)
+	value, ok := acpMetaLookup(meta, "toolName", "tool_name")
 	if !ok {
 		return ""
 	}
-	return acpMapString(claude, "toolName")
+	text, _ := value.(string)
+	return strings.TrimSpace(text)
 }
 
 func acpMetaToolResponse(meta map[string]any) map[string]any {
-	claude, ok := meta["claudeCode"].(map[string]any)
+	value, ok := acpMetaLookup(meta, "toolResponse", "tool_response")
 	if !ok {
 		return nil
 	}
-	resp, ok := claude["toolResponse"].(map[string]any)
+	resp, ok := value.(map[string]any)
 	if !ok {
 		return nil
 	}
 	return acpSlimResponseMap(resp)
+}
+
+// acpMetaIsSubagent reports whether an ACP update's _meta marks a subagent
+// turn (either via a non-null parentToolUseId / parent_tool_use_id or an
+// explicit subagent: true flag, at top level or under a provider namespace).
+func acpMetaIsSubagent(meta map[string]any) bool {
+	if value, ok := acpMetaLookup(meta, "parentToolUseId", "parent_tool_use_id"); ok {
+		switch typed := value.(type) {
+		case string:
+			if strings.TrimSpace(typed) != "" {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	if value, ok := acpMetaLookup(meta, "subagent"); ok {
+		if flag, ok := value.(bool); ok && flag {
+			return true
+		}
+	}
+	return false
 }
 
 func acpSlimResponseMap(resp map[string]any) map[string]any {

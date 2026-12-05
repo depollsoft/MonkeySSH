@@ -43,12 +43,25 @@ var hermesTUIEnvironmentForGroup = func(group int) []string {
 // not run Hermes.
 func hermesCommandStart(argv []string) int {
 	for i, arg := range argv {
-		if name := hermesExecutableName(arg); name == "hermes" || name == "hermes-agent" ||
+		if name := hermesExecutableName(arg); agentToolFromCommandName(name) == "hermes" ||
 			strings.HasPrefix(arg, "hermes_cli") {
 			return i + 1
 		}
 	}
 	return -1
+}
+
+// hermesCommandLineResumes reports whether a Hermes command line already
+// names a session to resume or continue.
+func hermesCommandLineResumes(argv []string) bool {
+	for _, arg := range argv {
+		switch {
+		case arg == "-c", arg == "--continue", arg == "-r", arg == "--resume",
+			strings.HasPrefix(arg, "--continue="), strings.HasPrefix(arg, "--resume="):
+			return true
+		}
+	}
+	return false
 }
 
 // hermesExecutableName is the lowercase base name of one argv entry, which

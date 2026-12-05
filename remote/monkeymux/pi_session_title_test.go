@@ -263,9 +263,10 @@ func TestQuietTitleRefreshTitlesNativePiWindows(t *testing.T) {
 	)
 	// The window prints nothing; the next refresh after the bridge lookup is
 	// due again finds the file.
-	window.piTitleMu.Lock()
-	window.piNativeSessionCheckedAt = time.Time{}
-	window.piTitleMu.Unlock()
+	window.nativeAgentTitle.mu.Lock()
+	window.nativeAgentTitle.state.checkedAt = time.Time{}
+	window.nativeAgentTitle.state.reader = nil
+	window.nativeAgentTitle.mu.Unlock()
 	server.refreshQuietAgentSessionTitles()
 	if !strings.Contains(control.String(), `"agentSessionTitle":"Native prompt"`) {
 		t.Fatalf("native label was not broadcast: %s", control.String())

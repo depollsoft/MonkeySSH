@@ -1739,20 +1739,10 @@ func pushAgentName(tool string) string {
 // pushTitleMaxRunes caps the window title a push carries.
 const pushTitleMaxRunes = 64
 
-// pushGenericTitles are window titles that say nothing about the window.
+// pushGenericTitles are non-shell window titles that say nothing about the
+// window (shells are checked through isShellCommandName).
 var pushGenericTitles = map[string]bool{
-	"bash": true, "cmd": true, "fish": true, "login": true, "monkeymux": true,
-	"powershell": true, "pwsh": true, "sh": true, "shell": true,
-	"terminal": true, "tmux": true, "zsh": true,
-}
-
-// pushAgentTitleAliases are the names an agent's own window goes by beyond its
-// id, which a notification that already names the agent would repeat.
-var pushAgentTitleAliases = map[string][]string{
-	"antigravity":  {"agy"},
-	"claude":       {"claude code"},
-	"cursor-agent": {"cursor agent", "cursor"},
-	"muse":         {"muse code"},
+	"login": true, "monkeymux": true, "shell": true, "terminal": true, "tmux": true,
 }
 
 var (
@@ -1804,19 +1794,13 @@ func pushTitleCandidate(value string, agent string) string {
 	lowered := strings.ToLower(title)
 	if lowered == "" ||
 		pushGenericTitles[lowered] ||
+		(!strings.ContainsRune(lowered, ' ') && isShellCommandName(lowered)) ||
 		pushHostTitlePattern.MatchString(lowered) ||
 		pushStatusTitlePattern.MatchString(lowered) {
 		return ""
 	}
-	if agent != "" {
-		if lowered == agent || lowered == strings.ReplaceAll(agent, "-", " ") {
-			return ""
-		}
-		for _, alias := range pushAgentTitleAliases[agent] {
-			if lowered == alias {
-				return ""
-			}
-		}
+	if agentPushTitleSuppressed(agent, lowered) {
+		return ""
 	}
 	if runes := []rune(title); len(runes) > pushTitleMaxRunes {
 		title = strings.TrimRightFunc(
