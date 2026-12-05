@@ -49,6 +49,7 @@ import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
@@ -4954,6 +4955,83 @@ void main() {
             reason: 'a drag at x=$dx should scroll the transcript',
           );
         }
+      },
+    );
+
+    testWidgets(
+      'the gap below a pending permission card passes scrolls to the transcript',
+      (tester) async {
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 40; i++)
+                    AcpMessageEntry(
+                      order: i,
+                      role: i.isEven
+                          ? AcpMessageRole.user
+                          : AcpMessageRole.agent,
+                      messageId: 'pending-gap-$i',
+                      content: [AcpTextContent('Transcript entry $i ' * 3)],
+                    ),
+                ],
+              ),
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: 'req-gap',
+                  sessionId: 'session-1',
+                  toolCallId: 'tool-gap',
+                  options: const [
+                    AcpPermissionOption(
+                      id: 'allow-1',
+                      name: 'Allow once',
+                      kind: AcpPermissionOptionKind.allowOnce,
+                    ),
+                  ],
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(_wrap(manager, embedded: true));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final position = tester
+            .state<ScrollableState>(
+              find
+                  .descendant(
+                    of: find.byType(AcpMessageThread),
+                    matching: find.byType(Scrollable),
+                  )
+                  .first,
+            )
+            .position;
+        final panel = tester.getRect(find.byType(AcpPermissionSurface));
+        final card = tester.getRect(
+          find
+              .descendant(
+                of: find.byType(AcpPermissionSurface),
+                matching: find.byType(AcpFloatingSurface),
+              )
+              .first,
+        );
+        // The panel keeps a gap under its last card.
+        expect(panel.bottom - card.bottom, greaterThanOrEqualTo(6));
+
+        final before = position.pixels;
+        expect(before, greaterThan(100));
+        await tester.dragFrom(
+          Offset(card.center.dx, (card.bottom + panel.bottom) / 2),
+          const Offset(0, 60),
+        );
+        await tester.pumpAndSettle();
+        expect(position.pixels, lessThan(before - 20));
       },
     );
 

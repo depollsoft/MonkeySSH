@@ -3223,6 +3223,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         maxHeight: MediaQuery.sizeOf(context).height * 0.34,
       ),
       child: SingleChildScrollView(
+        // The gaps between and under the cards stay open to the transcript
+        // behind them. Each card takes the hits inside it.
+        hitTestBehavior: HitTestBehavior.deferToChild,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
