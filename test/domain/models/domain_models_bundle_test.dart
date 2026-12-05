@@ -23,6 +23,7 @@ import 'terminal_preview_cases.dart';
 import 'terminal_program_status_cases.dart';
 import 'terminal_progress_cases.dart';
 import 'terminal_theme_cases.dart';
+import 'terminal_transcript_cases.dart';
 import 'tmux_state_cases.dart';
 
 void main() {
@@ -49,5 +50,6 @@ void main() {
   registerDomainModelsTerminalProgramStatusTests();
   registerDomainModelsTerminalProgressTests();
   registerDomainModelsTerminalThemeTests();
+  registerDomainModelsTerminalTranscriptTests();
   registerDomainModelsTmuxStateTests();
 }

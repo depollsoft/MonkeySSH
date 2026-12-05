@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage.dart';
+import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/ssh_service.dart';
 
@@ -38,7 +39,11 @@ class AgentManagementViewModel extends ChangeNotifier {
 
   List<AgentRuntimeInfo> runtimes = const [];
   final Set<String> runningActions = <String>{};
-  final Map<String, String> actionOutput = <String, String>{};
+
+  /// Live output of each running action, played through a terminal so
+  /// spinners and progress bars redraw in place.
+  final Map<String, TerminalTranscript> actionOutput =
+      <String, TerminalTranscript>{};
   bool refreshing = false;
   bool checkingUsage = false;
   int usageGeneration = 0;
@@ -217,7 +222,7 @@ class AgentManagementViewModel extends ChangeNotifier {
       totalUpdates = updates.length;
       for (final runtime in updates) {
         queuedActions.add(runtime.definition.id);
-        actionOutput[runtime.definition.id] = '';
+        actionOutput.remove(runtime.definition.id);
       }
     });
     final failures = <String>[];
@@ -271,10 +276,11 @@ class AgentManagementViewModel extends ChangeNotifier {
   }) async {
     final id = runtime.definition.id;
     final update = runtime.status == AgentRuntimeStatus.updateAvailable;
+    final output = TerminalTranscript();
     _change(() {
       queuedActions.remove(id);
       runningActions.add(id);
-      actionOutput[id] = '';
+      actionOutput[id] = output;
     });
 
     late final AgentRuntimeActionResult result;
@@ -286,12 +292,7 @@ class AgentManagementViewModel extends ChangeNotifier {
         current: runtime,
         onOutput: (chunk) {
           if (!mounted) return;
-          _change(() {
-            final combined = '${actionOutput[id] ?? ''}$chunk';
-            actionOutput[id] = combined.length <= 1200
-                ? combined
-                : combined.substring(combined.length - 1200);
-          });
+          _change(() => output.write(chunk));
         },
       );
     } on Object catch (error) {
@@ -302,7 +303,12 @@ class AgentManagementViewModel extends ChangeNotifier {
     } finally {
       if (mounted) {
         if (refreshAfterAction) await refresh(afterAction: true);
-        if (mounted) _change(() => runningActions.remove(id));
+        if (mounted) {
+          _change(() {
+            runningActions.remove(id);
+            actionOutput.remove(id);
+          });
+        }
       }
     }
     return result;
@@ -317,7 +323,7 @@ class AgentManagementViewModel extends ChangeNotifier {
     _change(() {
       runningActions.add(id);
       recheckingActions.add(id);
-      actionOutput[id] = '';
+      actionOutput.remove(id);
     });
     try {
       final updated = await service().inspect(session(), runtime.definition);

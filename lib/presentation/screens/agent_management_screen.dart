@@ -5,6 +5,7 @@ import '../../app/theme.dart';
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage.dart';
 import '../../domain/models/monetization.dart';
+import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/ssh_service.dart';
@@ -535,7 +536,7 @@ class _RuntimeSection extends StatelessWidget {
   final Set<String> runningActions;
   final Set<String> queuedActions;
   final Set<String> recheckingActions;
-  final Map<String, String> actionOutput;
+  final Map<String, TerminalTranscript> actionOutput;
   final Map<String, AgentUsage> usage;
   final bool checkingUsage;
   final bool locked;
@@ -576,7 +577,7 @@ class _RuntimeSection extends StatelessWidget {
         queued: queuedActions.contains(id),
         rechecking: recheckingActions.contains(id),
         locked: locked,
-        actionOutput: actionOutput[id],
+        actionOutput: actionOutput[id]?.text,
         onAction: () => onAction(runtime),
         onRecheck: () => onRecheck(runtime),
       );
