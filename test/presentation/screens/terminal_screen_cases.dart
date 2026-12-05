@@ -23491,7 +23491,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               expect(find.text('Unlock keychain'), findsNothing);
               await tester.tap(find.text('Copy sign-in'));
               await _settle(tester);
-              expect(copiedText, '/usr/local/bin/cursor-agent login');
+              expect(copiedText, 'cursor-agent login');
               verifyNever(
                 () => monkeyMuxService.createWindow(
                   session,

@@ -89,12 +89,14 @@ AcpLaunchCommand? acpTerminalAuthCommandFor(
 ///
 /// When [errorKind] is [AcpSessionErrorKind.keychainLocked], selects the
 /// provider's keychain-unlock command instead of its sign-in command. When the
-/// chosen command's executable is one of the provider's probe candidates (for
-/// example `opencode` vs `opencode2`, `copilot` vs `github-copilot`,
-/// `cursor-agent` vs `agent`) or a probed dependency/override executable (for
-/// example Muse's `muse` via `MUSE_CODE_EXECUTABLE`), the resolved executable
-/// path installed on the host is substituted so the copied command runs even
-/// when installed outside `PATH`. Any other command is returned as declared.
+/// chosen command's executable resolves on standard `PATH` (for example
+/// `opencode2` vs `opencode`, `github-copilot` vs `copilot`, `agent` vs
+/// `cursor-agent`, or `muse`), the clean bare command name is used so the
+/// copied command stays concise and avoids Windows `.ps1` shim paths. When an
+/// explicit environment override points outside `PATH` (for example Muse's
+/// `MUSE_CODE_EXECUTABLE`), the resolved executable path is substituted instead
+/// (except `.ps1` scripts on Windows, which fall back to the bare command
+/// name). Any other command is returned as declared.
 Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   required String providerId,
   SshSession? session,
@@ -118,13 +120,29 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
     return command;
   }
   try {
-    final found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
+    final probeResult = await loadAcpRemoteExecutableProbeResult(
+      session,
+      monkeyMux: monkeyMux,
+    );
+    final found = probeResult.paths;
+    final overrides = probeResult.overrides;
+    String selectExecutable(String name, String resolvedPath) {
+      if (!overrides.contains(name)) {
+        return name;
+      }
+      if (session.remoteIsWindows &&
+          _isWindowsPowerShellScriptPath(resolvedPath)) {
+        return name;
+      }
+      return resolvedPath;
+    }
+
     if (isCandidate) {
       for (final candidate in candidates) {
         final resolvedPath = found[candidate];
         if (resolvedPath != null && resolvedPath.isNotEmpty) {
           return AcpLaunchCommand(
-            executable: resolvedPath,
+            executable: selectExecutable(candidate, resolvedPath),
             arguments: command.arguments,
           );
         }
@@ -133,7 +151,7 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
       final resolvedPath = found[command.executable];
       if (resolvedPath != null && resolvedPath.isNotEmpty) {
         return AcpLaunchCommand(
-          executable: resolvedPath,
+          executable: selectExecutable(command.executable, resolvedPath),
           arguments: command.arguments,
         );
       }
@@ -147,6 +165,17 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
 final _plainPosixAuthToken = RegExp(r'^[A-Za-z0-9_./:@%+=,-]+$');
 final _plainWindowsAuthToken = RegExp(r'^[A-Za-z0-9_.:\\/-]+$');
 final _unsafeWindowsDoubleQuotedCommandChars = RegExp(r'["%!$`\r\n]');
+
+bool _isWindowsPowerShellScriptPath(String path) =>
+    path.trim().toLowerCase().endsWith('.ps1');
+
+String _fallbackWindowsCommandName(String executable) {
+  final fileName = executable.replaceAll(r'\', '/').split('/').last;
+  if (_isWindowsPowerShellScriptPath(fileName) && fileName.length > 4) {
+    return fileName.substring(0, fileName.length - 4);
+  }
+  return fileName;
+}
 
 /// Formats [command] as a shell command for pasting or running in the remote
 /// terminal, shell-quoting executables and arguments whose paths contain spaces
@@ -164,11 +193,16 @@ String formatAcpTerminalAuthCommand(
         )
         .join(' ');
   }
-  final executable =
+  final normalizedExecutable =
       RegExp('^[A-Za-z]:/').hasMatch(command.executable) ||
           command.executable.startsWith('//')
       ? command.executable.replaceAll('/', r'\')
       : command.executable;
+  // Never emit a `.ps1` shim path for a Windows shell command: cmd.exe cannot
+  // execute `.ps1` files directly and restricted PowerShell policies block it.
+  final executable = _isWindowsPowerShellScriptPath(normalizedExecutable)
+      ? _fallbackWindowsCommandName(normalizedExecutable)
+      : normalizedExecutable;
   final argv = <String>[executable, ...command.arguments];
   if (argv.every(_plainWindowsAuthToken.hasMatch)) {
     return argv.join(' ');

@@ -2087,7 +2087,10 @@ class AgentSessionDiscoveryService {
         : directories.toList(growable: false);
   }
 
-  String _buildAcpSessionListCommand(
+  /// Builds the POSIX command used to spawn [tool]'s ACP server for session
+  /// listing, probing candidate executables when needed.
+  @visibleForTesting
+  String buildAcpSessionListCommand(
     AgentLaunchTool tool,
     String? workingDirectory, {
     bool changeToWorkingDirectory = false,
@@ -2119,7 +2122,11 @@ class AgentSessionDiscoveryService {
           : '${command.executable} $args';
       return '$cdPrefix$base';
     }
-    final variableName = '__fl_${tool.commandName}';
+    final sanitizedName = tool.commandName.replaceAll(
+      RegExp('[^A-Za-z0-9_]'),
+      '_',
+    );
+    final variableName = '__fl_$sanitizedName';
     final resolution =
         '$variableName=${command.executable}; for __fl_candidate in '
         '${candidates.join(' ')}; do '
@@ -2177,7 +2184,7 @@ class AgentSessionDiscoveryService {
   }) => session.runQueuedExec(() async {
     final execSession = await openSshExec(
       session.execute(
-        '$remoteProfileSourcingPrefix${_buildAcpSessionListCommand(tool, workingDirectory, changeToWorkingDirectory: changeToWorkingDirectory)}',
+        '$remoteProfileSourcingPrefix${buildAcpSessionListCommand(tool, workingDirectory, changeToWorkingDirectory: changeToWorkingDirectory)}',
       ),
       _acpResponseTimeout,
     );
@@ -2919,7 +2926,7 @@ String windowsListNewestFilesScript({
       ..write(
         '\$__flRelRoots=@(${powerShellSingleQuote(overrideRelativeRoot!)});',
       )
-      ..write(r'$__flRootBases=@($__flOverrideBase)}');
+      ..write(r'$__flRootBases=@(([string]$__flOverrideBase).Trim())}');
   }
   body
     ..write(r'$__flRoots=@();')

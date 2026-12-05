@@ -387,15 +387,14 @@ class TmuxService implements RemoteMultiplexerService {
     return _refreshInstalledAgentTools(session);
   }
 
-  /// Returns the cached preferred installed executable for [tool], if a fresh
-  /// tool-detection result is available for [session].
+  /// Returns the cached preferred installed executable for [tool], if tool
+  /// detection has already run for [session].
   String? _cachedPreferredAgentToolExecutable(
     SshSession session,
     AgentLaunchTool tool,
   ) {
     final cached = _connectionStates[session.connectionId]?.installedAgentTools;
-    if (cached == null ||
-        _now().difference(cached.cachedAt) >= _installedAgentToolsFreshTtl) {
+    if (cached == null) {
       return null;
     }
     final executable = cached.preferredExecutables[tool];
@@ -403,53 +402,33 @@ class TmuxService implements RemoteMultiplexerService {
   }
 
   /// Resolves the preferred installed command name in the remote user's PATH.
+  ///
+  /// Uses the per-connection batched tool-detection cache (warming it once via
+  /// [detectInstalledAgentTools] on a cold cache, or joining an in-flight
+  /// detection probe) so subsequent launches and resumes hit cache with zero
+  /// extra remote round-trips.
   Future<String> resolveAgentToolExecutable(
     SshSession session,
     AgentLaunchTool tool,
   ) async {
-    final cachedExecutable = _cachedPreferredAgentToolExecutable(session, tool);
-    if (cachedExecutable != null) {
-      return cachedExecutable;
+    if (!tool.needsExecutableProbe) {
+      return tool.commandName;
     }
-    try {
-      final workspace = MonkeyMuxService.workspaceName(session);
-      final monkeyMux = _monkeyMux;
-      final String output;
-      if (monkeyMux != null && workspace != null) {
-        final command = session.remoteIsWindows
-            ? buildWindowsPowerShellCommand(
-                buildWindowsAgentToolDetectionScript(tool: tool),
-              )
-            : _wrapCommand(session, buildAgentToolDetectionCommand(tool: tool));
-        output = (await monkeyMux.runClientCommand(
-          session,
-          workspace,
-          command,
-        )).output;
-      } else {
-        output = session.remoteIsWindows
-            ? await _execWindowsPowerShell(
-                session,
-                buildWindowsAgentToolDetectionScript(tool: tool),
-              )
-            : await _exec(session, buildAgentToolDetectionCommand(tool: tool));
-      }
-      final resolved = preferredInstalledAgentExecutable(tool, output);
-      final state = _connectionStates[session.connectionId];
-      final cached = state?.installedAgentTools;
-      if (state != null &&
-          cached != null &&
-          parseInstalledAgentTools(output).contains(tool)) {
-        state.installedAgentTools = _CachedInstalledAgentTools(
-          tools: cached.tools,
-          preferredExecutables: Map<AgentLaunchTool, String>.unmodifiable({
-            ...cached.preferredExecutables,
-            tool: resolved,
-          }),
-          cachedAt: cached.cachedAt,
+    final cached = _connectionStates[session.connectionId]?.installedAgentTools;
+    if (cached != null) {
+      if (_now().difference(cached.cachedAt) >= _installedAgentToolsFreshTtl &&
+          !_isExecChannelCoolingDown(session)) {
+        unawaited(
+          _refreshInstalledAgentTools(session, priority: SshExecPriority.low),
         );
       }
-      return resolved;
+      return _cachedPreferredAgentToolExecutable(session, tool) ??
+          tool.commandName;
+    }
+    try {
+      await detectInstalledAgentTools(session);
+      return _cachedPreferredAgentToolExecutable(session, tool) ??
+          tool.commandName;
     } on Object {
       return tool.commandName;
     }
@@ -1663,17 +1642,11 @@ class TmuxService implements RemoteMultiplexerService {
       if (agentTool != null &&
           agentTool.needsExecutableProbe &&
           hasDefaultAgentExecutable(command, agentTool)) {
-        final cachedExecutable = _cachedPreferredAgentToolExecutable(
+        final executable = _cachedPreferredAgentToolExecutable(
           session,
           agentTool,
         );
-        final executable =
-            cachedExecutable ??
-            (agentTool.candidateCommandNames.first != agentTool.commandName
-                ? await resolveAgentToolExecutable(session, agentTool)
-                : null);
-        _requireState(session.connectionId, state);
-        if (executable != null) {
+        if (executable != null && executable != agentTool.commandName) {
           launchCommand = replaceDefaultAgentExecutable(
             command,
             agentTool,

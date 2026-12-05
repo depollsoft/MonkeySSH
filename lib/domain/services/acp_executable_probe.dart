@@ -18,10 +18,10 @@ final _acpExecutableProbeCaches = Expando<_AcpExecutableProbeCache>(
 );
 
 class _AcpExecutableProbeCache {
-  Map<String, String>? value;
+  AcpExecutableProbeResult? value;
   bool completed = false;
   DateTime? loadedAt;
-  Future<Map<String, String>>? pending;
+  Future<AcpExecutableProbeResult>? pending;
 }
 
 Set<String> _allBuiltinAcpExecutableNames() => <String>{
@@ -40,8 +40,9 @@ Map<String, String> _builtinAcpExecutableOverrideVariables() => {
     ...provider.executableProbe.executableOverrideEnvironmentVariables,
 };
 
-/// Finds installed ACP commands and shares concurrent lookups for this connection.
-Future<Map<String, String>> loadAcpRemoteExecutables(
+/// Finds installed ACP commands and whether any came from an explicit
+/// environment override, sharing concurrent lookups for this connection.
+Future<AcpExecutableProbeResult> loadAcpRemoteExecutableProbeResult(
   SshSession session, {
   MonkeyMuxService? monkeyMux,
 }) async {
@@ -85,7 +86,7 @@ Future<Map<String, String>> loadAcpRemoteExecutables(
         monkeyMux: monkeyMux,
       ).then((result) {
         cache.completed = acpExecutableProbeCompleted(result.stdout);
-        return parseMonkeyMuxAcpExecutableProbeOutput(
+        return parseMonkeyMuxAcpExecutableProbeResult(
           result.stdout,
           requested,
           dependencyNames: {
@@ -106,7 +107,7 @@ Future<Map<String, String>> loadAcpRemoteExecutables(
       fields: {
         'connectionId': session.connectionId,
         'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
-        'matchCount': value.length,
+        'matchCount': value.paths.length,
       },
     );
     return value;
@@ -114,6 +115,15 @@ Future<Map<String, String>> loadAcpRemoteExecutables(
     cache.pending = null;
   }
 }
+
+/// Finds installed ACP commands and shares concurrent lookups for this connection.
+Future<Map<String, String>> loadAcpRemoteExecutables(
+  SshSession session, {
+  MonkeyMuxService? monkeyMux,
+}) async => (await loadAcpRemoteExecutableProbeResult(
+  session,
+  monkeyMux: monkeyMux,
+)).paths;
 
 /// Forgets the cached lookup for [session], so the next one sees a command
 /// installed since.

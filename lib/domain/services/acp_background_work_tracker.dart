@@ -275,8 +275,7 @@ class AcpBackgroundWorkTracker {
     reset();
   }
 
-  static bool _isNested(AcpJsonMap meta) =>
-      acpMetaParentToolCallId(meta) != null;
+  static bool _isNested(AcpJsonMap meta) => acpMetaIsSubagentTurn(meta);
 
   /// The end of a model cycle: a usage report with the session's cost or a
   /// provider origin marker (for example `_claude/origin`).

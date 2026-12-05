@@ -1501,6 +1501,15 @@ void main() {
       antigravityAcp.executableNames,
       AgentLaunchTool.antigravity.candidateCommandNames,
     );
+    final cursorCli = agentCliRuntimeDefinitions.firstWhere(
+      (definition) => definition.id == 'cli:cursor',
+    );
+    final cursorAcp = agentAcpRuntimeDefinitions.firstWhere(
+      (definition) => definition.id == 'acp:cursor',
+    );
+    expect(cursorAcp.sharesCliInstallation, isTrue);
+    expect(cursorCli.executableNames, ['cursor-agent', 'agent']);
+    expect(cursorAcp.executableNames, ['cursor-agent', 'agent']);
     expect(
       agentCliRuntimeDefinitions.map((definition) => definition.label),
       containsAll(<String>[
@@ -2347,6 +2356,39 @@ EOF
       expect(snapshots['cli:cursor']?.versionOutput, '2026.09.02-c22c1a3');
       expect(sentinel.existsSync(), isFalse);
     }
+  });
+
+  test('detects Cursor Agent when only the agent alternate executable is installed', () async {
+    final cursorCli = agentCliRuntimeDefinitions.singleWhere(
+      (d) => d.id == 'cli:cursor',
+    );
+    final windowsScript = decodeEncodedPowerShell(
+      buildAgentBatchProbeCommand([cursorCli], windows: true),
+    );
+    expect(windowsScript, contains("''cursor-agent'',''agent''"));
+
+    if (Platform.isWindows) return;
+
+    final root = await Directory.systemTemp.createTemp('cursor-agent-only-');
+    addTearDown(() => root.delete(recursive: true));
+    final bin = Directory('${root.path}/bin')..createSync();
+    final agentBin = File('${bin.path}/agent')
+      ..writeAsStringSync('#!/bin/sh\necho "2026.09.10-abcdef0"\n');
+    await Process.run('chmod', ['+x', agentBin.path]);
+    final probe = File('${root.path}/probe.sh')
+      ..writeAsStringSync(
+        buildAgentBatchProbeCommand([cursorCli], windows: false),
+      );
+    final result = await Process.run(
+      'bash',
+      [probe.path],
+      environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+      includeParentEnvironment: false,
+    );
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
+    expect(snapshots['cli:cursor']?.executablePath, '${bin.path}/agent');
+    expect(snapshots['cli:cursor']?.versionOutput, '2026.09.10-abcdef0');
   });
 
   group('buildAgentInstallCommand', () {

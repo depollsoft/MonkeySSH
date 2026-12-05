@@ -333,7 +333,10 @@ exit 7;
             ),
           );
           expect(script, contains(r"$__flRelRoots=@('sessions');"));
-          expect(script, contains(r'$__flRootBases=@($__flOverrideBase)}'));
+          expect(
+            script,
+            contains(r'$__flRootBases=@(([string]$__flOverrideBase).Trim())}'),
+          );
         },
       );
     });
@@ -378,6 +381,138 @@ exit 7;
             ),
           );
         },
+      );
+
+      test(
+        'Codex Windows CODEX_HOME rollout and session_index scripts execute in PowerShell',
+        () async {
+          final temp = await Directory.systemTemp.createTemp(
+            'codex windows home ',
+          );
+          addTearDown(() => temp.delete(recursive: true));
+          // Resolve symlinks and Windows 8.3 short paths (e.g. RUNNER~1) so
+          // PowerShell's expanded FullName matches the Dart File paths.
+          final tempPath = await temp.resolveSymbolicLinks();
+          final defaultProfile = Directory('$tempPath/user profile')
+            ..createSync(recursive: true);
+          final customCodexHome = Directory('$tempPath/custom codex home')
+            ..createSync(recursive: true);
+
+          final defaultRollout = File(
+            '${defaultProfile.path}/.codex/sessions/2026/12/05/'
+            'rollout-2026-12-05T01-00-00-11111111-1111-1111-1111-111111111111.jsonl',
+          )..parent.createSync(recursive: true);
+          await defaultRollout.writeAsString('{"id":"default-1"}\n');
+          await defaultRollout.setLastModified(DateTime.utc(2026, 12, 5, 1));
+
+          final defaultIndex = File(
+            '${defaultProfile.path}/.codex/session_index.jsonl',
+          );
+          await defaultIndex.writeAsString(
+            '{"id":"old-0","thread_name":"Oldest"}\n'
+            '{"id":"default-1","thread_name":"Default one"}\n'
+            '{"id":"default-2","thread_name":"Default two"}\n',
+          );
+
+          final customOlderRollout = File(
+            '${customCodexHome.path}/sessions/2026/12/04/'
+            'rollout-2026-12-04T10-00-00-22222222-2222-2222-2222-222222222222.jsonl',
+          )..parent.createSync(recursive: true);
+          await customOlderRollout.writeAsString('{"id":"custom-old"}\n');
+          await customOlderRollout.setLastModified(
+            DateTime.utc(2026, 12, 4, 10),
+          );
+
+          final customNewerRollout = File(
+            '${customCodexHome.path}/sessions/2026/12/05/'
+            'rollout-2026-12-05T12-00-00-33333333-3333-3333-3333-333333333333.jsonl',
+          )..parent.createSync(recursive: true);
+          await customNewerRollout.writeAsString('{"id":"custom-new"}\n');
+          await customNewerRollout.setLastModified(
+            DateTime.utc(2026, 12, 5, 12),
+          );
+
+          final customIndex = File(
+            '${customCodexHome.path}/session_index.jsonl',
+          );
+          await customIndex.writeAsString(
+            '{"id":"custom-old","thread_name":"Custom older"}\n'
+            '{"id":"custom-new","thread_name":"Custom newer"}\n',
+          );
+
+          Future<String> runScript(
+            String script,
+            Map<String, String> environment,
+          ) async {
+            final result = await Process.run('powershell.exe', [
+              '-NoProfile',
+              '-NonInteractive',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-EncodedCommand',
+              encodePowerShellCommand(script),
+            ], environment: environment).timeout(const Duration(seconds: 20));
+            expect(result.exitCode, 0, reason: '${result.stderr}');
+            return result.stdout as String;
+          }
+
+          List<String> listedPaths(String stdout) => stdout
+              .trim()
+              .split('\n')
+              .where((line) => line.trim().isNotEmpty)
+              .map((line) => line.trim().split('\t').last.replaceAll(r'\', '/'))
+              .toList();
+
+          // 1. Default %USERPROFILE%\.codex when CODEX_HOME is empty or blank.
+          for (final blankOverride in ['', '   ']) {
+            final env = {
+              'USERPROFILE': defaultProfile.path,
+              'CODEX_HOME': blankOverride,
+            };
+            final rolloutOut = await runScript(
+              buildWindowsCodexRolloutsListScript(10),
+              env,
+            );
+            expect(listedPaths(rolloutOut), [
+              defaultRollout.path.replaceAll(r'\', '/'),
+            ]);
+
+            final indexOut = await runScript(
+              buildWindowsCodexSessionIndexTailScript(2),
+              env,
+            );
+            expect(indexOut.trim().split('\n'), [
+              '{"id":"default-1","thread_name":"Default one"}',
+              '{"id":"default-2","thread_name":"Default two"}',
+            ]);
+          }
+
+          // 2. Custom CODEX_HOME (with spaces in path and outer whitespace)
+          // replaces %USERPROFILE%\.codex for both rollouts and session_index.
+          final customEnv = {
+            'USERPROFILE': defaultProfile.path,
+            'CODEX_HOME': '  ${customCodexHome.path}  ',
+          };
+          final customRolloutOut = await runScript(
+            buildWindowsCodexRolloutsListScript(10),
+            customEnv,
+          );
+          expect(listedPaths(customRolloutOut), [
+            customNewerRollout.path.replaceAll(r'\', '/'),
+            customOlderRollout.path.replaceAll(r'\', '/'),
+          ]);
+
+          final customIndexOut = await runScript(
+            buildWindowsCodexSessionIndexTailScript(10),
+            customEnv,
+          );
+          expect(customIndexOut.trim().split('\n'), [
+            '{"id":"custom-old","thread_name":"Custom older"}',
+            '{"id":"custom-new","thread_name":"Custom newer"}',
+          ]);
+        },
+        skip: !Platform.isWindows,
+        tags: ['windows-ci'],
       );
     });
 

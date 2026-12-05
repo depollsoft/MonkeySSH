@@ -163,6 +163,29 @@ const _posixCodexRootAssignment =
     r'[ "$CODEX_ROOT" != "/" ]; do CODEX_ROOT=${CODEX_ROOT%/}; done; '
     r'[ -n "$CODEX_ROOT" ] || CODEX_ROOT="$HOME/.codex"; ';
 
+/// Builds the Windows PowerShell script used by Codex session discovery to list
+/// newest rollout files, honoring `CODEX_HOME` over `%USERPROFILE%\.codex`.
+@visibleForTesting
+String buildWindowsCodexRolloutsListScript(int limit) =>
+    windowsListNewestFilesScript(
+      relativeRoot: '.codex/sessions',
+      includeGlobs: const ['rollout-*.jsonl'],
+      limit: limit,
+      overrideRootEnvironmentVariable: 'CODEX_HOME',
+      overrideRelativeRoot: 'sessions',
+    );
+
+/// Builds the Windows PowerShell script used by Codex session discovery to tail
+/// `session_index.jsonl`, honoring `CODEX_HOME` over `%USERPROFILE%\.codex`.
+@visibleForTesting
+String buildWindowsCodexSessionIndexTailScript(int lines) =>
+    windowsTailFileScript(
+      relativePath: '.codex/session_index.jsonl',
+      lines: lines,
+      overrideRootEnvironmentVariable: 'CODEX_HOME',
+      overrideRelativePath: 'session_index.jsonl',
+    );
+
 /// Session discovery adapter for Codex CLI (`$CODEX_HOME` or `~/.codex`).
 final class _CodexSessionDiscoveryAdapter
     extends _AgentSessionDiscoveryAdapter {
@@ -203,13 +226,7 @@ final class _CodexSessionDiscoveryAdapter
       final output = session.remoteIsWindows
           ? await service._execWindowsPowerShell(
               session,
-              windowsListNewestFilesScript(
-                relativeRoot: '.codex/sessions',
-                includeGlobs: const ['rollout-*.jsonl'],
-                limit: scanLimit,
-                overrideRootEnvironmentVariable: 'CODEX_HOME',
-                overrideRelativeRoot: 'sessions',
-              ),
+              buildWindowsCodexRolloutsListScript(scanLimit),
             )
           : await service._exec(
               session,
@@ -441,12 +458,7 @@ final class _CodexSessionDiscoveryAdapter
       final output = session.remoteIsWindows
           ? await service._execWindowsPowerShell(
               session,
-              windowsTailFileScript(
-                relativePath: '.codex/session_index.jsonl',
-                lines: scanLimit * 5,
-                overrideRootEnvironmentVariable: 'CODEX_HOME',
-                overrideRelativePath: 'session_index.jsonl',
-              ),
+              buildWindowsCodexSessionIndexTailScript(scanLimit * 5),
             )
           : await service._exec(
               session,

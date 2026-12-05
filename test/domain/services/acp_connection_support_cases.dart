@@ -73,7 +73,7 @@ void registerAcpConnectionSupportTests() {
               providerId: AcpBuiltinProviderIds.openCode,
               session: session,
             );
-            expect(command?.argv, ['$prefix/$executable', 'auth', 'login']);
+            expect(command?.argv, [executable, 'auth', 'login']);
             expect(probes, 1);
           },
         );
@@ -207,18 +207,10 @@ void registerAcpConnectionSupportTests() {
       (
         AcpBuiltinProviderIds.copilotCli,
         'github-copilot',
-        ['/opt/tools/github-copilot', 'login'],
+        ['github-copilot', 'login'],
       ),
-      (
-        AcpBuiltinProviderIds.copilotCli,
-        'copilot',
-        ['/opt/tools/copilot', 'login'],
-      ),
-      (
-        AcpBuiltinProviderIds.hermes,
-        'hermes-agent',
-        ['/opt/tools/hermes-agent'],
-      ),
+      (AcpBuiltinProviderIds.copilotCli, 'copilot', ['copilot', 'login']),
+      (AcpBuiltinProviderIds.hermes, 'hermes-agent', ['hermes-agent']),
       // A provider whose sign-in executable is not a probe candidate keeps
       // its declared command even when the probe finds nothing.
       (
@@ -226,6 +218,8 @@ void registerAcpConnectionSupportTests() {
         'claude-agent-acp',
         ['claude', '/login'],
       ),
+      // Standard PATH install for Muse uses the clean bare command name.
+      (AcpBuiltinProviderIds.museCode, 'muse', ['muse', 'login']),
     ]) {
       test('terminal sign-in substitutes the installed probe candidate: '
           '$providerId installed=$installed', () async {
@@ -1101,7 +1095,7 @@ void registerAcpConnectionSupportTests() {
           session: session,
           errorKind: AcpSessionErrorKind.authenticationRequired,
         );
-        expect(signIn?.argv, ['/opt/tools/agent', 'login']);
+        expect(signIn?.argv, ['agent', 'login']);
 
         final unlock = await resolveAcpTerminalAuthCommand(
           providerId: AcpBuiltinProviderIds.cursorAgent,
@@ -1132,7 +1126,7 @@ void registerAcpConnectionSupportTests() {
                   Uint8List.fromList(
                     utf8.encode(
                       'muse-code-acp\u001f/opt/tools/muse-code-acp\n'
-                      'muse\u001f/opt/My Tools/muse\n'
+                      'muse\u001f/opt/My Tools/muse\u001foverride\n'
                       '$acpExecutableProbeCompleteMarker\n',
                     ),
                   ),
@@ -1261,6 +1255,128 @@ void registerAcpConnectionSupportTests() {
       expect(
         decodeEncodedPowerShell(withDollar),
         r"& 'C:\My $Tools\muse.exe' login",
+      );
+      // Never emit a `.ps1` shim path on Windows (fails in cmd.exe and under
+      // restricted PowerShell execution policies).
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: 'C:/Users/dev/AppData/Roaming/npm/muse.ps1',
+            arguments: const ['login'],
+          ),
+          windows: true,
+        ),
+        'muse login',
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: r'C:\My Tools\cursor-agent.PS1',
+            arguments: const ['login'],
+          ),
+          windows: true,
+        ),
+        'cursor-agent login',
+      );
+    });
+
+    test('Windows terminal sign-in keeps bare names on PATH, avoids .ps1 overrides, and quotes .exe/.cmd overrides', () async {
+      SshSession buildWindowsSession(int connectionId, String probeOutput) {
+        final client = MockSshClient();
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      '$probeOutput\n$acpExecutableProbeCompleteMarker\n',
+                    ),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        return SshSession(
+          connectionId: connectionId,
+          hostId: 7,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'win.example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+      }
+
+      // Standard PATH npm `.ps1` shims emit bare commands.
+      final pathSession = buildWindowsSession(
+        96,
+        'opencode2\u001fC:/Users/dev/AppData/Roaming/npm/opencode2.ps1\n'
+        'agent\u001fC:/Users/dev/AppData/Roaming/npm/agent.ps1\n'
+        'muse\u001fC:/Users/dev/AppData/Roaming/npm/muse.ps1',
+      );
+      final openCode = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.openCode,
+        session: pathSession,
+      );
+      expect(
+        formatAcpTerminalAuthCommand(openCode!, windows: true),
+        'opencode2 auth login',
+      );
+      final cursor = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.cursorAgent,
+        session: pathSession,
+      );
+      expect(
+        formatAcpTerminalAuthCommand(cursor!, windows: true),
+        'agent login',
+      );
+      final museOnPath = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.museCode,
+        session: pathSession,
+      );
+      expect(
+        formatAcpTerminalAuthCommand(museOnPath!, windows: true),
+        'muse login',
+      );
+
+      // Windows `.ps1` explicit override still falls back cleanly to bare name.
+      final ps1OverrideSession = buildWindowsSession(
+        97,
+        'muse\u001fC:/My Tools/muse.ps1\u001foverride',
+      );
+      final musePs1Override = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.museCode,
+        session: ps1OverrideSession,
+      );
+      expect(musePs1Override?.argv, ['muse', 'login']);
+      expect(
+        formatAcpTerminalAuthCommand(musePs1Override!, windows: true),
+        'muse login',
+      );
+
+      // Windows `.exe` / `.cmd` explicit override outside PATH keeps quoted path.
+      final exeOverrideSession = buildWindowsSession(
+        98,
+        'muse\u001fC:/My Tools/muse.exe\u001foverride',
+      );
+      final museExeOverride = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.museCode,
+        session: exeOverrideSession,
+      );
+      expect(museExeOverride?.argv, ['C:/My Tools/muse.exe', 'login']);
+      expect(
+        formatAcpTerminalAuthCommand(museExeOverride!, windows: true),
+        'powershell -NoProfile -Command '
+        r'''"& 'C:\My Tools\muse.exe' login"''',
       );
     });
   });

@@ -7015,6 +7015,36 @@ branch refs/heads/main
         isEmpty,
       );
     });
+
+    test('buildAcpSessionListCommand sanitizes hyphenated command names to valid POSIX shell identifiers', () async {
+      final discovery = AgentSessionDiscoveryService();
+      final cursorCommand = discovery.buildAcpSessionListCommand(
+        AgentLaunchTool.cursorAgent,
+        '/tmp/project',
+        changeToWorkingDirectory: true,
+      );
+      expect(cursorCommand, contains('__fl_cursor_agent=cursor-agent;'));
+      expect(cursorCommand, contains(r'"$__fl_cursor_agent" acp'));
+      expect(cursorCommand, isNot(contains('__fl_cursor-agent')));
+
+      for (final tool in AgentLaunchTool.values) {
+        final command = discovery.buildAcpSessionListCommand(
+          tool,
+          '/tmp/project',
+          changeToWorkingDirectory: true,
+        );
+        expect(command, isNot(contains('__fl_${tool.commandName}-')));
+        if (!Platform.isWindows) {
+          final syntax = await Process.run('/bin/sh', ['-n', '-c', command]);
+          expect(
+            syntax.exitCode,
+            0,
+            reason:
+                'Invalid POSIX sh syntax for ${tool.name}: $command\n${syntax.stderr}',
+          );
+        }
+      }
+    });
   });
 }
 

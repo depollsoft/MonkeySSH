@@ -222,6 +222,7 @@ const _installedMarker = '__monkeyssh_agent_installed__=';
 
 AgentRuntimeDefinition _cliRuntime(
   AgentLaunchTool tool, {
+  List<String>? executableNames,
   AgentPackageRegistry? registry,
   String? packageName,
   List<String> packageExtras = const [],
@@ -250,7 +251,7 @@ AgentRuntimeDefinition _cliRuntime(
     label: identity.label,
     kind: AgentRuntimeKind.cli,
     tool: tool,
-    executableNames: identity.candidateCommandNames,
+    executableNames: executableNames ?? identity.candidateCommandNames,
     registry: registry,
     packageName: packageName,
     packageExtras: packageExtras,
@@ -355,6 +356,9 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
       ),
       _cliRuntime(
         AgentLaunchTool.cursorAgent,
+        executableNames: agentDescriptorFor(AgentLaunchTool.cursorAgent)
+            .identity
+            .acpCandidateExecutableNames,
         posixInstallerUrl: 'https://cursor.com/install',
         windowsInstallerUrl: 'https://cursor.com/install?win32=true',
         selfUpdateArguments: const ['update'],

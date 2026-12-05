@@ -1804,6 +1804,107 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         },
       );
 
+      test('createWindow rewrites default agent executables from warm cache consistently without extra probes', () async {
+        final client = _MockSshClient();
+        final session = _buildSession(client, connectionId: 175);
+        const service = TmuxService();
+        addTearDown(() => service.clearCache(175));
+        final copilotSendKeys = _buildOpenExecSession(stdout: _doneMarker());
+        final openCodeSendKeys = _buildOpenExecSession(stdout: _doneMarker());
+        _queueExec(client, [
+          // Single batched detectInstalledAgentTools probe.
+          _buildOpenExecSession(
+            stdout:
+                '/usr/local/bin/github-copilot\n'
+                '/usr/local/bin/opencode2\n'
+                '${_doneMarker()}',
+          ),
+          // createWindow for copilot: new-window, set-option, send-keys.
+          _buildOpenExecSession(stdout: '4\n${_doneMarker()}'),
+          _buildOpenExecSession(stdout: _doneMarker()),
+          copilotSendKeys,
+          // createWindow for opencode: new-window, set-option, send-keys.
+          _buildOpenExecSession(stdout: '5\n${_doneMarker()}'),
+          _buildOpenExecSession(stdout: _doneMarker()),
+          openCodeSendKeys,
+        ]);
+
+        await service.detectInstalledAgentTools(session);
+        await service.createWindow(
+          session,
+          'main',
+          command: 'copilot --resume copilot-session',
+          name: 'copilot',
+        );
+        await untilCalled(copilotSendKeys.close);
+        await service.createWindow(
+          session,
+          'main',
+          command: 'opencode --session ses_123',
+          name: 'opencode',
+        );
+        await untilCalled(openCodeSendKeys.close);
+
+        verify(
+          () => client.execute(
+            any(
+              that: contains(
+                "tmux -u send-keys -t 'main:4' "
+                r"''\''github-copilot'\'' --resume copilot-session' Enter",
+              ),
+            ),
+            pty: any(named: 'pty'),
+          ),
+        ).called(1);
+        verify(
+          () => client.execute(
+            any(
+              that: contains(
+                "tmux -u send-keys -t 'main:5' "
+                r"''\''opencode2'\'' --session ses_123' Enter",
+              ),
+            ),
+            pty: any(named: 'pty'),
+          ),
+        ).called(1);
+      });
+
+      test(
+        'createWindow does not inject a probe on cold cache for OpenCode',
+        () async {
+          final client = _MockSshClient();
+          final session = _buildSession(client, connectionId: 176);
+          const service = TmuxService();
+          addTearDown(() => service.clearCache(176));
+          final sendKeys = _buildOpenExecSession(stdout: _doneMarker());
+          _queueExec(client, [
+            _buildOpenExecSession(stdout: '6\n${_doneMarker()}'),
+            _buildOpenExecSession(stdout: _doneMarker()),
+            sendKeys,
+          ]);
+
+          await service.createWindow(
+            session,
+            'main',
+            command: 'opencode --session ses_cold',
+            name: 'opencode',
+          );
+          await untilCalled(sendKeys.close);
+
+          verify(
+            () => client.execute(
+              any(
+                that: contains(
+                  "tmux -u send-keys -t 'main:6' "
+                  "'opencode --session ses_cold' Enter",
+                ),
+              ),
+              pty: any(named: 'pty'),
+            ),
+          ).called(1);
+        },
+      );
+
       test(
         'createWindow does not tag Gemini CLI launches as agent windows',
         () async {
