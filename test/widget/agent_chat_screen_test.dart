@@ -116,6 +116,7 @@ Widget _wrap(
   ValueChanged<AcpSessionKey>? onSessionChanged,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
   VoidCallback? onExitEmbedded,
+  VoidCallback? onEmbeddedSetupRemoved,
   AcpChatActionsController? chatActions,
   bool hostsActivityInBottomBar = false,
   SftpClient? sftpClient,
@@ -161,6 +162,7 @@ Widget _wrap(
     onSessionChanged: onSessionChanged,
     onSessionRekeyed: onSessionRekeyed,
     onExitEmbedded: onExitEmbedded,
+    onEmbeddedSetupRemoved: onEmbeddedSetupRemoved,
     chatActions: chatActions,
     hostsActivityInBottomBar: hostsActivityInBottomBar,
   );
@@ -866,7 +868,7 @@ void main() {
           routeKey: setupKey,
           embedded: true,
           connectOnMount: false,
-          onExitEmbedded: () => exits++,
+          onEmbeddedSetupRemoved: () => exits++,
         ),
       );
       await pumpSetup(tester);
