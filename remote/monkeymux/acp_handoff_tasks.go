@@ -86,6 +86,14 @@ type handoffTask struct {
 	// The rest is guarded by the bridge state's mu.
 	// childSession is the session the agent opened, once it has.
 	childSession string
+	// modelOptionID is the config option id used to switch this task's model.
+	modelOptionID string
+	// observedModel records the latest model id reported via session/update
+	// (current_model_update or config_option_update); observedModelSeq bumps
+	// on each update so applyHandoffModel can tell whether one arrived during
+	// the switch request.
+	observedModel    string
+	observedModelSeq uint64
 	// closed is set once the agent was stopped; the task keeps its result.
 	closed bool
 	// relayed holds the agent's requests that wait for a client's answer,
@@ -879,7 +887,7 @@ func (s *handoffBridgeState) driveTurn(
 			if stopped {
 				return handoffTaskCancelled, "It was stopped before it started."
 			}
-			if problem := applyHandoffModel(ctx, child, label, session, isV2, spec, task.model); problem != "" {
+			if problem := s.applyHandoffModel(ctx, task, child, label, session, isV2, spec, task.model); problem != "" {
 				s.mu.Lock()
 				stopped = task.stopRequested
 				s.mu.Unlock()

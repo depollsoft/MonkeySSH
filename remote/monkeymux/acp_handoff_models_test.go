@@ -202,6 +202,95 @@ func TestHandoffDelegateTaskFailsWhenConfigOptionKeepsOldModel(t *testing.T) {
 	}
 }
 
+func TestHandoffDelegateTaskFailsWhenConfigOptionReplyOmitsCategory(t *testing.T) {
+	child := newHandoffTestAgent(t, "Should not run.")
+	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"llm_model","category":"model","type":"select","currentValue":"gpt-5.4","options":[` +
+		`{"value":"gpt-5.4","name":"GPT-5.4"},` +
+		`{"value":"gpt-5.4-pro","name":"GPT-5.4 Pro"}` +
+		`]}]}`
+	child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+		// Reply identifies the option by id only (omits optional category).
+		return `{"configOptions":[{"id":"llm_model","type":"select","currentValue":"gpt-5.4"}]}`, ""
+	}
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+	text, isError := rig.call("delegate_task",
+		`{"agent":"codex","task":"Review","summary":"Review","model":"gpt-5.4-pro","wait_seconds":10}`)
+	if !isError || !strings.Contains(text, `Codex did not switch to model "gpt-5.4-pro" (kept "gpt-5.4").`) {
+		t.Fatalf("delegate_task = %q (error %v)", text, isError)
+	}
+	select {
+	case prompt := <-child.prompts:
+		t.Fatalf("prompt should not have been sent after model switch failed: %q", prompt)
+	default:
+	}
+}
+
+func TestHandoffDelegateTaskFailsWhenLegacySetModelKeepsOldModel(t *testing.T) {
+	legacySetup := `{"sessionId":"child-1","models":{"currentModelId":"claude-sonnet-4-6","availableModels":[` +
+		`{"modelId":"claude-sonnet-4-6","name":"Claude Sonnet 4.6"},` +
+		`{"modelId":"claude-opus-4-6","name":"Claude Opus 4.6"}` +
+		`]}}`
+
+	t.Run("current_model_update keeps old model", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = legacySetup
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"current_model_update","currentModelId":"claude-sonnet-4-6"}}}`)
+			return `{}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Review","summary":"Review","model":"claude-opus-4-6","wait_seconds":10}`)
+		if !isError || !strings.Contains(text, `Codex did not switch to model "claude-opus-4-6" (kept "claude-sonnet-4-6").`) {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt should not have been sent after legacy model switch kept old model: %q", prompt)
+		default:
+		}
+	})
+
+	t.Run("set_model response keeps old model", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = legacySetup
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			return `{"currentModelId":"claude-sonnet-4-6"}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Review","summary":"Review","model":"claude-opus-4-6","wait_seconds":10}`)
+		if !isError || !strings.Contains(text, `Codex did not switch to model "claude-opus-4-6" (kept "claude-sonnet-4-6").`) {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt should not have been sent after legacy model switch kept old model: %q", prompt)
+		default:
+		}
+	})
+
+	t.Run("current_model_update confirms target model", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Opus answer.")
+		child.newSessionResult = legacySetup
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"current_model_update","currentModelId":"claude-opus-4-6"}}}`)
+			return `{}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Review","summary":"Review","model":"claude-opus-4-6","wait_seconds":10}`)
+		if isError || !strings.Contains(text, "Opus answer.") {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+	})
+}
+
 func TestHandoffDelegateTaskLegacySetModel(t *testing.T) {
 	child := newHandoffTestAgent(t, "Legacy model worked.")
 	child.newSessionResult = `{"sessionId":"child-1","models":{"currentModelId":"claude-sonnet-4-6","availableModels":[` +

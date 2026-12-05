@@ -313,10 +313,114 @@ func formatHandoffModelList(models []handoffModelOption, limit int) string {
 	return strings.Join(parts, ", ")
 }
 
+// findHandoffConfigOptionCurrent returns the currentValue of the option with
+// id or configId equal to optionID, even when the reply omits category.
+func findHandoffConfigOptionCurrent(options []json.RawMessage, optionID string) (string, bool) {
+	for _, raw := range options {
+		var opt struct {
+			ID           string          `json:"id"`
+			ConfigID     string          `json:"configId"`
+			CurrentValue json.RawMessage `json:"currentValue"`
+		}
+		if json.Unmarshal(raw, &opt) != nil {
+			continue
+		}
+		id := cmp.Or(strings.TrimSpace(opt.ConfigID), strings.TrimSpace(opt.ID))
+		if id != optionID {
+			continue
+		}
+		var current string
+		if json.Unmarshal(opt.CurrentValue, &current) == nil {
+			return current, true
+		}
+		return "", true
+	}
+	return "", false
+}
+
+// observeHandoffModelUpdate records model state reported by a child agent's
+// session/update notifications (current_model_update or config_option_update)
+// so applyHandoffModel can detect silently ignored switches.
+func (s *handoffBridgeState) observeHandoffModelUpdate(task *handoffTask, params json.RawMessage) {
+	var notification struct {
+		Update struct {
+			Kind           string            `json:"sessionUpdate"`
+			CurrentModelID string            `json:"currentModelId"`
+			ModelID        string            `json:"modelId"`
+			ConfigOptions  []json.RawMessage `json:"configOptions"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &notification) != nil {
+		return
+	}
+	var reported string
+	switch notification.Update.Kind {
+	case "current_model_update":
+		reported = strings.TrimSpace(cmp.Or(notification.Update.CurrentModelID, notification.Update.ModelID))
+	case "config_option_update":
+		s.mu.Lock()
+		optionID := task.modelOptionID
+		s.mu.Unlock()
+		if optionID != "" {
+			if current, ok := findHandoffConfigOptionCurrent(notification.Update.ConfigOptions, optionID); ok {
+				reported = strings.TrimSpace(current)
+			}
+		}
+		if reported == "" {
+			if updated, ok := parseHandoffModelConfigOption(notification.Update.ConfigOptions); ok {
+				reported = strings.TrimSpace(updated.current)
+			}
+		}
+	default:
+		return
+	}
+	if reported == "" {
+		return
+	}
+	s.mu.Lock()
+	task.observedModel = reported
+	task.observedModelSeq++
+	s.mu.Unlock()
+}
+
+func parseHandoffSetModelResult(raw json.RawMessage) string {
+	var answer struct {
+		CurrentModelID string `json:"currentModelId"`
+		ModelID        string `json:"modelId"`
+		Models         *struct {
+			CurrentModelID string `json:"currentModelId"`
+			ModelID        string `json:"modelId"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(raw, &answer) != nil {
+		return ""
+	}
+	if id := strings.TrimSpace(cmp.Or(answer.CurrentModelID, answer.ModelID)); id != "" {
+		return id
+	}
+	if answer.Models != nil {
+		return strings.TrimSpace(cmp.Or(answer.Models.CurrentModelID, answer.Models.ModelID))
+	}
+	return ""
+}
+
+func verifyHandoffModelApplied(label, targetID, reported string, spec handoffSessionModels) string {
+	if reported == "" || reported == targetID {
+		return ""
+	}
+	if len(spec.models) > 0 || (spec.current != "" && reported == spec.current) {
+		return fmt.Sprintf("%s did not switch to model %q (kept %q).",
+			label, handoffClip(targetID, handoffMaxModelLabelClip),
+			handoffClip(reported, handoffMaxModelLabelClip))
+	}
+	return ""
+}
+
 // applyHandoffModel switches a newly created child session to wanted,
 // returning a non-empty error description when the model cannot be selected.
-func applyHandoffModel(
+func (s *handoffBridgeState) applyHandoffModel(
 	ctx context.Context,
+	task *handoffTask,
 	child *acpBridge,
 	label string,
 	session string,
@@ -331,6 +435,20 @@ func applyHandoffModel(
 	if targetID == spec.current {
 		return ""
 	}
+	s.mu.Lock()
+	task.modelOptionID = spec.optionID
+	beforeSeq := task.observedModelSeq
+	s.mu.Unlock()
+
+	observedAfter := func() string {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if task.observedModelSeq > beforeSeq {
+			return task.observedModel
+		}
+		return ""
+	}
+
 	if spec.optionID != "" {
 		params := map[string]any{
 			"sessionId": session,
@@ -344,31 +462,37 @@ func applyHandoffModel(
 		if err != nil {
 			return handoffModelSwitchProblem(label, targetID, err)
 		}
+		var reported string
 		var answer struct {
 			ConfigOptions []json.RawMessage `json:"configOptions"`
 		}
 		if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
-			if updated, ok := parseHandoffModelConfigOption(answer.ConfigOptions); ok &&
-				updated.current != "" && updated.current != targetID {
-				if len(spec.models) > 0 || (spec.current != "" && updated.current == spec.current) {
-					return fmt.Sprintf("%s did not switch to model %q (kept %q).",
-						label, handoffClip(targetID, handoffMaxModelLabelClip),
-						handoffClip(updated.current, handoffMaxModelLabelClip))
-				}
+			if current, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, spec.optionID); ok {
+				reported = strings.TrimSpace(current)
+			} else if updated, ok := parseHandoffModelConfigOption(answer.ConfigOptions); ok {
+				reported = strings.TrimSpace(updated.current)
 			}
 		}
-		return ""
+		if reported == "" {
+			reported = observedAfter()
+		}
+		return verifyHandoffModelApplied(label, targetID, reported, spec)
 	}
 	if isV2 && !spec.hasLegacyModels {
 		return fmt.Sprintf("%s does not support selecting a model.", label)
 	}
-	if _, err := child.hostRequest(ctx, "session/set_model", map[string]string{
+	raw, err := child.hostRequest(ctx, "session/set_model", map[string]string{
 		"sessionId": session,
 		"modelId":   targetID,
-	}); err != nil {
+	})
+	if err != nil {
 		return handoffModelSwitchProblem(label, targetID, err)
 	}
-	return ""
+	reported := parseHandoffSetModelResult(raw)
+	if reported == "" {
+		reported = observedAfter()
+	}
+	return verifyHandoffModelApplied(label, targetID, reported, spec)
 }
 
 func handoffModelSwitchProblem(label string, model string, err error) string {
