@@ -2795,6 +2795,18 @@ void main() {
         expect(listRect.top, greaterThan(0));
         expect(listRect.bottom, lessThanOrEqualTo(667));
         expect(listRect.height, greaterThan(40));
+
+        // Transitioning to the empty state at a large text scale wraps cleanly
+        // without overflowing the narrow sheet row.
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.platformDispatcher.textScaleFactorTestValue = 2.5;
+        await tester.binding.setSurfaceSize(const Size(320, 667));
+        manager.emit(
+          AcpSessionManagerState(sessions: [fakeAcpSession(key: key)]),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('No ongoing activity'), findsOneWidget);
       },
     );
 

@@ -1,6 +1,8 @@
 /// Floating top "since you left" pill over the native chat transcript.
 library;
 
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/terminal_theme.dart' show legibleColor;
@@ -132,26 +134,17 @@ class AcpUnreadDigestBar extends StatelessWidget {
       onPressed: onDismiss,
     );
 
-    Widget buildInlineMessage(double maxTextWidth) {
-      final shown = _fits(context, full, style, maxTextWidth, maxLines: 1)
-          ? full
-          : _fits(context, short, style, maxTextWidth, maxLines: 1)
-          ? short
-          : _fits(context, full, style, maxTextWidth, maxLines: 2)
-          ? full
-          : short;
-      return Semantics(
-        label: spoken,
-        excludeSemantics: true,
-        child: Text(
-          shown,
-          key: const ValueKey('acp-unread-digest-text'),
-          maxLines: 3,
-          overflow: TextOverflow.ellipsis,
-          style: style,
-        ),
-      );
-    }
+    Widget buildInlineMessage(String shown) => Semantics(
+      label: spoken,
+      excludeSemantics: true,
+      child: Text(
+        shown,
+        key: const ValueKey('acp-unread-digest-text'),
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      ),
+    );
 
     Widget buildElevatedSurface({
       required Widget child,
@@ -204,13 +197,18 @@ class AcpUnreadDigestBar extends StatelessWidget {
         const fixedChrome = 14 + 16 + 6 + 12 + 1 + _actionSize;
         final inlineTextWidth =
             constraints.maxWidth - fixedChrome - topBadgeWidth;
-        final inline = _fits(
+        final inlineCandidate = _selectInlineText(
           context,
-          short,
-          style,
-          inlineTextWidth,
-          maxLines: 3,
+          full: full,
+          short: short,
+          style: style,
+          width: inlineTextWidth,
         );
+        final inline =
+            inlineCandidate != null &&
+            (!constraints.hasBoundedHeight ||
+                math.max(_actionSize, inlineCandidate.height + 20) <=
+                    constraints.maxHeight);
 
         if (inline) {
           final bodyContent = ConstrainedBox(
@@ -222,7 +220,7 @@ class AcpUnreadDigestBar extends StatelessWidget {
                 children: [
                   leadingIcon,
                   const SizedBox(width: 6),
-                  Flexible(child: buildInlineMessage(inlineTextWidth)),
+                  Flexible(child: buildInlineMessage(inlineCandidate.text)),
                   if (jumpable && toTop) ...[
                     const SizedBox(width: 8),
                     Text('Top', style: topLabelStyle),
@@ -291,6 +289,80 @@ class AcpUnreadDigestBar extends StatelessWidget {
             _fits(context, full, style, stackedTextWidth, maxLines: 3)
             ? full
             : short;
+        final stackedMessage = Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 14, 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: statusIcon,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Semantics(
+                  label: spoken,
+                  excludeSemantics: true,
+                  child: Text(
+                    stackedShown,
+                    key: const ValueKey('acp-unread-digest-text'),
+                    style: style,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+        final pinActions =
+            constraints.hasBoundedHeight &&
+            constraints.maxHeight >= _actionSize * 2 + 12;
+        final scrollWholeCard = constraints.hasBoundedHeight && !pinActions;
+        final stackedColumn = Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (pinActions)
+              Flexible(child: SingleChildScrollView(child: stackedMessage))
+            else
+              stackedMessage,
+            Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 2, 2),
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (jumpable)
+                    Tooltip(
+                      message: jumpTooltip,
+                      child: TextButton.icon(
+                        key: const ValueKey('acp-unread-jump'),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(_actionSize, _actionSize),
+                          foregroundColor: jumpColor,
+                        ),
+                        onPressed: onJump,
+                        icon: Icon(jumpIcon, size: 16),
+                        label: Text(toTop ? 'Top' : 'Jump'),
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: 'Dismiss',
+                    constraints: const BoxConstraints(
+                      minWidth: _actionSize,
+                      minHeight: _actionSize,
+                    ),
+                    icon: Icon(
+                      Icons.close,
+                      size: 16,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    onPressed: onDismiss,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
         return Semantics(
           key: const ValueKey('acp-unread-digest'),
           container: true,
@@ -301,81 +373,61 @@ class AcpUnreadDigestBar extends StatelessWidget {
               : 'Earlier history not available',
           child: buildElevatedSurface(
             verticalInset: 0,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 14, 4),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: statusIcon,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Semantics(
-                          label: spoken,
-                          excludeSemantics: true,
-                          child: Text(
-                            stackedShown,
-                            key: const ValueKey('acp-unread-digest-text'),
-                            style: style,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 2, 2),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      if (jumpable)
-                        Flexible(
-                          child: Tooltip(
-                            message: jumpTooltip,
-                            child: TextButton.icon(
-                              key: const ValueKey('acp-unread-jump'),
-                              style: TextButton.styleFrom(
-                                minimumSize: const Size(
-                                  _actionSize,
-                                  _actionSize,
-                                ),
-                                foregroundColor: jumpColor,
-                              ),
-                              onPressed: onJump,
-                              icon: Icon(jumpIcon, size: 16),
-                              label: Text(toTop ? 'Top' : 'Jump'),
-                            ),
-                          ),
-                        ),
-                      IconButton(
-                        tooltip: 'Dismiss',
-                        constraints: const BoxConstraints(
-                          minWidth: _actionSize,
-                          minHeight: _actionSize,
-                        ),
-                        icon: Icon(
-                          Icons.close,
-                          size: 16,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                        onPressed: onDismiss,
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+            child: scrollWholeCard
+                ? SingleChildScrollView(child: stackedColumn)
+                : stackedColumn,
           ),
         );
       },
     );
   }
+}
+
+/// Picks the richest inline digest copy that fits [width] in at most 3 lines,
+/// together with its laid-out text height, or `null` when it cannot fit.
+({String text, double height})? _selectInlineText(
+  BuildContext context, {
+  required String full,
+  required String short,
+  required TextStyle? style,
+  required double width,
+}) {
+  final fullOneLine = _measureFit(context, full, style, width, maxLines: 1);
+  if (fullOneLine != null) return (text: full, height: fullOneLine);
+  final shortOneLine = _measureFit(context, short, style, width, maxLines: 1);
+  if (shortOneLine != null) return (text: short, height: shortOneLine);
+  final fullTwoLines = _measureFit(context, full, style, width, maxLines: 2);
+  if (fullTwoLines != null) return (text: full, height: fullTwoLines);
+  final shortThreeLines = _measureFit(
+    context,
+    short,
+    style,
+    width,
+    maxLines: 3,
+  );
+  if (shortThreeLines != null) return (text: short, height: shortThreeLines);
+  return null;
+}
+
+/// Height of [text] when it fits [width] in at most [maxLines] lines, or
+/// `null` when it exceeds [maxLines].
+double? _measureFit(
+  BuildContext context,
+  String text,
+  TextStyle? style,
+  double width, {
+  required int maxLines,
+}) {
+  if (width <= 0) return null;
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+    maxLines: maxLines,
+  )..layout(maxWidth: width);
+  final height = painter.didExceedMaxLines ? null : painter.height;
+  painter.dispose();
+  return height;
 }
 
 /// Whether [text] fits [width] in at most [maxLines] lines.
@@ -385,18 +437,7 @@ bool _fits(
   TextStyle? style,
   double width, {
   required int maxLines,
-}) {
-  if (width <= 0) return false;
-  final painter = TextPainter(
-    text: TextSpan(text: text, style: style),
-    textDirection: Directionality.of(context),
-    textScaler: MediaQuery.textScalerOf(context),
-    maxLines: maxLines,
-  )..layout(maxWidth: width);
-  final fits = !painter.didExceedMaxLines;
-  painter.dispose();
-  return fits;
-}
+}) => _measureFit(context, text, style, width, maxLines: maxLines) != null;
 
 /// Width of the inline "Top" cue when earlier history is unavailable.
 double _topBadgeWidth(BuildContext context, TextStyle style) {

@@ -494,6 +494,96 @@ void registerAcpUnreadWidgetTests() {
         await tester.tap(dismiss);
         expect(jumped, isTrue);
         expect(dismissed, isTrue);
+
+        // Even inside a short viewport (e.g. landscape with keyboard open),
+        // the stacked card scrolls its message rather than clipping actions.
+        jumped = false;
+        dismissed = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(320, 180),
+                textScaler: TextScaler.linear(2),
+                disableAnimations: true,
+              ),
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: 296,
+                      maxHeight: 140,
+                    ),
+                    child: AcpUnreadDigestBar(
+                      state: const AcpUnreadState(
+                        dividerEntryIndex: 0,
+                        earlierHistoryUnavailable: true,
+                        digest: partial,
+                      ),
+                      onJump: () => jumped = true,
+                      onDismiss: () => dismissed = true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        final constrainedSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-unread-digest-surface')),
+        );
+        expect(constrainedSurface.height, lessThanOrEqualTo(140));
+        expect(
+          tester.getRect(jump).bottom,
+          lessThanOrEqualTo(constrainedSurface.bottom),
+        );
+        expect(
+          tester.getRect(dismiss).bottom,
+          lessThanOrEqualTo(constrainedSurface.bottom),
+        );
+        await tester.tap(jump);
+        await tester.tap(dismiss);
+        expect(jumped, isTrue);
+        expect(dismissed, isTrue);
+
+        // Ultra-short transient heights (e.g. mid keyboard animation in
+        // landscape) scroll cleanly without a RenderFlex overflow.
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(320, 120),
+                textScaler: TextScaler.linear(2),
+                disableAnimations: true,
+              ),
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: 296,
+                      maxHeight: 40,
+                    ),
+                    child: AcpUnreadDigestBar(
+                      state: const AcpUnreadState(
+                        dividerEntryIndex: 0,
+                        earlierHistoryUnavailable: true,
+                        digest: partial,
+                      ),
+                      onJump: () {},
+                      onDismiss: () {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
       },
     );
 

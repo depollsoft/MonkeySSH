@@ -2832,6 +2832,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               : const Duration(milliseconds: 160),
           curve: Curves.easeOutCubic,
           top: _stickyPromptVisible ? kAcpThreadStickyPromptHeight + 4 : 4,
+          bottom: 4,
           left: gutter + kAcpMessageThreadPadding.left,
           right: gutter + kAcpMessageThreadPadding.right,
           child: Align(
@@ -3076,10 +3077,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                         color: colors.onSurfaceVariant,
                       ),
                       const SizedBox(width: 10),
-                      Text(
-                        'No ongoing activity',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: colors.onSurfaceVariant,
+                      Expanded(
+                        child: Text(
+                          'No ongoing activity',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ],
