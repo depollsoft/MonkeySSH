@@ -996,5 +996,701 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       harness.elapse(const Duration(seconds: 8));
       expect(harness.tracker.state.agentTurn, isFalse);
     });
+
+    test('tracks Antigravity swarm workers, swarm_wait, run_workflow, and '
+        'in-progress schedule lifecycle accurately', () {
+      // Failed swarm add (e.g. invalid model) never appears as a live worker.
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'add_bad',
+            'name': 'swarm',
+            'status': 'in_progress',
+            'rawInput': {'action': 'add', 'name': 'scout', 'model': 'bad'},
+          },
+        ], promptOpen: true);
+      expect(harness.tracker.state.watches, isEmpty);
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_bad',
+          'name': 'swarm',
+          'status': 'failed',
+          'rawInput': {'action': 'add', 'name': 'scout', 'model': 'bad'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, isEmpty);
+
+      // Successful swarm adds create persistent swarm watches.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_scout',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'scout', 'brief': 'Check'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_w1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'worker-1', 'brief': 'Slice 1'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_w2',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'worker-2', 'brief': 'Slice 2'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_wdocs',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'worker-docs', 'brief': 'Docs'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_mon',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'monitor', 'brief': 'Stall'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(5));
+      expect(
+        harness.tracker.state.watches['add_scout']?.kind,
+        AcpBackgroundWatchKind.swarm,
+      );
+
+      // swarm_wait, run_workflow, and agy schedule show while in_progress and
+      // clear immediately on completed (without rawOutput).
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'wait_1',
+          'name': 'swarm_wait',
+          'status': 'in_progress',
+          'rawInput': {'since': 1},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'wf_1',
+          'name': 'run_workflow',
+          'status': 'in_progress',
+          'rawInput': {'Description': 'Review PR', 'WaitMsBeforeAsync': 0},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'sched_1',
+          'name': 'schedule',
+          'status': 'in_progress',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Ping'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(8));
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'wait_1',
+          'name': 'swarm_wait',
+          'status': 'completed',
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'wf_1',
+          'name': 'run_workflow',
+          'status': 'completed',
+          'rawOutput': 'Task finished cleanly',
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'sched_1',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawOutput': 'Timer fired',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches, hasLength(5));
+      expect(harness.tracker.state.watches.containsKey('wait_1'), isFalse);
+      expect(harness.tracker.state.watches.containsKey('wf_1'), isFalse);
+      expect(harness.tracker.state.watches.containsKey('sched_1'), isFalse);
+
+      // Killing "worker" removes worker-1 and worker-2 while sparing worker-docs.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_group',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'worker'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_scout',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'scout'},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches.keys,
+        unorderedEquals(['add_wdocs', 'add_mon']),
+      );
+
+      // Coordinator's bare `[done]` post clears the stall monitor.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'post_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '[done] Shipped'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.keys, ['add_wdocs']);
+
+      // Grouped spawns (`n: 2` and `tasks: [...]`) track each member
+      // individually so killing `review-1` then `review-2` clears the group.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_review_n',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'review', 'n': 2},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_shard',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'audit',
+            'tasks': ['a.dart', 'b.dart'],
+          },
+        },
+      ], promptOpen: true);
+      final rev1Key = acpBackgroundWatchKey('add_review_n', memberIndex: 1);
+      final rev2Key = acpBackgroundWatchKey('add_review_n', memberIndex: 2);
+      final shard1Key = acpBackgroundWatchKey('add_shard', memberIndex: 1);
+      final shard2Key = acpBackgroundWatchKey('add_shard', memberIndex: 2);
+      expect(
+        harness.tracker.state.watches.keys,
+        unorderedEquals(['add_wdocs', rev1Key, rev2Key, shard1Key, shard2Key]),
+      );
+
+      // Kill review-1 individually; review-2 stays live.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_r1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'review-1'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.containsKey(rev1Key), isFalse);
+      expect(harness.tracker.state.watches.containsKey(rev2Key), isTrue);
+
+      // A duplicate completed update on add_review_n must not resurrect review-1.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_review_n',
+          'name': 'swarm',
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.containsKey(rev1Key), isFalse);
+
+      // Kill review-2 individually and kill the `audit` group by base name.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_r2',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'review-2'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_audit',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'audit'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.keys, ['add_wdocs']);
+
+      // Duplicate completed updates carrying original rawInput after final
+      // member kill and whole-group kill must not recreate stopped workers.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_review_n',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'review', 'n': 2},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_shard',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'audit',
+            'tasks': ['a.dart', 'b.dart'],
+          },
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.keys, ['add_wdocs']);
+    });
+
+    test('handles snapshot-primed lifecycles, opaque tool IDs, late swarm '
+        'metadata, text schedule IDs, and replayed kill calls safely', () {
+      final harness = _Harness();
+      final startedMs = harness.now.millisecondsSinceEpoch;
+
+      // 1. Snapshot-primed whileRunning watches clear on sparse status-only
+      // completed updates, while detached/afterCompletion watches survive.
+      final primed = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'snap_wait',
+            'taskId': 'snap_wait',
+            'kind': 'monitor',
+            'lifecycle': 'while_running',
+            'description': 'Swarm board',
+            'startedAtMs': startedMs,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'snap_mon',
+            'taskId': 'mon_1',
+            'kind': 'monitor',
+            'lifecycle': 'detached',
+            'description': 'CI logs',
+            'startedAtMs': startedMs,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'snap_grp',
+            'memberIndex': 1,
+            'taskId': 'swarm:slice-1',
+            'kind': 'swarm',
+            'lifecycle': 'after_completion',
+            'description': 'slice-1',
+            'startedAtMs': startedMs,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'snap_grp',
+            'memberIndex': 2,
+            'taskId': 'swarm:slice-2',
+            'kind': 'swarm',
+            'lifecycle': 'after_completion',
+            'description': 'slice-2',
+            'startedAtMs': startedMs,
+          },
+        ],
+      })!;
+      expect(
+        harness.tracker.adoptSnapshot(
+          primed,
+          ownsSession: (_) => true,
+          scopeFor: (_) => null,
+        ),
+        isTrue,
+      );
+      expect(harness.tracker.state.watches, hasLength(4));
+
+      // Sparse status-only completion clears snap_wait, keeps snap_mon and snap_grp.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'snap_wait',
+          'status': 'completed',
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'snap_mon',
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.containsKey('snap_wait'), isFalse);
+      expect(harness.tracker.state.watches.containsKey('snap_mon'), isTrue);
+      expect(
+        harness.tracker.state.watchForToolCall('snap_grp')?.taskId,
+        'swarm:slice-1',
+      );
+
+      // Kill one snapshot-primed grouped member, then the rest via group name.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_slice_1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'slice-1'},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watchForToolCall('snap_grp')?.taskId,
+        'swarm:slice-2',
+      );
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_slice_all',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'slice'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watchForToolCall('snap_grp'), isNull);
+
+      // 2. Opaque tool call IDs ending in `#1` / `#other` never collide with
+      // grouped members spawned by call `x`.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'x#1',
+          'name': 'Monitor',
+          'status': 'completed',
+          'rawInput': {'description': 'Independent hash-1'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'x#other',
+          'name': 'Monitor',
+          'status': 'completed',
+          'rawInput': {'description': 'Independent hash-other'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'x',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'alpha', 'n': 2},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.containsKey('x#1'), isTrue);
+      expect(harness.tracker.state.watches.containsKey('x#other'), isTrue);
+      expect(
+        harness.tracker.state.watchForToolCall('x')?.kind,
+        AcpBackgroundWatchKind.swarm,
+      );
+      // Updating `x` to failed removes alpha-1/alpha-2 only, never x#1/x#other.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'x',
+          'status': 'failed',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.containsKey('x#1'), isTrue);
+      expect(harness.tracker.state.watches.containsKey('x#other'), isTrue);
+      expect(harness.tracker.state.watchForToolCall('x'), isNull);
+
+      // 3. Late-arriving rawInput after status: completed creates the worker.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'late_input',
+          'name': 'swarm',
+          'status': 'completed',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watchForToolCall('late_input'), isNull);
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'late_input',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'late'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches['late_input']?.taskId, 'swarm:late');
+
+      // 4. Late group metadata (`n: 2`) on a completed spawn expands to both
+      // numbered members and drops the superseded single watch.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'late_group',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'batch'},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches['late_group']?.taskId,
+        'swarm:batch',
+      );
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'late_group',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'batch', 'n': 2},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.containsKey('late_group'), isFalse);
+      expect(
+        harness
+            .tracker
+            .state
+            .watches[acpBackgroundWatchKey('late_group', memberIndex: 1)]
+            ?.taskId,
+        'swarm:batch-1',
+      );
+      expect(
+        harness
+            .tracker
+            .state
+            .watches[acpBackgroundWatchKey('late_group', memberIndex: 2)]
+            ?.taskId,
+        'swarm:batch-2',
+      );
+
+      // 5. Generic schedule with text-only parenthesized ID survives completed
+      // and stops via that ID.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'sched_text',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'DurationSeconds': 180, 'Prompt': 'Check'},
+          'rawOutput': 'Scheduled job (id: sched_42)',
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches['sched_text']?.taskId, 'sched_42');
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'stop_sched_text',
+          'name': 'manage_task',
+          'status': 'completed',
+          'rawInput': {'Action': 'kill', 'TaskId': 'sched_42'},
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.containsKey('sched_text'), isFalse);
+
+      // 6. Replaying an earlier kill or `[done]` call never kills a replacement
+      // worker spawned later with the same name.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_scout_1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'scout'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_scout_1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'scout'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_scout_2',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'scout'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'kill_scout_1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'scout'},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches['add_scout_2']?.taskId,
+        'swarm:scout',
+      );
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_mon_1',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'monitor'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'done_1',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '[done] round 1'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'add_mon_2',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'monitor'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'done_1',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '[done] round 1'},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watches['add_mon_2']?.taskId,
+        'swarm:monitor',
+      );
+
+      // 7. replaceSnapshot preserves detached schedules/crons across sparse
+      // completed updates that omit the original response ID, and preserves
+      // grouped member keys cleanly while cleaning up dropped grouped calls.
+      final detachedScheduleSnap = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'sess-1',
+            'toolCallId': 'det_sched',
+            'taskId': 'agy_timer_1',
+            'kind': 'schedule',
+            'description': 'Check deploy',
+            'startedAtMs': startedMs,
+            'expiresAtMs': startedMs + 120000,
+          },
+          {
+            'sessionId': 'sess-1',
+            'toolCallId': 'det_cron',
+            'taskId': 'agy_cron_1',
+            'kind': 'cron',
+            'description': 'Poll',
+            'scheduleExpression': '*/5 * * * *',
+            'startedAtMs': startedMs,
+            'recurring': true,
+          },
+        ],
+      })!;
+      harness.tracker.replaceSnapshot(detachedScheduleSnap);
+      harness.feed(
+        [
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'det_sched',
+            'name': 'schedule',
+            'status': 'completed',
+            'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check deploy'},
+          },
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'det_cron',
+            'name': 'schedule',
+            'status': 'completed',
+            'rawInput': {'CronExpression': '*/5 * * * *', 'Prompt': 'Poll'},
+          },
+        ],
+        scope: 'sess-1',
+        promptOpen: true,
+      );
+      final restoredSchedules = harness.tracker.project(
+        ownsSession: (s) => s == 'sess-1',
+        scopeFor: (s) => s == 'sess-1' ? null : s,
+      );
+      expect(restoredSchedules.watches['det_sched']?.taskId, 'agy_timer_1');
+      expect(
+        restoredSchedules.watches['det_sched']?.lifecycle,
+        AcpWatchLifecycle.detached,
+      );
+      expect(restoredSchedules.watches['det_cron']?.taskId, 'agy_cron_1');
+      expect(
+        restoredSchedules.watches['det_cron']?.lifecycle,
+        AcpWatchLifecycle.detached,
+      );
+
+      // 8. A completed single spawn that is explicitly killed cannot be
+      // resurrected by a late completed update expanding it to `n: 2`.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'killed_then_expanded',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'ephemeral'},
+        },
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'kill_ephemeral',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'ephemeral'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'killed_then_expanded',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'ephemeral', 'n': 2},
+        },
+      ], promptOpen: true);
+      expect(
+        harness.tracker.state.watchForToolCall('killed_then_expanded'),
+        isNull,
+      );
+
+      final groupSnap = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'sess-1',
+            'toolCallId': 'grp_call',
+            'memberIndex': 1,
+            'taskId': 'swarm:w-1',
+            'kind': 'swarm',
+            'lifecycle': 'after_completion',
+            'description': 'w-1',
+            'startedAtMs': startedMs,
+          },
+          {
+            'sessionId': 'sess-1',
+            'toolCallId': 'grp_call',
+            'memberIndex': 2,
+            'taskId': 'swarm:w-2',
+            'kind': 'swarm',
+            'lifecycle': 'after_completion',
+            'description': 'w-2',
+            'startedAtMs': startedMs,
+          },
+        ],
+      })!;
+      harness.tracker.replaceSnapshot(groupSnap);
+      final projected = harness.tracker.project(
+        ownsSession: (s) => s == 'sess-1',
+        scopeFor: (s) => s == 'sess-1' ? null : s,
+      );
+      expect(projected.watches, hasLength(2));
+      expect(projected.watchForToolCall('grp_call')?.taskId, 'swarm:w-1');
+      // Dropping the group via an empty authoritative snapshot clears state.
+      expect(
+        harness.tracker.replaceSnapshot(AcpBackgroundWorkSnapshot()),
+        isTrue,
+      );
+      expect(harness.tracker.state.watches, isEmpty);
+    });
   });
 }

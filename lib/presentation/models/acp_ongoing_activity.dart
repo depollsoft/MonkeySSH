@@ -101,6 +101,9 @@ enum AcpActivityKind {
 
   /// A scheduled wakeup or session-scoped cron job waiting to fire.
   schedule,
+
+  /// A live swarm worker spawned by an orchestrator such as Antigravity.
+  swarm,
 }
 
 /// A line in the live activity disclosure.
@@ -179,14 +182,18 @@ String acpActivitySummary(
       live.first.phase == AcpActivityPhase.waiting) {
     return live.first.title;
   }
+  var swarm = 0;
   var watching = 0;
   var scheduled = 0;
   for (final item in live) {
     if (item.phase != AcpActivityPhase.waiting) continue;
-    if (item.kind == AcpActivityKind.schedule) {
-      scheduled++;
-    } else {
-      watching++;
+    switch (item.kind) {
+      case AcpActivityKind.swarm:
+        swarm++;
+      case AcpActivityKind.schedule:
+        scheduled++;
+      default:
+        watching++;
     }
   }
   return [
@@ -194,6 +201,7 @@ String acpActivitySummary(
       '$n ${n == 1 ? 'needs' : 'need'} input',
     if (counts[AcpActivityPhase.running] case final n?) '$n running',
     if (counts[AcpActivityPhase.queued] case final n?) '$n queued',
+    if (swarm > 0) '$swarm swarm ${swarm == 1 ? 'worker' : 'workers'}',
     if (watching > 0) '$watching watching',
     if (scheduled > 0) '$scheduled scheduled',
   ].join(' · ');

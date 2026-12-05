@@ -5,8 +5,7 @@ import 'acp_ongoing_activity.dart';
 /// Whether the tool call [scopedToolId] is background work shown as its own
 /// activity row rather than as a running tool.
 bool acpIsBackgroundActivity(AcpSessionState session, String scopedToolId) =>
-    session.backgroundWork.commands.containsKey(scopedToolId) ||
-    session.backgroundWork.watches.containsKey(scopedToolId);
+    session.backgroundWork.containsToolCall(scopedToolId);
 
 /// Activity rows for the background commands, monitors/watches, workflows, and
 /// scheduled wakeups confirmed on the current connection. [targets] holds the
@@ -41,6 +40,11 @@ List<AcpOngoingItem> acpBackgroundActivity(
   for (final MapEntry(:key, :value) in work.watches.entries) {
     final description = value.description;
     final until = value.expiresAt;
+    final target =
+        targets[key] ??
+        (value.memberIndex == null
+            ? null
+            : targets[acpBackgroundWatchToolCallId(key)]);
     switch (value.kind) {
       case AcpBackgroundWatchKind.monitor:
         final title = description == null
@@ -53,7 +57,7 @@ List<AcpOngoingItem> acpBackgroundActivity(
             AcpActivityPhase.waiting,
             title,
             detail,
-            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+            target ?? AcpActivityDetailsTarget(title, detail),
             until: until,
           ),
         );
@@ -68,7 +72,7 @@ List<AcpOngoingItem> acpBackgroundActivity(
             AcpActivityPhase.running,
             title,
             detail,
-            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+            target ?? AcpActivityDetailsTarget(title, detail),
           ),
         );
       case AcpBackgroundWatchKind.schedule:
@@ -82,7 +86,7 @@ List<AcpOngoingItem> acpBackgroundActivity(
             AcpActivityPhase.waiting,
             title,
             detail,
-            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+            target ?? AcpActivityDetailsTarget(title, detail),
             until: until,
           ),
         );
@@ -104,8 +108,22 @@ List<AcpOngoingItem> acpBackgroundActivity(
             AcpActivityPhase.waiting,
             title,
             detail,
-            targets[key] ?? AcpActivityDetailsTarget(title, detail),
+            target ?? AcpActivityDetailsTarget(title, detail),
             until: until,
+          ),
+        );
+      case AcpBackgroundWatchKind.swarm:
+        final title = description == null
+            ? 'Swarm worker'
+            : 'Swarm: $description';
+        const detail = 'Swarm · Active';
+        items.add(
+          AcpOngoingItem(
+            AcpActivityKind.swarm,
+            AcpActivityPhase.waiting,
+            title,
+            detail,
+            target ?? AcpActivityDetailsTarget(title, detail),
           ),
         );
     }
