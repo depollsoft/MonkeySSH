@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/repositories/host_repository.dart';
@@ -30,10 +29,7 @@ const acpGenericAgentLabel = 'Coding agent';
 /// (visible on a lock screen, in notification history, and to any other app
 /// that can read notifications).
 String acpSafeAgentDisplayLabel(AcpSessionState session) =>
-    acpBuiltinProviders
-        .firstWhereOrNull((provider) => provider.id == session.key.providerId)
-        ?.label ??
-    acpGenericAgentLabel;
+    acpAppDefinedProviderLabel(session.key.providerId) ?? acpGenericAgentLabel;
 
 /// Coordinates ACP session behavior with app foreground/background state,
 /// auth lock, and SSH host disconnects.

@@ -10,7 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../models/agent_launch_preset.dart';
+import '../models/agent_catalog.dart';
 import '../models/agent_runtime_info.dart';
 import '../models/agent_usage.dart';
 import '../models/agent_version.dart';
@@ -147,8 +147,7 @@ if [ -z "$version_output" ]; then
 fi;
 ''';
 
-const _defaultPathExport =
-    r'export PATH="$HOME/.opencode/bin:$HOME/.grok/bin:$HOME/.local/bin:$HOME/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/homebrew/bin:$HOME/homebrew/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"; ';
+final String _defaultPathExport = remoteFastPathPrefix;
 
 /// Startup files whose PATH the host scripts take, in login order. The
 /// last is the interactive file of the user's shell, if bash or zsh.
@@ -221,307 +220,291 @@ const _sourceMarker = '__monkeyssh_agent_source__=';
 const _latestMarker = '__monkeyssh_agent_latest__=';
 const _installedMarker = '__monkeyssh_agent_installed__=';
 
+AgentRuntimeDefinition _cliRuntime(
+  AgentLaunchTool tool, {
+  List<String>? executableNames,
+  AgentPackageRegistry? registry,
+  String? packageName,
+  List<String> packageExtras = const [],
+  String? homebrewFormula,
+  String? posixInstallerUrl,
+  String? windowsInstallerUrl,
+  Map<String, String> installerEnvironment = const {},
+  bool installerPicksBinFromPath = false,
+  List<String> selfUpdateArguments = const [],
+  int? backgroundUpdateExitCode,
+  Map<String, String> versionEnvironment = const {},
+  Map<String, String> updateEnvironment = const {},
+  Map<String, String> syncUpdateEnvironment = const {},
+  String? posixVersionFallback,
+  String? repairScript,
+  ({String url, String pattern})? officialVersionLookup,
+  bool latestVersionUrlPlatformSuffix = false,
+  ({String belowVersion, String message})? legacyInstallation,
+  ({String marker, String source})? installerLayout,
+  ({String lastVersion, String installMethod})? retiredRegistry,
+  Set<String> selfManagedInstallMethods = const <String>{},
+}) {
+  final identity = agentDescriptorFor(tool).identity;
+  return AgentRuntimeDefinition(
+    id: 'cli:${identity.usageId}',
+    label: identity.label,
+    kind: AgentRuntimeKind.cli,
+    tool: tool,
+    executableNames: executableNames ?? identity.candidateCommandNames,
+    registry: registry,
+    packageName: packageName,
+    packageExtras: packageExtras,
+    homebrewFormula: homebrewFormula,
+    posixInstallerUrl: posixInstallerUrl,
+    windowsInstallerUrl: windowsInstallerUrl,
+    installerEnvironment: installerEnvironment,
+    installerPicksBinFromPath: installerPicksBinFromPath,
+    selfUpdateArguments: selfUpdateArguments,
+    backgroundUpdateExitCode: backgroundUpdateExitCode,
+    versionEnvironment: versionEnvironment,
+    updateEnvironment: updateEnvironment,
+    syncUpdateEnvironment: syncUpdateEnvironment,
+    posixVersionFallback: posixVersionFallback,
+    repairScript: repairScript,
+    officialVersionLookup: officialVersionLookup,
+    latestVersionUrlPlatformSuffix: latestVersionUrlPlatformSuffix,
+    legacyInstallation: legacyInstallation,
+    installerLayout: installerLayout,
+    retiredRegistry: retiredRegistry,
+    selfManagedInstallMethods: selfManagedInstallMethods,
+  );
+}
+
+AgentRuntimeDefinition _sharedAcpRuntime(AgentLaunchTool tool) {
+  final identity = agentDescriptorFor(tool).identity;
+  final cli = _cliRuntimeByTool[tool]!;
+  return AgentRuntimeDefinition(
+    id: 'acp:${identity.usageId}',
+    label: '${identity.effectiveAcpLabel} ACP',
+    kind: AgentRuntimeKind.acpAdapter,
+    tool: tool,
+    executableNames: cli.executableNames,
+    registry: cli.registry,
+    packageName: cli.packageName,
+    packageExtras: cli.packageExtras,
+    homebrewFormula: cli.homebrewFormula,
+    posixInstallerUrl: cli.posixInstallerUrl,
+    windowsInstallerUrl: cli.windowsInstallerUrl,
+    installerEnvironment: cli.installerEnvironment,
+    sharesCliInstallation: true,
+  );
+}
+
+AgentRuntimeDefinition _standaloneAcpRuntime(
+  AgentLaunchTool tool, {
+  required AgentPackageRegistry registry,
+  required String packageName,
+}) {
+  final identity = agentDescriptorFor(tool).identity;
+  return AgentRuntimeDefinition(
+    id: 'acp:${identity.usageId}',
+    label: '${identity.effectiveAcpLabel} ACP',
+    kind: AgentRuntimeKind.acpAdapter,
+    tool: tool,
+    executableNames: identity.acpCandidateExecutableNames,
+    registry: registry,
+    packageName: packageName,
+  );
+}
+
 /// Supported remote coding-agent CLIs.
-const agentCliRuntimeDefinitions = <AgentRuntimeDefinition>[
-  AgentRuntimeDefinition(
-    id: 'cli:claude',
-    label: 'Claude Code',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.claudeCode,
-    executableNames: ['claude', 'claude-code'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@anthropic-ai/claude-code',
-    selfUpdateArguments: ['update'],
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:copilot',
-    label: 'Copilot CLI',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.copilotCli,
-    executableNames: ['copilot', 'github-copilot'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@github/copilot',
-    selfUpdateArguments: ['update'],
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:codex',
-    label: 'Codex',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.codex,
-    executableNames: ['codex', 'codex-cli'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@openai/codex',
-    selfUpdateArguments: ['update'],
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:opencode',
-    label: 'OpenCode',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.openCode,
-    executableNames: ['opencode2', 'opencode', 'open-code'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@opencode/cli',
-    homebrewFormula: 'opencode-v2',
-    selfUpdateArguments: ['upgrade'],
-    repairScript: _openCodeRepairScript,
-    legacyInstallation: _openCodeLegacyInstallation,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:antigravity',
-    label: 'Antigravity',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.antigravity,
-    executableNames: ['agy', 'antigravity', 'antigravity-cli'],
-    posixInstallerUrl: 'https://antigravity.google/cli',
-    windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
-    selfUpdateArguments: ['update'],
-    officialVersionLookup: (
-      url: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/',
-      pattern: _jsonVersionPattern,
-    ),
-    latestVersionUrlPlatformSuffix: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:cursor',
-    label: 'Cursor Agent',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.cursorAgent,
-    executableNames: ['cursor-agent'],
-    posixInstallerUrl: 'https://cursor.com/install',
-    windowsInstallerUrl: 'https://cursor.com/install?win32=true',
-    selfUpdateArguments: ['update'],
-    officialVersionLookup: _cursorVersionLookup,
-    // Cursor checks the macOS keychain before dispatching even `update`.
-    // Updating needs no credentials. Use its in-memory store for this process
-    // only, avoiding keychain access without moving saved credentials to disk.
-    updateEnvironment: {
-      'AGENT_CLI_CREDENTIAL_STORE': 'memory',
-      'NO_COLOR': '1',
-    },
-    posixVersionFallback: _posixCursorVersionFallback,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:pi',
-    label: 'Pi',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.pi,
-    executableNames: ['pi'],
-    // npm installations are still detected and updated in place. New
-    // installations use the pi.dev installer, which pins every dependency
-    // and migrates an npm installation it finds.
-    registry: AgentPackageRegistry.npm,
-    packageName: '@earendil-works/pi-coding-agent',
-    posixInstallerUrl: 'https://pi.dev/install.sh',
-    windowsInstallerUrl: 'https://pi.dev/install.ps1',
-    // It links `pi` into the first of ~/.local/bin, ~/bin and a few others on
-    // PATH, else into Homebrew's bin, else into ~/.pi/agent/bin, and edits no
-    // profile without a terminal.
-    installerPicksBinFromPath: true,
-    // `pi update` updates both kinds of installation to the release pi.dev
-    // reports, which can trail npm's latest tag.
-    selfUpdateArguments: ['update', '--self'],
-    officialVersionLookup: (
-      url: 'https://pi.dev/api/latest-version',
-      pattern: _jsonVersionPattern,
-    ),
-    // The installer's launcher, `~/.pi/agent/bin/pi`, runs a pinned release
-    // from `~/.pi/agent/install/releases/<version>`.
-    installerLayout: (
-      marker: 'install/managed-install.json',
-      source: 'Pi installer',
-    ),
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:hermes',
-    label: 'Hermes',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.hermes,
-    executableNames: ['hermes', 'hermes-agent'],
-    // pipx installations are still detected. New installations use the
-    // official installer: a git checkout that `hermes update` keeps current,
-    // with every extra native chat needs (`hermes acp` needs `acp`).
-    registry: AgentPackageRegistry.pipx,
-    packageName: 'hermes-agent',
-    packageExtras: ['acp'],
-    posixInstallerUrl: 'https://hermes-agent.nousresearch.com/install.sh',
-    windowsInstallerUrl: 'https://hermes-agent.nousresearch.com/install.ps1',
-    // Homebrew core packages Hermes too; `hermes update` refuses that copy.
-    homebrewFormula: 'hermes-agent',
-    selfUpdateArguments: ['update', '--yes'],
-    officialVersionLookup: _hermesVersionLookup,
-    // PyPI stopped at 0.19.0 and `hermes update` refuses a pip install. Its
-    // `--version` reports `Install method: pip` or `git`.
-    retiredRegistry: (lastVersion: '0.19.0', installMethod: 'pip'),
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:openclaw',
-    label: 'OpenClaw',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.openclaw,
-    executableNames: ['openclaw'],
-    // npm installations are still detected and repaired. New installations
-    // use the official installer, which also brings in a Node.js new enough
-    // for OpenClaw (24.22.1+ or 26.12.1+ since 2026.10.9) where npm would
-    // install a CLI the host's Node cannot start.
-    registry: AgentPackageRegistry.npm,
-    packageName: 'openclaw',
-    posixInstallerUrl: 'https://openclaw.ai/install.sh',
-    windowsInstallerUrl: 'https://openclaw.ai/install.ps1',
-    installerEnvironment: {
-      'OPENCLAW_NO_ONBOARD': '1',
-      'OPENCLAW_NO_PROMPT': '1',
-    },
-    selfUpdateArguments: ['update', '--yes'],
-    // Since 2026.9.5, an update handed to a managed Gateway's background
-    // helper exits 75: accepted and still running.
-    backgroundUpdateExitCode: 75,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:grok',
-    label: 'Grok Build',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.grokBuild,
-    executableNames: ['grok'],
-    posixInstallerUrl: 'https://x.ai/cli/install.sh',
-    windowsInstallerUrl: 'https://x.ai/cli/install.ps1',
-    selfUpdateArguments: ['update'],
-    officialVersionLookup: _grokVersionLookup,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:muse',
-    label: 'Muse Code',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.museCode,
-    executableNames: ['muse'],
-    posixInstallerUrl: 'https://dev.meta.ai/install.sh',
-    windowsInstallerUrl: 'https://dev.meta.ai/install.ps1',
-    homebrewFormula: 'muse-code',
-    officialVersionLookup: (
-      url: 'https://api.meta.ai/muse-code/channels/muse-stable',
-      pattern: _jsonVersionPattern,
-    ),
-    versionEnvironment: {'MUSE_NO_AUTO_UPDATE': '1'},
-    // Muse's launcher owns updates. Force its documented synchronous update
-    // path against the resolved installation rather than installing a second
-    // copy.
-    syncUpdateEnvironment: {
-      'MUSE_SYNC_UPDATE': '1',
-      'MUSE_NO_AUTO_UPDATE': '0',
-    },
-  ),
-];
+final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
+    List<AgentRuntimeDefinition>.unmodifiable([
+      _cliRuntime(
+        AgentLaunchTool.claudeCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@anthropic-ai/claude-code',
+        selfUpdateArguments: const ['update'],
+      ),
+      _cliRuntime(
+        AgentLaunchTool.copilotCli,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@github/copilot',
+        selfUpdateArguments: const ['update'],
+      ),
+      _cliRuntime(
+        AgentLaunchTool.codex,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@openai/codex',
+        selfUpdateArguments: const ['update'],
+      ),
+      _cliRuntime(
+        AgentLaunchTool.openCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@opencode/cli',
+        homebrewFormula: 'opencode-v2',
+        selfUpdateArguments: const ['upgrade'],
+        repairScript: _openCodeRepairScript,
+        legacyInstallation: _openCodeLegacyInstallation,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.antigravity,
+        posixInstallerUrl: 'https://antigravity.google/cli',
+        windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
+        selfUpdateArguments: const ['update'],
+        officialVersionLookup: (
+          url: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/',
+          pattern: _jsonVersionPattern,
+        ),
+        latestVersionUrlPlatformSuffix: true,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.cursorAgent,
+        executableNames: agentDescriptorFor(AgentLaunchTool.cursorAgent)
+            .identity
+            .acpCandidateExecutableNames,
+        posixInstallerUrl: 'https://cursor.com/install',
+        windowsInstallerUrl: 'https://cursor.com/install?win32=true',
+        selfUpdateArguments: const ['update'],
+        officialVersionLookup: _cursorVersionLookup,
+        // Cursor checks the macOS keychain before dispatching even `update`.
+        // Updating needs no credentials. Use its in-memory store for this
+        // process only, avoiding keychain access without moving saved
+        // credentials to disk.
+        updateEnvironment: const {
+          'AGENT_CLI_CREDENTIAL_STORE': 'memory',
+          'NO_COLOR': '1',
+        },
+        posixVersionFallback: _posixCursorVersionFallback,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.pi,
+        // npm installations are still detected and updated in place. New
+        // installations use the pi.dev installer, which pins every dependency
+        // and migrates an npm installation it finds.
+        registry: AgentPackageRegistry.npm,
+        packageName: '@earendil-works/pi-coding-agent',
+        posixInstallerUrl: 'https://pi.dev/install.sh',
+        windowsInstallerUrl: 'https://pi.dev/install.ps1',
+        // It links `pi` into the first of ~/.local/bin, ~/bin and a few others
+        // on PATH, else into Homebrew's bin, else into ~/.pi/agent/bin, and
+        // edits no profile without a terminal.
+        installerPicksBinFromPath: true,
+        // `pi update` updates both kinds of installation to the release pi.dev
+        // reports, which can trail npm's latest tag.
+        selfUpdateArguments: const ['update', '--self'],
+        officialVersionLookup: (
+          url: 'https://pi.dev/api/latest-version',
+          pattern: _jsonVersionPattern,
+        ),
+        // The installer's launcher, `~/.pi/agent/bin/pi`, runs a pinned
+        // release from `~/.pi/agent/install/releases/<version>`.
+        installerLayout: (
+          marker: 'install/managed-install.json',
+          source: 'Pi installer',
+        ),
+      ),
+      _cliRuntime(
+        AgentLaunchTool.hermes,
+        // pipx installations are still detected. New installations use the
+        // official installer: a git checkout that `hermes update` keeps
+        // current, with every extra native chat needs (`hermes acp` needs
+        // `acp`).
+        registry: AgentPackageRegistry.pipx,
+        packageName: 'hermes-agent',
+        packageExtras: const ['acp'],
+        posixInstallerUrl: 'https://hermes-agent.nousresearch.com/install.sh',
+        windowsInstallerUrl:
+            'https://hermes-agent.nousresearch.com/install.ps1',
+        // Homebrew core packages Hermes too; `hermes update` refuses that copy.
+        homebrewFormula: 'hermes-agent',
+        selfUpdateArguments: const ['update', '--yes'],
+        officialVersionLookup: _hermesVersionLookup,
+        // PyPI stopped at 0.19.0 and `hermes update` refuses a pip install.
+        // Its `--version` reports `Install method: pip` or `git`.
+        retiredRegistry: (lastVersion: '0.19.0', installMethod: 'pip'),
+        // A git checkout updates itself, whatever formula Homebrew also lists.
+        selfManagedInstallMethods: const {'git'},
+      ),
+      _cliRuntime(
+        AgentLaunchTool.openclaw,
+        // npm installations are still detected and repaired. New installations
+        // use the official installer, which also brings in a Node.js new enough
+        // for OpenClaw (24.22.1+ or 26.12.1+ since 2026.10.9) where npm would
+        // install a CLI the host's Node cannot start.
+        registry: AgentPackageRegistry.npm,
+        packageName: 'openclaw',
+        posixInstallerUrl: 'https://openclaw.ai/install.sh',
+        windowsInstallerUrl: 'https://openclaw.ai/install.ps1',
+        installerEnvironment: const {
+          'OPENCLAW_NO_ONBOARD': '1',
+          'OPENCLAW_NO_PROMPT': '1',
+        },
+        selfUpdateArguments: const ['update', '--yes'],
+        // Since 2026.9.5, an update handed to a managed Gateway's background
+        // helper exits 75: accepted and still running.
+        backgroundUpdateExitCode: 75,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.grokBuild,
+        posixInstallerUrl: 'https://x.ai/cli/install.sh',
+        windowsInstallerUrl: 'https://x.ai/cli/install.ps1',
+        selfUpdateArguments: const ['update'],
+        officialVersionLookup: _grokVersionLookup,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.museCode,
+        posixInstallerUrl: 'https://dev.meta.ai/install.sh',
+        windowsInstallerUrl: 'https://dev.meta.ai/install.ps1',
+        homebrewFormula: 'muse-code',
+        officialVersionLookup: (
+          url: 'https://api.meta.ai/muse-code/channels/muse-stable',
+          pattern: _jsonVersionPattern,
+        ),
+        versionEnvironment: const {'MUSE_NO_AUTO_UPDATE': '1'},
+        // Muse's launcher owns updates. Force its documented synchronous update
+        // path against the resolved installation rather than installing a
+        // second copy.
+        syncUpdateEnvironment: const {
+          'MUSE_SYNC_UPDATE': '1',
+          'MUSE_NO_AUTO_UPDATE': '0',
+        },
+      ),
+    ]);
+
+final Map<AgentLaunchTool, AgentRuntimeDefinition> _cliRuntimeByTool =
+    Map.unmodifiable({
+      for (final definition in agentCliRuntimeDefinitions)
+        ?definition.tool: definition,
+    });
 
 /// Supported built-in ACP adapters.
-const agentAcpRuntimeDefinitions = <AgentRuntimeDefinition>[
-  AgentRuntimeDefinition(
-    id: 'acp:copilot',
-    label: 'Copilot CLI ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.copilotCli,
-    executableNames: ['copilot', 'github-copilot'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@github/copilot',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:claude',
-    label: 'Claude Agent ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.claudeCode,
-    executableNames: ['claude-agent-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@agentclientprotocol/claude-agent-acp',
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:codex',
-    label: 'Codex ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.codex,
-    executableNames: ['codex-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@agentclientprotocol/codex-acp',
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:opencode',
-    label: 'OpenCode ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.openCode,
-    executableNames: ['opencode2', 'opencode', 'open-code'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@opencode/cli',
-    homebrewFormula: 'opencode-v2',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:cursor',
-    label: 'Cursor Agent ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.cursorAgent,
-    executableNames: ['cursor-agent'],
-    posixInstallerUrl: 'https://cursor.com/install',
-    windowsInstallerUrl: 'https://cursor.com/install?win32=true',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:antigravity',
-    label: 'Antigravity ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.antigravity,
-    executableNames: ['agy', 'antigravity', 'antigravity-cli'],
-    posixInstallerUrl: 'https://antigravity.google/cli',
-    windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:pi',
-    label: 'Pi ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.pi,
-    executableNames: ['pi-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: 'pi-acp',
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:hermes',
-    label: 'Hermes ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.hermes,
-    executableNames: ['hermes', 'hermes-agent'],
-    registry: AgentPackageRegistry.pipx,
-    packageName: 'hermes-agent',
-    packageExtras: ['acp'],
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:openclaw',
-    label: 'OpenClaw ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.openclaw,
-    executableNames: ['openclaw'],
-    registry: AgentPackageRegistry.npm,
-    packageName: 'openclaw',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:grok',
-    label: 'Grok Build ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.grokBuild,
-    executableNames: ['grok'],
-    posixInstallerUrl: 'https://x.ai/cli/install.sh',
-    windowsInstallerUrl: 'https://x.ai/cli/install.ps1',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:muse',
-    label: 'Muse Code ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.museCode,
-    executableNames: ['muse-code-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@bex-co/muse-code-acp',
-  ),
-];
+final List<AgentRuntimeDefinition> agentAcpRuntimeDefinitions =
+    List<AgentRuntimeDefinition>.unmodifiable([
+      _sharedAcpRuntime(AgentLaunchTool.copilotCli),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.claudeCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@agentclientprotocol/claude-agent-acp',
+      ),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.codex,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@agentclientprotocol/codex-acp',
+      ),
+      _sharedAcpRuntime(AgentLaunchTool.openCode),
+      _sharedAcpRuntime(AgentLaunchTool.cursorAgent),
+      _sharedAcpRuntime(AgentLaunchTool.antigravity),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.pi,
+        registry: AgentPackageRegistry.npm,
+        packageName: 'pi-acp',
+      ),
+      _sharedAcpRuntime(AgentLaunchTool.hermes),
+      _sharedAcpRuntime(AgentLaunchTool.openclaw),
+      _sharedAcpRuntime(AgentLaunchTool.grokBuild),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.museCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@bex-co/muse-code-acp',
+      ),
+    ]);
 
 /// ACP adapters that require an installation separate from their agent CLI.
 final agentStandaloneAcpRuntimeDefinitions =
@@ -672,6 +655,7 @@ String? buildAgentInstallCommand(
       windows: windows,
       environment: definition.installerEnvironment,
       userPath: definition.installerPicksBinFromPath,
+      binaryName: definition.executableNames.first,
     );
   }
   final package = definition.packageName;
@@ -1203,12 +1187,11 @@ class AgentManagementService {
         source == _registrySource(definition.registry)) {
       source = _detectionSourceFromPath(path);
     } else if (source == 'Homebrew' &&
-        _installMethodPattern
-                .firstMatch(snapshot.versionOutput ?? '')
-                ?.group(1) ==
-            'git') {
-      // Hermes names the running copy's install method. A git checkout
-      // updates itself, whatever formula Homebrew also lists.
+        definition.selfManagedInstallMethods.contains(
+          _installMethodPattern
+              .firstMatch(snapshot.versionOutput ?? '')
+              ?.group(1),
+        )) {
       source = _detectionSourceFromPath(path);
     }
     final latest = parseAgentVersion(metadata?.latestVersionOutput ?? '');
@@ -1886,8 +1869,8 @@ class AgentManagementService {
                 'agentId': definition.id,
               },
             );
-            const message =
-                '\nRequired setup scripts did not run. Repairing OpenCode automatically.\n';
+            final message =
+                '\nRequired setup scripts did not run. Repairing ${definition.label} automatically.\n';
             onOutput?.call(message);
             late final AgentRuntimeActionResult repairResult;
             try {
@@ -2721,21 +2704,70 @@ String _retiredRegistryMessage(
   String path,
 ) {
   final package = definition.packageName;
+  final registryName = _registryDisplayName(definition.registry);
   final retired =
-      '${definition.label} stopped publishing to PyPI at '
+      '${definition.label} stopped publishing to $registryName at '
       '${definition.retiredRegistry!.lastVersion}, so this $source '
       'installation cannot update.';
   final reinstall = 're-check and install ${definition.label} again.';
-  if (source != 'pip') {
-    return '$retired Run `pipx uninstall $package` on the host (settings '
+  final uninstall = _registryUninstallCommand(
+    definition.registry,
+    package: package,
+    source: source,
+  );
+  if (uninstall != null) {
+    return '$retired Run `$uninstall` on the host (settings '
         'stay), then $reinstall';
   }
-  // Hermes reports pip for any PyPI copy it does not otherwise recognize:
-  // pip, uv tool or a virtual environment.
-  final python = path.contains(r'\') ? 'py' : 'python3';
+  final alternatives = _fallbackRegistryUninstallCommands(
+    definition.registry,
+    package: package,
+    windows: path.contains(r'\'),
+  );
+  if (alternatives.isEmpty) {
+    return '$retired Uninstall it on the host (settings stay), then $reinstall';
+  }
   return '$retired Remove it with the tool that installed it, such as '
-      '`$python -m pip uninstall $package` or `uv tool uninstall $package` '
+      '${alternatives.map((command) => '`$command`').join(' or ')} '
       '(settings stay), then $reinstall';
+}
+
+String _registryDisplayName(AgentPackageRegistry? registry) =>
+    switch (registry) {
+      AgentPackageRegistry.npm => 'npm',
+      AgentPackageRegistry.pipx => 'PyPI',
+      null => 'its package registry',
+    };
+
+String? _registryUninstallCommand(
+  AgentPackageRegistry? registry, {
+  required String? package,
+  required String source,
+}) {
+  if (package == null) return null;
+  return switch (registry) {
+    AgentPackageRegistry.npm when source == 'npm global' =>
+      'npm uninstall -g $package',
+    AgentPackageRegistry.pipx when source == 'pipx' =>
+      'pipx uninstall $package',
+    _ => null,
+  };
+}
+
+List<String> _fallbackRegistryUninstallCommands(
+  AgentPackageRegistry? registry, {
+  required String? package,
+  required bool windows,
+}) {
+  if (package == null) return const [];
+  return switch (registry) {
+    AgentPackageRegistry.pipx => [
+      '${windows ? 'py' : 'python3'} -m pip uninstall $package',
+      'uv tool uninstall $package',
+    ],
+    AgentPackageRegistry.npm => ['npm uninstall -g $package'],
+    null => const [],
+  };
 }
 
 /// Install source the metadata probe reports for [registry]'s installations.
@@ -2822,6 +2854,7 @@ String _buildOfficialAgentInstallerCommand(
   required bool windows,
   Map<String, String> environment = const {},
   bool userPath = false,
+  String? binaryName,
 }) {
   if (windows) {
     return buildCompactWindowsPowerShellCommand(
@@ -2848,19 +2881,20 @@ String _buildOfficialAgentInstallerCommand(
   final run =
       '${_posixEnvironment(environment)}sh -c ${shellEscapePosix(script)}';
   if (!userPath) return '$_profilePrefix$run';
+  final targetBinary = binaryName ?? 'agent';
   // Debian and Ubuntu profiles add ~/.local/bin only once it exists, so it
   // exists while they are read and is removed again if nothing went in.
   return r'__fl_new_bin=; [ -d "$HOME/.local/bin" ] || '
       r'{ mkdir -p "$HOME/.local/bin" 2>/dev/null && __fl_new_bin=1; }; '
       '( $_userPathPrefix'
       // With neither a home bin directory on the user's PATH nor a Homebrew
-      // bin the installer would take (writable, holding `brew` and no `pi`
-      // yet), it would use a directory no PATH lists, where the app cannot
-      // find it either. ~/.local/bin is better then. `sh` splits PATH the
-      // same way under every login shell.
+      // bin the installer would take (writable, holding `brew` and no target
+      // binary yet), it would use a directory no PATH lists, where the app
+      // cannot find it either. ~/.local/bin is better then. `sh` splits PATH
+      // the same way under every login shell.
       r"__fl_brew=$(sh -c 'IFS=:; for d in $PATH; do "
       r'[ -n "$d" ] && [ -x "$d/brew" ] && [ -w "$d" ] && '
-      r'[ ! -e "$d/pi" ] && [ ! -L "$d/pi" ] && { echo 1; break; }; '
+      '[ ! -e "\$d/$targetBinary" ] && [ ! -L "\$d/$targetBinary" ] && { echo 1; break; }; '
       "done'); "
       r'[ -n "$__fl_brew" ] || export PATH="$PATH:$HOME/.local/bin"; '
       '$run ); __fl_code=\$?; '

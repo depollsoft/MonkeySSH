@@ -116,7 +116,7 @@ Future<bool> runAcpTerminalSignIn(
       .read(sshServiceProvider)
       .getSessionsForHost(launch.hostId)
       .firstOrNull;
-  if (!launch.providerId.startsWith(acpBuiltinProviderIdPrefix)) {
+  if (isAcpCustomProviderId(launch.providerId)) {
     // A custom agent signs in with the command approved now, never the one
     // captured when its session started.
     final AcpTerminalAuthLaunch? current;

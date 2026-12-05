@@ -782,13 +782,13 @@ func acpServeCommand(args []string) {
 		launch.Command,
 		launch.Cwd,
 	)
-	if errors.Is(err, errCursorAgentKeychainLocked) {
-		fatal(errCursorAgentKeychainLocked)
+	var preflightErr *acpProviderPreflightError
+	if errors.As(err, &preflightErr) {
+		fatal(preflightErr)
 	}
 	if err != nil {
 		fatal(errors.New("unable to start ACP provider"))
 	}
-	bridge.providerID = launch.ProviderID
 	if err := serveAcpBridge(bridge); err != nil {
 		fatal(errors.New("ACP bridge stopped unexpectedly"))
 	}
@@ -830,40 +830,33 @@ func validAcpBridgeID(id string) bool {
 	return acpBridgeIDPattern.MatchString(id)
 }
 
-const cursorAgentAcpProviderID = "builtin:cursor-agent-acp"
+// acpProviderPreflightError wraps a user-actionable provider preflight failure
+// (for example a locked macOS login keychain) so ACP bridge startup surfaces
+// the specific reason instead of a generic start failure.
+type acpProviderPreflightError struct {
+	err error
+}
 
-var errCursorAgentKeychainLocked = errors.New("Cursor Agent login keychain is locked")
-var acpRuntimeGOOS = runtime.GOOS
-var cursorAgentKeychainProbe = func() int {
-	command := exec.Command(
-		"/usr/bin/security",
-		"find-generic-password",
-		"-a", "cursor-user",
-		"-s", "cursor-access-token",
-		"-g",
-	)
-	command.Env = slices.Clone(os.Environ())
-	if err := command.Run(); err != nil {
-		if exitError, ok := err.(*exec.ExitError); ok {
-			return exitError.ExitCode()
-		}
-		return -1
+func (e *acpProviderPreflightError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
 	}
-	return 0
+	return e.err.Error()
+}
+
+func (e *acpProviderPreflightError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
 }
 
 func validateAcpProviderEnvironment(providerID string) error {
-	if providerID != cursorAgentAcpProviderID || acpRuntimeGOOS != "darwin" ||
-		strings.TrimSpace(os.Getenv("CURSOR_API_KEY")) != "" ||
-		strings.EqualFold(strings.TrimSpace(os.Getenv("AGENT_CLI_CREDENTIAL_STORE")), "file") {
+	descriptor, ok := agentDescriptorForProvider(providerID)
+	if !ok || descriptor.acpPreflight == nil {
 		return nil
 	}
-	// macOS `security` status 36 is the same lock state Cursor Agent reports.
-	// Output is discarded by exec.Cmd; only this fixed numeric status is used.
-	if cursorAgentKeychainProbe() == 36 {
-		return errCursorAgentKeychainLocked
-	}
-	return nil
+	return descriptor.acpPreflight()
 }
 
 // newAcpProviderCommand uses ordinary pipes to preserve NDJSON framing.
@@ -931,6 +924,7 @@ func newAcpBridge(
 	hash := sha256.Sum256([]byte(command))
 	bridge := &acpBridge{
 		id:                   id,
+		providerID:           providerID,
 		provider:             provider,
 		commandHash:          hex.EncodeToString(hash[:]),
 		cwd:                  expandedCwd,

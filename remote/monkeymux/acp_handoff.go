@@ -641,7 +641,7 @@ type handoffMcpTool struct {
 }
 
 const handoffMcpInstructions = "MonkeySSH can hand work to the other coding agents installed on this " +
-	"machine (for example Claude Code, Codex, Copilot, Antigravity or OpenCode). Use these tools when " +
+	"machine (for example Claude Code, Codex, Copilot CLI, Antigravity or OpenCode). Use these tools when " +
 	"the user asks for another agent or model by name, or wants a second opinion or an independent " +
 	"review from a different agent. For ordinary subtasks use your own subagent tools. Call " +
 	"list_agents before the first delegate_task. The user sees a handed-off agent working inside " +

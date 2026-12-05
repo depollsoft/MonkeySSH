@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,10 +34,15 @@ type piSessionTitleScan struct {
 }
 
 func (scan *piSessionTitleScan) title(path string) string {
-	scan.tail.readLimit(path, piSessionMetadataRecordLimitBytes, true, func() {
+	title, _ := scan.titleWithErr(path)
+	return title
+}
+
+func (scan *piSessionTitleScan) titleWithErr(path string) (string, error) {
+	err := scan.tail.readLimit(path, piSessionMetadataRecordLimitBytes, true, func() {
 		scan.sawHeader, scan.valid, scan.name, scan.firstPrompt = false, false, "", ""
 	}, scan.observe)
-	return scan.label()
+	return scan.label(), err
 }
 
 func (scan *piSessionTitleScan) observe(line []byte, truncated bool) {
@@ -90,6 +96,69 @@ func (scan *piSessionTitleScan) label() string {
 	return summarizePiSessionTitle(scan.firstPrompt)
 }
 
+// piSessionTitleReader implements agentSessionTitleReader for both terminal Pi
+// windows (given an explicit sessionPath) and native Pi ACP windows (finding
+// the session file from sessionID and cwd).
+type piSessionTitleReader struct {
+	scan        piSessionTitleScan
+	sessionID   string
+	cwd         string
+	resolved    string
+	pathChecked time.Time
+	lastTitle   string
+}
+
+func (reader *piSessionTitleReader) readTitle(_, sessionID, sessionPath, cwd string, now time.Time) string {
+	if sessionPath != "" {
+		path := ""
+		if filepath.IsAbs(sessionPath) && strings.HasSuffix(strings.ToLower(sessionPath), ".jsonl") {
+			path = filepath.Clean(sessionPath)
+		}
+		return reader.scan.title(path)
+	}
+	if reader.sessionID != sessionID || reader.cwd != cwd {
+		reader.sessionID = sessionID
+		reader.cwd = cwd
+		reader.resolved = ""
+		reader.pathChecked = time.Time{}
+		reader.lastTitle = ""
+	}
+	lookedUp := false
+	if reader.resolved == "" && (reader.pathChecked.IsZero() || now.Sub(reader.pathChecked) >= nativeAgentSessionLookupInterval) {
+		reader.pathChecked = now
+		reader.resolved = piSessionFileForSession(cwd, sessionID)
+		lookedUp = true
+	}
+	if reader.resolved == "" {
+		if lookedUp {
+			reader.lastTitle = ""
+		}
+		return reader.lastTitle
+	}
+	title, err := reader.scan.titleWithErr(reader.resolved)
+	if err == nil {
+		reader.lastTitle = title
+		return title
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		reader.resolved = ""
+		if !lookedUp {
+			reader.pathChecked = now
+			reader.resolved = piSessionFileForSession(cwd, sessionID)
+			if reader.resolved != "" {
+				if movedTitle, movedErr := reader.scan.titleWithErr(reader.resolved); movedErr == nil {
+					reader.lastTitle = movedTitle
+					return movedTitle
+				}
+			}
+		}
+		// Keep the last title until the next scheduled lookup confirms the
+		// session file did not merely disappear transiently during a move.
+		return reader.lastTitle
+	}
+	return title
+}
+
 // piUserMessageText joins the text parts of a Pi user message the way the
 // session picker does. Images and other parts are not part of the label.
 func piUserMessageText(content json.RawMessage) string {
@@ -121,6 +190,39 @@ func summarizePiSessionTitle(text string) string {
 	return string(collapsed[:piSessionTitleMaxRunes-3]) + "..."
 }
 
+func piSessionFileForSession(cwd, sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if !safePiSessionIDPattern.MatchString(sessionID) {
+		return ""
+	}
+	root := piSessionRootForWorkingDirectory(cwd)
+	if root == "" {
+		return ""
+	}
+	directories := []string{root}
+	if bucket := piEncodedSessionDirName(cwd); bucket != "" {
+		directories = append(directories, filepath.Join(root, bucket))
+	}
+	suffix := "_" + sessionID + ".jsonl"
+	match := ""
+	for _, directory := range directories {
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), suffix) {
+				continue
+			}
+			if match != "" {
+				return ""
+			}
+			match = filepath.Join(directory, entry.Name())
+		}
+	}
+	return match
+}
+
 // nativePiSessionPath finds the session file behind a native Pi window. Its
 // ACP bridge reports pi-acp's session id, which is Pi's own session id, and Pi
 // names that session's file `<timestamp>_<id>.jsonl`. By default the file sits
@@ -140,101 +242,5 @@ func nativePiSessionMetadata(bridgeID string) (path, title string) {
 		return "", ""
 	}
 	title = summarizePiSessionTitle(info.SessionTitle)
-	sessionID := strings.TrimSpace(info.SessionID)
-	if !safePiSessionIDPattern.MatchString(sessionID) {
-		return "", title
-	}
-	root := piSessionRootForWorkingDirectory(info.Cwd)
-	if root == "" {
-		return "", title
-	}
-	directories := []string{root}
-	if bucket := piEncodedSessionDirName(info.Cwd); bucket != "" {
-		directories = append(directories, filepath.Join(root, bucket))
-	}
-	suffix := "_" + sessionID + ".jsonl"
-	match := ""
-	for _, directory := range directories {
-		entries, err := os.ReadDir(directory)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), suffix) {
-				continue
-			}
-			if match != "" {
-				return "", title
-			}
-			match = filepath.Join(directory, entry.Name())
-		}
-	}
-	return match, title
-}
-
-// readAgentSessionTitle returns the label of a window's agent session.
-// MonkeyMux reads Pi's label from its session store in every window, and
-// Antigravity's for every conversation it has bound, because the client's
-// metadata probe cannot replace the exact conversation MonkeyMux reports. A
-// terminal window of another agent is titled
-// by its terminal title or the client's metadata probe, but a native window
-// has neither, so MonkeyMux reads the session store of the agents that keep a
-// title there.
-func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID string, now time.Time) string {
-	if bridgeID != "" {
-		// A native window is named after its provider's label, which the
-		// command-name detection may not recognize. The provider id is set
-		// when the window is created and never changes.
-		if providerTool := nativeAgentToolForProvider(w.nativeAcpProviderID); providerTool != "" {
-			tool = providerTool
-		} else if w.nativeAcpProviderID == anyAgentProviderID {
-			tool = anyAgentProviderID
-		}
-	}
-	if tool == "pi" {
-		return w.piSessionTitle(sessionPath, bridgeID, now)
-	}
-	if bridgeID == "" {
-		if tool == "antigravity" {
-			w.piTitleMu.Lock()
-			defer w.piTitleMu.Unlock()
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return ""
-			}
-			return w.antigravityTitle.title(home, sessionID)
-		}
-		return ""
-	}
-	return w.nativeAgentTitle.title(tool, bridgeID, now)
-}
-
-// piSessionTitle returns the label for a Pi window's session: the exact file a
-// terminal window's Pi reported, or the file behind a native window's bridge.
-// It serializes on the window's own lock because snapshots, terminal output,
-// and the quiet title refresh all read it.
-func (w *muxWindow) piSessionTitle(sessionPath string, bridgeID string, now time.Time) string {
-	w.piTitleMu.Lock()
-	defer w.piTitleMu.Unlock()
-	path := ""
-	bridgeTitle := ""
-	if bridgeID != "" {
-		// Pi writes a new session's file only after its first prompt, and a
-		// bridge can move to another session, so the lookup is retried.
-		if w.piNativeSessionBridgeID != bridgeID ||
-			now.Sub(w.piNativeSessionCheckedAt) >= nativeAgentSessionLookupInterval {
-			w.piNativeSessionBridgeID = bridgeID
-			w.piNativeSessionPath, w.piNativeSessionTitle = nativePiSessionMetadata(bridgeID)
-			w.piNativeSessionCheckedAt = now
-		}
-		path = w.piNativeSessionPath
-		bridgeTitle = w.piNativeSessionTitle
-	} else if filepath.IsAbs(sessionPath) &&
-		strings.HasSuffix(strings.ToLower(sessionPath), ".jsonl") {
-		path = filepath.Clean(sessionPath)
-	}
-	if bridgeTitle != "" {
-		return bridgeTitle
-	}
-	return w.piTitleScan.title(path)
+	return piSessionFileForSession(info.Cwd, info.SessionID), title
 }

@@ -1,5 +1,6 @@
 import 'acp_json.dart';
 import 'acp_updates.dart' show AcpAvailableCommand;
+import 'agent_catalog.dart';
 import 'agent_version.dart';
 
 /// Information identifying an ACP implementation.
@@ -840,19 +841,15 @@ final class AcpInitializeResult implements AcpExtensible {
   }
 
   /// Whether this adapter supports steering with host-owned idle fallback.
-  /// Older Codex and Claude adapters advertise steering too, but can start an
-  /// untracked turn when idle.
+  /// Minimum versions come from [kAgentAcpSteeringMinVersions] so older
+  /// adapters that can start an untracked turn when idle are excluded.
   bool get supportsSteering {
     final steering = meta['steering'] ?? agentCapabilities.meta['steering'];
     if (steering case {'supported': true} || true) {
       final fallback = AcpJson.objectField(extensions, 'agentInfo');
       final name =
           agentInfo?.name ?? AcpJson.string(fallback ?? const {}, 'name');
-      final minimum = switch (name) {
-        '@agentclientprotocol/codex-acp' => '2.4.0',
-        '@agentclientprotocol/claude-agent-acp' => '0.64.0',
-        _ => null,
-      };
+      final minimum = name == null ? null : kAgentAcpSteeringMinVersions[name];
       if (minimum == null) return true;
       final version = agentInfo?.version ?? fallback?['version'];
       return version is String &&
@@ -1745,13 +1742,16 @@ final class AcpSessionOptions implements AcpExtensible {
   /// Parses a `session/options` response.
   factory AcpSessionOptions.fromJson(AcpJsonMap json) {
     final modes = AcpJson.objectField(json, 'modes');
+    final meta = AcpJson.meta(json);
     return AcpSessionOptions(
-      modes: modes == null ? null : AcpSessionModeState.fromJson(modes),
+      modes: modes == null
+          ? _modeStateFromProviderMeta(meta)
+          : AcpSessionModeState.fromJson(modes),
       configOptions: AcpJson.objectList(
         json['configOptions'],
         AcpSessionConfigOption.fromJson,
       ),
-      meta: AcpJson.meta(json),
+      meta: meta,
       extensions: AcpJson.extensions(json, const ['modes', 'configOptions']),
     );
   }

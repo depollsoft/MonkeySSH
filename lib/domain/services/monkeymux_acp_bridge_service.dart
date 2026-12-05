@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -84,9 +83,9 @@ String buildMonkeyMuxAcpProviderCommand(
   Map<String, String> environment = const <String, String>{},
   String? workingDirectory,
 }) {
-  final builtinProvider = acpBuiltinProviders.firstWhereOrNull(
-    (provider) => provider.id == providerId,
-  );
+  final builtinProvider = providerId == null
+      ? null
+      : acpBuiltinProviderForId(providerId);
   final defaultEnvironment =
       builtinProvider?.defaultLaunchEnvironment ?? const <String, String>{};
   if (launchArgv.isEmpty ||
@@ -326,6 +325,18 @@ const _windowsTerminalProgramPreamble =
     r"$env:TERM_PROGRAM='MonkeySSH' };";
 
 const _acpExecutableProbeSeparator = '\u001f';
+const _acpExecutableProbeOverrideMarker = 'override';
+
+/// Result of parsing [buildMonkeyMuxAcpExecutableProbeCommand] or
+/// [buildMonkeyMuxAcpWindowsExecutableProbeScript] output.
+///
+/// [paths] maps each resolved executable name to its absolute path on the
+/// remote host. [overrides] contains the subset of keys in [paths] that were
+/// resolved from an explicit environment override outside `PATH`.
+typedef AcpExecutableProbeResult = ({
+  Map<String, String> paths,
+  Set<String> overrides,
+});
 
 /// Printed last by the executable probe. Output without it came from a probe
 /// that did not finish, so a name missing from it is not known to be absent.
@@ -352,16 +363,24 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
   final overrideChecks = overrides.entries.map((entry) {
     final variable = entry.value;
     return 'if [ "\$c" = ${entry.key} ] && [ -n "\${$variable:-}" ]; then '
-        'p=; if [ -f "\$$variable" ] && [ -x "\$$variable" ]; then '
-        'p=\$$variable; fi; fi; ';
+        r'p_path="$p"; p=; '
+        'if [ -f "\$$variable" ] && [ -x "\$$variable" ]; then '
+        'p="\$$variable"; '
+        r'if [ "$p" != "$p_path" ]; then '
+        'o=$_acpExecutableProbeOverrideMarker; '
+        'fi; fi; fi; ';
   }).join();
   final inner =
       'for c in ${names.join(' ')}; do '
-      r'p=$(command -v "$c" 2>/dev/null || true); '
+      r'p=$(command -v "$c" 2>/dev/null || true); o=; '
       '$overrideChecks'
-      r'case "$p" in /*) printf "%s'
+      r'case "$p" in /*) if [ -n "$o" ]; then printf "%s'
       '$_acpExecutableProbeSeparator'
-      r'%s\n" "$c" "$p";; esac; '
+      '%s'
+      '$_acpExecutableProbeSeparator'
+      r'%s\n" "$c" "$p" "$o"; else printf "%s'
+      '$_acpExecutableProbeSeparator'
+      r'%s\n" "$c" "$p"; fi;; esac; '
       'done; echo $acpExecutableProbeCompleteMarker';
   final quotedInner = shellEscapePosixArg(inner);
   return '$remoteProfileSourcingPrefix'
@@ -378,6 +397,9 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
   final overrides = _validatedExecutableOverrides(names, overrideVariables);
   final quotedNames = names.map(powerShellSingleQuote).join(',');
   final separator = powerShellSingleQuote(_acpExecutableProbeSeparator);
+  final overrideMarker = powerShellSingleQuote(
+    _acpExecutableProbeOverrideMarker,
+  );
   final lookup = [
     r'$__flCmd=Get-Command -Name $__flName -CommandType Application,ExternalScript -ErrorAction SilentlyContinue|Select-Object -First 1;',
     r'if($__flCmd -eq $null){continue};',
@@ -391,6 +413,7 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
       '![string]::IsNullOrEmpty(\$env:$variable)){',
       'if(!(Test-Path -LiteralPath \$env:$variable -PathType Leaf)){continue};',
       '\$__flPath=\$env:$variable;',
+      '\$__flSrc=$overrideMarker;',
       '}',
     ].join();
   }).toList();
@@ -398,34 +421,45 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
     powerShellProfilePathPreamble,
     '\$__flNames=@($quotedNames);',
     r'foreach($__flName in $__flNames){',
+    r"$__flSrc='';",
     if (overrideClauses.isEmpty)
       lookup
     else
       '${overrideClauses.join('else')}else{$lookup}',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){continue};',
     r"$__flPath=$__flPath -replace '\\','/';",
-    '[void]\$__flOut.Append(\$__flName).Append($separator).Append(\$__flPath).Append("`n");',
+    '[void]\$__flOut.Append(\$__flName).Append($separator).Append(\$__flPath);',
+    'if(\$__flSrc -ne \'\'){[void]\$__flOut.Append($separator).Append(\$__flSrc)};',
+    r'[void]$__flOut.Append("`n");',
     '};',
     "[void]\$__flOut.Append('$acpExecutableProbeCompleteMarker').Append(\"`n\");",
   ].join();
   return powerShellUtf8OutputScript(body);
 }
 
-/// Parses executable-probe output into allowlisted absolute paths.
+/// Parses executable-probe output into allowlisted absolute paths and the set
+/// of executables resolved from an explicit environment override.
 ///
 /// [dependencyNames] are presence checks, never adapter launch overrides. Their
 /// executable basenames may differ when the provider supports an explicit path.
-Map<String, String> parseMonkeyMuxAcpExecutableProbeOutput(
+AcpExecutableProbeResult parseMonkeyMuxAcpExecutableProbeResult(
   String output,
   Iterable<String> requested, {
   Set<String> dependencyNames = const {},
 }) {
   final allowed = _validatedExecutableProbeNames(requested).toSet();
   final resolved = <String, String>{};
+  final overrides = <String>{};
   for (final line in output.split(RegExp(r'[\r\n]+'))) {
     final fields = line.trim().split(_acpExecutableProbeSeparator);
-    if (fields.length != 2 || !allowed.contains(fields.first)) continue;
-    final path = fields.last.replaceAll(r'\', '/');
+    final isOverride =
+        fields.length == 3 && fields[2] == _acpExecutableProbeOverrideMarker;
+    if ((fields.length != 2 && !isOverride) ||
+        !allowed.contains(fields.first)) {
+      continue;
+    }
+    final rawPath = fields[1];
+    final path = rawPath.replaceAll(r'\', '/');
     if (!(path.startsWith('/') ||
         RegExp('^[A-Za-z]:/').hasMatch(path) ||
         path.startsWith('//'))) {
@@ -436,10 +470,32 @@ Map<String, String> parseMonkeyMuxAcpExecutableProbeOutput(
         !dependencyNames.contains(fields.first)) {
       continue;
     }
-    resolved[fields.first] = fields.last;
+    resolved[fields.first] = rawPath;
+    if (isOverride) {
+      overrides.add(fields.first);
+    } else {
+      overrides.remove(fields.first);
+    }
   }
-  return Map.unmodifiable(resolved);
+  return (
+    paths: Map.unmodifiable(resolved),
+    overrides: Set.unmodifiable(overrides),
+  );
 }
+
+/// Parses executable-probe output into allowlisted absolute paths.
+///
+/// [dependencyNames] are presence checks, never adapter launch overrides. Their
+/// executable basenames may differ when the provider supports an explicit path.
+Map<String, String> parseMonkeyMuxAcpExecutableProbeOutput(
+  String output,
+  Iterable<String> requested, {
+  Set<String> dependencyNames = const {},
+}) => parseMonkeyMuxAcpExecutableProbeResult(
+  output,
+  requested,
+  dependencyNames: dependencyNames,
+).paths;
 
 const _acpSupportMarker = '__monkeyssh_acp_support__=';
 
@@ -456,38 +512,43 @@ enum AcpSupportStatus {
 }
 
 /// Builds a remote command that runs [check] against the absolute
-/// [executable] with the same profile and `PATH` as a provider launch, and
-/// prints whether the installation can serve ACP.
+/// [executable] with the same profile and `PATH` as a provider launch.
 String buildAcpSupportCheckCommand(
   AcpSupportCheck check,
   String executable, {
   required bool isWindows,
 }) {
   _validateAcpSupportExecutable(executable);
-  if (isWindows) {
-    return buildWindowsPowerShellCommand(
-      powerShellUtf8OutputScript(
-        [
-          powerShellProfilePathPreamble,
-          '& ${_powerShellExecutable(executable)} ${check.arguments.map(powerShellSingleQuote).join(' ')} *> \$null;',
-          '[void]\$__flOut.Append(${powerShellSingleQuote(_acpSupportMarker)});',
-          r"if($LASTEXITCODE -eq 1){[void]$__flOut.Append('missing')}else{[void]$__flOut.Append('ready')};",
-        ].join(),
-      ),
-    );
-  }
-  return '$remoteProfileSourcingPrefix'
-      // A startup file can turn on errexit, which would end the shell at
-      // exit status 1 before the verdict is printed.
-      'set +e; '
-      '${shellEscapePosix(executable)} '
-      '${check.arguments.map(shellEscapePosix).join(' ')} '
-      '</dev/null >/dev/null 2>&1; '
-      r'if [ $? -eq 1 ]; then v=missing; else v=ready; fi; '
-      'printf "%s%s\\n" ${shellEscapePosix(_acpSupportMarker)} "\$v"';
+  return switch (check) {
+    AcpPythonExtraSupportCheck() =>
+      isWindows
+          ? buildWindowsPowerShellCommand(
+              powerShellUtf8OutputScript(
+                [
+                  powerShellProfilePathPreamble,
+                  '& ${_powerShellExecutable(executable)} ${check.arguments.map(powerShellSingleQuote).join(' ')} *> \$null;',
+                  '[void]\$__flOut.Append(${powerShellSingleQuote(_acpSupportMarker)});',
+                  r"if($LASTEXITCODE -eq 1){[void]$__flOut.Append('missing')}else{[void]$__flOut.Append('ready')};",
+                ].join(),
+              ),
+            )
+          : '$remoteProfileSourcingPrefix'
+                // A startup file can turn on errexit, which would end the shell
+                // at exit status 1 before the verdict is printed.
+                'set +e; '
+                '${shellEscapePosix(executable)} '
+                '${check.arguments.map(shellEscapePosix).join(' ')} '
+                '</dev/null >/dev/null 2>&1; '
+                r'if [ $? -eq 1 ]; then v=missing; else v=ready; fi; '
+                'printf "%s%s\\n" ${shellEscapePosix(_acpSupportMarker)} "\$v"',
+    AcpHelpOutputSupportCheck() => buildMonkeyMuxAcpProviderCommand([
+      executable,
+      ...check.arguments,
+    ], isWindows: isWindows),
+  };
 }
 
-/// Parses [buildAcpSupportCheckCommand] output.
+/// Parses [buildAcpSupportCheckCommand] output for exit-code verdict checks.
 AcpSupportStatus parseAcpSupportCheckOutput(String output) {
   for (final line in output.split(RegExp(r'[\r\n]+'))) {
     switch (line.trim()) {
@@ -499,6 +560,22 @@ AcpSupportStatus parseAcpSupportCheckOutput(String output) {
   }
   return AcpSupportStatus.unknown;
 }
+
+/// Evaluates the remote command result of [check] into an [AcpSupportStatus].
+AcpSupportStatus parseAcpSupportCheckResult(
+  AcpSupportCheck check, {
+  required String stdout,
+  required String output,
+  required int? exitCode,
+}) => switch (check) {
+  AcpPythonExtraSupportCheck() => parseAcpSupportCheckOutput(stdout),
+  AcpHelpOutputSupportCheck(:final requiredOutputPattern) =>
+    exitCode != 0
+        ? AcpSupportStatus.unknown
+        : requiredOutputPattern.hasMatch(output)
+        ? AcpSupportStatus.supported
+        : AcpSupportStatus.missing,
+};
 
 // Installs the requirements an extra declares into the running environment,
 // leaving the distribution itself alone so an editable checkout stays one.
@@ -548,6 +625,13 @@ String buildAcpSupportRepairCommand(
   String executable, {
   required bool isWindows,
 }) {
+  if (check is! AcpPythonExtraSupportCheck) {
+    throw ArgumentError.value(
+      check,
+      'check',
+      'Only Python-extra support checks have an in-place repair command.',
+    );
+  }
   _validateAcpSupportExecutable(executable);
   final extraArguments = [
     check.distribution,
@@ -677,7 +761,7 @@ final class MonkeyMuxAcpBridgeService {
     // Custom agents carry an arbitrary label and argv, which Windows cannot
     // always pass exactly. Built-in labels and argv are fixed and safe.
     if (installation.isWindows &&
-        !providerId.startsWith(acpBuiltinProviderIdPrefix) &&
+        isAcpCustomProviderId(providerId) &&
         acpWindowsCustomLaunchProblem(
               label: providerLabel,
               argv: launchArgv,
@@ -789,7 +873,7 @@ final class MonkeyMuxAcpBridgeService {
       if (error.message == monkeyMuxCursorKeychainLockedMessage) {
         throw const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.keychainLocked,
-          'Cursor Agent needs the Mac login keychain unlocked.',
+          'The agent needs the Mac login keychain unlocked.',
         );
       }
       rethrow;

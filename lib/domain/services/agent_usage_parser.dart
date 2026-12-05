@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../models/agent_catalog.dart';
 import '../models/agent_usage.dart';
 
 /// Parses only the small, normalized records emitted by the remote quota probe.
@@ -15,19 +16,7 @@ Map<String, AgentUsage> parseAgentUsageOutput(
       final data = jsonDecode(line.substring(marker.length));
       if (data is! Map<String, dynamic>) continue;
       final id = data['id'];
-      if (!const {
-        'claude',
-        'codex',
-        'copilot',
-        'opencode',
-        'antigravity',
-        'cursor',
-        'pi',
-        'hermes',
-        'openclaw',
-        'grok',
-        'muse',
-      }.contains(id)) {
+      if (!agentSupportedUsageIds.contains(id)) {
         continue;
       }
       final status =

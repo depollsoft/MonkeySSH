@@ -567,6 +567,24 @@ void registerAcpToolPresentationMapperTests() {
       );
       expect(metaNested.reason, 'Add null check before parsing header');
 
+      final metaGenericProvider = _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'reason-meta-generic',
+          order: 0,
+          title: 'Run shell',
+          toolKind: AcpToolKind.execute,
+          status: AcpToolStatus.completed,
+          meta: const {
+            'customAgent': {
+              'toolName': 'Bash',
+              'description': 'Verify formatting across workspace',
+            },
+          },
+          rawInput: const {'command': 'dart format --output=none .'},
+        ),
+      );
+      expect(metaGenericProvider.reason, 'Verify formatting across workspace');
+
       // 4. rawInput across Codex justification, Copilot/MCP toolSummary,
       // purpose, rationale, intent, summary, and Claude description.
       final codex = _mapOne(

@@ -214,11 +214,7 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 			Update struct {
 				MessageID string          `json:"messageId"`
 				Content   json.RawMessage `json:"content"`
-				Meta      struct {
-					ClaudeCode struct {
-						ParentToolUseID json.RawMessage `json:"parentToolUseId"`
-					} `json:"claudeCode"`
-				} `json:"_meta"`
+				Meta      map[string]any  `json:"_meta"`
 			} `json:"update"`
 		} `json:"params"`
 	}
@@ -226,7 +222,7 @@ func (b *acpBridge) consumePromptEchoLocked(sessionID string, data json.RawMessa
 		return false
 	}
 	update := notification.Params.Update
-	if len(update.Meta.ClaudeCode.ParentToolUseID) > 0 && string(update.Meta.ClaudeCode.ParentToolUseID) != "null" {
+	if acpMetaIsSubagent(update.Meta) {
 		// A subagent's prompt, not the user's.
 		return false
 	}
@@ -331,11 +327,7 @@ func parseAcpUserMessageUpdate(data json.RawMessage) (acpUserMessageUpdate, bool
 			Update struct {
 				MessageID json.RawMessage `json:"messageId"`
 				Content   json.RawMessage `json:"content"`
-				Meta      struct {
-					ClaudeCode struct {
-						ParentToolUseID json.RawMessage `json:"parentToolUseId"`
-					} `json:"claudeCode"`
-				} `json:"_meta"`
+				Meta      map[string]any  `json:"_meta"`
 			} `json:"update"`
 		} `json:"params"`
 	}
@@ -344,9 +336,8 @@ func parseAcpUserMessageUpdate(data json.RawMessage) (acpUserMessageUpdate, bool
 	}
 	update := notification.Params.Update
 	msg := acpUserMessageUpdate{
-		messageID: acpNormalizeMessageID(update.MessageID),
-		isSubagent: len(update.Meta.ClaudeCode.ParentToolUseID) > 0 &&
-			strings.TrimSpace(string(update.Meta.ClaudeCode.ParentToolUseID)) != "null",
+		messageID:  acpNormalizeMessageID(update.MessageID),
+		isSubagent: acpMetaIsSubagent(update.Meta),
 	}
 	trimmedContent := strings.TrimSpace(string(update.Content))
 	if trimmedContent != "" {

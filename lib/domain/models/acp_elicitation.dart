@@ -1039,15 +1039,7 @@ List<AcpElicitationOption> _titledOptions(List<Object?> raw) {
   return options;
 }
 
-/// The `_meta` key under which Claude Code's adapter forwards an option's
-/// preview.
-const _claudeOptionMetaKey = '_claude/askUserQuestionOption';
-
-String? _optionPreview(AcpJsonMap json) {
-  final meta = AcpJson.object(
-    AcpJson.object(json['_meta'])?[_claudeOptionMetaKey],
-  );
-  final preview = meta?['preview'];
+String? _validOptionPreview(Object? preview) {
   // A preview is optional decoration; one too large to show is left out
   // rather than refusing the whole question.
   if (preview is! String ||
@@ -1056,6 +1048,23 @@ String? _optionPreview(AcpJsonMap json) {
     return null;
   }
   return preview;
+}
+
+/// Optional option preview, read from top-level `preview`, `_meta.preview`, or
+/// any nested `_meta` namespace object (for example Claude Code's
+/// `_meta["_claude/askUserQuestionOption"].preview`).
+String? _optionPreview(AcpJsonMap json) {
+  final direct = _validOptionPreview(json['preview']);
+  if (direct != null) return direct;
+  final meta = AcpJson.object(json['_meta']);
+  if (meta == null) return null;
+  final metaDirect = _validOptionPreview(meta['preview']);
+  if (metaDirect != null) return metaDirect;
+  for (final value in meta.values) {
+    final nested = _validOptionPreview(AcpJson.object(value)?['preview']);
+    if (nested != null) return nested;
+  }
+  return null;
 }
 
 /// The property a free-text field supplements, from a `_meta` namespace that

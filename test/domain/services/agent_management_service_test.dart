@@ -1501,6 +1501,15 @@ void main() {
       antigravityAcp.executableNames,
       AgentLaunchTool.antigravity.candidateCommandNames,
     );
+    final cursorCli = agentCliRuntimeDefinitions.firstWhere(
+      (definition) => definition.id == 'cli:cursor',
+    );
+    final cursorAcp = agentAcpRuntimeDefinitions.firstWhere(
+      (definition) => definition.id == 'acp:cursor',
+    );
+    expect(cursorAcp.sharesCliInstallation, isTrue);
+    expect(cursorCli.executableNames, ['cursor-agent', 'agent']);
+    expect(cursorAcp.executableNames, ['cursor-agent', 'agent']);
     expect(
       agentCliRuntimeDefinitions.map((definition) => definition.label),
       containsAll(<String>[
@@ -2347,6 +2356,39 @@ EOF
       expect(snapshots['cli:cursor']?.versionOutput, '2026.09.02-c22c1a3');
       expect(sentinel.existsSync(), isFalse);
     }
+  });
+
+  test('detects Cursor Agent when only the agent alternate executable is installed', () async {
+    final cursorCli = agentCliRuntimeDefinitions.singleWhere(
+      (d) => d.id == 'cli:cursor',
+    );
+    final windowsScript = decodeEncodedPowerShell(
+      buildAgentBatchProbeCommand([cursorCli], windows: true),
+    );
+    expect(windowsScript, contains("''cursor-agent'',''agent''"));
+
+    if (Platform.isWindows) return;
+
+    final root = await Directory.systemTemp.createTemp('cursor-agent-only-');
+    addTearDown(() => root.delete(recursive: true));
+    final bin = Directory('${root.path}/bin')..createSync();
+    final agentBin = File('${bin.path}/agent')
+      ..writeAsStringSync('#!/bin/sh\necho "2026.09.10-abcdef0"\n');
+    await Process.run('chmod', ['+x', agentBin.path]);
+    final probe = File('${root.path}/probe.sh')
+      ..writeAsStringSync(
+        buildAgentBatchProbeCommand([cursorCli], windows: false),
+      );
+    final result = await Process.run(
+      'bash',
+      [probe.path],
+      environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+      includeParentEnvironment: false,
+    );
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
+    expect(snapshots['cli:cursor']?.executablePath, '${bin.path}/agent');
+    expect(snapshots['cli:cursor']?.versionOutput, '2026.09.10-abcdef0');
   });
 
   group('buildAgentInstallCommand', () {
@@ -4582,6 +4624,179 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(claude.installedVersion, '2.1.1');
       verify(() => monkeyMux.runClientCommand(session, 'main', any()))
           .called(greaterThanOrEqualTo(1));
+    });
+
+    test('generalizes repair message, self-managed install methods, retired '
+        'npm registry messaging, and official installer PATH binary check', () async {
+      // 1. Official installer PATH check uses definition.executableNames.first.
+      const customInstallerDef = AgentRuntimeDefinition(
+        id: 'cli:custom',
+        label: 'Custom Agent',
+        kind: AgentRuntimeKind.cli,
+        executableNames: ['mycustomcli'],
+        posixInstallerUrl: 'https://example.test/install.sh',
+        installerPicksBinFromPath: true,
+      );
+      final installerCmd = buildAgentInstallCommand(
+        customInstallerDef,
+        windows: false,
+        update: false,
+      )!;
+      expect(installerCmd, contains(r'[ ! -e "$d/mycustomcli" ]'));
+      expect(installerCmd, contains(r'[ ! -L "$d/mycustomcli" ]'));
+      expect(installerCmd, isNot(contains(r'$d/pi')));
+
+      // 2. selfManagedInstallMethods declaratively overrides Homebrew/registry.
+      const selfManagedDef = AgentRuntimeDefinition(
+        id: 'cli:selfmanaged',
+        label: 'Self Managed',
+        kind: AgentRuntimeKind.cli,
+        executableNames: ['selfmanaged'],
+        selfUpdateArguments: ['update'],
+        selfManagedInstallMethods: {'source-checkout'},
+      );
+      final smClient = MockSshClient();
+      final smSession = _remoteSession(smClient);
+      when(() => smClient.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      when(() => smClient.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final script = invocation.positionalArguments.first as String;
+            if (script.contains('__monkeyssh_agent_path__')) {
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:selfmanaged\n'
+                '__monkeyssh_agent_path__=/home/dev/.local/bin/selfmanaged\n'
+                '__monkeyssh_agent_version__=Self Managed v1.0.0 '
+                'Install method: source-checkout\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            return _execOutput(
+              '__monkeyssh_agent_runtime__=cli:selfmanaged\n'
+              '__monkeyssh_agent_source__=Homebrew\n'
+              '__monkeyssh_agent_runtime_end__\n',
+            );
+          });
+      final smRuntime = await _unlockedManagementService(_MockDiscovery())
+          .inspect(smSession, selfManagedDef);
+      expect(smRuntime.detectionSource, 'PATH');
+      expect(smRuntime.managedByPackageManager, isTrue);
+
+      // 3. Retired npm registry message uses npm wording and uninstall command.
+      const retiredNpmDef = AgentRuntimeDefinition(
+        id: 'cli:retirednpm',
+        label: 'Retired NPM Agent',
+        kind: AgentRuntimeKind.cli,
+        executableNames: ['retirednpm'],
+        registry: AgentPackageRegistry.npm,
+        packageName: '@example/retired-agent',
+        retiredRegistry: (lastVersion: '1.2.3', installMethod: 'npm'),
+      );
+      final npmClient = MockSshClient();
+      final npmSession = _remoteSession(npmClient);
+      when(() => npmClient.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      when(() => npmClient.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final script = invocation.positionalArguments.first as String;
+            if (script.contains('__monkeyssh_agent_path__')) {
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:retirednpm\n'
+                '__monkeyssh_agent_path__=/usr/local/bin/retirednpm\n'
+                '__monkeyssh_agent_version__=1.2.3\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            return _execOutput(
+              '__monkeyssh_agent_runtime__=cli:retirednpm\n'
+              '__monkeyssh_agent_source__=npm global\n'
+              '__monkeyssh_agent_latest__=2.0.0\n'
+              '__monkeyssh_agent_runtime_end__\n',
+            );
+          });
+      final retiredRuntime = await _unlockedManagementService(_MockDiscovery())
+          .inspect(npmSession, retiredNpmDef);
+      expect(retiredRuntime.managedByPackageManager, isFalse);
+      expect(
+        retiredRuntime.message,
+        contains('Retired NPM Agent stopped publishing to npm at 1.2.3'),
+      );
+      expect(
+        retiredRuntime.message,
+        contains('`npm uninstall -g @example/retired-agent`'),
+      );
+
+      // 4. Auto-repair message uses definition.label instead of OpenCode.
+      const repairDef = AgentRuntimeDefinition(
+        id: 'cli:repairable',
+        label: 'Repairable Agent',
+        kind: AgentRuntimeKind.cli,
+        executableNames: ['repairable'],
+        registry: AgentPackageRegistry.npm,
+        packageName: 'repairable-cli',
+        repairScript: 'postinstall.js',
+      );
+      final repairClient = MockSshClient();
+      final repairDiscovery = _MockDiscovery();
+      final repairSession = _remoteSession(repairClient);
+      final repairMgmt = _unlockedManagementService(repairDiscovery);
+      const current = AgentRuntimeInfo(
+        definition: repairDef,
+        status: AgentRuntimeStatus.updateAvailable,
+        installedVersion: '1.0.0',
+        latestVersion: '1.1.0',
+        executablePath: '/usr/local/bin/repairable',
+        detectionSource: 'npm global',
+        managedByPackageManager: true,
+      );
+      final updateCmd = buildAgentInstallCommand(
+        repairDef,
+        windows: false,
+        update: true,
+        detectionSource: current.detectionSource,
+        executablePath: current.executablePath,
+        installedVersion: current.installedVersion,
+      )!;
+      final repairCmd = buildAgentInstallCommand(
+        repairDef,
+        windows: false,
+        update: false,
+        repair: true,
+        executablePath: current.executablePath,
+      )!;
+      final probeCmd = buildAgentBatchProbeCommand([repairDef], windows: false);
+      var repaired = false;
+      when(() => repairClient.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      when(
+        () => repairClient.execute(any(), pty: any(named: 'pty')),
+      ).thenAnswer((invocation) async {
+        final command = invocation.positionalArguments.first as String;
+        if (command == updateCmd) return _execOutput('updated Repairable\n');
+        if (command == repairCmd) {
+          repaired = true;
+          return _execOutput('repair ok\n');
+        }
+        if (command == probeCmd) {
+          return _execOutput(
+            '__monkeyssh_agent_runtime__=cli:repairable\n'
+            '__monkeyssh_agent_path__=/usr/local/bin/repairable\n'
+            '${repaired ? '__monkeyssh_agent_version__=1.1.0\n' : '__monkeyssh_agent_repair__\n'}'
+            '__monkeyssh_agent_runtime_end__\n',
+          );
+        }
+        return _execOutput('');
+      });
+      when(() => repairDiscovery.invalidateSession(repairSession))
+          .thenReturn(null);
+      final repairResult = await repairMgmt.installOrUpdate(
+        repairSession,
+        repairDef,
+        update: true,
+        current: current,
+      );
+      expect(repairResult.succeeded, isTrue);
+      expect(
+        repairResult.output,
+        contains('Repairing Repairable Agent automatically.'),
+      );
     });
   });
 }

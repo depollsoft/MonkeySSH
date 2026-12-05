@@ -1,64 +1,34 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/foundation.dart';
-
 import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_permission_policy.dart';
 import '../../domain/models/acp_protocol.dart';
-import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
-import '../../domain/services/pi_model_scope_metadata_service.dart';
+import '../models/acp_provider_chat_adapter.dart';
+
+export '../models/acp_provider_chat_adapter.dart'
+    show
+        AcpProviderChatState,
+        AcpProviderPromptSender,
+        AcpQuickChoice,
+        AcpQuickSelectorData,
+        copilotFusionModelId,
+        copilotFusionTierCommand;
 
 List<AcpQuickSelectorData> buildAcpQuickSelectors(
   AcpSessionState session, {
   required String providerId,
-  required List<String>? piEnabledModelPatterns,
   required Future<void> Function(String configId, Object value) setConfigOption,
   required Future<void> Function(String value) setModel,
   required Future<void> Function(String value) setMode,
   Future<void> Function(AcpPermissionPolicy policy)? setPermissionPolicy,
   Future<void> Function({required bool enabled})? setAutoApprovePermissions,
-  String? copilotFusionTier,
-  Future<void> Function(String tier)? setCopilotFusionTier,
+  AcpProviderChatState? providerChatState,
+  AcpProviderPromptSender? sendPrompt,
   List<AcpHandoffAgent> switchAgents = const <AcpHandoffAgent>[],
   Future<void> Function(AcpHandoffAgent agent)? switchAgent,
 }) {
-  ({List<AcpQuickChoice> visible, List<AcpQuickChoice> hidden})
-  partitionPiModelChoices(
-    List<AcpQuickChoice> allChoices,
-    String currentValue,
-  ) {
-    final patterns = piEnabledModelPatterns;
-    if (providerId != AcpBuiltinProviderIds.pi ||
-        patterns == null ||
-        patterns.isEmpty) {
-      return (visible: allChoices, hidden: const <AcpQuickChoice>[]);
-    }
-    final byValue = <String, AcpQuickChoice>{
-      for (final choice in allChoices) choice.value: choice,
-    };
-    final scopedIds = resolvePiScopedModelIds(
-      patterns: patterns,
-      availableModelIds: byValue.keys.toList(growable: false),
-      modelNames: <String, String>{
-        for (final choice in allChoices) choice.value: choice.label,
-      },
-    );
-    final visible = <AcpQuickChoice>[for (final id in scopedIds) ?byValue[id]];
-    final current = byValue[currentValue];
-    if (current != null &&
-        !visible.any((choice) => choice.value == currentValue)) {
-      visible.insert(0, current);
-    }
-    final visibleValues = visible.map((choice) => choice.value).toSet();
-    final hidden = allChoices
-        .where((choice) => !visibleValues.contains(choice.value))
-        .toList(growable: false);
-    return (
-      visible: List<AcpQuickChoice>.unmodifiable(visible),
-      hidden: List<AcpQuickChoice>.unmodifiable(hidden),
-    );
-  }
+  final adapter = acpProviderChatAdapterFor(providerId);
 
   final generic = session.configOptions.whereType<AcpSelectConfigOption>();
   AcpSelectConfigOption? firstMatching(
@@ -83,41 +53,34 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   final selectors = <AcpQuickSelectorData>[];
   final displayedOptionIds = <String>{};
 
-  // Copilot CLI offers Copilot Fusion over ACP as a model named "Auto".
-  final copilotFusionOffered =
-      providerId == AcpBuiltinProviderIds.copilotCli &&
-      modelOption != null &&
-      _quickConfigChoices(modelOption)
-          .any((choice) => choice.value == copilotFusionModelId);
+  var rawModelChoices = const <AcpQuickChoice>[];
+  String? currentModelId;
 
   void addGeneric(
     String label,
     AcpSelectConfigOption? option, {
-    bool scopePiModels = false,
+    bool isModelOption = false,
   }) {
     if (option == null) {
       return;
     }
-    final allChoices = [
-      for (final choice in _quickConfigChoices(option))
-        if (copilotFusionOffered &&
-            identical(option, modelOption) &&
-            choice.value == copilotFusionModelId)
-          const AcpQuickChoice(
-            value: copilotFusionModelId,
-            label: 'Copilot Fusion',
-            description: 'Copilot picks the models and workflow for each task.',
-          )
-        else
-          choice,
-    ];
+    final allChoices = _quickConfigChoices(option);
     if (allChoices.isEmpty) {
       return;
     }
     displayedOptionIds.add(option.id);
-    final partition = scopePiModels
-        ? partitionPiModelChoices(allChoices, option.currentValue)
+    final partition = isModelOption && adapter != null
+        ? adapter.transformModelChoices(
+            session,
+            choices: allChoices,
+            currentValue: option.currentValue,
+            state: providerChatState,
+          )
         : (visible: allChoices, hidden: const <AcpQuickChoice>[]);
+    if (isModelOption) {
+      rawModelChoices = allChoices;
+      currentModelId = option.currentValue;
+    }
     selectors.add(
       AcpQuickSelectorData(
         label: label,
@@ -129,7 +92,7 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     );
   }
 
-  addGeneric('Model', modelOption, scopePiModels: true);
+  addGeneric('Model', modelOption, isModelOption: true);
   if (modelOption == null) {
     final state = session.modelState;
     if (state != null && state.availableModels.isNotEmpty) {
@@ -141,10 +104,16 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
             description: model.description,
           ),
       ];
-      final partition = partitionPiModelChoices(
-        allChoices,
-        state.currentModelId,
-      );
+      rawModelChoices = allChoices;
+      currentModelId = state.currentModelId;
+      final partition = adapter != null
+          ? adapter.transformModelChoices(
+              session,
+              choices: allChoices,
+              currentValue: state.currentModelId,
+              state: providerChatState,
+            )
+          : (visible: allChoices, hidden: const <AcpQuickChoice>[]);
       selectors.add(
         AcpQuickSelectorData(
           label: 'Model',
@@ -157,37 +126,14 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     }
   }
 
-  // ACP carries no option for the Fusion tier, so it is set with Copilot's
-  // own /model command, and only a tier chosen here is known.
-  if (copilotFusionOffered &&
-      setCopilotFusionTier != null &&
-      modelOption.currentValue == copilotFusionModelId &&
-      session.availableCommands.any((command) => command.name == 'model')) {
-    selectors.add(
-      AcpQuickSelectorData(
-        label: 'Fusion tier',
-        currentValue: copilotFusionTier ?? '',
-        // The command is a prompt, and one sent during a turn waits for it.
-        // A model picked meanwhile would then lose to the older tier choice.
-        enabled: session.promptStatus == AcpPromptStatus.idle,
-        choices: const [
-          AcpQuickChoice(
-            value: 'standard',
-            label: 'Standard',
-            description: 'Versatile models for everyday coding.',
-          ),
-          AcpQuickChoice(
-            value: 'high',
-            label: 'High',
-            description: 'Capable models for harder tasks.',
-          ),
-          AcpQuickChoice(
-            value: 'max',
-            label: 'Max',
-            description: 'The most capable models for the hardest tasks.',
-          ),
-        ],
-        onSelected: setCopilotFusionTier,
+  if (adapter != null) {
+    selectors.addAll(
+      adapter.extraSelectorsAfterModel(
+        session,
+        rawModelChoices: rawModelChoices,
+        currentModelId: currentModelId,
+        state: providerChatState,
+        sendPrompt: sendPrompt,
       ),
     );
   }
@@ -335,12 +281,6 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   ];
 }
 
-/// The model id Copilot CLI gives Copilot Fusion.
-const copilotFusionModelId = 'auto';
-
-/// The Copilot CLI command that sets the Copilot Fusion [tier].
-String copilotFusionTierCommand(String tier) => '/model fusion $tier';
-
 bool _quickConfigOptionIsPermissionMode(AcpSessionConfigOption option) {
   final category = (option.category ?? '').toLowerCase();
   final identity = '${option.id} ${option.name}'.toLowerCase();
@@ -429,71 +369,3 @@ List<AcpQuickChoice> _quickConfigChoices(AcpSelectConfigOption option) => [
         name: value.name.isEmpty ? value.value : value.name,
       ),
 ];
-
-@immutable
-class AcpQuickChoice {
-  const AcpQuickChoice({
-    required this.value,
-    required this.label,
-    this.description,
-    this.group,
-    this.name,
-  });
-
-  final String value;
-  final String label;
-  final String? description;
-
-  /// Name of the group the agent lists this choice under, if it has one.
-  final String? group;
-
-  /// The choice's name within [group]; [label] names both.
-  final String? name;
-}
-
-@immutable
-class AcpQuickSelectorData {
-  const AcpQuickSelectorData({
-    required this.label,
-    required this.currentValue,
-    required this.choices,
-    required this.onSelected,
-    this.hiddenChoices = const <AcpQuickChoice>[],
-    this.enabled = true,
-    this.actions = const <AcpQuickChoice>[],
-    this.actionsLabel,
-    this.onAction,
-  });
-
-  /// This selector, also offering [actions] under [label].
-  AcpQuickSelectorData withActions(
-    List<AcpQuickChoice> actions, {
-    required String label,
-    required Future<void> Function(String value) onAction,
-  }) => AcpQuickSelectorData(
-    label: this.label,
-    currentValue: currentValue,
-    choices: choices,
-    hiddenChoices: hiddenChoices,
-    onSelected: onSelected,
-    enabled: enabled,
-    actions: actions,
-    actionsLabel: label,
-    onAction: onAction,
-  );
-
-  final String label;
-  final String currentValue;
-  final List<AcpQuickChoice> choices;
-  final List<AcpQuickChoice> hiddenChoices;
-  final Future<void> Function(String value) onSelected;
-
-  /// What the menu offers besides a value of its own, listed below the
-  /// choices under [actionsLabel]: the other agents a chat can go on with.
-  final List<AcpQuickChoice> actions;
-  final String? actionsLabel;
-  final Future<void> Function(String value)? onAction;
-
-  /// Whether a choice can be made now.
-  final bool enabled;
-}

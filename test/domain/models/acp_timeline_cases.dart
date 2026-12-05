@@ -717,6 +717,51 @@ void registerDomainModelsAcpTimelineTests() {
         },
       );
 
+      test(
+        'preserves generic provider subagent, parent, and tool metadata',
+        () {
+          final timeline = _run(AcpTimelineBuilder(), [
+            const AcpToolCallUpdate(
+              toolCallId: 'sub-launch',
+              isInitial: true,
+              title: 'Delegate',
+              meta: <String, Object?>{
+                'customAgent': <String, Object?>{
+                  'subagent': true,
+                  'toolName': 'DelegateTask',
+                  'description': 'Run review worker',
+                  'toolResponse': <String, Object?>{
+                    'backgroundTaskId': 'bg-42',
+                    'status': 'async_launched',
+                  },
+                },
+              },
+            ),
+            const AcpContentChunkUpdate(
+              kind: 'agent_message_chunk',
+              messageId: 'custom-child-msg',
+              content: AcpTextContent('worker reply'),
+              meta: <String, Object?>{
+                'customAgent': <String, Object?>{
+                  'parentToolCallId': 'sub-launch',
+                },
+              },
+            ),
+          ]);
+
+          final launch = timeline.entries[0] as AcpToolCallEntry;
+          final message = timeline.entries[1] as AcpMessageEntry;
+          expect(launch.isSubagent, isTrue);
+          expect(launch.meta['customAgent'], isA<Map<String, Object?>>());
+          final providerMeta =
+              launch.meta['customAgent']! as Map<String, Object?>;
+          expect(providerMeta['toolName'], 'DelegateTask');
+          expect(providerMeta['description'], 'Run review worker');
+          expect(providerMeta['toolResponse'], isA<Map<String, Object?>>());
+          expect(message.parentToolCallId, 'sub-launch');
+        },
+      );
+
       test('ignores empty tool-call ids', () {
         final timeline = _run(AcpTimelineBuilder(), [
           const AcpToolCallUpdate(toolCallId: '', isInitial: true),

@@ -89,6 +89,9 @@ enum AcpSessionErrorKind {
   /// The provider requires authentication that has not been completed.
   authenticationRequired,
 
+  /// The provider cannot read credentials because the host keychain is locked.
+  keychainLocked,
+
   /// A requested ACP capability is not advertised by the agent.
   unsupportedCapability,
 
@@ -123,7 +126,12 @@ enum AcpSessionErrorKind {
   cancelled,
 
   /// An otherwise uncategorized failure.
-  unknown,
+  unknown;
+
+  /// Whether this error blocks session setup or prompts until the user signs
+  /// in or unlocks credentials on the host.
+  bool get requiresAuthentication =>
+      this == authenticationRequired || this == keychainLocked;
 }
 
 /// A safe, content-free error surfaced for an ACP session.

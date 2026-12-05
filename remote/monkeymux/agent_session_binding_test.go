@@ -95,9 +95,10 @@ func bindingTestWindow(tool, cwd, id string, started time.Time) *muxWindow {
 
 func pollBindingTest(s *muxServer, w *muxWindow, at time.Time, args string, paths ...string) {
 	candidates := agentSessionCandidatesForDirectory(w.agentTool, w.cwd, readAgentSessionCandidates(w.agentTool))
+	openEvidence := decodeOpenPathEvidence(w.agentTool, paths)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.bindAgentSessionCandidatesLocked(w, w.agentSessionWatch, candidates, args, paths, at)
+	s.bindAgentSessionCandidatesLocked(w, w.agentSessionWatch, candidates, args, openEvidence, at)
 }
 
 func TestAgentSessionBindingSequentialWindowsAndResume(t *testing.T) {

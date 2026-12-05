@@ -11,8 +11,8 @@ import 'dart:math' as math;
 
 import '../../domain/models/acp_background_work.dart'
     show AcpBackgroundCommandFacts;
-import '../../domain/models/acp_json.dart';
 import '../../domain/models/acp_timeline.dart' as d;
+import '../../domain/models/acp_tool_meta.dart';
 import '../../domain/models/acp_tool_subject.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_timeline.dart';
@@ -49,16 +49,6 @@ const _metaReasonKeys = <String>[
   'rationale',
   'intent',
   'summary',
-];
-
-const _metaProviderNamespaces = <String>[
-  'claudeCode',
-  'codex',
-  'copilot',
-  'opencode',
-  'openCode',
-  'agent',
-  'tool',
 ];
 
 const _inputReasonKeys = <String>[
@@ -190,14 +180,11 @@ final _grepMatchPattern = RegExp(r'^([^\s:][^:]*):(\d+)(?::\d+)?:(.*)$');
 final _grepPathLinePattern = RegExp(r'^([^\s:][^:]*):(\d+)$');
 
 /// Resolves the machine-readable tool name for [entry], falling back to
-/// `_meta.claudeCode.toolName`.
+/// top-level or provider-namespaced `_meta` tool names.
 String? resolveAcpToolName(d.AcpToolCallEntry entry) {
   final explicit = entry.name?.trim();
   if (explicit != null && explicit.isNotEmpty) return explicit;
-  final claude = AcpJson.objectField(entry.meta, 'claudeCode');
-  final claudeName = claude == null ? null : AcpJson.string(claude, 'toolName');
-  final trimmed = claudeName?.trim();
-  return trimmed == null || trimmed.isEmpty ? null : trimmed;
+  return acpMetaToolName(entry.meta);
 }
 
 /// Decodes [value] when it is a bounded JSON object or array string, returning
@@ -291,8 +278,7 @@ String? _subjectFromInput(
 /// Priority order:
 /// 1. Top-level `tool_call` / `tool_call_update` reason field (`reason`,
 ///    `explanation`, `justification`, `description`).
-/// 2. `_meta` top-level and provider-namespaced (`claudeCode`, `codex`,
-///    `copilot`, `opencode`, `agent`, `tool`) reason fields.
+/// 2. `_meta` top-level and provider-namespaced reason fields.
 /// 3. `rawInput` reason fields (`reason`, `justification`, `explanation`,
 ///    `toolSummary`/`tool_summary`, `description`, `purpose`, `rationale`,
 ///    `intent`, `summary`), avoiding long/code-fenced body fields such as
@@ -315,7 +301,7 @@ String? _subjectFromInput(
     return (reason: topLevel, consumedInputKey: null);
   }
 
-  // 2. `_meta` top-level keys, then known provider namespaces in `_meta`.
+  // 2. `_meta` top-level keys, then any provider namespace in `_meta`.
   if (entry.meta.isNotEmpty) {
     final fromMeta = _firstReasonFromMap(
       entry.meta,
@@ -326,9 +312,9 @@ String? _subjectFromInput(
     if (fromMeta != null) {
       return (reason: fromMeta.reason, consumedInputKey: null);
     }
-    for (final namespace in _metaProviderNamespaces) {
-      final nested = AcpJson.objectField(entry.meta, namespace);
-      if (nested == null || nested.isEmpty) continue;
+    for (final MapEntry(value: nested) in acpProviderToolMetaNamespaces(
+      entry.meta,
+    )) {
       final fromNested = _firstReasonFromMap(
         nested,
         _metaReasonKeys,
@@ -1065,10 +1051,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
   AcpDisplayTerminal? primaryDisplayTerminal,
   AcpBackgroundCommandFacts? background,
 }) {
-  final claude = AcpJson.objectField(entry.meta, 'claudeCode');
-  final claudeResponse = claude == null
-      ? null
-      : asToolJsonMap(claude['toolResponse']);
+  final metaResponse = asToolJsonMap(acpMetaToolResponseRaw(entry.meta));
 
   final command =
       _extractCommandLine(inputMap) ?? primaryDisplayTerminal?.command;
@@ -1100,12 +1083,12 @@ AcpCommandToolPresentation _buildCommandPresentation({
       _firstStringAllowEmpty(outputMap, const ['stdout', 'output']) ??
       (visibleOutputBlocks.isEmpty
           ? _firstStringAllowEmpty(rawOutputMap, const ['stdout', 'output']) ??
-                _firstStringAllowEmpty(claudeResponse, const ['stdout'])
+                _firstStringAllowEmpty(metaResponse, const ['stdout'])
           : null);
   final explicitStderr =
       _firstStringAllowEmpty(outputMap, const ['stderr']) ??
       _firstStringAllowEmpty(rawOutputMap, const ['stderr']) ??
-      _firstStringAllowEmpty(claudeResponse, const ['stderr']);
+      _firstStringAllowEmpty(metaResponse, const ['stderr']);
 
   final contentText = visibleOutputBlocks.isEmpty
       ? null
@@ -1150,19 +1133,19 @@ AcpCommandToolPresentation _buildCommandPresentation({
         'exitStatus',
         'code',
       ]) ??
-      _firstInt(claudeResponse, const ['exitCode', 'exit_code', 'returncode']);
+      _firstInt(metaResponse, const ['exitCode', 'exit_code', 'returncode']);
   final signal =
       primaryDisplayTerminal?.signal ??
       entry.streamedTerminalSignal ??
       _firstString(outputMap, const ['signal']) ??
       _firstString(rawOutputMap, const ['signal']) ??
-      _firstString(claudeResponse, const ['signal']);
+      _firstString(metaResponse, const ['signal']);
   final exited =
       primaryDisplayTerminal?.exited ?? (exitCode != null || signal != null);
   final interrupted =
       outputMap?['interrupted'] == true ||
       rawOutputMap?['interrupted'] == true ||
-      claudeResponse?['interrupted'] == true;
+      metaResponse?['interrupted'] == true;
   final hasStreamContent =
       terminalIds.isNotEmpty ||
       primaryDisplayTerminal != null ||

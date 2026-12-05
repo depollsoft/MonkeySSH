@@ -7,6 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
 import '../models/remote_multiplexer.dart';
 import '../models/terminal_backend.dart';
@@ -3309,9 +3310,9 @@ TmuxWindow? _windowFromJson(Object? value) {
     agentSessionTitle: unsupportedTool
         ? null
         : trimmedOrNull(value['agentSessionTitle'] as String?),
-    agentModelProvider: agentTool == AgentLaunchTool.pi
-        ? trimmedOrNull(value['agentModelProvider'] as String?)
-        : null,
+    agentModelProvider: unsupportedTool
+        ? null
+        : trimmedOrNull(value['agentModelProvider'] as String?),
     activeAgentSessionConfidence:
         agentSessionId != null && value['agentSessionIdentityExact'] == true
         ? AgentSessionConfidence.high
@@ -3480,7 +3481,7 @@ Duration monkeyMuxOneShotResponseTimeoutForTesting(
 ) => _oneShotResponseTimeout(request);
 
 AgentLaunchTool? _agentToolFromMonkeyMuxMetadata(String? value) =>
-    agentLaunchToolForCommandName(value);
+    agentDescriptorForMetadata(value)?.tool;
 
 /// Quotes a single MonkeyMux command argument for the remote shell. POSIX hosts
 /// use single-quote escaping; Windows hosts use [_windowsQuoteArg], which

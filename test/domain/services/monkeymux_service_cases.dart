@@ -842,14 +842,50 @@ void registerDomainServicesMonkeymuxServiceTests() {
             expect(windows.single.agentSessionTitle, 'Task');
             expect(windows.single.agentModelProvider, provider);
           }
+          // Supported non-Pi agents preserve agentModelProvider; downstream
+          // usage rings decide whether to scope by it. Unsupported agents drop
+          // all agent metadata including agentModelProvider.
           expect(
             parseMonkeyMuxWindowSnapshotForTesting({
               ...snapshot,
               'agentTool': 'codex',
               'agentModelProvider': 'openai-codex',
             })!.agentModelProvider,
+            'openai-codex',
+          );
+          expect(
+            parseMonkeyMuxWindowSnapshotForTesting({
+              ...snapshot,
+              'agentTool': 'claude',
+              'agentModelProvider': 'anthropic',
+            })!.agentModelProvider,
+            'anthropic',
+          );
+          expect(
+            parseMonkeyMuxWindowSnapshotForTesting({
+              ...snapshot,
+              'agentTool': 'gemini',
+              'agentModelProvider': 'google',
+            })!.agentModelProvider,
             isNull,
           );
+          for (final (wireId, expectedTool) in const [
+            ('grok', AgentLaunchTool.grokBuild),
+            ('muse', AgentLaunchTool.museCode),
+            ('hermes', AgentLaunchTool.hermes),
+            ('openclaw', AgentLaunchTool.openclaw),
+            ('cursor-agent', AgentLaunchTool.cursorAgent),
+          ]) {
+            expect(
+              parseMonkeyMuxWindowSnapshotForTesting({
+                ...snapshot,
+                'name': 'shell',
+                'currentCommand': 'zsh',
+                'agentTool': wireId,
+              })!.foregroundAgentTool,
+              expectedTool,
+            );
+          }
         },
       );
 

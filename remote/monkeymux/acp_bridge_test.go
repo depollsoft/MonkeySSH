@@ -2531,3 +2531,22 @@ func TestAcpBridgeTracksSessionTitleAcrossUpdatesAndRenames(t *testing.T) {
 		t.Fatalf("SessionTitle after reversed overlapping loads = %q, want %q", afterReversedLoads, "Newer Reload Title")
 	}
 }
+
+func TestNewAcpBridgeInitializesProviderID(t *testing.T) {
+	t.Parallel()
+	const wantProviderID = "builtin:grok-build"
+	bridge, err := newAcpBridge(
+		"0123456789abcdef0123456789abcdef",
+		wantProviderID,
+		"Grok Build",
+		"true",
+		t.TempDir(),
+	)
+	if err != nil {
+		t.Fatalf("newAcpBridge: %v", err)
+	}
+	defer bridge.stop()
+	if bridge.providerID != wantProviderID {
+		t.Fatalf("bridge.providerID = %q, want %q", bridge.providerID, wantProviderID)
+	}
+}

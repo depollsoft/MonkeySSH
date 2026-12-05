@@ -4,58 +4,27 @@ import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
+import 'acp_json.dart';
+import 'agent_catalog.dart';
 import 'agent_launch_preset.dart';
+import 'command_names.dart';
+
+export 'agent_catalog.dart' show AcpBuiltinProviderIds;
 
 part 'acp_custom_provider.dart';
 
 /// ID prefix shared by every built-in ACP provider.
-const acpBuiltinProviderIdPrefix = 'builtin:';
+const acpBuiltinProviderIdPrefix = kAgentBuiltinAcpProviderIdPrefix;
 
 const _listEquality = ListEquality<String>();
 const _mapEquality = MapEquality<String, String>();
-
-/// Stable identifiers for built-in ACP providers.
-abstract final class AcpBuiltinProviderIds {
-  /// GitHub Copilot CLI.
-  static const copilotCli = '${acpBuiltinProviderIdPrefix}copilot-cli';
-
-  /// Claude Agent SDK ACP adapter.
-  static const claudeAgent = '${acpBuiltinProviderIdPrefix}claude-agent-acp';
-
-  /// Codex ACP adapter.
-  static const codex = '${acpBuiltinProviderIdPrefix}codex-acp';
-
-  /// OpenCode CLI.
-  static const openCode = '${acpBuiltinProviderIdPrefix}opencode';
-
-  /// Cursor Agent's native ACP server.
-  static const cursorAgent = '${acpBuiltinProviderIdPrefix}cursor-agent-acp';
-
-  /// Antigravity CLI's built-in ACP server.
-  static const antigravity = '${acpBuiltinProviderIdPrefix}antigravity-acp';
-
-  /// Pi's standalone ACP adapter.
-  static const pi = '${acpBuiltinProviderIdPrefix}pi-acp';
-
-  /// Community ACP adapter for Meta Muse Code.
-  static const museCode = '${acpBuiltinProviderIdPrefix}muse-code';
-
-  /// xAI Grok Build's official ACP stdio server.
-  static const grokBuild = '${acpBuiltinProviderIdPrefix}grok-build';
-
-  /// Nous Research Hermes ACP server.
-  static const hermes = '${acpBuiltinProviderIdPrefix}hermes-acp';
-
-  /// OpenClaw ACP server.
-  static const openClaw = '${acpBuiltinProviderIdPrefix}openclaw-acp';
-}
 
 /// Provider of an "any agent" chat: one native chat answered by whichever
 /// installed agent's model is selected, turn by turn.
 ///
 /// It is not in [acpBuiltinProviders] because nothing is installed for it:
 /// MonkeyMux itself is the provider process, and starts the real agents.
-const kAcpAnyAgentProviderId = '${acpBuiltinProviderIdPrefix}any-agent';
+const kAcpAnyAgentProviderId = kAgentAnyProviderId;
 
 /// Name of an any-agent chat.
 const kAcpAnyAgentLabel = 'Any agent';
@@ -67,25 +36,65 @@ final acpAnyAgentLaunchCommand = AcpLaunchCommand(
   arguments: const ['acp-any'],
 );
 
+/// Returns the built-in ACP provider matching [providerId], or `null` for
+/// `any-agent`, custom providers, and unrecognized IDs.
+AcpBuiltinProvider? acpBuiltinProviderForId(String providerId) =>
+    acpBuiltinProviders.firstWhereOrNull(
+      (provider) => provider.id == providerId,
+    );
+
 /// Whether [providerId] is a provider the app defines, so its command needs
 /// no approval by the user.
 bool isAcpAppDefinedProviderId(String providerId) =>
     providerId == kAcpAnyAgentProviderId ||
-    acpBuiltinProviders.any((provider) => provider.id == providerId);
+    acpBuiltinProviderForId(providerId) != null;
+
+/// Whether [providerId] refers to a user-defined custom provider rather than
+/// an app-defined built-in or `any-agent` provider.
+bool isAcpCustomProviderId(String providerId) =>
+    !isAcpAppDefinedProviderId(providerId);
 
 /// The name of a provider the app defines, or `null` for any other id.
 String? acpAppDefinedProviderLabel(String providerId) =>
     providerId == kAcpAnyAgentProviderId
     ? kAcpAnyAgentLabel
-    : acpBuiltinProviders
-          .firstWhereOrNull((provider) => provider.id == providerId)
-          ?.label;
+    : acpBuiltinProviderForId(providerId)?.label;
 
 /// Resolves the terminal-agent identity sharing a built-in ACP provider.
 AgentLaunchTool? agentLaunchToolForBuiltinAcpProviderId(String providerId) =>
-    acpBuiltinProviders
-        .firstWhereOrNull((provider) => provider.id == providerId)
-        ?.tool;
+    agentToolForBuiltinAcpProviderId(providerId);
+
+/// Resolves the built-in ACP provider for [tool], if one is registered.
+AcpBuiltinProvider? acpBuiltinProviderForTool(AgentLaunchTool tool) =>
+    acpBuiltinProviders.firstWhereOrNull((provider) => provider.tool == tool);
+
+/// Returns the canonical built-in ACP provider ID for [tool].
+String acpBuiltinProviderIdForTool(AgentLaunchTool tool) =>
+    agentDescriptorFor(tool).identity.acpProviderId;
+
+/// Maps a terminal-agent [tool] to an ACP provider ID.
+///
+/// When [providers] is supplied, selects the first matching built-in or
+/// command-matching provider from [providers], returning `null` when none is
+/// available. When omitted, returns the canonical built-in ACP provider ID for
+/// [tool].
+String? acpProviderIdForAgentLaunchTool(
+  AgentLaunchTool tool, [
+  List<AcpProvider>? providers,
+]) {
+  if (providers == null) {
+    return acpBuiltinProviderIdForTool(tool);
+  }
+  return providers
+      .firstWhereOrNull(
+        (provider) =>
+            (provider is AcpBuiltinProvider && provider.tool == tool) ||
+            agentLaunchToolForBuiltinAcpProviderId(provider.id) == tool ||
+            agentLaunchToolForCommandName(provider.launchCommand.executable) ==
+                tool,
+      )
+      ?.id;
+}
 
 /// A single non-interactive process invocation: an executable plus its
 /// arguments.
@@ -193,55 +202,13 @@ class AcpExecutableProbe {
 }
 
 /// How a built-in provider stores launch profiles on the remote host.
-enum AcpLaunchProfileDiscoveryKind {
-  /// Named profiles are child directories below a provider state root.
-  nestedProfileDirectories,
-
-  /// Named profiles are sibling home directories with a stable basename prefix.
-  homeDirectoryPrefix,
-}
+typedef AcpLaunchProfileDiscoveryKind = AgentLaunchProfileDiscoveryKind;
 
 /// Profile-selection metadata for a built-in ACP provider.
-@immutable
-class AcpLaunchProfileSupport {
-  /// Creates immutable profile capability metadata.
-  const AcpLaunchProfileSupport({
-    required this.discoveryKind,
-    this.homeDirectoryPrefix,
-    this.profileHomeEnvironmentVariable,
-    this.defaultProfileHomeDirectory,
-    this.nestedProfilesDirectory,
-    this.activeProfileFile,
-    this.profileOption = '--profile',
-    this.defaultProfileArgument,
-  });
+typedef AcpLaunchProfileSupport = AgentLaunchProfileConfig;
 
-  /// Strategy used to enumerate profiles.
-  final AcpLaunchProfileDiscoveryKind discoveryKind;
-
-  /// Directory basename prefix used by
-  /// [AcpLaunchProfileDiscoveryKind.homeDirectoryPrefix].
-  final String? homeDirectoryPrefix;
-
-  /// Optional environment variable overriding the provider state root.
-  final String? profileHomeEnvironmentVariable;
-
-  /// State-root directory below the user's home when no override is set.
-  final String? defaultProfileHomeDirectory;
-
-  /// Child directory containing named profiles.
-  final String? nestedProfilesDirectory;
-
-  /// Optional state-root file containing the active profile name.
-  final String? activeProfileFile;
-
-  /// Global CLI option placed before the provider subcommand.
-  final String profileOption;
-
-  /// Explicit argument selecting the base profile, or `null` when omitting the
-  /// option is the only way to select it.
-  final String? defaultProfileArgument;
-
+/// Command-line profile helpers for [AcpLaunchProfileSupport].
+extension AcpLaunchProfileSupportCommand on AgentLaunchProfileConfig {
   /// Adds an explicit profile selection before the provider subcommand.
   AcpLaunchCommand apply(AcpLaunchCommand command, String? profile) {
     if (profile == null) return command;
@@ -262,61 +229,48 @@ class AcpLaunchProfileSupport {
         isValidAcpLaunchProfileName(arguments[1]) &&
         _listEquality.equals(arguments.sublist(2), baseArguments);
   }
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpLaunchProfileSupport &&
-          discoveryKind == other.discoveryKind &&
-          homeDirectoryPrefix == other.homeDirectoryPrefix &&
-          profileHomeEnvironmentVariable ==
-              other.profileHomeEnvironmentVariable &&
-          defaultProfileHomeDirectory == other.defaultProfileHomeDirectory &&
-          nestedProfilesDirectory == other.nestedProfilesDirectory &&
-          activeProfileFile == other.activeProfileFile &&
-          profileOption == other.profileOption &&
-          defaultProfileArgument == other.defaultProfileArgument;
-
-  @override
-  int get hashCode => Object.hash(
-    discoveryKind,
-    homeDirectoryPrefix,
-    profileHomeEnvironmentVariable,
-    defaultProfileHomeDirectory,
-    nestedProfilesDirectory,
-    activeProfileFile,
-    profileOption,
-    defaultProfileArgument,
-  );
 }
 
 /// Returns whether [name] can safely be passed as one exact profile argument.
 bool isValidAcpLaunchProfileName(String name) =>
-    name.isNotEmpty &&
-    name.length <= 128 &&
-    !name.contains(RegExp(r'[\x00-\x1f\x7f/\\]'));
+    isValidAgentLaunchProfileName(name);
 
 /// Confirms that an installed CLI can start its ACP server before a native
-/// launch, for CLIs that ship that server as an optional Python extra, and
-/// describes how MonkeySSH installs that extra.
+/// launch, and describes how MonkeySSH handles a missing server.
 @immutable
-class AcpSupportCheck {
-  /// Creates an immutable support check.
+sealed class AcpSupportCheck {
   const AcpSupportCheck({
     required this.arguments,
     required this.missingMessage,
-    required this.distribution,
-    required this.extra,
-    this.selfInstallArguments = const [],
   });
 
-  /// Arguments passed to the resolved executable. Exit status 1 means the
-  /// installation cannot serve ACP. Any other result lets the launch proceed,
-  /// so a CLI too old to know these arguments still launches.
+  /// Arguments passed to the resolved executable.
   final List<String> arguments;
 
   /// Explains what the installation is missing.
   final String missingMessage;
+
+  /// Whether an executable that fails or cannot complete this check must be
+  /// skipped rather than launched directly.
+  bool get failClosed;
+}
+
+/// Support check for CLIs whose ACP server ships as an optional Python extra
+/// and can be repaired in place.
+///
+/// Exit status 1 means the installation cannot serve ACP. Any other result
+/// lets the launch proceed, so a CLI too old to know these arguments still
+/// launches.
+@immutable
+final class AcpPythonExtraSupportCheck extends AcpSupportCheck {
+  /// Creates an immutable Python-extra support check.
+  const AcpPythonExtraSupportCheck({
+    required super.arguments,
+    required super.missingMessage,
+    required this.distribution,
+    required this.extra,
+    this.selfInstallArguments = const [],
+  });
 
   /// Python distribution that declares [extra].
   final String distribution;
@@ -329,9 +283,12 @@ class AcpSupportCheck {
   final List<String> selfInstallArguments;
 
   @override
+  bool get failClosed => false;
+
+  @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is AcpSupportCheck &&
+      other is AcpPythonExtraSupportCheck &&
           _listEquality.equals(arguments, other.arguments) &&
           missingMessage == other.missingMessage &&
           distribution == other.distribution &&
@@ -351,6 +308,76 @@ class AcpSupportCheck {
   );
 }
 
+/// Support check for CLIs whose built-in ACP server is verified by matching a
+/// pattern against combined stdout and stderr (for example `--help`).
+///
+/// Fails closed so older CLIs that treat unknown subcommands as prompts are
+/// never launched without verified ACP support.
+@immutable
+final class AcpHelpOutputSupportCheck extends AcpSupportCheck {
+  /// Creates an immutable help-output support check.
+  const AcpHelpOutputSupportCheck({
+    required super.arguments,
+    required this.requiredOutputPattern,
+    required super.missingMessage,
+    required this.probeFailedMessage,
+    required this.postInstallMissingMessage,
+  });
+
+  /// Pattern matched against combined stdout and stderr from the check.
+  final RegExp requiredOutputPattern;
+
+  /// Message shown when the remote support check fails to complete.
+  final String probeFailedMessage;
+
+  /// Message shown when reinstalling still leaves a CLI without ACP support.
+  final String postInstallMissingMessage;
+
+  @override
+  bool get failClosed => true;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpHelpOutputSupportCheck &&
+          _listEquality.equals(arguments, other.arguments) &&
+          requiredOutputPattern.pattern ==
+              other.requiredOutputPattern.pattern &&
+          requiredOutputPattern.isMultiLine ==
+              other.requiredOutputPattern.isMultiLine &&
+          requiredOutputPattern.isCaseSensitive ==
+              other.requiredOutputPattern.isCaseSensitive &&
+          missingMessage == other.missingMessage &&
+          probeFailedMessage == other.probeFailedMessage &&
+          postInstallMissingMessage == other.postInstallMissingMessage;
+
+  @override
+  int get hashCode => Object.hash(
+    _listEquality.hash(arguments),
+    requiredOutputPattern.pattern,
+    requiredOutputPattern.isMultiLine,
+    requiredOutputPattern.isCaseSensitive,
+    missingMessage,
+    probeFailedMessage,
+    postInstallMissingMessage,
+  );
+}
+
+/// Reads a bounded remote file on the target host for a provider hook.
+typedef AcpRemoteHostFileReader = Future<List<int>> Function(
+  String path, {
+  required int maxBytes,
+});
+
+/// Translates a persisted legacy session ID before resuming on the host.
+///
+/// Returns the replacement session ID, `null` to start a new native session
+/// instead, or [sessionId] unchanged when no translation applies.
+typedef AcpLegacyResumeSessionIdResolver = Future<String?> Function(
+  String sessionId, {
+  required AcpRemoteHostFileReader readHostFile,
+});
+
 /// Immutable, app-bundled definition of an ACP-compatible coding-agent
 /// provider.
 @immutable
@@ -364,11 +391,13 @@ class AcpBuiltinProvider implements AcpProvider {
     required this.launchCommand,
     required this.executableProbe,
     this.terminalAuthCommand,
+    this.keychainUnlockCommand,
     this.adapterFallbackCommand,
     this.launchProfileSupport,
     this.windowsLaunchPreamble,
     this.supportCheck,
     this.defaultLaunchEnvironment = const <String, String>{},
+    this.resolveLegacyResumeSessionId,
   });
 
   /// Stable identifier for this provider.
@@ -402,6 +431,10 @@ class AcpBuiltinProvider implements AcpProvider {
   /// credentials.
   final AcpLaunchCommand? terminalAuthCommand;
 
+  /// Optional interactive command that unlocks the host OS keychain when this
+  /// provider reports a locked credential store (`keychainLocked`).
+  final AcpLaunchCommand? keychainUnlockCommand;
+
   /// Pinned npx command that runs the adapter without installing it.
   ///
   /// A launch no longer offers it: a missing adapter is installed the way
@@ -427,6 +460,29 @@ class AcpBuiltinProvider implements AcpProvider {
   /// after the user's profile is sourced, so a value the user exported wins.
   final Map<String, String> defaultLaunchEnvironment;
 
+  /// Optional hook translating a legacy adapter session ID before resuming on
+  /// this provider's current ACP server.
+  final AcpLegacyResumeSessionIdResolver? resolveLegacyResumeSessionId;
+
+  /// Whether [executable] resolves to this provider's direct CLI binary rather
+  /// than a standalone ACP adapter executable (and therefore accepts global
+  /// CLI flags such as YOLO arguments ahead of its ACP entrypoint).
+  bool usesDirectCliExecutable(String executable) {
+    final name = normalizeCommandBasename(
+      executable.replaceAll(r'\', '/').split('/').last,
+    );
+    if (name == null) return false;
+    final identity = agentDescriptorFor(tool).identity;
+    if (identity.acpAdapterCommandNames.any(
+      (adapter) => adapter.toLowerCase() == name,
+    )) {
+      return false;
+    }
+    return executableProbe.candidateExecutableNames.any(
+      (candidate) => candidate.toLowerCase() == name,
+    );
+  }
+
   @override
   bool get isCustom => false;
 
@@ -441,6 +497,7 @@ class AcpBuiltinProvider implements AcpProvider {
           launchCommand == other.launchCommand &&
           executableProbe == other.executableProbe &&
           terminalAuthCommand == other.terminalAuthCommand &&
+          keychainUnlockCommand == other.keychainUnlockCommand &&
           adapterFallbackCommand == other.adapterFallbackCommand &&
           launchProfileSupport == other.launchProfileSupport &&
           windowsLaunchPreamble == other.windowsLaunchPreamble &&
@@ -448,7 +505,8 @@ class AcpBuiltinProvider implements AcpProvider {
           _mapEquality.equals(
             defaultLaunchEnvironment,
             other.defaultLaunchEnvironment,
-          );
+          ) &&
+          resolveLegacyResumeSessionId == other.resolveLegacyResumeSessionId;
 
   @override
   int get hashCode => Object.hash(
@@ -459,11 +517,13 @@ class AcpBuiltinProvider implements AcpProvider {
     launchCommand,
     executableProbe,
     terminalAuthCommand,
+    keychainUnlockCommand,
     adapterFallbackCommand,
     launchProfileSupport,
     windowsLaunchPreamble,
     supportCheck,
     _mapEquality.hash(defaultLaunchEnvironment),
+    resolveLegacyResumeSessionId,
   );
 
   @override
@@ -492,8 +552,8 @@ bool isApprovedAcpBuiltinLaunchOverride(
       ) ??
       _listEquality.equals(command.arguments, baseArguments);
   final tool = provider.tool;
-  final usesTerminalExecutable = tool.candidateCommandNames.any(
-    (candidate) => candidate.toLowerCase() == executableName,
+  final usesTerminalExecutable = provider.usesDirectCliExecutable(
+    command.executable,
   );
   if (!launchArgumentsApproved && usesTerminalExecutable) {
     String? profile;
@@ -529,6 +589,42 @@ bool isApprovedAcpBuiltinLaunchOverride(
       fallback.executable.toLowerCase() == executableName;
 }
 
+/// Applies global terminal-agent settings before a provider's ACP entrypoint.
+///
+/// Direct ACP implementations use the same profile/YOLO argument plan as their
+/// terminal CLI. Adapter executables keep their pinned argv; native YOLO still
+/// applies generically when MonkeySSH answers ACP permission requests.
+AcpLaunchCommand applyAcpAgentLaunchSettings({
+  required AcpBuiltinProvider provider,
+  required AcpLaunchCommand command,
+  required bool startInYoloMode,
+}) {
+  if (!startInYoloMode ||
+      !provider.usesDirectCliExecutable(command.executable)) {
+    return command;
+  }
+  final profileSupport = provider.launchProfileSupport;
+  String? profile;
+  if (profileSupport != null &&
+      command.arguments.length >= 2 &&
+      command.arguments.first == profileSupport.profileOption) {
+    profile = command.arguments[1];
+  }
+  return AcpLaunchCommand(
+    executable: command.executable,
+    arguments: <String>[
+      ...buildAgentGlobalLaunchArguments(
+        provider.tool,
+        startInYoloMode: true,
+        launchProfile: profile,
+        quoteProfileForShell: false,
+        acpEntrypoint: true,
+      ),
+      ...provider.launchCommand.arguments,
+    ],
+  );
+}
+
 String? _resolvedAcpExecutableName(String executable) {
   final normalized = executable.replaceAll(r'\', '/');
   final isAbsolute =
@@ -541,12 +637,80 @@ String? _resolvedAcpExecutableName(String executable) {
   return name.isEmpty ? null : name;
 }
 
+AcpBuiltinProvider _builtinProvider({
+  required AgentLaunchTool tool,
+  required AcpLaunchCommand launchCommand,
+  List<String> requiredExecutableNames = const [],
+  Map<String, String> executableOverrideEnvironmentVariables = const {},
+  AcpLaunchCommand? terminalAuthCommand,
+  AcpLaunchCommand? keychainUnlockCommand,
+  AcpLaunchCommand? adapterFallbackCommand,
+  String? windowsLaunchPreamble,
+  AcpSupportCheck? supportCheck,
+  Map<String, String> defaultLaunchEnvironment = const <String, String>{},
+  AcpLegacyResumeSessionIdResolver? resolveLegacyResumeSessionId,
+}) {
+  final descriptor = agentDescriptorFor(tool);
+  final identity = descriptor.identity;
+  return AcpBuiltinProvider(
+    id: identity.acpProviderId,
+    tool: tool,
+    telemetryCategory: identity.acpTelemetryCategory,
+    label: identity.effectiveAcpLabel,
+    launchCommand: launchCommand,
+    executableProbe: AcpExecutableProbe(
+      candidateExecutableNames: identity.acpCandidateExecutableNames,
+      requiredExecutableNames: requiredExecutableNames,
+      executableOverrideEnvironmentVariables:
+          executableOverrideEnvironmentVariables,
+    ),
+    terminalAuthCommand: terminalAuthCommand,
+    keychainUnlockCommand: keychainUnlockCommand,
+    adapterFallbackCommand: adapterFallbackCommand,
+    launchProfileSupport: descriptor.launchProfile,
+    windowsLaunchPreamble: windowsLaunchPreamble,
+    supportCheck: supportCheck,
+    defaultLaunchEnvironment: defaultLaunchEnvironment,
+    resolveLegacyResumeSessionId: resolveLegacyResumeSessionId,
+  );
+}
+
+// agy-acp kept its own session IDs in this host-side file. The CLI's
+// built-in ACP server loads the conversation ID from the binding instead.
+Future<String?> _resolveAntigravityLegacyResumeSessionId(
+  String sessionId, {
+  required AcpRemoteHostFileReader readHostFile,
+}) async {
+  try {
+    final bytes = await readHostFile(
+      '.agy-acp-state/sessions.json',
+      maxBytes: 4 * 1024 * 1024,
+    );
+    final Object? store = jsonDecode(utf8.decode(bytes));
+    if (store case {'sessions': final Map<String, Object?> sessions}) {
+      final entry = AcpJson.object(sessions[sessionId]);
+      if (entry != null) {
+        // The old adapter assigned an ID before the first prompt. With no
+        // conversation yet, reopen that empty chat as a new native session.
+        if (entry.containsKey('conversationId') &&
+            entry['conversationId'] == null) {
+          return null;
+        }
+        final conversationId = AcpJson.identifier(entry, 'conversationId');
+        if (conversationId != null && conversationId.isNotEmpty) {
+          return conversationId;
+        }
+      }
+    }
+  } on Object {
+    // A host using native ACP may have no adapter state file.
+  }
+  return sessionId;
+}
+
 /// Built-in Copilot CLI ACP provider.
-final acpCopilotCliProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.copilotCli,
+final acpCopilotCliProvider = _builtinProvider(
   tool: AgentLaunchTool.copilotCli,
-  telemetryCategory: 'copilot_cli',
-  label: 'Copilot CLI',
   launchCommand: AcpLaunchCommand(
     executable: 'copilot',
     arguments: const [
@@ -557,9 +721,6 @@ final acpCopilotCliProvider = AcpBuiltinProvider(
       'error',
     ],
   ),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['copilot', 'github-copilot'],
-  ),
   // Explicitly runs Copilot CLI's own sign-in flow rather than an ambiguous
   // bare interactive session.
   terminalAuthCommand: AcpLaunchCommand(
@@ -569,15 +730,9 @@ final acpCopilotCliProvider = AcpBuiltinProvider(
 );
 
 /// Built-in Claude Agent SDK ACP provider.
-final acpClaudeAgentProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.claudeAgent,
+final acpClaudeAgentProvider = _builtinProvider(
   tool: AgentLaunchTool.claudeCode,
-  telemetryCategory: 'claude_agent',
-  label: 'Claude Agent',
   launchCommand: AcpLaunchCommand(executable: 'claude-agent-acp'),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['claude-agent-acp'],
-  ),
   terminalAuthCommand: AcpLaunchCommand(
     executable: 'claude',
     arguments: const ['/login'],
@@ -589,15 +744,9 @@ final acpClaudeAgentProvider = AcpBuiltinProvider(
 );
 
 /// Built-in Codex ACP provider.
-final acpCodexProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.codex,
+final acpCodexProvider = _builtinProvider(
   tool: AgentLaunchTool.codex,
-  telemetryCategory: 'codex',
-  label: 'Codex',
   launchCommand: AcpLaunchCommand(executable: 'codex-acp'),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['codex-acp'],
-  ),
   adapterFallbackCommand: AcpLaunchCommand(
     executable: 'npx',
     arguments: const ['--yes', '@agentclientprotocol/codex-acp@2.5.0'],
@@ -609,17 +758,11 @@ final acpCodexProvider = AcpBuiltinProvider(
 );
 
 /// Built-in OpenCode ACP provider.
-final acpOpenCodeProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.openCode,
+final acpOpenCodeProvider = _builtinProvider(
   tool: AgentLaunchTool.openCode,
-  telemetryCategory: 'opencode',
-  label: 'OpenCode',
   launchCommand: AcpLaunchCommand(
     executable: 'opencode',
     arguments: const ['acp'],
-  ),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['opencode2', 'opencode', 'open-code'],
   ),
   terminalAuthCommand: AcpLaunchCommand(
     executable: 'opencode',
@@ -628,64 +771,58 @@ final acpOpenCodeProvider = AcpBuiltinProvider(
 );
 
 /// Built-in Cursor Agent native ACP provider.
-final acpCursorAgentProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.cursorAgent,
+final acpCursorAgentProvider = _builtinProvider(
   tool: AgentLaunchTool.cursorAgent,
-  telemetryCategory: 'cursor_agent',
-  label: 'Cursor Agent',
   launchCommand: AcpLaunchCommand(
     executable: 'cursor-agent',
     arguments: const ['acp'],
   ),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['cursor-agent', 'agent'],
-  ),
   terminalAuthCommand: AcpLaunchCommand(
+    executable: 'cursor-agent',
+    arguments: const ['login'],
+  ),
+  keychainUnlockCommand: AcpLaunchCommand(
     executable: 'monkeymux',
     arguments: const ['cursor-agent-auth'],
   ),
 );
 
 /// Built-in Antigravity ACP provider.
-final acpAntigravityProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.antigravity,
+final acpAntigravityProvider = _builtinProvider(
   tool: AgentLaunchTool.antigravity,
-  telemetryCategory: 'antigravity',
-  label: 'Antigravity',
   // The CLI's own prompt stays open while swarm workers run. The legacy
   // adapter infers completion by polling the coordinator's conversation.
   launchCommand: AcpLaunchCommand(executable: 'agy', arguments: const ['acp']),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: AgentLaunchTool.antigravity.candidateCommandNames,
-  ),
   terminalAuthCommand: AcpLaunchCommand(executable: 'agy'),
+  // Older agy versions can interpret an unknown subcommand as a prompt. Read
+  // the top-level help to check for ACP without starting an interactive turn.
+  supportCheck: AcpHelpOutputSupportCheck(
+    arguments: const ['--help'],
+    requiredOutputPattern: RegExp(r'^\s*acp[ \t]+', multiLine: true),
+    missingMessage:
+        'Install or update Antigravity CLI on this host to use its built-in '
+        'ACP server.',
+    probeFailedMessage:
+        'Could not check Antigravity CLI on this host. Try again to start '
+        'native chat.',
+    postInstallMissingMessage:
+        'The install finished, but the Antigravity CLI on this host still has '
+        'no built-in ACP server.',
+  ),
+  resolveLegacyResumeSessionId: _resolveAntigravityLegacyResumeSessionId,
 );
 
 /// Built-in Hermes ACP provider.
-final acpHermesProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.hermes,
+final acpHermesProvider = _builtinProvider(
   tool: AgentLaunchTool.hermes,
-  telemetryCategory: 'hermes',
-  label: 'Hermes',
   launchCommand: AcpLaunchCommand(
     executable: 'hermes',
     arguments: const ['acp'],
   ),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['hermes', 'hermes-agent'],
-  ),
   terminalAuthCommand: AcpLaunchCommand(executable: 'hermes'),
-  launchProfileSupport: const AcpLaunchProfileSupport(
-    discoveryKind: AcpLaunchProfileDiscoveryKind.nestedProfileDirectories,
-    profileHomeEnvironmentVariable: 'HERMES_HOME',
-    defaultProfileHomeDirectory: '.hermes',
-    nestedProfilesDirectory: 'profiles',
-    activeProfileFile: 'active_profile',
-    defaultProfileArgument: 'default',
-  ),
   // `hermes acp` needs the optional `acp` extra, which a plain pip, pipx or
   // uv install of hermes-agent leaves out; Hermes's own installer includes it.
-  supportCheck: const AcpSupportCheck(
+  supportCheck: const AcpPythonExtraSupportCheck(
     arguments: ['acp', '--check'],
     missingMessage:
         'Hermes on this host was installed without its ACP packages, so '
@@ -697,39 +834,25 @@ final acpHermesProvider = AcpBuiltinProvider(
 );
 
 /// Built-in OpenClaw ACP provider.
-final acpOpenClawProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.openClaw,
+final acpOpenClawProvider = _builtinProvider(
   tool: AgentLaunchTool.openclaw,
-  telemetryCategory: 'openclaw',
-  label: 'OpenClaw',
   launchCommand: AcpLaunchCommand(
     executable: 'openclaw',
     arguments: const ['acp'],
-  ),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['openclaw'],
   ),
   terminalAuthCommand: AcpLaunchCommand(
     executable: 'openclaw',
     arguments: const ['tui'],
   ),
-  launchProfileSupport: const AcpLaunchProfileSupport(
-    discoveryKind: AcpLaunchProfileDiscoveryKind.homeDirectoryPrefix,
-    homeDirectoryPrefix: '.openclaw-',
-  ),
 );
 
 /// Built-in Grok Build ACP provider.
-final acpGrokBuildProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.grokBuild,
+final acpGrokBuildProvider = _builtinProvider(
   tool: AgentLaunchTool.grokBuild,
-  telemetryCategory: 'grok_build',
-  label: 'Grok Build',
   launchCommand: AcpLaunchCommand(
     executable: 'grok',
     arguments: const ['agent', 'stdio'],
   ),
-  executableProbe: AcpExecutableProbe(candidateExecutableNames: const ['grok']),
   terminalAuthCommand: AcpLaunchCommand(
     executable: 'grok',
     arguments: const ['login', '--device-auth'],
@@ -737,19 +860,13 @@ final acpGrokBuildProvider = AcpBuiltinProvider(
 );
 
 /// Muse Code uses a separate community adapter; `muse serve` speaks MSP.
-final acpMuseCodeProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.museCode,
+final acpMuseCodeProvider = _builtinProvider(
   tool: AgentLaunchTool.museCode,
-  telemetryCategory: 'muse_code',
-  label: 'Muse Code',
   launchCommand: AcpLaunchCommand(executable: 'muse-code-acp'),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['muse-code-acp'],
-    requiredExecutableNames: const ['muse'],
-    executableOverrideEnvironmentVariables: const {
-      'muse': _museExecutableVariable,
-    },
-  ),
+  requiredExecutableNames: const ['muse'],
+  executableOverrideEnvironmentVariables: const {
+    'muse': _museExecutableVariable,
+  },
   terminalAuthCommand: AcpLaunchCommand(
     executable: 'muse',
     arguments: const ['login'],
@@ -788,15 +905,9 @@ const _museWindowsExecutablePreamble =
     '}};';
 
 /// Built-in Pi ACP provider.
-final acpPiProvider = AcpBuiltinProvider(
-  id: AcpBuiltinProviderIds.pi,
+final acpPiProvider = _builtinProvider(
   tool: AgentLaunchTool.pi,
-  telemetryCategory: 'pi',
-  label: 'Pi',
   launchCommand: AcpLaunchCommand(executable: 'pi-acp'),
-  executableProbe: AcpExecutableProbe(
-    candidateExecutableNames: const ['pi-acp'],
-  ),
   adapterFallbackCommand: AcpLaunchCommand(
     executable: 'npx',
     arguments: const ['--yes', 'pi-acp@0.0.34'],

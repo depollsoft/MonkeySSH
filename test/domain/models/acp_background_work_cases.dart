@@ -422,6 +422,34 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       expect(objStop.stoppedTaskId, 'job99');
     });
 
+    test('reads background metadata from any provider _meta namespace', () {
+      final view = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_custom_bg',
+          'status': 'completed',
+          'rawInput': {
+            'command': 'sleep 30',
+            'description': 'Custom background job',
+            'run_in_background': true,
+          },
+          '_meta': {
+            'customAgent': {
+              'toolName': 'Bash',
+              'toolResponse': {
+                'backgroundTaskId': 'custom-bg-1',
+                'outputFile': '/tmp/custom-bg-1.log',
+              },
+            },
+          },
+        },
+      ]);
+      final command = view.backgroundCommand!;
+      expect(command.taskId, 'custom-bg-1');
+      expect(command.outputPath, '/tmp/custom-bg-1.log');
+      expect(command.command, 'sleep 30');
+    });
+
     test('parses Copilot CLI nameless async shell start, exit, and stop '
         'payloads without spoofing from command stdout', () {
       // Auto-generated shellId lives in rawOutput.structuredContent and text.

@@ -1162,24 +1162,102 @@ func acpAppendListedExitedShellIDs(existing []string, text string) []string {
 	return merged
 }
 
-func acpMetaToolName(meta map[string]any) string {
-	claude, ok := meta["claudeCode"].(map[string]any)
-	if !ok {
-		return ""
+// acpProtocolToolMetaKeys are reserved ACP protocol _meta keys that carry
+// transport/UI payloads rather than provider-specific metadata namespaces.
+// Keep aligned with acpProtocolToolMetaKeys in lib/domain/models/acp_tool_meta.dart.
+var acpProtocolToolMetaKeys = map[string]struct{}{
+	"ui":                    {},
+	"terminal_info":         {},
+	"terminal_exit":         {},
+	"terminal_output":       {},
+	"terminal_output_delta": {},
+}
+
+// acpMetaScopes returns top-level meta followed by every non-empty nested
+// provider-namespace object in deterministic sorted-key order, skipping
+// reserved ACP protocol maps.
+func acpMetaScopes(meta map[string]any) []map[string]any {
+	if len(meta) == 0 {
+		return nil
 	}
-	return acpMapString(claude, "toolName")
+	var namespaces []string
+	for key, value := range meta {
+		if _, reserved := acpProtocolToolMetaKeys[key]; reserved {
+			continue
+		}
+		if nested, ok := value.(map[string]any); ok && len(nested) > 0 {
+			namespaces = append(namespaces, key)
+		}
+	}
+	slices.Sort(namespaces)
+	scopes := make([]map[string]any, 0, 1+len(namespaces))
+	scopes = append(scopes, meta)
+	for _, namespace := range namespaces {
+		scopes = append(scopes, meta[namespace].(map[string]any))
+	}
+	return scopes
+}
+
+func acpMetaToolName(meta map[string]any) string {
+	for _, scope := range acpMetaScopes(meta) {
+		for _, key := range []string{"toolName", "tool_name"} {
+			if text, ok := scope[key].(string); ok {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func acpMetaToolResponse(meta map[string]any) map[string]any {
-	claude, ok := meta["claudeCode"].(map[string]any)
-	if !ok {
-		return nil
+	for _, scope := range acpMetaScopes(meta) {
+		for _, key := range []string{"toolResponse", "tool_response"} {
+			value, ok := scope[key]
+			if !ok || value == nil {
+				continue
+			}
+			if resp, ok := value.(map[string]any); ok && resp != nil {
+				return acpSlimResponseMap(resp)
+			}
+			return nil
+		}
 	}
-	resp, ok := claude["toolResponse"].(map[string]any)
-	if !ok {
-		return nil
+	return nil
+}
+
+// acpMaxParentToolCallIdBytes matches acpMaxParentToolCallIdBytes in
+// lib/domain/models/acp_tool_meta.dart.
+const acpMaxParentToolCallIdBytes = 256
+
+// acpMetaIsSubagent reports whether an ACP update's _meta marks a subagent
+// turn (either via an explicit boolean subagent: true flag or a valid bounded
+// parent tool-call/use ID string, at top level or under any non-protocol
+// provider namespace).
+func acpMetaIsSubagent(meta map[string]any) bool {
+	parentKeys := []string{
+		"parentToolCallId",
+		"parentToolUseId",
+		"parent_tool_call_id",
+		"parent_tool_use_id",
 	}
-	return acpSlimResponseMap(resp)
+	for _, scope := range acpMetaScopes(meta) {
+		for _, key := range parentKeys {
+			text, ok := scope[key].(string)
+			if !ok {
+				continue
+			}
+			trimmed := strings.TrimSpace(text)
+			if trimmed != "" && len(trimmed) <= acpMaxParentToolCallIdBytes {
+				return true
+			}
+		}
+		if flag, ok := scope["subagent"].(bool); ok && flag {
+			return true
+		}
+	}
+	return false
 }
 
 func acpSlimResponseMap(resp map[string]any) map[string]any {
