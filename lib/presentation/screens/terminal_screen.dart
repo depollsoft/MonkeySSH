@@ -9144,6 +9144,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ).toString(),
           );
         case TmuxSwitchWindowAction(:final windowIndex, :final windowId):
+          _nativeAcpNavigationGeneration++;
           await _switchTmuxWindow(session, windowIndex, windowId: windowId);
           if (!mounted) return;
           _showTerminalViewport();
@@ -9228,10 +9229,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             workingDirectory: workingDirectory,
           );
         case TmuxCloseAcpSessionAction(:final key):
+          final closeNavigationGeneration = _nativeAcpNavigationGeneration;
           await ref.read(acpSessionManagerProvider).stopSession(key);
           _nativeAcpScrollStates.remove(key.value);
           if (mounted && _activeNativeAcpSessionKey == key) {
-            await _restoreViewportAfterNativeAcpClose(session, key);
+            await _restoreViewportAfterNativeAcpClose(
+              session,
+              key,
+              navigationGeneration: closeNavigationGeneration,
+            );
           }
         case TmuxResumeAcpSessionAction(
           :final providerId,
@@ -9318,6 +9324,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             hostId: session.hostId,
             bridgeId: bridgeId,
           );
+          final closedActiveKey =
+              _activeNativeAcpSessionKey?.bridgeId == bridgeId
+              ? _activeNativeAcpSessionKey
+              : null;
+          final closeNavigationGeneration = _nativeAcpNavigationGeneration;
 
           // The mux close owns remote bridge termination. Keep every local
           // controller and concurrency lease until that close is confirmed so
@@ -9336,10 +9347,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             keepOpen();
             rethrow;
           }
-          final closedActiveKey =
-              _activeNativeAcpSessionKey?.bridgeId == bridgeId
-              ? _activeNativeAcpSessionKey
-              : null;
           await manager.releaseSessionsForClosingMuxWindow(
             hostId: session.hostId,
             bridgeId: bridgeId,
@@ -9348,7 +9355,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _nativeAcpScrollStates.remove(key.value);
           }
           if (closedActiveKey != null) {
-            await _restoreViewportAfterNativeAcpClose(session, closedActiveKey);
+            await _restoreViewportAfterNativeAcpClose(
+              session,
+              closedActiveKey,
+              navigationGeneration: closeNavigationGeneration,
+            );
           }
           if (!removalOffered) {
             unawaited(
@@ -10243,7 +10254,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           fields: {'hostId': sshSession.hostId, 'errorType': error.runtimeType},
         );
       }
-      if (mounted && _activeNativeAcpSessionKey == provisionalKey) {
+      if (mounted &&
+          navigationGeneration == _nativeAcpNavigationGeneration &&
+          _activeNativeAcpSessionKey == provisionalKey) {
         _showTerminalViewport();
         return true;
       }
@@ -10372,9 +10385,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _restoreViewportAfterNativeAcpClose(
     SshSession session,
-    AcpSessionKey closedKey,
-  ) async {
-    final restorationGeneration = _nativeAcpNavigationGeneration;
+    AcpSessionKey closedKey, {
+    required int navigationGeneration,
+  }) async {
+    final restorationGeneration = navigationGeneration;
     bool stillShowingClosedSession() =>
         mounted &&
         _connectionId == session.connectionId &&
