@@ -274,6 +274,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.inlineTerminalStarter,
     this.onFontSizeCommitted,
     this.onExitEmbedded,
+    this.onEmbeddedSetupRemoved,
     this.onSessionChanged,
     this.onSessionRekeyed,
     this.onPreviewChanged,
@@ -329,6 +330,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Returns an embedded conversation to the terminal viewport.
   final VoidCallback? onExitEmbedded;
+
+  /// Reports that an embedded session was removed while its setup was active.
+  final VoidCallback? onEmbeddedSetupRemoved;
 
   /// Replaces the active embedded conversation after a fork.
   final ValueChanged<AcpSessionKey>? onSessionChanged;
@@ -2019,7 +2023,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         } else if (_key.acpSessionId.isEmpty) {
           // Closed while it was being set up: nothing is left to show.
           setState(() => _connecting = false);
-          if (widget.embedded) widget.onExitEmbedded?.call();
+          if (widget.embedded) widget.onEmbeddedSetupRemoved?.call();
         }
       }
       _composer.updateSession(session);

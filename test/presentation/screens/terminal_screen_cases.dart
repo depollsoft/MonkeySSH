@@ -257,6 +257,20 @@ class _GatedNativeAcpLaunchSessionManager extends FakeAcpSessionManager {
   }
 }
 
+class _GatedStopAcpSessionManager extends FakeAcpSessionManager {
+  _GatedStopAcpSessionManager({required super.sessions});
+
+  final stopRequested = Completer<void>();
+  final stopGate = Completer<void>();
+
+  @override
+  Future<void> stopSession(AcpSessionKey key) async {
+    if (!stopRequested.isCompleted) stopRequested.complete();
+    await stopGate.future;
+    await super.stopSession(key);
+  }
+}
+
 class _ListenerTrackingTerminal extends Terminal {
   final listeners = <VoidCallback>{};
   int listenerRegistrations = 0;
@@ -13092,16 +13106,25 @@ void registerTerminalScreenTests({required int partIndex}) {
                 7,
                 8,
                 9,
+                10,
+                11,
+                12,
+                14,
               ]) {
                 final navigationDuringClose = attachNavigationMode == 3;
                 final navigationDuringTerminalSwitch =
                     attachNavigationMode == 4;
+                final terminalSwitchFailure = attachNavigationMode == 12;
                 final navigationDuringLaunch = attachNavigationMode == 5;
                 final navigationDuringLaunchCancelled =
                     attachNavigationMode == 6;
                 final navigationDuringLaunchFailure = attachNavigationMode == 7;
                 final rekeyDuringClose = attachNavigationMode == 8;
-                final initializingWindowClose = attachNavigationMode == 9;
+                final individualRekeyDuringClose = attachNavigationMode == 14;
+                final initializingWindowClose =
+                    attachNavigationMode == 9 || attachNavigationMode == 11;
+                final individualSiblingClose = attachNavigationMode == 10;
+                final explicitExitDuringRecovery = attachNavigationMode == 11;
                 final navigationDuringLaunchResult =
                     navigationDuringLaunch ||
                     navigationDuringLaunchCancelled ||
@@ -13128,6 +13151,13 @@ void registerTerminalScreenTests({required int partIndex}) {
                         lookupMode != 0)) {
                   continue;
                 }
+                if (terminalSwitchFailure &&
+                    (!boundWindow ||
+                        !navigationDuringRestore ||
+                        !nativeReplacement ||
+                        lookupMode != 0)) {
+                  continue;
+                }
                 if (navigationDuringLaunchResult &&
                     (!navigationDuringRestore ||
                         !nativeReplacement ||
@@ -13135,10 +13165,32 @@ void registerTerminalScreenTests({required int partIndex}) {
                         lookupMode != 0)) {
                   continue;
                 }
+                if (individualSiblingClose &&
+                    (boundWindow ||
+                        nativeReplacement ||
+                        navigationDuringRestore ||
+                        lookupMode != 0)) {
+                  continue;
+                }
+                if (individualRekeyDuringClose &&
+                    (boundWindow ||
+                        nativeReplacement ||
+                        navigationDuringRestore ||
+                        lookupMode != 0)) {
+                  continue;
+                }
+                if (explicitExitDuringRecovery &&
+                    (!boundWindow ||
+                        !nativeReplacement ||
+                        !navigationDuringRestore ||
+                        lookupMode != 0)) {
+                  continue;
+                }
                 if ((rekeyDuringClose || initializingWindowClose) &&
                     (!boundWindow ||
                         !nativeReplacement ||
-                        navigationDuringRestore ||
+                        (navigationDuringRestore &&
+                            !explicitExitDuringRecovery) ||
                         lookupMode != 0)) {
                   continue;
                 }
@@ -13161,8 +13213,12 @@ void registerTerminalScreenTests({required int partIndex}) {
                   '$navigationDuringLaunch, cancelled launch race '
                   '$navigationDuringLaunchCancelled, failed launch race '
                   '$navigationDuringLaunchFailure, close rekey race '
-                  '$rekeyDuringClose, initializing close '
-                  '$initializingWindowClose, stale list '
+                  '$rekeyDuringClose, individual rekey '
+                  '$individualRekeyDuringClose, initializing close '
+                  '$initializingWindowClose, sibling close '
+                  '$individualSiblingClose, explicit exit '
+                  '$explicitExitDuringRecovery, terminal switch failure '
+                  '$terminalSwitchFailure, stale list '
                   '$staleListDuringClose, lookup failure $failSelectionLookup',
                   (tester) async {
                     await tester.binding.setSurfaceSize(const Size(1100, 800));
@@ -13170,7 +13226,10 @@ void registerTerminalScreenTests({required int partIndex}) {
                     final closingKey = fakeAcpKey(
                       hostId: host.id,
                       bridgeId: 'closing-bridge',
-                      acpSessionId: rekeyDuringClose || initializingWindowClose
+                      acpSessionId:
+                          rekeyDuringClose ||
+                              individualRekeyDuringClose ||
+                              initializingWindowClose
                           ? ''
                           : 'closing-session',
                     );
@@ -13178,6 +13237,11 @@ void registerTerminalScreenTests({required int partIndex}) {
                       hostId: host.id,
                       bridgeId: closingKey.bridgeId,
                       acpSessionId: 'named-closing-session',
+                    );
+                    final siblingKey = fakeAcpKey(
+                      hostId: host.id,
+                      bridgeId: closingKey.bridgeId,
+                      acpSessionId: 'displayed-sibling-session',
                     );
                     final replacementKey = fakeAcpKey(
                       hostId: host.id,
@@ -13199,16 +13263,27 @@ void registerTerminalScreenTests({required int partIndex}) {
                       fakeAcpSession(
                         key: closingKey,
                         title: 'Closing chat',
-                        status: rekeyDuringClose || initializingWindowClose
+                        status:
+                            rekeyDuringClose ||
+                                individualRekeyDuringClose ||
+                                initializingWindowClose
                             ? AcpConnectionStatus.initializing
                             : AcpConnectionStatus.ready,
                       ),
+                      if (individualSiblingClose)
+                        fakeAcpSession(
+                          key: siblingKey,
+                          title: 'Displayed sibling chat',
+                        ),
                       fakeAcpSession(
                         key: replacementKey,
                         title: 'Remaining chat',
                       ),
                       fakeAcpSession(key: newerKey, title: 'Newer chat'),
                     ];
+                    final gatedStopManager = individualRekeyDuringClose
+                        ? _GatedStopAcpSessionManager(sessions: initialSessions)
+                        : null;
                     final gatedLaunchManager = navigationDuringLaunchResult
                         ? _GatedNativeAcpLaunchSessionManager(
                             sessions: initialSessions,
@@ -13216,7 +13291,18 @@ void registerTerminalScreenTests({required int partIndex}) {
                         : null;
                     final acpManager =
                         gatedLaunchManager ??
+                        gatedStopManager ??
                         FakeAcpSessionManager(sessions: initialSessions);
+                    if (explicitExitDuringRecovery) {
+                      acpManager.setupFailures[closingKey.value] =
+                          const AcpSetupFailure(
+                            error: AcpSessionError(
+                              kind: AcpSessionErrorKind.providerExited,
+                              message: 'The native agent process exited.',
+                            ),
+                            providerLabel: 'Pi',
+                          );
+                    }
                     if (gatedLaunchManager != null) {
                       gatedLaunchManager
                         ..startSetupState = navigationDuringLaunch
@@ -13252,7 +13338,9 @@ void registerTerminalScreenTests({required int partIndex}) {
                       tmuxSessionName: 'work',
                       remoteMuxBackend: RemoteMuxBackend.monkeyMux,
                     );
-                    session.activeNativeAcpSessionKey = closingKey;
+                    session.activeNativeAcpSessionKey = individualSiblingClose
+                        ? siblingKey
+                        : closingKey;
                     addTearDown(() => session.activeNativeAcpSessionKey = null);
                     const terminalWindow = TmuxWindow(
                       index: 0,
@@ -13294,7 +13382,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                     var gateNextSelectionLookup = false;
                     var selectionLookupStarted = false;
                     final selectionLookup = Completer<List<TmuxWindow>>();
-                    final windowChanges = navigationDuringTerminalSwitch
+                    final windowChanges =
+                        navigationDuringTerminalSwitch || terminalSwitchFailure
                         ? StreamController<TmuxWindowChangeEvent>.broadcast()
                         : null;
                     if (windowChanges != null) {
@@ -13437,7 +13526,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                       acpSessionManager: acpManager,
                       appShortcuts:
                           navigationDuringLaunch ||
-                          navigationDuringTerminalSwitch,
+                          navigationDuringTerminalSwitch ||
+                          terminalSwitchFailure,
                       goRouter: goRouter,
                     );
                     await _settle(tester);
@@ -13470,7 +13560,9 @@ void registerTerminalScreenTests({required int partIndex}) {
                     windows = [
                       terminalWindow.copyWith(isActive: !nativeReplacement),
                       replacementWindow.copyWith(isActive: nativeReplacement),
-                      if (navigationDuringTerminalSwitch) newerWindow,
+                      if (navigationDuringTerminalSwitch ||
+                          terminalSwitchFailure)
+                        newerWindow,
                     ];
                     if (staleListDuringClose) {
                       pendingListRequest = Completer<List<TmuxWindow>>();
@@ -13490,16 +13582,31 @@ void registerTerminalScreenTests({required int partIndex}) {
                       gateNextWindowClose =
                           navigationDuringClose || rekeyDuringClose;
                       gateTerminalWindowSelection =
-                          navigationDuringTerminalSwitch;
+                          navigationDuringTerminalSwitch ||
+                          terminalSwitchFailure;
                       await tester.tap(
                         find.widgetWithText(FilledButton, 'Close window'),
                       );
                     }
-                    if (navigationDuringClose || rekeyDuringClose) {
-                      for (var i = 0; i < 20 && !windowCloseStarted; i++) {
+                    if (navigationDuringClose ||
+                        rekeyDuringClose ||
+                        individualRekeyDuringClose) {
+                      for (
+                        var i = 0;
+                        i < 20 &&
+                            !(individualRekeyDuringClose
+                                ? gatedStopManager!.stopRequested.isCompleted
+                                : windowCloseStarted);
+                        i++
+                      ) {
                         await tester.pump(const Duration(milliseconds: 50));
                       }
-                      expect(windowCloseStarted, isTrue);
+                      expect(
+                        individualRekeyDuringClose
+                            ? gatedStopManager!.stopRequested.isCompleted
+                            : windowCloseStarted,
+                        isTrue,
+                      );
                       if (navigationDuringClose) {
                         tester
                             .widget<MuxWindowRow>(
@@ -13534,7 +13641,11 @@ void registerTerminalScreenTests({required int partIndex}) {
                           namedClosingKey,
                         );
                       }
-                      windowClose.complete();
+                      if (individualRekeyDuringClose) {
+                        gatedStopManager!.stopGate.complete();
+                      } else {
+                        windowClose.complete();
+                      }
                     }
                     if (staleListDuringClose) {
                       for (var i = 0; i < 20 && !refreshLookupStarted; i++) {
@@ -13552,7 +13663,18 @@ void registerTerminalScreenTests({required int partIndex}) {
                         await tester.pump(const Duration(milliseconds: 50));
                       }
                       expect(selectionLookupStarted, isTrue);
-                      if (navigationDuringTerminalSwitch) {
+                      if (explicitExitDuringRecovery) {
+                        acpManager.emit(
+                          AcpSessionManagerState(
+                            sessions: [fakeAcpSession(key: replacementKey)],
+                          ),
+                        );
+                        await tester.pump();
+                        expect(find.text('Back to windows'), findsOneWidget);
+                        await tester.tap(find.text('Back to windows'));
+                        await _settle(tester);
+                        selectionLookup.complete(windows);
+                      } else if (navigationDuringTerminalSwitch) {
                         for (final key in [
                           LogicalKeyboardKey.controlLeft,
                           LogicalKeyboardKey.metaLeft,
@@ -13611,6 +13733,42 @@ void registerTerminalScreenTests({required int partIndex}) {
                         );
                         terminalWindowSelection.complete();
                         await tester.pump();
+                      } else if (terminalSwitchFailure) {
+                        for (final key in [
+                          LogicalKeyboardKey.controlLeft,
+                          LogicalKeyboardKey.metaLeft,
+                          LogicalKeyboardKey.keyS,
+                        ]) {
+                          await tester.sendKeyDownEvent(key);
+                        }
+                        for (final key in [
+                          LogicalKeyboardKey.keyS,
+                          LogicalKeyboardKey.metaLeft,
+                          LogicalKeyboardKey.controlLeft,
+                        ]) {
+                          await tester.sendKeyUpEvent(key);
+                        }
+                        await _settle(tester);
+                        final terminalRow = find.byKey(
+                          muxWindowRowKey(terminalWindow),
+                        );
+                        expect(terminalRow, findsOneWidget);
+                        tester.widget<MuxWindowRow>(terminalRow).onTap();
+                        await tester.pump();
+                        for (
+                          var i = 0;
+                          i < 20 && !terminalWindowSelectionStarted;
+                          i++
+                        ) {
+                          await tester.pump(const Duration(milliseconds: 50));
+                        }
+                        expect(terminalWindowSelectionStarted, isTrue);
+                        selectionLookup.complete(windows);
+                        await tester.pump();
+                        terminalWindowSelection.completeError(
+                          Exception('terminal selection failed'),
+                        );
+                        await _settle(tester);
                       } else if (navigationDuringLaunchResult) {
                         final container = ProviderScope.containerOf(
                           tester.element(find.byType(TerminalScreen)),
@@ -13686,7 +13844,32 @@ void registerTerminalScreenTests({required int partIndex}) {
                     } else {
                       expect(acpManager.stopped, [closingKey.value]);
                     }
-                    if (navigationDuringTerminalSwitch) {
+                    if (individualSiblingClose) {
+                      expect(session.activeNativeAcpSessionKey, siblingKey);
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .acpSessionId,
+                        siblingKey.acpSessionId,
+                      );
+                      expect(replacementWindowSelectionCount, 0);
+                    } else if (explicitExitDuringRecovery) {
+                      expect(find.byType(AgentChatScreen), findsNothing);
+                      expect(find.byType(MonkeyTerminalView), findsOneWidget);
+                      expect(session.activeNativeAcpSessionKey, isNull);
+                    } else if (terminalSwitchFailure) {
+                      expect(
+                        tester
+                            .widget<AgentChatScreen>(
+                              find.byType(AgentChatScreen),
+                            )
+                            .bridgeId,
+                        replacementKey.bridgeId,
+                      );
+                      expect(session.activeNativeAcpSessionKey, replacementKey);
+                    } else if (navigationDuringTerminalSwitch) {
                       expect(
                         tester
                             .widget<AgentChatScreen>(
