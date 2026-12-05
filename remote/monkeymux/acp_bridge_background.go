@@ -110,12 +110,14 @@ type acpBackgroundWatchItem struct {
 // switches. All state stays strictly in memory and is cleared when the
 // provider exits.
 type acpBackgroundTracker struct {
-	calls        map[acpBackgroundKey]*acpBackgroundToolView
-	callOrder    []acpBackgroundKey
-	commands     map[acpBackgroundKey]acpBackgroundCommandItem
-	commandOrder []acpBackgroundKey
-	watches      map[acpBackgroundKey]acpBackgroundWatchItem
-	watchOrder   []acpBackgroundKey
+	calls              map[acpBackgroundKey]*acpBackgroundToolView
+	callOrder          []acpBackgroundKey
+	commands           map[acpBackgroundKey]acpBackgroundCommandItem
+	commandOrder       []acpBackgroundKey
+	watches            map[acpBackgroundKey]acpBackgroundWatchItem
+	watchOrder         []acpBackgroundKey
+	excludedWatches    map[acpBackgroundKey]struct{}
+	excludedWatchOrder []acpBackgroundKey
 }
 
 func (b *acpBridge) sessionInAnyLoadLocked(sessionID string) bool {
@@ -240,6 +242,8 @@ func (t *acpBackgroundTracker) reset() {
 	t.commandOrder = nil
 	t.watches = nil
 	t.watchOrder = nil
+	t.excludedWatches = nil
+	t.excludedWatchOrder = nil
 }
 
 func (t *acpBackgroundTracker) snapshot(now time.Time) ([]acpBackgroundCommandItem, []acpBackgroundWatchItem) {
@@ -316,10 +320,9 @@ func (t *acpBackgroundTracker) observeTool(
 			existing, hasExisting := t.watches[watchKey]
 			if watch.lifecycle == acpWatchAfterCompletion &&
 				view.status == "completed" &&
-				prevStatus == "completed" &&
-				!hasExisting {
-				// A spawn call that already completed does not resurrect
-				// workers that were killed afterward.
+				((prevStatus == "completed" && !hasExisting) || t.isExcludedWatch(watchKey)) {
+				// A spawn call that already completed or had its worker stopped
+				// does not resurrect stopped workers on duplicate updates.
 				continue
 			}
 			watchActive := false
@@ -616,6 +619,32 @@ func acpBackgroundWatchBaseKey(key acpBackgroundKey) acpBackgroundKey {
 	return acpBackgroundKey{sessionID: key.sessionID, toolCallID: key.toolCallID[:hash]}
 }
 
+func (t *acpBackgroundTracker) isExcludedWatch(key acpBackgroundKey) bool {
+	_, excluded := t.excludedWatches[key]
+	return excluded
+}
+
+func (t *acpBackgroundTracker) recordExcludedWatch(key acpBackgroundKey) {
+	if t.excludedWatches == nil {
+		t.excludedWatches = make(map[acpBackgroundKey]struct{})
+	}
+	if _, exists := t.excludedWatches[key]; exists {
+		for i, k := range t.excludedWatchOrder {
+			if k == key {
+				t.excludedWatchOrder = append(t.excludedWatchOrder[:i], t.excludedWatchOrder[i+1:]...)
+				break
+			}
+		}
+	}
+	t.excludedWatches[key] = struct{}{}
+	t.excludedWatchOrder = append(t.excludedWatchOrder, key)
+	for len(t.excludedWatchOrder) > acpBackgroundMaxTrackedCalls {
+		oldest := t.excludedWatchOrder[0]
+		t.excludedWatchOrder = t.excludedWatchOrder[1:]
+		delete(t.excludedWatches, oldest)
+	}
+}
+
 func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(itemSessionID string) bool) bool {
 	removed := t.removeCommandByTaskID(taskID, sameScope)
 	if len(t.watches) > 0 {
@@ -625,6 +654,7 @@ func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(item
 			if item, ok := t.watches[key]; ok && acpMatchesStoppedTaskID(item.TaskID, taskID) &&
 				(sameScope == nil || sameScope(item.SessionID)) {
 				delete(t.watches, key)
+				t.recordExcludedWatch(key)
 				affectedBases = append(affectedBases, acpBackgroundWatchBaseKey(key))
 				removed = true
 				continue

@@ -456,10 +456,11 @@ class AcpBackgroundWorkTracker {
             existingWatch != null && _snapshotWatchIds.contains(watchId);
         if (watch.lifecycle == AcpWatchLifecycle.afterCompletion &&
             status == AcpToolStatus.completed &&
-            previousStatus == AcpToolStatus.completed &&
-            existingWatch == null) {
-          // A spawn call that already completed does not resurrect workers that
-          // were killed afterward.
+            ((previousStatus == AcpToolStatus.completed &&
+                    existingWatch == null) ||
+                _excludedWatchIds.contains(watchId))) {
+          // A spawn call that already completed or had its worker stopped does
+          // not resurrect stopped workers on duplicate completed updates.
           continue;
         }
         final watchActive = switch (watch.lifecycle) {

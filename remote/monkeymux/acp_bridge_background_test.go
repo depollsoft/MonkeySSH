@@ -701,4 +701,17 @@ func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testin
 	if len(watches) != 0 {
 		t.Fatalf("after killing workers and posting [done], watches = %+v, want empty", watches)
 	}
+
+	// Duplicate completed updates with original rawInput after final-member and
+	// whole-group kills must not recreate stopped swarm workers.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"add_pool","name":"swarm","status":"completed","rawInput":{"action":"add","name":"pool","n":2}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"add_rev","name":"swarm","status":"completed","rawInput":{"action":"add","name":"review","tasks":["a.go","b.go"]}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bridge.mu.Lock()
+	_, remaining := bridge.background.snapshot(now)
+	bridge.mu.Unlock()
+	if len(remaining) != 0 {
+		t.Fatalf("duplicate completed spawn updates recreated stopped workers: %+v", remaining)
+	}
 }

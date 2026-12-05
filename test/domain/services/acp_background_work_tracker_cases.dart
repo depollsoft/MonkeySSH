@@ -1238,6 +1238,30 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         },
       ], promptOpen: true);
       expect(harness.tracker.state.watches.keys, ['add_wdocs']);
+
+      // Duplicate completed updates carrying original rawInput after final
+      // member kill and whole-group kill must not recreate stopped workers.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_review_n',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'review', 'n': 2},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'add_shard',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'audit',
+            'tasks': ['a.dart', 'b.dart'],
+          },
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.watches.keys, ['add_wdocs']);
     });
   });
 }
