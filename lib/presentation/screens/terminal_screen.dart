@@ -9983,9 +9983,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (requestedNavigationGeneration != _nativeAcpNavigationGeneration) {
       return Future<void>.value();
     }
-    if (!restoringViewport) {
-      _pendingNativeAcpCloseRecovery = null;
-    }
     if (opening != null && requestGeneration == null) {
       _cancelNativeAcpWindowOpen();
     }
