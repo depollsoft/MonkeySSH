@@ -261,5 +261,19 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       final clipped = acpUserTextPreview(emojiRun, maxChars: 5);
       expect(clipped, '🙂🙂');
     });
+
+    test('acpUserTextPreview stays bounded on a large single-line paste', () {
+      final hugeSingleLine = 'a' * (5 * 1024 * 1024);
+      // Warm up once before timing repeated preview builds.
+      expect(acpUserTextPreview(hugeSingleLine), 'a' * 480);
+
+      final watch = Stopwatch()..start();
+      for (var i = 0; i < 20; i++) {
+        final preview = acpUserTextPreview(hugeSingleLine);
+        expect(preview.length, 480);
+      }
+      watch.stop();
+      expect(watch.elapsedMilliseconds, lessThan(200));
+    });
   });
 }

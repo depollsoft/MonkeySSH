@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thread_projection.dart';
 
 // A tiny valid 1x1 PNG.
@@ -461,83 +462,125 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       },
     );
 
-    test('large user text stays one compact child until expanded into seamless chunks', () {
-      final largePaste = List.generate(
-        200,
-        (index) => '2026-12-05T18:55:$index DEBUG acp.transport payload',
-      ).join('\n');
-      final entries = <AcpTimelineEntry>[
-        const AcpAssistantMessageEntry(id: 'before', markdown: 'earlier'),
-        AcpUserPromptEntry(
-          id: 'prompt-paste',
-          parts: [
-            const AcpTextPart('Look at these logs:'),
-            AcpTextPart(largePaste),
-          ],
-        ),
-        const AcpAssistantMessageEntry(id: 'after', markdown: 'investigating'),
-      ];
+    test(
+      'large user text keeps stable per-part keys collapsed and expanded',
+      () {
+        final largePaste = List.generate(
+          200,
+          (index) => '2026-12-05T18:55:$index DEBUG acp.transport payload',
+        ).join('\n');
+        final shortMultilinePaste = List.generate(
+          24,
+          (index) => 'line $index',
+        ).join('\n');
+        expect(shortMultilinePaste.length, lessThan(kAcpTextVirtualChunkChars));
+        expect(shouldCollapseAcpUserText(shortMultilinePaste), isTrue);
 
-      final collapsed = buildAcpThreadChildren(
-        entries,
-        startEntryIndex: 1,
-        endEntryIndex: 2,
-      );
-      expect(collapsed, hasLength(1));
-      expect(collapsed.single.keyValue, 'prompt-paste');
-      expect(
-        estimateAcpThreadChildCount(
+        final entries = <AcpTimelineEntry>[
+          const AcpAssistantMessageEntry(id: 'before', markdown: 'earlier'),
+          AcpUserPromptEntry(
+            id: 'prompt-paste',
+            parts: [
+              const AcpTextPart('Look at these logs:'),
+              AcpTextPart(largePaste),
+              AcpTextPart(shortMultilinePaste),
+            ],
+          ),
+          const AcpAssistantMessageEntry(
+            id: 'after',
+            markdown: 'investigating',
+          ),
+        ];
+
+        final collapsed = buildAcpThreadChildren(
           entries,
           startEntryIndex: 1,
           endEntryIndex: 2,
-        ),
-        1,
-      );
+        );
+        expect(collapsed.map((child) => child.keyValue), [
+          'prompt-paste',
+          'prompt-paste-user-p1',
+          'prompt-paste-user-p2',
+        ]);
+        expect(
+          estimateAcpThreadChildCount(
+            entries,
+            startEntryIndex: 1,
+            endEntryIndex: 2,
+          ),
+          3,
+        );
 
-      final window = projectAcpThreadWindow(entries);
-      expect(window.startEntryIndex, 0);
-      expect(window.initialVisibleChildren, 3);
+        final window = projectAcpThreadWindow(entries);
+        expect(window.startEntryIndex, 0);
+        expect(window.initialVisibleChildren, 5);
 
-      final partKey = acpUserPromptPartExpansionKey('prompt-paste', 1);
-      final expanded = buildAcpThreadChildren(
-        entries,
-        startEntryIndex: 1,
-        endEntryIndex: 2,
-        expandedActivities: {partKey},
-      );
-      expect(expanded.length, greaterThan(3));
-      expect(expanded.first.keyValue, 'prompt-paste');
-      expect(expanded.first.userContinuesPreviousText, isFalse);
-      expect(expanded.first.userContinuesIntoNextText, isFalse);
+        final prompt = entries[1] as AcpUserPromptEntry;
+        final part1Key = acpUserPromptPartExpansionKey('prompt-paste', 1);
+        final part2Key = acpUserPromptPartExpansionKey('prompt-paste', 2);
 
-      expect(expanded[1].keyValue, 'prompt-paste-user-p1');
-      expect(expanded[1].userContinuesPreviousText, isFalse);
-      expect(expanded[1].userContinuesIntoNextText, isTrue);
+        // Search keys for non-collapsible part 0 expand nothing; part 2
+        // expands only part 2 while keeping its exact child key visible.
+        expect(
+          acpUserPromptExpansionKeysForChildKey(prompt, 'prompt-paste'),
+          isEmpty,
+        );
+        expect(
+          acpUserPromptExpansionKeysForChildKey(prompt, 'prompt-paste-user-p2'),
+          [part2Key],
+        );
 
-      expect(expanded[2].keyValue, 'prompt-paste-user-p1-1');
-      expect(expanded[2].userContinuesPreviousText, isTrue);
+        final onlyPart2Expanded = buildAcpThreadChildren(
+          entries,
+          startEntryIndex: 1,
+          endEntryIndex: 2,
+          expandedActivities: {part2Key},
+        );
+        expect(onlyPart2Expanded.map((child) => child.keyValue), [
+          'prompt-paste',
+          'prompt-paste-user-p1',
+          'prompt-paste-user-p2',
+        ]);
 
-      expect(expanded.last.userContinuesPreviousText, isTrue);
-      expect(expanded.last.userContinuesIntoNextText, isFalse);
+        final expanded = buildAcpThreadChildren(
+          entries,
+          startEntryIndex: 1,
+          endEntryIndex: 2,
+          expandedActivities: {part1Key, part2Key},
+        );
+        expect(expanded.length, greaterThan(4));
+        expect(expanded.first.keyValue, 'prompt-paste');
+        expect(expanded.first.userContinuesPreviousText, isFalse);
+        expect(expanded.first.userContinuesIntoNextText, isFalse);
 
-      // Search (expandedActivities: null) produces identical child keys.
-      final searchable = buildAcpThreadChildren(
-        entries,
-        startEntryIndex: 1,
-        endEntryIndex: 2,
-        expandedActivities: null,
-      );
-      expect(
-        searchable.map((child) => child.keyValue),
-        expanded.map((child) => child.keyValue),
-      );
-      expect(
-        acpUserPromptExpansionKeysForChildKey(
-          entries[1] as AcpUserPromptEntry,
-          expanded.last.keyValue,
-        ),
-        [partKey],
-      );
-    });
+        expect(expanded[1].keyValue, 'prompt-paste-user-p1');
+        expect(expanded[1].userContinuesPreviousText, isFalse);
+        expect(expanded[1].userContinuesIntoNextText, isTrue);
+
+        expect(expanded[2].keyValue, 'prompt-paste-user-p1-1');
+        expect(expanded[2].userContinuesPreviousText, isTrue);
+
+        final part1Last = expanded[expanded.length - 2];
+        expect(part1Last.userContinuesPreviousText, isTrue);
+        expect(part1Last.userContinuesIntoNextText, isFalse);
+        expect(expanded.last.keyValue, 'prompt-paste-user-p2');
+
+        // Search (expandedActivities: null) produces identical child keys.
+        final searchable = buildAcpThreadChildren(
+          entries,
+          startEntryIndex: 1,
+          endEntryIndex: 2,
+          expandedActivities: null,
+        );
+        expect(
+          searchable.map((child) => child.keyValue),
+          expanded.map((child) => child.keyValue),
+        );
+        expect(
+          acpUserPromptExpansionKeysForChildKey(prompt, part1Last.keyValue),
+          [part1Key],
+        );
+      },
+    );
   });
 }

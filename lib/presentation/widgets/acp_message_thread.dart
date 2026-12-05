@@ -270,6 +270,8 @@ class AcpMessageThread extends StatefulWidget {
     this.onTargetAtTopChanged,
     this.initialScrollAnchor,
     this.onScrollAnchorChanged,
+    this.initialExpandedActivities = const <String>{},
+    this.onExpandedActivitiesChanged,
     this.entryActions,
     this.bottomOverlayInset = 0,
   });
@@ -400,6 +402,15 @@ class AcpMessageThread extends StatefulWidget {
   /// during a build.
   final ValueChanged<AcpThreadScrollAnchor?>? onScrollAnchorChanged;
 
+  /// Activity and large-prompt disclosure keys expanded in an earlier thread
+  /// for this conversation, so restoring a retained scroll offset lays out the
+  /// same rows.
+  final Set<String> initialExpandedActivities;
+
+  /// Reports the expanded disclosure keys whenever they change. It can be
+  /// called during a build.
+  final ValueChanged<Set<String>>? onExpandedActivitiesChanged;
+
   /// The actions menu under top-level entries: copy, time and fork points.
   final AcpEntryActions? entryActions;
 
@@ -421,7 +432,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   ScrollController? _ownedController;
   List<AcpTimelineEntry>? _threadEntries;
   int? _splitBeforeEntryIndex;
-  final _expandedActivities = <String>{};
+  late final Set<String> _expandedActivities = <String>{
+    ...widget.initialExpandedActivities,
+  };
+  final Map<String, FocusNode> _userPromptToggleFocusNodes =
+      <String, FocusNode>{};
   bool _hasInitializedAnchor = false;
   AcpThreadScrollAnchor? _scrollAnchor;
   int _anchorRunStartEntryIndex = 0;
@@ -570,6 +585,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         root.body != null &&
         _expandedActivities.add(root.id)) {
       _refreshTranscriptDisclosure();
+      _notifyExpandedActivitiesChanged();
     } else if (root is AcpUserPromptEntry) {
       var expanded = false;
       for (final key in acpUserPromptExpansionKeysForChildKey(
@@ -578,7 +594,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       )) {
         if (_expandedActivities.add(key)) expanded = true;
       }
-      if (expanded) _refreshTranscriptDisclosure();
+      if (expanded) {
+        _refreshTranscriptDisclosure();
+        _notifyExpandedActivitiesChanged();
+      }
     }
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
@@ -663,6 +682,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _promptNavigationHideTimer?.cancel();
     _controller.removeListener(_scheduleStickyUpdate);
     _ownedController?.dispose();
+    for (final node in _userPromptToggleFocusNodes.values) {
+      node.dispose();
+    }
+    _userPromptToggleFocusNodes.clear();
     super.dispose();
   }
 
@@ -682,6 +705,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _threadEntries = widget.entries;
     _splitBeforeEntryIndex = nextSplit;
     _updateQueueMarkers();
+    _pruneUserPromptToggleFocusNodes();
 
     if (widget.entries.isEmpty) {
       _hasInitializedAnchor = false;
@@ -945,6 +969,50 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _reportScrollAnchor();
   }
 
+  void _notifyExpandedActivitiesChanged() {
+    widget.onExpandedActivitiesChanged?.call(
+      Set<String>.unmodifiable(_expandedActivities),
+    );
+  }
+
+  FocusNode _userPromptToggleFocusNode(String entryId, int partIndex) {
+    final key = acpUserPromptPartExpansionKey(entryId, partIndex);
+    return _userPromptToggleFocusNodes.putIfAbsent(
+      key,
+      () => FocusNode(debugLabel: 'acp-user-text-toggle-$key'),
+    );
+  }
+
+  void _pruneUserPromptToggleFocusNodes() {
+    if (_userPromptToggleFocusNodes.isEmpty) return;
+    final entryIds = <String>{for (final entry in widget.entries) entry.id};
+    final staleKeys = <String>[];
+    for (final key in _userPromptToggleFocusNodes.keys) {
+      final separator = key.lastIndexOf('#part-');
+      final entryId = separator < 0 ? key : key.substring(0, separator);
+      if (!entryIds.contains(entryId)) {
+        staleKeys.add(key);
+      }
+    }
+    for (final key in staleKeys) {
+      _userPromptToggleFocusNodes.remove(key)?.dispose();
+    }
+  }
+
+  Future<void> _restoreUserPromptToggleFocus(String key) async {
+    if (!mounted) return;
+    var node = _userPromptToggleFocusNodes[key];
+    if (node == null) return;
+    if (node.context == null) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      node = _userPromptToggleFocusNodes[key];
+    }
+    if (node != null && node.canRequestFocus && node.context != null) {
+      node.requestFocus();
+    }
+  }
+
   void _toggleActivity(String id) {
     _userOwnsScrollPosition = true;
     widget.onStickyPromptTap?.call();
@@ -952,6 +1020,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       if (!_expandedActivities.remove(id)) _expandedActivities.add(id);
       _refreshTranscriptDisclosure();
     });
+    _notifyExpandedActivitiesChanged();
     _scheduleStickyUpdate();
   }
 
@@ -972,8 +1041,38 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     int entryIndex,
     int partIndex, {
     bool scrollToEntryOnCollapse = false,
+    bool restoreFocus = false,
   }) {
     final key = acpUserPromptPartExpansionKey(entry.id, partIndex);
+    final partChildKey = acpUserPromptSegmentKey(
+      entry.id,
+      sourcePartIndex: partIndex,
+      chunkIndex: 0,
+    );
+    double? preservedEarlierTopInset;
+    final earlierIndex = _earlierChildIndexByKey[partChildKey];
+    if (earlierIndex != null &&
+        !scrollToEntryOnCollapse &&
+        _controller.hasClients) {
+      final minTop = _stickyPromptIndex != null && _stickyPromptFits
+          ? _stickyPromptHeight
+          : 0.0;
+      final box = _findMaterializedSliverChild(_earlierSliverKey, earlierIndex);
+      if (box != null && box.attached) {
+        final viewport = RenderAbstractViewport.maybeOf(box);
+        if (viewport != null) {
+          final currentTop =
+              viewport.getOffsetToReveal(box, 0).offset -
+              _controller.position.pixels;
+          final maxTop = math.max(
+            minTop,
+            _controller.position.viewportDimension - 120.0,
+          );
+          preservedEarlierTopInset = currentTop.clamp(minTop, maxTop);
+        }
+      }
+      preservedEarlierTopInset ??= minTop;
+    }
     _userOwnsScrollPosition = true;
     widget.onStickyPromptTap?.call();
     var collapsed = false;
@@ -985,22 +1084,73 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
       _refreshTranscriptDisclosure();
     });
+    _notifyExpandedActivitiesChanged();
     _scheduleStickyUpdate();
     if (collapsed && scrollToEntryOnCollapse) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted ||
-            entryIndex < 0 ||
-            entryIndex >= widget.entries.length ||
-            widget.entries[entryIndex].id != entry.id) {
-          return;
-        }
-        unawaited(
-          _scrollEntryIntoView(
-            entryIndex,
-            childKey: entry.id,
-            topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
-          ),
-        );
+        unawaited(() async {
+          if (!mounted) return;
+          if (entryIndex >= 0 &&
+              entryIndex < widget.entries.length &&
+              widget.entries[entryIndex].id == entry.id) {
+            await _scrollEntryIntoView(
+              entryIndex,
+              childKey: partChildKey,
+              topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
+            );
+          }
+          if (restoreFocus) {
+            await _restoreUserPromptToggleFocus(key);
+          }
+        }());
+      });
+    } else if (preservedEarlierTopInset != null) {
+      final targetTopInset = preservedEarlierTopInset;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(() async {
+          if (!mounted) return;
+          if (_controller.hasClients &&
+              entryIndex >= 0 &&
+              entryIndex < widget.entries.length &&
+              widget.entries[entryIndex].id == entry.id) {
+            final newEarlierIndex = _earlierChildIndexByKey[partChildKey];
+            final box = newEarlierIndex == null
+                ? null
+                : _findMaterializedSliverChild(
+                    _earlierSliverKey,
+                    newEarlierIndex,
+                  );
+            if (box != null && box.attached) {
+              final viewport = RenderAbstractViewport.maybeOf(box);
+              if (viewport != null) {
+                final position = _controller.position;
+                final destination =
+                    (viewport.getOffsetToReveal(box, 0).offset - targetTopInset)
+                        .clamp(
+                          position.minScrollExtent,
+                          position.maxScrollExtent,
+                        );
+                if ((destination - position.pixels).abs() > 0.5) {
+                  _controller.jumpTo(destination);
+                }
+              }
+            } else {
+              await _scrollEntryIntoView(
+                entryIndex,
+                childKey: partChildKey,
+                topInset: targetTopInset,
+              );
+            }
+          }
+          if (restoreFocus) {
+            await _restoreUserPromptToggleFocus(key);
+          }
+        }());
+      });
+    } else if (restoreFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(_restoreUserPromptToggleFocus(key));
       });
     }
   }
@@ -2121,13 +2271,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onTapPath: acpPathTapHandler(widget.onTapLink),
           expandedPartIndices: _expandedUserPromptPartIndices(entry),
           onTogglePartExpanded:
-              (partIndex, {bool scrollToEntryOnCollapse = false}) =>
-                  _toggleUserPromptPart(
-                    entry,
-                    entryIndex,
-                    partIndex,
-                    scrollToEntryOnCollapse: scrollToEntryOnCollapse,
-                  ),
+              (
+                partIndex, {
+                bool scrollToEntryOnCollapse = false,
+                bool restoreFocus = false,
+              }) => _toggleUserPromptPart(
+                entry,
+                entryIndex,
+                partIndex,
+                scrollToEntryOnCollapse: scrollToEntryOnCollapse,
+                restoreFocus: restoreFocus,
+              ),
+          toggleFocusNodeForPart: (partIndex) =>
+              _userPromptToggleFocusNode(entry.id, partIndex),
           trailing: corner?.toggle,
           trailingActions: corner?.icons,
         );
@@ -2284,13 +2440,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         continuesIntoNextText: threadChild.userContinuesIntoNextText,
         expandedPartIndices: _expandedUserPromptPartIndices(entry),
         onTogglePartExpanded:
-            (partIndex, {bool scrollToEntryOnCollapse = false}) =>
-                _toggleUserPromptPart(
-                  entry,
-                  threadChild.entryIndex,
-                  partIndex,
-                  scrollToEntryOnCollapse: scrollToEntryOnCollapse,
-                ),
+            (
+              partIndex, {
+              bool scrollToEntryOnCollapse = false,
+              bool restoreFocus = false,
+            }) => _toggleUserPromptPart(
+              entry,
+              threadChild.entryIndex,
+              partIndex,
+              scrollToEntryOnCollapse: scrollToEntryOnCollapse,
+              restoreFocus: restoreFocus,
+            ),
+        toggleFocusNodeForPart: (partIndex) =>
+            _userPromptToggleFocusNode(entry.id, partIndex),
         imageResolver: widget.imageResolver,
         onTapImage: widget.onTapImage,
         onOpenResource: widget.onOpenResource,

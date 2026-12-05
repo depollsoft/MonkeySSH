@@ -179,48 +179,39 @@ Iterable<String> acpUserPromptExpansionKeysForChildKey(
   AcpUserPromptEntry entry,
   String childKey,
 ) sync* {
-  if (childKey == entry.id) {
-    for (var i = 0; i < entry.parts.length; i++) {
-      if (entry.parts[i] case AcpTextPart(:final text)
-          when shouldCollapseAcpUserText(text) &&
-              (i == 0 || text.length <= kAcpTextVirtualChunkChars)) {
-        yield acpUserPromptPartExpansionKey(entry.id, i);
-      }
-    }
+  final sourceIndex = _userPromptSourceIndexForChildKey(entry.id, childKey);
+  if (sourceIndex == null ||
+      sourceIndex < 0 ||
+      sourceIndex >= entry.parts.length) {
     return;
   }
-  if (childKey.startsWith('${entry.id}-user-part-')) {
-    if (entry.parts.isNotEmpty &&
-        entry.parts[0] is AcpTextPart &&
-        shouldCollapseAcpUserText((entry.parts[0] as AcpTextPart).text)) {
-      yield acpUserPromptPartExpansionKey(entry.id, 0);
-    }
-    return;
-  }
-  final prefix = '${entry.id}-user-p';
-  if (!childKey.startsWith(prefix)) return;
-  final rest = childKey.substring(prefix.length);
-  final dash = rest.indexOf('-');
-  final index = int.tryParse(dash < 0 ? rest : rest.substring(0, dash));
-  if (index == null || index < 0 || index >= entry.parts.length) return;
-  if (entry.parts[index] case AcpTextPart(:final text)
+  if (entry.parts[sourceIndex] case AcpTextPart(:final text)
       when shouldCollapseAcpUserText(text)) {
-    yield acpUserPromptPartExpansionKey(entry.id, index);
+    yield acpUserPromptPartExpansionKey(entry.id, sourceIndex);
   }
 }
 
-bool _userPromptNeedsVirtualSplit(
-  AcpUserPromptEntry entry,
-  Set<String>? expandedActivities,
-) {
-  for (var i = 0; i < entry.parts.length; i++) {
-    if (entry.parts[i] case AcpTextPart(:final text)
-        when text.length > kAcpTextVirtualChunkChars &&
-            isAcpUserPromptPartExpanded(entry, i, expandedActivities)) {
-      return true;
-    }
+int? _userPromptSourceIndexForChildKey(String entryId, String childKey) {
+  if (childKey == entryId || childKey.startsWith('$entryId-user-part-')) {
+    return 0;
   }
-  return false;
+  final prefix = '$entryId-user-p';
+  if (!childKey.startsWith(prefix)) return null;
+  final rest = childKey.substring(prefix.length);
+  final dash = rest.indexOf('-');
+  return int.tryParse(dash < 0 ? rest : rest.substring(0, dash));
+}
+
+/// Whether [entry] emits per-part segments so search and display address the
+/// same stable child keys regardless of which collapsible parts are open.
+bool _userPromptUsesPartSegments(AcpUserPromptEntry entry) {
+  var hasCollapsible = false;
+  for (final part in entry.parts) {
+    if (part is! AcpTextPart) continue;
+    if (part.text.length > kAcpTextVirtualChunkChars) return true;
+    if (shouldCollapseAcpUserText(part.text)) hasCollapsible = true;
+  }
+  return hasCollapsible && entry.parts.length > 1;
 }
 
 const int _maxInitialTailChildren = 48;
@@ -456,7 +447,7 @@ int _estimateEntryChildCount(
   Set<String>? expandedActivities,
 ) {
   if (entry case AcpUserPromptEntry(:final parts)
-      when _userPromptNeedsVirtualSplit(entry, expandedActivities)) {
+      when _userPromptUsesPartSegments(entry)) {
     var segments = 0;
     for (var i = 0; i < parts.length; i++) {
       if (parts[i] case AcpTextPart(:final text)
@@ -494,7 +485,7 @@ void _addEntryChildren(
   Set<String>? expandedActivities,
 ) {
   if (entry case AcpUserPromptEntry(:final parts)
-      when _userPromptNeedsVirtualSplit(entry, expandedActivities)) {
+      when _userPromptUsesPartSegments(entry)) {
     final built = <AcpThreadChild>[];
     for (var sourceIndex = 0; sourceIndex < parts.length; sourceIndex++) {
       final part = parts[sourceIndex];
@@ -638,7 +629,16 @@ projectAcpThreadWindow(
               _ => 128,
             };
       final last = entryChildren[unitEnd - 1];
-      if ((last.markdownPartCount ?? last.userPartCount ?? 1) > 1 ||
+      var unitHasVirtualChunks = (last.markdownPartCount ?? 1) > 1;
+      if (!unitHasVirtualChunks) {
+        for (var i = unitStart; i < unitEnd; i++) {
+          if ((entryChildren[i].userTextChunkCount ?? 1) > 1) {
+            unitHasVirtualChunks = true;
+            break;
+          }
+        }
+      }
+      if (unitHasVirtualChunks ||
           unitSourceChars > _maxInitialTailSourceChars) {
         // For oversized content, mount only its final virtual segment plus any
         // already-selected lightweight rows after it. This is the critical

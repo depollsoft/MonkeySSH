@@ -69,11 +69,16 @@ String acpUserTextPreview(String text, {int maxLines = 4, int maxChars = 480}) {
   var start = 0;
   var lineStart = 0;
   while (lineStart < scanLimit) {
-    final newline = text.indexOf('\n', lineStart);
-    final lineEnd = newline < 0 || newline > scanLimit ? scanLimit : newline;
+    var lineEnd = scanLimit;
+    var hasNewline = false;
     var hasNonWhitespace = false;
-    for (var i = lineStart; i < lineEnd; i++) {
+    for (var i = lineStart; i < scanLimit; i++) {
       final unit = text.codeUnitAt(i);
+      if (unit == 0x0A) {
+        lineEnd = i;
+        hasNewline = true;
+        break;
+      }
       if (unit != 0x20 && unit != 0x09 && unit != 0x0D) {
         hasNonWhitespace = true;
         break;
@@ -83,29 +88,25 @@ String acpUserTextPreview(String text, {int maxLines = 4, int maxChars = 480}) {
       start = lineStart;
       break;
     }
-    if (newline < 0 || newline >= scanLimit) {
+    if (!hasNewline) {
       start = 0;
       break;
     }
-    lineStart = newline + 1;
+    lineStart = lineEnd + 1;
   }
   final endLimit = start + maxChars < text.length
       ? start + maxChars
       : text.length;
-  var end = start;
+  var end = endLimit;
   var lines = 0;
-  while (end < endLimit) {
-    final newline = text.indexOf('\n', end);
-    if (newline < 0 || newline >= endLimit) {
-      end = endLimit;
-      break;
+  for (var i = start; i < endLimit; i++) {
+    if (text.codeUnitAt(i) == 0x0A) {
+      lines++;
+      if (lines >= maxLines) {
+        end = i;
+        break;
+      }
     }
-    lines++;
-    if (lines >= maxLines) {
-      end = newline;
-      break;
-    }
-    end = newline + 1;
   }
   if (end > start &&
       end < text.length &&
