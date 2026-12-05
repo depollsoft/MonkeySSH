@@ -51,6 +51,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           session,
           any(),
           forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
           onUpdate: any(named: 'onUpdate'),
         ),
       ).thenAnswer((_) async => {});
@@ -87,8 +88,12 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       model.initialize();
       await pumpEventQueue();
       verify(
-        () =>
-            service.readUsage(session, any(), onUpdate: any(named: 'onUpdate')),
+        () => service.readUsage(
+          session,
+          any(),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
       ).called(1);
       await model.refresh();
       await pumpEventQueue();
@@ -97,6 +102,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           session,
           any(),
           forceRefresh: true,
+          shouldContinue: any(named: 'shouldContinue'),
           onUpdate: any(named: 'onUpdate'),
         ),
       ).called(1);
@@ -145,6 +151,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             session,
             any(),
             forceRefresh: any(named: 'forceRefresh'),
+            shouldContinue: any(named: 'shouldContinue'),
             onUpdate: any(named: 'onUpdate'),
           ),
         ).thenAnswer((_) async {
@@ -171,6 +178,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             session,
             any(),
             forceRefresh: any(named: 'forceRefresh'),
+            shouldContinue: any(named: 'shouldContinue'),
             onUpdate: any(named: 'onUpdate'),
           ),
         ).called(1);
@@ -360,6 +368,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           session,
           any(),
           forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
           onUpdate: any(named: 'onUpdate'),
         ),
       );
@@ -577,17 +586,21 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     test('streaming usage updates clear checking state per agent', () async {
       final usageCompleter = Completer<Map<String, AgentUsage>>();
       late void Function(Map<String, AgentUsage>) onUpdate;
+      late bool Function() shouldContinue;
       when(
         () => service.readUsage(
           session,
           any(),
           forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
           onUpdate: any(named: 'onUpdate'),
         ),
       ).thenAnswer((invocation) {
         onUpdate =
             invocation.namedArguments[#onUpdate]
                 as void Function(Map<String, AgentUsage>);
+        shouldContinue =
+            invocation.namedArguments[#shouldContinue] as bool Function();
         return usageCompleter.future;
       });
 
@@ -595,6 +608,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final firstId = runtimes.first.definition.id;
       final secondId = runtimes[1].definition.id;
       expect(model.checkingUsage, isTrue);
+      expect(shouldContinue(), isTrue);
       expect(model.isCheckingUsage(firstId), isTrue);
       expect(model.isCheckingUsage(secondId), isTrue);
 
@@ -602,6 +616,15 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       expect(model.usage[firstId]?.status, AgentUsageStatus.available);
       expect(model.isCheckingUsage(firstId), isFalse);
       expect(model.isCheckingUsage(secondId), isTrue);
+
+      // Once all tracked rows have streamed in, none should flip back to
+      // checking even while the outer probe future is still finishing.
+      onUpdate({
+        secondId: const AgentUsage(status: AgentUsageStatus.notReported),
+      });
+      expect(model.checkingUsage, isTrue);
+      expect(model.isCheckingUsage(firstId), isFalse);
+      expect(model.isCheckingUsage(secondId), isFalse);
 
       usageCompleter.complete({
         firstId: const AgentUsage(status: AgentUsageStatus.available),
@@ -611,6 +634,21 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       expect(model.checkingUsage, isFalse);
       expect(model.isCheckingUsage(secondId), isFalse);
       expect(model.usage[secondId]?.status, AgentUsageStatus.notReported);
+
+      model.dispose();
+      expect(shouldContinue(), isFalse);
+    });
+
+    test('initialize and recheck invalidate cached resolved PATH', () async {
+      model.initialize();
+      await pumpEventQueue();
+      verify(() => service.invalidateResolvedPath(session)).called(1);
+
+      final target = runtimes.first;
+      when(() => service.inspect(session, target.definition))
+          .thenAnswer((_) async => target);
+      await model.recheck(target);
+      verify(() => service.invalidateResolvedPath(session)).called(1);
     });
 
     test(

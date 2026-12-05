@@ -112,6 +112,8 @@ class _PreviewManagement extends Fake implements AgentManagementService {
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
     bool forceRefresh = false,
+    bool Function()? shouldContinue,
+    void Function(Map<String, AgentUsage>)? onUpdate,
   }) async => {
     for (final runtime in runtimes)
       runtime.definition.id: _sampleUsage(runtime.definition.id),
@@ -212,6 +214,7 @@ class _PreviewManagement extends Fake implements AgentManagementService {
     SshSession session,
     AgentRuntimeDefinition definition, {
     SshExecPriority priority = SshExecPriority.normal,
+    bool preferVersionCommand = false,
   }) async {
     await Future<void>.delayed(const Duration(milliseconds: 650));
     return _runtimes.firstWhere(

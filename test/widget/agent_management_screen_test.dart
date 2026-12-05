@@ -46,6 +46,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) async => {});
@@ -240,6 +241,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);
@@ -280,6 +282,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).called(2);
@@ -296,6 +299,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((call) {
@@ -347,6 +351,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);
@@ -741,6 +746,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);
@@ -784,6 +790,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) async => usage);
@@ -848,6 +855,7 @@ void main() {
         session,
         any(),
         forceRefresh: any(named: 'forceRefresh'),
+        shouldContinue: any(named: 'shouldContinue'),
         onUpdate: any(named: 'onUpdate'),
       ),
     ).thenAnswer((_) => pending.future);

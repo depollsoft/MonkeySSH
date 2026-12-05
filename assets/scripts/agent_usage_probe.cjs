@@ -251,9 +251,30 @@ function runJson(executable, args, parse = JSON.parse, timeoutMs = 12000) {
 }
 function execFileText(exe, args, {timeout = 2000, maxBuffer = 65536} = {}) {
   return new Promise((resolve, reject) => {
-    cp.execFile(exe, args, {encoding: 'utf8', timeout, maxBuffer}, (error, stdout) => {
-      if (error) reject(error);
-      else resolve(String(stdout || ''));
+    const child = cp.spawn(exe, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    let output = '', done = false;
+    const finish = (error, result) => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      if (error) { stop(child); reject(error); } else resolve(result);
+    };
+    const timer = setTimeout(() => finish(new Error('timeout')), Math.max(100, timeout));
+    child.on('error', error => finish(error));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (Buffer.byteLength(output) > maxBuffer) finish(new Error('maxBuffer'));
+    });
+    child.on('close', code => {
+      if (code === 0) finish(null, output);
+      else {
+        const error = new Error(`exit ${code}`);
+        error.code = code;
+        finish(error);
+      }
     });
   });
 }
@@ -423,16 +444,13 @@ function antigravityVersionAtLeast(version, minMajor, minMinor, minPatch) {
 function antigravitySupportsHeadlessUsage(versionText) {
   return antigravityVersionAtLeast(parseAntigravityVersion(versionText), 1, 1, 11);
 }
-async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000, knownVersion = null) {
+async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000) {
   if (!executable) return null;
-  let version = knownVersion ? parseAntigravityVersion(knownVersion) : null;
-  if (!version) {
-    const versionRemaining = deadline - Date.now();
-    if (versionRemaining <= 250) throw new Error('timeout');
-    let versionText = '';
-    try { versionText = await run(executable, ['--version'], String, Math.min(versionTimeoutMs, versionRemaining)); } catch { return null; }
-    version = parseAntigravityVersion(versionText);
-  }
+  const versionRemaining = deadline - Date.now();
+  if (versionRemaining <= 250) throw new Error('timeout');
+  let versionText = '';
+  try { versionText = await run(executable, ['--version'], String, Math.min(versionTimeoutMs, versionRemaining)); } catch { return null; }
+  const version = parseAntigravityVersion(versionText);
   if (!antigravityVersionAtLeast(version, 1, 1, 11)) return null;
   const remaining = deadline - Date.now();
   if (remaining <= 250) throw new Error('timeout');
@@ -588,11 +606,18 @@ async function antigravityPorts(deadline = Date.now() + 4000) {
         for (const item of parseAntigravityLsof(output, csrf, pid)) listeners.set(`${item.host}:${item.port}`, item);
       } else {
         const fds = path.join('/proc', pid, 'fd');
-        const sockets = new Set(fs.readdirSync(fds).flatMap(fd => {
-          try { const m = /^socket:\[(\d+)\]$/.exec(fs.readlinkSync(path.join(fds, fd))); return m ? [m[1]] : []; } catch { return []; }
-        }));
+        const entries = await fs.promises.readdir(fds);
+        const sockets = new Set();
+        for (const fd of entries) {
+          if (Date.now() > scanDeadline) throw new Error('unavailable');
+          try {
+            const m = /^socket:\[(\d+)\]$/.exec(await fs.promises.readlink(path.join(fds, fd)));
+            if (m) sockets.add(m[1]);
+          } catch {}
+        }
         for (const [version, ipv6] of [['tcp', false], ['tcp6', true]]) {
-          const content = fs.readFileSync(path.join('/proc', pid, 'net', version), 'utf8');
+          if (Date.now() > scanDeadline) throw new Error('unavailable');
+          const content = await fs.promises.readFile(path.join('/proc', pid, 'net', version), 'utf8');
           for (const item of parseAntigravityProcNet(content, ipv6, sockets, csrf, pid)) listeners.set(`${item.host}:${item.port}`, item);
         }
       }
@@ -652,7 +677,6 @@ async function antigravity(executable = '', options = {}) {
     cli = antigravityCli,
     timeoutMs = 14000,
     versionTimeoutMs = 3000,
-    knownVersion = null,
   } = options;
   const deadline = Date.now() + timeoutMs;
 
@@ -660,7 +684,7 @@ async function antigravity(executable = '', options = {}) {
   let cliSupported = false;
   if (executable) {
     try {
-      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs, knownVersion);
+      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs);
       if (cliResult != null) {
         cliSupported = true;
         if (cliResult.windows?.length || cliResult.status) return cliResult;
@@ -932,7 +956,7 @@ async function multiProvider(id, accounts = configuredAccounts(id), reader = pro
     ...(retry > 0 ? {retryAfterSeconds: retry} : {})};
 }
 
-async function probe(id, executable, knownVersion = null) {
+async function probe(id, executable) {
   try {
     let result;
     if (id === 'claude') result = await claude();
@@ -943,7 +967,7 @@ async function probe(id, executable, knownVersion = null) {
     else if (id === 'muse') result = museUsage(await runJson(executable, ['usage', '--json']));
     else if (id === 'grok') result = await grok();
     else if (id === 'cursor') result = await cursor();
-    else if (id === 'antigravity') result = await antigravity(executable, knownVersion ? {knownVersion} : {});
+    else if (id === 'antigravity') result = await antigravity(executable);
     else if (id === 'openclaw') result = openclawUsage(await runJson(executable, ['status', '--usage', '--json']));
     else if (id === 'opencode') {
       const exported = await openCodeAccounts(executable);
@@ -960,15 +984,8 @@ module.exports = {hermesHome, requestJson, retryAfterSeconds, claude, cursor, pr
   antigravitySupportsHeadlessUsage, antigravityCli, extractAntigravityCsrf, parseAntigravityLsof, parseAntigravityProcNet, parseAntigravityWindowsListeners, openclawUsage, museUsage, openCodeLimitsUsage, openCodeReader, codexOAuthUsage, copilotOAuthUsage, openrouterUsage, nousUsage, configuredAccounts, openCodeAccounts, multiProvider, antigravity, rpc, probe};
 if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
   const input = JSON.parse(Buffer.from(process.argv[process.env.MONKEYSSH_USAGE_PROBE === '1' ? 1 : 2], 'base64').toString());
-  let versions = {};
-  if (process.env.MONKEYSSH_AGENT_VERSIONS) {
-    try {
-      const parsed = JSON.parse(process.env.MONKEYSSH_AGENT_VERSIONS);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) versions = parsed;
-    } catch {}
-  }
   Promise.all(Object.entries(input).map(async ([id, executable]) => {
-    const result = await probe(id, executable, typeof versions[id] === 'string' ? versions[id] : null);
+    const result = await probe(id, executable);
     process.stdout.write('__monkeyssh_usage__=' + JSON.stringify({id, ...result}) + '\n');
   })).catch(() => {});
 }

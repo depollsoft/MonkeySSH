@@ -4609,6 +4609,10 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
   });
 
   group('agent management speed optimizations', () {
+    setUpAll(() {
+      registerFallbackValue(SshExecPriority.normal);
+    });
+
     test(
       'caches resolved PATH across batch, metadata, and usage probes',
       () async {
@@ -4820,7 +4824,233 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       },
     );
 
-    test('POSIX probes avoid npm list, brew list, node, and cursor-agent --version on fast paths', () async {
+    test('readUsage replays partial updates to late listeners and stops on revoked access', () async {
+      final client = MockSshClient();
+      final discovery = _MockDiscovery();
+      final session = _remoteSession(client, connectionId: 923);
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      final stdout = StreamController<Uint8List>();
+      final stderr = StreamController<Uint8List>();
+      final done = Completer<void>();
+      final exec = _MockExecSession();
+      when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
+      when(() => exec.stdout).thenAnswer((_) => stdout.stream);
+      when(() => exec.stderr).thenAnswer((_) => stderr.stream);
+      when(() => exec.done).thenAnswer((_) => done.future);
+      when(() => exec.exitCode).thenReturn(0);
+      when(exec.close).thenReturn(null);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => exec);
+
+      final claude = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions[0],
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0.0',
+        executablePath: '/usr/local/bin/claude',
+      );
+      final copilot = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions[1],
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.0.0',
+        executablePath: '/usr/local/bin/copilot',
+      );
+
+      var allowed = true;
+      final service = AgentManagementService(
+        discovery,
+        canManageAgents: () async => allowed,
+      );
+      final firstPartials = <Map<String, AgentUsage>>[];
+      final secondPartials = <Map<String, AgentUsage>>[];
+      final first = service.readUsage(session, [
+        claude,
+        copilot,
+      ], onUpdate: firstPartials.add);
+      await pumpEventQueue();
+
+      // Fragment a stdout record with interleaved stderr noise and an
+      // oversized discarded line before the valid record.
+      stdout
+        ..add(Uint8List.fromList(utf8.encode('${'x' * 70000}\n')))
+        ..add(
+          Uint8List.fromList(
+            utf8.encode('__monkeyssh_usage__={"id":"claude",'),
+          ),
+        );
+      stderr.add(Uint8List.fromList(utf8.encode('stderr warning fragment\n')));
+      stdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '"status":"available","windows":[{"label":"5 hours","usedPercent":20}]}\n',
+          ),
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(firstPartials, hasLength(1));
+      expect(firstPartials.single.keys, ['cli:claude']);
+
+      // A second listener joining while the probe is still running gets the
+      // already-emitted claude update immediately.
+      final second = service.readUsage(session, [
+        claude,
+        copilot,
+      ], onUpdate: secondPartials.add);
+      await pumpEventQueue();
+      expect(secondPartials, hasLength(1));
+      expect(secondPartials.single.keys, ['cli:claude']);
+
+      // Revoking Pro access blocks subsequent partial updates.
+      allowed = false;
+      stdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '__monkeyssh_usage__={"id":"copilot","status":"available","windows":[{"label":"Premium requests","usedPercent":40}]}\n',
+          ),
+        ),
+      );
+      await stdout.close();
+      await stderr.close();
+      done.complete();
+      await Future.wait([first, second]);
+
+      expect(firstPartials, hasLength(1));
+      expect(secondPartials, hasLength(1));
+    });
+
+    test('invalidateResolvedPath prevents stale probes from poisoning cache or reusing in-flight refresh', () async {
+      final client = MockSshClient();
+      final discovery = _MockDiscovery();
+      final session = _remoteSession(client, connectionId: 924);
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      when(() => discovery.invalidateSession(session)).thenReturn(null);
+      final staleBatchGate = Completer<SSHSession>();
+      final commands = <String>[];
+      var batchCalls = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) {
+            final command = invocation.positionalArguments.first as String;
+            commands.add(command);
+            if (command.contains('__monkeyssh_agent_path__')) {
+              batchCalls++;
+              if (batchCalls == 1) {
+                return staleBatchGate.future;
+              }
+              return Future.value(
+                _execOutput(
+                  '__monkeyssh_agent_env_path__=/fresh/bin:/usr/bin:/bin\n'
+                  '__monkeyssh_agent_runtime__=cli:claude\n'
+                  '__monkeyssh_agent_path__=/fresh/bin/claude\n'
+                  '__monkeyssh_agent_version__=3.0.0\n'
+                  '__monkeyssh_agent_runtime_end__\n',
+                ),
+              );
+            }
+            return Future.value(
+              _execOutput(
+                '__monkeyssh_agent_runtime__=cli:claude\n'
+                '__monkeyssh_agent_latest__=3.0.0\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              ),
+            );
+          });
+
+      final service = _unlockedManagementService(discovery);
+      final staleCheck = service.checkForUpdates(session);
+      await pumpEventQueue();
+      expect(batchCalls, 1);
+
+      // Invalidating bumps the probe revision while staleCheck is in flight.
+      service.invalidateResolvedPath(session);
+
+      // Starting refreshAll after invalidation must NOT attach to staleCheck.
+      final freshFuture = service.refreshAll(session);
+      await pumpEventQueue();
+
+      // Let staleCheck finish with stale PATH and version; its revision is
+      // stale, so it must not poison caches, and refreshAll must execute its
+      // own fresh probe with login profiles (batchCalls == 2).
+      staleBatchGate.complete(
+        _execOutput(
+          '__monkeyssh_agent_env_path__=/stale/bin:/usr/bin:/bin\n'
+          '__monkeyssh_agent_runtime__=cli:claude\n'
+          '__monkeyssh_agent_path__=/stale/bin/claude\n'
+          '__monkeyssh_agent_version__=1.0.0\n'
+          '__monkeyssh_agent_runtime_end__\n',
+        ),
+      );
+      await staleCheck;
+      final fresh = await freshFuture;
+
+      expect(batchCalls, 2);
+      final batchCommands = [
+        for (final cmd in commands)
+          if (cmd.contains('__monkeyssh_agent_path__')) cmd,
+      ];
+      expect(batchCommands, hasLength(2));
+      expect(batchCommands[1], contains('__fl_profile_path='));
+      expect(batchCommands[1], isNot(contains('/stale/bin')));
+      expect(
+        fresh
+            .firstWhere((r) => r.definition.id == 'cli:claude')
+            .installedVersion,
+        '3.0.0',
+      );
+      expect(
+        service
+            .cachedState(session)
+            ?.runtimes
+            .firstWhere((r) => r.definition.id == 'cli:claude')
+            .installedVersion,
+        '3.0.0',
+      );
+    });
+
+    test('readUsage over MonkeyMux returns buffered usage without opening SSH exec', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      final session = _remoteSession(client, connectionId: 925)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
+          .thenAnswer((_) async => true);
+      when(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+        ),
+      ).thenAnswer(
+        (_) async => const TerminalClientCommandResult(
+          output: '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":15}]}\n',
+          exitCode: 0,
+        ),
+      );
+
+      final service = _unlockedManagementService(
+        _MockDiscovery(),
+        monkeyMux: monkeyMux,
+      );
+      final claude = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions[0],
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0.0',
+        executablePath: '/usr/local/bin/claude',
+      );
+      final usage = await service.readUsage(session, [claude]);
+      expect(usage['cli:claude']?.status, AgentUsageStatus.available);
+      verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+    });
+
+    test('POSIX probes avoid npm list, brew list, and cursor-agent --version on fast paths and parse JSON safely', () async {
+      final nodePath = (Process.runSync('which', ['node']).stdout as String)
+          .trim();
+      expect(nodePath, isNotEmpty, reason: 'node must be available on PATH');
       final root = await Directory.systemTemp.createTemp(
         'monkeyssh-fast-path-',
       );
@@ -4833,15 +5063,23 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final acpDef = agentStandaloneAcpRuntimeDefinitions.first;
       final acpPkg = Directory('${nm.path}/${acpDef.packageName}')
         ..createSync(recursive: true);
+      // Put a nested "version" field before the top-level "version" to ensure
+      // JSON parsing reads the real package version rather than a regex match.
       File('${acpPkg.path}/package.json').writeAsStringSync(
-        jsonEncode({'name': acpDef.packageName, 'version': '2.3.4'}),
+        jsonEncode({
+          'name': acpDef.packageName,
+          'scripts': {'version': '9.9.9'},
+          'version': '2.3.4',
+        }),
       );
       final acpEntry = File('${acpPkg.path}/index.js')
         ..writeAsStringSync('#!/bin/sh\nexit 1\n');
       Link('${bin.path}/${acpDef.executableNames.first}')
           .createSync(acpEntry.path);
 
-      // Sentinels fail the test if slow subprocesses get spawned on the fast path.
+      // Symlink real node for JSON package.json parsing; sentinels fail the
+      // test if npm list, brew list, or cursor-agent --version are invoked.
+      Link('${bin.path}/node').createSync(nodePath);
       final slowCalled = File('${root.path}/slow-called');
       final npmBin = File('${bin.path}/npm')
         ..writeAsStringSync(
@@ -4850,10 +5088,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final brewBin = File('${bin.path}/brew')
         ..writeAsStringSync(
           '#!/bin/sh\necho "brew \$*" >> "${slowCalled.path}"\nexit 1\n',
-        );
-      final nodeBin = File('${bin.path}/node')
-        ..writeAsStringSync(
-          '#!/bin/sh\necho "node \$*" >> "${slowCalled.path}"\nexit 1\n',
         );
       final curlBin = File('${bin.path}/curl')
         ..writeAsStringSync('#!/bin/sh\necho \'{"version":"2.5.0"}\'\n');
@@ -4879,7 +5113,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         acpEntry.path,
         npmBin.path,
         brewBin.path,
-        nodeBin.path,
         curlBin.path,
         cursorTarget.path,
         hermesTarget.path,
@@ -4944,5 +5177,101 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         reason: slowCalled.existsSync() ? slowCalled.readAsStringSync() : null,
       );
     }, skip: Platform.isWindows);
+
+    test(
+      'POSIX metadata expands ~/.npm-global and ${r'${HOME}'} prefixes and never leaks to public curl under custom npm config',
+      () async {
+        final nodePath = (Process.runSync('which', ['node']).stdout as String)
+            .trim();
+        expect(nodePath, isNotEmpty);
+        final root = await Directory.systemTemp.createTemp(
+          'monkeyssh-npm-config-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        final bin = Directory('${root.path}/bin')..createSync(recursive: true);
+        Link('${bin.path}/node').createSync(nodePath);
+
+        final acpDef = agentStandaloneAcpRuntimeDefinitions.first;
+        for (final prefix in ['~/.npm-global', r'${HOME}/.npm-global']) {
+          final prefixDir = Directory(
+            '${root.path}/.npm-global/lib/node_modules/${acpDef.packageName}',
+          )..createSync(recursive: true);
+          File('${prefixDir.path}/package.json').writeAsStringSync(
+            jsonEncode({'name': acpDef.packageName, 'version': '4.1.0'}),
+          );
+          File('${root.path}/.npmrc').writeAsStringSync('prefix=$prefix\n');
+
+          final curlCalled = File('${root.path}/curl-called');
+          if (curlCalled.existsSync()) curlCalled.deleteSync();
+          final curlBin = File('${bin.path}/curl')
+            ..writeAsStringSync(
+              '#!/bin/sh\necho "curl \$*" >> "${curlCalled.path}"\necho \'{"version":"9.9.9"}\'\n',
+            );
+          final npmBin = File('${bin.path}/npm')
+            ..writeAsStringSync('#!/bin/sh\nexit 1\n');
+          await Process.run('chmod', ['+x', curlBin.path, npmBin.path]);
+
+          final metaScript = File('${root.path}/meta.sh')
+            ..writeAsStringSync(
+              buildAgentMetadataProbeCommand(
+                [acpDef],
+                windows: false,
+                resolvedPath: '${bin.path}:/usr/bin:/bin',
+              ),
+            );
+          // 1. Default registry: resolves ~/ and ${HOME} prefix via disk without npm list.
+          final defaultResult = await Process.run(
+            'sh',
+            [metaScript.path],
+            environment: {
+              'HOME': root.path,
+              'PATH': '${bin.path}:/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(defaultResult.exitCode, 0, reason: '${defaultResult.stderr}');
+          final defaultSnapshots = parseAgentMetadataProbeOutput(
+            defaultResult.stdout as String,
+          );
+          expect(
+            defaultSnapshots[acpDef.id]?.detectionSource,
+            'npm global',
+            reason: 'prefix=$prefix',
+          );
+          expect(
+            defaultSnapshots[acpDef.id]?.installedVersionOutput,
+            '4.1.0',
+            reason: 'prefix=$prefix',
+          );
+
+          // 2. Custom registry via NPM_CONFIG_REGISTRY: npm view fails and
+          // must NOT fall through to public curl.
+          if (curlCalled.existsSync()) curlCalled.deleteSync();
+          final privateResult = await Process.run(
+            'sh',
+            [metaScript.path],
+            environment: {
+              'HOME': root.path,
+              'PATH': '${bin.path}:/usr/bin:/bin',
+              'NPM_CONFIG_REGISTRY': 'https://npm.internal.example/',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(privateResult.exitCode, 0, reason: '${privateResult.stderr}');
+          final privateSnapshots = parseAgentMetadataProbeOutput(
+            privateResult.stdout as String,
+          );
+          expect(privateSnapshots[acpDef.id]?.latestVersionOutput, isNull);
+          expect(
+            curlCalled.existsSync(),
+            isFalse,
+            reason: curlCalled.existsSync()
+                ? curlCalled.readAsStringSync()
+                : null,
+          );
+        }
+      },
+      skip: Platform.isWindows,
+    );
   });
 }

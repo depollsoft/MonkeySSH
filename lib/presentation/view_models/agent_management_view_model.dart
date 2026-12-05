@@ -47,6 +47,7 @@ class AgentManagementViewModel extends ChangeNotifier {
   bool refreshing = false;
   bool checkingUsage = false;
   final Set<String> checkingUsageIds = <String>{};
+  bool _hasTrackedUsageIds = false;
   int usageGeneration = 0;
   Map<String, AgentUsage> usage = {};
   Timer? _usageClock;
@@ -60,8 +61,7 @@ class AgentManagementViewModel extends ChangeNotifier {
   bool get busy => updatingAll || runningActions.isNotEmpty;
 
   bool isCheckingUsage(String id) =>
-      checkingUsage &&
-      (checkingUsageIds.isEmpty || checkingUsageIds.contains(id));
+      checkingUsage && (!_hasTrackedUsageIds || checkingUsageIds.contains(id));
 
   void initialize() {
     // Open on the last probe of this connection when there is one, so the
@@ -85,6 +85,7 @@ class AgentManagementViewModel extends ChangeNotifier {
     _usageClock = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted && usage.isNotEmpty) notifyListeners();
     });
+    service().invalidateResolvedPath(session());
     unawaited(refresh(automatic: true));
   }
 
@@ -102,6 +103,7 @@ class AgentManagementViewModel extends ChangeNotifier {
         .toList();
     _change(() {
       checkingUsage = true;
+      _hasTrackedUsageIds = true;
       checkingUsageIds
         ..clear()
         ..addAll([
@@ -116,6 +118,7 @@ class AgentManagementViewModel extends ChangeNotifier {
         session(),
         cliRuntimes,
         forceRefresh: force,
+        shouldContinue: () => mounted && generation == usageGeneration,
         onUpdate: (partial) {
           if (!mounted || generation != usageGeneration || partial.isEmpty) {
             return;
@@ -147,6 +150,7 @@ class AgentManagementViewModel extends ChangeNotifier {
       if (mounted && generation == usageGeneration) {
         _change(() {
           checkingUsage = false;
+          _hasTrackedUsageIds = false;
           checkingUsageIds.clear();
         });
       }
@@ -393,6 +397,7 @@ class AgentManagementViewModel extends ChangeNotifier {
     // An explicit re-check shows the installation as it is now, even while
     // an update may still be finishing in the background.
     service().releaseBackgroundUpdate(session(), runtime.definition);
+    service().invalidateResolvedPath(session());
     _change(() {
       runningActions.add(id);
       recheckingActions.add(id);
