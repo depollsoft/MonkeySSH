@@ -561,3 +561,188 @@ func TestHandoffRelayAndHostTurnSupportAcpV2(t *testing.T) {
 		t.Fatal("parent client did not receive idle subagent_update after v2 child turn")
 	}
 }
+
+func TestHostApprovePermissionExcludesInteractionRequests(t *testing.T) {
+	cases := []struct {
+		name   string
+		params string
+		want   string
+	}{
+		{
+			name:   "v1 interaction excluded",
+			params: `{"sessionId":"s1","toolCall":{"toolCallId":"interaction_42","title":"Pick one"},"options":[{"optionId":"a","name":"A","kind":"allow_once"}]}`,
+			want:   "",
+		},
+		{
+			name:   "v2 subject.toolCall interaction excluded",
+			params: `{"sessionId":"s1","title":"Pick one","subject":{"type":"tool_call","toolCall":{"toolCallId":"interaction_v2"}},"options":[{"optionId":"a","name":"A","kind":"allow_once"}]}`,
+			want:   "",
+		},
+		{
+			name:   "v2 subject.toolCallId interaction excluded",
+			params: `{"sessionId":"s1","title":"Pick one","subject":{"type":"command","toolCallId":"interaction_cmd","command":"echo hi","cwd":"/tmp"},"options":[{"optionId":"a","name":"A","kind":"allow_once"}]}`,
+			want:   "",
+		},
+		{
+			name:   "v1 normal tool call allowed",
+			params: `{"sessionId":"s1","toolCall":{"toolCallId":"edit-1","title":"Edit"},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"}]}`,
+			want:   "once",
+		},
+		{
+			name:   "v2 subject.toolCall normal tool call allowed",
+			params: `{"sessionId":"s1","title":"Edit","subject":{"type":"tool_call","toolCall":{"toolCallId":"edit-2"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"}]}`,
+			want:   "once",
+		},
+		{
+			name:   "v2 subject.toolCallId normal command allowed",
+			params: `{"sessionId":"s1","title":"Run","subject":{"type":"command","toolCallId":"cmd-1","command":"ls","cwd":"/tmp"},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"}]}`,
+			want:   "once",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := acpAllowOnceOption(json.RawMessage(tc.params)); got != tc.want {
+				t.Fatalf("acpAllowOnceOption = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end: with handoff + autoApprove enabled on the bridge, interaction_*
+	// permission requests (v1 and v2) are NOT auto-answered on provider stdin,
+	// while a normal permission request IS auto-answered.
+	bridge, lines, sockPath := newMcpUiTestBridge(t)
+	bridge.handoffLauncher = func(context.Context, *acpBridge, handoffAgent, string, bool) (*acpBridge, error) {
+		return nil, errors.New("unused")
+	}
+	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"monkeyssh/handoff/configure","params":{"enabled":true,"autoApprove":true,"sessionId":"s1","initialize":{},"agents":[]}}`)
+	// Synchronize by sending a normal request through the bridge and waiting for it.
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+
+	bridge.mu.Lock()
+	autoApproveActive := bridge.hostAutoApproveForSessionLocked("s1")
+	bridge.mu.Unlock()
+	if !autoApproveActive {
+		t.Fatal("expected hostAutoApproveForSessionLocked(s1) to be true after handoff configure")
+	}
+
+	interactionFrames := []string{
+		`{"jsonrpc":"2.0","id":"int-v1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"interaction_1","title":"Choose"},"options":[{"optionId":"opt-a","name":"A","kind":"allow_once"}]}}`,
+		`{"jsonrpc":"2.0","id":"int-v2-nested","method":"session/request_permission","params":{"sessionId":"s1","title":"Choose","subject":{"type":"tool_call","toolCall":{"toolCallId":"interaction_2"}},"options":[{"optionId":"opt-a","name":"A","kind":"allow_once"}]}}`,
+		`{"jsonrpc":"2.0","id":"int-v2-flat","method":"session/request_permission","params":{"sessionId":"s1","title":"Choose","subject":{"type":"command","toolCallId":"interaction_3","command":"x","cwd":"/tmp"},"options":[{"optionId":"opt-a","name":"A","kind":"allow_once"}]}}`,
+	}
+	for _, frame := range interactionFrames {
+		if ok := bridge.publish("output", json.RawMessage(frame), "", nil); !ok {
+			t.Fatalf("publish failed for %s", frame)
+		}
+	}
+
+	// Publish a normal permission request right after; hostApprovePermission
+	// should auto-answer ONLY this one.
+	normalFrame := `{"jsonrpc":"2.0","id":"norm-1","method":"session/request_permission","params":{"sessionId":"s1","title":"Edit","subject":{"type":"tool_call","toolCall":{"toolCallId":"edit-ok"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"}]}}`
+	if ok := bridge.publish("output", json.RawMessage(normalFrame), "", nil); !ok {
+		t.Fatal("publish failed for normalFrame")
+	}
+
+	got := waitProviderLine(t, lines, 2*time.Second)
+	if !strings.Contains(got, `"id":"norm-1"`) || !strings.Contains(got, `"optionId":"once"`) {
+		t.Fatalf("expected auto-approval of norm-1 only, got: %s", got)
+	}
+	select {
+	case unexpected := <-lines:
+		t.Fatalf("interaction_* permission was unexpectedly auto-approved: %s", unexpected)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if pending := bridge.snapshot().PendingRequest; pending != 3 {
+		t.Fatalf("pending requests = %d, want 3 (all interaction_* requests left for user)", pending)
+	}
+}
+
+func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
+	bridge, lines, sockPath := newMcpUiTestBridge(t)
+	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+
+	// Negotiate ACP v2.
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"agent","version":"2.0"},"capabilities":{"session":{}}}}`), "", nil)
+
+	promptInFlight := func(sessionID string) bool {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		return bridge.push.promptInFlightLocked(sessionID)
+	}
+
+	// 1. Standard ordering: ack -> running -> idle.
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":10,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"first"}]}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":10,"result":{"messageId":"m1"}}`), "", nil)
+	if !promptInFlight("s1") || bridge.snapshot().InFlightTurn != 1 {
+		t.Fatalf("after ack: inFlight=%d promptInFlight=%v, want 1/true", bridge.snapshot().InFlightTurn, promptInFlight("s1"))
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 1 || info.InFlightTurn != 0 || promptInFlight("s1") {
+		t.Fatalf("after ack->running->idle: completed=%d inFlight=%d promptInFlight=%v, want 1/0/false", info.CompletedTurns, info.InFlightTurn, promptInFlight("s1"))
+	}
+
+	// 2. Out-of-order: running -> idle -> late prompt ack must NOT reactivate activeTurns.
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"second"}]}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 2 || promptInFlight("s1") {
+		t.Fatalf("after running->idle before late ack: completed=%d promptInFlight=%v, want 2/false", info.CompletedTurns, promptInFlight("s1"))
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":11,"result":{"messageId":"m2"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 2 || info.InFlightTurn != 0 || promptInFlight("s1") {
+		t.Fatalf("after late ack: completed=%d inFlight=%d promptInFlight=%v, want 2/0/false", info.CompletedTurns, info.InFlightTurn, promptInFlight("s1"))
+	}
+
+	// 3. Consecutive prompts: p3 settles via running -> idle, p4 is sent before
+	// p3's late ack arrives; p3's late ack is ignored, p4's ack activates p4,
+	// and p4 completes on idle.
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":12,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"third"}]}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":13,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"fourth"}]}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	// Late ack for p3 must not affect p4 or double-count.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":12,"result":{"messageId":"m3"}}`), "", nil)
+	// Ack for p4 must activate activeTurns.
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":13,"result":{"messageId":"m4"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 3 || info.InFlightTurn != 1 || !promptInFlight("s1") {
+		t.Fatalf("during p4: completed=%d inFlight=%d promptInFlight=%v, want 3/1/true", info.CompletedTurns, info.InFlightTurn, promptInFlight("s1"))
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 4 || info.InFlightTurn != 0 || promptInFlight("s1") {
+		t.Fatalf("after p4 idle: completed=%d inFlight=%d promptInFlight=%v, want 4/0/false", info.CompletedTurns, info.InFlightTurn, promptInFlight("s1"))
+	}
+
+	// 4. Held turn with subagent finishing before late ack settles cleanly.
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":14,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"fifth"}]}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"sub-late","state":{"state":"running"}}}}`), "", nil)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"sub-late","state":{"state":"idle","stopReason":"end_turn"}}}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 5 {
+		t.Fatalf("held turn after subagent idle before late ack: completed=%d, want 5", info.CompletedTurns)
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":14,"result":{"messageId":"m5"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 5 || info.InFlightTurn != 0 || promptInFlight("s1") {
+		t.Fatalf("after held turn late ack: completed=%d inFlight=%d promptInFlight=%v, want 5/0/false", info.CompletedTurns, info.InFlightTurn, promptInFlight("s1"))
+	}
+
+	// 5. Detached idle shutdown is not blocked after a settled turn's late ack.
+	_ = conn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && bridge.snapshot().ClientCount != 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !bridge.shouldIdleShutdown(time.Now().Add(acpIdleTimeout + time.Second)) {
+		t.Fatal("shouldIdleShutdown = false after client detach and settled turn late ack, want true")
+	}
+}

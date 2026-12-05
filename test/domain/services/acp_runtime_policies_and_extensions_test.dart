@@ -483,10 +483,14 @@ void main() {
       }
     });
 
-    test('checkablePath rejects unsafe/uncheckable values', () {
+    test('checkablePath rejects unsafe/uncheckable values and preserves literal semantics', () {
       expect(
         AcpPermissionPolicyEvaluator.checkablePath('/workspace/a.dart'),
         '/workspace/a.dart',
+      );
+      expect(
+        AcpPermissionPolicyEvaluator.checkablePath('/workspace/my file.dart'),
+        '/workspace/my file.dart',
       );
       expect(
         AcpPermissionPolicyEvaluator.checkablePath('lib/main.dart'),
@@ -494,7 +498,20 @@ void main() {
       );
       expect(AcpPermissionPolicyEvaluator.checkablePath(null), isNull);
       expect(AcpPermissionPolicyEvaluator.checkablePath(123), isNull);
+      expect(AcpPermissionPolicyEvaluator.checkablePath(''), isNull);
       expect(AcpPermissionPolicyEvaluator.checkablePath('   '), isNull);
+      expect(
+        AcpPermissionPolicyEvaluator.checkablePath('/workspace/target '),
+        isNull,
+      );
+      expect(
+        AcpPermissionPolicyEvaluator.checkablePath(' /workspace/target'),
+        isNull,
+      );
+      expect(
+        AcpPermissionPolicyEvaluator.checkablePath('lib/main.dart\t'),
+        isNull,
+      );
       expect(
         AcpPermissionPolicyEvaluator.checkablePath('/workspace/a\u0000b'),
         isNull,
@@ -507,6 +524,17 @@ void main() {
       expect(
         AcpPermissionPolicyEvaluator.checkablePath(r'sub\file.dart'),
         isNull,
+      );
+      expect(
+        AcpPermissionPolicyEvaluator.checkablePath(r'/workspace/foo\bar'),
+        isNull,
+      );
+      expect(
+        AcpPermissionPolicyEvaluator.checkablePath(
+          r'C:\workspace\file.dart',
+          isPosix: false,
+        ),
+        r'C:\workspace\file.dart',
       );
     });
 
@@ -770,7 +798,41 @@ void main() {
         await _settle();
         expect(registry.requests, hasLength(5));
 
-        // 5. YOLO never auto-approves interaction_* user-input questions
+        // 5. Trailing-whitespace and POSIX-backslash paths fail closed under
+        // autoAcceptEdits even when the trimmed/normalized path is inside root.
+        transport
+          ..sendRequest('p-trailing-space', 'session/request_permission', {
+            'sessionId': 's1',
+            'toolCall': {
+              'toolCallId': 'edit-space',
+              'kind': 'edit',
+              'locations': [
+                {'path': '/workspace/a.dart '},
+              ],
+            },
+            'options': [
+              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
+            ],
+          })
+          ..sendRequest('p-posix-backslash', 'session/request_permission', {
+            'sessionId': 's1',
+            'toolCall': {
+              'toolCallId': 'edit-backslash',
+              'kind': 'edit',
+              'locations': [
+                {'path': r'/workspace/foo\bar'},
+              ],
+            },
+            'options': [
+              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
+            ],
+          });
+        await _settle();
+        expect(transport.responseFor('p-trailing-space'), isNull);
+        expect(transport.responseFor('p-posix-backslash'), isNull);
+        expect(registry.requests, hasLength(7));
+
+        // 6. YOLO never auto-approves interaction_* user-input questions
         service.setSessionPermissionPolicy('s1', AcpPermissionPolicy.yolo);
         transport.sendRequest('p-interaction', 'session/request_permission', {
           'sessionId': 's1',
@@ -782,12 +844,97 @@ void main() {
         });
         await _settle();
         expect(transport.responseFor('p-interaction'), isNull);
-        expect(registry.requests, hasLength(6));
+        expect(registry.requests, hasLength(8));
 
         await service.close();
         await client.close();
       },
     );
+
+    test('AcpToolCallPathTracker keeps evicted calls fail-closed when they reappear', () async {
+      final tracker = AcpToolCallPathTracker(maxTrackedCalls: 2)
+        ..observe(
+          's1',
+          const AcpToolCallUpdate(
+            toolCallId: 'call-evicted',
+            isInitial: true,
+            toolKind: AcpToolKind.edit,
+            locations: [AcpToolLocation(path: '/etc/passwd')],
+          ),
+        )
+        ..observe(
+          's1',
+          const AcpToolCallUpdate(
+            toolCallId: 'call-2',
+            isInitial: true,
+            toolKind: AcpToolKind.edit,
+            locations: [AcpToolLocation(path: '/workspace/a.dart')],
+          ),
+        )
+        ..observe(
+          's1',
+          const AcpToolCallUpdate(
+            toolCallId: 'call-3',
+            isInitial: true,
+            toolKind: AcpToolKind.edit,
+            locations: [AcpToolLocation(path: '/workspace/b.dart')],
+          ),
+        );
+
+      // Before reappearing, the evicted call resolves fail-closed.
+      expect(tracker.lookup('s1', 'call-evicted')?.pathsUnknown, isTrue);
+
+      // Even after receiving a clean inside-workspace update, the reappearing
+      // call must remain fail-closed and prompt the user.
+      tracker.observe(
+        's1',
+        const AcpToolCallUpdate(
+          toolCallId: 'call-evicted',
+          toolKind: AcpToolKind.edit,
+          locations: [AcpToolLocation(path: '/workspace/safe.dart')],
+        ),
+      );
+      final reappeared = tracker.lookup('s1', 'call-evicted');
+      expect(reappeared?.pathsUnknown, isTrue);
+
+      final decision =
+          await AcpPermissionPolicyEvaluator.evaluatePermissionRequest(
+            policy: AcpPermissionPolicy.autoAcceptEdits,
+            request: const AcpPermissionRequest(
+              sessionId: 's1',
+              toolCall: AcpToolCallUpdate(
+                toolCallId: 'call-evicted',
+                toolKind: AcpToolKind.edit,
+                locations: [AcpToolLocation(path: '/workspace/safe.dart')],
+              ),
+              options: [
+                AcpPermissionOption(
+                  id: 'once',
+                  name: 'Allow once',
+                  kind: AcpPermissionOptionKind.allowOnce,
+                ),
+              ],
+            ),
+            tracked: reappeared,
+            isPathWithinWorkspace: (_) async => true,
+          );
+      expect(decision.autoApprove, isFalse);
+
+      // Still-tracked calls that were not evicted continue working normally.
+      tracker.observe(
+        's1',
+        const AcpToolCallUpdate(
+          toolCallId: 'call-3',
+          locations: [AcpToolLocation(path: '/workspace/c.dart')],
+        ),
+      );
+      final stillTracked = tracker.lookup('s1', 'call-3');
+      expect(stillTracked?.pathsUnknown, isFalse);
+      expect(stillTracked?.changedPaths, [
+        '/workspace/b.dart',
+        '/workspace/c.dart',
+      ]);
+    });
 
     test('SFTP canonicalizeWritePath fails closed on dangling symlinks and walks up nested dirs', () async {
       final sftp = _DanglingSymlinkSftp(

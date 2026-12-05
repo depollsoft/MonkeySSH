@@ -1326,19 +1326,23 @@ final class AcpClientCapabilityService {
     required String sessionId,
   }) async {
     if (fileSystem == null) return false;
-    final raw = candidatePath.trim();
-    if (raw.isEmpty || raw.contains('\u0000')) return false;
+    if (candidatePath.isEmpty ||
+        candidatePath != candidatePath.trim() ||
+        candidatePath.contains('\u0000') ||
+        candidatePath.contains(r'\')) {
+      return false;
+    }
     final String absoluteCandidate;
-    if (raw.startsWith('/')) {
-      absoluteCandidate = raw;
+    if (candidatePath.startsWith('/')) {
+      absoluteCandidate = candidatePath;
     } else {
       // Fail closed on any parent traversal in relative paths before joining.
-      if (raw.replaceAll(r'\', '/').split('/').any((s) => s == '..')) {
+      if (candidatePath.split('/').any((s) => s == '..')) {
         return false;
       }
       final roots = _allowedRootsForSession(sessionId);
       if (roots.isEmpty) return false;
-      absoluteCandidate = joinRemotePath(roots.first, raw);
+      absoluteCandidate = joinRemotePath(roots.first, candidatePath);
     }
     try {
       await _validatedPath(

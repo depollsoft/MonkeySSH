@@ -455,9 +455,74 @@ func (b *acpBridge) notifyClients(data json.RawMessage) {
 	}
 }
 
+const acpInteractionToolCallPrefix = "interaction_"
+
+func acpJSONString(raw json.RawMessage) string {
+	var value string
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return value
+}
+
+// acpPermissionToolCallID extracts the toolCallId from a
+// session/request_permission params object across both ACP v1
+// (params.toolCall.toolCallId) and ACP v2 (params.subject.toolCall.toolCallId
+// and params.subject.toolCallId).
+func acpPermissionToolCallID(requestParams json.RawMessage) string {
+	var params struct {
+		ToolCall json.RawMessage `json:"toolCall"`
+		Subject  json.RawMessage `json:"subject"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return ""
+	}
+	if len(params.ToolCall) > 0 {
+		var toolCall struct {
+			ToolCallID json.RawMessage `json:"toolCallId"`
+		}
+		if json.Unmarshal(params.ToolCall, &toolCall) == nil {
+			if id := acpJSONString(toolCall.ToolCallID); id != "" {
+				return id
+			}
+		}
+	}
+	if len(params.Subject) > 0 {
+		var subject struct {
+			ToolCallID json.RawMessage `json:"toolCallId"`
+			ToolCall   json.RawMessage `json:"toolCall"`
+		}
+		if json.Unmarshal(params.Subject, &subject) == nil {
+			if len(subject.ToolCall) > 0 {
+				var nested struct {
+					ToolCallID json.RawMessage `json:"toolCallId"`
+				}
+				if json.Unmarshal(subject.ToolCall, &nested) == nil {
+					if id := acpJSONString(nested.ToolCallID); id != "" {
+						return id
+					}
+				}
+			}
+			if id := acpJSONString(subject.ToolCallID); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// acpIsInteractionPermission reports whether a permission request is an
+// interaction_* user-input question, which must never be auto-approved.
+func acpIsInteractionPermission(requestParams json.RawMessage) bool {
+	return strings.HasPrefix(acpPermissionToolCallID(requestParams), acpInteractionToolCallPrefix)
+}
+
 // acpAllowOnceOption returns the allow-once option of a permission request,
-// or nothing when it offers none.
+// or nothing when it offers none or is an interaction_* user-input request.
 func acpAllowOnceOption(requestParams json.RawMessage) string {
+	if acpIsInteractionPermission(requestParams) {
+		return ""
+	}
 	var params struct {
 		Options []struct {
 			OptionID string `json:"optionId"`
@@ -477,8 +542,9 @@ func acpAllowOnceOption(requestParams json.RawMessage) string {
 
 // hostApprovePermission answers a permission request the way the app does
 // for a session that approves on its own: with the request's allow-once
-// option. A request without one is left for the user. The app may answer the
-// same request; the bridge forwards whichever answer claims it first.
+// option. Interaction questions (interaction_*) and requests without an
+// allow-once option are left for the user. The app may answer the same
+// request; the bridge forwards whichever answer claims it first.
 func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 	option := acpAllowOnceOption(request.Params)
 	if option == "" {

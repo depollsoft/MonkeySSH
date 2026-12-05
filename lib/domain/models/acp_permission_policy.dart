@@ -135,32 +135,30 @@ abstract final class AcpPermissionPolicyEvaluator {
       kind == AcpToolKind.delete ||
       kind == AcpToolKind.move;
 
-  /// Validates and trims [raw] into a checkable path string, or returns `null`
-  /// if uncheckable (fail-closed).
+  /// Validates [raw] as a literal checkable path string, or returns `null` if
+  /// uncheckable (fail-closed).
   ///
-  /// Rejects non-strings, empty/blank strings, NUL bytes, and relative paths
-  /// starting with `~`, carrying a URI scheme, or containing backslashes on
-  /// POSIX.
+  /// Preserves literal path semantics without trimming: rejects non-strings,
+  /// empty/blank strings, leading or trailing whitespace, NUL bytes, POSIX
+  /// paths containing backslashes (both absolute and relative), and relative
+  /// paths starting with `~` or carrying a URI scheme.
   static String? checkablePath(Object? raw, {bool isPosix = true}) {
     if (raw is! String) return null;
-    if (raw.contains('\u0000')) return null;
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return null;
+    if (raw.isEmpty || raw.contains('\u0000')) return null;
+    if (raw != raw.trim()) return null;
+    if (isPosix && raw.contains(r'\')) return null;
 
-    // Absolute POSIX path or Windows drive path.
-    if (trimmed.startsWith('/')) return trimmed;
+    // Absolute POSIX path or Windows drive/UNC path.
+    if (raw.startsWith('/')) return raw;
     if (!isPosix &&
-        (_windowsDrivePathPattern.hasMatch(trimmed) ||
-            trimmed.startsWith(r'\\'))) {
-      return trimmed;
+        (_windowsDrivePathPattern.hasMatch(raw) || raw.startsWith(r'\\'))) {
+      return raw;
     }
 
-    // Relative path checks: reject tilde expansion, URI schemes, and POSIX
-    // backslashes.
-    if (trimmed.startsWith('~')) return null;
-    if (_uriSchemePattern.hasMatch(trimmed)) return null;
-    if (isPosix && trimmed.contains(r'\')) return null;
-    return trimmed;
+    // Relative path checks: reject tilde expansion and URI schemes.
+    if (raw.startsWith('~')) return null;
+    if (_uriSchemePattern.hasMatch(raw)) return null;
+    return raw;
   }
 
   /// Extracts candidate mutated paths from [toolCall], merged with any prior
@@ -377,10 +375,17 @@ final class AcpToolCallPathTracker {
       () => <String, AcpTrackedToolCallState>{},
     );
     final previous = calls.remove(update.toolCallId);
+    // Once this session has evicted calls, any untracked call ID could be a
+    // reappearing evicted call whose prior paths/unknown state were dropped.
+    // Keep it conservatively fail-closed instead of letting a clean update
+    // restore trust.
+    final untrackedAfterOverflow =
+        previous == null && _evictedSessions.contains(sessionId);
     final mergedPaths = AcpPermissionPolicyEvaluator.extractChangedPaths(
       update,
       trackedPaths: previous?.changedPaths,
-      trackedUnknown: previous?.pathsUnknown ?? false,
+      trackedUnknown:
+          (previous?.pathsUnknown ?? false) || untrackedAfterOverflow,
       trackedKind: previous?.toolKind,
       isPosix: isPosix,
     );

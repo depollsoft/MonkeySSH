@@ -37,8 +37,8 @@ type acpBridgePushSignals struct {
 	// pruned when counted.
 	attention map[string]acpAttentionRequest
 	// prompts maps in-flight client session/prompt request ids to their
-	// session ids.
-	prompts map[string]string
+	// session and async v2 turn-settlement state.
+	prompts map[string]acpPendingPrompt
 	// activeTurns holds sessions whose async ACP v2 turn is running (acked by
 	// session/prompt or reported active by state_update) and will complete on
 	// state_update { state: "idle" }.
@@ -66,14 +66,23 @@ func acpPushSessionIDRef(id string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// acpPendingPrompt tracks an in-flight session/prompt request so an out-of-order
+// ACP v2 prompt acknowledgment arriving after running -> idle cannot reactivate
+// a turn that has already settled.
+type acpPendingPrompt struct {
+	sessionID string
+	running   bool
+	settled   bool
+}
+
 func (p *acpBridgePushSignals) trackClientRequestLocked(method string, id string, params json.RawMessage) {
 	if method != acpPromptMethod || id == "" {
 		return
 	}
 	if p.prompts == nil {
-		p.prompts = map[string]string{}
+		p.prompts = map[string]acpPendingPrompt{}
 	}
-	p.prompts[id] = acpSessionID(params)
+	p.prompts[id] = acpPendingPrompt{sessionID: acpSessionID(params)}
 }
 
 func (p *acpBridgePushSignals) forgetClientRequestLocked(id string) {
@@ -118,7 +127,7 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 			RequestID json.RawMessage `json:"requestId"`
 		}
 		if json.Unmarshal(params, &scope) == nil && len(scope.RequestID) > 0 {
-			sessionRef = acpPushSessionIDRef(p.prompts[acpRequestKey(scope.RequestID)])
+			sessionRef = acpPushSessionIDRef(p.prompts[acpRequestKey(scope.RequestID)].sessionID)
 		}
 	}
 	p.attention[id] = acpAttentionRequest{method: method, generation: generation, sessionRef: sessionRef}
@@ -130,11 +139,12 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 // user. A turn held earlier for the same session counts together with this
 // one.
 func (p *acpBridgePushSignals) observeProviderResponseLocked(id string, busy func(sessionID string) bool) {
-	sessionID, ok := p.prompts[id]
+	prompt, ok := p.prompts[id]
 	if !ok {
 		return
 	}
 	delete(p.prompts, id)
+	sessionID := prompt.sessionID
 	if busy != nil && busy(sessionID) {
 		if p.heldTurns == nil {
 			p.heldTurns = map[string]struct{}{}
@@ -149,20 +159,21 @@ func (p *acpBridgePushSignals) observeProviderResponseLocked(id string, busy fun
 // observeAsyncPromptAckLocked handles the immediate insertion response to an
 // async ACP v2 session/prompt request. A successful ack transitions the
 // session into activeTurns so completion counts when state_update reports
-// idle; a pre-insertion error clears the prompt without counting a turn.
+// idle; a pre-insertion error or an ack whose turn already settled through
+// running -> idle clears the prompt without (re)activating activeTurns.
 func (p *acpBridgePushSignals) observeAsyncPromptAckLocked(id string, succeeded bool) {
-	sessionID, ok := p.prompts[id]
+	prompt, ok := p.prompts[id]
 	if !ok {
 		return
 	}
 	delete(p.prompts, id)
-	if !succeeded || sessionID == "" {
+	if !succeeded || prompt.sessionID == "" || prompt.settled {
 		return
 	}
 	if p.activeTurns == nil {
 		p.activeTurns = map[string]struct{}{}
 	}
-	p.activeTurns[sessionID] = struct{}{}
+	p.activeTurns[prompt.sessionID] = struct{}{}
 }
 
 // observeStateUpdateLocked tracks ACP v2 state_update transitions for push
@@ -183,11 +194,23 @@ func (p *acpBridgePushSignals) observeStateUpdateLocked(
 			p.activeTurns = map[string]struct{}{}
 		}
 		p.activeTurns[sessionID] = struct{}{}
+		for id, prompt := range p.prompts {
+			if prompt.sessionID == sessionID && !prompt.settled {
+				prompt.running = true
+				p.prompts[id] = prompt
+			}
+		}
 	case "idle":
 		if _, active := p.activeTurns[sessionID]; !active {
 			return
 		}
 		delete(p.activeTurns, sessionID)
+		for id, prompt := range p.prompts {
+			if prompt.sessionID == sessionID && prompt.running {
+				prompt.settled = true
+				p.prompts[id] = prompt
+			}
+		}
 		if busy != nil && busy(sessionID) {
 			if p.heldTurns == nil {
 				p.heldTurns = map[string]struct{}{}
@@ -199,6 +222,12 @@ func (p *acpBridgePushSignals) observeStateUpdateLocked(
 		p.completeTurnLocked(sessionID)
 	case "unknown":
 		delete(p.activeTurns, sessionID)
+		for id, prompt := range p.prompts {
+			if prompt.sessionID == sessionID && prompt.running {
+				prompt.settled = true
+				p.prompts[id] = prompt
+			}
+		}
 	}
 }
 
@@ -237,7 +266,7 @@ func (p *acpBridgePushSignals) promptInFlightLocked(sessionID string) bool {
 		return true
 	}
 	for _, prompt := range p.prompts {
-		if prompt == sessionID {
+		if prompt.sessionID == sessionID && !prompt.settled {
 			return true
 		}
 	}

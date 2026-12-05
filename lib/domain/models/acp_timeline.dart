@@ -642,6 +642,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         status: status,
         content: content,
         locations: locations,
+        imageResults: imageResults,
         rawInput: rawInput,
         rawOutput: rawOutput,
         canCancel: canCancel,
