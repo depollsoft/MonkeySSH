@@ -5014,6 +5014,7 @@ void main() {
 
   for (final (outcome, stillQueued) in [
     (AcpSteeringOutcome.injected, true),
+    (AcpSteeringOutcome.interrupted, true),
     (AcpSteeringOutcome.declined, true),
     (AcpSteeringOutcome.declined, false),
     (null, true),
@@ -5025,10 +5026,12 @@ void main() {
       final session = fakeAcpSession(promptStatus: AcpPromptStatus.streaming)
           .copyWith(
             activeTurnToken: 7,
-            initialization: const AcpInitializeResult(
-              protocolVersion: 1,
-              meta: {'steering': true},
-            ),
+            initialization: outcome == AcpSteeringOutcome.interrupted
+                ? const AcpInitializeResult(protocolVersion: 1)
+                : const AcpInitializeResult(
+                    protocolVersion: 1,
+                    meta: {'steering': true},
+                  ),
           );
       final manager = _SteeringChatManager(
         session,

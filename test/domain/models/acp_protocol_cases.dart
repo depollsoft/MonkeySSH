@@ -92,6 +92,29 @@ void registerAcpProtocolTests() {
       );
       expect(supports('OpenCode', '2.4.4', steering: null), isFalse);
       expect(supports('OpenCode', '2.4.4', steering: false), isFalse);
+
+      // ACP v2 agents (such as claude-agent-acp v0.115.0+) drop _meta.steering
+      // and support native mid-turn steering via concurrent session/prompt.
+      final v2Claude = AcpInitializeResult.fromJson({
+        'protocolVersion': 2,
+        'info': {
+          'name': '@agentclientprotocol/claude-agent-acp',
+          'version': '0.115.0',
+        },
+        'capabilities': <String, Object?>{},
+      });
+      expect(v2Claude.isV2, isTrue);
+      expect(v2Claude.supportsSteering, isFalse);
+      expect(v2Claude.supportsNativeSteering, isTrue);
+
+      final v1Plain = AcpInitializeResult.fromJson({
+        'protocolVersion': 1,
+        'agentInfo': {'name': 'Copilot', 'version': '1.0.121'},
+        'agentCapabilities': <String, Object?>{},
+      });
+      expect(v1Plain.isV2, isFalse);
+      expect(v1Plain.supportsSteering, isFalse);
+      expect(v1Plain.supportsNativeSteering, isFalse);
     });
 
     test('parses capabilities and preserves unknown extensions', () {

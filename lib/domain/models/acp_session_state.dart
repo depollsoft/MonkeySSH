@@ -595,13 +595,17 @@ final class AcpSessionState {
   /// Local queued prompt currently open for editing in the composer, if any.
   final String? editingQueuedMessageId;
 
-  /// Whether a queued message can be offered to this turn.
+  /// Whether a queued message can steer the active turn.
+  ///
+  /// Agents advertising `_session/steering` or speaking ACP v2 accept steering
+  /// natively; other initialized agents interrupt the active turn with
+  /// `session/cancel` and send the steered message next.
   bool get canSteerQueuedPrompt =>
       attached &&
       status == AcpConnectionStatus.ready &&
       promptStatus == AcpPromptStatus.streaming &&
       steeringMessageId == null &&
-      (initialization?.supportsSteering ?? false);
+      initialization != null;
 
   /// Permission requests awaiting a user decision.
   final List<AcpPendingPermission> pendingPermissions;

@@ -1997,6 +1997,51 @@ void registerDomainModelsAcpTimelineTests() {
         );
         expect(withRestricted.imageResults, AcpToolImageResults.restricted);
       });
+
+      test('promotes a queued prompt to the front and deduplicates v2 user_message steer echoes', () {
+        final builder = AcpTimelineBuilder()
+          ..appendLocalUserPrompt(const [AcpTextContent('first')]);
+        final u2 = builder.appendLocalUserPrompt(const [
+          AcpTextContent('second'),
+        ], queued: true);
+        final u3 = builder.appendLocalUserPrompt(const [
+          AcpTextContent('third'),
+        ], queued: true);
+
+        expect(builder.promoteQueuedUserPrompt(u2), isNull);
+        expect(builder.promoteQueuedUserPrompt('missing'), isNull);
+
+        final promoted = builder.promoteQueuedUserPrompt(u3);
+        expect(promoted, isNotNull);
+        expect(promoted!.queuedPrompts.map((entry) => entry.messageId), [
+          u3,
+          u2,
+        ]);
+
+        // Concurrent v2 steer registers an echo expectation while Turn 1's
+        // pending echo may still be open; the v2 user_message upsert for the
+        // steered prompt is deduplicated without adding a duplicate entry.
+        builder
+          ..expectSteerEcho(u3, const [AcpTextContent('third')])
+          ..markLocalUserPromptSent(u3)
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': [
+                {'type': 'text', 'text': 'third'},
+              ],
+            }),
+          );
+        final userTexts = builder
+            .snapshot()
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((entry) => entry.role == AcpMessageRole.user)
+            .map((entry) => (entry.content.single as AcpTextContent).text)
+            .toList();
+        expect(userTexts, ['first', 'third']);
+      });
     });
   });
 }

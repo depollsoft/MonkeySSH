@@ -846,7 +846,7 @@ final class AcpClient {
   }
 
   /// Offers input to the running turn, leaving idle fallback to the local queue.
-  Future<AcpSteeringOutcome> steer({
+  Future<AcpSteeringResult> steer({
     required String sessionId,
     required List<AcpContentBlock> content,
     required void Function() onSent,
@@ -866,9 +866,14 @@ final class AcpClient {
       },
       onWriteStarted: onSent,
     );
-    return switch (_requireObject(result)['outcome']) {
-      'injected' => AcpSteeringOutcome.injected,
-      'promptRequired' || 'failed' => AcpSteeringOutcome.declined,
+    final object = _requireObject(result);
+    final reason = AcpJson.string(object, 'reason');
+    return switch (object['outcome']) {
+      'injected' => const AcpSteeringResult(AcpSteeringOutcome.injected),
+      'promptRequired' || 'failed' => AcpSteeringResult(
+        AcpSteeringOutcome.declined,
+        unsupported: reason == 'unsupported',
+      ),
       _ => throw const AcpProtocolException('Unknown steering outcome.'),
     };
   }

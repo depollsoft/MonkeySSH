@@ -2871,8 +2871,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               entries: entries,
               // Kept while a steer is in flight, so queued headers keep their
               // layout; Steer is disabled instead.
-              onSteerQueuedPrompt:
-                  session.initialization?.supportsSteering ?? false
+              onSteerQueuedPrompt: session.initialization != null
                   ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
                   : null,
               canSteerQueuedPrompt: session.canSteerQueuedPrompt,

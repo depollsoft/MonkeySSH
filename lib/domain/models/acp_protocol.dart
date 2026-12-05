@@ -945,6 +945,10 @@ final class AcpInitializeResult implements AcpExtensible {
     return false;
   }
 
+  /// Whether this adapter supports native mid-turn steering, either through
+  /// `_session/steering` or ACP v2 concurrent `session/prompt`.
+  bool get supportsNativeSteering => supportsSteering || isV2;
+
   /// Negotiated ACP major version.
   final int protocolVersion;
 
@@ -2000,11 +2004,30 @@ final class AcpProviderInfo implements AcpExtensible {
 
 /// How the agent handled a mid-turn message.
 enum AcpSteeringOutcome {
-  /// The active turn accepted the input.
+  /// The active turn accepted the input natively.
   injected,
+
+  /// The active turn was interrupted with `session/cancel` and the message
+  /// was promoted to dispatch immediately next.
+  interrupted,
 
   /// The input was not consumed and can be sent normally.
   declined,
+}
+
+/// Wire result of a `_session/steering` request.
+@immutable
+final class AcpSteeringResult {
+  /// Creates a steering result.
+  const AcpSteeringResult(this.outcome, {this.unsupported = false});
+
+  /// Parsed steering outcome.
+  final AcpSteeringOutcome outcome;
+
+  /// Whether the agent reported that the active backend does not support
+  /// `_session/steering` (for example `reason: "unsupported"`), so the caller
+  /// can fall back to interrupting the active turn.
+  final bool unsupported;
 }
 
 /// Forward-compatible ACP prompt stop reason.

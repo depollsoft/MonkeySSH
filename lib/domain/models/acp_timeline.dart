@@ -1553,6 +1553,20 @@ class AcpTimelineBuilder {
     return snapshot();
   }
 
+  /// Moves a queued local prompt to the front of the queue so it dispatches
+  /// next. Returns `null` when [messageId] is not queued or is already first.
+  AcpTimeline? promoteQueuedUserPrompt(String messageId) {
+    final target = _queuedPrompts[messageId];
+    if (target == null || _queuedPrompts.keys.first == messageId) return null;
+    final rest = Map<String, AcpMessageEntry>.of(_queuedPrompts)
+      ..remove(messageId);
+    _queuedPrompts
+      ..clear()
+      ..[messageId] = target
+      ..addAll(rest);
+    return snapshot();
+  }
+
   /// Replaces the content of a queued local prompt in-place, preserving its
   /// queue order. Returns `null` when [messageId] is no longer queued.
   AcpTimeline? replaceQueuedUserPrompt(
@@ -2160,10 +2174,8 @@ class AcpTimelineBuilder {
     }
     if (!isSubagentTurn &&
         role == AcpMessageRole.user &&
-        _pendingLocalUserMessageId != null &&
         update.hasContent &&
-        _matchesLocalPromptContent(update.content)) {
-      _clearPendingUserEcho();
+        _consumePromptEchoUpsert(update.content)) {
       return;
     }
 
@@ -2216,18 +2228,27 @@ class AcpTimelineBuilder {
     );
   }
 
-  bool _matchesLocalPromptContent(List<AcpContentBlock> incoming) {
-    final pendingId = _pendingLocalUserMessageId;
-    if (pendingId == null) return false;
-    final echo = _promptEchoes[pendingId];
-    if (echo == null || echo.blocks.length != incoming.length) return false;
+  bool _consumePromptEchoUpsert(List<AcpContentBlock> incoming) {
+    if (_promptEchoes.isEmpty) return false;
     const equality = DeepCollectionEquality();
-    for (var i = 0; i < incoming.length; i++) {
-      if (!equality.equals(echo.blocks[i].toJson(), incoming[i].toJson())) {
-        return false;
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.blocks.length != incoming.length) continue;
+      var matches = true;
+      for (var i = 0; i < incoming.length; i++) {
+        if (!equality.equals(value.blocks[i].toJson(), incoming[i].toJson())) {
+          matches = false;
+          break;
+        }
       }
+      if (!matches) continue;
+      _promptEchoes.remove(key);
+      _ambiguousEchoes.remove(key);
+      if (key == _pendingLocalUserMessageId) {
+        _clearPendingUserEcho();
+      }
+      return true;
     }
-    return true;
+    return false;
   }
 
   void _applyToolCall(
