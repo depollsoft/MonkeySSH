@@ -3140,6 +3140,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor,
       builder: (sheetContext) => SafeArea(
         top: false,
+        bottom: false,
         child: Consumer(
           builder: (context, ref, _) {
             if (!mounted) return const SizedBox.shrink();
@@ -3174,9 +3175,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               );
               final theme = Theme.of(context);
               final colors = theme.colorScheme;
+              final bottomInset = MediaQuery.paddingOf(context).bottom;
               if (summary == null) {
                 return Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                  padding: EdgeInsets.fromLTRB(20, 8, 20, 24 + bottomInset),
                   child: Row(
                     children: [
                       Icon(
@@ -3197,79 +3199,53 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                   ),
                 );
               }
-              final maxHeight = MediaQuery.sizeOf(context).height * 0.55;
-              return Padding(
-                padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(
-                        AcpCardMetrics.inset + 6,
-                        0,
-                        AcpCardMetrics.inset + 6,
-                        FluttyTheme.spacingSm,
-                      ),
-                      child: Row(
-                        children: [
-                          AcpCardLeading(
-                            child: Icon(
-                              summary.icon,
-                              size: AcpCardMetrics.leadingExtent,
-                              color: summary.needsInput
-                                  ? colors.error
-                                  : colors.primary,
-                            ),
-                          ),
-                          const SizedBox(width: AcpCardMetrics.leadingGap),
-                          Expanded(
-                            child: Text(
-                              summary.label,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Divider(height: 1),
-                    Flexible(
-                      child: AcpSubagentActions(
+              final sheetSurface =
+                  theme.bottomSheetTheme.backgroundColor ?? colors.surface;
+              final maxHeight =
+                  MediaQuery.sizeOf(context).height * 0.55 + bottomInset;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  AcpOngoingActivitySheetHeader(
+                    summary: summary,
+                    surfaceColor: sheetSurface,
+                  ),
+                  const Divider(height: 1),
+                  Flexible(
+                    child: AcpSubagentActions(
+                      onStop: _stopSubagent,
+                      onOpen: (child) {
+                        Navigator.of(sheetContext).pop();
+                        if (!mounted) return;
+                        _openLinkedSession(child);
+                      },
+                      child: AcpOngoingActivityList(
+                        items: items,
+                        agents: agents,
+                        maxHeight: maxHeight,
+                        padding: EdgeInsets.fromLTRB(
+                          6,
+                          4,
+                          6,
+                          FluttyTheme.spacingSm + bottomInset,
+                        ),
+                        surfaceColor: sheetSurface,
                         onStop: _stopSubagent,
-                        onOpen: (child) {
+                        onOpenAgent: (agent) {
                           Navigator.of(sheetContext).pop();
                           if (!mounted) return;
-                          _openLinkedSession(child);
+                          _openSubagent(agent);
                         },
-                        child: AcpOngoingActivityList(
-                          items: items,
-                          agents: agents,
-                          maxHeight: maxHeight,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 4,
-                          ),
-                          surfaceColor: colors.surfaceContainerLow,
-                          onStop: _stopSubagent,
-                          onOpenAgent: (agent) {
-                            Navigator.of(sheetContext).pop();
-                            if (!mounted) return;
-                            _openSubagent(agent);
-                          },
-                          onSelect: (target) {
-                            Navigator.of(sheetContext).pop();
-                            if (!mounted) return;
-                            _selectActivity(target);
-                          },
-                        ),
+                        onSelect: (target) {
+                          Navigator.of(sheetContext).pop();
+                          if (!mounted) return;
+                          _selectActivity(target);
+                        },
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               );
             }
 

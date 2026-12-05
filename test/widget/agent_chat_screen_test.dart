@@ -428,12 +428,24 @@ void main() {
       final panel = find.byType(AcpOngoingActivityBar);
       await tester.tap(find.text('1 subagent · 2 running'));
       await settleLayout();
-      await tester.tap(
-        find.descendant(
-          of: panel,
-          matching: find.text('Reconnect review · Running'),
-        ),
+      final panelWatch = find.descendant(
+        of: panel,
+        matching: find.text('Watch CI'),
       );
+      expect(panelWatch, findsOneWidget);
+      final panelAgent = find.descendant(
+        of: panel,
+        matching: find.text('Reconnect review'),
+      );
+      expect(
+        tester.getTopLeft(panelWatch).dy,
+        greaterThan(tester.getTopLeft(panelAgent).dy),
+      );
+      expect(
+        tester.getTopLeft(panelWatch).dx,
+        greaterThan(tester.getTopLeft(panelAgent).dx),
+      );
+      await tester.tap(panelWatch);
       await settleLayout();
       expect(find.text('Subagent · Working'), findsOneWidget);
       expect(
@@ -1055,14 +1067,7 @@ void main() {
     for (final title in ['Reconnect review', 'Watch CI']) {
       await tester.tap(find.text('1 subagent · 1 running · 1 queued'));
       await tester.pumpAndSettle();
-      await tester.tap(
-        find.descendant(
-          of: panel,
-          matching: find.text(
-            title == 'Watch CI' ? 'Reconnect review · Queued' : title,
-          ),
-        ),
-      );
+      await tester.tap(find.descendant(of: panel, matching: find.text(title)));
       await tester.pumpAndSettle();
       expect(find.textContaining('has been trimmed'), findsOneWidget);
       if (title == 'Reconnect review') {
@@ -6220,15 +6225,14 @@ void main() {
       await tester.pump();
 
       // Open the ongoing activity disclosure while the retained subagent is
-      // idle on tools, then start a fresh live tool and verify it dwells.
+      // idle on tools, then start a fresh live tool and verify its nested row
+      // dwells before appearing.
+      final panel = find.byType(AcpOngoingActivityBar);
       await tester.tap(find.text('1 subagent · 1 running'));
       await tester.pump();
       expect(find.byType(AcpSubagentRow), findsOneWidget);
       expect(
-        find.descendant(
-          of: find.byType(AcpSubagentRow),
-          matching: find.byType(AcpLiveToolTicker),
-        ),
+        find.descendant(of: panel, matching: find.text('Quick read')),
         findsNothing,
       );
 
@@ -6252,22 +6256,21 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(
-        find.descendant(
-          of: find.byType(AcpSubagentRow),
-          matching: find.byType(AcpLiveToolTicker),
-        ),
+        find.descendant(of: panel, matching: find.text('Quick read')),
         findsNothing,
       );
 
-      // Once the dwell elapses, the subagent row's live ticker appears.
+      // Once the dwell elapses, the nested subtask row appears beneath its
+      // subagent without duplicating an inline ticker.
       await tester.pump(kAcpLiveToolTickerAppearDelay);
       await tester.pump(const Duration(milliseconds: 160));
       expect(
-        find.descendant(
-          of: find.byType(AcpSubagentRow),
-          matching: find.byType(AcpLiveToolTicker),
-        ),
+        find.descendant(of: panel, matching: find.text('Quick read')),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(of: panel, matching: find.byType(AcpLiveToolTicker)),
+        findsNothing,
       );
     },
   );

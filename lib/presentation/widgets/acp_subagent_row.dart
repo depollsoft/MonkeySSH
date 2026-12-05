@@ -9,6 +9,34 @@ import 'acp_subagent_controls.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import 'cursor_block.dart';
 
+/// Text scale threshold above which status labels move under the title so
+/// narrow rows keep room for readable titles and Stop controls.
+const double kAcpStackStatusTextScaleThreshold = 1.2;
+
+/// Optical width and height of the leading glyph drawn by [AcpSubagentRow]
+/// for [agent], used to size tree connectors flush to the mark's real edge.
+Size acpSubagentLeadingVisualSize(
+  AcpSubagentTranscriptEntry agent, {
+  bool compact = false,
+}) {
+  final lowerStatus = agent.statusLabel.trim().toLowerCase();
+  final isNeedsInput = lowerStatus == 'needs input';
+  final isRunning =
+      !isNeedsInput &&
+      ((agent.toolActivity?.running ?? false) ||
+          lowerStatus == 'running' ||
+          lowerStatus == 'working');
+  if (isRunning) {
+    final size = compact ? 9.0 : 10.0;
+    return Size(size * 0.5, size * 0.92);
+  }
+  final iconBox = compact ? 14.0 : AcpCardMetrics.leadingExtent;
+  if (isNeedsInput) {
+    return Size(iconBox * 8.7 / 14, iconBox * 12.2 / 14);
+  }
+  return Size.square(iconBox * 20 / 24);
+}
+
 /// Opens a child conversation and previews its current tool activity.
 class AcpSubagentRow extends StatelessWidget {
   /// Creates a summary for the latest snapshot of [agent].
@@ -16,6 +44,8 @@ class AcpSubagentRow extends StatelessWidget {
     required this.agent,
     required this.onTap,
     this.surface,
+    this.showToolActivity = true,
+    this.compact = false,
     super.key,
   });
 
@@ -29,170 +59,270 @@ class AcpSubagentRow extends StatelessWidget {
   /// against. The page's when null.
   final Color? surface;
 
+  /// Whether to render the inline live tool ticker beneath this row.
+  ///
+  /// Disabled in the activity panel when the subagent's live subtasks are
+  /// rendered directly underneath as nested rows.
+  final bool showToolActivity;
+
+  /// Whether to render with tighter nested spacing and title hierarchy.
+  final bool compact;
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final activity = agent.toolActivity;
-    final row = _summary(context, theme, colors, activity);
-    // Stop sits outside the summary's merged semantics so screen readers
-    // reach it as its own button.
-    final child = agent.sessionId;
-    final owner = agent.owner;
-    final onStop = AcpSubagentActions.maybeOf(context)?.onStop;
-    if (child == null || onStop == null || owner is! AcpStatusEntry) {
-      return row;
-    }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(child: row),
-        ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 48),
-          child: Center(
-            child: AcpSubagentStopButton(
-              name: agent.title,
-              stop: owner.stop,
-              onStop: () => onStop(child),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _summary(
-    BuildContext context,
-    ThemeData theme,
-    ColorScheme colors,
-    AcpSubagentToolActivity? activity,
-  ) {
+    final activity = showToolActivity ? agent.toolActivity : null;
+    final background = surface ?? colors.surface;
     final description = agent.description;
     final lowerStatus = agent.statusLabel.trim().toLowerCase();
+    final isNeedsInput = lowerStatus == 'needs input';
     final isRunning =
-        (activity?.running ?? false) ||
-        lowerStatus == 'running' ||
-        lowerStatus == 'working';
+        !isNeedsInput &&
+        ((agent.toolActivity?.running ?? false) ||
+            lowerStatus == 'running' ||
+            lowerStatus == 'working');
     final isFailed = lowerStatus == 'failed' || lowerStatus == 'error';
     final isCompleted = lowerStatus == 'completed' || lowerStatus == 'done';
-    final background = surface ?? colors.surface;
-    final statusColor = isRunning
-        ? legibleColor(colors.primary, background: background)
-        : isFailed
+    final statusColor = isNeedsInput || isFailed
         ? legibleColor(colors.error, background: background)
+        : isRunning
+        ? legibleColor(colors.primary, background: background)
         : colors.onSurfaceVariant;
-    final leading = isRunning
-        ? CursorBlock(color: statusColor, size: 10)
+    final leading = isNeedsInput
+        ? Icon(
+            Icons.front_hand_outlined,
+            size: compact ? 14 : AcpCardMetrics.leadingExtent,
+            color: statusColor,
+          )
+        : isRunning
+        ? CursorBlock(color: statusColor, size: compact ? 9 : 10)
         : Icon(
             isFailed
                 ? Icons.error_outline
                 : isCompleted
                 ? Icons.check_circle_outline
                 : Icons.account_tree_outlined,
-            size: AcpCardMetrics.leadingExtent,
+            size: compact ? 14 : AcpCardMetrics.leadingExtent,
             color: statusColor,
           );
-    return Semantics(
-      button: true,
-      label: [
-        'Subagent',
-        agent.title,
-        ?description,
-        agent.statusLabel,
-        if (activity != null) activity.call.reason ?? activity.call.title,
-        if (activity != null && activity.additionalCount > 0)
-          '${activity.additionalCount} more',
-      ].join(', '),
-      excludeSemantics: true,
-      onTap: onTap,
-      child: InkWell(
+    final titleStyle = compact
+        ? theme.textTheme.bodyMedium?.copyWith(
+            fontWeight: FontWeight.w600,
+            color: colors.onSurface,
+          )
+        : theme.textTheme.labelLarge;
+    final stackStatus =
+        MediaQuery.textScalerOf(context).scale(1) >=
+        kAcpStackStatusTextScaleThreshold;
+    final displayTitle = agent.title.replaceAll(' · ', '\u00A0· ');
+    final statusText = Text(
+      agent.statusLabel,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: AcpChatTypography.monoStyleOf(context).copyWith(
+        fontSize: compact ? 11.5 : 12,
+        fontWeight: isRunning || isFailed || isNeedsInput
+            ? FontWeight.w600
+            : FontWeight.w400,
+        color: statusColor,
+      ),
+    );
+    final titleColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          displayTitle,
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+          style: titleStyle,
+        ),
+        if (description != null) ...[
+          const SizedBox(height: 1),
+          Text(
+            description,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+        ],
+        if (stackStatus) ...[const SizedBox(height: 2), statusText],
+      ],
+    );
+    final chevronSlot = SizedBox(
+      width: AcpCardMetrics.disclosureSize,
+      child: Center(
+        child: Icon(
+          Icons.chevron_right,
+          size: compact ? 16 : AcpCardMetrics.disclosureSize,
+          color: colors.onSurfaceVariant,
+        ),
+      ),
+    );
+    final semanticsLabel = [
+      'Subagent',
+      agent.title,
+      ?description,
+      agent.statusLabel,
+      if (activity != null) activity.call.reason ?? activity.call.title,
+      if (activity != null && activity.additionalCount > 0)
+        '${activity.additionalCount} more',
+    ].join(', ');
+    final minRowHeight = compact ? 44.0 : 48.0;
+    final verticalPad = compact ? 6.0 : 8.0;
+
+    // Stop sits outside the summary's merged semantics so screen readers
+    // reach it as its own button, while staying vertically centered with the
+    // status and far-right chevron.
+    final child = agent.sessionId;
+    final owner = agent.owner;
+    final onStop = AcpSubagentActions.maybeOf(context)?.onStop;
+    final hasStop =
+        child != null &&
+        onStop != null &&
+        owner is AcpStatusEntry &&
+        owner.stop != AcpSubagentStop.unavailable;
+
+    final ticker = showToolActivity
+        ? AcpDebouncedLiveToolTicker(
+            active: activity?.call,
+            additionalActiveCount: activity?.additionalCount ?? 0,
+            isRunning: activity?.running ?? false,
+            holdWhenIdle: isRunning,
+            // Indented under the title: the ticker's icon starts at the
+            // title's text column.
+            padding: const EdgeInsets.only(
+              left: AcpCardMetrics.textIndent,
+              right: AcpCardMetrics.inset,
+            ),
+          )
+        : null;
+
+    if (!hasStop) {
+      return Semantics(
+        button: true,
+        label: semanticsLabel,
+        excludeSemantics: true,
         onTap: onTap,
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48),
-              child: Padding(
-                // The transcript cards' columns, in the thread and in the
-                // activity bar alike.
-                padding: const EdgeInsets.symmetric(
-                  horizontal: AcpCardMetrics.inset,
-                  vertical: 8,
-                ),
-                child: LayoutBuilder(
-                  builder: (context, constraints) => Row(
-                    children: [
-                      AcpCardLeading(child: leading),
-                      const SizedBox(width: AcpCardMetrics.leadingGap),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              agent.title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelLarge,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(minHeight: minRowHeight),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: AcpCardMetrics.inset,
+                    vertical: verticalPad,
+                  ),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) => Row(
+                      children: [
+                        AcpCardLeading(child: leading),
+                        const SizedBox(width: AcpCardMetrics.leadingGap),
+                        Expanded(child: titleColumn),
+                        if (!stackStatus) ...[
+                          const SizedBox(width: FluttyTheme.spacingSm),
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: constraints.maxWidth * .42,
                             ),
-                            if (description != null)
-                              Text(
-                                description,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: colors.onSurfaceVariant,
+                            child: statusText,
+                          ),
+                        ],
+                        const SizedBox(width: FluttyTheme.spacingXs),
+                        chevronSlot,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              ?ticker,
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                button: true,
+                label: semanticsLabel,
+                excludeSemantics: true,
+                onTap: onTap,
+                child: InkWell(
+                  onTap: onTap,
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minHeight: minRowHeight),
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        AcpCardMetrics.inset,
+                        verticalPad,
+                        4,
+                        verticalPad,
+                      ),
+                      child: LayoutBuilder(
+                        builder: (context, constraints) => Row(
+                          children: [
+                            AcpCardLeading(child: leading),
+                            const SizedBox(width: AcpCardMetrics.leadingGap),
+                            Expanded(child: titleColumn),
+                            if (!stackStatus) ...[
+                              const SizedBox(width: FluttyTheme.spacingSm),
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: constraints.maxWidth * .42,
                                 ),
+                                child: statusText,
                               ),
+                            ],
                           ],
                         ),
                       ),
-                      const SizedBox(width: FluttyTheme.spacingSm),
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: constraints.maxWidth * .42,
-                        ),
-                        child: Text(
-                          agent.statusLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AcpChatTypography.monoStyleOf(context)
-                              .copyWith(
-                                fontSize: 12,
-                                fontWeight: isRunning || isFailed
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                                color: statusColor,
-                              ),
-                        ),
-                      ),
-                      const SizedBox(width: FluttyTheme.spacingXs),
-                      Icon(
-                        Icons.chevron_right,
-                        size: AcpCardMetrics.disclosureSize,
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
             ),
-            AcpDebouncedLiveToolTicker(
-              active: activity?.call,
-              additionalActiveCount: activity?.additionalCount ?? 0,
-              isRunning: activity?.running ?? false,
-              holdWhenIdle: isRunning,
-              // Indented under the title: the ticker's icon starts at the
-              // title's text column.
-              padding: const EdgeInsets.only(
-                left: AcpCardMetrics.textIndent,
-                right: AcpCardMetrics.inset,
+            AcpSubagentStopButton(
+              name: agent.title,
+              stop: owner.stop,
+              surface: background,
+              onStop: () => onStop(child),
+            ),
+            ExcludeSemantics(
+              child: InkWell(
+                onTap: onTap,
+                borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: minRowHeight),
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: AcpCardMetrics.inset),
+                    child: Center(child: chevronSlot),
+                  ),
+                ),
               ),
             ),
           ],
         ),
-      ),
+        if (ticker != null)
+          InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+            child: ticker,
+          ),
+      ],
     );
   }
 }

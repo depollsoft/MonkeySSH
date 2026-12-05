@@ -1,5 +1,6 @@
 import '../../domain/models/acp_background_work.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/acp_timeline.dart' show acpChildGroup;
 import 'acp_ongoing_activity.dart';
 
 /// Whether the tool call [scopedToolId] is background work shown as its own
@@ -15,8 +16,17 @@ bool acpIsBackgroundActivity(AcpSessionState session, String scopedToolId) =>
 /// on the muted detail line, and leads only when there is no description.
 List<AcpOngoingItem> acpBackgroundActivity(
   AcpSessionState session,
-  Map<String, AcpActivityEntryTarget> targets,
-) {
+  Map<String, AcpActivityEntryTarget> targets, {
+  Map<String, String> ownerGroupIds = const {},
+}) {
+  String? ownerGroupFor(String scopedId, String sessionId) {
+    if (ownerGroupIds[scopedId] case final group?) return group;
+    if (sessionId.isNotEmpty && sessionId != session.key.acpSessionId) {
+      return acpChildGroup(sessionId);
+    }
+    return null;
+  }
+
   final work = session.backgroundWork;
   final items = <AcpOngoingItem>[];
   for (final MapEntry(:key, :value) in work.commands.entries) {
@@ -33,6 +43,9 @@ List<AcpOngoingItem> acpBackgroundActivity(
         title,
         detail,
         targets[key] ?? AcpActivityDetailsTarget(title, detail),
+        ownerGroupId: ownerGroupFor(key, value.sessionId),
+        subtitle: description == null ? null : command,
+        subtitleIsMono: description != null,
         titleIsCommand: description == null,
       ),
     );
@@ -40,11 +53,17 @@ List<AcpOngoingItem> acpBackgroundActivity(
   for (final MapEntry(:key, :value) in work.watches.entries) {
     final description = value.description;
     final until = value.expiresAt;
+    final baseToolCallId = value.memberIndex == null
+        ? null
+        : acpBackgroundWatchToolCallId(key);
     final target =
         targets[key] ??
-        (value.memberIndex == null
+        (baseToolCallId == null ? null : targets[baseToolCallId]);
+    final ownerGroupId =
+        ownerGroupFor(key, value.sessionId) ??
+        (baseToolCallId == null
             ? null
-            : targets[acpBackgroundWatchToolCallId(key)]);
+            : ownerGroupFor(baseToolCallId, value.sessionId));
     switch (value.kind) {
       case AcpBackgroundWatchKind.monitor:
         final title = description == null
@@ -58,6 +77,8 @@ List<AcpOngoingItem> acpBackgroundActivity(
             title,
             detail,
             target ?? AcpActivityDetailsTarget(title, detail),
+            ownerGroupId: ownerGroupId,
+            subtitle: until == null ? 'Until stopped' : null,
             until: until,
           ),
         );
@@ -73,6 +94,8 @@ List<AcpOngoingItem> acpBackgroundActivity(
             title,
             detail,
             target ?? AcpActivityDetailsTarget(title, detail),
+            ownerGroupId: ownerGroupId,
+            subtitle: 'Workflow',
           ),
         );
       case AcpBackgroundWatchKind.schedule:
@@ -87,6 +110,8 @@ List<AcpOngoingItem> acpBackgroundActivity(
             title,
             detail,
             target ?? AcpActivityDetailsTarget(title, detail),
+            ownerGroupId: ownerGroupId,
+            subtitle: until == null ? 'Waiting' : null,
             until: until,
           ),
         );
@@ -102,6 +127,10 @@ List<AcpOngoingItem> acpBackgroundActivity(
           ?expr,
           if (value.recurring && until == null) 'Until stopped',
         ].join(' · ');
+        final nestedSubtitle = [
+          ?expr,
+          if (value.recurring && until == null) 'Until stopped',
+        ].join(' · ');
         items.add(
           AcpOngoingItem(
             AcpActivityKind.schedule,
@@ -109,6 +138,9 @@ List<AcpOngoingItem> acpBackgroundActivity(
             title,
             detail,
             target ?? AcpActivityDetailsTarget(title, detail),
+            ownerGroupId: ownerGroupId,
+            subtitle: nestedSubtitle.isEmpty ? null : nestedSubtitle,
+            subtitleIsMono: expr != null,
             until: until,
           ),
         );
@@ -124,6 +156,7 @@ List<AcpOngoingItem> acpBackgroundActivity(
             title,
             detail,
             target ?? AcpActivityDetailsTarget(title, detail),
+            ownerGroupId: ownerGroupId,
           ),
         );
     }
