@@ -23044,6 +23044,44 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
+      testWidgets(
+        'resolves long 16-row gutter-wrapped URL taps on desktop from first and last rows',
+        (tester) async {
+          await pumpScreen(tester);
+          final fragments = List<String>.generate(
+            15,
+            (index) => 'chunk${index.toString().padLeft(2, '0')}abcdef',
+          );
+          final expectedUrl =
+              'https://example.com/oauth?state=seed00${fragments.join()}';
+
+          session.terminal!
+            ..write('\x1b[2J')
+            ..write(
+              '\x1b[1;1H\u2502 https://example.com/oauth?state=seed00 \u2502',
+            );
+          for (var i = 0; i < fragments.length; i++) {
+            session.terminal!.write(
+              '\x1b[${i + 2};1H\u2502 ${fragments[i]} \u2502',
+            );
+          }
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+
+          final view = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          for (final row in [0, 7, fragments.length]) {
+            expect(
+              view.resolveLinkTap!(CellOffset(4, row)),
+              expectedUrl,
+              reason: 'desktop tap on row $row',
+            );
+          }
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
       for (final (link, remotePath) in <(String, String?)>[
         (
           '.github/workflows/deploy-pr-preview.yml#L223',

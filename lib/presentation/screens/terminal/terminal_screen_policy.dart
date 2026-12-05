@@ -2305,19 +2305,20 @@ final _terminalPromptSigilSuffixPattern = RegExp(r'[$%#>❯›»➜λ]$');
 
 bool _hasMeaningfulTextBeforeTrailingTerminalPath(
   String text,
-  Match trailingPathMatch,
-) => _trimTerminalPathContinuationPrefix(
-  text.substring(0, trailingPathMatch.start),
-).trim().isNotEmpty;
+  int trailingPathStart,
+) =>
+    _trimTerminalPathContinuationPrefix(text.substring(0, trailingPathStart))
+        .trim()
+        .isNotEmpty;
 
-/// Whether [text] before [trailingPathMatch] contains prose/label words rather
+/// Whether [text] before [trailingPathStart] contains prose/label words rather
 /// than a shell/CLI prompt prefix such as `❯`, `user@host:~$`, or `claude ❯`.
 bool _hasWordContextBeforeTrailingTerminalPath(
   String text,
-  Match trailingPathMatch,
+  int trailingPathStart,
 ) {
   final prefix = _trimTerminalPathContinuationPrefix(
-    text.substring(0, trailingPathMatch.start),
+    text.substring(0, trailingPathStart),
   ).trim();
   if (prefix.isEmpty || _terminalPromptSigilSuffixPattern.hasMatch(prefix)) {
     return false;
@@ -2372,24 +2373,46 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
     return false;
   }
 
+  final lastWhitespace = trimmedPreviousText.lastIndexOf(
+    _singleWhitespacePattern,
+  );
+  final trailingTokenStart = lastWhitespace + 1;
+  var hasPathDelimiter = false;
+  for (var i = trailingTokenStart; i < trimmedPreviousText.length; i++) {
+    final codeUnit = trimmedPreviousText.codeUnitAt(i);
+    if (codeUnit == 0x2f /* / */ ||
+        codeUnit == 0x5c /* \ */ ||
+        codeUnit == 0x7e /* ~ */ ) {
+      hasPathDelimiter = true;
+      break;
+    }
+  }
+  if (!hasPathDelimiter) {
+    return false;
+  }
+
+  final trailingToken = trailingTokenStart == 0
+      ? trimmedPreviousText
+      : trimmedPreviousText.substring(trailingTokenStart);
   final previousPathMatch = _terminalFilePathLineSuffixPattern.firstMatch(
-    trimmedPreviousText,
+    trailingToken,
   );
   if (previousPathMatch == null) {
     return false;
   }
 
+  final previousPathStart = trailingTokenStart + previousPathMatch.start;
   final previousPath = trimTerminalFilePathCandidate(
     previousPathMatch.group(0)!,
   );
   final previousHasLeadingContext =
       _hasMeaningfulTextBeforeTrailingTerminalPath(
         trimmedPreviousText,
-        previousPathMatch,
+        previousPathStart,
       );
   final previousHasWordContext = _hasWordContextBeforeTrailingTerminalPath(
     trimmedPreviousText,
-    previousPathMatch,
+    previousPathStart,
   );
   final previousIsBareOrSingleSegmentRootSlash =
       _isBareOrSingleSegmentRootSlashPath(previousPath);
@@ -2470,7 +2493,11 @@ bool isTerminalPathContinuationAcrossLines({
   );
 }
 
-const _maxTerminalPathContinuationLookbackLines = 12;
+/// Maximum number of logical lines joined into a single rendered-line path or
+/// wrapped-URL continuation group. Applied symmetrically backward and forward
+/// so every row in an anchored group resolves the exact same row range with
+/// bounded work.
+const _maxTerminalPathContinuationLines = 128;
 
 String _joinTerminalPathContinuationLines(String previous, String next) =>
     '${_trimTerminalPathContinuationSuffix(previous)}'
@@ -2523,13 +2550,21 @@ resolveTerminalPathSnapshotRowRange({
   }
 
   final currentLine = softLineAt(row);
-  // Confirmed logical lines ordered bottom-to-top from [currentLine] upward.
-  final confirmedLines = <({int start, int end, String text})>[currentLine];
+  // Candidate logical lines collected bottom-to-top from [currentLine] upward.
+  // Walking back through directly-joining lines and single-token continuation
+  // fragments first lets a single top-to-bottom pass locate the anchored group
+  // in linear time without quadratic chain re-checks.
+  final backwardLines = <({int start, int end, String text})>[currentLine];
   var signatureStartRow = currentLine.start > 0 ? currentLine.start - 1 : 0;
+  var hitBackwardCap = false;
 
-  while (confirmedLines.last.start > 0) {
-    final cursor = confirmedLines.last;
+  while (backwardLines.last.start > 0) {
+    final cursor = backwardLines.last;
     if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
+      break;
+    }
+    if (backwardLines.length >= _maxTerminalPathContinuationLines) {
+      hitBackwardCap = true;
       break;
     }
 
@@ -2538,76 +2573,64 @@ resolveTerminalPathSnapshotRowRange({
       signatureStartRow = previous.start;
     }
     if (isTerminalPathContinuationAcrossLines(
-      previousLineText: previous.text,
-      nextLineText: cursor.text,
-    )) {
-      confirmedLines.add(previous);
+          previousLineText: previous.text,
+          nextLineText: cursor.text,
+        ) ||
+        (_isSingleTokenTerminalContinuationFragment(previous.text) &&
+            _canBeTerminalPathContinuationNextLine(previous.text))) {
+      backwardLines.add(previous);
       continue;
     }
+    break;
+  }
 
-    // A middle row of a 3+ row wrap (for example `│ /node_mo █` between
-    // `Read /Users/me/lib █` and `│ dules/pkg/index.js`) can fail the isolated
-    // pair check until earlier rows are joined ahead of it. Only single-token
-    // rows can belong to such a mid-wrap chain, so walk back up to a bounded
-    // number of single-token rows to see if an ancestor starts a valid join.
-    final pending = <({int start, int end, String text})>[previous];
-    var probe = previous;
-    var matched = false;
-    while (pending.length < _maxTerminalPathContinuationLookbackLines &&
-        probe.start > 0 &&
-        _isSingleTokenTerminalContinuationFragment(probe.text)) {
-      probe = softLineAt(probe.start - 1);
-      if (probe.start < signatureStartRow) {
-        signatureStartRow = probe.start;
-      }
-      pending.add(probe);
-
-      var accumulated = probe.text;
-      var chainJoins = true;
-      for (var i = pending.length - 2; i >= 0; i--) {
-        final next = pending[i];
-        if (!isTerminalPathContinuationAcrossLines(
-          previousLineText: accumulated,
-          nextLineText: next.text,
-        )) {
-          chainJoins = false;
-          break;
-        }
-        accumulated = _joinTerminalPathContinuationLines(
-          accumulated,
-          next.text,
-        );
-      }
-      if (chainJoins &&
-          isTerminalPathContinuationAcrossLines(
-            previousLineText: accumulated,
-            nextLineText: cursor.text,
-          )) {
-        confirmedLines.addAll(pending);
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) {
-      break;
+  final window = backwardLines.reversed.toList(growable: false);
+  var groupStartIndex = 0;
+  var accumulatedText = window[0].text;
+  for (var i = 1; i < window.length; i++) {
+    if (isTerminalPathContinuationAcrossLines(
+      previousLineText: accumulatedText,
+      nextLineText: window[i].text,
+    )) {
+      accumulatedText = _joinTerminalPathContinuationLines(
+        accumulatedText,
+        window[i].text,
+      );
+    } else {
+      groupStartIndex = i;
+      accumulatedText = window[i].text;
     }
   }
 
-  final startRow = confirmedLines.last.start;
+  if (hitBackwardCap && groupStartIndex == 0 && window[0].start > 0) {
+    final beforeWindow = softLineAt(window[0].start - 1);
+    if (beforeWindow.start < signatureStartRow) {
+      signatureStartRow = beforeWindow.start;
+    }
+    if (isTerminalPathContinuationAcrossLines(
+      previousLineText: beforeWindow.text,
+      nextLineText: window[0].text,
+    )) {
+      // [currentLine] lies past the maximum continuation span of its anchored
+      // group; keep it standalone so it does not claim an unanchored slice
+      // overlapping earlier rows.
+      return (
+        startRow: currentLine.start,
+        endRow: currentLine.end,
+        signatureStartRow: signatureStartRow,
+      );
+    }
+  }
+
+  final startRow = window[groupStartIndex].start;
   if (startRow > 0 && startRow - 1 < signatureStartRow) {
     signatureStartRow = startRow - 1;
   }
 
-  var accumulatedText = confirmedLines.last.text;
-  for (var i = confirmedLines.length - 2; i >= 0; i--) {
-    accumulatedText = _joinTerminalPathContinuationLines(
-      accumulatedText,
-      confirmedLines[i].text,
-    );
-  }
-
+  var groupLineCount = window.length - groupStartIndex;
   var endRow = currentLine.end;
-  while (endRow + 1 < lineCount) {
+  while (groupLineCount < _maxTerminalPathContinuationLines &&
+      endRow + 1 < lineCount) {
     final nextLine = softLineAt(endRow + 1);
     if (!isTerminalPathContinuationAcrossLines(
       previousLineText: accumulatedText,
@@ -2620,6 +2643,7 @@ resolveTerminalPathSnapshotRowRange({
       nextLine.text,
     );
     endRow = nextLine.end;
+    groupLineCount++;
   }
 
   return (
@@ -2945,11 +2969,12 @@ bool _endsInsideTerminalLinkToken(String text) {
   if (trimmed.isEmpty) {
     return false;
   }
+  final lastWhitespace = trimmed.lastIndexOf(_singleWhitespacePattern);
   // Strip any leading decoration (e.g. a box border flush against the URL with
   // no separating space, as a TUI char-wraps a URL against its right edge) so
   // the token is recognized as a link rather than starting with the border.
   final lastToken = _trimTerminalPathContinuationPrefix(
-    trimmed.split(_singleWhitespacePattern).last,
+    lastWhitespace < 0 ? trimmed : trimmed.substring(lastWhitespace + 1),
   );
   return _terminalLinkPattern.matchAsPrefix(lastToken) != null;
 }

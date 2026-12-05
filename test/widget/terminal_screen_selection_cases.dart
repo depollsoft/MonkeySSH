@@ -2700,6 +2700,103 @@ void registerTerminalScreenSelectionTests() {
           expect(range.endRow, 2);
         },
       );
+
+      test('resolves long 16-row gutter-wrapped slashless URLs consistently from every row', () {
+        final fragments = List<String>.generate(
+          15,
+          (index) => 'chunk${index.toString().padLeft(2, '0')}abcdef',
+        );
+        final lines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (final fragment in fragments) '│ $fragment │',
+        ];
+        final expectedUrl =
+            'https://example.com/oauth?state=seed00${fragments.join()}';
+
+        for (var row = 0; row < lines.length; row++) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: lines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => lines[i],
+          );
+          expect(range.startRow, 0, reason: 'tapped row $row');
+          expect(range.endRow, lines.length - 1, reason: 'tapped row $row');
+        }
+
+        final fullText = lines.join('\n');
+        expect(
+          detectTerminalLinkAtTextOffset(
+            fullText,
+            fullText.indexOf(fragments.last),
+          )?.uri.toString(),
+          expectedUrl,
+        );
+      });
+
+      test(
+        'bounds work and keeps anchored spans consistent past the line limit',
+        () {
+          final longUrlLines = <String>[
+            '│ https://example.com/oauth?state=seed00 │',
+            for (var i = 1; i < 140; i++)
+              '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+          ];
+          for (final row in const [0, 64, 127]) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              lineCount: longUrlLines.length,
+              row: row,
+              isWrappedAt: (_) => false,
+              lineTextAt: (i) => longUrlLines[i],
+            );
+            expect(range.startRow, 0, reason: 'row $row');
+            expect(range.endRow, 127, reason: 'row $row');
+          }
+          final pastUrlCap = resolveTerminalPathSnapshotRowRange(
+            lineCount: longUrlLines.length,
+            row: 128,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => longUrlLines[i],
+          );
+          expect(pastUrlCap.startRow, 128);
+          expect(pastUrlCap.endRow, 128);
+
+          final longPathLines = List<String>.filled(140, '│ /seg/part │');
+          for (final row in const [0, 64, 127]) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              lineCount: longPathLines.length,
+              row: row,
+              isWrappedAt: (_) => false,
+              lineTextAt: (i) => longPathLines[i],
+            );
+            expect(range.startRow, 0, reason: 'row $row');
+            expect(range.endRow, 127, reason: 'row $row');
+          }
+          final pastPathCap = resolveTerminalPathSnapshotRowRange(
+            lineCount: longPathLines.length,
+            row: 128,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => longPathLines[i],
+          );
+          expect(pastPathCap.startRow, 128);
+          expect(pastPathCap.endRow, 128);
+
+          var reads = 0;
+          final singleTokenLines = List<String>.filled(500, '│ aaaaaaaa │');
+          final bounded = resolveTerminalPathSnapshotRowRange(
+            lineCount: singleTokenLines.length,
+            row: 499,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) {
+              reads++;
+              return singleTokenLines[i];
+            },
+          );
+          expect(bounded.startRow, 499);
+          expect(bounded.endRow, 499);
+          expect(reads, lessThanOrEqualTo(130));
+        },
+      );
     });
 
     group('terminalRowMayContainPath', () {
