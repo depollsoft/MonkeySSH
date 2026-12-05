@@ -5681,6 +5681,19 @@ void main() {
           8,
         );
 
+        // A short bottom inset with no back-gesture insets may be a compact
+        // button bar, so it keeps its full clearance too.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              padding: EdgeInsets.only(bottom: 24),
+              viewPadding: EdgeInsets.only(bottom: 24),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          24,
+        );
+
         // Android 3-button navigation keeps full system bar clearance even
         // mid-keyboard-animation when padding.bottom drops temporarily.
         expect(

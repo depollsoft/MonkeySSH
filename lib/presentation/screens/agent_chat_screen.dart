@@ -231,11 +231,14 @@ double resolveFloatingChatBottomSafeInset(
   final fullBottom = math.max(mediaQuery.viewPadding.bottom, safeBottom);
 
   final isIosHomeIndicator = platform == TargetPlatform.iOS;
+  // Gesture navigation reserves back-swipe zones down both sides and a
+  // button bar reserves none. Without them a short bottom inset may be a
+  // compact button bar, which the dock has to stay clear of.
+  final gestureInsets = mediaQuery.systemGestureInsets;
   final isAndroidGestureBar =
       platform == TargetPlatform.android &&
-      ((mediaQuery.systemGestureInsets.left > 0 &&
-              fullBottom <= _kFloatingGestureBarMaxInset) ||
-          fullBottom <= 28);
+      (gestureInsets.left > 0 || gestureInsets.right > 0) &&
+      fullBottom <= _kFloatingGestureBarMaxInset;
   if (!isIosHomeIndicator && !isAndroidGestureBar) {
     return safeBottom;
   }
