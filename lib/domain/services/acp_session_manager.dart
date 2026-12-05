@@ -7400,6 +7400,10 @@ class _SessionController {
           return;
         }
       } else if (matchesSteer) {
+        if (pendingSteer.inserted) {
+          pendingSteer.settle(outcome);
+          return;
+        }
         if (pendingSteer.wasForegroundActiveAtDispatch &&
             !pendingSteer.sawPriorForegroundIdle) {
           // Earlier detached foreground work went idle before our steer prompt
@@ -7702,6 +7706,12 @@ class _SessionController {
       );
     }
     _remoteToLocalUserMessageIds[correlationKey] = localMessageId;
+    if (sessionId == _key.acpSessionId) {
+      _timelineBuilder.correlatePromptRemoteMessageId(
+        localMessageId,
+        remoteMessageId,
+      );
+    }
   }
 
   AcpSessionUpdate _resolveCorrelatedTimelineUpdate(
@@ -8632,8 +8642,23 @@ class _SessionController {
           steerTurn.sent = true;
         },
         onResponseReceived: (result) {
-          if (result.isAsyncAck && _isPriorTurnActiveForSteer(steerTurn)) {
+          if (sessionId == _key.acpSessionId) {
+            if (result.messageId case final remoteId?
+                when remoteId.isNotEmpty) {
+              _timelineBuilder.correlatePromptRemoteMessageId(
+                messageId,
+                remoteId,
+              );
+            }
+          }
+          if (!result.isAsyncAck || steerTurn.consumedByPriorTurn) return;
+          if (_isPriorTurnActiveForSteer(steerTurn)) {
             steerTurn.consumedByPriorTurn = true;
+          } else {
+            steerTurn.inserted = true;
+            if (steerTurn.bufferedFastIdleOutcome case final fastOutcome?) {
+              steerTurn.settle(fastOutcome);
+            }
           }
         },
       );
@@ -8805,7 +8830,9 @@ class _SessionController {
     _promptDrainDone = drainDone;
     _activePrompt = queued;
     final turnToken = ++_activeTurnToken;
-    _pendingV2Turn = v2Turn;
+    if (!v2Turn.completer.isCompleted) {
+      _pendingV2Turn = v2Turn;
+    }
     v2Turn.inserted = true;
     if (_backgroundWork.endAgentTurn()) {
       _unpromptedTurnGeneration++;
@@ -9136,8 +9163,28 @@ class _SessionController {
               v2Turn?.sent = true;
             },
             onResponseReceived: (result) {
+              if (v2Turn != null) {
+                if (result.isAsyncAck) {
+                  v2Turn.inserted = true;
+                  if (v2Turn.bufferedFastIdleOutcome case final fastOutcome?) {
+                    if (identical(_pendingV2Turn, v2Turn)) {
+                      _pendingV2Turn = null;
+                    }
+                    v2Turn.settle(fastOutcome);
+                  }
+                } else {
+                  if (identical(_pendingV2Turn, v2Turn)) {
+                    _pendingV2Turn = null;
+                  }
+                  v2Turn.settle(_V2TurnOutcome.result(result));
+                }
+              }
               if (result.messageId case final remoteId?
                   when remoteId.isNotEmpty) {
+                _timelineBuilder.correlatePromptRemoteMessageId(
+                  queued.localMessageId,
+                  remoteId,
+                );
                 final pendingSteer = _pendingV2SteerTurn;
                 if (pendingSteer != null &&
                     queued.localMessageId != pendingSteer.steerLocalMessageId) {
