@@ -586,6 +586,99 @@ void main() {
     );
 
     testWidgets(
+      'preserves expanded child rows when TickerMode toggles and keeps the '
+      'previous ticker snapshot while collapsing',
+      (tester) async {
+        final entries = [
+          _entry('t1', title: 'Read a', rawOutput: 'alpha'),
+          _entry('t2', title: 'Read b', rawOutput: 'beta'),
+        ];
+
+        Widget buildWithTickerMode({required bool tickersEnabled}) =>
+            TickerMode(
+              enabled: tickersEnabled,
+              child: _wrap(
+                AcpToolCallGroupView(entries: entries),
+                disableAnimations: false,
+              ),
+            );
+
+        await tester.pumpWidget(buildWithTickerMode(tickersEnabled: true));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 160));
+        await tester.tap(find.byKey(const ValueKey('group-tool-t1')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 160));
+        expect(find.textContaining('alpha'), findsOneWidget);
+
+        // Covering the route disables TickerMode; returning must preserve the
+        // expanded child row's state.
+        await tester.pumpWidget(buildWithTickerMode(tickersEnabled: false));
+        await tester.pump();
+        await tester.pumpWidget(buildWithTickerMode(tickersEnabled: true));
+        await tester.pump();
+        expect(find.textContaining('alpha'), findsOneWidget);
+
+        // If a fresh tool arrives while a previous ticker is mid-collapse, the
+        // collapsing animation keeps the previous tool instead of leaking the
+        // new dwelling tool before its dwell elapses.
+        final firstCall = AcpToolCall(
+          id: 'old-call',
+          title: 'First tool',
+          status: AcpToolStatus.running,
+        );
+        final secondCall = AcpToolCall(
+          id: 'new-call',
+          title: 'Second tool',
+          status: AcpToolStatus.running,
+        );
+        await tester.pumpWidget(
+          _wrap(
+            AcpDebouncedLiveToolTicker(
+              active: firstCall,
+              additionalActiveCount: 0,
+              isRunning: true,
+            ),
+            disableAnimations: false,
+          ),
+        );
+        await tester.pump();
+        expect(find.text('First tool'), findsOneWidget);
+
+        // Idle past the 250ms hide grace so the 150ms collapse starts.
+        await tester.pumpWidget(
+          _wrap(
+            const AcpDebouncedLiveToolTicker(
+              active: null,
+              additionalActiveCount: 0,
+              isRunning: false,
+            ),
+            disableAnimations: false,
+          ),
+        );
+        await tester.pump(kAcpLiveToolTickerHideDelay);
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Second tool arrives mid-collapse: still shows First tool until
+        // collapse finishes, never leaking Second tool early.
+        await tester.pumpWidget(
+          _wrap(
+            AcpDebouncedLiveToolTicker(
+              active: secondCall,
+              additionalActiveCount: 0,
+              isRunning: true,
+            ),
+            disableAnimations: false,
+          ),
+        );
+        await tester.pump();
+        expect(find.text('Second tool'), findsNothing);
+      },
+    );
+
+    testWidgets(
       'renders cleanly across light/dark and narrow scaled viewports',
       (tester) async {
         final entries = [

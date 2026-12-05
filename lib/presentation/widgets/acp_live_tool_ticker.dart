@@ -152,9 +152,9 @@ class _AcpDebouncedLiveToolTickerState
     super.initState();
     final active = widget.active;
     if (!widget.visible || active == null) return;
-    _rememberActive();
     final remaining = _remainingAppearDelay(active, isInitialMount: true);
     if (remaining <= Duration.zero) {
+      _rememberActive();
       _shown = true;
     } else {
       _armAppearTimer(remaining);
@@ -173,8 +173,10 @@ class _AcpDebouncedLiveToolTickerState
     if (active != null) {
       _hideTimer?.cancel();
       _hideTimer = null;
-      _rememberActive();
-      if (_shown) return;
+      if (_shown) {
+        _rememberActive();
+        return;
+      }
       final activeChanged =
           oldWidget.active?.id != active.id ||
           oldWidget.active?.startedAt != active.startedAt;
@@ -187,6 +189,7 @@ class _AcpDebouncedLiveToolTickerState
       if (remaining <= Duration.zero) {
         _appearTimer?.cancel();
         _appearTimer = null;
+        _rememberActive();
         _shown = true;
       } else {
         _armAppearTimer(remaining);
@@ -216,21 +219,22 @@ class _AcpDebouncedLiveToolTickerState
 
   @override
   Widget build(BuildContext context) {
-    final call = widget.active ?? _retainedCall;
+    final call = _shown ? (widget.active ?? _retainedCall) : _retainedCall;
     final expanded = _shown && widget.visible && call != null;
     return AcpToolExpandTransition.builder(
       expanded: expanded,
       childBuilder: (context) {
-        final displayCall = widget.active ?? _retainedCall;
+        final displayCall = _shown
+            ? (widget.active ?? _retainedCall)
+            : _retainedCall;
         if (displayCall == null) return const SizedBox(width: double.infinity);
+        final useLive = _shown && widget.active != null;
         final ticker = AcpLiveToolTicker(
           active: displayCall,
-          additionalActiveCount: widget.active != null
+          additionalActiveCount: useLive
               ? widget.additionalActiveCount
               : _retainedAdditionalCount,
-          isRunning: widget.active != null
-              ? widget.isRunning
-              : _retainedIsRunning,
+          isRunning: useLive ? widget.isRunning : _retainedIsRunning,
         );
         final padded = widget.padding == EdgeInsets.zero
             ? ticker

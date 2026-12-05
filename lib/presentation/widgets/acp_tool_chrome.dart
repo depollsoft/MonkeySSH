@@ -678,7 +678,7 @@ class _AcpToolExpandTransitionState extends State<AcpToolExpandTransition>
 
   @override
   Widget build(BuildContext context) {
-    if (_snapTransitions) {
+    if (_reduceMotion) {
       return widget.expanded
           ? _buildContent(context)
           : const SizedBox(width: double.infinity);

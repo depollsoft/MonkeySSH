@@ -5321,6 +5321,38 @@ void main() {
       clock = clock.add(kAcpOngoingToolActivityAppearDelay);
       await tester.pump(kAcpOngoingToolActivityAppearDelay);
       expect(visibleSnapshots, everyElement(isFalse));
+
+      // Terminal-only replacement (earliestToolStartedAt == null) also resets
+      // the dwell timer when the running terminal identity changes.
+      AcpOngoingItem terminalItem(String terminalId, String command) =>
+          AcpOngoingItem(
+            AcpActivityKind.terminal,
+            AcpActivityPhase.running,
+            command,
+            'Terminal · Running',
+            AcpActivityTerminalTarget((
+              sessionId: 'sess-1',
+              terminalId: terminalId,
+              command: command,
+            )),
+            titleIsCommand: true,
+          );
+
+      await tester.pumpWidget(
+        buildGate([terminalItem('term-1', 'git status')], null),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('hidden'), findsOneWidget);
+
+      await tester.pumpWidget(
+        buildGate([terminalItem('term-2', 'git diff')], null),
+      );
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(find.text('hidden'), findsOneWidget);
+
+      await tester.pumpWidget(buildGate(const [], null));
+      await tester.pump(kAcpOngoingToolActivityAppearDelay);
+      expect(visibleSnapshots, everyElement(isFalse));
     },
   );
 

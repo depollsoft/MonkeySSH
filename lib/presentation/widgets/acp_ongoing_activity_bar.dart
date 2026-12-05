@@ -99,6 +99,7 @@ class _AcpDebouncedOngoingActivityState
   var _shown = false;
   List<AcpOngoingItem> _retainedItems = const [];
   List<AcpSubagentTranscriptEntry> _retainedAgents = const [];
+  Set<String> _pendingEphemeralIds = const {};
   Timer? _appearTimer;
   Timer? _hideTimer;
 
@@ -106,9 +107,21 @@ class _AcpDebouncedOngoingActivityState
 
   bool get _hasActivity => widget.items.isNotEmpty || widget.agents.isNotEmpty;
 
+  static Set<String> _ephemeralIds(List<AcpOngoingItem> items) => {
+    for (final item in items)
+      switch (item.target) {
+        AcpActivityEntryTarget(:final id) => 'entry:$id',
+        AcpActivityTerminalTarget(:final terminal) =>
+          'term:${terminal.sessionId}:${terminal.terminalId}',
+        AcpActivityDetailsTarget(:final title) => 'details:$title',
+        AcpActivityRequestTarget(:final key) => 'req:$key',
+      },
+  };
+
   void _cancelTimers() {
     _appearTimer?.cancel();
     _appearTimer = null;
+    _pendingEphemeralIds = const {};
     _hideTimer?.cancel();
     _hideTimer = null;
   }
@@ -131,10 +144,12 @@ class _AcpDebouncedOngoingActivityState
     return delay - elapsed;
   }
 
-  void _armAppearTimer(Duration delay) {
+  void _armAppearTimer(Duration delay, Set<String> ephemeralIds) {
     _appearTimer?.cancel();
+    _pendingEphemeralIds = ephemeralIds;
     _appearTimer = Timer(delay, () {
       _appearTimer = null;
+      _pendingEphemeralIds = const {};
       if (!mounted || !_hasActivity || _shown) return;
       setState(() {
         _rememberCurrent();
@@ -161,19 +176,20 @@ class _AcpDebouncedOngoingActivityState
   void initState() {
     super.initState();
     if (!_hasActivity) return;
-    _rememberCurrent();
     if (acpOngoingActivityRequiresImmediateDisplay(
       items: widget.items,
       agents: widget.agents,
     )) {
+      _rememberCurrent();
       _shown = true;
       return;
     }
     final remaining = _remainingAppearDelay(isInitialMount: true);
     if (remaining <= Duration.zero) {
+      _rememberCurrent();
       _shown = true;
     } else {
-      _armAppearTimer(remaining);
+      _armAppearTimer(remaining, _ephemeralIds(widget.items));
     }
   }
 
@@ -183,19 +199,29 @@ class _AcpDebouncedOngoingActivityState
     if (_hasActivity) {
       _hideTimer?.cancel();
       _hideTimer = null;
-      _rememberCurrent();
-      if (_shown) return;
+      if (_shown) {
+        _rememberCurrent();
+        return;
+      }
       if (acpOngoingActivityRequiresImmediateDisplay(
         items: widget.items,
         agents: widget.agents,
       )) {
         _appearTimer?.cancel();
         _appearTimer = null;
+        _pendingEphemeralIds = const {};
+        _rememberCurrent();
         _shown = true;
         return;
       }
+      final currentIds = _ephemeralIds(widget.items);
+      final replacedUntimestamped =
+          widget.earliestToolStartedAt == null &&
+          _pendingEphemeralIds.isNotEmpty &&
+          _pendingEphemeralIds.intersection(currentIds).isEmpty;
       if (_appearTimer != null &&
           oldWidget.earliestToolStartedAt == widget.earliestToolStartedAt &&
+          !replacedUntimestamped &&
           oldWidget.appearDelay == widget.appearDelay) {
         return;
       }
@@ -203,14 +229,17 @@ class _AcpDebouncedOngoingActivityState
       if (remaining <= Duration.zero) {
         _appearTimer?.cancel();
         _appearTimer = null;
+        _pendingEphemeralIds = const {};
+        _rememberCurrent();
         _shown = true;
       } else {
-        _armAppearTimer(remaining);
+        _armAppearTimer(remaining, currentIds);
       }
       return;
     }
     _appearTimer?.cancel();
     _appearTimer = null;
+    _pendingEphemeralIds = const {};
     if (_shown) {
       if (!widget.turnActive) {
         _hideTimer?.cancel();
@@ -230,8 +259,9 @@ class _AcpDebouncedOngoingActivityState
 
   @override
   Widget build(BuildContext context) {
-    final displayItems = _hasActivity ? widget.items : _retainedItems;
-    final displayAgents = _hasActivity ? widget.agents : _retainedAgents;
+    final useLive = _shown && _hasActivity;
+    final displayItems = useLive ? widget.items : _retainedItems;
+    final displayAgents = useLive ? widget.agents : _retainedAgents;
     return widget.builder(context, displayItems, displayAgents, _shown);
   }
 }
