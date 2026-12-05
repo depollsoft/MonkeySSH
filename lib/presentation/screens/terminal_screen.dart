@@ -9841,6 +9841,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? requestedSessionRef,
     int? requestGeneration,
     bool restoringViewport = false,
+    int? navigationGeneration,
   }) {
     // A queued open re-enters here once the previous one settles, possibly
     // after this screen was disposed or switched to another session. Nothing
@@ -9848,8 +9849,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted || !identical(sshSession, _activeSession())) {
       return Future<void>.value();
     }
-    if (!restoringViewport) {
+    if (!restoringViewport && navigationGeneration == null) {
       _nativeAcpNavigationGeneration++;
+    }
+    final requestedNavigationGeneration =
+        navigationGeneration ?? _nativeAcpNavigationGeneration;
+    if (requestedNavigationGeneration != _nativeAcpNavigationGeneration) {
+      return Future<void>.value();
     }
     final opening = _openingNativeAcpWindow;
     if (opening != null &&
@@ -9886,6 +9892,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
           restoringViewport: restoringViewport,
+          navigationGeneration: requestedNavigationGeneration,
         ),
       );
     }
@@ -9925,6 +9932,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
           cancellation: cancellation.future,
+          navigationGeneration: requestedNavigationGeneration,
         );
         completer.complete();
       } on Object catch (error, stackTrace) {
@@ -9964,13 +9972,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String providerId,
     required int requestGeneration,
     required Future<void> cancellation,
+    required int navigationGeneration,
     String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
     String? requestedSessionRef,
   }) async {
     bool requestIsCurrent() =>
-        mounted && requestGeneration == _nativeAcpWindowRequestGeneration;
+        mounted &&
+        requestGeneration == _nativeAcpWindowRequestGeneration &&
+        navigationGeneration == _nativeAcpNavigationGeneration;
     if (!requestIsCurrent()) return;
     bool matchesRequestedSession(String candidateSessionId) {
       if (requestedSessionId != null) {
@@ -10003,10 +10014,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         windowId: windowId,
         suppressTerminalReplay: true,
       );
-      if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+      if (!requestIsCurrent()) {
         return;
       }
-      _openNativeAcpSession(tracked.key);
+      _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
       return;
     }
 
@@ -10014,7 +10025,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     try {
       bridges = await manager.listRemoteBridges(sshSession.hostId);
     } on Object catch (error) {
-      if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+      if (!mounted || !requestIsCurrent()) {
         return;
       }
       DiagnosticsLogService.instance.warning(
@@ -10029,7 +10040,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       return;
     }
-    if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+    if (!requestIsCurrent()) {
       return;
     }
     final bridge = bridges
@@ -10054,7 +10065,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           )
           .firstOrNull;
     }
-    if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+    if (!requestIsCurrent()) {
       return;
     }
     final matchedRemoteSessionId =
@@ -10073,6 +10084,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   tracked?.key.acpSessionId ??
                   recent?.acpSessionId));
     if (acpSessionId == null || acpSessionId.isEmpty) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('The native agent window is no longer running.'),
@@ -10105,7 +10117,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       windowId: windowId,
       suppressTerminalReplay: true,
     );
-    if (!mounted || requestGeneration != _nativeAcpWindowRequestGeneration) {
+    if (!requestIsCurrent()) {
       return;
     }
 
@@ -10194,7 +10206,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     _nativeAcpReconnectOwnedKeyValue = provisionalKey.value;
-    _openNativeAcpSession(provisionalKey);
+    _openNativeAcpSession(provisionalKey, preserveNavigationGeneration: true);
     DiagnosticsLogService.instance.info(
       'acp.window',
       'native_shell_opened',
@@ -10205,6 +10217,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       bool allowSuperseded = false,
     }) async {
       if (!mounted ||
+          navigationGeneration != _nativeAcpNavigationGeneration ||
           (!allowSuperseded &&
               requestGeneration != _nativeAcpWindowRequestGeneration) ||
           _activeNativeAcpSessionKey != provisionalKey) {
@@ -10230,6 +10243,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     try {
+      if (!mounted) return;
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
@@ -10246,7 +10260,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       if (!mounted) return;
-      if (requestGeneration != _nativeAcpWindowRequestGeneration) {
+      if (!requestIsCurrent()) {
         await restoreTerminalAfterFailedHandoff(allowSuperseded: true);
         return;
       }
@@ -10254,7 +10268,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         case AcpSessionLaunchStarted(:final key):
           if (_activeNativeAcpSessionKey == provisionalKey &&
               key != provisionalKey) {
-            _openNativeAcpSession(key);
+            _openNativeAcpSession(key, preserveNavigationGeneration: true);
           }
           if (key.bridgeId != bridgeId) {
             try {
@@ -10296,11 +10310,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  void _openNativeAcpSession(AcpSessionKey key) {
+  void _openNativeAcpSession(
+    AcpSessionKey key, {
+    bool preserveNavigationGeneration = false,
+  }) {
     if (!mounted) {
       return;
     }
-    _nativeAcpNavigationGeneration++;
+    if (!preserveNavigationGeneration) {
+      _nativeAcpNavigationGeneration++;
+    }
     // A window still attaching in the background loads at full speed now
     // that the user is looking at it, and enters recents.
     ref.read(acpSessionManagerProvider).adoptBackgroundReconnect(key);
@@ -10377,9 +10396,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             providerId: active.nativeAcpProviderId!,
             workingDirectory: active.currentPath,
             restoringViewport: true,
+            navigationGeneration: restorationGeneration,
           );
           await opening;
         }
+      }
+    } on Object catch (error) {
+      if (mounted && stillShowingClosedSession()) {
+        DiagnosticsLogService.instance.warning(
+          'acp.window',
+          'viewport_restore_failed',
+          fields: {'hostId': session.hostId, 'errorType': error.runtimeType},
+        );
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'The remaining window could not be opened. Showing the terminal instead.',
+            ),
+          ),
+        );
       }
     } finally {
       if (stillShowingClosedSession()) {
