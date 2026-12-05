@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -438,5 +440,197 @@ void main() {
       expect(find.text('README.md'), findsOneWidget);
       await _tearDown(tester);
     });
+
+    testWidgets(
+      'dismissing the new file sheet while verification is in flight does not pop the browser route',
+      (tester) async {
+        final statGate = Completer<void>();
+        final server = _GatedInMemorySftpClient(
+          statGates: {'$_home/slow.txt': statGate},
+        )..writeFile('$_home/existing.txt', utf8.encode('hello\n'));
+        final ssh = ClosableMockSshClient();
+        when(ssh.sftp).thenAnswer((_) async => server);
+        final session = SshSession(
+          connectionId: 7,
+          hostId: 1,
+          client: ssh,
+          config: const SshConnectionConfig(
+            hostname: 'demo.example.com',
+            port: 22,
+            username: 'demo',
+          ),
+        );
+        addTearDown(session.close);
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              activeSessionsProvider.overrideWith(
+                () => TestActiveSessionsNotifier(sessions: [session]),
+              ),
+              monetizationServiceProvider.overrideWithValue(
+                createMockMonetizationService(),
+              ),
+              monetizationStateProvider.overrideWith(
+                (ref) => Stream.value(freeMonetizationState),
+              ),
+            ],
+            child: const MaterialApp(home: Scaffold(body: Text('home route'))),
+          ),
+        );
+        unawaited(
+          tester
+              .state<NavigatorState>(find.byType(Navigator))
+              .push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const SftpScreen(hostId: 1, connectionId: 7),
+                ),
+              ),
+        );
+        await tester.pumpAndSettle();
+
+        await _openNewFileSheet(tester);
+        await tester.enterText(_newFileField, 'slow.txt');
+        await tester.pump();
+        await tester.tap(find.text('Create & edit'));
+        await tester.pump();
+        expect(find.text('Checking…'), findsOneWidget);
+
+        // Dismiss the sheet (e.g. scrim tap or system Back) before stat finishes.
+        unawaited(
+          tester.state<NavigatorState>(find.byType(Navigator)).maybePop(),
+        );
+        // Keep the sheet mounted mid-dismissal animation while stat resolves.
+        await tester.pump(const Duration(milliseconds: 50));
+        statGate.complete();
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SftpScreen), findsOneWidget);
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+        expect(find.text('home route'), findsNothing);
+        await _tearDown(tester);
+      },
+    );
+
+    testWidgets(
+      'Open existing uses the folder captured when the sheet opened even if another directory finishes loading',
+      (tester) async {
+        final listdirGate = Completer<void>();
+        final server =
+            _GatedInMemorySftpClient(listdirGates: {'$_home/sub': listdirGate})
+              ..directories.add('$_home/sub')
+              ..writeFile('$_home/readme.txt', utf8.encode('from home\n'))
+              ..writeFile('$_home/sub/readme.txt', utf8.encode('from sub\n'));
+        final ssh = ClosableMockSshClient();
+        when(ssh.sftp).thenAnswer((_) async => server);
+        final session = SshSession(
+          connectionId: 7,
+          hostId: 1,
+          client: ssh,
+          config: const SshConnectionConfig(
+            hostname: 'demo.example.com',
+            port: 22,
+            username: 'demo',
+          ),
+        );
+        addTearDown(session.close);
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              activeSessionsProvider.overrideWith(
+                () => TestActiveSessionsNotifier(sessions: [session]),
+              ),
+              monetizationServiceProvider.overrideWithValue(
+                createMockMonetizationService(),
+              ),
+              monetizationStateProvider.overrideWith(
+                (ref) => Stream.value(freeMonetizationState),
+              ),
+            ],
+            child: MaterialApp(
+              theme: FluttyTheme.dark,
+              home: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await _openNewFileSheet(tester);
+        // Trigger a navigation to /home/demo/sub via widget update while the
+        // sheet is open, then let it finish loading so _currentPath moves.
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              activeSessionsProvider.overrideWith(
+                () => TestActiveSessionsNotifier(sessions: [session]),
+              ),
+              monetizationServiceProvider.overrideWithValue(
+                createMockMonetizationService(),
+              ),
+              monetizationStateProvider.overrideWith(
+                (ref) => Stream.value(freeMonetizationState),
+              ),
+            ],
+            child: MaterialApp(
+              theme: FluttyTheme.dark,
+              home: const SftpScreen(
+                hostId: 1,
+                connectionId: 7,
+                initialPath: '$_home/sub',
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        listdirGate.complete();
+        await tester.pumpAndSettle();
+
+        await tester.enterText(_newFileField, 'readme.txt');
+        await tester.pump();
+        await tester.tap(find.text('Open existing'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+        expect(find.text('Edit $_home/readme.txt'), findsOneWidget);
+        final field = tester.widget<TextField>(
+          find.descendant(
+            of: find.byType(RemoteTextEditorScreen),
+            matching: find.byType(TextField),
+          ),
+        );
+        expect(field.controller!.text, 'from home\n');
+        await _tearDown(tester);
+      },
+    );
   });
+}
+
+class _GatedInMemorySftpClient extends InMemorySftpClient {
+  _GatedInMemorySftpClient({
+    this.statGates = const {},
+    this.listdirGates = const {},
+  });
+
+  final Map<String, Completer<void>> statGates;
+  final Map<String, Completer<void>> listdirGates;
+
+  @override
+  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
+    await statGates[path]?.future;
+    return super.stat(path, followLink: followLink);
+  }
+
+  @override
+  Future<List<SftpName>> listdir(String path) async {
+    await listdirGates[path]?.future;
+    return super.listdir(path);
+  }
 }

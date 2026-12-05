@@ -335,6 +335,7 @@ class _SftpCreateFileSheetState extends State<_SftpCreateFileSheet> {
     if (_matchingEntry(trimmed) != null) {
       return;
     }
+    final route = ModalRoute.of(context);
     final verify = widget.onVerify;
     if (verify != null) {
       setState(() {
@@ -342,7 +343,7 @@ class _SftpCreateFileSheetState extends State<_SftpCreateFileSheet> {
         _verifyError = null;
       });
       final error = await verify(trimmed);
-      if (!mounted) {
+      if (!mounted || !(route?.isCurrent ?? false)) {
         return;
       }
       if (error != null) {
@@ -353,7 +354,7 @@ class _SftpCreateFileSheetState extends State<_SftpCreateFileSheet> {
         return;
       }
     }
-    if (!mounted) {
+    if (!mounted || !(route?.isCurrent ?? false)) {
       return;
     }
     Navigator.of(context).pop(SftpCreateFileConfirmed(trimmed));

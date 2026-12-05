@@ -1853,7 +1853,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     ),
   );
 
-  void _handleFileTap(SftpName file) {
+  void _handleFileTap(SftpName file, {String? directory}) {
     _clearHighlightedFile();
     if (_selectionActive && !file.attr.isDirectory) {
       _toggleRemoteFileSelection(file);
@@ -1864,18 +1864,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
 
+    final targetDirectory = directory ?? _currentPath;
     switch (resolveSftpFileTapIntent(
       isDirectory: file.attr.isDirectory,
       filename: file.filename,
     )) {
       case SftpFileTapIntent.navigate:
-        unawaited(_navigateTo(joinRemotePath(_currentPath, file.filename)));
+        unawaited(_navigateTo(joinRemotePath(targetDirectory, file.filename)));
       case SftpFileTapIntent.preview:
-        unawaited(_previewImageFile(file));
+        unawaited(_previewImageFile(file, directory: targetDirectory));
       case SftpFileTapIntent.previewVideo:
-        unawaited(_previewVideoFile(file));
+        unawaited(_previewVideoFile(file, directory: targetDirectory));
       case SftpFileTapIntent.readMarkdown:
-        unawaited(_openMarkdownFile(file));
+        unawaited(_openMarkdownFile(file, directory: targetDirectory));
       case SftpFileTapIntent.edit:
         // Saving could collide with the running batch, as in the options
         // sheet, where Edit waits too.
@@ -1886,7 +1887,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           );
           return;
         }
-        unawaited(_editTextFile(file));
+        unawaited(_editTextFile(file, directory: targetDirectory));
     }
   }
 
@@ -2057,7 +2058,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   Future<void> _showAddActionSheet() async {
-    if (_sftp == null || _batchRunning) {
+    if (_sftp == null || _batchRunning || _isLoading) {
       return;
     }
     final action = await showSftpAddActionSheet(
@@ -2078,7 +2079,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   Future<void> _showCreateTextFileSheet() async {
-    if (_sftp == null || _batchRunning) {
+    if (_sftp == null || _batchRunning || _isLoading) {
       return;
     }
     final targetDirectory = _currentPath;
@@ -2097,7 +2098,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
     switch (result) {
       case SftpCreateFileOpenExisting(:final file):
-        _handleFileTap(file);
+        _handleFileTap(file, directory: targetDirectory);
       case SftpCreateFileConfirmed(:final fileName):
         await _createAndEditTextFile(fileName, directory: targetDirectory);
     }
