@@ -9144,9 +9144,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ).toString(),
           );
         case TmuxSwitchWindowAction(:final windowIndex, :final windowId):
-          _nativeAcpNavigationGeneration++;
+          final navigationGeneration = ++_nativeAcpNavigationGeneration;
           await _switchTmuxWindow(session, windowIndex, windowId: windowId);
-          if (!mounted) return;
+          if (!mounted ||
+              navigationGeneration != _nativeAcpNavigationGeneration) {
+            return;
+          }
           _showTerminalViewport();
           unawaited(
             ref
@@ -9505,7 +9508,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? resumeSessionId,
     List<String> additionalDirectories = const <String>[],
   }) async {
-    if (providerId == null || _activeMuxBackend != RemoteMuxBackend.monkeyMux) {
+    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) {
       return _performNativeAcpSessionStart(
         session,
         providerId: providerId,
@@ -9515,6 +9518,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     if (_nativeAcpLaunchState != null) return;
+    _nativeAcpNavigationGeneration++;
+    if (providerId == null) {
+      return _performNativeAcpSessionStart(
+        session,
+        providerId: providerId,
+        workingDirectory: workingDirectory,
+        resumeSessionId: resumeSessionId,
+        additionalDirectories: additionalDirectories,
+      );
+    }
     final providerLabel = _acpProviderLabel(providerId);
     final generation = ++_nativeAcpLaunchGeneration;
     _beginNativeAcpLaunch(
