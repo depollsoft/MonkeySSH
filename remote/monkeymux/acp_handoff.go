@@ -544,6 +544,10 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 		b.mu.Unlock()
 		if !autoApprove {
 			state.downgradeSessionPermissions(b, config.SessionID)
+		} else {
+			// Ensure downgraded child tasks keep their explicit Ask override
+			// even when the parent session enables auto-approval.
+			state.reapplyChildAskOverrides(b)
 		}
 		if anyAgent && config.Enabled {
 			// An any-agent chat's provider starts the agents itself.

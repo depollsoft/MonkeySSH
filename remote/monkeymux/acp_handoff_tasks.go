@@ -76,13 +76,14 @@ const (
 )
 
 type handoffTask struct {
-	id                  string
-	session             string
-	agent               handoffAgent
-	title               string
-	cwd                 string
-	child               *acpBridge
-	launchedAutoApprove bool
+	id                      string
+	session                 string
+	agent                   handoffAgent
+	title                   string
+	cwd                     string
+	child                   *acpBridge
+	launchedAutoApprove     bool
+	requireApprovalOverride bool
 
 	// shown is the session clients see the agent under.
 	shown string
@@ -680,11 +681,20 @@ func (s *handoffBridgeState) delegate(
 
 	// The launch does not end with the call: an agent that withdraws the
 	// call must not leave a process without a task.
+	// Count launch time against the per-turn timeout_seconds deadline so a slow
+	// launch cannot exceed the caller's hard turn cap.
 	launchAgent := *agent
 	if !effectiveAutoApprove && launchAgent.SafeCommand != "" {
 		launchAgent.Command = launchAgent.SafeCommand
 	}
-	launchCtx, cancel := context.WithTimeout(s.ctx, handoffLaunchTimeout)
+	launchDeadline := time.Now().Add(handoffLaunchTimeout)
+	if opts.timeout > 0 {
+		opts.deadline = time.Now().Add(opts.timeout)
+		if opts.deadline.Before(launchDeadline) {
+			launchDeadline = opts.deadline
+		}
+	}
+	launchCtx, cancel := context.WithDeadline(s.ctx, launchDeadline)
 	child, err := b.handoffLauncher(launchCtx, b, launchAgent, cwd, effectiveAutoApprove)
 	cancel()
 	s.mu.Lock()
@@ -692,7 +702,16 @@ func (s *handoffBridgeState) delegate(
 	if err != nil {
 		s.mu.Unlock()
 		s.syncBusy(b, scope.sessionID)
+		if !opts.deadline.IsZero() && errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(opts.deadline) {
+			return handoffFailure(fmt.Sprintf("%s timed out after %ds while starting.", agent.Label, opts.timeoutSeconds))
+		}
 		return handoffFailure(fmt.Sprintf("%s could not start: %s.", agent.Label, err.Error()))
+	}
+	if !opts.deadline.IsZero() && !time.Now().Before(opts.deadline) {
+		s.mu.Unlock()
+		child.stop()
+		s.syncBusy(b, scope.sessionID)
+		return handoffFailure(fmt.Sprintf("%s timed out after %ds while starting.", agent.Label, opts.timeoutSeconds))
 	}
 	if s.closed || s.stopGen[scope.sessionID] != stopGen {
 		s.mu.Unlock()
@@ -712,26 +731,39 @@ func (s *handoffBridgeState) delegate(
 			return handoffFailure("Permission settings changed while the agent was starting.")
 		}
 	}
+	requireApprovalOverride := requestedAutoApprove != nil && !*requestedAutoApprove
 	s.nextTask++
 	taskID := fmt.Sprintf("t%d", s.nextTask)
 	task := &handoffTask{
-		id:                  taskID,
-		shown:               handoffShownSession(b.id, taskID),
-		session:             scope.sessionID,
-		agent:               *agent,
-		title:               handoffTitle(title, instructions),
-		cwd:                 cwd,
-		child:               child,
-		launchedAutoApprove: effectiveAutoApprove,
-		turn:                1,
-		relayed:             map[string]handoffRelayedRequest{},
-		settled:             make(chan struct{}),
+		id:                      taskID,
+		shown:                   handoffShownSession(b.id, taskID),
+		session:                 scope.sessionID,
+		agent:                   *agent,
+		title:                   handoffTitle(title, instructions),
+		cwd:                     cwd,
+		child:                   child,
+		launchedAutoApprove:     effectiveAutoApprove,
+		requireApprovalOverride: requireApprovalOverride,
+		turn:                    1,
+		relayed:                 map[string]handoffRelayedRequest{},
+		settled:                 make(chan struct{}),
 	}
 	s.tasks = append(s.tasks, task)
 	forgotten := s.trimTasksLocked()
 	s.mu.Unlock()
+	if requireApprovalOverride {
+		b.mu.Lock()
+		if b.hostAutoApproveBySession == nil {
+			b.hostAutoApproveBySession = map[string]bool{}
+		}
+		b.hostAutoApproveBySession[task.shown] = false
+		b.mu.Unlock()
+	}
 	for _, old := range forgotten {
 		s.closeTask(old)
+		b.mu.Lock()
+		delete(b.hostAutoApproveBySession, old.shown)
+		b.mu.Unlock()
 	}
 	child.mu.Lock()
 	child.hostRelay = func(frame acpHostRelayFrame) { s.relay(b, task, frame) }
@@ -894,6 +926,9 @@ func (s *handoffBridgeState) send(
 	task.settled = make(chan struct{})
 	turn := task.turn
 	s.mu.Unlock()
+	if opts.timeout > 0 {
+		opts.deadline = time.Now().Add(opts.timeout)
+	}
 	s.syncBusy(b, session)
 	go s.runTurn(b, task, turn, handoffFollowUpPrompt(b.provider, message), message, nil, opts)
 
@@ -1145,8 +1180,12 @@ func (s *handoffBridgeState) driveTurn(
 		return fmt.Sprintf("It timed out after %ds.%s", opts.timeoutSeconds, said)
 	}
 	if opts.timeout > 0 {
+		deadline := opts.deadline
+		if deadline.IsZero() {
+			deadline = time.Now().Add(opts.timeout)
+		}
 		var cancelTurn context.CancelFunc
-		turnCtx, cancelTurn = context.WithTimeout(s.ctx, opts.timeout)
+		turnCtx, cancelTurn = context.WithDeadline(s.ctx, deadline)
 		defer cancelTurn()
 		var graceMu sync.Mutex
 		var graceTimer *time.Timer
@@ -1159,33 +1198,61 @@ func (s *handoffBridgeState) driveTurn(
 			}
 			graceMu.Unlock()
 		}()
+		watchDone := make(chan struct{})
 		stopWatch := context.AfterFunc(turnCtx, func() {
+			defer close(watchDone)
 			if !errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
 				return
 			}
 			s.mu.Lock()
-			if task.turn != turn || task.status != handoffTaskRunning || task.stopRequested {
+			if task.turn != turn || task.status != handoffTaskRunning {
 				s.mu.Unlock()
 				return
 			}
-			task.timedOut = true
+			manuallyStopped := task.stopRequested
+			if !manuallyStopped {
+				task.timedOut = true
+			}
 			childSession := task.childSession
 			setupCancel := task.setupCancel
 			s.mu.Unlock()
+
+			// Arm the independent hard-stop watchdog BEFORE any potentially
+			// blocking stdin write (hostNotify) or withdrawal, and keep it
+			// armed even after manual task_cancel in case the child ignores
+			// session/cancel.
+			graceMu.Lock()
+			if !graceDone {
+				graceTimer = time.AfterFunc(handoffTimeoutGrace, func() {
+					graceMu.Lock()
+					done := graceDone
+					graceMu.Unlock()
+					if done {
+						return
+					}
+					cancelPrompt()
+					child.stop()
+				})
+			}
+			graceMu.Unlock()
+
 			if setupCancel != nil {
 				setupCancel()
 			}
-			if childSession != "" {
+			if !manuallyStopped && childSession != "" {
 				_ = child.hostNotify("session/cancel", map[string]string{"sessionId": childSession})
 			}
-			s.withdrawRequests(b, task, "", true)
-			graceMu.Lock()
-			if !graceDone {
-				graceTimer = time.AfterFunc(handoffTimeoutGrace, cancelPrompt)
+			if !manuallyStopped {
+				s.withdrawRequests(b, task, "", true)
 			}
-			graceMu.Unlock()
 		})
-		defer stopWatch()
+		defer func() {
+			if !stopWatch() {
+				// Join an already-running timeout callback before returning so
+				// it cannot cancel or withdraw requests belonging to a retry.
+				<-watchDone
+			}
+		}()
 	}
 
 	if session == "" {
@@ -1298,6 +1365,7 @@ func (s *handoffBridgeState) driveTurn(
 		}
 		if timedOut {
 			cleanup()
+			child.stop()
 			return handoffTaskFailed, timeoutMessage("")
 		}
 		problem := s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts)
@@ -1307,6 +1375,9 @@ func (s *handoffBridgeState) driveTurn(
 				return handoffTaskCancelled, "It was stopped before it started."
 			}
 			if isTimedOut() {
+				// Stop the child on an indeterminate option-switch timeout so a
+				// follow-up task_send cannot overlap unfinished switch work.
+				child.stop()
 				return handoffTaskFailed, timeoutMessage("")
 			}
 			return handoffTaskFailed, problem
@@ -1315,6 +1386,7 @@ func (s *handoffBridgeState) driveTurn(
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
 		if isTimedOut() {
+			child.stop()
 			return handoffTaskFailed, timeoutMessage("")
 		}
 	}
@@ -1330,6 +1402,12 @@ func (s *handoffBridgeState) driveTurn(
 			child.stop()
 		}
 		return handoffTaskFailed, timeoutMessage(said)
+	}
+	if err != nil && isStopped() {
+		if outcome.message == "" {
+			return handoffTaskCancelled, "It was stopped before it answered."
+		}
+		return handoffTaskCancelled, "It was stopped." + said
 	}
 	var rpcError *acpHostRPCError
 	switch {

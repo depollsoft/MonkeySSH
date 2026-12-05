@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -247,6 +248,7 @@ type handoffTurnOptions struct {
 	configOptions  map[string]any // values are string or bool
 	timeout        time.Duration
 	timeoutSeconds int
+	deadline       time.Time
 }
 
 func (o handoffTurnOptions) hasOptionSwitches() bool {
@@ -309,13 +311,17 @@ func parseHandoffTurnOptions(
 			if _, dup := opts.configOptions[key]; dup {
 				return handoffTurnOptions{}, fmt.Sprintf("`config_options` has duplicate key %q.", key)
 			}
+			trimmedVal := bytes.TrimSpace(rawVal)
+			if len(trimmedVal) == 0 || bytes.Equal(trimmedVal, []byte("null")) {
+				return handoffTurnOptions{}, "`config_options` values must be non-empty strings or booleans."
+			}
 			var strVal string
 			var boolVal bool
-			if json.Unmarshal(rawVal, &boolVal) == nil {
+			if json.Unmarshal(trimmedVal, &boolVal) == nil {
 				opts.configOptions[key] = boolVal
 				continue
 			}
-			if json.Unmarshal(rawVal, &strVal) == nil {
+			if json.Unmarshal(trimmedVal, &strVal) == nil {
 				strVal = strings.TrimSpace(strVal)
 				if strVal == "" {
 					return handoffTurnOptions{}, "`config_options` values must be non-empty strings or booleans."
@@ -949,7 +955,7 @@ func (s *handoffBridgeState) applyHandoffModelOption(
 	}
 	if spec.optionID != "" {
 		return s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
-			"model", spec, targetID, beforeConfigSeq)
+			"model", spec, targetID, beforeConfigSeq, beforeModelSeq)
 	}
 	if isV2 && !spec.hasLegacy {
 		return fmt.Sprintf("%s does not support selecting a model.", label)
@@ -1012,7 +1018,7 @@ func (s *handoffBridgeState) applyHandoffThoughtLevelOption(
 		return ""
 	}
 	return s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
-		"thought_level", spec, targetID, beforeConfigSeq)
+		"thought_level", spec, targetID, beforeConfigSeq, 0)
 }
 
 func (s *handoffBridgeState) applyHandoffModeOption(
@@ -1039,7 +1045,7 @@ func (s *handoffBridgeState) applyHandoffModeOption(
 	}
 	if spec.optionID != "" {
 		return s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
-			"mode", spec, targetID, beforeConfigSeq)
+			"mode", spec, targetID, beforeConfigSeq, beforeModeSeq)
 	}
 	if isV2 && !spec.hasLegacy {
 		return fmt.Sprintf("%s does not support selecting a mode.", label)
@@ -1088,6 +1094,7 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 	spec handoffSelectSpec,
 	targetID string,
 	beforeConfigSeq uint64,
+	beforeLegacySeq uint64,
 ) string {
 	params := map[string]any{
 		"sessionId": session,
@@ -1125,6 +1132,12 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 				if strVal, _, isBool, found := findHandoffConfigOptionCurrent(task.observedConfigRaw, spec.optionID); found && !isBool && strings.TrimSpace(strVal) != "" {
 					return true, strings.TrimSpace(strVal)
 				}
+			}
+			if kindSingular == "model" && task.observedModelSeq > beforeLegacySeq && task.observedModel != "" {
+				return true, task.observedModel
+			}
+			if kindSingular == "mode" && task.observedModeSeq > beforeLegacySeq && task.observedMode != "" {
+				return true, task.observedMode
 			}
 			return false, nil
 		})
@@ -1263,7 +1276,7 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 				}
 			case string:
 				if problem := s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
-					fmt.Sprintf("config option %q", key), handoffSelectSpec{optionID: key}, v, beforeConfigSeq); problem != "" {
+					fmt.Sprintf("config option %q", key), handoffSelectSpec{optionID: key}, v, beforeConfigSeq, 0); problem != "" {
 					return problem
 				}
 			}
@@ -1322,7 +1335,7 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 				continue
 			}
 			if problem := s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
-				fmt.Sprintf("config option %q", opt.id), spec, targetID, beforeConfigSeq); problem != "" {
+				fmt.Sprintf("config option %q", opt.id), spec, targetID, beforeConfigSeq, 0); problem != "" {
 				return problem
 			}
 		}

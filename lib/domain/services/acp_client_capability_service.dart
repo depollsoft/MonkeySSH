@@ -1471,7 +1471,12 @@ final class AcpClientCapabilityService {
     final sessionId = permission.sessionId;
     final toolCallId = permission.toolCall.toolCallId;
     final isPosix = _isPosixForSession(sessionId);
-    final policy = permissionPolicyForSession(sessionId);
+    final requestRequiresApproval =
+        AcpJson.object(permission.meta['monkeyssh'])?['permissionPolicy'] ==
+        'ask';
+    final policy = requestRequiresApproval
+        ? AcpPermissionPolicy.ask
+        : permissionPolicyForSession(sessionId);
     final policyRevision = _sessionPolicyRevisions[sessionId] ?? 0;
     final rootSessionId = _rootSessionIds[sessionId];
     final sessionRootsRevision = _sessionRootRevisions[sessionId] ?? 0;

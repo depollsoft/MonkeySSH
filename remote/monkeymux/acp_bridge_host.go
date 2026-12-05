@@ -452,11 +452,15 @@ var errAcpHostPromptAborted = errors.New("host prompt aborted before send")
 
 func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
 	if sessionID != "" {
-		if index, child := b.childIndex[sessionID]; child && b.childAssociations[index].root != "" {
-			sessionID = b.childAssociations[index].root
-		}
+		// Honor an explicit per-session override (such as a downgraded child's
+		// auto_approve: false) before inheriting the root session's policy.
 		if enabled, ok := b.hostAutoApproveBySession[sessionID]; ok {
 			return enabled
+		}
+		if index, child := b.childIndex[sessionID]; child && b.childAssociations[index].root != "" {
+			if enabled, ok := b.hostAutoApproveBySession[b.childAssociations[index].root]; ok {
+				return enabled
+			}
 		}
 	}
 	return b.hostAutoApprove

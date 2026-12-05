@@ -117,6 +117,11 @@ func (s *handoffBridgeState) announce(b *acpBridge, task *handoffTask, repeat bo
 		update["title"] = handoffSubagentTitle(task.agent.Label, task.title)
 		update["capabilities"] = map[string]any{"cancel": map[string]any{}}
 	}
+	if task.requireApprovalOverride {
+		update["_meta"] = map[string]any{
+			"monkeyssh": map[string]any{"permissionPolicy": "ask"},
+		}
+	}
 	b.addHostChild(task.shown)
 	b.hostPublishUpdate(task.session, update)
 }
@@ -299,6 +304,31 @@ func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame
 		json.Unmarshal(handoffShowAs(frame.data, own, task.shown), &fields) != nil {
 		handoffRefuseRequest(task.child, frame.envelope.ID, permission)
 		return
+	}
+	if permission && task.requireApprovalOverride {
+		// Stamp the child Ask override onto the relayed permission request so
+		// attached clients enforce user approval even when the parent is YOLO.
+		var params map[string]json.RawMessage
+		if json.Unmarshal(fields["params"], &params) == nil {
+			var meta map[string]json.RawMessage
+			if len(params["_meta"]) > 0 {
+				_ = json.Unmarshal(params["_meta"], &meta)
+			}
+			if meta == nil {
+				meta = map[string]json.RawMessage{}
+			}
+			var mssh map[string]any
+			if len(meta["monkeyssh"]) > 0 {
+				_ = json.Unmarshal(meta["monkeyssh"], &mssh)
+			}
+			if mssh == nil {
+				mssh = map[string]any{}
+			}
+			mssh["permissionPolicy"] = "ask"
+			meta["monkeyssh"], _ = json.Marshal(mssh)
+			params["_meta"], _ = json.Marshal(meta)
+			fields["params"], _ = json.Marshal(params)
+		}
 	}
 	if !permission {
 		// A question tied to the agent's prompt request names a request no
@@ -496,6 +526,30 @@ func (s *handoffBridgeState) closeAll() {
 	for _, task := range tasks {
 		s.closeTask(task)
 	}
+}
+
+// reapplyChildAskOverrides ensures any active downgraded handoff child keeps
+// hostAutoApproveBySession[task.shown] = false on parent bridge b.
+func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
+	s.mu.Lock()
+	var askChildren []string
+	for _, task := range s.tasks {
+		if !task.closed && task.requireApprovalOverride {
+			askChildren = append(askChildren, task.shown)
+		}
+	}
+	s.mu.Unlock()
+	if len(askChildren) == 0 {
+		return
+	}
+	b.mu.Lock()
+	if b.hostAutoApproveBySession == nil {
+		b.hostAutoApproveBySession = map[string]bool{}
+	}
+	for _, shown := range askChildren {
+		b.hostAutoApproveBySession[shown] = false
+	}
+	b.mu.Unlock()
 }
 
 // downgradeSessionPermissions clears auto-approval on existing child bridges
