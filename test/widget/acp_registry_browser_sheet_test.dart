@@ -61,6 +61,11 @@ Map<String, Object?> _widgetRegistryPayload() => <String, Object?>{
             'cmd': './claude-agent-acp',
             'sha256': '330fdfdccb85218f0d301589cb0743a40685578092b7fc67e21601bc6a017ad1',
           },
+          'windows-x86_64': <String, Object?>{
+            'archive': 'https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-windows-x64.zip',
+            'cmd': './claude-agent-acp.exe',
+            'sha256': '330fdfdccb85218f0d301589cb0743a40685578092b7fc67e21601bc6a017ad1',
+          },
         },
       },
     },
@@ -295,6 +300,37 @@ void main() {
       );
       expect(find.textContaining('SHA-256 verified archive:'), findsOneWidget);
 
+      // Executable path starts blank (never prefilled with literal ~/...).
+      final pathField = tester.widget<TextField>(
+        find.byKey(const ValueKey('acp-registry-binary-path')),
+      );
+      expect(pathField.controller?.text, isEmpty);
+
+      // Trying to proceed with ~/... shows an inline validation error.
+      await tester.enterText(
+        find.byKey(const ValueKey('acp-registry-binary-path')),
+        '~/.local/share/monkeyssh/acp-registry/claude-acp/0.114.0/claude-agent-acp',
+      );
+      await tester.pumpAndSettle();
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('acp-registry-configure')),
+      );
+      expect(find.textContaining('instead of a ~/ path'), findsOneWidget);
+
+      // Select windows-x86_64 and verify PowerShell installer is shown.
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('acp-registry-platform-windows-x86_64')),
+      );
+      expect(find.text('Host install command (PowerShell)'), findsOneWidget);
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('acp-registry-copy-install')),
+      );
+      expect(clipboardText, contains('Expand-Archive'));
+      expect(clipboardText, contains('Get-FileHash'));
+
       // Select linux-x86_64 and copy install command.
       await _tapVisible(
         tester,
@@ -305,6 +341,10 @@ void main() {
         find.byKey(const ValueKey('acp-registry-copy-install')),
       );
       expect(clipboardText, isNotNull);
+      expect(
+        clipboardText,
+        contains("curl --proto '=https' --proto-redir '=https'"),
+      );
       expect(clipboardText, contains('tar -xzf'));
       expect(
         clipboardText,
@@ -314,7 +354,12 @@ void main() {
       );
       expect(find.text('Copied install command'), findsOneWidget);
 
-      // Customize installed binary path and proceed to editor.
+      // Customize installed binary path with keyboard visible (bottom viewInset)
+      // and proceed to editor with zero overflow.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+
       const resolvedPath =
           '/home/alice/.local/share/monkeyssh/acp-registry/claude-acp/0.114.0/claude-agent-acp';
       await tester.enterText(
@@ -322,10 +367,12 @@ void main() {
         resolvedPath,
       );
       await tester.pumpAndSettle();
-      await _tapVisible(
-        tester,
-        find.byKey(const ValueKey('acp-registry-configure')),
+      final configureButton = find.byKey(
+        const ValueKey('acp-registry-configure'),
       );
+      final buttonBottom = tester.getBottomLeft(configureButton).dy;
+      expect(buttonBottom, lessThanOrEqualTo(932 - 320));
+      await _tapVisible(tester, configureButton);
 
       expect(find.text('Add Custom Agent'), findsOneWidget);
       expect(find.text(resolvedPath), findsAtLeastNWidgets(1));

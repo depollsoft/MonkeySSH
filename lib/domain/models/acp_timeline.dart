@@ -299,6 +299,17 @@ enum AcpToolImageResults {
   /// At least one image excludes the user. Raw duplicates have no reliable audience.
   restricted;
 
+  AcpToolImageResults _append(AcpToolContent item) {
+    if (this == restricted) return restricted;
+    final added = _from(<AcpToolContent>[item]);
+    return switch (added) {
+      none => this,
+      restricted => restricted,
+      single => this == none ? single : multiple,
+      multiple => multiple,
+    };
+  }
+
   static AcpToolImageResults _from(List<AcpToolContent> content) {
     var result = none;
     for (final item in content) {
@@ -610,6 +621,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     toolKind: toolKind,
     status: status,
     content: [...content, item],
+    imageResults: imageResults._append(item),
     locations: locations,
     rawInput: rawInput,
     rawOutput: rawOutput,

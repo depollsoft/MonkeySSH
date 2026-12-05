@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -283,6 +284,10 @@ type acpBridge struct {
 	leaseLinger          time.Duration
 	clientWriteTimeout   time.Duration
 	pendingRequests      map[string]struct{}
+	// pendingMcpRequests maps canonical keys of unanswered provider mcp/*
+	// requests to their original JSON-RPC id so the bridge can fail them fast
+	// with -33001 if the last serving client disappears.
+	pendingMcpRequests map[string]json.RawMessage
 	// claimedRequests holds provider requests whose answer is being written
 	// to the provider, and whether the provider cancelled one meanwhile.
 	claimedRequests      map[string]bool
@@ -1069,6 +1074,7 @@ func (b *acpBridge) waitForProvider() {
 		b.lastActivity = time.Now()
 	}
 	b.pendingRequests = map[string]struct{}{}
+	b.pendingMcpRequests = nil
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
@@ -1607,7 +1613,7 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	id := acpRequestKey(envelope.ID)
 	b.mu.Lock()
 	b.inFlightTurns[id] = struct{}{}
-	b.push.trackClientRequestLocked(envelope.method, id, envelope.Params)
+	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
 	}
@@ -1685,6 +1691,7 @@ func (b *acpBridge) observeClientMessage(envelope acpEnvelope) {
 	if len(envelope.Method) == 0 {
 		id := acpRequestKey(envelope.ID)
 		delete(b.pendingRequests, id)
+		delete(b.pendingMcpRequests, id)
 		delete(b.claimedRequests, id)
 		b.releasePendingReplayLocked(id)
 	}
@@ -1756,13 +1763,21 @@ func (b *acpBridge) unclaimClientResponse(envelope acpEnvelope) {
 		return
 	}
 	b.pendingRequests[key] = struct{}{}
-	var cancelResponse json.RawMessage
+	var immediateResponse json.RawMessage
 	if cancelled {
-		cancelResponse = b.cancelPendingRequestLocked(key)
+		immediateResponse = b.cancelPendingRequestLocked(key)
+	} else if len(b.clients) == 0 && b.hostRelay == nil {
+		if rawID, isMcp := b.pendingMcpRequests[key]; isMcp {
+			delete(b.pendingMcpRequests, key)
+			delete(b.pendingRequests, key)
+			b.releasePendingReplayLocked(key)
+			b.rememberCancelledRequestLocked(key)
+			immediateResponse = buildAcpDetachedMcpErrorResponse(rawID)
+		}
 	}
 	b.mu.Unlock()
-	if cancelResponse != nil {
-		_ = b.queueProviderInput(cancelResponse, nil)
+	if immediateResponse != nil {
+		_ = b.queueProviderInput(immediateResponse, nil)
 	}
 }
 
@@ -1794,7 +1809,13 @@ func (b *acpBridge) cancelPendingRequestLocked(key string) json.RawMessage {
 		return nil
 	}
 	delete(b.pendingRequests, key)
+	delete(b.pendingMcpRequests, key)
 	b.releasePendingReplayLocked(key)
+	b.rememberCancelledRequestLocked(key)
+	return response
+}
+
+func (b *acpBridge) rememberCancelledRequestLocked(key string) {
 	if b.cancelledRequests == nil {
 		b.cancelledRequests = map[string]struct{}{}
 	}
@@ -1806,7 +1827,34 @@ func (b *acpBridge) cancelPendingRequestLocked(key string) json.RawMessage {
 		b.cancelledOrder = append(b.cancelledOrder, key)
 	}
 	b.cancelledRequests[key] = struct{}{}
-	return response
+}
+
+// failPendingMcpRequestsLocked atomically claims every unanswered provider
+// mcp/* request when no serving client remains and no host relay drives the
+// bridge, returning the -33001 JSON-RPC responses to send outside b.mu.
+func (b *acpBridge) failPendingMcpRequestsLocked() []json.RawMessage {
+	if b.state != "running" || len(b.clients) > 0 || b.hostRelay != nil || len(b.pendingMcpRequests) == 0 {
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(b.pendingMcpRequests))
+	responses := make([]json.RawMessage, 0, len(keys))
+	for _, key := range keys {
+		rawID := b.pendingMcpRequests[key]
+		if _, pending := b.pendingRequests[key]; !pending {
+			if _, claimed := b.claimedRequests[key]; !claimed {
+				delete(b.pendingMcpRequests, key)
+			}
+			continue
+		}
+		delete(b.pendingMcpRequests, key)
+		delete(b.pendingRequests, key)
+		b.releasePendingReplayLocked(key)
+		b.rememberCancelledRequestLocked(key)
+		if response := buildAcpDetachedMcpErrorResponse(rawID); response != nil {
+			responses = append(responses, response)
+		}
+	}
+	return responses
 }
 
 // forgetCancelledRequestLocked drops the cancelled marker for key and its
@@ -1954,6 +2002,43 @@ func acpResultHasStopReason(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &result) == nil && result.StopReason != ""
 }
 
+func acpResultMessageID(raw json.RawMessage) string {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return ""
+	}
+	var result struct {
+		MessageID json.RawMessage `json:"messageId"`
+	}
+	if json.Unmarshal(raw, &result) != nil {
+		return ""
+	}
+	return acpJSONIdentifier(result.MessageID)
+}
+
+func parseAcpUserMessageID(raw json.RawMessage) string {
+	var params struct {
+		Update struct {
+			MessageID json.RawMessage `json:"messageId"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(raw, &params) != nil {
+		return ""
+	}
+	return acpJSONIdentifier(params.Update.MessageID)
+}
+
+func (b *acpBridge) sessionSetupInFlightLocked(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	for _, requestedSessionID := range b.sessionSetupRequests {
+		if requestedSessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
 func validAcpSessionID(sessionID string) bool {
 	return sessionID != "" && len(sessionID) <= 4096 &&
 		!strings.ContainsRune(sessionID, 0)
@@ -2003,10 +2088,11 @@ func (b *acpBridge) publish(
 		b.replayHostChildrenForLoad(providerResponseID)
 	}
 	b.mu.Lock()
-	if pendingID != "" && isAcpMcpOverAcpRequestMethod(envelope.method) && len(b.clients) == 0 {
+	if pendingID != "" && isAcpMcpOverAcpRequestMethod(envelope.method) && len(b.clients) == 0 && b.hostRelay == nil {
 		// No client is attached to serve MCP-over-ACP requests; fail fast so
 		// the agent degrades gracefully instead of blocking indefinitely.
 		delete(b.claimedRequests, pendingID)
+		delete(b.pendingMcpRequests, pendingID)
 		b.forgetCancelledRequestLocked(pendingID)
 		b.lastActivity = time.Now()
 		b.mu.Unlock()
@@ -2062,6 +2148,14 @@ func (b *acpBridge) publish(
 	}
 	if pendingID != "" {
 		b.pendingRequests[pendingID] = struct{}{}
+		if isAcpMcpOverAcpRequestMethod(envelope.method) {
+			if b.pendingMcpRequests == nil {
+				b.pendingMcpRequests = map[string]json.RawMessage{}
+			}
+			b.pendingMcpRequests[pendingID] = slices.Clone(envelope.ID)
+		} else {
+			delete(b.pendingMcpRequests, pendingID)
+		}
 		// A reused id is a new request; an answer still on its way was for
 		// the old one and must not touch this one if its write fails.
 		delete(b.claimedRequests, pendingID)
@@ -2118,7 +2212,11 @@ func (b *acpBridge) publish(
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
 		b.finishLoadingSessionLocked(providerResponseID)
 		if b.isAcpV2Locked() && !acpResultHasStopReason(envelope.Result) {
-			b.push.observeAsyncPromptAckLocked(providerResponseID, len(envelope.Error) == 0 || string(bytes.TrimSpace(envelope.Error)) == "null")
+			b.push.observeAsyncPromptAckLocked(
+				providerResponseID,
+				len(envelope.Error) == 0 || string(bytes.TrimSpace(envelope.Error)) == "null",
+				acpResultMessageID(envelope.Result),
+			)
 		} else {
 			b.push.observeProviderResponseLocked(providerResponseID, func(sessionID string) bool {
 				return b.subagentsBusyLocked(sessionID, now)
@@ -2182,15 +2280,29 @@ func (b *acpBridge) publish(
 	b.appendReplayLocked(message, pendingID)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
-			b.push.observeStateUpdateLocked(stateUpdate.SessionID, stateUpdate.State, func(sessionID string) bool {
-				return b.subagentsBusyLocked(sessionID, now)
-			})
+			b.push.observeStateUpdateLocked(
+				stateUpdate.SessionID,
+				stateUpdate.State,
+				message.Sequence,
+				b.sessionSetupInFlightLocked(stateUpdate.SessionID),
+				func(sessionID string) bool {
+					return b.subagentsBusyLocked(sessionID, now)
+				},
+			)
 		}
 		if turn := b.hostTurns[stateUpdate.SessionID]; turn != nil {
 			turn.observeState(stateUpdate)
 		}
 	}
 	if transcriptKind != "" {
+		if (transcriptKind == "user_message" || transcriptKind == "user_message_chunk") &&
+			!b.childInLoadLocked(transcriptSession) {
+			if _, isChild := b.childIndex[transcriptSession]; !isChild {
+				if messageID := parseAcpUserMessageID(envelope.Params); messageID != "" {
+					b.push.observeUserMessageLocked(transcriptSession, messageID, message.Sequence)
+				}
+			}
+		}
 		if transcriptKind == "session_info_update" {
 			if hasTitle, title := parseAcpSessionInfoTitlePatch(envelope.Params); hasTitle {
 				if loadID := b.childLoadIDLocked(transcriptSession); loadID != "" {
@@ -2231,6 +2343,10 @@ func (b *acpBridge) publish(
 			detached = append(detached, client)
 		}
 	}
+	var detachedMcpResponses []json.RawMessage
+	if len(detached) > 0 && len(b.clients) == 0 {
+		detachedMcpResponses = b.failPendingMcpRequestsLocked()
+	}
 	b.mu.Unlock()
 	for _, entry := range failedMcpUiEntries {
 		entry.close()
@@ -2256,6 +2372,11 @@ func (b *acpBridge) publish(
 	}
 	for _, client := range detached {
 		client.cancel()
+	}
+	for _, response := range detachedMcpResponses {
+		if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
+			return false
+		}
 	}
 	if cancelResponse != nil {
 		// Never block the provider-output reader on provider stdin: a provider
@@ -3021,6 +3142,7 @@ func (b *acpBridge) enqueue(client *acpBridgeClient, message acpWireMessage) {
 func (b *acpBridge) detachClient(clientID string) {
 	b.mu.Lock()
 	client, ok := b.clients[clientID]
+	var detachedMcpResponses []json.RawMessage
 	if ok {
 		b.rememberAcceptedInputsLocked(client)
 		delete(b.clients, clientID)
@@ -3028,10 +3150,16 @@ func (b *acpBridge) detachClient(clientID string) {
 			b.writerClientID = ""
 		}
 		b.lastActivity = time.Now()
+		if len(b.clients) == 0 {
+			detachedMcpResponses = b.failPendingMcpRequestsLocked()
+		}
 	}
 	b.mu.Unlock()
 	if ok {
 		client.cancel()
+	}
+	for _, response := range detachedMcpResponses {
+		_ = b.queueProviderInput(response, nil)
 	}
 }
 

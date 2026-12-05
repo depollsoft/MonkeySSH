@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -158,20 +159,10 @@ class _AcpRegistryBrowserSheetState
   }
 
   void _syncBinaryPath(AcpRegistryAgent agent, String? platformKey) {
-    if (platformKey == null) {
-      _binaryPathController.text = '';
-      return;
-    }
-    final target = agent.distribution.binaries[platformKey];
-    if (target == null) {
-      _binaryPathController.text = '';
-      return;
-    }
-    _binaryPathController.text = defaultAcpRegistryBinaryExecutablePath(
-      agentId: agent.id,
-      version: agent.version,
-      relativeCmd: target.normalizedRelativeCmd,
-    );
+    // Leave blank instead of prefilling a ~/... path that POSIX launchers
+    // would single-quote verbatim; the host install command prints the exact
+    // resolved absolute path to paste here.
+    _binaryPathController.text = '';
   }
 
   Future<void> _copyInstallCommand(String command) async {
@@ -206,16 +197,28 @@ class _AcpRegistryBrowserSheetState
     final existingProviders =
         ref.watch(acpCustomProvidersProvider).asData?.value ??
         const <AcpCustomProviderDefinition>[];
-    final sheetHeight = MediaQuery.sizeOf(context).height * 0.85;
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final sheetHeight = math.max<double>(
+      0,
+      math.min(screenHeight * 0.85, screenHeight - bottomInset),
+    );
     final selectedAgent = _selectedAgent;
 
-    return SafeArea(
-      top: false,
-      child: SizedBox(
-        height: sheetHeight,
-        child: selectedAgent == null
-            ? _buildCatalogView(context, existingProviders)
-            : _buildAgentDetailView(context, selectedAgent, existingProviders),
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: sheetHeight,
+          child: selectedAgent == null
+              ? _buildCatalogView(context, existingProviders)
+              : _buildAgentDetailView(
+                  context,
+                  selectedAgent,
+                  existingProviders,
+                ),
+        ),
       ),
     );
   }
@@ -671,8 +674,16 @@ class _AcpRegistryBrowserSheetState
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final installCommand = target != null && target.supportsPosixArchiveInstall
-        ? buildAcpRegistryBinaryInstallCommand(agent: agent, target: target)
+    final isWindowsTarget =
+        selectedPlatform != null &&
+        isWindowsAcpRegistryPlatformKey(selectedPlatform);
+    final installCommand =
+        target != null && target.supportsInstallForPlatform(selectedPlatform)
+        ? buildAcpRegistryBinaryInstallCommand(
+            agent: agent,
+            target: target,
+            platformKey: selectedPlatform,
+          )
         : null;
 
     return Column(
@@ -712,7 +723,12 @@ class _AcpRegistryBrowserSheetState
                   'Verify the release archive before running it.',
             ),
           const SizedBox(height: FluttyTheme.spacingMd),
-          Text('Host install command', style: theme.textTheme.labelLarge),
+          Text(
+            isWindowsTarget
+                ? 'Host install command (PowerShell)'
+                : 'Host install command',
+            style: theme.textTheme.labelLarge,
+          ),
           const SizedBox(height: FluttyTheme.spacingXs),
           if (installCommand != null) ...[
             _MonoBox(
@@ -740,9 +756,14 @@ class _AcpRegistryBrowserSheetState
             ),
           ] else
             Text(
-              'Archive format is not supported by the automatic POSIX '
-              'installer. Download from the release archive manually and enter '
-              'the installed path below.',
+              isWindowsTarget
+                  ? 'Archive format is not supported by the automatic '
+                        'PowerShell installer. Download from the release '
+                        'archive manually and paste the absolute executable '
+                        'path below.'
+                  : 'Archive format is not supported by the automatic POSIX '
+                        'installer. Download from the release archive manually '
+                        'and paste the absolute executable path below.',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,
               ),
@@ -751,16 +772,24 @@ class _AcpRegistryBrowserSheetState
           TextField(
             key: const ValueKey('acp-registry-binary-path'),
             controller: _binaryPathController,
+            onChanged: (_) {
+              if (_configureError != null) {
+                setState(() => _configureError = null);
+              }
+            },
             autocorrect: false,
             enableSuggestions: false,
             smartDashesType: SmartDashesType.disabled,
             smartQuotesType: SmartQuotesType.disabled,
             style: FluttyTheme.monoStyle.copyWith(fontSize: 13),
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: 'Installed executable path',
+              hintText: isWindowsTarget
+                  ? r'C:\Users\you\AppData\Local\monkeyssh\acp-registry\...'
+                  : '/home/you/$acpRegistryBinaryInstallRoot/...',
               helperText:
                   'Run the install command on your host, then paste the '
-                  'printed absolute path here or edit it on the next screen.',
+                  'printed absolute executable path here (do not use ~/...).',
               helperMaxLines: 3,
             ),
           ),

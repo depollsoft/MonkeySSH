@@ -288,6 +288,8 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<bool> startAutoApprovePermissions = <bool>[];
   final List<AcpPermissionPolicy> startPermissionPolicies =
       <AcpPermissionPolicy>[];
+  final List<AcpPermissionPolicy> reconnectPermissionPolicies =
+      <AcpPermissionPolicy>[];
   final List<AcpSessionWorkspaceOptions?> startWorkspaces =
       <AcpSessionWorkspaceOptions?>[];
   final List<AcpSessionWorkspaceOptions?> reconnectWorkspaces =
@@ -645,17 +647,20 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
-    final resolvedPolicy = autoApprovePermissions
-        ? AcpPermissionPolicy.yolo
-        : AcpPermissionPolicy.ask;
+    final resolvedPolicy =
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : AcpPermissionPolicy.ask);
     starts.add((hostId: hostId, providerId: providerId, cwd: cwd));
     startLaunchOverrides.add(launchCommandOverride);
     startPermissionPolicies.add(resolvedPolicy);
-    startAutoApprovePermissions.add(autoApprovePermissions);
+    startAutoApprovePermissions.add(resolvedPolicy == AcpPermissionPolicy.yolo);
     startWorkspaces.add(workspace);
     startChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
@@ -689,6 +694,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
@@ -697,6 +703,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) async {
+    reconnectPermissionPolicies.add(
+      permissionPolicy ??
+          (autoApprovePermissions
+              ? AcpPermissionPolicy.yolo
+              : AcpPermissionPolicy.ask),
+    );
     reconnectStillWanted.add(stillWanted);
     reconnectTakeOvers.add(takeOver);
     reconnectWorkspaces.add(workspace);

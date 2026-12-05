@@ -273,6 +273,152 @@ void main() {
       expect(ack.messageId, isNull);
     });
 
+    test(
+      'completes v2 session/prompt synchronously when stopReason is returned',
+      () async {
+        final transport = _MockAcpTransport()
+          ..onWrite = (msg) {
+            final id = msg['id'];
+            if (id == null) return null;
+            if (msg['method'] == 'initialize') {
+              return {
+                'jsonrpc': '2.0',
+                'id': id,
+                'result': {
+                  'protocolVersion': 2,
+                  'info': {'name': 'sync-v2', 'version': '2.0.0'},
+                  'capabilities': {'session': <String, Object?>{}},
+                },
+              };
+            }
+            if (msg['method'] == 'session/prompt') {
+              return {
+                'jsonrpc': '2.0',
+                'id': id,
+                'result': {'stopReason': 'end_turn', 'messageId': 'msg-sync'},
+              };
+            }
+            return {'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}};
+          };
+        final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+        addTearDown(client.close);
+        await client.initialize();
+        final result = await client.prompt(
+          sessionId: 's1',
+          content: const [AcpTextContent('Hello')],
+        );
+        expect(result.isAsyncAck, isFalse);
+        expect(result.stopReason, AcpStopReason.endTurn);
+        expect(result.messageId, 'msg-sync');
+      },
+    );
+
+    test('tracks loadingSessionId for v1 session/load and v2 replaying session/resume only', () async {
+      expect(
+        isAcpReplayingLoadMethod('session/load', const {'sessionId': 's1'}),
+        isTrue,
+      );
+      expect(
+        isAcpReplayingLoadMethod('session/resume', const {
+          'sessionId': 's2',
+          'replayFrom': {'type': 'start'},
+        }),
+        isTrue,
+      );
+      expect(
+        isAcpReplayingLoadMethod('session/resume', const {'sessionId': 's3'}),
+        isFalse,
+      );
+      expect(
+        isAcpReplayingLoadMethod('session/resume', const {
+          'sessionId': 's3',
+          'replayFrom': null,
+        }),
+        isFalse,
+      );
+      expect(
+        isAcpReplayingLoadMethod('session/new', const {'cwd': '/repo'}),
+        isFalse,
+      );
+
+      final pendingResponses = <Object, Completer<Map<String, Object?>>>{};
+      final transport = _MockAcpTransport()
+        ..onWrite = (msg) {
+          final id = msg['id'];
+          if (id == null) return null;
+          if (msg['method'] == 'initialize') {
+            return {
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': {
+                'protocolVersion': 2,
+                'info': {'name': 'v2-replay', 'version': '2.0.0'},
+                'capabilities': {'session': <String, Object?>{}},
+              },
+            };
+          }
+          final completer = Completer<Map<String, Object?>>();
+          pendingResponses[id] = completer;
+          return completer.future;
+        };
+      final connection = AcpJsonRpcConnection(transport: transport);
+      final client = AcpClient(connection);
+      addTearDown(client.close);
+      await client.initialize();
+
+      // 1. v2 loadSession sends session/resume with replayFrom -> tracked as loading.
+      final loadFuture = client.loadSession(
+        sessionId: 'sess-load',
+        cwd: '/repo',
+      );
+      expect(connection.isLoadingSession('sess-load'), isTrue);
+      final loadReqId = connection.loadRequestId('sess-load');
+      expect(loadReqId, isNotNull);
+      await Future<void>.delayed(Duration.zero);
+      pendingResponses.remove(loadReqId)!.complete({
+        'jsonrpc': '2.0',
+        'id': loadReqId,
+        'result': {'sessionId': 'sess-load'},
+      });
+      await loadFuture;
+      expect(connection.isLoadingSession('sess-load'), isFalse);
+      expect(connection.loadRequestId('sess-load'), isNull);
+
+      // 2. v2 resumeSession WITHOUT replayFrom -> NOT tracked as loading.
+      final resumeFuture = client.resumeSession(
+        sessionId: 'sess-plain',
+        cwd: '/repo',
+      );
+      expect(connection.isLoadingSession('sess-plain'), isFalse);
+      expect(connection.loadRequestId('sess-plain'), isNull);
+      await Future<void>.delayed(Duration.zero);
+      final plainReqId = pendingResponses.keys.single;
+      pendingResponses.remove(plainReqId)!.complete({
+        'jsonrpc': '2.0',
+        'id': plainReqId,
+        'result': {'sessionId': 'sess-plain'},
+      });
+      await resumeFuture;
+
+      // 3. v2 resumeSession WITH explicit replayFrom cursor -> tracked as loading.
+      final cursorResumeFuture = client.resumeSession(
+        sessionId: 'sess-cursor',
+        cwd: '/repo',
+        replayFrom: const {'type': 'cursor', 'cursor': 'cur-9'},
+      );
+      expect(connection.isLoadingSession('sess-cursor'), isTrue);
+      final cursorReqId = connection.loadRequestId('sess-cursor');
+      expect(cursorReqId, isNotNull);
+      await Future<void>.delayed(Duration.zero);
+      pendingResponses.remove(cursorReqId)!.complete({
+        'jsonrpc': '2.0',
+        'id': cursorReqId,
+        'result': {'sessionId': 'sess-cursor'},
+      });
+      await cursorResumeFuture;
+      expect(connection.isLoadingSession('sess-cursor'), isFalse);
+    });
+
     test('auto-falls back to protocolVersion 1 on -32022 unsupported version error', () async {
       final transport = _MockAcpTransport()
         ..onWrite = (msg) {
@@ -753,6 +899,262 @@ void main() {
             'result': {'echo': 'pong'},
           },
         },
+      ]);
+    });
+
+    test('stateless cancellation signals handler, frees slot immediately, and silences stale emitters across ID reuse', () async {
+      final transport = _MockAcpTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      addTearDown(client.close);
+
+      final firstGate = Completer<void>();
+      var cancelNotified = false;
+      AcpMcpRequestNotificationEmitter? staleEmitter;
+      AcpMcpRequestNotificationEmitter? completedEmitter;
+      var callCount = 0;
+
+      final bridge =
+          AcpMcpOverAcpBridge(sendNotification: client.sendMcpNotification)
+            ..registerServer(
+              'srv-cancel',
+              AcpMcpFunctionServerHandler(
+                onRequest: (req) async {
+                  callCount++;
+                  if (callCount == 1) {
+                    staleEmitter = req.sendNotification;
+                    req.cancellation?.onCancel(() => cancelNotified = true);
+                    await firstGate.future;
+                    return const AcpMcpMessageResult({'stale': true});
+                  }
+                  completedEmitter = req.sendNotification;
+                  await req.sendNotification?.call(
+                    'notifications/progress',
+                    params: const {'attempt': 2},
+                  );
+                  return const AcpMcpMessageResult({'attempt': 2});
+                },
+              ),
+            );
+
+      final reqSub = client.serverRequests.listen((request) {
+        if (AcpMcpOverAcpBridge.isMcpMethod(request.method)) {
+          unawaited(bridge.handleServerRequest(request));
+        }
+      });
+      addTearDown(reqSub.cancel);
+
+      // Start first request with logical requestId "r-1".
+      transport.push({
+        'jsonrpc': '2.0',
+        'id': 101,
+        'method': 'mcp/message',
+        'params': {
+          'serverId': 'srv-cancel',
+          'requestId': 'r-1',
+          'method': 'tools/slow',
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(callCount, 1);
+      expect(cancelNotified, isFalse);
+
+      // Peer cancels outer JSON-RPC request 101 while handler is still stuck.
+      transport.push({
+        'jsonrpc': '2.0',
+        'method': r'$/cancel_request',
+        'params': {'requestId': 101},
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(cancelNotified, isTrue);
+
+      // Logical (srv-cancel, r-1) slot is immediately reusable even though
+      // firstGate has NOT completed yet.
+      transport.push({
+        'jsonrpc': '2.0',
+        'id': 102,
+        'method': 'mcp/message',
+        'params': {
+          'serverId': 'srv-cancel',
+          'requestId': 'r-1',
+          'method': 'tools/fast',
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(callCount, 2);
+
+      // Stale emitter from cancelled op 1 and completed emitter from op 2 must
+      // both be silent no-ops and NEVER emit onto the transport.
+      final countBeforeStaleEmit = transport.sentMessages.length;
+      await staleEmitter?.call('notifications/stale');
+      await completedEmitter?.call('notifications/after_complete');
+      firstGate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(transport.sentMessages.length, countBeforeStaleEmit);
+
+      // Verify op 2 succeeded with its own notification and response.
+      expect(
+        transport.sentMessages.where((m) => m['method'] == 'mcp/message'),
+        [
+          {
+            'jsonrpc': '2.0',
+            'method': 'mcp/message',
+            'params': {
+              'serverId': 'srv-cancel',
+              'requestId': 'r-1',
+              'method': 'notifications/progress',
+              'params': {'attempt': 2},
+            },
+          },
+        ],
+      );
+      expect(
+        transport.sentMessages.firstWhere((m) => m['id'] == 102)['result'],
+        {
+          'result': {'attempt': 2},
+        },
+      );
+    });
+
+    test('unregisterServer cancels in-flight stateless operation and silences emitter', () async {
+      final outbound = <AcpJsonMap>[];
+      final bridge = AcpMcpOverAcpBridge(
+        sendNotification: (params) async => outbound.add(params),
+      );
+      final gate = Completer<void>();
+      var cancelled = false;
+      AcpMcpRequestNotificationEmitter? emitter;
+
+      bridge.registerServer(
+        'srv-unreg',
+        AcpMcpFunctionServerHandler(
+          onRequest: (req) async {
+            emitter = req.sendNotification;
+            req.cancellation?.onCancel(() => cancelled = true);
+            await gate.future;
+            return const AcpMcpMessageResult({'ok': true});
+          },
+        ),
+      );
+
+      final inFlight = bridge.handleRequest(kAcpMcpMessageMethod, {
+        'serverId': 'srv-unreg',
+        'requestId': 'r-unreg',
+        'method': 'tools/slow',
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      bridge.unregisterServer('srv-unreg');
+      await expectLater(
+        inFlight,
+        throwsA(
+          isA<AcpMcpOuterRpcException>().having(
+            (e) => e.code,
+            'code',
+            kAcpMcpServerUnavailableErrorCode,
+          ),
+        ),
+      );
+      expect(cancelled, isTrue);
+      await emitter?.call('notifications/late');
+      expect(outbound, isEmpty);
+      gate.complete();
+    });
+
+    test('replacing a serverId registration isolates and disconnects old stateful handler instead of redirecting to new handler', () async {
+      final events = <String>[];
+      var nextConn = 1;
+      final bridge =
+          AcpMcpOverAcpBridge(connectionIdFactory: () => 'conn-${nextConn++}')
+            ..registerServer(
+              'srv-replace',
+              AcpMcpFunctionServerHandler(
+                onConnect: (id) async => events.add('h1:connect:$id'),
+                onDisconnect: (id) async => events.add('h1:disconnect:$id'),
+                onNotification: (n) async =>
+                    events.add('h1:notif:${n.connectionId}'),
+                onRequest: (req) async {
+                  events.add('h1:req:${req.connectionId}');
+                  return const AcpMcpMessageResult({'handler': 1});
+                },
+              ),
+            );
+
+      final first =
+          (await bridge.handleRequest(kAcpMcpConnectMethod, {
+                'serverId': 'srv-replace',
+              }))!
+              as Map;
+      expect(first, {'connectionId': 'conn-1'});
+
+      // Replace registration under the same serverId.
+      bridge.registerServer(
+        'srv-replace',
+        AcpMcpFunctionServerHandler(
+          onConnect: (id) async => events.add('h2:connect:$id'),
+          onDisconnect: (id) async => events.add('h2:disconnect:$id'),
+          onNotification: (n) async => events.add('h2:notif:${n.connectionId}'),
+          onRequest: (req) async {
+            events.add('h2:req:${req.connectionId}');
+            return const AcpMcpMessageResult({'handler': 2});
+          },
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      // Original handler received onDisconnect; new handler NEVER got conn-1.
+      expect(events, ['h1:connect:conn-1', 'h1:disconnect:conn-1']);
+      expect(bridge.activeConnectionIds, isEmpty);
+
+      // Subsequent message, notification, and disconnect on conn-1 are rejected
+      // / ignored and never touch handler 2.
+      await expectLater(
+        bridge.handleRequest(kAcpMcpMessageMethod, {
+          'connectionId': 'conn-1',
+          'method': 'tools/list',
+        }),
+        throwsA(
+          isA<AcpMcpOuterRpcException>().having(
+            (e) => e.code,
+            'code',
+            kAcpMcpInvalidParamsErrorCode,
+          ),
+        ),
+      );
+      await bridge.handleNotification(kAcpMcpMessageMethod, {
+        'connectionId': 'conn-1',
+        'method': 'notifications/cancelled',
+      });
+      await expectLater(
+        bridge.handleRequest(kAcpMcpDisconnectMethod, {
+          'connectionId': 'conn-1',
+        }),
+        throwsA(
+          isA<AcpMcpOuterRpcException>().having(
+            (e) => e.code,
+            'code',
+            kAcpMcpInvalidParamsErrorCode,
+          ),
+        ),
+      );
+      expect(events, ['h1:connect:conn-1', 'h1:disconnect:conn-1']);
+
+      // Fresh mcp/connect binds cleanly to handler 2.
+      final second =
+          (await bridge.handleRequest(kAcpMcpConnectMethod, {
+                'serverId': 'srv-replace',
+              }))!
+              as Map;
+      expect(second, {'connectionId': 'conn-2'});
+      final resp = await bridge.handleRequest(kAcpMcpMessageMethod, {
+        'connectionId': 'conn-2',
+        'method': 'tools/list',
+      });
+      expect(resp, {'handler': 2});
+      expect(events, [
+        'h1:connect:conn-1',
+        'h1:disconnect:conn-1',
+        'h2:connect:conn-2',
+        'h2:req:conn-2',
       ]);
     });
   });

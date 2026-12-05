@@ -465,56 +465,127 @@ func acpJSONString(raw json.RawMessage) string {
 	return value
 }
 
-// acpPermissionToolCallID extracts the toolCallId from a
-// session/request_permission params object across both ACP v1
-// (params.toolCall.toolCallId) and ACP v2 (params.subject.toolCall.toolCallId
-// and params.subject.toolCallId).
-func acpPermissionToolCallID(requestParams json.RawMessage) string {
-	var params struct {
-		ToolCall json.RawMessage `json:"toolCall"`
-		Subject  json.RawMessage `json:"subject"`
-	}
-	if json.Unmarshal(requestParams, &params) != nil {
+func acpJSONIdentifier(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return ""
 	}
-	if len(params.ToolCall) > 0 {
-		var toolCall struct {
-			ToolCallID json.RawMessage `json:"toolCallId"`
-		}
-		if json.Unmarshal(params.ToolCall, &toolCall) == nil {
-			if id := acpJSONString(toolCall.ToolCallID); id != "" {
-				return id
-			}
-		}
+	if value := acpJSONString(trimmed); value != "" {
+		return value
 	}
-	if len(params.Subject) > 0 {
-		var subject struct {
-			ToolCallID json.RawMessage `json:"toolCallId"`
-			ToolCall   json.RawMessage `json:"toolCall"`
-		}
-		if json.Unmarshal(params.Subject, &subject) == nil {
-			if len(subject.ToolCall) > 0 {
-				var nested struct {
-					ToolCallID json.RawMessage `json:"toolCallId"`
-				}
-				if json.Unmarshal(subject.ToolCall, &nested) == nil {
-					if id := acpJSONString(nested.ToolCallID); id != "" {
-						return id
-					}
-				}
-			}
-			if id := acpJSONString(subject.ToolCallID); id != "" {
-				return id
-			}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) == nil {
+		if num, ok := value.(json.Number); ok {
+			return num.String()
 		}
 	}
 	return ""
 }
 
+func acpToolCallObjectID(raw json.RawMessage) (id string, isObject bool, malformed bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", false, false
+	}
+	if trimmed[0] != '{' {
+		return "", false, true
+	}
+	var toolCall struct {
+		ToolCallID json.RawMessage `json:"toolCallId"`
+	}
+	if json.Unmarshal(trimmed, &toolCall) != nil {
+		return "", false, true
+	}
+	return acpJSONIdentifier(toolCall.ToolCallID), true, false
+}
+
+type acpPermissionIdentifiers struct {
+	canonicalID    string
+	conflicting    bool
+	anyInteraction bool
+}
+
+func parseAcpPermissionIdentifiers(requestParams json.RawMessage) acpPermissionIdentifiers {
+	var params struct {
+		ToolCall json.RawMessage `json:"toolCall"`
+		Subject  json.RawMessage `json:"subject"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return acpPermissionIdentifiers{conflicting: true}
+	}
+	v1ID, hasV1ToolCall, v1Malformed := acpToolCallObjectID(params.ToolCall)
+	if v1Malformed {
+		return acpPermissionIdentifiers{conflicting: true}
+	}
+
+	var subjectType, nestedID, flatID string
+	hasSubject := false
+	trimmedSubject := bytes.TrimSpace(params.Subject)
+	if len(trimmedSubject) > 0 && string(trimmedSubject) != "null" {
+		if trimmedSubject[0] != '{' {
+			return acpPermissionIdentifiers{conflicting: true}
+		}
+		var subject struct {
+			Type       json.RawMessage `json:"type"`
+			ToolCallID json.RawMessage `json:"toolCallId"`
+			ToolCall   json.RawMessage `json:"toolCall"`
+		}
+		if json.Unmarshal(trimmedSubject, &subject) != nil {
+			return acpPermissionIdentifiers{conflicting: true}
+		}
+		hasSubject = true
+		subjectType = acpJSONString(subject.Type)
+		flatID = acpJSONIdentifier(subject.ToolCallID)
+		var nestedMalformed bool
+		nestedID, _, nestedMalformed = acpToolCallObjectID(subject.ToolCall)
+		if nestedMalformed {
+			return acpPermissionIdentifiers{conflicting: true}
+		}
+	}
+
+	canonicalID := ""
+	if hasV1ToolCall {
+		canonicalID = v1ID
+	} else if hasSubject {
+		switch subjectType {
+		case "tool_call":
+			canonicalID = nestedID
+		case "command":
+			canonicalID = flatID
+		}
+	}
+
+	conflicting := (nestedID != "" && flatID != "" && nestedID != flatID) ||
+		(v1ID != "" && nestedID != "" && v1ID != nestedID) ||
+		(v1ID != "" && flatID != "" && v1ID != flatID)
+	anyInteraction := strings.HasPrefix(v1ID, acpInteractionToolCallPrefix) ||
+		strings.HasPrefix(nestedID, acpInteractionToolCallPrefix) ||
+		strings.HasPrefix(flatID, acpInteractionToolCallPrefix)
+
+	return acpPermissionIdentifiers{
+		canonicalID:    canonicalID,
+		conflicting:    conflicting,
+		anyInteraction: anyInteraction,
+	}
+}
+
+// acpPermissionToolCallID extracts the toolCallId from a
+// session/request_permission params object strictly aligned with Flutter:
+// v1 (params.toolCall.toolCallId) and ACP v2 decoded by subject.type
+// ("tool_call" -> params.subject.toolCall.toolCallId,
+// "command" -> params.subject.toolCallId).
+func acpPermissionToolCallID(requestParams json.RawMessage) string {
+	return parseAcpPermissionIdentifiers(requestParams).canonicalID
+}
+
 // acpIsInteractionPermission reports whether a permission request is an
-// interaction_* user-input question, which must never be auto-approved.
+// interaction_* user-input question or carries conflicting toolCallId fields,
+// which must never be auto-approved.
 func acpIsInteractionPermission(requestParams json.RawMessage) bool {
-	return strings.HasPrefix(acpPermissionToolCallID(requestParams), acpInteractionToolCallPrefix)
+	ids := parseAcpPermissionIdentifiers(requestParams)
+	return ids.anyInteraction || ids.conflicting
 }
 
 // acpAllowOnceOption returns the allow-once option of a permission request,

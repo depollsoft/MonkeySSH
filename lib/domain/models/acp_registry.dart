@@ -163,6 +163,11 @@ String validateAcpRegistryBinaryCmd(String cmd) {
   return segments.join('/');
 }
 
+/// Whether [platformKey] identifies a Windows binary distribution target
+/// (for example `windows-x86_64` or `windows-aarch64`).
+bool isWindowsAcpRegistryPlatformKey(String platformKey) =>
+    platformKey.trim().toLowerCase().startsWith('windows-');
+
 /// Maps an operating system and CPU architecture to an ACP Registry binary
 /// platform key.
 ///
@@ -398,6 +403,20 @@ final class AcpRegistryBinaryTarget {
         path.endsWith('.tgz') ||
         path.endsWith('.zip');
   }
+
+  /// Whether [archive] ends with a Windows PowerShell-extractable extension
+  /// (`.zip`).
+  bool get supportsWindowsArchiveInstall {
+    final path = Uri.tryParse(archive)?.path.toLowerCase() ?? '';
+    return path.endsWith('.zip');
+  }
+
+  /// Whether MonkeySSH can generate an automatic host install script for
+  /// [platformKey].
+  bool supportsInstallForPlatform(String? platformKey) =>
+      platformKey != null && isWindowsAcpRegistryPlatformKey(platformKey)
+      ? supportsWindowsArchiveInstall
+      : supportsPosixArchiveInstall;
 
   /// Serializes this target to registry JSON format.
   Map<String, Object?> toJson() => <String, Object?>{
@@ -712,22 +731,27 @@ final class AcpRegistryAgent {
           target = distribution.binaries.values.first;
         }
         final explicitPath = installedBinaryPath?.trim();
-        final String executable;
-        if (explicitPath != null && explicitPath.isNotEmpty) {
-          executable = explicitPath;
-        } else if (target != null) {
-          executable = defaultAcpRegistryBinaryExecutablePath(
-            agentId: id,
-            version: version,
-            relativeCmd: target.normalizedRelativeCmd,
-          );
-        } else {
+        if (target == null && (explicitPath == null || explicitPath.isEmpty)) {
           throw const FormatException(
             'This agent does not provide a binary distribution.',
           );
         }
+        if (explicitPath == null || explicitPath.isEmpty) {
+          throw const FormatException(
+            'Run the install command on your host, then paste the printed '
+            'absolute executable path.',
+          );
+        }
+        if (explicitPath == '~' ||
+            explicitPath.startsWith('~/') ||
+            explicitPath.startsWith(r'~\')) {
+          throw const FormatException(
+            'Enter the absolute executable path printed by the installer '
+            'instead of a ~/ path.',
+          );
+        }
         launchCommand = AcpLaunchCommand(
-          executable: executable,
+          executable: explicitPath,
           arguments: target?.args ?? const <String>[],
         );
         environmentVariableNames = target?.env.keys ?? const <String>[];
@@ -951,24 +975,32 @@ bool isAcpRegistryAgentConfigured(
     if (uvxCommand != null && provider.launchCommand == uvxCommand) {
       return true;
     }
-    if (provider.launchCommand.executable.contains(installMarker)) {
+    final normalizedExecutable = provider.launchCommand.executable.replaceAll(
+      r'\',
+      '/',
+    );
+    if (normalizedExecutable.contains(installMarker) ||
+        normalizedExecutable.contains('/monkeyssh/acp-registry/${agent.id}/')) {
       return true;
     }
   }
   return false;
 }
 
-/// Builds a safe, POSIX-quoted shell command that downloads, checksum-verifies
-/// (when [AcpRegistryBinaryTarget.sha256] is present), extracts, validates
-/// path containment, and prints the resolved executable path for [target].
+/// Builds a safe host install command that downloads over HTTPS-only,
+/// checksum-verifies (when [AcpRegistryBinaryTarget.sha256] is present),
+/// extracts into a fresh private staging directory, validates archive members
+/// and path containment, atomically swaps into the target version directory,
+/// and prints the resolved absolute executable path for [target].
 ///
-/// The command executes inside a subshell so `set -eu` and the cleanup `trap`
-/// never terminate or pollute an interactive SSH session. Throws a
+/// Generates a PowerShell script when [platformKey] identifies a Windows
+/// target (`windows-*`) and a POSIX subshell script otherwise. Throws a
 /// [FormatException] when the agent ID, version, archive URL, checksum, `cmd`
 /// path, or archive extension fails validation.
 String buildAcpRegistryBinaryInstallCommand({
   required AcpRegistryAgent agent,
   required AcpRegistryBinaryTarget target,
+  String? platformKey,
 }) {
   final safeId = validateAcpRegistryId(agent.id);
   final safeVersion = validateAcpRegistryVersion(agent.version);
@@ -979,12 +1011,22 @@ String buildAcpRegistryBinaryInstallCommand({
   final safeCmd = validateAcpRegistryBinaryCmd(target.cmd);
   final expectedSha256 = validateAcpRegistrySha256(target.sha256);
 
+  if (platformKey != null && isWindowsAcpRegistryPlatformKey(platformKey)) {
+    return _buildWindowsPowerShellBinaryInstallCommand(
+      safeId: safeId,
+      safeVersion: safeVersion,
+      archiveUrl: archiveUrl,
+      safeCmd: safeCmd,
+      expectedSha256: expectedSha256,
+    );
+  }
+
   final archivePath = Uri.parse(archiveUrl).path.toLowerCase();
-  final String extractLine;
+  final bool isTarGz;
   if (archivePath.endsWith('.tar.gz') || archivePath.endsWith('.tgz')) {
-    extractLine = r'tar -xzf "$tmp" -C "$dest"';
+    isTarGz = true;
   } else if (archivePath.endsWith('.zip')) {
-    extractLine = r'unzip -oq "$tmp" -d "$dest"';
+    isTarGz = false;
   } else {
     throw const FormatException(
       'Unsupported archive format. Only .tar.gz, .tgz, and .zip archives '
@@ -1000,12 +1042,17 @@ String buildAcpRegistryBinaryInstallCommand({
   final buffer = StringBuffer()
     ..writeln('(')
     ..writeln('set -eu')
-    ..writeln(
-      'dest="\$HOME/$acpRegistryBinaryInstallRoot/"$quotedId/$quotedVersion',
-    )
+    ..writeln('parent="\$HOME/$acpRegistryBinaryInstallRoot/"$quotedId')
+    ..writeln('dest="\$parent"/$quotedVersion')
+    ..writeln(r'mkdir -p "$parent"')
     ..writeln(r'tmp="$(mktemp "${TMPDIR:-/tmp}/monkeyssh-acp.XXXXXX")"')
-    ..writeln(r'''trap 'rm -f "$tmp"' EXIT INT TERM''')
-    ..writeln('curl -fsSL -o "\$tmp" $quotedArchive');
+    ..writeln(r'stage="$(mktemp -d "$parent/.stage.XXXXXX")"')
+    ..writeln(r'chmod 700 "$stage"')
+    ..writeln(r'''trap 'rm -f "$tmp"; rm -rf "$stage"' EXIT INT TERM''')
+    ..writeln(
+      "curl --proto '=https' --proto-redir '=https' -fsSL -o \"\$tmp\" "
+      '$quotedArchive',
+    );
 
   if (expectedSha256 != null) {
     final quotedSha256 = _posixSingleQuote(expectedSha256);
@@ -1032,13 +1079,33 @@ String buildAcpRegistryBinaryInstallCommand({
       ..writeln('fi');
   }
 
+  if (isTarGz) {
+    buffer
+      ..writeln(
+        r'''if tar -tzf "$tmp" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then''',
+      )
+      ..writeln("  echo 'Archive contains unsafe member path.' >&2")
+      ..writeln('  exit 1')
+      ..writeln('fi')
+      ..writeln(r'tar -xzf "$tmp" -C "$stage"');
+  } else {
+    buffer
+      ..writeln(r'if unzip -Z1 "$tmp" >/dev/null 2>&1; then')
+      ..writeln(
+        r'''  if unzip -Z1 "$tmp" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then''',
+      )
+      ..writeln("    echo 'Archive contains unsafe member path.' >&2")
+      ..writeln('    exit 1')
+      ..writeln('  fi')
+      ..writeln('fi')
+      ..writeln(r'unzip -oq "$tmp" -d "$stage"');
+  }
+
   buffer
-    ..writeln(r'mkdir -p "$dest"')
-    ..writeln(extractLine)
-    ..writeln(r'dest_real="$(cd "$dest" && pwd -P)"')
+    ..writeln(r'stage_real="$(cd "$stage" && pwd -P)"')
     ..writeln('cmd_rel=$quotedCmd')
-    ..writeln(r'cmd_path="$dest_real/$cmd_rel"')
-    ..writeln(r'if [ ! -f "$cmd_path" ]; then')
+    ..writeln(r'cmd_path="$stage_real/$cmd_rel"')
+    ..writeln(r'if [ ! -f "$cmd_path" ] || [ -L "$cmd_path" ]; then')
     ..writeln(
       "  echo 'Expected agent executable was not found after extraction.' >&2",
     )
@@ -1046,25 +1113,185 @@ String buildAcpRegistryBinaryInstallCommand({
     ..writeln('fi')
     ..writeln(r'cmd_dir="$(cd "$(dirname "$cmd_path")" && pwd -P)"')
     ..writeln(r'case "$cmd_dir" in')
-    ..writeln(r'  "$dest_real"|"$dest_real"/*) ;;')
+    ..writeln(r'  "$stage_real"|"$stage_real"/*) ;;')
     ..writeln('  *)')
     ..writeln("    echo 'Extracted executable escapes install directory.' >&2")
     ..writeln('    exit 1')
     ..writeln('    ;;')
     ..writeln('esac')
-    ..writeln(r'resolved="$cmd_dir/$(basename "$cmd_path")"')
-    ..writeln(r'if [ -L "$resolved" ]; then')
+    ..writeln(r'stage_resolved="$cmd_dir/$(basename "$cmd_path")"')
+    ..writeln(r'if [ -L "$stage_resolved" ]; then')
     ..writeln("  echo 'Extracted executable must not be a symlink.' >&2")
     ..writeln('  exit 1')
     ..writeln('fi')
-    ..writeln(r'chmod +x "$resolved"')
+    ..writeln(r'chmod +x "$stage_resolved"')
+    ..writeln(r'if [ -e "$dest" ]; then')
+    ..writeln(r'  backup="$(mktemp -d "$parent/.old.XXXXXX")"')
+    ..writeln(r'  chmod 700 "$backup"')
+    ..writeln(r'  mv "$dest" "$backup/prev"')
+    ..writeln(r'  if ! mv "$stage" "$dest"; then')
+    ..writeln(r'    mv "$backup/prev" "$dest" || true')
+    ..writeln(r'    rm -rf "$backup"')
+    ..writeln('    exit 1')
+    ..writeln('  fi')
+    ..writeln(r'  rm -rf "$backup"')
+    ..writeln('else')
+    ..writeln(r'  mv "$stage" "$dest"')
+    ..writeln('fi')
+    ..writeln(r'dest_real="$(cd "$dest" && pwd -P)"')
+    ..writeln(r'resolved="$dest_real/$cmd_rel"')
     ..writeln(r'''printf '%s\n' "$resolved"''')
     ..write(')');
 
   return buffer.toString();
 }
 
+String _buildWindowsPowerShellBinaryInstallCommand({
+  required String safeId,
+  required String safeVersion,
+  required String archiveUrl,
+  required String safeCmd,
+  required String? expectedSha256,
+}) {
+  final archivePath = Uri.parse(archiveUrl).path.toLowerCase();
+  if (!archivePath.endsWith('.zip')) {
+    throw const FormatException(
+      'Unsupported Windows archive format. Only .zip archives are supported.',
+    );
+  }
+  final quotedId = _powershellSingleQuote(safeId);
+  final quotedVersion = _powershellSingleQuote(safeVersion);
+  final quotedArchive = _powershellSingleQuote(archiveUrl);
+  final windowsCmd = safeCmd.replaceAll('/', r'\');
+  final quotedCmd = _powershellSingleQuote(windowsCmd);
+
+  final buffer = StringBuffer()
+    ..writeln('& {')
+    ..writeln(r"$ErrorActionPreference = 'Stop'")
+    ..writeln(
+      '[Net.ServicePointManager]::SecurityProtocol = '
+      '[Net.SecurityProtocolType]::Tls12',
+    )
+    ..writeln(
+      r'$parent = Join-Path $env:LOCALAPPDATA '
+      "(Join-Path 'monkeyssh\\acp-registry' $quotedId)",
+    )
+    ..writeln(r'$dest = Join-Path $parent ' + quotedVersion)
+    ..writeln(r'New-Item -ItemType Directory -Path $parent -Force | Out-Null')
+    ..writeln(
+      r'$tmp = Join-Path ([System.IO.Path]::GetTempPath()) '
+      "('monkeyssh-acp-' + [Guid]::NewGuid().ToString('N') + '.zip')",
+    )
+    ..writeln(
+      r"$stage = Join-Path $parent ('.stage-' + [Guid]::NewGuid().ToString('N'))",
+    )
+    ..writeln(r'$backup = $null')
+    ..writeln('try {')
+    ..writeln(r'  New-Item -ItemType Directory -Path $stage -Force | Out-Null')
+    ..writeln(
+      '  \$response = Invoke-WebRequest -UseBasicParsing -Uri $quotedArchive '
+      r'-OutFile $tmp -PassThru',
+    )
+    ..writeln(
+      r'  if ($response.BaseResponse -and $response.BaseResponse.ResponseUri '
+      r"-and $response.BaseResponse.ResponseUri.Scheme -ne 'https') {",
+    )
+    ..writeln("    throw 'Archive download redirected to a non-HTTPS URL.'")
+    ..writeln('  }');
+
+  if (expectedSha256 != null) {
+    final quotedSha256 = _powershellSingleQuote(expectedSha256);
+    buffer
+      ..writeln('  \$expected = $quotedSha256')
+      ..writeln(
+        r'  $actual = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()',
+      )
+      ..writeln(r'  if ($actual -ne $expected) {')
+      ..writeln("    throw 'Archive SHA-256 checksum mismatch.'")
+      ..writeln('  }');
+  }
+
+  buffer
+    ..writeln('  Add-Type -AssemblyName System.IO.Compression.FileSystem')
+    ..writeln(r'  $zip = [System.IO.Compression.ZipFile]::OpenRead($tmp)')
+    ..writeln('  try {')
+    ..writeln(r'    foreach ($entry in $zip.Entries) {')
+    ..writeln(r"      $entryPath = $entry.FullName -replace '\\', '/'")
+    ..writeln(
+      r"      if ($entryPath.StartsWith('/') -or $entryPath -match '^[A-Za-z]:' "
+      r"-or $entryPath -match '(^|/)\.\.(/|$)') {",
+    )
+    ..writeln("        throw 'Archive contains unsafe member path.'")
+    ..writeln('      }')
+    ..writeln('    }')
+    ..writeln(r'  } finally { $zip.Dispose() }')
+    ..writeln(
+      r'  Expand-Archive -LiteralPath $tmp -DestinationPath $stage -Force',
+    )
+    ..writeln(r'  $stageFull = [System.IO.Path]::GetFullPath($stage)')
+    ..writeln('  \$cmdRel = $quotedCmd')
+    ..writeln(
+      r'  $cmdPath = [System.IO.Path]::GetFullPath((Join-Path $stageFull $cmdRel))',
+    )
+    ..writeln(
+      r'  if (-not $cmdPath.StartsWith($stageFull + '
+      '[System.IO.Path]::DirectorySeparatorChar, '
+      '[System.StringComparison]::OrdinalIgnoreCase)) {',
+    )
+    ..writeln("    throw 'Extracted executable escapes install directory.'")
+    ..writeln('  }')
+    ..writeln(r'  if (-not (Test-Path -LiteralPath $cmdPath -PathType Leaf)) {')
+    ..writeln(
+      "    throw 'Expected agent executable was not found after extraction.'",
+    )
+    ..writeln('  }')
+    ..writeln(
+      r'  if ((Get-Item -LiteralPath $cmdPath).Attributes -band '
+      '[System.IO.FileAttributes]::ReparsePoint) {',
+    )
+    ..writeln("    throw 'Extracted executable must not be a symlink.'")
+    ..writeln('  }')
+    ..writeln(r'  if (Test-Path -LiteralPath $dest) {')
+    ..writeln(
+      r"    $backup = Join-Path $parent ('.old-' + [Guid]::NewGuid().ToString('N'))",
+    )
+    ..writeln(r'    Move-Item -LiteralPath $dest -Destination $backup')
+    ..writeln('  }')
+    ..writeln('  try {')
+    ..writeln(r'    Move-Item -LiteralPath $stage -Destination $dest')
+    ..writeln('  } catch {')
+    ..writeln(
+      r'    if ($backup -and (Test-Path -LiteralPath $backup)) { '
+      r'Move-Item -LiteralPath $backup -Destination $dest }',
+    )
+    ..writeln('    throw')
+    ..writeln('  }')
+    ..writeln(
+      r'  if ($backup -and (Test-Path -LiteralPath $backup)) { '
+      r'Remove-Item -LiteralPath $backup -Recurse -Force }',
+    )
+    ..writeln(
+      r'  $resolved = Join-Path ([System.IO.Path]::GetFullPath($dest)) $cmdRel',
+    )
+    ..writeln(r'  Write-Output $resolved')
+    ..writeln('} finally {')
+    ..writeln(
+      r'  Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue',
+    )
+    ..writeln(
+      r'  if (Test-Path -LiteralPath $stage) { '
+      r'Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }',
+    )
+    ..writeln('}')
+    ..write('}');
+
+  return buffer.toString();
+}
+
 String _posixSingleQuote(String value) => "'${value.replaceAll("'", r"'\''")}'";
+
+String _powershellSingleQuote(String value) =>
+    "'${value.replaceAll("'", "''")}'";
 
 Map<String, Object?> _expectJsonObject(Object? json, String label) {
   if (json is! Map || json.keys.any((key) => key is! String)) {

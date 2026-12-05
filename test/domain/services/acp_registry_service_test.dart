@@ -398,10 +398,27 @@ void main() {
         expect(claudeBinaryDef.launchCommand.arguments, ['--stdio']);
         expect(claudeBinaryDef.environmentVariableNames, ['ANTHROPIC_API_KEY']);
         expect(claudeBinaryDef.isCommandApproved, isFalse);
+
+        // Binary distribution rejects empty or literal ~/... paths.
+        expect(
+          () => catalog.agents[2].toCustomProviderDefinition(
+            distributionKind: AcpRegistryDistributionKind.binary,
+            platformKey: 'linux-x86_64',
+          ),
+          throwsFormatException,
+        );
+        expect(
+          () => catalog.agents[2].toCustomProviderDefinition(
+            distributionKind: AcpRegistryDistributionKind.binary,
+            platformKey: 'linux-x86_64',
+            installedBinaryPath: '~/.local/share/monkeyssh/acp-registry/claude-acp/0.114.0/claude-agent-acp',
+          ),
+          throwsFormatException,
+        );
       },
     );
 
-    test('builds safe POSIX-quoted binary install commands with fail-closed checksum & containment checks', () {
+    test('builds safe POSIX-quoted binary install commands with HTTPS-only redirects, staged verification, & atomic swap', () {
       final catalog = AcpRegistryCatalog.fromJson(_sampleRegistryJson());
       final claude = catalog.agents[2];
 
@@ -411,7 +428,12 @@ void main() {
       );
       expect(zipCommand, startsWith('(\nset -eu\n'));
       expect(zipCommand, endsWith('\n)'));
-      expect(zipCommand, contains(r'curl -fsSL -o "$tmp" '));
+      expect(
+        zipCommand,
+        contains(
+          "curl --proto '=https' --proto-redir '=https' -fsSL -o \"\$tmp\" ",
+        ),
+      );
       expect(
         zipCommand,
         contains(
@@ -421,29 +443,42 @@ void main() {
       expect(zipCommand, contains('sha256sum'));
       expect(zipCommand, contains('shasum -a 256'));
       expect(zipCommand, contains('Archive SHA-256 checksum mismatch.'));
-      expect(zipCommand, contains(r'unzip -oq "$tmp" -d "$dest"'));
+      expect(
+        zipCommand,
+        contains(r'stage="$(mktemp -d "$parent/.stage.XXXXXX")"'),
+      );
+      expect(zipCommand, contains(r'chmod 700 "$stage"'));
+      expect(zipCommand, contains(r'unzip -oq "$tmp" -d "$stage"'));
+      expect(zipCommand, isNot(contains(r'unzip -oq "$tmp" -d "$dest"')));
       expect(zipCommand, contains('.local/share/monkeyssh/acp-registry/'));
-      expect(zipCommand, contains("'claude-acp'/'0.114.0'"));
+      expect(zipCommand, contains("'claude-acp'"));
+      expect(zipCommand, contains("'0.114.0'"));
       expect(
         zipCommand,
         contains('Extracted executable escapes install directory.'),
       );
-      expect(zipCommand, contains(r'if [ -L "$resolved" ]; then'));
-      expect(zipCommand, contains(r'chmod +x "$resolved"'));
+      expect(zipCommand, contains(r'if [ -L "$stage_resolved" ]; then'));
+      expect(zipCommand, contains(r'chmod +x "$stage_resolved"'));
+      expect(zipCommand, contains(r'mv "$stage" "$dest"'));
       expect(zipCommand, contains(r'''printf '%s\n' "$resolved"'''));
 
       final tarCommand = buildAcpRegistryBinaryInstallCommand(
         agent: claude,
         target: claude.distribution.binaries['linux-x86_64']!,
       );
-      expect(tarCommand, contains(r'tar -xzf "$tmp" -C "$dest"'));
+      expect(tarCommand, contains(r'tar -tzf "$tmp"'));
+      expect(tarCommand, contains(r'tar -xzf "$tmp" -C "$stage"'));
       expect(tarCommand, contains('sha256sum'));
 
       final unsignedCommand = buildAcpRegistryBinaryInstallCommand(
         agent: claude,
         target: claude.distribution.binaries['linux-aarch64-musl']!,
       );
-      expect(unsignedCommand, contains(r'tar -xzf "$tmp" -C "$dest"'));
+      expect(unsignedCommand, contains(r'tar -xzf "$tmp" -C "$stage"'));
+      expect(
+        unsignedCommand,
+        contains("curl --proto '=https' --proto-redir '=https'"),
+      );
       expect(unsignedCommand, isNot(contains('expected=')));
       expect(unsignedCommand, contains("cmd_rel='bin/claude-agent-acp'"));
 
@@ -455,6 +490,60 @@ void main() {
         () => buildAcpRegistryBinaryInstallCommand(
           agent: claude,
           target: unsupportedArchiveTarget,
+        ),
+        throwsFormatException,
+      );
+    });
+
+    test('builds safe PowerShell binary install commands for Windows targets', () {
+      final catalog = AcpRegistryCatalog.fromJson(_sampleRegistryJson());
+      final claude = catalog.agents[2];
+      final windowsTarget = AcpRegistryBinaryTarget(
+        archive: 'https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-windows-x64.zip',
+        cmd: './bin/claude-agent-acp.exe',
+        sha256:
+            'd4067e15c865a7a1fdd0025bfd1623201378b7eae678402e2393c5a6a11aa508',
+      );
+
+      expect(
+        windowsTarget.supportsInstallForPlatform('windows-x86_64'),
+        isTrue,
+      );
+      final psCommand = buildAcpRegistryBinaryInstallCommand(
+        agent: claude,
+        target: windowsTarget,
+        platformKey: 'windows-x86_64',
+      );
+      expect(psCommand, contains('Invoke-WebRequest'));
+      expect(psCommand, contains("ResponseUri.Scheme -ne 'https'"));
+      expect(
+        psCommand,
+        contains(r'Get-FileHash -LiteralPath $tmp -Algorithm SHA256'),
+      );
+      expect(psCommand, contains('ZipFile]::OpenRead'));
+      expect(
+        psCommand,
+        contains(r'Expand-Archive -LiteralPath $tmp -DestinationPath $stage'),
+      );
+      expect(
+        psCommand,
+        contains(r'Move-Item -LiteralPath $stage -Destination $dest'),
+      );
+      expect(psCommand, contains(r'bin\claude-agent-acp.exe'));
+      expect(psCommand, isNot(contains('curl')));
+      expect(psCommand, isNot(contains('shasum')));
+
+      // Non-zip archive is rejected for Windows targets.
+      final windowsTar = AcpRegistryBinaryTarget(
+        archive: 'https://example.com/agent-win.tar.gz',
+        cmd: './agent.exe',
+      );
+      expect(windowsTar.supportsInstallForPlatform('windows-x86_64'), isFalse);
+      expect(
+        () => buildAcpRegistryBinaryInstallCommand(
+          agent: claude,
+          target: windowsTar,
+          platformKey: 'windows-x86_64',
         ),
         throwsFormatException,
       );
@@ -553,6 +642,53 @@ void main() {
       expect(results[0].agents, hasLength(3));
       expect(results[1].agents, hasLength(3));
     });
+
+    test(
+      'stale in-flight fetch never overwrites newer forceRefresh cache entry',
+      () async {
+        final firstGate = Completer<void>();
+        final secondGate = Completer<void>();
+        var call = 0;
+
+        final stalePayload = <String, Object?>{
+          'version': '1.0.0',
+          'agents': <Object?>[
+            (_sampleRegistryJson()['agents']! as List<Object?>).first,
+          ],
+        };
+        final freshPayload = _sampleRegistryJson();
+
+        final service = AcpRegistryService(
+          client: MockClient((_) async {
+            call += 1;
+            if (call == 1) {
+              await firstGate.future;
+              return http.Response(jsonEncode(stalePayload), 200);
+            }
+            await secondGate.future;
+            return http.Response(jsonEncode(freshPayload), 200);
+          }),
+        );
+
+        final staleFetch = service.fetchCatalog();
+        final freshFetch = service.fetchCatalog(forceRefresh: true);
+
+        // Newer forceRefresh completes first with 3 agents.
+        secondGate.complete();
+        final freshResult = await freshFetch;
+        expect(freshResult.agents, hasLength(3));
+
+        // Older fetch completes later with 1 stale agent.
+        firstGate.complete();
+        final staleResult = await staleFetch;
+        expect(staleResult.agents, hasLength(1));
+
+        // Cache MUST still serve the newer 3-agent catalog!
+        final cachedAfterBoth = await service.fetchCatalog();
+        expect(cachedAfterBoth.agents, hasLength(3));
+        expect(call, 2);
+      },
+    );
 
     test('skips invalid entries in live catalog while rejecting completely invalid catalogs', () async {
       final mixedPayload = <String, Object?>{

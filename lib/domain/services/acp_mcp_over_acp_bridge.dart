@@ -122,6 +122,48 @@ final class AcpMcpOuterRpcException implements Exception {
   String toString() => 'AcpMcpOuterRpcException($code: $message)';
 }
 
+/// Cooperative cancellation token delivered to an [AcpMcpServerHandler] on an
+/// [AcpMcpIncomingRequest].
+///
+/// Signals peer `$/cancel_request`, server unregistration/replacement,
+/// connection teardown, or bridge disposal.
+final class AcpMcpRequestCancellation {
+  final Completer<void> _completer = Completer<void>();
+  final List<void Function()> _listeners = <void Function()>[];
+  var _cancelled = false;
+
+  /// Whether this MCP operation has been cancelled.
+  bool get isCancelled => _cancelled;
+
+  /// Completes once when this MCP operation is cancelled. Never errors.
+  Future<void> get cancelled => _completer.future;
+
+  /// Registers [listener] to run when cancelled (or immediately if already
+  /// cancelled).
+  void onCancel(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void _cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    if (!_completer.isCompleted) _completer.complete();
+    final listeners = List<void Function()>.of(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      try {
+        listener();
+      } on Object {
+        // Best-effort cancellation callback.
+      }
+    }
+  }
+}
+
 /// One incoming MCP-over-ACP request routed to a registered server handler.
 final class AcpMcpIncomingRequest {
   /// Creates an incoming MCP request.
@@ -135,6 +177,7 @@ final class AcpMcpIncomingRequest {
     this.toolCallId,
     this.meta = const <String, Object?>{},
     this.sendNotification,
+    this.cancellation,
   });
 
   /// Registered target MCP server identifier.
@@ -163,7 +206,13 @@ final class AcpMcpIncomingRequest {
   final AcpJsonMap meta;
 
   /// Emits an outbound MCP notification correlated with this request.
+  ///
+  /// Bound to this individual operation's lifetime: becomes a no-op once the
+  /// request completes, is cancelled, or its registration/connection ends.
   final AcpMcpRequestNotificationEmitter? sendNotification;
+
+  /// Cooperative cancellation handle for this individual request.
+  final AcpMcpRequestCancellation? cancellation;
 
   /// Whether this request arrived over Revision 1 (stateless) framing.
   bool get isStateless => requestId != null;
@@ -262,6 +311,73 @@ final class AcpMcpFunctionServerHandler extends AcpMcpServerHandler {
   }
 }
 
+final class _RegisteredMcpServer {
+  _RegisteredMcpServer({
+    required this.registrationId,
+    required this.serverId,
+    required this.handler,
+  });
+
+  final int registrationId;
+  final String serverId;
+  final AcpMcpServerHandler handler;
+  bool active = true;
+}
+
+final class _StatefulMcpConnection {
+  _StatefulMcpConnection({
+    required this.connectionId,
+    required this.registration,
+  });
+
+  final String connectionId;
+  final _RegisteredMcpServer registration;
+  final Set<AcpMcpRequestCancellation> inFlightCancellations =
+      <AcpMcpRequestCancellation>{};
+  bool active = true;
+
+  void deactivate() {
+    if (!active) return;
+    active = false;
+    final pending = inFlightCancellations.toList(growable: false);
+    inFlightCancellations.clear();
+    for (final token in pending) {
+      token._cancel();
+    }
+  }
+}
+
+final class _ActiveStatelessOperation {
+  _ActiveStatelessOperation({
+    required this.key,
+    required this.registration,
+    required this.onRelease,
+  });
+
+  final (String, String) key;
+  final _RegisteredMcpServer registration;
+  final void Function(_ActiveStatelessOperation operation) onRelease;
+  final AcpMcpRequestCancellation cancellation = AcpMcpRequestCancellation();
+  bool active = true;
+  int? cancelErrorCode;
+  String? cancelErrorMessage;
+
+  void complete() {
+    if (!active) return;
+    active = false;
+    onRelease(this);
+  }
+
+  void cancel({required int errorCode, required String errorMessage}) {
+    if (!active) return;
+    active = false;
+    cancelErrorCode = errorCode;
+    cancelErrorMessage = errorMessage;
+    onRelease(this);
+    cancellation._cancel();
+  }
+}
+
 /// Dual-revision MCP-over-ACP bridge supporting both:
 ///
 /// 1. **Revision 1 (upstream `v1.35.0` / `v2.0.0-beta.4` stateless)**:
@@ -293,10 +409,13 @@ final class AcpMcpOverAcpBridge {
 
   final AcpMcpNotificationSender? _sendNotification;
   final String Function() _connectionIdFactory;
-  final Map<String, AcpMcpServerHandler> _servers =
-      <String, AcpMcpServerHandler>{};
-  final Map<String, String> _connectionToServer = <String, String>{};
-  final Set<(String, String)> _activeStatelessRequests = <(String, String)>{};
+  final Map<String, _RegisteredMcpServer> _servers =
+      <String, _RegisteredMcpServer>{};
+  final Map<String, _StatefulMcpConnection> _connections =
+      <String, _StatefulMcpConnection>{};
+  final Map<(String, String), _ActiveStatelessOperation>
+  _activeStatelessRequests = <(String, String), _ActiveStatelessOperation>{};
+  var _nextRegistrationId = 0;
 
   /// Whether [method] is an MCP-over-ACP RPC method handled by this bridge.
   static bool isMcpMethod(String method) =>
@@ -310,55 +429,98 @@ final class AcpMcpOverAcpBridge {
 
   /// Active Revision 2 connection identifiers.
   Set<String> get activeConnectionIds =>
-      Set<String>.unmodifiable(_connectionToServer.keys);
+      Set<String>.unmodifiable(_connections.keys);
 
   /// Whether [serverId] is currently registered.
   bool hasServer(String serverId) => _servers.containsKey(serverId);
 
   /// Registers [handler] under [serverId].
+  ///
+  /// Each registration receives a unique internal token. Replacing an existing
+  /// registration cleanly isolates and disconnects the prior handler's
+  /// stateful connections and cancels its in-flight stateless operations so
+  /// existing connections are never redirected to a handler that did not
+  /// receive `onConnect`.
   void registerServer(String serverId, AcpMcpServerHandler handler) {
     final trimmed = serverId.trim();
     if (trimmed.isEmpty) {
       throw ArgumentError.value(serverId, 'serverId', 'Must be non-empty');
     }
-    _servers[trimmed] = handler;
+    final previous = _servers[trimmed];
+    if (previous != null) {
+      _teardownRegistration(previous);
+    }
+    _servers[trimmed] = _RegisteredMcpServer(
+      registrationId: ++_nextRegistrationId,
+      serverId: trimmed,
+      handler: handler,
+    );
   }
 
-  /// Unregisters [serverId] and tears down any Revision 2 connections bound to
-  /// it.
+  /// Unregisters [serverId], cancels its in-flight stateless operations, and
+  /// tears down any Revision 2 connections bound to it.
   void unregisterServer(String serverId) {
     final removed = _servers.remove(serverId);
-    final droppedConnections = <String>[
-      for (final MapEntry(:key, :value) in _connectionToServer.entries)
-        if (value == serverId) key,
-    ];
-    for (final connectionId in droppedConnections) {
-      _connectionToServer.remove(connectionId);
-      if (removed != null) {
-        unawaited(_disconnectSafely(removed, connectionId));
-      }
+    if (removed != null) {
+      _teardownRegistration(removed);
+    }
+  }
+
+  void _teardownRegistration(_RegisteredMcpServer registration) {
+    registration.active = false;
+    final activeOps = _activeStatelessRequests.values
+        .where((op) => identical(op.registration, registration))
+        .toList(growable: false);
+    for (final op in activeOps) {
+      op.cancel(
+        errorCode: kAcpMcpServerUnavailableErrorCode,
+        errorMessage: 'MCP server is not available',
+      );
+    }
+    final droppedConnections = _connections.values
+        .where((conn) => identical(conn.registration, registration))
+        .toList(growable: false);
+    for (final conn in droppedConnections) {
+      _connections.remove(conn.connectionId);
+      conn.deactivate();
+      unawaited(_disconnectSafely(registration.handler, conn.connectionId));
     }
   }
 
   /// Handles an incoming agent->client JSON-RPC request (`mcp/message`,
   /// `mcp/connect`, or `mcp/disconnect`) and returns the JSON result value, or
   /// throws [AcpMcpOuterRpcException] for outer ACP binding failures.
-  Future<Object?> handleRequest(String method, Object? params) =>
-      switch (method) {
-        kAcpMcpMessageMethod => _handleMessageRequest(params),
-        kAcpMcpConnectMethod => _handleConnect(params),
-        kAcpMcpDisconnectMethod => _handleDisconnect(params),
-        _ => throw const AcpMcpOuterRpcException(
-          kAcpMcpMethodNotFoundErrorCode,
-          'Unknown MCP-over-ACP method',
-        ),
-      };
+  ///
+  /// When [cancelSignal] completes while an operation is in flight, the bridge
+  /// immediately cancels the operation's [AcpMcpRequestCancellation], releases
+  /// its active slot, and silences its per-operation notification emitter.
+  Future<Object?> handleRequest(
+    String method,
+    Object? params, {
+    Future<void>? cancelSignal,
+  }) => switch (method) {
+    kAcpMcpMessageMethod => _handleMessageRequest(
+      params,
+      cancelSignal: cancelSignal,
+    ),
+    kAcpMcpConnectMethod => _handleConnect(params),
+    kAcpMcpDisconnectMethod => _handleDisconnect(params),
+    _ => throw const AcpMcpOuterRpcException(
+      kAcpMcpMethodNotFoundErrorCode,
+      'Unknown MCP-over-ACP method',
+    ),
+  };
 
   /// Convenience adapter that routes an [AcpJsonRpcServerRequest] through
   /// [handleRequest] and writes the JSON-RPC response or error.
   Future<void> handleServerRequest(AcpJsonRpcServerRequest request) async {
+    if (request.isCancelled) return;
     try {
-      final result = await handleRequest(request.method, request.params);
+      final result = await handleRequest(
+        request.method,
+        request.params,
+        cancelSignal: request.cancelled,
+      );
       if (!request.isAnswered) {
         await request.respond(result);
       }
@@ -398,13 +560,15 @@ final class AcpMcpOverAcpBridge {
     if (hasConnectionId) {
       final connectionId = AcpJson.identifier(map, 'connectionId');
       if (connectionId == null || connectionId.isEmpty) return;
-      final serverId = _connectionToServer[connectionId];
-      if (serverId == null) return;
-      final handler = _servers[serverId];
-      if (handler == null) return;
-      await handler.handleNotification(
+      final connection = _connections[connectionId];
+      if (connection == null ||
+          !connection.active ||
+          !connection.registration.active) {
+        return;
+      }
+      await connection.registration.handler.handleNotification(
         AcpMcpIncomingNotification(
-          serverId: serverId,
+          serverId: connection.registration.serverId,
           method: innerMethod,
           params: innerParams,
           connectionId: connectionId,
@@ -417,9 +581,9 @@ final class AcpMcpOverAcpBridge {
     final serverId = AcpJson.identifier(map, 'serverId');
     final requestId = AcpJson.identifier(map, 'requestId');
     if (serverId == null || serverId.isEmpty) return;
-    final handler = _servers[serverId];
-    if (handler == null) return;
-    await handler.handleNotification(
+    final registration = _servers[serverId];
+    if (registration == null || !registration.active) return;
+    await registration.handler.handleNotification(
       AcpMcpIncomingNotification(
         serverId: serverId,
         method: innerMethod,
@@ -468,18 +632,30 @@ final class AcpMcpOverAcpBridge {
     });
   }
 
-  /// Clears all active connections and server registrations.
+  /// Clears all active connections, in-flight requests, and server
+  /// registrations.
   Future<void> dispose() async {
-    final entries = _connectionToServer.entries.toList(growable: false);
-    _connectionToServer.clear();
-    for (final MapEntry(key: connectionId, value: serverId) in entries) {
-      final handler = _servers[serverId];
-      if (handler != null) {
-        await _disconnectSafely(handler, connectionId);
-      }
+    final activeOps = _activeStatelessRequests.values.toList(growable: false);
+    _activeStatelessRequests.clear();
+    for (final op in activeOps) {
+      op.cancel(
+        errorCode: kAcpMcpServerUnavailableErrorCode,
+        errorMessage: 'MCP server is not available',
+      );
+    }
+    final connections = _connections.values.toList(growable: false);
+    _connections.clear();
+    for (final registration in _servers.values) {
+      registration.active = false;
     }
     _servers.clear();
-    _activeStatelessRequests.clear();
+    for (final connection in connections) {
+      connection.deactivate();
+      await _disconnectSafely(
+        connection.registration.handler,
+        connection.connectionId,
+      );
+    }
   }
 
   Future<AcpJsonMap> _handleConnect(Object? rawParams) async {
@@ -497,31 +673,53 @@ final class AcpMcpOverAcpBridge {
         'mcp/connect requires a non-empty serverId',
       );
     }
-    final handler = _servers[serverId];
-    if (handler == null) {
+    final registration = _servers[serverId];
+    if (registration == null || !registration.active) {
       throw const AcpMcpOuterRpcException(
         kAcpMcpServerUnavailableErrorCode,
         'MCP server is not available',
       );
     }
-    if (_connectionToServer.length >= maxConnections) {
+    if (_connections.length >= maxConnections) {
       throw const AcpMcpOuterRpcException(
         kAcpMcpResourceLimitErrorCode,
         'Too many active MCP connections',
       );
     }
     final connectionId = _connectionIdFactory();
-    _connectionToServer[connectionId] = serverId;
+    final connection = _StatefulMcpConnection(
+      connectionId: connectionId,
+      registration: registration,
+    );
+    _connections[connectionId] = connection;
     try {
-      await handler.onConnect(connectionId);
+      await registration.handler.onConnect(connectionId);
     } on AcpMcpOuterRpcException {
-      _connectionToServer.remove(connectionId);
+      if (identical(_connections[connectionId], connection)) {
+        _connections.remove(connectionId);
+      }
+      connection.deactivate();
       rethrow;
     } on Object {
-      _connectionToServer.remove(connectionId);
+      if (identical(_connections[connectionId], connection)) {
+        _connections.remove(connectionId);
+      }
+      connection.deactivate();
       throw const AcpMcpOuterRpcException(
         kAcpMcpBackendErrorCode,
         'MCP server failed to connect',
+      );
+    }
+    if (!registration.active ||
+        !connection.active ||
+        !identical(_connections[connectionId], connection)) {
+      if (identical(_connections[connectionId], connection)) {
+        _connections.remove(connectionId);
+      }
+      connection.deactivate();
+      throw const AcpMcpOuterRpcException(
+        kAcpMcpServerUnavailableErrorCode,
+        'MCP server is not available',
       );
     }
     return <String, Object?>{'connectionId': connectionId};
@@ -542,21 +740,22 @@ final class AcpMcpOverAcpBridge {
         'mcp/disconnect requires a non-empty connectionId',
       );
     }
-    final serverId = _connectionToServer.remove(connectionId);
-    if (serverId == null) {
+    final connection = _connections.remove(connectionId);
+    if (connection == null) {
       throw const AcpMcpOuterRpcException(
         kAcpMcpInvalidParamsErrorCode,
         'Unknown MCP connectionId',
       );
     }
-    final handler = _servers[serverId];
-    if (handler != null) {
-      await _disconnectSafely(handler, connectionId);
-    }
+    connection.deactivate();
+    await _disconnectSafely(connection.registration.handler, connectionId);
     return const <String, Object?>{};
   }
 
-  Future<Object?> _handleMessageRequest(Object? rawParams) async {
+  Future<Object?> _handleMessageRequest(
+    Object? rawParams, {
+    Future<void>? cancelSignal,
+  }) async {
     final map = AcpJson.object(rawParams);
     if (map == null) {
       throw const AcpMcpOuterRpcException(
@@ -597,6 +796,7 @@ final class AcpMcpOverAcpBridge {
         innerMethod: innerMethod,
         innerParams: innerParams,
         meta: meta,
+        cancelSignal: cancelSignal,
       );
     }
     return _handleStatefulMessage(
@@ -604,7 +804,14 @@ final class AcpMcpOverAcpBridge {
       innerMethod: innerMethod,
       innerParams: innerParams,
       meta: meta,
+      cancelSignal: cancelSignal,
     );
+  }
+
+  void _releaseStatelessOperation(_ActiveStatelessOperation operation) {
+    if (identical(_activeStatelessRequests[operation.key], operation)) {
+      _activeStatelessRequests.remove(operation.key);
+    }
   }
 
   Future<AcpJsonMap> _handleStatelessMessage({
@@ -612,6 +819,7 @@ final class AcpMcpOverAcpBridge {
     required String innerMethod,
     required AcpJsonMap? innerParams,
     required AcpJsonMap meta,
+    Future<void>? cancelSignal,
   }) async {
     final serverId = AcpJson.identifier(map, 'serverId');
     final requestId = AcpJson.identifier(map, 'requestId');
@@ -652,8 +860,8 @@ final class AcpMcpOverAcpBridge {
       }
     }
 
-    final handler = _servers[serverId];
-    if (handler == null) {
+    final registration = _servers[serverId];
+    if (registration == null || !registration.active) {
       throw const AcpMcpOuterRpcException(
         kAcpMcpServerUnavailableErrorCode,
         'MCP server is not available',
@@ -661,7 +869,7 @@ final class AcpMcpOverAcpBridge {
     }
 
     final activeKey = (serverId, requestId);
-    if (_activeStatelessRequests.contains(activeKey)) {
+    if (_activeStatelessRequests.containsKey(activeKey)) {
       throw const AcpMcpOuterRpcException(
         kAcpMcpInvalidParamsErrorCode,
         'Duplicate active (serverId, requestId) on mcp/message',
@@ -674,9 +882,40 @@ final class AcpMcpOverAcpBridge {
       );
     }
 
-    _activeStatelessRequests.add(activeKey);
+    final operation = _ActiveStatelessOperation(
+      key: activeKey,
+      registration: registration,
+      onRelease: _releaseStatelessOperation,
+    );
+    _activeStatelessRequests[activeKey] = operation;
+
+    if (cancelSignal != null) {
+      unawaited(
+        cancelSignal.then<void>(
+          (_) => operation.cancel(
+            errorCode: acpRequestCancelledErrorCode,
+            errorMessage: 'Request cancelled',
+          ),
+          onError: (Object _, StackTrace _) {},
+        ),
+      );
+    }
+
+    final resultCompleter = Completer<AcpJsonMap>();
+    operation.cancellation.onCancel(() {
+      if (!resultCompleter.isCompleted) {
+        resultCompleter.completeError(
+          AcpMcpOuterRpcException(
+            operation.cancelErrorCode ?? acpRequestCancelledErrorCode,
+            operation.cancelErrorMessage ?? 'Request cancelled',
+          ),
+        );
+      }
+    });
+
+    final Future<AcpMcpMessageOutcome> handlerFuture;
     try {
-      final outcome = await handler.handleRequest(
+      handlerFuture = registration.handler.handleRequest(
         AcpMcpIncomingRequest(
           serverId: serverId,
           method: innerMethod,
@@ -685,37 +924,80 @@ final class AcpMcpOverAcpBridge {
           sessionId: sessionId,
           toolCallId: toolCallId,
           meta: meta,
+          cancellation: operation.cancellation,
           sendNotification:
-              (notifMethod, {params, meta = const <String, Object?>{}}) =>
-                  sendNotificationForRequest(
-                    serverId: serverId,
-                    requestId: requestId,
-                    method: notifMethod,
-                    params: params,
-                    meta: meta,
-                  ),
+              (notifMethod, {params, meta = const <String, Object?>{}}) async {
+                if (!operation.active ||
+                    operation.cancellation.isCancelled ||
+                    !registration.active) {
+                  return;
+                }
+                await sendNotificationForRequest(
+                  serverId: serverId,
+                  requestId: requestId,
+                  method: notifMethod,
+                  params: params,
+                  meta: meta,
+                );
+              },
         ),
       );
-      return switch (outcome) {
-        AcpMcpMessageResult(:final result, :final meta) => <String, Object?>{
-          'result': result,
-          if (meta.isNotEmpty) '_meta': meta,
-        },
-        AcpMcpMessageError(:final error, :final meta) => <String, Object?>{
-          'error': error.toJson(),
-          if (meta.isNotEmpty) '_meta': meta,
-        },
-      };
-    } on AcpMcpOuterRpcException {
-      rethrow;
+    } on AcpMcpOuterRpcException catch (error) {
+      operation.complete();
+      if (!resultCompleter.isCompleted) {
+        resultCompleter.completeError(error);
+      }
+      return resultCompleter.future;
     } on Object {
-      throw const AcpMcpOuterRpcException(
-        kAcpMcpBackendErrorCode,
-        'MCP backend failure',
-      );
-    } finally {
-      _activeStatelessRequests.remove(activeKey);
+      operation.complete();
+      if (!resultCompleter.isCompleted) {
+        resultCompleter.completeError(
+          const AcpMcpOuterRpcException(
+            kAcpMcpBackendErrorCode,
+            'MCP backend failure',
+          ),
+        );
+      }
+      return resultCompleter.future;
     }
+
+    unawaited(
+      handlerFuture.then<void>(
+        (outcome) {
+          final stillActive = operation.active;
+          operation.complete();
+          if (!stillActive || resultCompleter.isCompleted) return;
+          resultCompleter.complete(switch (outcome) {
+            AcpMcpMessageResult(:final result, :final meta) =>
+              <String, Object?>{
+                'result': result,
+                if (meta.isNotEmpty) '_meta': meta,
+              },
+            AcpMcpMessageError(:final error, :final meta) => <String, Object?>{
+              'error': error.toJson(),
+              if (meta.isNotEmpty) '_meta': meta,
+            },
+          });
+        },
+        onError: (Object error, StackTrace _) {
+          final stillActive = operation.active;
+          operation.complete();
+          if (!stillActive || resultCompleter.isCompleted) return;
+          if (error is AcpMcpOuterRpcException) {
+            resultCompleter.completeError(error);
+          } else {
+            resultCompleter.completeError(
+              const AcpMcpOuterRpcException(
+                kAcpMcpBackendErrorCode,
+                'MCP backend failure',
+              ),
+            );
+          }
+        },
+      ),
+    );
+
+    return resultCompleter.future;
   }
 
   Future<Object?> _handleStatefulMessage({
@@ -723,6 +1005,7 @@ final class AcpMcpOverAcpBridge {
     required String innerMethod,
     required AcpJsonMap? innerParams,
     required AcpJsonMap meta,
+    Future<void>? cancelSignal,
   }) async {
     final connectionId = AcpJson.identifier(map, 'connectionId');
     if (connectionId == null || connectionId.isEmpty) {
@@ -731,36 +1014,59 @@ final class AcpMcpOverAcpBridge {
         'Stateful mcp/message requires a non-empty connectionId',
       );
     }
-    final serverId = _connectionToServer[connectionId];
-    if (serverId == null) {
+    final connection = _connections[connectionId];
+    if (connection == null) {
       throw const AcpMcpOuterRpcException(
         kAcpMcpInvalidParamsErrorCode,
         'Unknown MCP connectionId',
       );
     }
-    final handler = _servers[serverId];
-    if (handler == null) {
+    final registration = connection.registration;
+    if (!connection.active || !registration.active) {
       throw const AcpMcpOuterRpcException(
         kAcpMcpServerUnavailableErrorCode,
         'MCP server is not available',
       );
     }
+
+    final cancellation = AcpMcpRequestCancellation();
+    connection.inFlightCancellations.add(cancellation);
+    var operationActive = true;
+
+    if (cancelSignal != null) {
+      unawaited(
+        cancelSignal.then<void>((_) {
+          operationActive = false;
+          connection.inFlightCancellations.remove(cancellation);
+          cancellation._cancel();
+        }, onError: (Object _, StackTrace _) {}),
+      );
+    }
+
     try {
-      final outcome = await handler.handleRequest(
+      final outcome = await registration.handler.handleRequest(
         AcpMcpIncomingRequest(
-          serverId: serverId,
+          serverId: registration.serverId,
           method: innerMethod,
           params: innerParams,
           connectionId: connectionId,
           meta: meta,
+          cancellation: cancellation,
           sendNotification:
-              (notifMethod, {params, meta = const <String, Object?>{}}) =>
-                  sendNotificationForConnection(
-                    connectionId: connectionId,
-                    method: notifMethod,
-                    params: params,
-                    meta: meta,
-                  ),
+              (notifMethod, {params, meta = const <String, Object?>{}}) async {
+                if (!operationActive ||
+                    cancellation.isCancelled ||
+                    !connection.active ||
+                    !registration.active) {
+                  return;
+                }
+                await sendNotificationForConnection(
+                  connectionId: connectionId,
+                  method: notifMethod,
+                  params: params,
+                  meta: meta,
+                );
+              },
         ),
       );
       return switch (outcome) {
@@ -778,6 +1084,9 @@ final class AcpMcpOverAcpBridge {
         kAcpMcpInternalErrorCode,
         'MCP server error',
       );
+    } finally {
+      operationActive = false;
+      connection.inFlightCancellations.remove(cancellation);
     }
   }
 

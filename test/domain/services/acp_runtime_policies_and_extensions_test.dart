@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_background_work_tracker.dart';
@@ -232,6 +233,7 @@ final class _ScriptedAcpServer {
   final _incomingToClient = StreamController<List<int>>.broadcast();
   final List<({String method, AcpJsonMap params})> notificationsReceived = [];
   final List<({String method, AcpJsonMap params})> requestsReceived = [];
+  final List<Map<String, Object?>> responsesReceived = [];
   AcpJsonMap? initializeParams;
 
   AcpTransport toTransport() => _ServerBackedTransport(this);
@@ -240,6 +242,14 @@ final class _ScriptedAcpServer {
     _incomingToClient.add(
       utf8.encode(
         '${jsonEncode(<String, Object?>{'jsonrpc': '2.0', 'method': method, 'params': params})}\n',
+      ),
+    );
+  }
+
+  void emitRequest(Object id, String method, AcpJsonMap params) {
+    _incomingToClient.add(
+      utf8.encode(
+        '${jsonEncode(<String, Object?>{'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params})}\n',
       ),
     );
   }
@@ -266,7 +276,12 @@ final class _ScriptedAcpServer {
 
   Future<void> _handleFromClient(Map<String, Object?> message) async {
     final method = message['method'];
-    if (method is! String) return;
+    if (method is! String) {
+      if (message.containsKey('id')) {
+        responsesReceived.add(message);
+      }
+      return;
+    }
     final params =
         AcpJson.object(message['params']) ?? const <String, Object?>{};
     if (!message.containsKey('id')) {
@@ -706,7 +721,7 @@ void main() {
           'outcome': {'outcome': 'selected', 'optionId': 'once'},
         });
 
-        // 3. allow_always fallback when allow_once is absent
+        // 3. allow_always is never selected when allow_once is absent (prompts user)
         transport.sendRequest(
           'p-always-fallback',
           'session/request_permission',
@@ -725,9 +740,8 @@ void main() {
           },
         );
         await _settle();
-        expect(transport.responseFor('p-always-fallback')?['result'], {
-          'outcome': {'outcome': 'selected', 'optionId': 'always'},
-        });
+        expect(transport.responseFor('p-always-fallback'), isNull);
+        expect(registry.requests, hasLength(1));
 
         // 4. execute, command subject, outside, symlink escape, dangling -> PROMPT
         transport
@@ -796,7 +810,7 @@ void main() {
             ],
           });
         await _settle();
-        expect(registry.requests, hasLength(5));
+        expect(registry.requests, hasLength(6));
 
         // 5. Trailing-whitespace and POSIX-backslash paths fail closed under
         // autoAcceptEdits even when the trimmed/normalized path is inside root.
@@ -830,7 +844,7 @@ void main() {
         await _settle();
         expect(transport.responseFor('p-trailing-space'), isNull);
         expect(transport.responseFor('p-posix-backslash'), isNull);
-        expect(registry.requests, hasLength(7));
+        expect(registry.requests, hasLength(8));
 
         // 6. YOLO never auto-approves interaction_* user-input questions
         service.setSessionPermissionPolicy('s1', AcpPermissionPolicy.yolo);
@@ -844,7 +858,7 @@ void main() {
         });
         await _settle();
         expect(transport.responseFor('p-interaction'), isNull);
-        expect(registry.requests, hasLength(8));
+        expect(registry.requests, hasLength(9));
 
         await service.close();
         await client.close();
@@ -1152,6 +1166,157 @@ void main() {
       final failUpdate =
           failed.synthesizedUpdates.single.update as AcpActivityUpdate;
       expect((failUpdate.fields['state'] as Map?)?['stopReason'], 'error');
+      expect(failed.endedChildSessionIds, ['copilot-task:tc-sub-1']);
+    });
+
+    test('tightens isAcpCopilotProvider, expires buffered deltas, prefers _meta, and drops ended subagent deltas', () {
+      // Exact provider / agentInfo matching (rejects arbitrary substrings).
+      expect(
+        isAcpCopilotProvider(providerId: AcpBuiltinProviderIds.copilotCli),
+        isTrue,
+      );
+      expect(
+        isAcpCopilotProvider(
+          providerId: 'custom-agent',
+          agentInfo: const AcpImplementation(
+            name: 'github-copilot-cli',
+            version: '1.0',
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        isAcpCopilotProvider(
+          providerId: 'custom-agent',
+          agentInfo: const AcpImplementation(
+            name: '@github/copilot',
+            version: '1.0',
+          ),
+        ),
+        isTrue,
+      );
+      expect(isAcpCopilotProvider(providerId: 'my-copilot-wrapper'), isFalse);
+      expect(
+        isAcpCopilotProvider(
+          providerId: 'custom-agent',
+          agentInfo: const AcpImplementation(
+            name: 'my-copilot-wrapper',
+            version: '1.0',
+          ),
+        ),
+        isFalse,
+      );
+
+      var now = DateTime.utc(2026, 4, 1, 12);
+      final bridge = AcpCopilotEventBridge(clock: () => now)
+        ..handleExtensionNotification(
+          const AcpExtensionNotification(
+            method: kAcpCopilotSessionEventMethod,
+            params: {
+              'sessionId': 'root-1',
+              'type': 'subagent.started',
+              'agentId': 'agent-1',
+              'data': {'toolCallId': 'tc-1'},
+            },
+            raw: {},
+          ),
+        )
+        // Buffer a short token delta that would collide with root output.
+        ..handleExtensionNotification(
+          const AcpExtensionNotification(
+            method: kAcpCopilotSessionEventMethod,
+            params: {
+              'sessionId': 'root-1',
+              'type': 'assistant.message_delta',
+              'agentId': 'agent-1',
+              'data': {'deltaContent': '\n\n'},
+            },
+            raw: {},
+          ),
+        );
+
+      // Structural _meta routes directly even without buffered text delta.
+      final structural = bridge.transformSessionNotification(
+        const AcpSessionNotification(
+          sessionId: 'root-1',
+          update: AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            content: AcpTextContent('Direct meta text'),
+            meta: {
+              'github.com/copilot': {'parentToolCallId': 'tc-1'},
+            },
+          ),
+        ),
+      );
+      expect(structural.sessionId, 'copilot-task:tc-1');
+
+      // Advance clock past the 5s delta TTL: root "\n\n" must NOT be hijacked.
+      now = now.add(const Duration(seconds: 6));
+      final rootAfterExpiry = bridge.transformSessionNotification(
+        const AcpSessionNotification(
+          sessionId: 'root-1',
+          update: AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            content: AcpTextContent('\n\n'),
+          ),
+        ),
+      );
+      expect(rootAfterExpiry.sessionId, 'root-1');
+
+      // Buffer a fresh delta, then complete the subagent: its buffered delta is
+      // dropped immediately and later matching chunks stay on root-1.
+      final completed = bridge
+        ..handleExtensionNotification(
+          const AcpExtensionNotification(
+            method: kAcpCopilotSessionEventMethod,
+            params: {
+              'sessionId': 'root-1',
+              'type': 'assistant.message_delta',
+              'agentId': 'agent-1',
+              'data': {'deltaContent': ' the'},
+            },
+            raw: {},
+          ),
+        );
+      final completedResult = completed.handleExtensionNotification(
+        const AcpExtensionNotification(
+          method: kAcpCopilotSessionEventMethod,
+          params: {
+            'sessionId': 'root-1',
+            'type': 'subagent.completed',
+            'agentId': 'agent-1',
+            'data': {'toolCallId': 'tc-1'},
+          },
+          raw: {},
+        ),
+      );
+      expect(completedResult.endedChildSessionIds, ['copilot-task:tc-1']);
+
+      final rootAfterComplete = bridge.transformSessionNotification(
+        const AcpSessionNotification(
+          sessionId: 'root-1',
+          update: AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            content: AcpTextContent(' the'),
+          ),
+        ),
+      );
+      expect(rootAfterComplete.sessionId, 'root-1');
+
+      // Even structural _meta stops rewriting once the subagent has ended.
+      final staleMetaChunk = bridge.transformSessionNotification(
+        const AcpSessionNotification(
+          sessionId: 'root-1',
+          update: AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            content: AcpTextContent('Late chunk'),
+            meta: {
+              'github.com/copilot': {'parentToolCallId': 'tc-1'},
+            },
+          ),
+        ),
+      );
+      expect(staleMetaChunk.sessionId, 'root-1');
     });
 
     test('detects Copilot dead-session -32603 errors', () {
@@ -1979,6 +2144,488 @@ void main() {
         ),
         isTrue,
       );
+
+      await manager.dispose();
+    });
+
+    test('Review fixes — UUID idempotency keys, sanitized retry diagnostics, and preserved permissionPolicy on start/resume/reconnect', () async {
+      final diagnostics = _CapturingDiagnostics();
+      late _ScriptedAcpServer activeServer;
+      final promptIdempotencyKeys = <String>[];
+
+      final connector = _FakeConnector(
+        serverFactory: (bridgeId, providerId) =>
+            activeServer = _ScriptedAcpServer(
+              onRequest: (server, id, method, params) {
+                switch (method) {
+                  case 'initialize':
+                    return {
+                      'protocolVersion': 2,
+                      'info': {'name': 'v2-agent', 'version': '2.0.0'},
+                      'capabilities': {
+                        'session': {'load': {}, 'resume': {}},
+                      },
+                    };
+                  case 'session/new':
+                    return {'sessionId': 'sess-uuid'};
+                  case 'session/load':
+                  case 'session/resume':
+                    return {'sessionId': 'sess-uuid'};
+                  case 'session/prompt':
+                    final key = params['idempotencyKey'] as String?;
+                    if (key != null) promptIdempotencyKeys.add(key);
+                    scheduleMicrotask(() {
+                      server.emitNotification('session/update', {
+                        'sessionId': 'sess-uuid',
+                        'update': {
+                          'sessionUpdate': 'state_update',
+                          'state': 'idle',
+                          'stopReason': 'end_turn',
+                        },
+                      });
+                    });
+                    return {
+                      'messageId': 'srv-msg-${promptIdempotencyKeys.length}',
+                    };
+                  default:
+                    return <String, Object?>{};
+                }
+              },
+            ),
+      );
+
+      final managerA = AcpSessionManager(
+        connector: connector,
+        recentSessions: _InMemoryRecentSessions(),
+        isProUnlocked: () => true,
+        diagnostics: diagnostics,
+      );
+      final started = await managerA.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/workspace',
+        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+      );
+      final keyA = (started as AcpSessionLaunchStarted).key;
+      expect(
+        managerA.state.byKeyValue(keyA.value)!.permissionPolicy,
+        AcpPermissionPolicy.autoAcceptEdits,
+      );
+
+      // Sanitized _session/retrying category in diagnostics (never raw string).
+      activeServer.emitNotification('_session/retrying', {
+        'sessionId': 'sess-uuid',
+        'category': 'https://secret:token@internal.host/retry',
+        'detail': 'PRIVATE_DETAIL',
+      });
+      await _settle();
+      final retryLogs = diagnostics.entries
+          .where((e) => e.event == 'agent_retrying')
+          .toList();
+      expect(retryLogs, hasLength(1));
+      expect(retryLogs.single.fields['category'], 'unknown');
+      expect(
+        diagnostics.entries.any(
+          (e) => e.fields.values.any((v) => '$v'.contains('secret')),
+        ),
+        isFalse,
+      );
+
+      await managerA.prompt(keyA, const [AcpTextContent('First prompt')]);
+
+      // A fresh client manager reopening the session must allocate a distinct
+      // UUID v4 idempotency key (never process-local monkeyssh-user-0).
+      final managerB = AcpSessionManager(
+        connector: connector,
+        recentSessions: _InMemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      final resumed = await managerB.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        acpSessionId: 'sess-uuid',
+        cwd: '/workspace',
+        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+      );
+      final keyB = (resumed as AcpSessionLaunchStarted).key;
+      expect(
+        managerB.state.byKeyValue(keyB.value)!.permissionPolicy,
+        AcpPermissionPolicy.autoAcceptEdits,
+      );
+      await managerB.prompt(keyB, const [AcpTextContent('Second prompt')]);
+
+      // Reconnect also preserves explicit autoAcceptEdits policy.
+      final reconnected = await managerB.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        bridgeId: 'bridge-99',
+        acpSessionId: 'sess-uuid',
+        cwd: '/workspace',
+        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+      );
+      final keyC = (reconnected as AcpSessionLaunchStarted).key;
+      expect(
+        managerB.state.byKeyValue(keyC.value)!.permissionPolicy,
+        AcpPermissionPolicy.autoAcceptEdits,
+      );
+
+      final uuidV4Pattern = RegExp(
+        r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+      );
+      expect(promptIdempotencyKeys, hasLength(2));
+      expect(promptIdempotencyKeys[0], matches(uuidV4Pattern));
+      expect(promptIdempotencyKeys[1], matches(uuidV4Pattern));
+      expect(promptIdempotencyKeys[0], isNot(promptIdempotencyKeys[1]));
+      expect(promptIdempotencyKeys[0], isNot(startsWith('monkeyssh-user-')));
+
+      await managerA.dispose();
+      await managerB.dispose();
+    });
+
+    test('Review fixes — v2 unrelated idle guard, early error without uncaught zone error, messageId correlation, and scoped unprompted cancel', () async {
+      final uncaughtErrors = <Object>[];
+      await runZonedGuarded(() async {
+        late _ScriptedAcpServer serverRef;
+        Object? pendingPromptId;
+        var promptCallCount = 0;
+
+        final connector = _FakeConnector(
+          serverFactory: (bridgeId, providerId) =>
+              serverRef = _ScriptedAcpServer(
+                onRequest: (server, id, method, params) {
+                  switch (method) {
+                    case 'initialize':
+                      return {
+                        'protocolVersion': 2,
+                        'info': {'name': 'v2-agent', 'version': '2.0.0'},
+                        'capabilities': {'session': {}},
+                      };
+                    case 'session/new':
+                      return {'sessionId': 'v2-edge'};
+                    case 'session/prompt':
+                      promptCallCount++;
+                      pendingPromptId = id;
+                      return _deferResponse;
+                    default:
+                      return <String, Object?>{};
+                  }
+                },
+              ),
+        );
+
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _InMemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        // 1. Unrelated idle from prior foreground work does NOT prematurely
+        // complete a newly dispatched prompt awaiting insertion!
+        serverRef.emitNotification('session/update', {
+          'sessionId': 'v2-edge',
+          'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+        });
+        await _settle();
+
+        var prompt1Done = false;
+        final prompt1Future = manager
+            .prompt(key, const [AcpTextContent('Queued while running')])
+            .whenComplete(() => prompt1Done = true);
+        await _settle();
+        expect(promptCallCount, 1);
+
+        // Prior foreground work ends before our prompt is acknowledged.
+        serverRef.emitNotification('session/update', {
+          'sessionId': 'v2-edge',
+          'update': {
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'stopReason': 'end_turn',
+          },
+        });
+        await _settle();
+
+        // Provider now acknowledges insertion with messageId 'srv-1'.
+        serverRef.respondResult(pendingPromptId!, {'messageId': 'srv-1'});
+        await _settle();
+        // Must STILL be running (not settled by the prior foreground idle!).
+        expect(prompt1Done, isFalse);
+
+        // Echo + replacement user_message for 'srv-1' must update in place
+        // without creating a duplicate row.
+        serverRef
+          ..emitNotification('session/update', {
+            'sessionId': 'v2-edge',
+            'update': {
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'Queued while running'},
+              ],
+            },
+          })
+          ..emitNotification('session/update', {
+            'sessionId': 'v2-edge',
+            'update': {
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'Queued while running (normalized)'},
+              ],
+            },
+          })
+          ..emitNotification('session/update', {
+            'sessionId': 'v2-edge',
+            'update': {
+              'sessionUpdate': 'state_update',
+              'state': 'idle',
+              'stopReason': 'end_turn',
+            },
+          });
+        final result1 = await prompt1Future;
+        expect(result1.stopReason, AcpStopReason.endTurn);
+        final userRowsAfter1 = manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((e) => e.role == AcpMessageRole.user)
+            .toList();
+        expect(userRowsAfter1, hasLength(1));
+        expect(
+          (userRowsAfter1.single.content.single as AcpTextContent).text,
+          'Queued while running (normalized)',
+        );
+
+        // 2. Echo arriving BEFORE ack + later replacement still reconciles
+        // into a single user row without duplication.
+        final prompt2Future = manager.prompt(key, const [
+          AcpTextContent('Echo before ack'),
+        ]);
+        await _settle();
+        expect(promptCallCount, 2);
+        serverRef.emitNotification('session/update', {
+          'sessionId': 'v2-edge',
+          'update': {
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-2',
+            'content': [
+              {'type': 'text', 'text': 'Echo before ack'},
+            ],
+          },
+        });
+        await _settle();
+        serverRef
+          ..respondResult(pendingPromptId!, {'messageId': 'srv-2'})
+          ..emitNotification('session/update', {
+            'sessionId': 'v2-edge',
+            'update': {
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'Echo before ack (edited)'},
+              ],
+            },
+          })
+          ..emitNotification('session/update', {
+            'sessionId': 'v2-edge',
+            'update': {
+              'sessionUpdate': 'state_update',
+              'state': 'idle',
+              'stopReason': 'end_turn',
+            },
+          });
+        await prompt2Future;
+        final userRowsAfter2 = manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((e) => e.role == AcpMessageRole.user)
+            .toList();
+        expect(userRowsAfter2, hasLength(2));
+        expect(
+          (userRowsAfter2.last.content.single as AcpTextContent).text,
+          'Echo before ack (edited)',
+        );
+
+        // 3. Early turn error (idle with stopReason: error before ack) NEVER
+        // triggers an uncaught Future error and surfaces cleanly to caller!
+        final prompt3Future = manager.prompt(key, const [
+          AcpTextContent('Early error turn'),
+        ]);
+        await _settle();
+        expect(promptCallCount, 3);
+        serverRef.emitNotification('session/update', {
+          'sessionId': 'v2-edge',
+          'update': {
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'stopReason': 'error',
+            'error': {'code': -32000, 'message': 'Model overloaded'},
+          },
+        });
+        await _settle();
+        serverRef.respondResult(pendingPromptId!, {'messageId': 'srv-3'});
+        await expectLater(
+          prompt3Future,
+          throwsA(
+            isA<AcpRemoteException>().having((e) => e.code, 'code', -32000),
+          ),
+        );
+
+        // 4. Scoped unprompted cancel does NOT blindly cancel unrelated
+        // pending capability requests!
+        serverRef
+          ..emitNotification('session/update', {
+            'sessionId': 'v2-edge',
+            'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+          })
+          ..emitRequest('bg-perm-1', 'session/request_permission', {
+            'sessionId': 'v2-edge',
+            'title': 'Independent background approval',
+            'subject': {
+              'type': 'command',
+              'command': 'make build',
+              'cwd': '/workspace',
+            },
+            'options': [
+              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
+            ],
+          });
+        await _settle();
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          hasLength(1),
+        );
+
+        await manager.cancelPrompt(key);
+        await _settle();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.agentTurn,
+          isFalse,
+        );
+        // The independent pending permission must still be awaiting user
+        // decision (not cancelled by cancelPrompt!).
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          hasLength(1),
+        );
+        expect(
+          serverRef.responsesReceived.any((r) => r['id'] == 'bg-perm-1'),
+          isFalse,
+        );
+
+        await manager.dispose();
+      }, (error, _) => uncaughtErrors.add(error));
+      expect(uncaughtErrors, isEmpty);
+    });
+
+    test('Review fixes — v1 session/load replay-idle keeps late replay historical and holds prompts until load RPC settles', () async {
+      late _ScriptedAcpServer serverRef;
+      Object? hungLoadId;
+      var promptRequests = 0;
+
+      final connector = _FakeConnector(
+        serverFactory: (bridgeId, providerId) => serverRef = _ScriptedAcpServer(
+          onRequest: (server, id, method, params) {
+            switch (method) {
+              case 'initialize':
+                return {
+                  'protocolVersion': 1,
+                  'agentCapabilities': {'loadSession': true},
+                };
+              case 'session/load':
+                hungLoadId = id;
+                scheduleMicrotask(() {
+                  server.emitNotification('session/update', {
+                    'sessionId': 'stored-m4',
+                    'update': {
+                      'sessionUpdate': 'agent_message_chunk',
+                      'content': {'type': 'text', 'text': 'First replay chunk'},
+                    },
+                  });
+                });
+                return _deferResponse;
+              case 'session/prompt':
+                promptRequests++;
+                return {'stopReason': 'end_turn'};
+              default:
+                return <String, Object?>{};
+            }
+          },
+        ),
+      );
+
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _InMemoryRecentSessions(),
+        isProUnlocked: () => true,
+        sessionLoadReplayIdleGap: const Duration(milliseconds: 40),
+      );
+
+      final res = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        acpSessionId: 'stored-m4',
+        cwd: '/workspace',
+      );
+      final key = (res as AcpSessionLaunchStarted).key;
+      expect(
+        manager.state.byKeyValue(key.value)!.status,
+        AcpConnectionStatus.ready,
+      );
+
+      // Late history replay arrives while session/load RPC is STILL in flight:
+      // it must stay historical (no phantom agentTurn, no liveTools, no startedAt).
+      serverRef
+        ..emitNotification('session/update', {
+          'sessionId': 'stored-m4',
+          'update': {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': ' — late replay'},
+          },
+        })
+        ..emitNotification('session/update', {
+          'sessionId': 'stored-m4',
+          'update': {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'hist-tool-1',
+            'title': 'Historical tool',
+            'status': 'in_progress',
+          },
+        });
+      await _settle();
+
+      final midLoad = manager.state.byKeyValue(key.value)!;
+      expect(midLoad.backgroundWork.agentTurn, isFalse);
+      expect(midLoad.liveTools, isEmpty);
+      expect(
+        midLoad.timeline.entries.whereType<AcpMessageEntry>().every(
+          (e) => e.startedAt == null,
+        ),
+        isTrue,
+      );
+
+      // Sending a prompt while session/load is still active must hold dispatch
+      // instead of racing session/prompt against session/load.
+      final promptFuture = manager.prompt(key, const [
+        AcpTextContent('After load'),
+      ]);
+      await _settle();
+      expect(promptRequests, 0);
+
+      // Once session/load RPC finally resolves, the held prompt dispatches!
+      serverRef.respondResult(hungLoadId!, const <String, Object?>{});
+      final promptResult = await promptFuture;
+      expect(promptRequests, 1);
+      expect(promptResult.stopReason, AcpStopReason.endTurn);
 
       await manager.dispose();
     });

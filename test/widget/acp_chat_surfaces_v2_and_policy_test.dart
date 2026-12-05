@@ -2,20 +2,26 @@
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/acp_elicitation_draft.dart';
@@ -24,6 +30,7 @@ import 'package:monkeyssh/presentation/screens/acp_quick_selectors.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_form_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
@@ -36,7 +43,63 @@ class _MockSshService extends Mock implements SshService {}
 class _MockLaunchPreferences extends Mock
     implements HostCliLaunchPreferencesService {}
 
-Widget _wrapChat(FakeAcpSessionManager manager) {
+class _HandoffEnabledNotifier extends BooleanSettingsNotifier {
+  _HandoffEnabledNotifier() : super('acp_agent_handoff', defaultValue: true);
+
+  @override
+  bool build() => true;
+}
+
+class _FixedHandoffAgents implements AcpHandoffAgents {
+  const _FixedHandoffAgents(this.agents);
+  final List<AcpHandoffAgent> agents;
+
+  @override
+  Future<List<AcpHandoffAgent>> list(
+    int hostId, {
+    required bool startInYoloMode,
+  }) async => agents;
+}
+
+class _HandoffPolicyManager extends FakeAcpSessionManager {
+  _HandoffPolicyManager({super.sessions});
+
+  final List<AcpPermissionPolicy> resumePermissionPolicies =
+      <AcpPermissionPolicy>[];
+  AcpSessionLaunchResult? nextResumeResult;
+
+  @override
+  Future<AcpSessionLaunchResult> resumeProviderSession({
+    required int hostId,
+    required String providerId,
+    required String acpSessionId,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    resumePermissionPolicies.add(
+      permissionPolicy ??
+          (autoApprovePermissions
+              ? AcpPermissionPolicy.yolo
+              : AcpPermissionPolicy.ask),
+    );
+    return nextResumeResult!;
+  }
+}
+
+Widget _wrapChat(
+  FakeAcpSessionManager manager, {
+  List<Override> extraOverrides = const <Override>[],
+  bool embedded = false,
+  ValueChanged<AcpSessionKey>? onSessionChanged,
+}) {
   final ssh = _MockSshService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   final launchPreferences = _MockLaunchPreferences();
@@ -51,6 +114,7 @@ Widget _wrapChat(FakeAcpSessionManager manager) {
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),
+      ...extraOverrides,
     ],
     child: MaterialApp(
       theme: FluttyTheme.dark,
@@ -59,6 +123,8 @@ Widget _wrapChat(FakeAcpSessionManager manager) {
         providerId: key.providerId,
         bridgeId: key.bridgeId,
         acpSessionId: key.acpSessionId,
+        embedded: embedded,
+        onSessionChanged: onSessionChanged,
         connectOnMount: false,
         attachmentActionsBuilder: (_, _) =>
             const AcpComposerAttachmentActions(),
@@ -96,141 +162,257 @@ void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
-  group(
-    'Item 1: 3-way permission policy UI & Mistral Vibe thinking effort',
-    () {
-      test('buildAcpQuickSelectors exposes 3-way AcpPermissionPolicy choices and routes callback', () async {
-        final chosenPolicies = <AcpPermissionPolicy>[];
-        final selectors = buildAcpQuickSelectors(
-          fakeAcpSession().copyWith(
-            permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-          ),
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          piEnabledModelPatterns: null,
-          setConfigOption: (_, _) async {},
-          setModel: (_) async {},
-          setMode: (_) async {},
-          setPermissionPolicy: (policy) async => chosenPolicies.add(policy),
-        );
+  group('Item 1: 3-way permission policy UI & Mistral Vibe thinking effort', () {
+    test('buildAcpQuickSelectors exposes 3-way AcpPermissionPolicy choices and routes callback', () async {
+      final chosenPolicies = <AcpPermissionPolicy>[];
+      final selectors = buildAcpQuickSelectors(
+        fakeAcpSession().copyWith(
+          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        ),
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        piEnabledModelPatterns: null,
+        setConfigOption: (_, _) async {},
+        setModel: (_) async {},
+        setMode: (_) async {},
+        setPermissionPolicy: (policy) async => chosenPolicies.add(policy),
+      );
 
-        expect(selectors.map((s) => s.label), ['Permission']);
-        final permission = selectors.single;
-        expect(
-          permission.currentValue,
-          AcpPermissionPolicy.autoAcceptEdits.name,
-        );
-        expect(permission.choices.map((c) => (c.value, c.label)), [
-          ('ask', 'Ask'),
-          ('autoAcceptEdits', 'Auto-accept edits'),
-          ('yolo', 'YOLO'),
-        ]);
+      expect(selectors.map((s) => s.label), ['Permission']);
+      final permission = selectors.single;
+      expect(permission.currentValue, AcpPermissionPolicy.autoAcceptEdits.name);
+      expect(permission.choices.map((c) => (c.value, c.label)), [
+        ('ask', 'Ask'),
+        ('autoAcceptEdits', 'Auto-accept edits'),
+        ('yolo', 'YOLO'),
+      ]);
 
-        await permission.onSelected('ask');
-        await permission.onSelected('autoAcceptEdits');
-        await permission.onSelected('yolo');
-        expect(chosenPolicies, [
-          AcpPermissionPolicy.ask,
+      await permission.onSelected('ask');
+      await permission.onSelected('autoAcceptEdits');
+      await permission.onSelected('yolo');
+      expect(chosenPolicies, [
+        AcpPermissionPolicy.ask,
+        AcpPermissionPolicy.autoAcceptEdits,
+        AcpPermissionPolicy.yolo,
+      ]);
+    });
+
+    test('buildAcpQuickSelectors recognizes Mistral Vibe category thinking as Effort', () async {
+      final configSets = <(String, Object)>[];
+      final selectors = buildAcpQuickSelectors(
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'vibe_depth',
+              name: 'Depth',
+              category: 'thinking',
+              currentValue: 'balanced',
+              options: [
+                AcpConfigValue(value: 'fast', name: 'Fast'),
+                AcpConfigValue(value: 'balanced', name: 'Balanced'),
+                AcpConfigValue(value: 'deep', name: 'Deep'),
+              ],
+            ),
+            AcpSelectConfigOption(
+              id: 'thought_lvl',
+              name: 'Secondary',
+              category: 'thought_level',
+              currentValue: 'low',
+              options: [
+                AcpConfigValue(value: 'low', name: 'Low'),
+                AcpConfigValue(value: 'high', name: 'High'),
+              ],
+            ),
+          ],
+        ),
+        providerId: 'custom:mistral-vibe',
+        piEnabledModelPatterns: null,
+        setConfigOption: (id, value) async => configSets.add((id, value)),
+        setModel: (_) async {},
+        setMode: (_) async {},
+        setPermissionPolicy: (_) async {},
+      );
+
+      expect(selectors.first.label, 'Effort');
+      expect(selectors.first.currentValue, 'balanced');
+      expect(selectors.first.choices.map((c) => c.label), [
+        'Fast',
+        'Balanced',
+        'Deep',
+      ]);
+      await selectors.first.onSelected('deep');
+      expect(configSets, [('vibe_depth', 'deep')]);
+    });
+
+    testWidgets(
+      'AgentChatScreen switches between Ask, Auto-accept edits, and YOLO via setPermissionPolicy',
+      (tester) async {
+        final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
+        addTearDown(manager.dispose);
+        await tester.pumpWidget(_wrapChat(manager));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Ask'), findsOneWidget);
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Change permission'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Auto-accept edits'), findsOneWidget);
+        expect(find.text('YOLO'), findsOneWidget);
+
+        await tester.tap(find.text('Auto-accept edits').last);
+        await tester.pumpAndSettle();
+        expect(manager.permissionPolicySets, [
           AcpPermissionPolicy.autoAcceptEdits,
-          AcpPermissionPolicy.yolo,
         ]);
-      });
 
-      test('buildAcpQuickSelectors recognizes Mistral Vibe category thinking as Effort', () async {
-        final configSets = <(String, Object)>[];
-        final selectors = buildAcpQuickSelectors(
-          fakeAcpSession(
-            configOptions: const [
-              AcpSelectConfigOption(
-                id: 'vibe_depth',
-                name: 'Depth',
-                category: 'thinking',
-                currentValue: 'balanced',
-                options: [
-                  AcpConfigValue(value: 'fast', name: 'Fast'),
-                  AcpConfigValue(value: 'balanced', name: 'Balanced'),
-                  AcpConfigValue(value: 'deep', name: 'Deep'),
-                ],
-              ),
-              AcpSelectConfigOption(
-                id: 'thought_lvl',
-                name: 'Secondary',
-                category: 'thought_level',
-                currentValue: 'low',
-                options: [
-                  AcpConfigValue(value: 'low', name: 'Low'),
-                  AcpConfigValue(value: 'high', name: 'High'),
-                ],
+        // Emit updated session state in autoAcceptEdits mode.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              fakeAcpSession().copyWith(
+                permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
               ),
             ],
           ),
-          providerId: 'custom:mistral-vibe',
-          piEnabledModelPatterns: null,
-          setConfigOption: (id, value) async => configSets.add((id, value)),
-          setModel: (_) async {},
-          setMode: (_) async {},
-          setPermissionPolicy: (_) async {},
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Auto-accept edits'), findsOneWidget);
+
+        // Switch to YOLO and verify setPermissionPolicy records yolo.
+        await tester.tap(findTooltip('Change permission'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('YOLO').last);
+        await tester.pumpAndSettle();
+        expect(manager.permissionPolicySets, [
+          AcpPermissionPolicy.autoAcceptEdits,
+          AcpPermissionPolicy.yolo,
+        ]);
+      },
+    );
+
+    testWidgets(
+      'AgentChatScreen preserves autoAcceptEdits when handing off to another agent (empty and non-empty)',
+      (tester) async {
+        const handoffAgents = <AcpHandoffAgent>[
+          AcpHandoffAgent(
+            id: 'copilot',
+            label: 'Copilot CLI',
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            command: 'copilot --acp',
+          ),
+          AcpHandoffAgent(
+            id: 'codex',
+            label: 'Codex',
+            providerId: AcpBuiltinProviderIds.codex,
+            command: 'codex-acp',
+          ),
+        ];
+        const modelOptions = <AcpSelectConfigOption>[
+          AcpSelectConfigOption(
+            id: 'model',
+            name: 'Model',
+            currentValue: 'sonnet',
+            category: 'model',
+            options: [
+              AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+              AcpConfigValue(value: 'opus', name: 'Opus'),
+            ],
+          ),
+        ];
+        final takenKey = fakeAcpKey(
+          providerId: kAcpAnyAgentProviderId,
+          bridgeId: 'bridge-2',
+          acpSessionId: 'copilot~session-1',
         );
 
-        expect(selectors.first.label, 'Effort');
-        expect(selectors.first.currentValue, 'balanced');
-        expect(selectors.first.choices.map((c) => c.label), [
-          'Fast',
-          'Balanced',
-          'Deep',
-        ]);
-        await selectors.first.onSelected('deep');
-        expect(configSets, [('vibe_depth', 'deep')]);
-      });
+        // 1. Empty conversation -> calls startNewSession with autoAcceptEdits.
+        final emptyManager = _HandoffPolicyManager(
+          sessions: [
+            fakeAcpSession(
+              capabilities: const AcpAgentCapabilities(loadSession: true),
+              configOptions: modelOptions,
+            ).copyWith(permissionPolicy: AcpPermissionPolicy.autoAcceptEdits),
+          ],
+        )..startNewSessionResult = AcpSessionLaunchStarted(takenKey);
+        addTearDown(emptyManager.dispose);
 
-      testWidgets(
-        'AgentChatScreen switches between Ask, Auto-accept edits, and YOLO via setPermissionPolicy',
-        (tester) async {
-          final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
-          addTearDown(manager.dispose);
-          await tester.pumpWidget(_wrapChat(manager));
-          await tester.pumpAndSettle();
-
-          expect(find.text('Ask'), findsOneWidget);
-          await tester.tap(find.byType(TextField));
-          await tester.pumpAndSettle();
-          await tester.tap(findTooltip('Change permission'));
-          await tester.pumpAndSettle();
-
-          expect(find.text('Auto-accept edits'), findsOneWidget);
-          expect(find.text('YOLO'), findsOneWidget);
-
-          await tester.tap(find.text('Auto-accept edits').last);
-          await tester.pumpAndSettle();
-          expect(manager.permissionPolicySets, [
-            AcpPermissionPolicy.autoAcceptEdits,
-          ]);
-
-          // Emit updated session state in autoAcceptEdits mode.
-          manager.emit(
-            AcpSessionManagerState(
-              sessions: [
-                fakeAcpSession().copyWith(
-                  permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        await tester.pumpWidget(
+          _wrapChat(
+            emptyManager,
+            embedded: true,
+            onSessionChanged: (_) {},
+            extraOverrides: [
+              acpAgentHandoffNotifierProvider.overrideWith(
+                _HandoffEnabledNotifier.new,
+              ),
+              acpHandoffServiceProvider.overrideWithValue(
+                AcpHandoffService(
+                  manager: emptyManager,
+                  agents: const _FixedHandoffAgents(handoffAgents),
+                  isEnabled: () => true,
                 ),
-              ],
-            ),
-          );
-          await tester.pumpAndSettle();
-          expect(find.text('Auto-accept edits'), findsOneWidget);
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Change model'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Codex'));
+        await tester.pumpAndSettle();
 
-          // Switch to YOLO and verify setPermissionPolicy records yolo.
-          await tester.tap(findTooltip('Change permission'));
-          await tester.pumpAndSettle();
-          await tester.tap(find.text('YOLO').last);
-          await tester.pumpAndSettle();
-          expect(manager.permissionPolicySets, [
-            AcpPermissionPolicy.autoAcceptEdits,
-            AcpPermissionPolicy.yolo,
-          ]);
-        },
-      );
-    },
-  );
+        expect(emptyManager.startPermissionPolicies, [
+          AcpPermissionPolicy.autoAcceptEdits,
+        ]);
+
+        // 2. Non-empty conversation -> calls resumeProviderSession with autoAcceptEdits.
+        final activeManager = _HandoffPolicyManager(
+          sessions: [
+            fakeAcpSession(
+              capabilities: const AcpAgentCapabilities(loadSession: true),
+              timeline: fakeAcpTimeline('Existing message'),
+              configOptions: modelOptions,
+            ).copyWith(permissionPolicy: AcpPermissionPolicy.autoAcceptEdits),
+          ],
+        )..nextResumeResult = AcpSessionLaunchStarted(takenKey);
+        addTearDown(activeManager.dispose);
+
+        await tester.pumpWidget(
+          _wrapChat(
+            activeManager,
+            embedded: true,
+            onSessionChanged: (_) {},
+            extraOverrides: [
+              acpAgentHandoffNotifierProvider.overrideWith(
+                _HandoffEnabledNotifier.new,
+              ),
+              acpHandoffServiceProvider.overrideWithValue(
+                AcpHandoffService(
+                  manager: activeManager,
+                  agents: const _FixedHandoffAgents(handoffAgents),
+                  isEnabled: () => true,
+                ),
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Change model'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Codex'));
+        await tester.pumpAndSettle();
+
+        expect(activeManager.resumePermissionPolicies, [
+          AcpPermissionPolicy.autoAcceptEdits,
+        ]);
+      },
+    );
+  });
 
   group('Item 3a: Antigravity permission surface enhancements', () {
     testWidgets(

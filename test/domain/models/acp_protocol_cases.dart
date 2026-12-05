@@ -928,5 +928,60 @@ void registerAcpProtocolTests() {
         },
       });
     });
+
+    test(
+      'parses v2 synchronous prompt response with stopReason as non-async',
+      () {
+        final syncV2 = AcpPromptResult.fromJson({
+          'stopReason': 'end_turn',
+          'messageId': 'msg-1',
+        }, isV2: true);
+        expect(syncV2.isAsyncAck, isFalse);
+        expect(syncV2.stopReason, AcpStopReason.endTurn);
+        expect(syncV2.messageId, 'msg-1');
+
+        final asyncV2 = AcpPromptResult.fromJson({
+          'messageId': 'msg-2',
+        }, isV2: true);
+        expect(asyncV2.isAsyncAck, isTrue);
+        expect(asyncV2.stopReason, AcpStopReason.pending);
+        expect(asyncV2.messageId, 'msg-2');
+
+        final emptyAsyncV2 = AcpPromptResult.fromJson(
+          const <String, Object?>{},
+          isV2: true,
+        );
+        expect(emptyAsyncV2.isAsyncAck, isTrue);
+        expect(emptyAsyncV2.stopReason, AcpStopReason.pending);
+      },
+    );
+
+    test('env_var validatedLink requires https without userInfo or whitespace/control chars', () {
+      Uri? validate(String? link) => AcpAuthMethod(
+        id: 'api-key',
+        name: 'API Key',
+        type: AcpAuthMethod.envVarType,
+        link: link,
+      ).validatedLink;
+
+      expect(
+        validate('https://platform.openai.com/api-keys'),
+        Uri.parse('https://platform.openai.com/api-keys'),
+      );
+      expect(
+        validate('  HTTPS://example.com/keys?ref=1  '),
+        Uri.parse('HTTPS://example.com/keys?ref=1'),
+      );
+      expect(validate('http://platform.openai.com/api-keys'), isNull);
+      expect(validate('https://user:pass@example.com/keys'), isNull);
+      expect(validate('https://user@example.com/keys'), isNull);
+      expect(validate('https://example.com/has space'), isNull);
+      expect(validate('https://example.com/has\nnewline'), isNull);
+      expect(validate('https://example.com/has\u0000nul'), isNull);
+      expect(validate('https:///no-host'), isNull);
+      expect(validate('javascript:alert(1)'), isNull);
+      expect(validate(''), isNull);
+      expect(validate(null), isNull);
+    });
   });
 }

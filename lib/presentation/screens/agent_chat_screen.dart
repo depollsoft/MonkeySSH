@@ -1213,6 +1213,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .read(hostCliLaunchPreferencesServiceProvider)
         .getPreferencesForHost(_key.hostId);
     if (!mounted) return null;
+    final existingPolicy = manager.state
+        .byKeyValue(_key.value)
+        ?.permissionPolicy;
     return runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
@@ -1232,6 +1235,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             onProviderCommand: () => _providerSignInRequested = true,
           ),
           autoApprovePermissions: launchPreferences.startInYoloMode,
+          permissionPolicy: existingPolicy,
           replace: replace,
           takeOver: takeOver,
         );
@@ -4316,6 +4320,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             providerId: kAcpAnyAgentProviderId,
             cwd: session.cwd,
             autoApprovePermissions: session.autoApprovePermissions,
+            permissionPolicy: session.permissionPolicy,
             replace: replace,
           )
         : manager.resumeProviderSession(
@@ -4327,6 +4332,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             ),
             cwd: session.cwd,
             autoApprovePermissions: session.autoApprovePermissions,
+            permissionPolicy: session.permissionPolicy,
             replace: replace,
           );
     AcpSessionLaunchResult? result;

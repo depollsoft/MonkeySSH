@@ -16,6 +16,17 @@ const int kAcpMaxChangedPaths = 256;
 /// Maximum distinct tool calls tracked per session in [AcpToolCallPathTracker].
 const int kAcpMaxTrackedToolCalls = 512;
 
+/// Maximum evicted tool-call IDs remembered per session before falling back to
+/// session-wide unknown status for untracked IDs.
+const int kAcpMaxEvictedToolCallIds = 1024;
+
+/// Maximum distinct sessions tracked concurrently in [AcpToolCallPathTracker].
+const int kAcpMaxTrackedSessions = 64;
+
+/// Maximum evicted session IDs remembered before oldest evicted session IDs
+/// expire.
+const int kAcpMaxEvictedSessions = 256;
+
 /// Prefix identifying Antigravity `interaction_*` user-input permission
 /// requests, which must never be auto-approved.
 const String kAcpInteractionToolCallPrefix = 'interaction_';
@@ -219,32 +230,7 @@ abstract final class AcpPermissionPolicyEvaluator {
     final content = toolCall.content;
     if (content != null) {
       for (final item in content) {
-        switch (item) {
-          case AcpToolContentBlock() || AcpToolTerminal():
-            break;
-          case AcpToolDiff():
-            if (item.changes.isEmpty) {
-              // v1 diff (or v2 patch-only diff without structured changes):
-              // require a checkable path.
-              if (!addPath(item.path)) return null;
-            } else {
-              // v2 diff with structured changes[].
-              if (item.path.isNotEmpty && !addPath(item.path)) return null;
-              for (final change in item.changes) {
-                if (change.operation == 'move') {
-                  if (!addPath(change.oldPath) || !addPath(change.path)) {
-                    return null;
-                  }
-                } else if (_v2SinglePathOperations.contains(change.operation)) {
-                  if (!addPath(change.path)) return null;
-                } else {
-                  return null;
-                }
-              }
-            }
-          case AcpToolSessionReference() || AcpUnknownToolContent():
-            return null;
-        }
+        if (!_extractToolContentItemPaths(item, addPath)) return null;
       }
     }
 
@@ -262,17 +248,85 @@ abstract final class AcpPermissionPolicyEvaluator {
     return List<String>.unmodifiable(result);
   }
 
-  /// Selects the safest auto-approve option: `allow_once` first, falling back
-  /// to `allow_always` only when `allow_once` is absent.
+  /// Extracts candidate mutated paths from one incremental
+  /// `tool_call_content_chunk` [item], merged with any prior [trackedPaths].
+  ///
+  /// Returns `null` when [trackedUnknown] is true, [item] cannot be classified,
+  /// any diff path is uncheckable, or distinct paths exceed
+  /// [kAcpMaxChangedPaths].
+  static List<String>? extractChangedPathsFromContentItem(
+    AcpToolContent item, {
+    List<String>? trackedPaths,
+    bool trackedUnknown = false,
+    bool isPosix = true,
+  }) {
+    if (trackedUnknown) return null;
+
+    final result = <String>[];
+    final seen = <String>{};
+
+    bool addPath(Object? raw) {
+      final checked = checkablePath(raw, isPosix: isPosix);
+      if (checked == null) return false;
+      if (seen.add(checked)) {
+        if (result.length >= kAcpMaxChangedPaths) return false;
+        result.add(checked);
+      }
+      return true;
+    }
+
+    if (trackedPaths != null) {
+      for (final existing in trackedPaths) {
+        if (!addPath(existing)) return null;
+      }
+    }
+
+    if (!_extractToolContentItemPaths(item, addPath)) return null;
+    return List<String>.unmodifiable(result);
+  }
+
+  static bool _extractToolContentItemPaths(
+    AcpToolContent item,
+    bool Function(Object? raw) addPath,
+  ) {
+    switch (item) {
+      case AcpToolContentBlock() || AcpToolTerminal():
+        return true;
+      case AcpToolDiff():
+        if (item.changes.isEmpty) {
+          // v1 diff (or v2 patch-only diff without structured changes):
+          // require a checkable path.
+          return addPath(item.path);
+        }
+        // v2 diff with structured changes[].
+        if (item.path.isNotEmpty && !addPath(item.path)) return false;
+        for (final change in item.changes) {
+          if (change.operation == 'move') {
+            if (!addPath(change.oldPath) || !addPath(change.path)) {
+              return false;
+            }
+          } else if (_v2SinglePathOperations.contains(change.operation)) {
+            if (!addPath(change.path)) return false;
+          } else {
+            return false;
+          }
+        }
+        return true;
+      case AcpToolSessionReference() || AcpUnknownToolContent():
+        return false;
+    }
+  }
+
+  /// Selects an auto-approve option (`allow_once` ONLY).
+  ///
+  /// Never falls back to `allow_always`, because persistent provider-side
+  /// grants can outlive the user's policy or authorize later out-of-workspace
+  /// mutations without prompting.
   static AcpPermissionOption? selectAutoApproveOption(
     List<AcpPermissionOption> options,
-  ) =>
-      options
-          .where((option) => option.kind == AcpPermissionOptionKind.allowOnce)
-          .firstOrNull ??
-      options
-          .where((option) => option.kind == AcpPermissionOptionKind.allowAlways)
-          .firstOrNull;
+  ) => options
+      .where((option) => option.kind == AcpPermissionOptionKind.allowOnce)
+      .firstOrNull;
 
   /// Evaluates whether `fs/write_text_file` should auto-approve once its path
   /// has ALREADY been verified inside canonical allowed roots.
@@ -348,20 +402,112 @@ abstract final class AcpPermissionPolicyEvaluator {
   }
 }
 
+final class _TrackedToolCallRecord {
+  const _TrackedToolCallRecord(this.state, this.revision);
+
+  final AcpTrackedToolCallState state;
+  final int revision;
+}
+
+final class _TrackedSessionCalls {
+  _TrackedSessionCalls({
+    this.evictedOverflowed = false,
+    this.evictionRevision = 0,
+  });
+
+  final Map<String, _TrackedToolCallRecord> calls =
+      <String, _TrackedToolCallRecord>{};
+  final Set<String> evictedCallIds = <String>{};
+  bool evictedOverflowed;
+  int evictionRevision;
+}
+
 /// Bounded per-session accumulator of tool-call kinds and candidate paths
-/// observed on `tool_call` / `tool_call_update` notifications.
+/// observed on `tool_call`, `tool_call_update`, and `tool_call_content_chunk`
+/// notifications.
 ///
-/// If a session overflows [maxTrackedCalls], evicted calls are marked unknown
-/// (fail-closed) when later referenced by a permission request.
+/// Evicted tool-call IDs are retained in a per-session bounded LRU set so
+/// brand-new calls after [maxTrackedCalls] continue to work normally while
+/// previously evicted IDs remain fail-closed if they reappear. Only if the
+/// evicted-ID set itself overflows [maxEvictedToolCallIds] does the session
+/// fall back to fail-closed for untracked IDs. Total tracked sessions are
+/// similarly bounded by [maxTrackedSessions].
 final class AcpToolCallPathTracker {
   /// Creates a bounded tool-call path tracker.
-  AcpToolCallPathTracker({this.maxTrackedCalls = kAcpMaxTrackedToolCalls});
+  AcpToolCallPathTracker({
+    this.maxTrackedCalls = kAcpMaxTrackedToolCalls,
+    this.maxEvictedToolCallIds = kAcpMaxEvictedToolCallIds,
+    this.maxTrackedSessions = kAcpMaxTrackedSessions,
+    this.maxEvictedSessions = kAcpMaxEvictedSessions,
+  });
 
   /// Maximum tool calls retained per session before oldest entries evict.
   final int maxTrackedCalls;
 
-  final _sessions = <String, Map<String, AcpTrackedToolCallState>>{};
-  final _evictedSessions = <String>{};
+  /// Maximum evicted tool-call IDs remembered per session before falling back
+  /// to session-wide fail-closed for untracked IDs.
+  final int maxEvictedToolCallIds;
+
+  /// Maximum sessions retained concurrently before the least-recently-used
+  /// session evicts.
+  final int maxTrackedSessions;
+
+  /// Maximum evicted session IDs remembered as fail-closed.
+  final int maxEvictedSessions;
+
+  final Map<String, _TrackedSessionCalls> _sessions =
+      <String, _TrackedSessionCalls>{};
+  final Set<String> _evictedSessions = <String>{};
+  var _revision = 0;
+  var _sessionEvictionRevision = 0;
+
+  /// Number of sessions currently held in the active LRU table.
+  @visibleForTesting
+  int get trackedSessionCount => _sessions.length;
+
+  _TrackedSessionCalls _touchSession(String sessionId) {
+    final existing = _sessions.remove(sessionId);
+    if (existing != null) {
+      _sessions[sessionId] = existing;
+      return existing;
+    }
+    final wasEvictedSession = _evictedSessions.remove(sessionId);
+    final created = _TrackedSessionCalls(
+      evictedOverflowed: wasEvictedSession,
+      evictionRevision: wasEvictedSession ? _sessionEvictionRevision : 0,
+    );
+    _sessions[sessionId] = created;
+    while (_sessions.length > maxTrackedSessions) {
+      final oldestSessionId = _sessions.keys.first;
+      _sessions.remove(oldestSessionId);
+      _evictedSessions
+        ..remove(oldestSessionId)
+        ..add(oldestSessionId);
+      _sessionEvictionRevision = ++_revision;
+      while (_evictedSessions.length > maxEvictedSessions) {
+        _evictedSessions.remove(_evictedSessions.first);
+      }
+    }
+    return created;
+  }
+
+  void _evictOverflowCalls(_TrackedSessionCalls session) {
+    while (session.calls.length > maxTrackedCalls) {
+      final oldestCallId = session.calls.keys.first;
+      session.calls.remove(oldestCallId);
+      session.evictionRevision = ++_revision;
+      if (maxEvictedToolCallIds <= 0) {
+        session.evictedOverflowed = true;
+        continue;
+      }
+      session.evictedCallIds.remove(oldestCallId);
+      session.evictedCallIds.add(oldestCallId);
+      if (session.evictedCallIds.length > maxEvictedToolCallIds) {
+        session.evictedCallIds.remove(session.evictedCallIds.first);
+        session.evictedOverflowed = true;
+      }
+    }
+  }
 
   /// Records a `tool_call` or `tool_call_update` for [sessionId].
   void observe(
@@ -370,45 +516,103 @@ final class AcpToolCallPathTracker {
     bool isPosix = true,
   }) {
     if (sessionId.isEmpty || update.toolCallId.isEmpty) return;
-    final calls = _sessions.putIfAbsent(
-      sessionId,
-      () => <String, AcpTrackedToolCallState>{},
-    );
-    final previous = calls.remove(update.toolCallId);
-    // Once this session has evicted calls, any untracked call ID could be a
-    // reappearing evicted call whose prior paths/unknown state were dropped.
-    // Keep it conservatively fail-closed instead of letting a clean update
-    // restore trust.
-    final untrackedAfterOverflow =
-        previous == null && _evictedSessions.contains(sessionId);
+    final session = _touchSession(sessionId);
+    final previous = session.calls.remove(update.toolCallId)?.state;
+    final wasEvictedCall =
+        previous == null &&
+        (session.evictedCallIds.remove(update.toolCallId) ||
+            session.evictedOverflowed);
     final mergedPaths = AcpPermissionPolicyEvaluator.extractChangedPaths(
       update,
       trackedPaths: previous?.changedPaths,
-      trackedUnknown:
-          (previous?.pathsUnknown ?? false) || untrackedAfterOverflow,
+      trackedUnknown: (previous?.pathsUnknown ?? false) || wasEvictedCall,
       trackedKind: previous?.toolKind,
       isPosix: isPosix,
     );
-    calls[update.toolCallId] = AcpTrackedToolCallState(
-      toolKind: update.toolKind ?? previous?.toolKind,
-      changedPaths: mergedPaths ?? const <String>[],
-      pathsUnknown: mergedPaths == null,
+    session.calls[update.toolCallId] = _TrackedToolCallRecord(
+      AcpTrackedToolCallState(
+        toolKind: update.toolKind ?? previous?.toolKind,
+        changedPaths: mergedPaths ?? const <String>[],
+        pathsUnknown: mergedPaths == null,
+      ),
+      ++_revision,
     );
-    while (calls.length > maxTrackedCalls) {
-      calls.remove(calls.keys.first);
-      _evictedSessions.add(sessionId);
+    _evictOverflowCalls(session);
+  }
+
+  /// Records an incremental ACP v2 `tool_call_content_chunk` for [sessionId].
+  ///
+  /// Diff chunks contribute their mutated paths; unclassifiable or uncheckable
+  /// chunks mark the tool call fail-closed (`pathsUnknown: true`).
+  void observeContentChunk(
+    String sessionId,
+    AcpToolCallContentChunkUpdate update, {
+    bool isPosix = true,
+  }) {
+    if (sessionId.isEmpty || update.toolCallId.isEmpty) return;
+    final session = _touchSession(sessionId);
+    final previous = session.calls.remove(update.toolCallId)?.state;
+    final wasEvictedCall =
+        previous == null &&
+        (session.evictedCallIds.remove(update.toolCallId) ||
+            session.evictedOverflowed);
+    final mergedPaths =
+        AcpPermissionPolicyEvaluator.extractChangedPathsFromContentItem(
+          update.content,
+          trackedPaths: previous?.changedPaths,
+          trackedUnknown: (previous?.pathsUnknown ?? false) || wasEvictedCall,
+          isPosix: isPosix,
+        );
+    session.calls[update.toolCallId] = _TrackedToolCallRecord(
+      AcpTrackedToolCallState(
+        toolKind: previous?.toolKind,
+        changedPaths: mergedPaths ?? const <String>[],
+        pathsUnknown: mergedPaths == null,
+      ),
+      ++_revision,
+    );
+    _evictOverflowCalls(session);
+  }
+
+  /// Monotonic revision for [toolCallId] in [sessionId], changing whenever the
+  /// tracked call is created, updated, evicted, or cleared.
+  int revisionFor(String sessionId, String toolCallId) {
+    if (sessionId.isEmpty || toolCallId.isEmpty) return 0;
+    final session = _sessions[sessionId];
+    if (session != null) {
+      final record = session.calls[toolCallId];
+      if (record != null) return record.revision;
+      if (session.evictedOverflowed ||
+          session.evictedCallIds.contains(toolCallId)) {
+        return session.evictionRevision;
+      }
+      return 0;
     }
+    if (_evictedSessions.contains(sessionId)) {
+      return _sessionEvictionRevision;
+    }
+    return 0;
   }
 
   /// Looks up tracked state for [toolCallId] in [sessionId].
   ///
-  /// If this session previously evicted tool calls and [toolCallId] is absent,
-  /// returns a fail-closed unknown state so dropped updates never weaken
-  /// containment checks.
+  /// Returns a fail-closed unknown state if [toolCallId] was evicted from this
+  /// session, this session's evicted-ID table overflowed, or [sessionId]
+  /// itself was evicted due to the session cap.
   AcpTrackedToolCallState? lookup(String sessionId, String toolCallId) {
     if (sessionId.isEmpty || toolCallId.isEmpty) return null;
-    final found = _sessions[sessionId]?[toolCallId];
-    if (found != null) return found;
+    final session = _sessions.remove(sessionId);
+    if (session != null) {
+      // Touch session on lookup so active sessions stay hot in the LRU.
+      _sessions[sessionId] = session;
+      final found = session.calls[toolCallId];
+      if (found != null) return found.state;
+      if (session.evictedCallIds.contains(toolCallId) ||
+          session.evictedOverflowed) {
+        return AcpTrackedToolCallState(pathsUnknown: true);
+      }
+      return null;
+    }
     if (_evictedSessions.contains(sessionId)) {
       return AcpTrackedToolCallState(pathsUnknown: true);
     }

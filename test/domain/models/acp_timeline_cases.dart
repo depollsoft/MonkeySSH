@@ -1876,6 +1876,82 @@ void registerDomainModelsAcpTimelineTests() {
         expect(timeline.terminals['term_1']?.canCancel, isFalse);
         expect(timeline.terminals['term_1']?.exitStatus?.exitCode, 0);
       });
+
+      test('appendToolContent preserves restricted image classification after history budget trims the image', () {
+        final largeImageData = base64Encode(List<int>.filled(4096, 65));
+        final builder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(
+                maxEntryBytes: 512,
+                maxRetainedImageBytes: 256,
+                maxTotalBytes: 2048,
+              ),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'tool-restricted-img',
+                isInitial: true,
+                title: 'Inspect',
+                rawOutput: const {'note': 'sensitive'},
+                content: [
+                  AcpToolContentBlock(
+                    content: AcpImageContent(
+                      data: largeImageData,
+                      mimeType: 'image/png',
+                      annotations: const AcpAnnotations(
+                        audience: ['assistant'],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+
+        final afterInitial =
+            builder.snapshot().entries.single as AcpToolCallEntry;
+        // Budget trimmed the oversized image, while keeping restricted status.
+        expect(afterInitial.content, isEmpty);
+        expect(afterInitial.imageResults, AcpToolImageResults.restricted);
+
+        // Appending a subsequent text chunk must NOT downgrade restricted -> none.
+        builder.apply(
+          const AcpToolCallContentChunkUpdate(
+            toolCallId: 'tool-restricted-img',
+            content: AcpToolContentBlock(content: AcpTextContent('done')),
+          ),
+        );
+        final afterAppend =
+            builder.snapshot().entries.single as AcpToolCallEntry;
+        expect(afterAppend.imageResults, AcpToolImageResults.restricted);
+        expect(afterAppend.content, hasLength(1));
+
+        // Direct appendToolContent transitions: single + visible image -> multiple,
+        // none + restricted image -> restricted.
+        final singleTrimmed = AcpToolCallEntry(
+          toolCallId: 't2',
+          order: 0,
+          imageResults: AcpToolImageResults.single,
+        );
+        final withText = singleTrimmed.appendToolContent(
+          const AcpToolContentBlock(content: AcpTextContent('caption')),
+        );
+        expect(withText.imageResults, AcpToolImageResults.single);
+        final withSecondImage = withText.appendToolContent(
+          const AcpToolContentBlock(
+            content: AcpImageContent(data: 'AA==', mimeType: 'image/png'),
+          ),
+        );
+        expect(withSecondImage.imageResults, AcpToolImageResults.multiple);
+        final withRestricted = withSecondImage.appendToolContent(
+          const AcpToolContentBlock(
+            content: AcpImageContent(
+              data: 'AA==',
+              mimeType: 'image/png',
+              annotations: AcpAnnotations(audience: ['assistant']),
+            ),
+          ),
+        );
+        expect(withRestricted.imageResults, AcpToolImageResults.restricted);
+      });
     });
   });
 }

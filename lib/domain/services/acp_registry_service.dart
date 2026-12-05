@@ -90,6 +90,7 @@ class AcpRegistryService {
   AcpRegistryCatalog? _cachedCatalog;
   DateTime? _cachedAt;
   Future<AcpRegistryCatalog>? _pendingFetch;
+  var _fetchGeneration = 0;
 
   /// Returns the cached catalog if still fresh, or fetches it from the
   /// Official ACP Registry.
@@ -113,7 +114,11 @@ class AcpRegistryService {
       return _pendingFetch!;
     }
 
-    final fetchFuture = _performFetch(forceRefresh: forceRefresh);
+    final generation = ++_fetchGeneration;
+    final fetchFuture = _performFetch(
+      forceRefresh: forceRefresh,
+      generation: generation,
+    );
     _pendingFetch = fetchFuture;
     try {
       return await fetchFuture;
@@ -126,6 +131,7 @@ class AcpRegistryService {
 
   /// Clears any cached catalog so the next [fetchCatalog] fetches fresh data.
   void clearCache() {
+    _fetchGeneration += 1;
     _cachedCatalog = null;
     _cachedAt = null;
   }
@@ -137,7 +143,10 @@ class AcpRegistryService {
     }
   }
 
-  Future<AcpRegistryCatalog> _performFetch({required bool forceRefresh}) async {
+  Future<AcpRegistryCatalog> _performFetch({
+    required bool forceRefresh,
+    required int generation,
+  }) async {
     final startedAt = _clock();
     final stopwatch = Stopwatch()..start();
     _diagnostics.debug(
@@ -199,8 +208,10 @@ class AcpRegistryService {
       }
 
       final completedAt = _clock();
-      _cachedCatalog = catalog;
-      _cachedAt = completedAt;
+      if (generation == _fetchGeneration) {
+        _cachedCatalog = catalog;
+        _cachedAt = completedAt;
+      }
       _diagnostics.info(
         'acp_registry',
         'fetch_succeeded',

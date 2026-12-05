@@ -739,14 +739,25 @@ final class AcpAuthMethod implements AcpExtensible {
   /// Optional documentation or key-creation URL for an `env_var` method.
   final String? link;
 
-  /// Validated `http://` or `https://` URI parsed from [link], or `null`.
+  static final _linkWhitespaceOrControlPattern = RegExp(
+    r'[\u0000-\u001F\u007F\s]',
+  );
+
+  /// Validated `https://` URI parsed from [link] (without userInfo or
+  /// whitespace/control characters), or `null`.
   Uri? get validatedLink {
     final raw = link?.trim();
-    if (raw == null || raw.isEmpty) return null;
+    if (raw == null ||
+        raw.isEmpty ||
+        _linkWhitespaceOrControlPattern.hasMatch(raw)) {
+      return null;
+    }
     final uri = Uri.tryParse(raw);
     if (uri == null ||
-        !(uri.scheme == 'http' || uri.scheme == 'https') ||
-        uri.host.isEmpty) {
+        uri.scheme.toLowerCase() != 'https' ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
       return null;
     }
     return uri;
@@ -1934,17 +1945,23 @@ final class AcpPromptResult implements AcpExtensible {
 
   /// Parses a prompt result.
   ///
-  /// When [isV2] is true, `session/prompt` returns an immediate insertion
-  /// acknowledgement (`{messageId}` in beta.4 or `{}` in alpha.3) rather than
-  /// waiting for the turn to settle.
+  /// When [isV2] is true and `stopReason` is absent, `session/prompt` returned
+  /// an immediate insertion acknowledgement (`{messageId}` in beta.4 or `{}` in
+  /// alpha.3) rather than waiting for the turn to settle. When a v2 agent
+  /// answers synchronously with a `stopReason`, [isAsyncAck] is `false` so the
+  /// turn completes immediately.
   factory AcpPromptResult.fromJson(AcpJsonMap json, {bool isV2 = false}) {
     final rawUsage = AcpJson.objectField(json, 'usage');
     final rawStopReason = AcpJson.string(json, 'stopReason');
+    final hasStopReason = rawStopReason != null && rawStopReason.isNotEmpty;
+    final isAsyncAck = isV2 && !hasStopReason;
     return AcpPromptResult(
       stopReason: AcpStopReason(
-        rawStopReason ?? (isV2 ? AcpStopReason.pending.value : 'unknown'),
+        hasStopReason
+            ? rawStopReason
+            : (isAsyncAck ? AcpStopReason.pending.value : 'unknown'),
       ),
-      isAsyncAck: isV2,
+      isAsyncAck: isAsyncAck,
       messageId: AcpJson.identifier(json, 'messageId'),
       usage: rawUsage == null ? null : AcpTokenUsage.fromJson(rawUsage),
       meta: AcpJson.meta(json),

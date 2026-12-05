@@ -41,14 +41,22 @@ const List<String> kAcpCopilotSubscribedEvents = <String>[
   'tool.execution_start',
 ];
 
+const Set<String> _kKnownCopilotAgentNames = <String>{
+  'copilot',
+  'copilot-cli',
+  'github-copilot',
+  'github-copilot-cli',
+  'github copilot',
+  'github copilot cli',
+  '@github/copilot',
+  '@github/copilot-cli',
+};
+
 /// Whether [providerId] or [agentInfo] identifies GitHub Copilot CLI.
 bool isAcpCopilotProvider({String? providerId, AcpImplementation? agentInfo}) {
   if (providerId == AcpBuiltinProviderIds.copilotCli) return true;
-  if (providerId != null && providerId.toLowerCase().contains('copilot')) {
-    return true;
-  }
-  final name = agentInfo?.name.toLowerCase() ?? '';
-  return name.contains('copilot');
+  final name = agentInfo?.name.trim().toLowerCase() ?? '';
+  return _kKnownCopilotAgentNames.contains(name);
 }
 
 /// `_meta` extras passed to `clientCapabilities.withMetaExtras(...)` when
@@ -74,6 +82,7 @@ final class AcpCopilotEventResult {
   /// Creates an event result.
   const AcpCopilotEventResult({
     this.synthesizedUpdates = const <AcpSessionNotification>[],
+    this.endedChildSessionIds = const <String>[],
     this.foregroundSessionId,
     this.foregroundSignal,
   });
@@ -85,6 +94,10 @@ final class AcpCopilotEventResult {
   /// Synthesized ACP `session/update` notifications (such as `subagent_update`
   /// or `compaction_update`) to route through the normal session update path.
   final List<AcpSessionNotification> synthesizedUpdates;
+
+  /// Synthetic `copilot-task:*` child session IDs that completed or failed in
+  /// this event so callers can drop any per-session tracker state for them.
+  final List<String> endedChildSessionIds;
 
   /// Root session id associated with [foregroundSignal], when present.
   final String? foregroundSessionId;
@@ -99,12 +112,16 @@ final class _PendingCopilotDelta {
     required this.kind,
     required this.text,
     required this.task,
+    required this.createdAt,
+    this.messageId,
   });
 
   final String sessionId;
   final String kind;
   final String text;
   final String task;
+  final DateTime createdAt;
+  final String? messageId;
 }
 
 final class _CopilotToolHint {
@@ -125,15 +142,25 @@ final class _CopilotToolHint {
 /// notifications and enriches/routes matching `session/update` notifications.
 final class AcpCopilotEventBridge {
   /// Creates a Copilot event bridge.
-  AcpCopilotEventBridge();
+  AcpCopilotEventBridge({
+    DateTime Function() clock = DateTime.now,
+    Duration pendingDeltaTtl = defaultPendingDeltaTtl,
+  }) : _clock = clock,
+       _pendingDeltaTtl = pendingDeltaTtl;
+
+  /// Default expiry for buffered subagent deltas awaiting correlation.
+  static const Duration defaultPendingDeltaTtl = Duration(seconds: 5);
 
   static const _maxTrackedAgents = 256;
   static const _maxPendingDeltas = 64;
   static const _maxTrackedTools = 256;
   static const _searchToolNames = <String>{'glob', 'grep', 'rg'};
 
+  final DateTime Function() _clock;
+  final Duration _pendingDeltaTtl;
   final LinkedHashMap<String, String> _taskByAgentId =
       LinkedHashMap<String, String>();
+  final LinkedHashSet<String> _activeTasks = LinkedHashSet<String>();
   final List<_PendingCopilotDelta> _pendingDeltas = <_PendingCopilotDelta>[];
   final LinkedHashMap<String, _CopilotToolHint> _toolHints =
       LinkedHashMap<String, _CopilotToolHint>();
@@ -262,6 +289,7 @@ final class AcpCopilotEventBridge {
   /// Clears all correlation state (for example on reconnect/dispose).
   void reset() {
     _taskByAgentId.clear();
+    _activeTasks.clear();
     _pendingDeltas.clear();
     _toolHints.clear();
   }
@@ -276,6 +304,7 @@ final class AcpCopilotEventBridge {
     if (toolCallId == null || toolCallId.isEmpty) {
       return AcpCopilotEventResult.empty;
     }
+    _addBoundedSet(_activeTasks, toolCallId, _maxTrackedAgents);
     if (agentId != null && agentId.isNotEmpty) {
       _putBounded(_taskByAgentId, agentId, toolCallId, _maxTrackedAgents);
     }
@@ -315,10 +344,13 @@ final class AcpCopilotEventBridge {
     if (toolCallId == null || toolCallId.isEmpty) {
       return AcpCopilotEventResult.empty;
     }
+    _activeTasks.remove(toolCallId);
     _taskByAgentId.removeWhere((_, task) => task == toolCallId);
+    _pendingDeltas.removeWhere((delta) => delta.task == toolCallId);
     final errorText = AcpJson.string(data, 'error');
     final childSessionId = '$kAcpCopilotTaskSessionPrefix$toolCallId';
     return AcpCopilotEventResult(
+      endedChildSessionIds: <String>[childSessionId],
       synthesizedUpdates: <AcpSessionNotification>[
         AcpSessionNotification(
           sessionId: sessionId,
@@ -345,12 +377,15 @@ final class AcpCopilotEventBridge {
     required String? agentId,
     required AcpJsonMap data,
   }) {
+    final now = _clock();
+    _pruneExpiredDeltas(now);
     final deltaText = AcpJson.string(data, 'deltaContent');
     if (deltaText == null) return;
     final task =
         AcpJson.identifier(data, 'parentToolCallId') ??
         (agentId != null ? _taskByAgentId[agentId] : null);
-    if (task == null || task.isEmpty) return;
+    if (task == null || task.isEmpty || !_activeTasks.contains(task)) return;
+    final messageId = AcpJson.identifier(data, 'messageId');
     if (_pendingDeltas.length >= _maxPendingDeltas) {
       _pendingDeltas.removeAt(0);
     }
@@ -360,6 +395,8 @@ final class AcpCopilotEventBridge {
         kind: type,
         text: deltaText,
         task: task,
+        createdAt: now,
+        messageId: messageId,
       ),
     );
   }
@@ -433,29 +470,167 @@ final class AcpCopilotEventBridge {
     AcpSessionNotification notification,
     AcpContentChunkUpdate update,
   ) {
-    final content = update.content;
-    if (content is! AcpTextContent || _pendingDeltas.isEmpty) {
-      return notification;
-    }
+    final now = _clock();
+    _pruneExpiredDeltas(now);
     final expectedKind = update.kind == 'agent_message_chunk'
         ? 'assistant.message_delta'
         : 'assistant.reasoning_delta';
+    final content = update.content;
+    final chunkText = content is AcpTextContent ? content.text : null;
+
+    final copilotMeta =
+        AcpJson.objectField(update.meta, kAcpCopilotNamespace) ??
+        AcpJson.objectField(notification.meta, kAcpCopilotNamespace);
+    final metaParentToolCallId =
+        (copilotMeta == null
+            ? null
+            : AcpJson.identifier(copilotMeta, 'parentToolCallId')) ??
+        AcpJson.identifier(update.meta, 'parentToolCallId') ??
+        AcpJson.identifier(notification.meta, 'parentToolCallId');
+    final metaAgentId = copilotMeta == null
+        ? null
+        : AcpJson.identifier(copilotMeta, 'agentId');
+    final chunkMessageId =
+        update.messageId ??
+        (copilotMeta == null
+            ? null
+            : AcpJson.identifier(copilotMeta, 'messageId')) ??
+        AcpJson.identifier(update.meta, 'messageId') ??
+        AcpJson.identifier(notification.meta, 'messageId');
+
+    if (metaParentToolCallId != null && metaParentToolCallId.isNotEmpty) {
+      if (!_activeTasks.contains(metaParentToolCallId)) {
+        return notification;
+      }
+      _consumeMatchingDelta(
+        sessionId: notification.sessionId,
+        kind: expectedKind,
+        task: metaParentToolCallId,
+        text: chunkText,
+        messageId: chunkMessageId,
+      );
+      return _rewriteNotificationSession(
+        notification,
+        '$kAcpCopilotTaskSessionPrefix$metaParentToolCallId',
+      );
+    }
+
+    if (metaAgentId != null && metaAgentId.isNotEmpty) {
+      final mappedTask = _taskByAgentId[metaAgentId];
+      if (mappedTask == null || !_activeTasks.contains(mappedTask)) {
+        return notification;
+      }
+      _consumeMatchingDelta(
+        sessionId: notification.sessionId,
+        kind: expectedKind,
+        task: mappedTask,
+        text: chunkText,
+        messageId: chunkMessageId,
+      );
+      return _rewriteNotificationSession(
+        notification,
+        '$kAcpCopilotTaskSessionPrefix$mappedTask',
+      );
+    }
+
+    if (_pendingDeltas.isEmpty) {
+      return notification;
+    }
+
+    if (chunkMessageId != null && chunkMessageId.isNotEmpty) {
+      int? firstMessageMatch;
+      for (var i = 0; i < _pendingDeltas.length; i++) {
+        final delta = _pendingDeltas[i];
+        if (delta.sessionId != notification.sessionId ||
+            delta.kind != expectedKind ||
+            delta.messageId != chunkMessageId ||
+            !_activeTasks.contains(delta.task)) {
+          continue;
+        }
+        firstMessageMatch ??= i;
+        if (chunkText != null && delta.text == chunkText) {
+          _pendingDeltas.removeAt(i);
+          return _rewriteNotificationSession(
+            notification,
+            '$kAcpCopilotTaskSessionPrefix${delta.task}',
+          );
+        }
+      }
+      if (firstMessageMatch != null) {
+        final delta = _pendingDeltas.removeAt(firstMessageMatch);
+        return _rewriteNotificationSession(
+          notification,
+          '$kAcpCopilotTaskSessionPrefix${delta.task}',
+        );
+      }
+    }
+
+    if (chunkText == null) {
+      return notification;
+    }
     for (var i = 0; i < _pendingDeltas.length; i++) {
       final delta = _pendingDeltas[i];
       if (delta.sessionId == notification.sessionId &&
           delta.kind == expectedKind &&
-          delta.text == content.text) {
+          delta.text == chunkText &&
+          _activeTasks.contains(delta.task) &&
+          (delta.messageId == null ||
+              chunkMessageId == null ||
+              delta.messageId == chunkMessageId)) {
         _pendingDeltas.removeAt(i);
-        return AcpSessionNotification(
-          sessionId: '$kAcpCopilotTaskSessionPrefix${delta.task}',
-          update: update,
-          isReplay: notification.isReplay,
-          meta: notification.meta,
-          extensions: notification.extensions,
+        return _rewriteNotificationSession(
+          notification,
+          '$kAcpCopilotTaskSessionPrefix${delta.task}',
         );
       }
     }
     return notification;
+  }
+
+  AcpSessionNotification _rewriteNotificationSession(
+    AcpSessionNotification notification,
+    String sessionId,
+  ) => AcpSessionNotification(
+    sessionId: sessionId,
+    update: notification.update,
+    isReplay: notification.isReplay,
+    meta: notification.meta,
+    extensions: notification.extensions,
+  );
+
+  void _consumeMatchingDelta({
+    required String sessionId,
+    required String kind,
+    required String task,
+    String? text,
+    String? messageId,
+  }) {
+    for (var i = 0; i < _pendingDeltas.length; i++) {
+      final delta = _pendingDeltas[i];
+      if (delta.sessionId != sessionId ||
+          delta.kind != kind ||
+          delta.task != task) {
+        continue;
+      }
+      if (messageId != null &&
+          delta.messageId != null &&
+          delta.messageId != messageId) {
+        continue;
+      }
+      if (text == null || delta.text == text) {
+        _pendingDeltas.removeAt(i);
+        return;
+      }
+    }
+  }
+
+  void _pruneExpiredDeltas(DateTime now) {
+    if (_pendingDeltas.isEmpty) return;
+    _pendingDeltas.removeWhere(
+      (delta) =>
+          !_activeTasks.contains(delta.task) ||
+          now.difference(delta.createdAt) >= _pendingDeltaTtl,
+    );
   }
 
   AcpSessionNotification _transformToolCall(
@@ -464,10 +639,14 @@ final class AcpCopilotEventBridge {
   ) {
     final hint = _toolHints[update.toolCallId];
     final copilotMeta = AcpJson.objectField(update.meta, kAcpCopilotNamespace);
+    final metaParentTask = copilotMeta == null
+        ? null
+        : AcpJson.identifier(copilotMeta, 'parentToolCallId');
     final metaAgentId = copilotMeta == null
         ? null
         : AcpJson.identifier(copilotMeta, 'agentId');
     final task =
+        metaParentTask ??
         (metaAgentId != null ? _taskByAgentId[metaAgentId] : null) ??
         hint?.task;
 
@@ -541,5 +720,13 @@ final class AcpCopilotEventBridge {
       map.remove(map.keys.first);
     }
     map[key] = value;
+  }
+
+  static void _addBoundedSet<T>(LinkedHashSet<T> set, T value, int maxEntries) {
+    set.remove(value);
+    while (set.length >= maxEntries) {
+      set.remove(set.first);
+    }
+    set.add(value);
   }
 }
