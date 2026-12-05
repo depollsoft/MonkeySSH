@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -7,6 +9,230 @@ import '../models/acp_timeline.dart';
 import 'acp_subagent_controls.dart';
 import 'acp_subagent_row.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+
+/// Dwell duration before ephemeral foreground tool/terminal activity surfaces
+/// the ongoing activity bar or bottom-bar chip.
+///
+/// Sub-second tool calls complete before this elapses so quick bursts never
+/// shift the chat viewport or flash the activity bar in and out.
+const Duration kAcpOngoingToolActivityAppearDelay = Duration(milliseconds: 400);
+
+/// Grace duration a visible ongoing activity bar or chip stays shown across
+/// short idle gaps between consecutive tool calls while a turn is still active.
+const Duration kAcpOngoingToolActivityHideDelay = Duration(milliseconds: 250);
+
+/// Whether [items] and [agents] contain anything beyond ephemeral foreground
+/// tool or terminal execution (for example decisions needing input, subagents,
+/// plans, background commands, watches, or schedules).
+bool acpOngoingActivityRequiresImmediateDisplay({
+  required List<AcpOngoingItem> items,
+  required List<AcpSubagentTranscriptEntry> agents,
+}) {
+  if (agents.isNotEmpty) return true;
+  for (final item in items) {
+    final isEphemeralTool =
+        (item.kind == AcpActivityKind.tool ||
+            item.kind == AcpActivityKind.terminal) &&
+        (item.phase == AcpActivityPhase.queued ||
+            item.phase == AcpActivityPhase.running);
+    if (!isEphemeralTool) return true;
+  }
+  return false;
+}
+
+/// Signature for building debounced ongoing activity UI.
+typedef AcpDebouncedOngoingActivityBuilder = Widget Function(
+  BuildContext context,
+  List<AcpOngoingItem> items,
+  List<AcpSubagentTranscriptEntry> agents,
+  bool visible,
+);
+
+/// Debounces visibility for ephemeral foreground tool/terminal activity while
+/// surfacing decisions, subagents, plans, and background work immediately.
+class AcpDebouncedOngoingActivity extends StatefulWidget {
+  /// Creates a debounced ongoing activity gate.
+  const AcpDebouncedOngoingActivity({
+    required this.items,
+    required this.agents,
+    required this.turnActive,
+    required this.builder,
+    this.earliestToolStartedAt,
+    this.appearDelay = kAcpOngoingToolActivityAppearDelay,
+    this.hideDelay = kAcpOngoingToolActivityHideDelay,
+    this.now,
+    super.key,
+  });
+
+  /// Current ongoing activity items.
+  final List<AcpOngoingItem> items;
+
+  /// Retained child conversations.
+  final List<AcpSubagentTranscriptEntry> agents;
+
+  /// Whether the agent turn is currently active (not idle).
+  final bool turnActive;
+
+  /// Earliest observed start time among active foreground tools, when known.
+  final DateTime? earliestToolStartedAt;
+
+  /// Dwell duration before showing ephemeral foreground tool/terminal activity.
+  final Duration appearDelay;
+
+  /// Grace duration before hiding visible activity across brief gaps during an
+  /// active turn.
+  final Duration hideDelay;
+
+  /// Optional clock override for deterministic tests.
+  final DateTime Function()? now;
+
+  /// Builds the bar or chip sync from the stabilized snapshot and visibility.
+  final AcpDebouncedOngoingActivityBuilder builder;
+
+  @override
+  State<AcpDebouncedOngoingActivity> createState() =>
+      _AcpDebouncedOngoingActivityState();
+}
+
+class _AcpDebouncedOngoingActivityState
+    extends State<AcpDebouncedOngoingActivity> {
+  var _shown = false;
+  List<AcpOngoingItem> _retainedItems = const [];
+  List<AcpSubagentTranscriptEntry> _retainedAgents = const [];
+  Timer? _appearTimer;
+  Timer? _hideTimer;
+
+  DateTime _currentTime() => (widget.now ?? DateTime.now)();
+
+  bool get _hasActivity => widget.items.isNotEmpty || widget.agents.isNotEmpty;
+
+  void _cancelTimers() {
+    _appearTimer?.cancel();
+    _appearTimer = null;
+    _hideTimer?.cancel();
+    _hideTimer = null;
+  }
+
+  void _rememberCurrent() {
+    _retainedItems = widget.items;
+    _retainedAgents = widget.agents;
+  }
+
+  Duration _remainingAppearDelay({required bool isInitialMount}) {
+    final delay = widget.appearDelay;
+    if (delay <= Duration.zero) return Duration.zero;
+    final startedAt = widget.earliestToolStartedAt;
+    if (startedAt == null) {
+      return isInitialMount ? Duration.zero : delay;
+    }
+    final elapsed = _currentTime().difference(startedAt);
+    if (elapsed >= delay) return Duration.zero;
+    if (elapsed.isNegative) return delay;
+    return delay - elapsed;
+  }
+
+  void _armAppearTimer(Duration delay) {
+    _appearTimer?.cancel();
+    _appearTimer = Timer(delay, () {
+      _appearTimer = null;
+      if (!mounted || !_hasActivity || _shown) return;
+      setState(() {
+        _rememberCurrent();
+        _shown = true;
+      });
+    });
+  }
+
+  void _armHideTimer() {
+    if (_hideTimer != null) return;
+    final delay = widget.hideDelay;
+    if (delay <= Duration.zero || !widget.turnActive) {
+      _shown = false;
+      return;
+    }
+    _hideTimer = Timer(delay, () {
+      _hideTimer = null;
+      if (!mounted || !_shown || _hasActivity) return;
+      setState(() => _shown = false);
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (!_hasActivity) return;
+    _rememberCurrent();
+    if (acpOngoingActivityRequiresImmediateDisplay(
+      items: widget.items,
+      agents: widget.agents,
+    )) {
+      _shown = true;
+      return;
+    }
+    final remaining = _remainingAppearDelay(isInitialMount: true);
+    if (remaining <= Duration.zero) {
+      _shown = true;
+    } else {
+      _armAppearTimer(remaining);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant AcpDebouncedOngoingActivity oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_hasActivity) {
+      _hideTimer?.cancel();
+      _hideTimer = null;
+      _rememberCurrent();
+      if (_shown) return;
+      if (acpOngoingActivityRequiresImmediateDisplay(
+        items: widget.items,
+        agents: widget.agents,
+      )) {
+        _appearTimer?.cancel();
+        _appearTimer = null;
+        _shown = true;
+        return;
+      }
+      if (_appearTimer != null && oldWidget.appearDelay == widget.appearDelay) {
+        return;
+      }
+      final remaining = _remainingAppearDelay(isInitialMount: false);
+      if (remaining <= Duration.zero) {
+        _appearTimer?.cancel();
+        _appearTimer = null;
+        _shown = true;
+      } else {
+        _armAppearTimer(remaining);
+      }
+      return;
+    }
+    _appearTimer?.cancel();
+    _appearTimer = null;
+    if (_shown) {
+      if (!widget.turnActive) {
+        _hideTimer?.cancel();
+        _hideTimer = null;
+        _shown = false;
+      } else {
+        _armHideTimer();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancelTimers();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final displayItems = _hasActivity ? widget.items : _retainedItems;
+    final displayAgents = _hasActivity ? widget.agents : _retainedAgents;
+    return widget.builder(context, displayItems, displayAgents, _shown);
+  }
+}
 
 /// Semantic summary of ongoing activities and subagents for header and chip UI.
 @immutable

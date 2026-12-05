@@ -559,30 +559,142 @@ class AcpToolLiveActivityRow extends StatelessWidget {
 }
 
 /// Smooth disclosure transition (150ms ease-out) that honors reduced motion.
-class AcpToolExpandTransition extends StatelessWidget {
-  /// Creates an expand/collapse transition wrapper.
+///
+/// Keeps its child mounted while collapsing so folding cards never flash an
+/// empty box, and unmounts the child once fully collapsed.
+class AcpToolExpandTransition extends StatefulWidget {
+  /// Creates an expand/collapse transition wrapper around [child].
   const AcpToolExpandTransition({
     required this.expanded,
-    required this.child,
+    required Widget this.child,
+    this.duration = const Duration(milliseconds: 150),
+    this.alignment = Alignment.topCenter,
     super.key,
-  });
+  }) : childBuilder = null;
 
-  /// Whether [child] is currently revealed.
+  /// Creates an expand/collapse transition wrapper that only calls
+  /// [childBuilder] while expanded or animating closed.
+  const AcpToolExpandTransition.builder({
+    required this.expanded,
+    required WidgetBuilder this.childBuilder,
+    this.duration = const Duration(milliseconds: 150),
+    this.alignment = Alignment.topCenter,
+    super.key,
+  }) : child = null;
+
+  /// Whether the content is currently revealed.
   final bool expanded;
 
-  /// Content revealed when [expanded] is true.
-  final Widget child;
+  /// Content revealed when [expanded] is true or collapsing.
+  final Widget? child;
+
+  /// Lazy builder for content revealed when [expanded] is true or collapsing.
+  final WidgetBuilder? childBuilder;
+
+  /// Expand and collapse animation duration.
+  final Duration duration;
+
+  /// Alignment passed to [SizeTransition].
+  ///
+  /// [Alignment.topCenter] anchors the top edge (cards expanding downward);
+  /// [Alignment.bottomCenter] anchors the bottom edge (bars sliding upward
+  /// from the dock).
+  final AlignmentGeometry alignment;
+
+  @override
+  State<AcpToolExpandTransition> createState() =>
+      _AcpToolExpandTransitionState();
+}
+
+class _AcpToolExpandTransitionState extends State<AcpToolExpandTransition>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: widget.duration,
+    value: widget.expanded ? 1.0 : 0.0,
+  );
+  late final CurvedAnimation _animation = CurvedAnimation(
+    parent: _controller,
+    curve: Curves.easeOut,
+    reverseCurve: Curves.easeIn,
+  );
+  var _reduceMotion = false;
+  var _tickersEnabled = true;
+
+  bool get _snapTransitions => _reduceMotion || !_tickersEnabled;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addStatusListener(_handleStatus);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    _tickersEnabled = TickerMode.valuesOf(context).enabled;
+    if (_snapTransitions) {
+      final target = widget.expanded ? 1.0 : 0.0;
+      if (_controller.value != target || _controller.isAnimating) {
+        _controller.value = target;
+      }
+    }
+  }
+
+  void _handleStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && !widget.expanded && mounted) {
+      setState(() {});
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant AcpToolExpandTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.duration != oldWidget.duration) {
+      _controller.duration = widget.duration;
+    }
+    if (widget.expanded != oldWidget.expanded) {
+      if (_snapTransitions) {
+        _controller.value = widget.expanded ? 1.0 : 0.0;
+      } else if (widget.expanded) {
+        unawaited(_controller.forward());
+      } else {
+        unawaited(_controller.reverse());
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.removeStatusListener(_handleStatus);
+    _animation.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Widget _buildContent(BuildContext context) =>
+      widget.child ?? widget.childBuilder!(context);
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    final body = expanded ? child : const SizedBox(width: double.infinity);
-    if (reduceMotion) return body;
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 150),
-      alignment: Alignment.topCenter,
-      curve: Curves.easeOut,
-      child: body,
+    if (_snapTransitions) {
+      return widget.expanded
+          ? _buildContent(context)
+          : const SizedBox(width: double.infinity);
+    }
+    if (!widget.expanded && _controller.isDismissed) {
+      return const SizedBox(width: double.infinity);
+    }
+    final content = widget.expanded
+        ? _buildContent(context)
+        : IgnorePointer(child: ExcludeSemantics(child: _buildContent(context)));
+    return ClipRect(
+      child: SizeTransition(
+        sizeFactor: _animation,
+        alignment: widget.alignment,
+        child: content,
+      ),
     );
   }
 }

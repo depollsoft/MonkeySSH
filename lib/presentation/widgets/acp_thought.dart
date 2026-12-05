@@ -9,7 +9,12 @@ import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_data_images.dart';
 import 'acp_tool_chrome.dart'
-    show AcpCardFrame, AcpCardLeading, AcpCardMetrics, AcpToolSurfaces;
+    show
+        AcpCardFrame,
+        AcpCardLeading,
+        AcpCardMetrics,
+        AcpToolExpandTransition,
+        AcpToolSurfaces;
 
 const int _streamingSentenceSplitThreshold = 60;
 const int _minStreamingSentenceLength = 8;
@@ -477,26 +482,24 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                 ),
               ),
             ),
-            _ThoughtBody(
-              reduceMotion: reduceMotion,
-              child: _expanded
-                  ? Padding(
-                      padding: const EdgeInsets.fromLTRB(
-                        AcpCardMetrics.inset,
-                        0,
-                        AcpCardMetrics.inset,
-                        AcpCardMetrics.inset,
-                      ),
-                      child: DefaultTextStyle.merge(
-                        style: TextStyle(color: mutedForeground),
-                        child: AcpMarkdown(
-                          data: widget.entry.markdown,
-                          onTapLink: widget.onTapLink,
-                          imageResolver: widget.imageResolver,
-                        ),
-                      ),
-                    )
-                  : const SizedBox(width: double.infinity),
+            AcpToolExpandTransition.builder(
+              expanded: _expanded,
+              childBuilder: (context) => Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  AcpCardMetrics.inset,
+                  0,
+                  AcpCardMetrics.inset,
+                  AcpCardMetrics.inset,
+                ),
+                child: DefaultTextStyle.merge(
+                  style: TextStyle(color: mutedForeground),
+                  child: AcpMarkdown(
+                    data: widget.entry.markdown,
+                    onTapLink: widget.onTapLink,
+                    imageResolver: widget.imageResolver,
+                  ),
+                ),
+              ),
             ),
           ],
         ),
@@ -541,28 +544,6 @@ class _ThoughtShimmer extends StatelessWidget {
           child: child,
         ),
       ),
-    );
-  }
-}
-
-/// Reveals thought content, animating the size change only when the platform
-/// allows motion (an [AnimatedSize] with a zero duration is invalid).
-class _ThoughtBody extends StatelessWidget {
-  const _ThoughtBody({required this.reduceMotion, required this.child});
-
-  final bool reduceMotion;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    if (reduceMotion) {
-      return child;
-    }
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 150),
-      alignment: Alignment.topCenter,
-      curve: Curves.easeOut,
-      child: child,
     );
   }
 }

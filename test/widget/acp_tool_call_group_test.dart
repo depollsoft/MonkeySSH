@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_diff.dart';
+import 'package:monkeyssh/presentation/widgets/acp_live_tool_ticker.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
@@ -39,6 +40,7 @@ AcpToolCallEntry _entry(
   String? rawOutput,
   List<AcpToolLocation> locations = const [],
   List<AcpDiff> diffs = const [],
+  DateTime? startedAt,
 }) => AcpToolCallEntry(
   id: id,
   toolCall: AcpToolCall(
@@ -50,6 +52,7 @@ AcpToolCallEntry _entry(
     rawOutput: rawOutput,
     locations: locations,
     diffs: diffs,
+    startedAt: startedAt,
   ),
 );
 
@@ -316,19 +319,165 @@ void main() {
 
       await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
       await tester.pump();
-      expect(find.byType(AnimatedSize), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+      await tester.pump();
+      expect(find.byType(SizeTransition), findsNothing);
+      expect(find.byType(AcpToolCallView), findsNWidgets(2));
 
+      // Collapse under reduced motion unmounts immediately.
+      await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+      await tester.pump();
+      expect(find.byType(AcpToolCallView), findsNothing);
+
+      // With animations enabled, expanding uses SizeTransition and collapsing
+      // keeps rows mounted while sliding shut so no blank box flashes.
       await tester.pumpWidget(
         _wrap(AcpToolCallGroupView(entries: entries), disableAnimations: false),
       );
       await tester.pump();
-      expect(find.byType(AnimatedSize), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
+      await tester.pump();
+      expect(find.byType(SizeTransition), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(find.byType(AcpToolCallView), findsNWidgets(2));
 
       await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 160));
+      await tester.pump(const Duration(milliseconds: 75));
       expect(find.byType(AcpToolCallView), findsNWidgets(2));
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(find.byType(AcpToolCallView), findsNothing);
     });
+
+    testWidgets(
+      'suppresses live ticker flicker for quick tool bursts and holds across '
+      'short gaps',
+      (tester) async {
+        final baseEntries = [
+          _entry('e1', title: 'Edit a', kind: AcpToolKind.edit),
+          _entry('e2', title: 'Edit b', kind: AcpToolKind.edit),
+        ];
+        await tester.pumpWidget(
+          _wrap(AcpToolCallGroupView(entries: baseEntries)),
+        );
+        await tester.pump();
+        final collapsedHeight = tester
+            .getSize(find.byType(AcpToolCallGroupView))
+            .height;
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+
+        // A quick third edit starts and finishes within 100ms: the ticker
+        // never appears and the group height never jumps.
+        final quickPending = [
+          ...baseEntries,
+          _entry(
+            'e3',
+            title: 'Edit c',
+            kind: AcpToolKind.edit,
+            status: AcpToolStatus.pending,
+            rawInput: 'path: turns.mjs',
+          ),
+        ];
+        await tester.pumpWidget(
+          _wrap(AcpToolCallGroupView(entries: quickPending)),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+        expect(
+          tester.getSize(find.byType(AcpToolCallGroupView)).height,
+          closeTo(collapsedHeight, 0.1),
+        );
+
+        final quickDone = [
+          ...baseEntries,
+          _entry('e3', title: 'Edit c', kind: AcpToolKind.edit),
+        ];
+        await tester.pumpWidget(
+          _wrap(AcpToolCallGroupView(entries: quickDone)),
+        );
+        await tester.pump(kAcpLiveToolTickerAppearDelay);
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+
+        // A sustained tool past the appear delay shows the ticker, stays
+        // steady across a 100ms idle gap before the next tool, and hides
+        // after remaining idle past the hide grace.
+        final slowRunning = [
+          ...quickDone,
+          _entry(
+            'e4',
+            title: 'Run tests',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.running,
+            rawInput: 'command: node --test',
+          ),
+        ];
+        await tester.pumpWidget(
+          _wrap(AcpToolCallGroupView(entries: slowRunning)),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+        await tester.pump(kAcpLiveToolTickerAppearDelay);
+        expect(find.byType(AcpLiveToolTicker), findsOneWidget);
+        expect(find.text('Run tests'), findsOneWidget);
+
+        final briefIdle = [
+          ...quickDone,
+          _entry('e4', title: 'Run tests', kind: AcpToolKind.execute),
+        ];
+        await tester.pumpWidget(
+          _wrap(AcpToolCallGroupView(entries: briefIdle)),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byType(AcpLiveToolTicker), findsOneWidget);
+
+        final nextTool = [
+          ...briefIdle,
+          _entry(
+            'e5',
+            title: 'Run lint',
+            kind: AcpToolKind.execute,
+            status: AcpToolStatus.running,
+            rawInput: 'command: dart analyze',
+          ),
+        ];
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: nextTool)));
+        await tester.pump();
+        expect(find.byType(AcpLiveToolTicker), findsOneWidget);
+        expect(find.text('Run lint'), findsOneWidget);
+
+        final allDone = [
+          ...briefIdle,
+          _entry('e5', title: 'Run lint', kind: AcpToolKind.execute),
+        ];
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: allDone)));
+        await tester.pump(kAcpLiveToolTickerHideDelay);
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'freshly mounted group with newly started active call dwells before '
+      'showing ticker',
+      (tester) async {
+        final startedAt = DateTime.now();
+        final entries = [
+          _entry('f1', title: 'Edit a', kind: AcpToolKind.edit),
+          _entry(
+            'f2',
+            title: 'Edit b',
+            kind: AcpToolKind.edit,
+            status: AcpToolStatus.pending,
+            startedAt: startedAt,
+          ),
+        ];
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+
+        await tester.pump(kAcpLiveToolTickerAppearDelay);
+        expect(find.byType(AcpLiveToolTicker), findsOneWidget);
+      },
+    );
 
     testWidgets(
       'renders cleanly across light/dark and narrow scaled viewports',

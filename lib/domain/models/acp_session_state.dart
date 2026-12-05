@@ -316,6 +316,7 @@ final class AcpLiveTool {
     required this.status,
     required this.title,
     Iterable<String> terminalIds = const [],
+    this.startedAt,
   }) : terminalIds = Set.unmodifiable(terminalIds);
 
   /// ACP session that owns the invocation and its terminal references.
@@ -330,12 +331,16 @@ final class AcpLiveTool {
   /// Attached terminal IDs that were running when content was received.
   final Set<String> terminalIds;
 
+  /// Timestamp when this live tool was first observed by the client.
+  final DateTime? startedAt;
+
   @override
   bool operator ==(Object other) =>
       other is AcpLiveTool &&
       sessionId == other.sessionId &&
       status == other.status &&
       title == other.title &&
+      startedAt == other.startedAt &&
       const SetEquality<String>().equals(terminalIds, other.terminalIds);
 
   @override
@@ -343,6 +348,7 @@ final class AcpLiveTool {
     sessionId,
     status,
     title,
+    startedAt,
     const SetEquality<String>().hash(terminalIds),
   );
 }
