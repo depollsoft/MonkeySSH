@@ -212,14 +212,20 @@ equal(PushPayloadEvent.cleanTitle(String(repeating: "a", count: 64)), String(rep
 // The text cases Dart's tests also check (docs/push-notification-vectors.json).
 let textVectors = vectors["text"] as! [String: Any]
 let genericBodies = textVectors["genericBodies"] as! [String: String]
+var vectorLabeledAgents = Set<String>()
 for case let textCase as [String: Any] in textVectors["cases"] as! [Any] {
   let kind = PushEventKind(rawValue: textCase["kind"] as! String)!
   func field(_ name: String) -> String? { textCase[name] as? String }
+  let agent = field("agent")
+  let expectedTitle = field("title")!
   equal(
-    PushNotificationText.title(kind: kind, agent: field("agent")),
-    field("title")!,
+    PushNotificationText.title(kind: kind, agent: agent),
+    expectedTitle,
     "title for \(textCase)"
   )
+  if let agent, expectedTitle != PushNotificationText.title(kind: kind, agent: nil) {
+    vectorLabeledAgents.insert(agent)
+  }
   equal(
     PushNotificationText.body(
       kind: kind,
@@ -232,6 +238,11 @@ for case let textCase as [String: Any] in textVectors["cases"] as! [Any] {
     "body for \(textCase)"
   )
 }
+equal(
+  vectorLabeledAgents,
+  Set(PushNotificationText.agentLabels.keys),
+  "shared push-notification-vectors.json covers every PushNotificationText.agentLabels entry"
+)
 check(PushJSON.integer(1.0 as NSNumber) == nil, "a fractional integer accepted")
 check(
   PushPayloadEvent(plaintext: Data(#"{"v":1,"hostRef":"r","kind":"finished","ts":1.0}"#.utf8)) == nil,
