@@ -191,13 +191,19 @@ func TestHandoffIsNotOfferedWithoutALauncherOrToAHandedOffChat(t *testing.T) {
 // handoffTestAgent is a scripted ACP agent behind a test bridge: it answers
 // setup itself and ends a prompt's turn when the test says how.
 type handoffTestAgent struct {
-	bridge  *acpBridge
-	prompts chan string
-	cancels chan string
-	answers chan string
-	turns   chan handoffTestTurn
+	bridge     *acpBridge
+	prompts    chan string
+	cancels    chan string
+	answers    chan string
+	modelCalls chan string
+	turns      chan handoffTestTurn
 	// auto ends every turn at once with this message.
 	auto string
+	// Optional overrides for protocol setup and model switching tests.
+	initResult       string
+	newSessionResult string
+	onModelRequest   func(method string, params json.RawMessage) (result string, rpcErr string)
+	afterModelReply  func(method string)
 }
 
 type handoffTestTurn struct {
@@ -211,12 +217,13 @@ func newHandoffTestAgent(t *testing.T, auto string) *handoffTestAgent {
 	t.Helper()
 	bridge, lines, _ := newMcpUiTestBridge(t)
 	agent := &handoffTestAgent{
-		bridge:  bridge,
-		prompts: make(chan string, 16),
-		cancels: make(chan string, 16),
-		answers: make(chan string, 16),
-		turns:   make(chan handoffTestTurn, 16),
-		auto:    auto,
+		bridge:     bridge,
+		prompts:    make(chan string, 16),
+		cancels:    make(chan string, 16),
+		answers:    make(chan string, 16),
+		modelCalls: make(chan string, 16),
+		turns:      make(chan handoffTestTurn, 16),
+		auto:       auto,
 	}
 	go agent.run(lines)
 	return agent
@@ -257,31 +264,65 @@ func (a *handoffTestAgent) run(lines <-chan string) {
 			var message struct {
 				ID     json.RawMessage `json:"id"`
 				Method string          `json:"method"`
-				Params struct {
-					SessionID string `json:"sessionId"`
-					Prompt    []struct {
-						Text string `json:"text"`
-					} `json:"prompt"`
-				} `json:"params"`
+				Params json.RawMessage `json:"params"`
 			}
 			if json.Unmarshal([]byte(line), &message) != nil {
 				continue
 			}
 			switch message.Method {
 			case "initialize":
-				a.publish(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}`, message.ID)
+				res := a.initResult
+				if res == "" {
+					res = `{"protocolVersion":1,"agentCapabilities":{}}`
+				}
+				a.publish(`{"jsonrpc":"2.0","id":%s,"result":%s}`, message.ID, res)
 			case "session/new":
-				a.publish(`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"child-1"}}`, message.ID)
+				res := a.newSessionResult
+				if res == "" {
+					res = `{"sessionId":"child-1"}`
+				}
+				a.publish(`{"jsonrpc":"2.0","id":%s,"result":%s}`, message.ID, res)
+			case "session/set_config_option", "session/set_model":
+				a.modelCalls <- line
+				if a.onModelRequest != nil {
+					res, rpcErr := a.onModelRequest(message.Method, message.Params)
+					if rpcErr != "" {
+						a.publish(`{"jsonrpc":"2.0","id":%s,"error":%s}`, message.ID, rpcErr)
+						continue
+					}
+					if res == "" {
+						res = `{}`
+					}
+					a.publish(`{"jsonrpc":"2.0","id":%s,"result":%s}`, message.ID, res)
+					if a.afterModelReply != nil {
+						a.afterModelReply(message.Method)
+					}
+					continue
+				}
+				a.publish(`{"jsonrpc":"2.0","id":%s,"result":{}}`, message.ID)
+				if a.afterModelReply != nil {
+					a.afterModelReply(message.Method)
+				}
 			case "session/prompt":
+				var params struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				}
+				_ = json.Unmarshal(message.Params, &params)
 				pending = message.ID
-				if len(message.Params.Prompt) > 0 {
-					a.prompts <- message.Params.Prompt[0].Text
+				if len(params.Prompt) > 0 {
+					a.prompts <- params.Prompt[0].Text
 				}
 				if a.auto != "" {
 					finish(handoffTestTurn{message: a.auto})
 				}
 			case "session/cancel":
-				a.cancels <- message.Params.SessionID
+				var params struct {
+					SessionID string `json:"sessionId"`
+				}
+				_ = json.Unmarshal(message.Params, &params)
+				a.cancels <- params.SessionID
 				finish(handoffTestTurn{stopReason: "cancelled"})
 			case "":
 				a.answers <- line

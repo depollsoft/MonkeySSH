@@ -275,6 +275,7 @@ func (s *handoffBridgeState) relay(b *acpBridge, task *handoffTask, frame acpHos
 	case len(frame.envelope.ID) > 0 && len(frame.envelope.Method) > 0:
 		s.relayRequest(b, task, frame)
 	case frame.envelope.method == "session/update":
+		s.observeHandoffModelUpdate(task, frame.envelope.Params)
 		if handoffRelaysUpdate(frame.envelope.Params) {
 			s.mu.Lock()
 			own := task.childSession
