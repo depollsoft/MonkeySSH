@@ -1679,7 +1679,6 @@ class AcpTimelineBuilder {
       case final AcpCursorUpdate cursor when childSessionId == null:
         if (!_cursors.apply(cursor)) return null;
         return createSnapshot ? snapshot() : null;
-      case AcpNoticeUpdate():
       // Root v1 plans live on AcpSessionState.plan rather than as timeline
       // entries, so apply() still returns null, while recording their update
       // sequence against the shared activity counter so newer v2 plan_update
@@ -1688,6 +1687,7 @@ class AcpTimelineBuilder {
         _legacyPlanUpdateSequence = ++_nextActivityUpdateSequence;
         return null;
       // Session-scoped updates are normalized on the session state, not here.
+      case AcpNoticeUpdate():
       case AcpAvailableCommandsUpdate():
       case AcpCurrentModeUpdate():
       case AcpCurrentModelUpdate():

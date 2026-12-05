@@ -111,7 +111,9 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
       return _TaskEmptyState(secondary: secondary, mono: mono);
     }
 
-    final current = widget.board.current;
+    final current = widget.compact
+        ? (widget.board.summaryChecklist ?? widget.board.current)
+        : widget.board.current;
     if (current == null) {
       // No root plan exists, but one or more child subagents reported plans.
       return _buildChildOnlyPlans(

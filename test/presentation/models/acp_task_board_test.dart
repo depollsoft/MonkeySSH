@@ -285,6 +285,21 @@ void main() {
       expect(board.current?.activeItem?.title, 'New v2 step 2');
       expect(board.counterLabel, '1/3');
       expect(acpCurrentPlanProgress(session), (completed: 1, total: 3));
+
+      // A subsequent notice must not advance legacyPlanUpdateSequence and
+      // promote the older v1 plan back over the newer v2 plan.
+      builder.apply(const AcpNoticeUpdate(title: 'Rate limit notice'));
+      final afterNotice = _session(
+        plan: legacyEntries,
+        timeline: builder.snapshot(),
+      );
+      final boardAfterNotice = acpTaskBoard(
+        afterNotice,
+        mapAcpSessionTimeline(afterNotice),
+      );
+      expect(boardAfterNotice.current?.id, isNot('plan'));
+      expect(boardAfterNotice.current?.activeItem?.title, 'New v2 step 2');
+      expect(acpCurrentPlanProgress(afterNotice), (completed: 1, total: 3));
     });
 
     test('prefers newer v1 plan over older v2 plan_update in both task board and progress', () {

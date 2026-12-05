@@ -672,5 +672,67 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'compact task preview renders summaryChecklist when current plan is a document',
+      (tester) async {
+        final board = AcpTaskBoard(
+          current: AcpTaskList(
+            id: 'plan-doc',
+            plan: ui.AcpPlan(path: '/workspace/docs/spec.md'),
+            target: const AcpActivityEntryTarget(1, 'plan-doc'),
+            updateSequence: 2,
+          ),
+          others: [
+            AcpTaskList(
+              id: 'plan-checklist',
+              plan: ui.AcpPlan(
+                items: const [
+                  ui.AcpPlanItem(
+                    title: 'Finished step',
+                    status: ui.AcpPlanItemStatus.completed,
+                  ),
+                  ui.AcpPlanItem(
+                    title: 'Active unfinished step',
+                    status: ui.AcpPlanItemStatus.inProgress,
+                  ),
+                ],
+              ),
+              target: const AcpActivityEntryTarget(0, 'plan-checklist'),
+              updateSequence: 1,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            AcpOngoingActivityBar(
+              items: const [],
+              agents: const [],
+              board: board,
+              maxDetailHeight: 240,
+              onOpenAgent: (_) {},
+              onSelect: (_) {},
+              onExpandAllTasks: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('1/2 Active unfinished step'),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byType(AcpOngoingActivityBar));
+        await tester.pumpAndSettle();
+
+        // Compact preview matches the trigger's unfinished checklist rather
+        // than rendering the newer document plan.
+        expect(find.text('Active unfinished step'), findsOneWidget);
+        expect(find.text('All 2 tasks'), findsOneWidget);
+        expect(find.text('spec.md'), findsNothing);
+      },
+    );
   });
 }
