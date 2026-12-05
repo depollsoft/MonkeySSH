@@ -264,6 +264,7 @@ class AgentRuntimeActionResult {
     required this.output,
     this.exitCode,
     this.finishingInBackground = false,
+    this.verifiedRuntime,
   });
 
   /// Whether the remote command exited successfully.
@@ -279,4 +280,9 @@ class AgentRuntimeActionResult {
   /// the background (see [AgentRuntimeDefinition.backgroundUpdateExitCode]).
   /// A probe meanwhile can catch the installation half replaced.
   final bool finishingInBackground;
+
+  /// Fresh runtime state verified right after the action completed, when
+  /// available, so the caller can update that row without re-probing every
+  /// other agent on the host.
+  final AgentRuntimeInfo? verifiedRuntime;
 }
