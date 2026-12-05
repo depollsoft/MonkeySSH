@@ -926,7 +926,12 @@ AcpToolCallEntry _mapToolCall(
 
   final diffs = <AcpDiff>[];
   final audio = <AcpAudioClip>[];
-  final (images, outputText) = _extractRawToolOutput(entry.rawOutput);
+  final rawOutputForUser =
+      entry.imageResults == d.AcpToolImageResults.restricted
+      ? null
+      : entry.rawOutput;
+  final (images, outputText, trimmedImages, hiddenRawImage) =
+      _extractRawToolOutput(rawOutputForUser);
   final outputBlocks = <String>[];
   final resources = <AcpResourceRef>[];
   final terminalIds = <String>{};
@@ -1050,9 +1055,11 @@ AcpToolCallEntry _mapToolCall(
   final hasInlineMcpUi = rawMcpUiAttachments.any(
     (attachment) => attachment.inlineResource != null,
   );
-  final rawOutputForDisplay = hasInlineMcpUi
-      ? _stripMcpUiResourcesFromRawOutput(entry.rawOutput)
-      : entry.rawOutput;
+  final rawOutputForDisplay = hiddenRawImage
+      ? null
+      : hasInlineMcpUi
+      ? _stripMcpUiResourcesFromRawOutput(rawOutputForUser)
+      : rawOutputForUser;
   final formattedOutput =
       visibleOutputBlocks.isEmpty && images.isEmpty && audio.isEmpty
       ? (identical(rawOutputForDisplay, entry.rawOutput)
@@ -1197,7 +1204,7 @@ AcpToolCallEntry _mapToolCall(
       sessionLinks: sessionLinks.values.toList(growable: false),
       locations: mappedLocations,
       diffs: diffs,
-      images: _readImagePreviews(entry, presentation, images),
+      images: _readImagePreviews(entry, presentation, images, trimmedImages),
       audio: audio,
     ),
   );
@@ -1209,10 +1216,16 @@ List<AcpImageContent> _readImagePreviews(
   d.AcpToolCallEntry entry,
   AcpToolPresentation? presentation,
   List<AcpImageContent> images,
+  int trimmedImages,
 ) {
   if (presentation is! AcpReadToolPresentation ||
       entry.status != d.AcpToolStatus.completed ||
-      images.length > 1) {
+      images.length + trimmedImages > 1 ||
+      entry.imageResults == d.AcpToolImageResults.restricted ||
+      entry.imageResults == d.AcpToolImageResults.multiple ||
+      (images.isEmpty &&
+          trimmedImages == 0 &&
+          entry.imageResults != d.AcpToolImageResults.single)) {
     return images;
   }
   // Prefer the link the user can open: the input may be relative even when
@@ -1223,11 +1236,7 @@ List<AcpImageContent> _readImagePreviews(
       isSvgFileName(path) ||
       path.startsWith('//') ||
       path.startsWith(r'\\') ||
-      entry.locations.any((location) => location.path != path) ||
-      entry.content.whereType<d.AcpToolContentBlock>().any(
-        (block) =>
-            block.content is d.AcpImageContent && !_isForUser(block.content),
-      )) {
+      entry.locations.any((location) => location.path != path)) {
     return images;
   }
   // POSIX paths from tools are literal: do not decode '%' or strip '#'.
@@ -1264,18 +1273,27 @@ List<AcpImageContent> _readImagePreviews(
   );
 }
 
-(List<AcpImageContent>, List<String>) _extractRawToolOutput(Object? rawOutput) {
+(List<AcpImageContent>, List<String>, int, bool) _extractRawToolOutput(
+  Object? rawOutput,
+) {
   const maxImages = 8;
   const maxNodes = 256;
   final images = <AcpImageContent>[];
   final output = <String>[];
   var visitedNodes = 0;
+  var trimmedImages = 0;
+  var hiddenImage = false;
 
   void visit(Object? value, int depth) {
     if (visitedNodes++ >= maxNodes || value == null || depth > 6) return;
     if (value is Map) {
       final map = value;
       if (map['type']?.toString().toLowerCase() == 'image') {
+        if (map['annotations'] case {'audience': final List audience}
+            when audience.isNotEmpty && !audience.contains('user')) {
+          hiddenImage = true;
+          return;
+        }
         if (images.length >= maxImages) return;
         final data = map['data'] is String ? map['data']! as String : '';
         final mimeType = map['mimeType'] is String
@@ -1287,6 +1305,8 @@ List<AcpImageContent> _readImagePreviews(
         );
         if (image != null && !images.contains(image)) {
           images.add(image);
+        } else if (image == null && map['_truncated'] == true) {
+          trimmedImages++;
         }
         return;
       }
@@ -1323,7 +1343,7 @@ List<AcpImageContent> _readImagePreviews(
   }
 
   visit(rawOutput, 0);
-  return (images, output);
+  return (images, output, trimmedImages, hiddenImage);
 }
 
 bool _isRawMcpUiResourceEntry(Map<Object?, Object?> map) {

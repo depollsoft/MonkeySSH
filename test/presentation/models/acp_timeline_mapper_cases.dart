@@ -686,6 +686,67 @@ void registerAcpTimelineMapperTests() {
       },
     );
 
+    test('trimmed image reads retain their original audience through status updates', () {
+      const path = '/tmp/shot.png';
+      final data = 'AAAA' * 1024;
+      for (final visible in [true, false]) {
+        final history =
+            AcpTimelineBuilder(
+                limits: const AcpTimelineLimits(maxEntryBytes: 1024),
+              )
+              ..apply(
+                AcpToolCallUpdate(
+                  toolCallId: 'view',
+                  isInitial: true,
+                  toolKind: AcpToolKind.read,
+                  locations: const [AcpToolLocation(path: path)],
+                  content: [
+                    AcpToolContentBlock(
+                      content: AcpImageContent(
+                        data: data,
+                        mimeType: 'image/png',
+                        annotations: AcpAnnotations(
+                          audience: visible
+                              ? const ['user']
+                              : const ['assistant'],
+                        ),
+                      ),
+                    ),
+                  ],
+                  // The unannotated raw duplicate must not override typed visibility.
+                  rawOutput: visible ? null : {'type': 'image', 'data': data},
+                ),
+              )
+              ..apply(
+                const AcpToolCallUpdate(
+                  toolCallId: 'view',
+                  status: AcpToolStatus.completed,
+                ),
+              );
+        final timeline = history.snapshot();
+        expect((timeline.entries.single as AcpToolCallEntry).content, isEmpty);
+        List<String?> previews(AcpTimeline timeline) =>
+            (mapAcpSessionTimeline(_state(timeline: timeline)).single
+                    as p.AcpToolCallEntry)
+                .toolCall
+                .images
+                .map((image) => image.uri)
+                .toList();
+        expect(previews(timeline), visible ? [path] : isEmpty);
+        // ACP content updates replace, rather than append to, the old result.
+        history.apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'view',
+            content: [
+              AcpToolContentBlock(content: AcpTextContent('No preview')),
+            ],
+            rawOutput: <String, Object?>{},
+          ),
+        );
+        expect(previews(history.snapshot()), isEmpty);
+      }
+    });
+
     test('promotes textual unified diff output to a rich diff model', () {
       final timeline = AcpTimeline(
         entries: [

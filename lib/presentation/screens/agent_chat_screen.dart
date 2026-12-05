@@ -1613,8 +1613,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       return null;
     }
     if (uri.startsWith('file:')) {
-      final path = resolveAcpMarkdownPath(uri);
-      return (path != null && path.startsWith('/') && !path.startsWith('//'))
+      final parsed = Uri.tryParse(uri);
+      if (parsed == null) return null;
+      final String path;
+      try {
+        path = Uri.decodeComponent(parsed.path);
+      } on FormatException {
+        return null;
+      }
+      return path.startsWith('/') && !path.startsWith('//') && path != '/'
           ? _readRemoteImageBytes(path)
           : null;
     }

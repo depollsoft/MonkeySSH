@@ -2392,6 +2392,50 @@ void main() {
     expect((zoomDecode.width, zoomDecode.height), (2048, 128));
   });
 
+  testWidgets('file image URI preserves a literal colon suffix over SFTP', (
+    tester,
+  ) async {
+    const path = '/tmp/screen #1.png:42';
+    const uri = 'file:///tmp/screen%20%231.png:42';
+    final png = buildTestPng(80, 40);
+    final sftp = MockSftpClient();
+    final file = MockSftpFile();
+    when(() => sftp.stat(path))
+        .thenAnswer((_) async => SftpFileAttrs(size: png.length));
+    when(() => sftp.open(path)).thenAnswer((_) async => file);
+    when(file.read).thenAnswer((_) => Stream.value(png));
+    when(file.close).thenAnswer((_) async {});
+    final session = fakeAcpSession(
+      timeline: AcpTimeline(
+        entries: [
+          AcpMessageEntry(
+            role: AcpMessageRole.user,
+            order: 0,
+            content: const [
+              AcpImageContent(data: '', mimeType: 'image/png', uri: uri),
+            ],
+          ),
+        ],
+      ),
+    );
+    await tester.pumpWidget(
+      _wrap(
+        FakeAcpSessionManager(sessions: [session]),
+        hasActiveSshSession: true,
+        sftpClient: sftp,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(AcpInlineImage),
+        matching: find.byType(Image),
+      ),
+      findsOneWidget,
+    );
+    verify(() => sftp.open(path)).called(1);
+  });
+
   testWidgets('renders a persistent session rail on wide layouts', (
     tester,
   ) async {

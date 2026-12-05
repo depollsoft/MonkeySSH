@@ -1031,7 +1031,12 @@ void main() {}
             'AAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
         await tester.pumpWidget(
           wrap(
-            AcpInlineImage(image: AcpImageContent(uri: dataUri), maxBytes: 8),
+            AcpInlineImage(
+              image: AcpImageContent(dataUri: dataUri, uri: '/tmp/large.png'),
+              maxBytes: 8,
+              resolver: (_) =>
+                  fail('An oversized image must not trigger a file read'),
+            ),
           ),
         );
         await tester.pump();

@@ -52,7 +52,9 @@ String acpImageViewerTitle(AcpImageContent image) {
     return 'Image';
   }
   String? name;
-  if (uri.startsWith('/') || uri.startsWith('~')) {
+  if (uri.startsWith('/') ||
+      uri.startsWith('~') ||
+      RegExp('^[A-Za-z]:/').hasMatch(uri)) {
     name = uri.split('/').lastWhere((s) => s.isNotEmpty, orElse: () => '');
   } else {
     try {
@@ -420,7 +422,9 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
           image.dataUri ?? image.uri!,
           generation,
         );
-        if (_isCurrent(generation) && resolvedBytes == null) {
+        if (_isCurrent(generation) &&
+            resolvedBytes == null &&
+            _state == _ImageState.error) {
           await _tryFallback(generation);
         }
       case AcpImageSourceKind.fileUri:
