@@ -4733,31 +4733,66 @@ final class _V2TurnOutcome {
 }
 
 final class _V2SteerChunkEcho {
-  _V2SteerChunkEcho(this.blocks);
+  _V2SteerChunkEcho(
+    this.blocks, {
+    this.localMessageId,
+    int index = 0,
+    int textOffset = 0,
+    String? remoteId,
+    this.fromAmbiguousOther = false,
+  }) : _index = index,
+       _textOffset = textOffset,
+       _remoteId = _normalizeRemoteId(remoteId);
 
   final List<AcpContentBlock> blocks;
-  int _index = 0;
-  int _textOffset = 0;
+  final String? localMessageId;
+  int _index;
+  int _textOffset;
   String? _remoteId;
+  bool fromAmbiguousOther;
+
+  static String? _normalizeRemoteId(String? remoteId) =>
+      (remoteId == null || remoteId.isEmpty) ? null : remoteId;
 
   bool get complete => _index == blocks.length;
+  bool get hasChunkProgress => _index > 0 || _textOffset > 0;
+  String? get remoteId => _remoteId;
+
+  bool isCompatibleRemoteId(String? remoteId) {
+    final normalized = _normalizeRemoteId(remoteId);
+    return _remoteId == null || normalized == null || _remoteId == normalized;
+  }
+
+  void bindRemoteId(String? remoteId) {
+    final normalized = _normalizeRemoteId(remoteId);
+    if (normalized != null) {
+      _remoteId ??= normalized;
+    }
+  }
 
   void reset() {
     _index = 0;
     _textOffset = 0;
     _remoteId = null;
+    fromAmbiguousOther = false;
+  }
+
+  bool continueOnly(AcpContentBlock chunk, String? remoteId) {
+    if (complete) return false;
+    return _tryConsume(chunk, _normalizeRemoteId(remoteId));
   }
 
   bool advance(AcpContentBlock chunk, String? remoteId) {
     if (complete) return false;
-    if (_tryConsume(chunk, remoteId)) {
+    final normalized = _normalizeRemoteId(remoteId);
+    if (_tryConsume(chunk, normalized)) {
       return complete;
     }
     if (_index == 0 && _textOffset == 0 && _remoteId == null) {
       return false;
     }
     reset();
-    return _tryConsume(chunk, remoteId) && complete;
+    return _tryConsume(chunk, normalized) && complete;
   }
 
   bool _tryConsume(AcpContentBlock chunk, String? remoteId) {
@@ -4798,8 +4833,14 @@ final class _PendingV2Turn {
     this.priorLocalMessageId,
     this.steerLocalMessageId,
     this.steerContent,
-    int ignoredPriorSameContentEchoes = 0,
-  }) : _ignoredPriorSameContentEchoes = ignoredPriorSameContentEchoes;
+    Iterable<_V2SteerChunkEcho> ignoredPriorEchoes = const [],
+    Iterable<String> knownPriorRemoteMessageIds = const [],
+  }) : _ignoredPriorEchoes = List<_V2SteerChunkEcho>.of(ignoredPriorEchoes),
+       _knownPriorRemoteMessageIds = {
+         for (final id in knownPriorRemoteMessageIds)
+           if (id.isNotEmpty) id,
+         for (final echo in ignoredPriorEchoes) ?echo.remoteId,
+       };
 
   final _BridgeAttachment attachment;
   final bool wasForegroundActiveAtDispatch;
@@ -4813,12 +4854,78 @@ final class _PendingV2Turn {
   bool sawPriorForegroundIdle = false;
   bool consumedByPriorTurn = false;
   bool sawSteerEcho = false;
-  int _ignoredPriorSameContentEchoes;
+  final List<_V2SteerChunkEcho> _ignoredPriorEchoes;
+  final Set<String> _knownPriorRemoteMessageIds;
   _V2SteerChunkEcho? _steerChunkEcho;
-  _V2SteerChunkEcho? _ignoredPriorChunkEcho;
   _V2TurnOutcome? bufferedFastIdleOutcome;
 
-  bool observeUserMessageEcho(List<AcpContentBlock> incoming) {
+  bool isKnownPriorRemoteMessageId(String? remoteId) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    return normalized != null &&
+        _knownPriorRemoteMessageIds.contains(normalized);
+  }
+
+  void bindPriorRemoteMessageId(String localMessageId, String remoteMessageId) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteMessageId);
+    if (normalized == null) return;
+    _knownPriorRemoteMessageIds.add(normalized);
+    for (final prior in _ignoredPriorEchoes) {
+      if (prior.localMessageId == localMessageId) {
+        prior.bindRemoteId(normalized);
+      }
+    }
+  }
+
+  void observeKnownPriorUserMessage({
+    String? localMessageId,
+    String? remoteId,
+  }) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    if (normalized != null) {
+      _knownPriorRemoteMessageIds.add(normalized);
+    }
+    _ignoredPriorEchoes.removeWhere(
+      (prior) =>
+          (localMessageId != null && prior.localMessageId == localMessageId) ||
+          (normalized != null && prior.remoteId == normalized),
+    );
+  }
+
+  void observeKnownPriorChunkEcho(
+    AcpContentBlock chunk, {
+    String? localMessageId,
+    String? remoteId,
+  }) {
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    if (normalized != null) {
+      _knownPriorRemoteMessageIds.add(normalized);
+    }
+    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+      final prior = _ignoredPriorEchoes[i];
+      final matchesByLocal =
+          localMessageId != null && prior.localMessageId == localMessageId;
+      final matchesByRemote =
+          normalized != null && prior.remoteId == normalized;
+      if (!matchesByLocal && !matchesByRemote) continue;
+      if (prior.continueOnly(chunk, normalized)) {
+        if (prior.complete) {
+          _ignoredPriorEchoes.removeAt(i);
+        }
+        return;
+      }
+      if (prior.fromAmbiguousOther && matchesByRemote) {
+        prior.reset();
+        return;
+      }
+      _ignoredPriorEchoes.removeAt(i);
+      return;
+    }
+  }
+
+  bool observeUserMessageEcho(
+    List<AcpContentBlock> incoming, {
+    String? remoteId,
+  }) {
     final expected = steerContent;
     if (sawSteerEcho ||
         expected == null ||
@@ -4832,9 +4939,14 @@ final class _PendingV2Turn {
         return false;
       }
     }
-    if (_ignoredPriorSameContentEchoes > 0) {
-      _ignoredPriorSameContentEchoes--;
-      _ignoredPriorChunkEcho = null;
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+      final prior = _ignoredPriorEchoes[i];
+      if (!prior.isCompatibleRemoteId(normalized)) continue;
+      _ignoredPriorEchoes.removeAt(i);
+      if (normalized != null) {
+        _knownPriorRemoteMessageIds.add(normalized);
+      }
       return false;
     }
     sawSteerEcho = true;
@@ -4844,20 +4956,61 @@ final class _PendingV2Turn {
   bool observeUserMessageChunkEcho(AcpContentBlock chunk, String? remoteId) {
     final expected = steerContent;
     if (sawSteerEcho || expected == null || expected.isEmpty) return false;
-    if (_ignoredPriorSameContentEchoes > 0) {
-      final prior = _ignoredPriorChunkEcho ??= _V2SteerChunkEcho(expected);
-      if (prior.advance(chunk, remoteId)) {
-        _ignoredPriorSameContentEchoes--;
-        _ignoredPriorChunkEcho = null;
-        return false;
+    final normalized = _V2SteerChunkEcho._normalizeRemoteId(remoteId);
+
+    final activeSteer = _steerChunkEcho;
+    if (activeSteer != null &&
+        activeSteer.hasChunkProgress &&
+        activeSteer.isCompatibleRemoteId(normalized) &&
+        activeSteer.continueOnly(chunk, normalized)) {
+      if (activeSteer.complete) {
+        sawSteerEcho = true;
+        return true;
       }
-      if (prior._index > 0 || prior._textOffset > 0) {
-        return false;
-      }
-      _ignoredPriorChunkEcho = null;
+      return false;
     }
+
+    var matchedPriorIndex = -1;
+    for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+      final prior = _ignoredPriorEchoes[i];
+      if (prior.hasChunkProgress && prior.continueOnly(chunk, normalized)) {
+        matchedPriorIndex = i;
+        break;
+      }
+    }
+    if (matchedPriorIndex < 0) {
+      if (normalized == null) {
+        for (var i = _ignoredPriorEchoes.length - 1; i >= 0; i--) {
+          final prior = _ignoredPriorEchoes[i];
+          if (!prior.hasChunkProgress || prior.remoteId != null) continue;
+          if (prior.fromAmbiguousOther) {
+            prior.reset();
+          } else {
+            _ignoredPriorEchoes.removeAt(i);
+          }
+        }
+      }
+      for (var i = 0; i < _ignoredPriorEchoes.length; i++) {
+        final prior = _ignoredPriorEchoes[i];
+        if (!prior.hasChunkProgress && prior.continueOnly(chunk, normalized)) {
+          matchedPriorIndex = i;
+          break;
+        }
+      }
+    }
+    if (matchedPriorIndex >= 0) {
+      final prior = _ignoredPriorEchoes[matchedPriorIndex];
+      if (normalized != null) {
+        _knownPriorRemoteMessageIds.add(normalized);
+      }
+      if (prior.complete) {
+        _ignoredPriorEchoes.removeAt(matchedPriorIndex);
+      }
+      return false;
+    }
+
     final matcher = _steerChunkEcho ??= _V2SteerChunkEcho(expected);
-    if (matcher.advance(chunk, remoteId)) {
+    if (matcher.advance(chunk, normalized)) {
       sawSteerEcho = true;
       return true;
     }
@@ -4865,8 +5018,9 @@ final class _PendingV2Turn {
   }
 
   void clearPriorTurnPendingEcho() {
-    _ignoredPriorSameContentEchoes = 0;
-    _ignoredPriorChunkEcho = null;
+    final priorId = priorLocalMessageId;
+    if (priorId == null) return;
+    _ignoredPriorEchoes.removeWhere((prior) => prior.localMessageId == priorId);
   }
 
   void settle(_V2TurnOutcome outcome) {
@@ -7105,17 +7259,24 @@ class _SessionController {
     switch (update) {
       case AcpMessageUpdate(kind: 'user_message'):
         if (acpMetaIsSubagentTurn(update.meta) || !update.hasContent) return;
-        if (update.messageId.isNotEmpty) {
+        final messageId = update.messageId;
+        if (messageId.isNotEmpty) {
           final mapped =
-              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000${update.messageId}'];
-          if (mapped != null && mapped != pendingSteer.steerLocalMessageId) {
-            if (mapped == pendingSteer.priorLocalMessageId) {
-              pendingSteer.clearPriorTurnPendingEcho();
-            }
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'] ??
+              _timelineBuilder.localUserMessageIdForEchoedRemoteId(messageId);
+          if ((mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
+              pendingSteer.isKnownPriorRemoteMessageId(messageId)) {
+            pendingSteer.observeKnownPriorUserMessage(
+              localMessageId: mapped,
+              remoteId: messageId,
+            );
             return;
           }
         }
-        if (pendingSteer.observeUserMessageEcho(update.content)) {
+        if (pendingSteer.observeUserMessageEcho(
+          update.content,
+          remoteId: messageId,
+        )) {
           pendingSteer.sent = true;
           if (_isPriorTurnActiveForSteer(pendingSteer)) {
             pendingSteer.consumedByPriorTurn = true;
@@ -7126,11 +7287,15 @@ class _SessionController {
         final messageId = update.messageId;
         if (messageId != null && messageId.isNotEmpty) {
           final mapped =
-              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'];
-          if (mapped != null && mapped != pendingSteer.steerLocalMessageId) {
-            if (mapped == pendingSteer.priorLocalMessageId) {
-              pendingSteer.clearPriorTurnPendingEcho();
-            }
+              _remoteToLocalUserMessageIds['${_key.acpSessionId}\u0000$messageId'] ??
+              _timelineBuilder.localUserMessageIdForEchoedRemoteId(messageId);
+          if ((mapped != null && mapped != pendingSteer.steerLocalMessageId) ||
+              pendingSteer.isKnownPriorRemoteMessageId(messageId)) {
+            pendingSteer.observeKnownPriorChunkEcho(
+              update.content,
+              localMessageId: mapped,
+              remoteId: messageId,
+            );
             return;
           }
         }
@@ -7491,12 +7656,29 @@ class _SessionController {
     }
   }
 
+  String? _remoteIdForLocalUserPrompt(String localMessageId) {
+    final prefix = '${_key.acpSessionId}\u0000';
+    for (final MapEntry(:key, :value) in _remoteToLocalUserMessageIds.entries) {
+      if (value == localMessageId && key.startsWith(prefix)) {
+        return key.substring(prefix.length);
+      }
+    }
+    return null;
+  }
+
   void _correlateUserPromptMessageId({
     required String sessionId,
     required String localMessageId,
     required String remoteMessageId,
   }) {
     if (remoteMessageId == localMessageId) return;
+    if (sessionId == _key.acpSessionId) {
+      final pendingSteer = _pendingV2SteerTurn;
+      if (pendingSteer != null &&
+          localMessageId != pendingSteer.steerLocalMessageId) {
+        pendingSteer.bindPriorRemoteMessageId(localMessageId, remoteMessageId);
+      }
+    }
     final correlationKey = '$sessionId\u0000$remoteMessageId';
     final alreadyMaterialized = _timelineBuilder.snapshot().entries.any(
       (entry) =>
@@ -8398,6 +8580,27 @@ class _SessionController {
     final active = _activePrompt;
     final activeV2Turn = _pendingV2Turn;
     _applyReceivedSessionUpdates();
+    final ignoredPriorEchoes = [
+      for (final pending in _timelineBuilder.pendingPromptEchoesMatching(
+        queued.content,
+      ))
+        _V2SteerChunkEcho(
+          queued.content,
+          localMessageId: pending.localMessageId,
+          index: pending.index,
+          textOffset: pending.textOffset,
+          remoteId:
+              (pending.remoteMessageId != null &&
+                  pending.remoteMessageId!.isNotEmpty &&
+                  pending.remoteMessageId != pending.localMessageId)
+              ? pending.remoteMessageId
+              : _remoteIdForLocalUserPrompt(pending.localMessageId),
+          fromAmbiguousOther: pending.fromAmbiguousOther,
+        ),
+    ];
+    final knownPriorRemoteMessageIds = <String>[
+      if (active != null) ?_remoteIdForLocalUserPrompt(active.localMessageId),
+    ];
     final steerTurn = _PendingV2Turn(
       attachment: steerAttachment,
       // When an owned Turn 1 is active, _pendingV2Turn absorbs Turn 1's idle.
@@ -8408,8 +8611,8 @@ class _SessionController {
       priorLocalMessageId: active?.localMessageId,
       steerLocalMessageId: messageId,
       steerContent: queued.content,
-      ignoredPriorSameContentEchoes:
-          _timelineBuilder.hasPendingLocalEchoMatching(queued.content) ? 1 : 0,
+      ignoredPriorEchoes: ignoredPriorEchoes,
+      knownPriorRemoteMessageIds: knownPriorRemoteMessageIds,
     );
     _pendingV2SteerTurn = steerTurn;
     _timelineBuilder.expectSteerEcho(messageId, queued.content);
@@ -8931,6 +9134,19 @@ class _SessionController {
             onSent: () {
               sent = true;
               v2Turn?.sent = true;
+            },
+            onResponseReceived: (result) {
+              if (result.messageId case final remoteId?
+                  when remoteId.isNotEmpty) {
+                final pendingSteer = _pendingV2SteerTurn;
+                if (pendingSteer != null &&
+                    queued.localMessageId != pendingSteer.steerLocalMessageId) {
+                  pendingSteer.bindPriorRemoteMessageId(
+                    queued.localMessageId,
+                    remoteId,
+                  );
+                }
+              }
             },
           );
           if (ackOrResult.messageId case final remoteMessageId?

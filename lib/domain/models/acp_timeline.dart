@@ -1381,6 +1381,35 @@ final class _PromptEcho {
   }
 }
 
+/// Snapshot of a pending local prompt's live echo progress.
+@immutable
+final class AcpPendingPromptEcho {
+  /// Creates a snapshot of a pending local prompt's live echo progress.
+  const AcpPendingPromptEcho({
+    required this.localMessageId,
+    required this.index,
+    required this.textOffset,
+    this.remoteMessageId,
+    this.fromAmbiguousOther = false,
+  });
+
+  /// Local message identifier awaiting echo completion.
+  final String localMessageId;
+
+  /// Index of the next content block awaiting echo matching.
+  final int index;
+
+  /// Character offset within the current text block already matched.
+  final int textOffset;
+
+  /// Remote message identifier already observed for this echo, if any.
+  final String? remoteMessageId;
+
+  /// Whether [index], [textOffset], and [remoteMessageId] came from an
+  /// ambiguous chunk match shared with a prompt of different content.
+  final bool fromAmbiguousOther;
+}
+
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
 ///
 /// The builder groups user/agent/thought content chunks by message identifier
@@ -1515,20 +1544,54 @@ class AcpTimelineBuilder {
   void expectSteerEcho(String messageId, List<AcpContentBlock> content) =>
       _rememberPromptEcho(messageId, content);
 
-  /// Whether the active local prompt still awaits a live echo with [content].
-  bool hasPendingLocalEchoMatching(List<AcpContentBlock> content) {
-    final pendingId = _pendingLocalUserMessageId;
-    if (pendingId == null) return false;
-    final echo = _promptEchoes[pendingId];
-    if (echo == null || echo.blocks.length != content.length) return false;
+  /// Returns pending live echoes whose full content matches [content],
+  /// preserving any partial chunk progress and observed remote message ID.
+  List<AcpPendingPromptEcho> pendingPromptEchoesMatching(
+    List<AcpContentBlock> content,
+  ) {
+    if (_promptEchoes.isEmpty || content.isEmpty) return const [];
     const equality = DeepCollectionEquality();
-    for (var i = 0; i < content.length; i++) {
-      if (!equality.equals(echo.blocks[i].toJson(), content[i].toJson())) {
-        return false;
+    final matchingIds = <String>{};
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.blocks.length != content.length) continue;
+      var same = true;
+      for (var i = 0; i < content.length; i++) {
+        if (!equality.equals(value.blocks[i].toJson(), content[i].toJson())) {
+          same = false;
+          break;
+        }
       }
+      if (same) matchingIds.add(key);
     }
-    return true;
+    if (matchingIds.isEmpty) return const [];
+    final ambiguousHasOther = _ambiguousEchoes.keys.any(
+      (id) => !matchingIds.contains(id),
+    );
+    var usedAmbiguousProgress = false;
+    final matches = <AcpPendingPromptEcho>[];
+    for (final id in matchingIds) {
+      final ambiguous = !usedAmbiguousProgress ? _ambiguousEchoes[id] : null;
+      if (ambiguous != null) {
+        usedAmbiguousProgress = true;
+      }
+      final active = ambiguous ?? _promptEchoes[id]!;
+      matches.add(
+        AcpPendingPromptEcho(
+          localMessageId: id,
+          index: active.index,
+          textOffset: active.textOffset,
+          remoteMessageId: active.remoteId,
+          fromAmbiguousOther: ambiguous != null && ambiguousHasOther,
+        ),
+      );
+    }
+    return matches;
   }
+
+  /// Returns the local user message identifier bound to [remoteMessageId]
+  /// when a live echo already matched it, or `null` otherwise.
+  String? localUserMessageIdForEchoedRemoteId(String remoteMessageId) =>
+      _echoedRemoteUserMessageIds[remoteMessageId];
 
   void _rememberEchoedRemoteUserMessageId(
     String remoteMessageId,
@@ -2327,26 +2390,45 @@ class AcpTimelineBuilder {
   }) {
     if (_promptEchoes.isEmpty) return false;
     const equality = DeepCollectionEquality();
-    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
-      if (value.blocks.length != incoming.length) continue;
-      var matches = true;
+    bool blocksMatch(_PromptEcho value) {
+      if (value.blocks.length != incoming.length) return false;
       for (var i = 0; i < incoming.length; i++) {
         if (!equality.equals(value.blocks[i].toJson(), incoming[i].toJson())) {
-          matches = false;
-          break;
+          return false;
         }
       }
-      if (!matches) continue;
-      _promptEchoes.remove(key);
-      _ambiguousEchoes.remove(key);
-      if (key == _pendingLocalUserMessageId) {
-        _clearPendingUserEcho();
+      return true;
+    }
+
+    final correlated = _promptEchoes[remoteMessageId];
+    if (correlated != null && blocksMatch(correlated)) {
+      _finishConsumedPromptEchoUpsert(remoteMessageId, remoteMessageId);
+      return true;
+    }
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.remoteId != null &&
+          remoteMessageId.isNotEmpty &&
+          value.remoteId != remoteMessageId) {
+        continue;
       }
-      _promoteQueuedPromptIfPresent(key);
-      _rememberEchoedRemoteUserMessageId(remoteMessageId, key);
+      if (!blocksMatch(value)) continue;
+      _finishConsumedPromptEchoUpsert(key, remoteMessageId);
       return true;
     }
     return false;
+  }
+
+  void _finishConsumedPromptEchoUpsert(
+    String localMessageId,
+    String remoteMessageId,
+  ) {
+    _promptEchoes.remove(localMessageId);
+    _ambiguousEchoes.remove(localMessageId);
+    if (localMessageId == _pendingLocalUserMessageId) {
+      _clearPendingUserEcho();
+    }
+    _promoteQueuedPromptIfPresent(localMessageId);
+    _rememberEchoedRemoteUserMessageId(remoteMessageId, localMessageId);
   }
 
   void _applyToolCall(
@@ -3064,10 +3146,22 @@ class AcpTimelineBuilder {
     Map<String, _PromptEcho> candidates,
     AcpContentBlock chunk,
     String? remoteId,
-  ) => {
-    for (final MapEntry(:key, :value) in candidates.entries)
-      key: ?value.advance(chunk, remoteId),
-  };
+  ) {
+    if (remoteId != null) {
+      final correlated = candidates[remoteId];
+      if (correlated != null) {
+        final advanced = correlated.advance(
+          chunk,
+          correlated.remoteId == null ? remoteId : null,
+        );
+        return advanced == null ? const {} : {remoteId: advanced};
+      }
+    }
+    return {
+      for (final MapEntry(:key, :value) in candidates.entries)
+        key: ?value.advance(chunk, remoteId),
+    };
+  }
 
   void _recordEchoMatches(Map<String, _PromptEcho> matches) {
     if (matches.length == 1 || matches.values.every((echo) => echo.complete)) {
@@ -3083,6 +3177,9 @@ class AcpTimelineBuilder {
     _ambiguousEchoes.clear();
     if (match.value.complete) {
       _promptEchoes.remove(match.key);
+      if (match.value.remoteId case final remoteId? when remoteId.isNotEmpty) {
+        _rememberEchoedRemoteUserMessageId(remoteId, match.key);
+      }
     } else {
       _promptEchoes[match.key] = match.value;
     }
