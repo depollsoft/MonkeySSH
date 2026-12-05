@@ -404,6 +404,105 @@ func TestHandoffDelegateTaskAsyncMentionsRequestedModel(t *testing.T) {
 	child.turns <- handoffTestTurn{message: "Done."}
 }
 
+func TestHandoffDelegateTaskReplyBeforeNotificationOrdering(t *testing.T) {
+	t.Run("set_config_option reply before config_option_update", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"id":"llm_model","category":"model","type":"select","currentValue":"gpt-5.4","options":[` +
+			`{"value":"gpt-5.4","name":"GPT-5.4"},` +
+			`{"value":"gpt-5.4-pro","name":"GPT-5.4 Pro"}` +
+			`]}]}`
+		child.afterModelReply = func(method string) {
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"llm_model","type":"select","currentValue":"gpt-5.4"}]}}}`)
+			}()
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Review","summary":"Review","model":"gpt-5.4-pro","wait_seconds":10}`)
+		if !isError || !strings.Contains(text, `Codex did not switch to model "gpt-5.4-pro" (kept "gpt-5.4").`) {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt should not have been sent: %q", prompt)
+		default:
+		}
+	})
+
+	t.Run("set_model reply before current_model_update", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = `{"sessionId":"child-1","models":{"currentModelId":"claude-sonnet-4-6","availableModels":[` +
+			`{"modelId":"claude-sonnet-4-6","name":"Claude Sonnet 4.6"},` +
+			`{"modelId":"claude-opus-4-6","name":"Claude Opus 4.6"}` +
+			`]}}`
+		child.afterModelReply = func(method string) {
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"current_model_update","currentModelId":"claude-sonnet-4-6"}}}`)
+			}()
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Review","summary":"Review","model":"claude-opus-4-6","wait_seconds":10}`)
+		if !isError || !strings.Contains(text, `Codex did not switch to model "claude-opus-4-6" (kept "claude-sonnet-4-6").`) {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt should not have been sent: %q", prompt)
+		default:
+		}
+	})
+}
+
+func TestHandoffStopCancelsBlockedModelSwitch(t *testing.T) {
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	child := newHandoffTestAgent(t, "Should not run.")
+	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[` +
+		`{"value":"gpt-5.4","name":"GPT-5.4"},` +
+		`{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}` +
+		`]}]}`
+	child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+		<-unblock
+		return `{}`, ""
+	}
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+	text, isError := rig.call("delegate_task",
+		`{"agent":"codex","task":"Review","summary":"Review","model":"gpt-5.4-mini"}`)
+	if isError {
+		t.Fatalf("delegate_task = %q", text)
+	}
+	select {
+	case <-child.modelCalls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected blocked session/set_config_option request")
+	}
+
+	cancelText, cancelErr := rig.call("task_cancel", `{"task_id":"t1"}`)
+	if cancelErr {
+		t.Fatalf("task_cancel = %q", cancelText)
+	}
+
+	// Task must settle promptly as stopped rather than waiting for handoffSetupTimeout.
+	statusText, statusErr := rig.call("task_status", `{"task_id":"t1","wait_seconds":5}`)
+	if statusErr || !strings.Contains(statusText, "was stopped") {
+		t.Fatalf("task_status = %q (error %v), want stopped", statusText, statusErr)
+	}
+	select {
+	case prompt := <-child.prompts:
+		t.Fatalf("prompt should not have been sent after cancel: %q", prompt)
+	default:
+	}
+}
+
 func TestFormatHandoffModelListTruncates(t *testing.T) {
 	models := []handoffModelOption{
 		{id: "m1", name: "Model 1"},

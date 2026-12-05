@@ -203,6 +203,7 @@ type handoffTestAgent struct {
 	initResult       string
 	newSessionResult string
 	onModelRequest   func(method string, params json.RawMessage) (result string, rpcErr string)
+	afterModelReply  func(method string)
 }
 
 type handoffTestTurn struct {
@@ -293,9 +294,15 @@ func (a *handoffTestAgent) run(lines <-chan string) {
 						res = `{}`
 					}
 					a.publish(`{"jsonrpc":"2.0","id":%s,"result":%s}`, message.ID, res)
+					if a.afterModelReply != nil {
+						a.afterModelReply(message.Method)
+					}
 					continue
 				}
 				a.publish(`{"jsonrpc":"2.0","id":%s,"result":{}}`, message.ID)
+				if a.afterModelReply != nil {
+					a.afterModelReply(message.Method)
+				}
 			case "session/prompt":
 				var params struct {
 					Prompt []struct {

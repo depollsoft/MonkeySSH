@@ -86,14 +86,18 @@ type handoffTask struct {
 	// The rest is guarded by the bridge state's mu.
 	// childSession is the session the agent opened, once it has.
 	childSession string
+	// setupCancel cancels in-flight setup requests (initialize, session/new,
+	// model switch) when the task is stopped before prompting begins.
+	setupCancel context.CancelFunc
 	// modelOptionID is the config option id used to switch this task's model.
 	modelOptionID string
 	// observedModel records the latest model id reported via session/update
 	// (current_model_update or config_option_update); observedModelSeq bumps
-	// on each update so applyHandoffModel can tell whether one arrived during
-	// the switch request.
+	// on each update and closes observedModelCh so applyHandoffModel can wait
+	// briefly for a post-reply notification.
 	observedModel    string
 	observedModelSeq uint64
+	observedModelCh  chan struct{}
 	// closed is set once the agent was stopped; the task keeps its result.
 	closed bool
 	// relayed holds the agent's requests that wait for a client's answer,
@@ -673,8 +677,12 @@ func (s *handoffBridgeState) stopTask(b *acpBridge, task *handoffTask, quiet boo
 		task.quiet = true
 	}
 	childSession := task.childSession
+	setupCancel := task.setupCancel
 	s.mu.Unlock()
 	s.syncBusy(b, task.session)
+	if setupCancel != nil {
+		setupCancel()
+	}
 	var err error
 	if childSession != "" {
 		err = task.child.hostNotify("session/cancel", map[string]string{"sessionId": childSession})
@@ -854,9 +862,31 @@ func (s *handoffBridgeState) driveTurn(
 	s.mu.Unlock()
 	if session == "" {
 		ctx, cancel := context.WithTimeout(s.ctx, handoffSetupTimeout)
-		defer cancel()
+		s.mu.Lock()
+		stopped := task.stopRequested
+		if !stopped {
+			task.setupCancel = cancel
+		}
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			task.setupCancel = nil
+			s.mu.Unlock()
+			cancel()
+		}()
+		if stopped {
+			return handoffTaskCancelled, "It was stopped before it started."
+		}
+		isStopped := func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return task.stopRequested
+		}
 		initRaw, err := child.hostRequest(ctx, "initialize", initialize)
 		if err != nil {
+			if isStopped() {
+				return handoffTaskCancelled, "It was stopped before it started."
+			}
 			return handoffTaskFailed, handoffSetupProblem(label, err)
 		}
 		isV2 := isAcpV2InitializeResult(initRaw)
@@ -865,6 +895,9 @@ func (s *handoffBridgeState) driveTurn(
 			"mcpServers": []any{},
 		})
 		if err != nil {
+			if isStopped() {
+				return handoffTaskCancelled, "It was stopped before it started."
+			}
 			return handoffTaskFailed, handoffSetupProblem(label, err)
 		}
 		session = acpSessionID(raw)
@@ -881,25 +914,21 @@ func (s *handoffBridgeState) driveTurn(
 			s.mu.Unlock()
 		}
 		if task.model != "" {
-			s.mu.Lock()
-			stopped := task.stopRequested
-			s.mu.Unlock()
-			if stopped {
+			if isStopped() {
 				return handoffTaskCancelled, "It was stopped before it started."
 			}
 			if problem := s.applyHandoffModel(ctx, task, child, label, session, isV2, spec, task.model); problem != "" {
-				s.mu.Lock()
-				stopped = task.stopRequested
-				s.mu.Unlock()
-				if stopped {
+				if isStopped() {
 					return handoffTaskCancelled, "It was stopped before it started."
 				}
 				return handoffTaskFailed, problem
 			}
 		}
 		s.mu.Lock()
-		task.childSession = session
-		stopped := task.stopRequested
+		stopped = task.stopRequested
+		if !stopped {
+			task.childSession = session
+		}
 		s.mu.Unlock()
 		if stopped {
 			return handoffTaskCancelled, "It was stopped before it started."

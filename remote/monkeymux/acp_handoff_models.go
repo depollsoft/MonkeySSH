@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -15,6 +16,11 @@ const (
 	handoffMaxOptionDepth    = 4
 	handoffMaxModelLabelClip = 80
 )
+
+// handoffModelUpdateWait bounds how long applyHandoffModel waits for a
+// post-reply current_model_update or config_option_update notification when
+// the switch RPC itself returned an empty response.
+var handoffModelUpdateWait = 50 * time.Millisecond
 
 type handoffModelOption struct {
 	id        string
@@ -380,7 +386,48 @@ func (s *handoffBridgeState) observeHandoffModelUpdate(task *handoffTask, params
 	s.mu.Lock()
 	task.observedModel = reported
 	task.observedModelSeq++
+	if task.observedModelCh != nil {
+		close(task.observedModelCh)
+		task.observedModelCh = nil
+	}
 	s.mu.Unlock()
+}
+
+func (s *handoffBridgeState) waitObservedModelAfter(
+	ctx context.Context,
+	task *handoffTask,
+	beforeSeq uint64,
+) (string, error) {
+	s.mu.Lock()
+	if task.observedModelSeq > beforeSeq {
+		reported := task.observedModel
+		s.mu.Unlock()
+		return reported, nil
+	}
+	if handoffModelUpdateWait <= 0 {
+		s.mu.Unlock()
+		return "", ctx.Err()
+	}
+	ch := task.observedModelCh
+	if ch == nil {
+		ch = make(chan struct{})
+		task.observedModelCh = ch
+	}
+	s.mu.Unlock()
+	timer := time.NewTimer(handoffModelUpdateWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if task.observedModelSeq > beforeSeq {
+		return task.observedModel, nil
+	}
+	return "", nil
 }
 
 func parseHandoffSetModelResult(raw json.RawMessage) string {
@@ -440,15 +487,6 @@ func (s *handoffBridgeState) applyHandoffModel(
 	beforeSeq := task.observedModelSeq
 	s.mu.Unlock()
 
-	observedAfter := func() string {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if task.observedModelSeq > beforeSeq {
-			return task.observedModel
-		}
-		return ""
-	}
-
 	if spec.optionID != "" {
 		params := map[string]any{
 			"sessionId": session,
@@ -474,7 +512,10 @@ func (s *handoffBridgeState) applyHandoffModel(
 			}
 		}
 		if reported == "" {
-			reported = observedAfter()
+			reported, err = s.waitObservedModelAfter(ctx, task, beforeSeq)
+			if err != nil {
+				return handoffModelSwitchProblem(label, targetID, err)
+			}
 		}
 		return verifyHandoffModelApplied(label, targetID, reported, spec)
 	}
@@ -490,7 +531,10 @@ func (s *handoffBridgeState) applyHandoffModel(
 	}
 	reported := parseHandoffSetModelResult(raw)
 	if reported == "" {
-		reported = observedAfter()
+		reported, err = s.waitObservedModelAfter(ctx, task, beforeSeq)
+		if err != nil {
+			return handoffModelSwitchProblem(label, targetID, err)
+		}
 	}
 	return verifyHandoffModelApplied(label, targetID, reported, spec)
 }
