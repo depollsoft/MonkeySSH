@@ -1039,6 +1039,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   _NativeAcpLaunchState? _nativeAcpLaunchState;
   var _nativeAcpLaunchGeneration = 0;
   var _nativeAcpWindowRequestGeneration = 0;
+  var _nativeAcpNavigationGeneration = 0;
   Completer<void>? _nativeAcpWindowCancellation;
   final Map<String, AcpChatScrollState> _nativeAcpScrollStates = {};
   String? _connectionOpenedWorkingDirectory;
@@ -9839,12 +9840,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? requestedSessionId,
     String? requestedSessionRef,
     int? requestGeneration,
+    bool restoringViewport = false,
   }) {
     // A queued open re-enters here once the previous one settles, possibly
     // after this screen was disposed or switched to another session. Nothing
     // below may pause parsing or call setState for a session it doesn't own.
     if (!mounted || !identical(sshSession, _activeSession())) {
       return Future<void>.value();
+    }
+    if (!restoringViewport) {
+      _nativeAcpNavigationGeneration++;
     }
     final opening = _openingNativeAcpWindow;
     if (opening != null &&
@@ -9880,6 +9885,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionId: requestedSessionId,
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
+          restoringViewport: restoringViewport,
         ),
       );
     }
@@ -10294,6 +10300,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
+    _nativeAcpNavigationGeneration++;
     // A window still attaching in the background loads at full speed now
     // that the user is looking at it, and enters recents.
     ref.read(acpSessionManagerProvider).adoptBackgroundReconnect(key);
@@ -10340,35 +10347,44 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     SshSession session,
     AcpSessionKey closedKey,
   ) async {
+    final restorationGeneration = _nativeAcpNavigationGeneration;
     bool stillShowingClosedSession() =>
         mounted &&
         _connectionId == session.connectionId &&
-        _activeNativeAcpSessionKey == closedKey;
+        _activeNativeAcpSessionKey == closedKey &&
+        _nativeAcpNavigationGeneration == restorationGeneration;
     if (!stillShowingClosedSession()) return;
-    final sessionName = _tmuxSessionName;
-    if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
-        sessionName != null) {
-      // The server chooses the replacement window. Its previous snapshot may
-      // still name the closed window, and a native replacement has no terminal UI.
-      final windows = await _monkeyMuxService.listWindows(session, sessionName);
-      if (!stillShowingClosedSession()) return;
-      final active = activeTmuxWindow(windows);
-      if (active != null &&
-          active.isNativeAcp &&
-          active.nativeAcpBridgeId != closedKey.bridgeId) {
-        await _openServerOwnedNativeAcpWindow(
+    try {
+      final sessionName = _tmuxSessionName;
+      if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+          sessionName != null) {
+        // The server chooses the replacement window. Its previous snapshot may
+        // still name the closed window, and a native replacement has no terminal UI.
+        final windows = await _monkeyMuxService.listWindows(
           session,
-          windowIndex: active.index,
-          windowId: active.id,
-          bridgeId: active.nativeAcpBridgeId!,
-          providerId: active.nativeAcpProviderId!,
-          workingDirectory: active.currentPath,
+          sessionName,
         );
-        return;
+        if (!stillShowingClosedSession()) return;
+        final active = activeTmuxWindow(windows);
+        if (active != null &&
+            active.isNativeAcp &&
+            active.nativeAcpBridgeId != closedKey.bridgeId) {
+          final opening = _openServerOwnedNativeAcpWindow(
+            session,
+            windowIndex: active.index,
+            windowId: active.id,
+            bridgeId: active.nativeAcpBridgeId!,
+            providerId: active.nativeAcpProviderId!,
+            workingDirectory: active.currentPath,
+            restoringViewport: true,
+          );
+          await opening;
+        }
       }
-    }
-    if (stillShowingClosedSession()) {
-      _showTerminalViewport();
+    } finally {
+      if (stillShowingClosedSession()) {
+        _showTerminalViewport();
+      }
     }
   }
 
@@ -10376,6 +10392,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted || _activeNativeAcpSessionKey == null) {
       return;
     }
+    _nativeAcpNavigationGeneration++;
     final session = _observedSession ?? _activeSession();
     // Paint the frozen terminal immediately. Only after that first frame do we
     // resume parsing and request one frame-budgeted MonkeyMux replay, so the
