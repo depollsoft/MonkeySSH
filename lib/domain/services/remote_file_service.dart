@@ -1194,12 +1194,20 @@ class RemoteFileService {
       }
       try {
         final created = await _createdFileAttrs(sftp, file, remotePath);
-        final applied = await applyNewRemoteFileAccess(
-          setStat: file.setStat,
-          created: created,
-          permissions: targetMode.value,
-          groupID: newFileGroupID,
-        );
+        final targetBits = targetMode.value & 0x1FF;
+        final createdMode = created?.mode?.value;
+        final alreadyOwnerOnlyTarget =
+            (targetBits & 0x3F) == 0 &&
+            createdMode != null &&
+            (createdMode & 0x1FF) == targetBits;
+        final applied = alreadyOwnerOnlyTarget
+            ? (permissions: targetBits, groupID: created?.groupID)
+            : await applyNewRemoteFileAccess(
+                setStat: file.setStat,
+                created: created,
+                permissions: targetMode.value,
+                groupID: newFileGroupID,
+              );
         if (_openedWiderThan(created, applied)) {
           throw const RemoteFileRefusedException(
             'New files on this host start with wider access than allowed.',

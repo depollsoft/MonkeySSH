@@ -1003,6 +1003,22 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(_text(server, privatePath), 'secret\n');
         expect(server.modes[privatePath], 0x180);
 
+        // Host rejects setStat (opUnsupported) but creates files as 0600 ->
+        // in-place fallback skips redundant chmod and succeeds.
+        const noChmodPath = '/home/demo/no-chmod.yaml';
+        final noChmodHost = InMemorySftpClient()
+          ..createMode = 0x180
+          ..setStatFailure = SftpStatusError(
+            SftpStatusCode.opUnsupported,
+            'no chmod',
+          );
+        final noChmodSession = RemoteFileEditSession(remotePath: noChmodPath)
+          ..acceptNewFile();
+        await noChmodSession.save(noChmodHost, _bytes('ok\n'));
+        expect(_text(noChmodHost, noChmodPath), 'ok\n');
+        expect(noChmodHost.modes[noChmodPath], 0x180);
+        expect(noChmodHost.setStats, isEmpty);
+
         // Another session racing against that existing file fails without truncating it.
         final racing = RemoteFileEditSession(remotePath: privatePath)
           ..acceptNewFile();
