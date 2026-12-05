@@ -884,5 +884,160 @@ void registerWidgetAcpSubagentControlsTests() {
         expect(find.text('Run linter'), findsNothing);
       },
     );
+
+    testWidgets(
+      'single-line nested subtask and compact subagent without Stop keep 48dp '
+      'hit targets',
+      (tester) async {
+        final parent = p.AcpSubagentTranscriptEntry(
+          id: 'sub-parent',
+          launchToolCallId: acpChildGroup('parent'),
+          sessionId: 'parent',
+          owner: const p.AcpStatusEntry(
+            id: 'owner-parent',
+            message: 'Parent agent',
+            subagentStatus: 'Working',
+          ),
+          entries: const [],
+        );
+        final childAgent = p.AcpSubagentTranscriptEntry(
+          id: 'sub-child',
+          launchToolCallId: acpChildGroup('child'),
+          parentToolCallId: acpChildGroup('parent'),
+          sessionId: 'child',
+          owner: const p.AcpStatusEntry(
+            id: 'owner-child',
+            message: 'Compact child',
+            subagentStatus: 'Working',
+          ),
+          entries: const [],
+        );
+        final subtask = AcpOngoingItem(
+          AcpActivityKind.tool,
+          AcpActivityPhase.running,
+          'Run checks',
+          'Parent agent · Running',
+          const AcpActivityEntryTarget(0, 'parent:tool-1'),
+          ownerGroupId: acpChildGroup('parent'),
+        );
+
+        await tester.pumpWidget(
+          _wrap(
+            AcpOngoingActivityList(
+              items: [subtask],
+              agents: [parent, childAgent],
+              onOpenAgent: (_) {},
+              onSelect: (_) {},
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final subtaskInkWell = find.ancestor(
+          of: find.text('Run checks'),
+          matching: find.byType(InkWell),
+        );
+        final childInkWell = find.ancestor(
+          of: find.text('Compact child'),
+          matching: find.byType(InkWell),
+        );
+        expect(
+          tester.getSize(subtaskInkWell.first).height,
+          greaterThanOrEqualTo(48),
+        );
+        expect(
+          tester.getSize(childInkWell.first).height,
+          greaterThanOrEqualTo(48),
+        );
+      },
+    );
+
+    testWidgets(
+      'scroll cues exclude bottom safe-area inset so rows extending below the '
+      'safe boundary still reveal scroll affordances',
+      (tester) async {
+        final parent = p.AcpSubagentTranscriptEntry(
+          id: 'sub-parent',
+          launchToolCallId: acpChildGroup('parent'),
+          sessionId: 'parent',
+          owner: const p.AcpStatusEntry(
+            id: 'owner-parent',
+            message: 'Parent agent',
+            subagentStatus: 'Working',
+          ),
+          entries: const [],
+        );
+        final items = [
+          for (var i = 1; i <= 3; i++)
+            AcpOngoingItem(
+              AcpActivityKind.tool,
+              AcpActivityPhase.running,
+              'Nested task $i',
+              'Parent agent · Running',
+              AcpActivityEntryTarget(i, 'parent:tool-$i'),
+              ownerGroupId: acpChildGroup('parent'),
+            ),
+        ];
+
+        const safeBottom = 34.0;
+        const bottomPad = FluttyTheme.spacingSm + safeBottom;
+
+        Future<void> pumpWithMaxHeight(double maxHeight) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: FluttyTheme.light,
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(390, 844),
+                  padding: EdgeInsets.only(bottom: safeBottom),
+                  disableAnimations: true,
+                ),
+                child: Scaffold(
+                  body: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: AcpOngoingActivityList(
+                      items: items,
+                      agents: [parent],
+                      maxHeight: maxHeight,
+                      padding: const EdgeInsets.fromLTRB(6, 4, 6, bottomPad),
+                      onOpenAgent: (_) {},
+                      onSelect: (_) {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump();
+        }
+
+        Finder fadeFinder() => find.byWidgetPredicate(
+          (widget) =>
+              widget is DecoratedBox &&
+              widget.decoration is BoxDecoration &&
+              (widget.decoration as BoxDecoration).gradient is LinearGradient,
+        );
+
+        // 4 rows (48dp each) + 4dp top padding = 196dp content height.
+        // At maxHeight 206, the safe boundary is 206 - 34 = 172, so rows
+        // extend 24dp below the safe boundary (maxScrollExtent = 32 > 20).
+        await pumpWithMaxHeight(206);
+        expect(
+          tester.widget<Scrollbar>(find.byType(Scrollbar)).thumbVisibility,
+          isTrue,
+        );
+        expect(fadeFinder(), findsOneWidget);
+
+        // At maxHeight 230, the safe boundary is 230 - 34 = 196, so rows fit
+        // cleanly above the safe area (maxScrollExtent = 8 <= 20).
+        await pumpWithMaxHeight(230);
+        expect(
+          tester.widget<Scrollbar>(find.byType(Scrollbar)).thumbVisibility,
+          isFalse,
+        );
+        expect(fadeFinder(), findsNothing);
+      },
+    );
   });
 }

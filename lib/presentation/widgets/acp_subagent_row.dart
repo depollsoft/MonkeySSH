@@ -171,7 +171,7 @@ class AcpSubagentRow extends StatelessWidget {
       if (activity != null && activity.additionalCount > 0)
         '${activity.additionalCount} more',
     ].join(', ');
-    final minRowHeight = compact ? 44.0 : 48.0;
+    const minRowHeight = 48.0;
     final verticalPad = compact ? 6.0 : 8.0;
 
     // Stop sits outside the summary's merged semantics so screen readers
@@ -214,7 +214,7 @@ class AcpSubagentRow extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               ConstrainedBox(
-                constraints: BoxConstraints(minHeight: minRowHeight),
+                constraints: const BoxConstraints(minHeight: minRowHeight),
                 child: Padding(
                   padding: EdgeInsets.symmetric(
                     horizontal: AcpCardMetrics.inset,
@@ -264,7 +264,7 @@ class AcpSubagentRow extends StatelessWidget {
                   onTap: onTap,
                   borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
                   child: ConstrainedBox(
-                    constraints: BoxConstraints(minHeight: minRowHeight),
+                    constraints: const BoxConstraints(minHeight: minRowHeight),
                     child: Padding(
                       padding: EdgeInsets.fromLTRB(
                         AcpCardMetrics.inset,
@@ -306,7 +306,7 @@ class AcpSubagentRow extends StatelessWidget {
                 onTap: onTap,
                 borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
                 child: ConstrainedBox(
-                  constraints: BoxConstraints(minHeight: minRowHeight),
+                  constraints: const BoxConstraints(minHeight: minRowHeight),
                   child: Padding(
                     padding: const EdgeInsets.only(right: AcpCardMetrics.inset),
                     child: Center(child: chevronSlot),

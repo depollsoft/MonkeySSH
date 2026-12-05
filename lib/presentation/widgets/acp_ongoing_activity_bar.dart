@@ -543,10 +543,20 @@ class _AcpOngoingActivityListState extends State<AcpOngoingActivityList> {
   final ScrollController _scrollController = ScrollController();
   var _isScrollable = false;
   var _canScrollDown = false;
+  double _safeBottomInset = 0;
+  TextDirection _textDirection = TextDirection.ltr;
 
   @override
   void initState() {
     super.initState();
+    _scheduleScrollMetricsCheck();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _safeBottomInset = MediaQuery.paddingOf(context).bottom;
+    _textDirection = Directionality.of(context);
     _scheduleScrollMetricsCheck();
   }
 
@@ -571,8 +581,9 @@ class _AcpOngoingActivityListState extends State<AcpOngoingActivityList> {
 
   void _syncScrollMetrics(ScrollMetrics metrics) {
     if (!mounted) return;
-    final bottomPad = widget.padding.resolve(Directionality.of(context)).bottom;
-    final overflowThreshold = bottomPad + 12;
+    final bottomPad = widget.padding.resolve(_textDirection).bottom;
+    final nonSafeBottomPad = math.max<double>(0, bottomPad - _safeBottomInset);
+    final overflowThreshold = nonSafeBottomPad + 12;
     final scrollable = metrics.maxScrollExtent > overflowThreshold;
     final canDown = scrollable && metrics.extentAfter > overflowThreshold;
     if (scrollable == _isScrollable && canDown == _canScrollDown) return;
@@ -1357,7 +1368,7 @@ class _NestedActivityRow extends StatelessWidget {
             onTap: () => onSelect(item.target),
             borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 44),
+              constraints: const BoxConstraints(minHeight: 48),
               child: Padding(
                 padding: EdgeInsets.fromLTRB(
                   AcpCardMetrics.inset,
