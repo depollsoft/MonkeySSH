@@ -3988,9 +3988,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final hasSwarm = session.backgroundWork.watches.values.any(
       (watch) => watch.kind == AcpBackgroundWatchKind.swarm,
     );
+    final hasOtherWatches = session.backgroundWork.watches.values.any(
+      (watch) => watch.kind != AcpBackgroundWatchKind.swarm,
+    );
     final message = activeForeground
         ? '${session.providerLabel} is still working on the remote host. '
               'Stopping ends the active turn and shuts down the remote session.'
+        : hasSwarm && hasOtherWatches
+        ? '${session.providerLabel} still has active swarm workers, monitors, '
+              'or scheduled tasks on the remote host. Stopping ends them and '
+              'shuts down the remote session.'
         : hasSwarm
         ? '${session.providerLabel} still has active swarm workers on the '
               'remote host. Stopping ends them and shuts down the remote '

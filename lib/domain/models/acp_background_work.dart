@@ -29,6 +29,9 @@ const _maxInputFieldChars = 1024;
 /// Maximum commands or watches accepted from a bridge snapshot.
 const _maxSnapshotItems = 64;
 
+/// Maximum members expanded for a single grouped swarm spawn call.
+const _maxSwarmGroupMembers = 16;
+
 /// Maximum shell exit identifiers kept per tool call.
 const _maxExitedShellIds = 16;
 
@@ -121,6 +124,10 @@ final _taskReferencePattern = RegExp(
   r'\b(?:task|job|shell|timer|schedule)(?:\s+(?:id\s*)?[:#]?\s*|\s*[:#]\s*)([A-Za-z0-9_-]+)',
   caseSensitive: false,
 );
+final _strictTaskReferencePattern = RegExp(
+  r'\b(?:task|job|shell|timer|schedule)(?:\s+id\s*[:#=]?\s*|\s*[:#]\s*)([A-Za-z0-9_-]+)',
+  caseSensitive: false,
+);
 final _idParenPattern = RegExp(
   r'\((?:id|task|job)\s*[:=]?\s*([A-Za-z0-9_-]+)',
   caseSensitive: false,
@@ -205,28 +212,51 @@ enum AcpWatchLifecycle {
   /// Starts on running/completed and outlives the tool call until stopped or
   /// expired (for example `Monitor`, `ScheduleWakeup`, `CronCreate`, or a
   /// detached `Workflow` / `schedule`).
-  detached,
+  detached('detached'),
 
   /// Active only while the tool call stays `in_progress` or `paused`, and ends
   /// as soon as the tool call completes (for example `run_workflow`,
   /// `swarm_wait`, or an inline `schedule`).
-  whileRunning,
+  whileRunning('while_running'),
 
   /// Becomes active only once the spawn tool call completes successfully and
   /// stays live until explicitly stopped (for example `swarm(action: "add")`).
-  afterCompletion,
+  afterCompletion('after_completion');
+
+  const AcpWatchLifecycle(this.wireName);
+
+  /// Stable wire name used in MonkeyMux bridge snapshots.
+  final String wireName;
+
+  /// Parses [value], defaulting to [detached] for omitted or unknown values.
+  static AcpWatchLifecycle fromWireName(String? value) => switch (value) {
+    'while_running' => whileRunning,
+    'after_completion' => afterCompletion,
+    _ => detached,
+  };
 }
 
-/// Strips any grouped-member suffix (`#<digits>`) from a background watch key
-/// to recover the originating scoped tool call identifier.
+/// Encodes a unique map key for a watch belonging to [scopedToolCallId],
+/// optionally qualified by a 1-based [memberIndex] for grouped spawns.
+///
+/// Uses a length-prefixed NUL-delimited encoding so grouped member keys can
+/// never collide with opaque wire tool call IDs containing punctuation.
+String acpBackgroundWatchKey(String scopedToolCallId, {int? memberIndex}) =>
+    memberIndex == null || memberIndex <= 0
+    ? scopedToolCallId
+    : 'member\u0000${scopedToolCallId.length}:$scopedToolCallId$memberIndex';
+
+/// Recovers the originating scoped tool call identifier from [watchKey].
 String acpBackgroundWatchToolCallId(String watchKey) {
-  final hash = watchKey.lastIndexOf('#');
-  if (hash <= 0 || hash == watchKey.length - 1) return watchKey;
-  for (var i = hash + 1; i < watchKey.length; i++) {
-    final code = watchKey.codeUnitAt(i);
-    if (code < 0x30 || code > 0x39) return watchKey;
-  }
-  return watchKey.substring(0, hash);
+  const prefix = 'member\u0000';
+  if (!watchKey.startsWith(prefix)) return watchKey;
+  final colon = watchKey.indexOf(':', prefix.length);
+  if (colon <= prefix.length) return watchKey;
+  final len = int.tryParse(watchKey.substring(prefix.length, colon));
+  if (len == null || len < 0) return watchKey;
+  final start = colon + 1;
+  if (start + len > watchKey.length) return watchKey;
+  return watchKey.substring(start, start + len);
 }
 
 /// A watch, workflow, swarm worker, or scheduled wakeup an agent tracks on a
@@ -247,7 +277,7 @@ final class AcpBackgroundWatchFacts {
     this.hasExplicitPersistence = false,
     this.hasExplicitRecurring = false,
     this.lifecycle = AcpWatchLifecycle.detached,
-    this.entrySuffix,
+    this.memberIndex,
   });
 
   /// Agent task id that stop requests name (falls back to the tool call id
@@ -290,9 +320,9 @@ final class AcpBackgroundWatchFacts {
   /// Lifecycle relation between this watch and its originating tool call.
   final AcpWatchLifecycle lifecycle;
 
-  /// Member suffix (for example `'1'`, `'2'`) when one tool call spawns
-  /// multiple independent workers.
-  final String? entrySuffix;
+  /// 1-based member index when one tool call spawns multiple independent
+  /// workers, or `null` for a single watch.
+  final int? memberIndex;
 }
 
 /// The parts of one tool call that background work is recognized from.
@@ -685,10 +715,10 @@ final class AcpBackgroundToolView {
         AcpJson.identifier(response, 'id');
     final explicitTaskId =
         structuredTaskId ??
+        _idParenPattern.firstMatch(_resultText)?.group(1) ??
         (isGenericSchedule
-            ? null
-            : _idParenPattern.firstMatch(_resultText)?.group(1) ??
-                  _taskReferencePattern.firstMatch(_resultText)?.group(1));
+            ? _strictTaskReferencePattern.firstMatch(_resultText)?.group(1)
+            : _taskReferencePattern.firstMatch(_resultText)?.group(1));
     final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
     final description =
@@ -704,7 +734,7 @@ final class AcpBackgroundToolView {
       scheduledFor: scheduledFor,
       hasExplicitTaskId: explicitTaskId != null,
       lifecycle:
-          isGenericSchedule && structuredTaskId == null && scheduledFor == null
+          isGenericSchedule && explicitTaskId == null && scheduledFor == null
           ? AcpWatchLifecycle.whileRunning
           : AcpWatchLifecycle.detached,
     );
@@ -737,8 +767,8 @@ final class AcpBackgroundToolView {
         ),
       ];
     }
-    final bounded = groupCount > _maxSnapshotItems
-        ? _maxSnapshotItems
+    final bounded = groupCount > _maxSwarmGroupMembers
+        ? _maxSwarmGroupMembers
         : groupCount;
     return [
       for (var i = 1; i <= bounded; i++)
@@ -749,7 +779,7 @@ final class AcpBackgroundToolView {
           persistent: true,
           hasExplicitPersistence: true,
           lifecycle: AcpWatchLifecycle.afterCompletion,
-          entrySuffix: '$i',
+          memberIndex: i,
         ),
     ];
   }
@@ -787,10 +817,10 @@ final class AcpBackgroundToolView {
         AcpJson.identifier(response, 'TaskId');
     final explicitTaskId =
         structuredTaskId ??
+        _idParenPattern.firstMatch(_resultText)?.group(1) ??
         (isScheduleCron
-            ? null
-            : _idParenPattern.firstMatch(_resultText)?.group(1) ??
-                  _taskReferencePattern.firstMatch(_resultText)?.group(1));
+            ? _strictTaskReferencePattern.firstMatch(_resultText)?.group(1)
+            : _taskReferencePattern.firstMatch(_resultText)?.group(1));
     final taskId = explicitTaskId ?? _nonBlank(toolCallId);
     if (taskId == null) return null;
     final explicitRecurring =
@@ -816,7 +846,7 @@ final class AcpBackgroundToolView {
       hasExplicitTaskId: explicitTaskId != null,
       hasExplicitPersistence: explicitRecurring,
       hasExplicitRecurring: explicitRecurring,
-      lifecycle: isScheduleCron && structuredTaskId == null
+      lifecycle: isScheduleCron && explicitTaskId == null
           ? AcpWatchLifecycle.whileRunning
           : AcpWatchLifecycle.detached,
     );
@@ -1175,6 +1205,8 @@ final class AcpLiveBackgroundWatch {
     required this.taskId,
     required this.startedAt,
     this.kind = AcpBackgroundWatchKind.monitor,
+    this.lifecycle = AcpWatchLifecycle.detached,
+    this.memberIndex,
     this.description,
     this.scheduleExpression,
     this.expiresAt,
@@ -1187,11 +1219,18 @@ final class AcpLiveBackgroundWatch {
     final taskId = AcpJson.identifier(json, 'taskId');
     final startedAt = _epochDateTime(json['startedAtMs']);
     if (sessionId == null || taskId == null || startedAt == null) return null;
+    final rawMemberIndex = _integer(json['memberIndex']);
     return AcpLiveBackgroundWatch(
       sessionId: sessionId,
       taskId: taskId,
       startedAt: startedAt,
       kind: AcpBackgroundWatchKind.fromWireName(AcpJson.string(json, 'kind')),
+      lifecycle: AcpWatchLifecycle.fromWireName(
+        AcpJson.string(json, 'lifecycle'),
+      ),
+      memberIndex: rawMemberIndex != null && rawMemberIndex > 0
+          ? rawMemberIndex
+          : null,
       description: _boundedField(AcpJson.string(json, 'description')),
       scheduleExpression: _boundedField(
         AcpJson.string(json, 'scheduleExpression'),
@@ -1209,6 +1248,13 @@ final class AcpLiveBackgroundWatch {
 
   /// Category of watch or scheduled wait.
   final AcpBackgroundWatchKind kind;
+
+  /// Lifecycle relation between this watch and its originating tool call.
+  final AcpWatchLifecycle lifecycle;
+
+  /// 1-based member index when one tool call spawned multiple independent
+  /// workers, or `null` for a single watch.
+  final int? memberIndex;
 
   /// What the agent watches or waits for (never logged).
   final String? description;
@@ -1233,6 +1279,8 @@ final class AcpLiveBackgroundWatch {
       sessionId == other.sessionId &&
       taskId == other.taskId &&
       kind == other.kind &&
+      lifecycle == other.lifecycle &&
+      memberIndex == other.memberIndex &&
       description == other.description &&
       scheduleExpression == other.scheduleExpression &&
       startedAt == other.startedAt &&
@@ -1244,6 +1292,8 @@ final class AcpLiveBackgroundWatch {
     sessionId,
     taskId,
     kind,
+    lifecycle,
+    memberIndex,
     description,
     scheduleExpression,
     startedAt,
@@ -1405,13 +1455,16 @@ final class AcpBackgroundWork {
   bool get isEmpty => commands.isEmpty && watches.isEmpty && !agentTurn;
 
   /// Returns the live watch associated with [scopedToolId], matching both
-  /// direct single-watch keys and grouped member keys (`<toolCallId>#<n>`).
+  /// direct single-watch keys and grouped member keys belonging to
+  /// [scopedToolId].
   AcpLiveBackgroundWatch? watchForToolCall(String scopedToolId) {
     final direct = watches[scopedToolId];
     if (direct != null) return direct;
-    final prefix = '$scopedToolId#';
     for (final MapEntry(:key, :value) in watches.entries) {
-      if (key.startsWith(prefix)) return value;
+      if (value.memberIndex != null &&
+          acpBackgroundWatchToolCallId(key) == scopedToolId) {
+        return value;
+      }
     }
     return null;
   }

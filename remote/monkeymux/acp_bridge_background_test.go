@@ -620,11 +620,11 @@ func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testin
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"bad_add","name":"swarm","status":"failed","rawInput":{"action":"add","name":"scout","model":"bad"}}}}`)
 	_ = readTestAcpFrame(t, reader, peer)
 
-	// Completed swarm add broadcasts live swarm watch.
+	// Completed swarm add broadcasts live swarm watch with after_completion lifecycle.
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_scout","name":"swarm","status":"completed","rawInput":{"action":"add","name":"scout","brief":"Hello"}}}}`)
 	_ = readTestAcpFrame(t, reader, peer)
 	watches := readSnap()
-	if len(watches) != 1 || watches[0].Kind != "swarm" || watches[0].TaskID != "swarm:scout" || watches[0].Description != "scout" {
+	if len(watches) != 1 || watches[0].Kind != "swarm" || watches[0].Lifecycle != "after_completion" || watches[0].MemberIndex != 0 || watches[0].TaskID != "swarm:scout" || watches[0].Description != "scout" {
 		t.Fatalf("after swarm add, watches = %+v", watches)
 	}
 
@@ -635,7 +635,7 @@ func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testin
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_rev","name":"swarm","status":"completed","rawInput":{"action":"add","name":"review","tasks":["a.go","b.go"]}}}}`)
 	_ = readTestAcpFrame(t, reader, peer)
 	watches = readSnap()
-	if len(watches) != 4 || watches[2].TaskID != "swarm:review-1" || watches[3].TaskID != "swarm:review-2" {
+	if len(watches) != 4 || watches[2].ToolCallID != "add_rev" || watches[2].MemberIndex != 1 || watches[2].TaskID != "swarm:review-1" || watches[3].ToolCallID != "add_rev" || watches[3].MemberIndex != 2 || watches[3].TaskID != "swarm:review-2" {
 		t.Fatalf("after sharded add, watches = %+v", watches)
 	}
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_pool","name":"swarm","status":"completed","rawInput":{"action":"add","name":"pool","n":2}}}}`)
@@ -664,7 +664,7 @@ func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testin
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"agy_sched","name":"schedule","status":"in_progress","rawInput":{"DurationSeconds":120,"Prompt":"Check CI"}}}}`)
 	_ = readTestAcpFrame(t, reader, peer)
 	watches = readSnap()
-	if len(watches) != 5 || watches[4].Kind != "schedule" {
+	if len(watches) != 5 || watches[4].Kind != "schedule" || watches[4].Lifecycle != "while_running" {
 		t.Fatalf("after agy schedule in_progress, watches = %+v", watches)
 	}
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"agy_sched","name":"schedule","status":"completed","rawInput":{"DurationSeconds":120,"Prompt":"Check CI"},"rawOutput":"Timer fired"}}}`)
@@ -677,7 +677,7 @@ func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testin
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"agy_wf","name":"run_workflow","status":"in_progress","rawInput":{"Description":"Run fan-out","WaitMsBeforeAsync":0}}}}`)
 	_ = readTestAcpFrame(t, reader, peer)
 	watches = readSnap()
-	if len(watches) != 5 || watches[4].Kind != "workflow" || watches[4].Description != "Run fan-out" {
+	if len(watches) != 5 || watches[4].Kind != "workflow" || watches[4].Lifecycle != "while_running" || watches[4].Description != "Run fan-out" {
 		t.Fatalf("after run_workflow in_progress, watches = %+v", watches)
 	}
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"agy_wf","name":"run_workflow","status":"completed","rawInput":{"Description":"Run fan-out","WaitMsBeforeAsync":0},"rawOutput":"Task finished"}}}`)
@@ -713,5 +713,91 @@ func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testin
 	bridge.mu.Unlock()
 	if len(remaining) != 0 {
 		t.Fatalf("duplicate completed spawn updates recreated stopped workers: %+v", remaining)
+	}
+
+	// Replaying an earlier kill or `[done]` call never removes a replacement
+	// worker spawned later with the same name.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_scout_2","name":"swarm","status":"completed","rawInput":{"action":"add","name":"scout"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 1 || watches[0].TaskID != "swarm:scout" {
+		t.Fatalf("after re-adding scout, watches = %+v", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"kill_scout","name":"swarm","status":"completed","rawInput":{"action":"kill","name":"scout"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"add_mon_2","name":"swarm","status":"completed","rawInput":{"action":"add","name":"monitor"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 2 {
+		t.Fatalf("after re-adding monitor, watches = %+v, want 2", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"post_done","name":"post_message","status":"completed","rawInput":{"text":"[done] Complete"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bridge.mu.Lock()
+	_, remaining = bridge.background.snapshot(now)
+	bridge.mu.Unlock()
+	if len(remaining) != 2 {
+		t.Fatalf("replayed kill/done removed replacement workers: %+v", remaining)
+	}
+
+	// Opaque IDs containing `#1` / `#other` never collide with grouped spawns.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"x#1","name":"Monitor","status":"completed","rawInput":{"description":"Literal hash 1"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"x#other","name":"Monitor","status":"completed","rawInput":{"description":"Literal hash other"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"x","name":"swarm","status":"completed","rawInput":{"action":"add","name":"alpha","n":2}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 6 {
+		t.Fatalf("after x#1, x#other, and grouped x, watches = %+v, want 6", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"x","status":"failed"}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 4 {
+		t.Fatalf("failing grouped x should spare x#1 and x#other: watches = %+v, want 4", watches)
+	}
+
+	// Late-arriving rawInput after status: completed creates the worker, and
+	// late group metadata (`n: 2`) expands to numbered members.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"late_in","name":"swarm","status":"completed"}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"late_in","name":"swarm","status":"completed","rawInput":{"action":"add","name":"late"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 5 || watches[4].TaskID != "swarm:late" {
+		t.Fatalf("late rawInput after completed failed: watches = %+v", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"late_grp","name":"swarm","status":"completed","rawInput":{"action":"add","name":"batch"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	_ = readSnap()
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"late_grp","name":"swarm","status":"completed","rawInput":{"action":"add","name":"batch","n":2}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 7 || watches[5].TaskID != "swarm:batch-1" || watches[6].TaskID != "swarm:batch-2" {
+		t.Fatalf("late group metadata failed: watches = %+v", watches)
+	}
+
+	// Generic schedule with text-only parenthesized ID stays detached and stops
+	// when cancelled by that ID; oversized swarm groups are capped at 16.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"sched_ack","name":"schedule","status":"completed","rawInput":{"DurationSeconds":180,"Prompt":"Check"},"rawOutput":"Scheduled job (id: sched_42)"}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 8 || watches[7].TaskID != "sched_42" || watches[7].Lifecycle != "" {
+		t.Fatalf("text-only schedule ack failed: watches = %+v", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"stop_sched_ack","name":"manage_task","status":"completed","rawInput":{"Action":"kill","TaskId":"sched_42"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 7 {
+		t.Fatalf("stopping sched_42 failed: watches = %+v, want 7", watches)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"huge_grp","name":"swarm","status":"completed","rawInput":{"action":"add","name":"huge","n":25}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	watches = readSnap()
+	if len(watches) != 7+acpBackgroundMaxSwarmGroupMembers {
+		t.Fatalf("oversized swarm group count = %d, want %d", len(watches)-7, acpBackgroundMaxSwarmGroupMembers)
 	}
 }

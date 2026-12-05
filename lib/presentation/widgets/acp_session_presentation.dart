@@ -288,7 +288,7 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
         return AcpStatusDisplay(
           label: snapshot.swarmCount == 1
               ? 'swarm'
-              : '${snapshot.swarmCount} swarm',
+              : 'swarm · ${snapshot.swarmCount}',
           icon: Icons.hub_outlined,
           tone: AcpStatusTone.active,
           isReady: true,

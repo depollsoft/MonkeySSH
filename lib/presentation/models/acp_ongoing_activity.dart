@@ -201,7 +201,7 @@ String acpActivitySummary(
       '$n ${n == 1 ? 'needs' : 'need'} input',
     if (counts[AcpActivityPhase.running] case final n?) '$n running',
     if (counts[AcpActivityPhase.queued] case final n?) '$n queued',
-    if (swarm > 0) '$swarm swarm',
+    if (swarm > 0) '$swarm swarm ${swarm == 1 ? 'worker' : 'workers'}',
     if (watching > 0) '$watching watching',
     if (scheduled > 0) '$scheduled scheduled',
   ].join(' · ');

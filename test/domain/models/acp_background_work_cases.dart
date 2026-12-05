@@ -962,7 +962,21 @@ void registerDomainModelsAcpBackgroundWorkTests() {
         'review-2',
         'review-3',
       ]);
-      expect(sharded.map((w) => w.entrySuffix), ['1', '2', '3']);
+      expect(sharded.map((w) => w.memberIndex), [1, 2, 3]);
+
+      // Oversized groups are capped to protect other live watches.
+      final hugeGroup = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_huge',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'pool', 'n': 30},
+        },
+      ]).watches;
+      expect(hugeGroup, hasLength(16));
+      expect(hugeGroup.last.memberIndex, 16);
+      expect(hugeGroup.last.taskId, 'swarm:pool-16');
 
       // Homogeneous copies (`n`) likewise expand into numbered members.
       final copies = _view([
@@ -1064,7 +1078,7 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       expect(wf.lifecycle, AcpWatchLifecycle.whileRunning);
 
       // Antigravity schedule stays running-only even when completion prose
-      // contains "Timer fired" without a structured response ID.
+      // contains "Timer fired" without a structured or explicit ID.
       final agySchedule = _view([
         {
           'sessionUpdate': 'tool_call',
@@ -1079,22 +1093,78 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       expect(agySchedule.lifecycle, AcpWatchLifecycle.whileRunning);
       expect(agySchedule.timeout, const Duration(seconds: 120));
 
-      // Bridge snapshot parses swarm kind cleanly.
+      // A generic schedule that acknowledges an explicit text-only job ID
+      // (parenthesized or labeled) stays detached under that job ID.
+      final textAckSchedule = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_sched_ack',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check CI'},
+          'rawOutput': 'Scheduled wakeup (id: sched_42)',
+        },
+      ]).watch!;
+      expect(textAckSchedule.kind, AcpBackgroundWatchKind.schedule);
+      expect(textAckSchedule.taskId, 'sched_42');
+      expect(textAckSchedule.lifecycle, AcpWatchLifecycle.detached);
+
+      final textAckCron = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_cron_ack',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'CronExpression': '*/5 * * * *', 'Prompt': 'Poll'},
+          'rawOutput': 'Cron job: cron_55',
+        },
+      ]).watch!;
+      expect(textAckCron.kind, AcpBackgroundWatchKind.cron);
+      expect(textAckCron.taskId, 'cron_55');
+      expect(textAckCron.lifecycle, AcpWatchLifecycle.detached);
+
+      // Grouped watch keys never collide with literal `#<n>` tool call IDs.
+      final groupedKey = acpBackgroundWatchKey('call_x', memberIndex: 1);
+      expect(groupedKey, isNot('call_x#1'));
+      expect(acpBackgroundWatchToolCallId(groupedKey), 'call_x');
+      expect(acpBackgroundWatchToolCallId('call_x#1'), 'call_x#1');
+      expect(acpBackgroundWatchToolCallId('call_x#other'), 'call_x#other');
+
+      // Bridge snapshot parses swarm kind, lifecycle, and memberIndex cleanly.
       final snap = AcpBackgroundWorkSnapshot.tryFromJson({
         'commands': const <Object?>[],
         'watches': [
           {
             'sessionId': 'root',
             'toolCallId': 'call_swarm_add',
-            'taskId': 'swarm:scout',
+            'memberIndex': 2,
+            'taskId': 'swarm:scout-2',
             'kind': 'swarm',
-            'description': 'scout',
+            'lifecycle': 'after_completion',
+            'description': 'scout-2',
+            'startedAtMs': 1764850000000,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_wait',
+            'taskId': 'call_wait',
+            'kind': 'monitor',
+            'lifecycle': 'while_running',
+            'description': 'Swarm board',
             'startedAtMs': 1764850000000,
           },
         ],
       })!;
-      expect(snap.watches.single.watch.kind, AcpBackgroundWatchKind.swarm);
-      expect(snap.watches.single.watch.description, 'scout');
+      expect(snap.watches, hasLength(2));
+      expect(snap.watches.first.watch.kind, AcpBackgroundWatchKind.swarm);
+      expect(
+        snap.watches.first.watch.lifecycle,
+        AcpWatchLifecycle.afterCompletion,
+      );
+      expect(snap.watches.first.watch.memberIndex, 2);
+      expect(snap.watches.first.watch.description, 'scout-2');
+      expect(snap.watches.last.watch.lifecycle, AcpWatchLifecycle.whileRunning);
+      expect(snap.watches.last.watch.memberIndex, isNull);
     });
   });
 }

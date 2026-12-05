@@ -40,7 +40,11 @@ List<AcpOngoingItem> acpBackgroundActivity(
   for (final MapEntry(:key, :value) in work.watches.entries) {
     final description = value.description;
     final until = value.expiresAt;
-    final target = targets[key] ?? targets[acpBackgroundWatchToolCallId(key)];
+    final target =
+        targets[key] ??
+        (value.memberIndex == null
+            ? null
+            : targets[acpBackgroundWatchToolCallId(key)]);
     switch (value.kind) {
       case AcpBackgroundWatchKind.monitor:
         final title = description == null

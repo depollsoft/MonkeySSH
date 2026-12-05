@@ -11,16 +11,17 @@ import (
 )
 
 const (
-	acpBackgroundWorkCapability      = "background_work"
-	acpBackgroundWorkSnapshotMethod  = "monkeyssh/background_work/snapshot"
-	acpBackgroundMaxTrackedCalls     = 256
-	acpBackgroundMaxLiveItems        = 64
-	acpBackgroundDefaultWatchTimeout = 10 * time.Minute
-	acpBackgroundMaxResultChars      = 4096
-	acpBackgroundMaxTailChars        = 512
-	acpBackgroundMaxFieldChars       = 512
-	acpBackgroundMaxExitedShellIDs   = 16
-	acpBackgroundOutputFileMarker    = "output is being written to:"
+	acpBackgroundWorkCapability       = "background_work"
+	acpBackgroundWorkSnapshotMethod   = "monkeyssh/background_work/snapshot"
+	acpBackgroundMaxTrackedCalls      = 256
+	acpBackgroundMaxLiveItems         = 64
+	acpBackgroundMaxSwarmGroupMembers = 16
+	acpBackgroundDefaultWatchTimeout  = 10 * time.Minute
+	acpBackgroundMaxResultChars       = 4096
+	acpBackgroundMaxTailChars         = 512
+	acpBackgroundMaxFieldChars        = 512
+	acpBackgroundMaxExitedShellIDs    = 16
+	acpBackgroundOutputFileMarker     = "output is being written to:"
 )
 
 var (
@@ -48,6 +49,9 @@ var (
 	acpTaskRefPattern = regexp.MustCompile(
 		`(?i)\b(?:task|job|shell|timer|schedule)(?:\s+(?:id\s*)?[:#]?\s*|\s*[:#]\s*)([A-Za-z0-9_-]+)`,
 	)
+	acpStrictTaskRefPattern = regexp.MustCompile(
+		`(?i)\b(?:task|job|shell|timer|schedule)(?:\s+id\s*[:#=]?\s*|\s*[:#]\s*)([A-Za-z0-9_-]+)`,
+	)
 	acpIDParenPattern = regexp.MustCompile(
 		`(?i)\((?:id|task|job)\s*[:=]?\s*([A-Za-z0-9_-]+)`,
 	)
@@ -59,6 +63,22 @@ var (
 type acpBackgroundKey struct {
 	sessionID  string
 	toolCallID string
+}
+
+type acpBackgroundWatchKey struct {
+	sessionID   string
+	toolCallID  string
+	memberIndex int
+}
+
+type acpBackgroundStopKey struct {
+	sessionID     string
+	toolCallID    string
+	stoppedTaskID string
+}
+
+func (k acpBackgroundWatchKey) callKey() acpBackgroundKey {
+	return acpBackgroundKey{sessionID: k.sessionID, toolCallID: k.toolCallID}
 }
 
 type acpBackgroundToolView struct {
@@ -95,8 +115,10 @@ type acpBackgroundCommandItem struct {
 type acpBackgroundWatchItem struct {
 	SessionID          string `json:"sessionId"`
 	ToolCallID         string `json:"toolCallId"`
+	MemberIndex        int    `json:"memberIndex,omitempty"`
 	TaskID             string `json:"taskId"`
 	Kind               string `json:"kind"`
+	Lifecycle          string `json:"lifecycle,omitempty"`
 	Description        string `json:"description,omitempty"`
 	ScheduleExpression string `json:"scheduleExpression,omitempty"`
 	StartedAtMs        int64  `json:"startedAtMs"`
@@ -110,14 +132,16 @@ type acpBackgroundWatchItem struct {
 // switches. All state stays strictly in memory and is cleared when the
 // provider exits.
 type acpBackgroundTracker struct {
-	calls              map[acpBackgroundKey]*acpBackgroundToolView
-	callOrder          []acpBackgroundKey
-	commands           map[acpBackgroundKey]acpBackgroundCommandItem
-	commandOrder       []acpBackgroundKey
-	watches            map[acpBackgroundKey]acpBackgroundWatchItem
-	watchOrder         []acpBackgroundKey
-	excludedWatches    map[acpBackgroundKey]struct{}
-	excludedWatchOrder []acpBackgroundKey
+	calls                map[acpBackgroundKey]*acpBackgroundToolView
+	callOrder            []acpBackgroundKey
+	commands             map[acpBackgroundKey]acpBackgroundCommandItem
+	commandOrder         []acpBackgroundKey
+	watches              map[acpBackgroundWatchKey]acpBackgroundWatchItem
+	watchOrder           []acpBackgroundWatchKey
+	excludedWatches      map[acpBackgroundWatchKey]struct{}
+	excludedWatchOrder   []acpBackgroundWatchKey
+	appliedStopCalls     map[acpBackgroundStopKey]struct{}
+	appliedStopCallOrder []acpBackgroundStopKey
 }
 
 func (b *acpBridge) sessionInAnyLoadLocked(sessionID string) bool {
@@ -244,6 +268,8 @@ func (t *acpBackgroundTracker) reset() {
 	t.watchOrder = nil
 	t.excludedWatches = nil
 	t.excludedWatchOrder = nil
+	t.appliedStopCalls = nil
+	t.appliedStopCallOrder = nil
 }
 
 func (t *acpBackgroundTracker) snapshot(now time.Time) ([]acpBackgroundCommandItem, []acpBackgroundWatchItem) {
@@ -280,11 +306,22 @@ func (t *acpBackgroundTracker) observeTool(
 	changed := t.pruneExpired(now)
 	key := acpBackgroundKey{sessionID: sessionID, toolCallID: toolCallID}
 	view := t.calls[key]
-	prevStatus := ""
+	var prevCompletedAfterCompletionKeys map[acpBackgroundWatchKey]struct{}
 	if view == nil {
 		view = &acpBackgroundToolView{toolCallID: toolCallID}
-	} else {
-		prevStatus = view.status
+	} else if view.status == "completed" {
+		if prevWatches := view.watches(); len(prevWatches) > 0 {
+			prevCompletedAfterCompletionKeys = make(map[acpBackgroundWatchKey]struct{}, len(prevWatches))
+			for _, prevWatch := range prevWatches {
+				if prevWatch.lifecycle == acpWatchAfterCompletion {
+					prevCompletedAfterCompletionKeys[acpBackgroundWatchKey{
+						sessionID:   sessionID,
+						toolCallID:  toolCallID,
+						memberIndex: prevWatch.memberIndex,
+					}] = struct{}{}
+				}
+			}
+		}
 	}
 	view.merge(name, title, kind, status, rawInput, rawOutput, content, meta)
 
@@ -310,18 +347,19 @@ func (t *acpBackgroundTracker) observeTool(
 
 	detectedWatches := view.watches()
 	if len(detectedWatches) > 0 {
-		activeKeys := make(map[acpBackgroundKey]struct{}, len(detectedWatches))
+		activeKeys := make(map[acpBackgroundWatchKey]struct{}, len(detectedWatches))
 		for _, watch := range detectedWatches {
-			watchToolCallID := toolCallID
-			if watch.entrySuffix != "" {
-				watchToolCallID = toolCallID + "#" + watch.entrySuffix
+			watchKey := acpBackgroundWatchKey{
+				sessionID:   sessionID,
+				toolCallID:  toolCallID,
+				memberIndex: watch.memberIndex,
 			}
-			watchKey := acpBackgroundKey{sessionID: sessionID, toolCallID: watchToolCallID}
 			existing, hasExisting := t.watches[watchKey]
+			_, prevCompletedWatch := prevCompletedAfterCompletionKeys[watchKey]
 			if watch.lifecycle == acpWatchAfterCompletion &&
 				view.status == "completed" &&
-				((prevStatus == "completed" && !hasExisting) || t.isExcludedWatch(watchKey)) {
-				// A spawn call that already completed or had its worker stopped
+				((prevCompletedWatch && !hasExisting) || t.isExcludedWatch(watchKey)) {
+				// A spawn call that already created this member or had it stopped
 				// does not resurrect stopped workers on duplicate updates.
 				continue
 			}
@@ -369,9 +407,11 @@ func (t *acpBackgroundTracker) observeTool(
 				}
 				if t.putWatch(watchKey, acpBackgroundWatchItem{
 					SessionID:          sessionID,
-					ToolCallID:         watchToolCallID,
+					ToolCallID:         toolCallID,
+					MemberIndex:        watch.memberIndex,
 					TaskID:             watch.taskID,
 					Kind:               watch.kind,
+					Lifecycle:          watch.lifecycle.wireName(),
 					Description:        desc,
 					ScheduleExpression: expr,
 					StartedAtMs:        startedAt.UnixMilli(),
@@ -397,8 +437,16 @@ func (t *acpBackgroundTracker) observeTool(
 	}
 
 	if stopped := view.stoppedTaskID(); stopped != "" {
-		if t.removeByTaskID(stopped, sameScope) {
-			changed = true
+		stopKey := acpBackgroundStopKey{
+			sessionID:     sessionID,
+			toolCallID:    toolCallID,
+			stoppedTaskID: stopped,
+		}
+		if !t.isAppliedStopCall(stopKey) {
+			t.recordAppliedStopCall(stopKey)
+			if t.removeByTaskID(stopped, sameScope) {
+				changed = true
+			}
 		}
 	}
 
@@ -511,9 +559,9 @@ func (t *acpBackgroundTracker) removeCommandOrder(key acpBackgroundKey) {
 	}
 }
 
-func (t *acpBackgroundTracker) putWatch(key acpBackgroundKey, item acpBackgroundWatchItem) bool {
+func (t *acpBackgroundTracker) putWatch(key acpBackgroundWatchKey, item acpBackgroundWatchItem) bool {
 	if t.watches == nil {
-		t.watches = make(map[acpBackgroundKey]acpBackgroundWatchItem)
+		t.watches = make(map[acpBackgroundWatchKey]acpBackgroundWatchItem)
 	}
 	if prev, exists := t.watches[key]; exists {
 		if prev == item {
@@ -531,7 +579,7 @@ func (t *acpBackgroundTracker) putWatch(key acpBackgroundKey, item acpBackground
 	return true
 }
 
-func (t *acpBackgroundTracker) removeWatch(key acpBackgroundKey) bool {
+func (t *acpBackgroundTracker) removeWatch(key acpBackgroundWatchKey) bool {
 	if _, exists := t.watches[key]; !exists {
 		return false
 	}
@@ -540,7 +588,7 @@ func (t *acpBackgroundTracker) removeWatch(key acpBackgroundKey) bool {
 	return true
 }
 
-func (t *acpBackgroundTracker) removeWatchOrder(key acpBackgroundKey) {
+func (t *acpBackgroundTracker) removeWatchOrder(key acpBackgroundWatchKey) {
 	for i, k := range t.watchOrder {
 		if k == key {
 			t.watchOrder = append(t.watchOrder[:i], t.watchOrder[i+1:]...)
@@ -559,7 +607,7 @@ func (t *acpBackgroundTracker) removeCommandByTaskID(taskID string, sameScope fu
 		if item, ok := t.commands[key]; ok && item.TaskID == taskID &&
 			(sameScope == nil || sameScope(item.SessionID)) {
 			delete(t.commands, key)
-			if _, hasWatch := t.watches[key]; !hasWatch {
+			if !t.hasWatchForCall(key) {
 				t.removeCall(key)
 			}
 			removed = true
@@ -572,28 +620,22 @@ func (t *acpBackgroundTracker) removeCommandByTaskID(taskID string, sameScope fu
 }
 
 func (t *acpBackgroundTracker) hasWatchForCall(baseKey acpBackgroundKey) bool {
-	if _, ok := t.watches[baseKey]; ok {
-		return true
-	}
-	prefix := baseKey.toolCallID + "#"
 	for key := range t.watches {
-		if key.sessionID == baseKey.sessionID && strings.HasPrefix(key.toolCallID, prefix) {
+		if key.sessionID == baseKey.sessionID && key.toolCallID == baseKey.toolCallID {
 			return true
 		}
 	}
 	return false
 }
 
-func (t *acpBackgroundTracker) removeWatchesForCallExcept(baseKey acpBackgroundKey, keep map[acpBackgroundKey]struct{}) bool {
+func (t *acpBackgroundTracker) removeWatchesForCallExcept(baseKey acpBackgroundKey, keep map[acpBackgroundWatchKey]struct{}) bool {
 	if len(t.watches) == 0 {
 		return false
 	}
-	prefix := baseKey.toolCallID + "#"
 	removed := false
 	kept := t.watchOrder[:0]
 	for _, key := range t.watchOrder {
-		belongs := key == baseKey || (key.sessionID == baseKey.sessionID && strings.HasPrefix(key.toolCallID, prefix))
-		if belongs {
+		if key.sessionID == baseKey.sessionID && key.toolCallID == baseKey.toolCallID {
 			if _, ok := keep[key]; !ok {
 				delete(t.watches, key)
 				removed = true
@@ -606,27 +648,14 @@ func (t *acpBackgroundTracker) removeWatchesForCallExcept(baseKey acpBackgroundK
 	return removed
 }
 
-func acpBackgroundWatchBaseKey(key acpBackgroundKey) acpBackgroundKey {
-	hash := strings.LastIndexByte(key.toolCallID, '#')
-	if hash <= 0 || hash == len(key.toolCallID)-1 {
-		return key
-	}
-	for i := hash + 1; i < len(key.toolCallID); i++ {
-		if key.toolCallID[i] < '0' || key.toolCallID[i] > '9' {
-			return key
-		}
-	}
-	return acpBackgroundKey{sessionID: key.sessionID, toolCallID: key.toolCallID[:hash]}
-}
-
-func (t *acpBackgroundTracker) isExcludedWatch(key acpBackgroundKey) bool {
+func (t *acpBackgroundTracker) isExcludedWatch(key acpBackgroundWatchKey) bool {
 	_, excluded := t.excludedWatches[key]
 	return excluded
 }
 
-func (t *acpBackgroundTracker) recordExcludedWatch(key acpBackgroundKey) {
+func (t *acpBackgroundTracker) recordExcludedWatch(key acpBackgroundWatchKey) {
 	if t.excludedWatches == nil {
-		t.excludedWatches = make(map[acpBackgroundKey]struct{})
+		t.excludedWatches = make(map[acpBackgroundWatchKey]struct{})
 	}
 	if _, exists := t.excludedWatches[key]; exists {
 		for i, k := range t.excludedWatchOrder {
@@ -645,6 +674,32 @@ func (t *acpBackgroundTracker) recordExcludedWatch(key acpBackgroundKey) {
 	}
 }
 
+func (t *acpBackgroundTracker) isAppliedStopCall(key acpBackgroundStopKey) bool {
+	_, applied := t.appliedStopCalls[key]
+	return applied
+}
+
+func (t *acpBackgroundTracker) recordAppliedStopCall(key acpBackgroundStopKey) {
+	if t.appliedStopCalls == nil {
+		t.appliedStopCalls = make(map[acpBackgroundStopKey]struct{})
+	}
+	if _, exists := t.appliedStopCalls[key]; exists {
+		for i, k := range t.appliedStopCallOrder {
+			if k == key {
+				t.appliedStopCallOrder = append(t.appliedStopCallOrder[:i], t.appliedStopCallOrder[i+1:]...)
+				break
+			}
+		}
+	}
+	t.appliedStopCalls[key] = struct{}{}
+	t.appliedStopCallOrder = append(t.appliedStopCallOrder, key)
+	for len(t.appliedStopCallOrder) > acpBackgroundMaxTrackedCalls {
+		oldest := t.appliedStopCallOrder[0]
+		t.appliedStopCallOrder = t.appliedStopCallOrder[1:]
+		delete(t.appliedStopCalls, oldest)
+	}
+}
+
 func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(itemSessionID string) bool) bool {
 	removed := t.removeCommandByTaskID(taskID, sameScope)
 	if len(t.watches) > 0 {
@@ -655,7 +710,7 @@ func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(item
 				(sameScope == nil || sameScope(item.SessionID)) {
 				delete(t.watches, key)
 				t.recordExcludedWatch(key)
-				affectedBases = append(affectedBases, acpBackgroundWatchBaseKey(key))
+				affectedBases = append(affectedBases, key.callKey())
 				removed = true
 				continue
 			}
@@ -803,6 +858,17 @@ const (
 	acpWatchAfterCompletion
 )
 
+func (l acpWatchLifecycle) wireName() string {
+	switch l {
+	case acpWatchWhileRunning:
+		return "while_running"
+	case acpWatchAfterCompletion:
+		return "after_completion"
+	default:
+		return ""
+	}
+}
+
 type acpBackgroundWatchFacts struct {
 	taskID             string
 	kind               string
@@ -813,7 +879,7 @@ type acpBackgroundWatchFacts struct {
 	persistent         bool
 	recurring          bool
 	lifecycle          acpWatchLifecycle
-	entrySuffix        string
+	memberIndex        int
 }
 
 func (v *acpBackgroundToolView) resultTexts() [3]string {
@@ -1044,13 +1110,17 @@ func (v *acpBackgroundToolView) scheduleWakeupWatch() (acpBackgroundWatchFacts, 
 	}
 	structuredTaskID := acpFirstIdentifier(resp, "taskId", "task_id", "TaskId", "id")
 	explicitTaskID := structuredTaskID
-	if explicitTaskID == "" && !isGenericSchedule {
+	if explicitTaskID == "" {
 		if m := acpIDParenPattern.FindStringSubmatch(text); len(m) > 1 {
 			explicitTaskID = m[1]
 		}
 	}
-	if explicitTaskID == "" && !isGenericSchedule {
-		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
+	if explicitTaskID == "" {
+		pattern := acpTaskRefPattern
+		if isGenericSchedule {
+			pattern = acpStrictTaskRefPattern
+		}
+		if m := pattern.FindStringSubmatch(text); len(m) > 1 {
 			explicitTaskID = m[1]
 		}
 	}
@@ -1063,7 +1133,7 @@ func (v *acpBackgroundToolView) scheduleWakeupWatch() (acpBackgroundWatchFacts, 
 	}
 	desc := strings.TrimSpace(acpFirstString(v.input, "reason", "description", "Prompt", "prompt"))
 	lifecycle := acpWatchDetached
-	if isGenericSchedule && structuredTaskID == "" && scheduledForMs <= 0 {
+	if isGenericSchedule && explicitTaskID == "" && scheduledForMs <= 0 {
 		lifecycle = acpWatchWhileRunning
 	}
 	return acpBackgroundWatchFacts{
@@ -1106,8 +1176,8 @@ func (v *acpBackgroundToolView) swarmWatches() []acpBackgroundWatchFacts {
 			lifecycle:   acpWatchAfterCompletion,
 		}}
 	}
-	if groupCount > acpBackgroundMaxLiveItems {
-		groupCount = acpBackgroundMaxLiveItems
+	if groupCount > acpBackgroundMaxSwarmGroupMembers {
+		groupCount = acpBackgroundMaxSwarmGroupMembers
 	}
 	members := make([]acpBackgroundWatchFacts, 0, groupCount)
 	for i := int64(1); i <= groupCount; i++ {
@@ -1118,7 +1188,7 @@ func (v *acpBackgroundToolView) swarmWatches() []acpBackgroundWatchFacts {
 			description: workerName + "-" + suffix,
 			persistent:  true,
 			lifecycle:   acpWatchAfterCompletion,
-			entrySuffix: suffix,
+			memberIndex: int(i),
 		})
 	}
 	return members
@@ -1143,13 +1213,17 @@ func (v *acpBackgroundToolView) cronWatch() (acpBackgroundWatchFacts, bool) {
 	text := v.joinedResultText()
 	structuredTaskID := acpFirstIdentifier(resp, "id", "jobId", "job_id", "taskId", "task_id", "TaskId")
 	explicitTaskID := structuredTaskID
-	if explicitTaskID == "" && !isScheduleCron {
+	if explicitTaskID == "" {
 		if m := acpIDParenPattern.FindStringSubmatch(text); len(m) > 1 {
 			explicitTaskID = m[1]
 		}
 	}
-	if explicitTaskID == "" && !isScheduleCron {
-		if m := acpTaskRefPattern.FindStringSubmatch(text); len(m) > 1 {
+	if explicitTaskID == "" {
+		pattern := acpTaskRefPattern
+		if isScheduleCron {
+			pattern = acpStrictTaskRefPattern
+		}
+		if m := pattern.FindStringSubmatch(text); len(m) > 1 {
 			explicitTaskID = m[1]
 		}
 	}
@@ -1175,7 +1249,7 @@ func (v *acpBackgroundToolView) cronWatch() (acpBackgroundWatchFacts, bool) {
 	}
 	desc := strings.TrimSpace(acpFirstString(v.input, "prompt", "Prompt", "description"))
 	lifecycle := acpWatchDetached
-	if isScheduleCron && structuredTaskID == "" {
+	if isScheduleCron && explicitTaskID == "" {
 		lifecycle = acpWatchWhileRunning
 	}
 	return acpBackgroundWatchFacts{

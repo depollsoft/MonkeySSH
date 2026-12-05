@@ -334,32 +334,44 @@ void registerAcpBackgroundActivityTests() {
           },
         ),
       );
-      expect(acpSessionActivityDisplay(multiSwarm).label, '2 swarm');
+      expect(acpSessionActivityDisplay(multiSwarm).label, 'swarm · 2');
       expect(acpSessionActivityDisplay(multiSwarm).isReady, isTrue);
       final multiItems = acpOngoingActivity(
         multiSwarm,
         mapAcpSessionTimeline(multiSwarm),
         const [],
       );
-      expect(acpActivitySummary(multiItems), '2 swarm · 1 watching');
+      expect(acpActivitySummary(multiItems), '2 swarm workers · 1 watching');
 
-      // Grouped swarm member keys (`<toolCallId>#<n>`) keep the originating
-      // spawn card active and navigate back to it when tapped.
+      // Grouped swarm member keys keep the originating spawn card active while
+      // any member remains live, and navigate back to it when tapped.
+      final member1Key = acpBackgroundWatchKey(
+        'call_swarm_add',
+        memberIndex: 1,
+      );
+      final member2Key = acpBackgroundWatchKey(
+        'call_swarm_add',
+        memberIndex: 2,
+      );
       final groupedSwarm = _session(
         swarmTimeline,
         work: AcpBackgroundWork(
           watches: {
-            'call_swarm_add#1': AcpLiveBackgroundWatch(
+            member1Key: AcpLiveBackgroundWatch(
               sessionId: 'root',
               taskId: 'swarm:review-1',
               kind: AcpBackgroundWatchKind.swarm,
+              lifecycle: AcpWatchLifecycle.afterCompletion,
+              memberIndex: 1,
               description: 'review-1',
               startedAt: _started,
             ),
-            'call_swarm_add#2': AcpLiveBackgroundWatch(
+            member2Key: AcpLiveBackgroundWatch(
               sessionId: 'root',
               taskId: 'swarm:review-2',
               kind: AcpBackgroundWatchKind.swarm,
+              lifecycle: AcpWatchLifecycle.afterCompletion,
+              memberIndex: 2,
               description: 'review-2',
               startedAt: _started,
             ),
@@ -377,6 +389,46 @@ void registerAcpBackgroundActivityTests() {
       expect(groupedItems, hasLength(2));
       expect(groupedItems.first.target, isA<AcpActivityEntryTarget>());
       expect(groupedItems.last.target, isA<AcpActivityEntryTarget>());
+
+      // After member 1 is killed, member 2 still keeps the spawn card active.
+      final partialGroup = _session(
+        swarmTimeline,
+        work: AcpBackgroundWork(
+          watches: {
+            member2Key: AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'swarm:review-2',
+              kind: AcpBackgroundWatchKind.swarm,
+              lifecycle: AcpWatchLifecycle.afterCompletion,
+              memberIndex: 2,
+              description: 'review-2',
+              startedAt: _started,
+            ),
+          },
+        ),
+      );
+      final partialCard = _card(partialGroup);
+      expect(partialCard.status, p.AcpToolStatus.running);
+      expect(partialCard.backgroundStatusLabel, 'in swarm');
+
+      // An unrelated call literally named `call_swarm_add#1` must not attach
+      // to `call_swarm_add`.
+      final unrelatedHashCall = _session(
+        swarmTimeline,
+        work: AcpBackgroundWork(
+          watches: {
+            'call_swarm_add#1': AcpLiveBackgroundWatch(
+              sessionId: 'root',
+              taskId: 'mon-hash',
+              description: 'Unrelated',
+              startedAt: _started,
+            ),
+          },
+        ),
+      );
+      final unrelatedCard = _card(unrelatedHashCall);
+      expect(unrelatedCard.status, p.AcpToolStatus.completed);
+      expect(unrelatedCard.backgroundStatusLabel, isNull);
     });
   });
 }
