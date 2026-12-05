@@ -5277,12 +5277,24 @@ class _RenderFloatingBottomOverlayHost extends RenderBox
           _FloatingBottomOverlaySlot,
           RenderBox
         > {
+  double _overlayHeight = 0;
+
   @override
   void setupParentData(RenderBox child) {
     if (child.parentData is! BoxParentData) {
       child.parentData = BoxParentData();
     }
   }
+
+  // The content paints behind the overlay, but a screen reader should not
+  // land there. Reporting the uncovered area as the content's clip trims a
+  // partly covered row's semantics to what shows, and marks a wholly covered
+  // one hidden, like a row past the viewport's end.
+  @override
+  Rect? describeApproximatePaintClip(RenderObject child) =>
+      identical(child, childForSlot(_FloatingBottomOverlaySlot.content))
+      ? Rect.fromLTRB(0, 0, size.width, size.height - _overlayHeight)
+      : null;
 
   @override
   void performLayout() {
@@ -5308,6 +5320,7 @@ class _RenderFloatingBottomOverlayHost extends RenderBox
         height - overlayHeight,
       );
     }
+    _overlayHeight = overlayHeight;
 
     final contentChild = childForSlot(_FloatingBottomOverlaySlot.content);
     if (contentChild != null) {

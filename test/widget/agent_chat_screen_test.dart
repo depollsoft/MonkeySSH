@@ -5035,6 +5035,116 @@ void main() {
       },
     );
 
+    testWidgets(
+      'a tool card the dock covers is hidden from screen readers and scrolls '
+      'clear of the dock when one asks for it',
+      (tester) async {
+        const size = Size(1200, 800);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(size);
+        final semantics = tester.ensureSemantics();
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 25; i++) ...[
+                    AcpMessageEntry(
+                      order: i * 2,
+                      role: AcpMessageRole.user,
+                      messageId: 'a11y-u-$i',
+                      content: [AcpTextContent('Question $i')],
+                    ),
+                    AcpToolCallEntry(
+                      toolCallId: 'a11y-tool-$i',
+                      order: i * 2 + 1,
+                      title: 'Tool action $i',
+                      status: AcpToolStatus.completed,
+                      content: [
+                        AcpToolContentBlock(
+                          content: AcpTextContent('Tool output $i'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ).copyWith(
+              childStates: const {
+                'scout': (
+                  status: 'running',
+                  title: 'Background review',
+                  description: 'Explore',
+                  canCancel: true,
+                  stopping: false,
+                ),
+              },
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, size: size, embedded: true, preferredFontSize: 8),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final thread = find.byType(AcpMessageThread);
+        double dockTop() =>
+            tester.getRect(thread).bottom -
+            tester.widget<AcpMessageThread>(thread).bottomOverlayInset;
+        Finder card(int index) =>
+            find.bySemanticsLabel(RegExp('^Tool action $index,'));
+        bool hidden(Finder finder) =>
+            tester.semantics.find(finder).flagsCollection.isHidden;
+
+        // Scroll up until the last card sits wholly behind the dock.
+        await tester.drag(
+          find.byType(CustomScrollView),
+          Offset(0, dockTop() + 40 - tester.getRect(card(24)).top),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.getRect(card(24)).top, greaterThan(dockTop()));
+        expect(
+          tester.getRect(card(24)).bottom,
+          lessThan(tester.getRect(thread).bottom),
+        );
+        expect(tester.getRect(card(23)).bottom, lessThan(dockTop()));
+
+        expect(hidden(card(24)), isTrue);
+        expect(hidden(card(23)), isFalse);
+        expect(hidden(find.byType(AcpComposer)), isFalse);
+        expect(
+          tester.semantics.find(find.byType(TextField)).rect.isEmpty,
+          isFalse,
+        );
+
+        // The boundary follows the dock when it grows.
+        final collapsedDockTop = dockTop();
+        await tester.tap(find.textContaining('1 subagent'));
+        await tester.pump();
+        expect(dockTop(), lessThan(collapsedDockTop - 20));
+        expect(tester.getRect(card(24)).top, greaterThan(dockTop()));
+        expect(tester.getRect(card(24)).top, lessThan(collapsedDockTop));
+        expect(hidden(card(24)), isTrue);
+
+        // A screen reader that focuses the covered card asks for it to be
+        // shown. It lands above the dock, not behind it.
+        tester.semantics.showOnScreen(
+          find.semantics.byLabel(RegExp('^Tool action 24,')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.getRect(card(24)).bottom,
+          lessThanOrEqualTo(dockTop() + 0.5),
+        );
+        expect(hidden(card(24)), isFalse);
+        semantics.dispose();
+      },
+    );
+
     test(
       'resolveFloatingChatBottomSafeInset hugs iOS home indicator and Android '
       'gesture bar while preserving 3-button navigation clearance',

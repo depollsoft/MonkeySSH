@@ -2350,27 +2350,30 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             resolvedPadding.right + gutter,
                             0,
                           ),
-                          sliver: ScrollAnchoringSliverList(
-                            key: _earlierSliverKey,
-                            deferOffscreenReverseLayout: true,
-                            deferLayout: _awaitingInitialTailJump,
-                            delegate: _LazyEarlierSliverChildDelegate(
-                              _buildEarlierListChild,
-                              estimateChildCount: () =>
-                                  _estimatedEarlierChildCount,
-                              findChildIndexCallback: (key) =>
-                                  key is ValueKey<String>
-                                  ? _earlierChildIndexByKey[key.value]
-                                  : null,
-                              semanticIndexCallback: (_, localIndex) {
-                                final chronological =
-                                    _estimatedEarlierChildCount -
-                                    1 -
-                                    localIndex;
-                                return chronological >= 0
-                                    ? chronological
-                                    : null;
-                              },
+                          sliver: _SliverRevealAboveBottomOverlay(
+                            bottomInset: widget.bottomOverlayInset,
+                            sliver: ScrollAnchoringSliverList(
+                              key: _earlierSliverKey,
+                              deferOffscreenReverseLayout: true,
+                              deferLayout: _awaitingInitialTailJump,
+                              delegate: _LazyEarlierSliverChildDelegate(
+                                _buildEarlierListChild,
+                                estimateChildCount: () =>
+                                    _estimatedEarlierChildCount,
+                                findChildIndexCallback: (key) =>
+                                    key is ValueKey<String>
+                                    ? _earlierChildIndexByKey[key.value]
+                                    : null,
+                                semanticIndexCallback: (_, localIndex) {
+                                  final chronological =
+                                      _estimatedEarlierChildCount -
+                                      1 -
+                                      localIndex;
+                                  return chronological >= 0
+                                      ? chronological
+                                      : null;
+                                },
+                              ),
                             ),
                           ),
                         ),
@@ -2379,28 +2382,31 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         padding: forwardPadding,
                         // An image that loads above the viewport keeps the
                         // reader's place instead of pushing the lines down.
-                        sliver: ScrollAnchoringSliverList(
-                          key: _forwardSliverKey,
-                          delegate: SliverChildBuilderDelegate(
-                            _buildForwardListChild,
-                            childCount: forwardChildCount,
-                            semanticIndexOffset: earlierSemanticCount,
-                            semanticIndexCallback: (_, localIndex) =>
-                                localIndex < _forwardChildren.length
-                                ? localIndex
-                                : null,
-                            findChildIndexCallback: (key) {
-                              if (key ==
-                                  const ValueKey<String>(
-                                    'acp-message-thread-footer',
-                                  )) {
-                                return hasFooterRow
-                                    ? forwardChildCount - 1
-                                    : null;
-                              }
-                              if (key is! ValueKey<String>) return null;
-                              return _forwardChildIndexByKey[key.value];
-                            },
+                        sliver: _SliverRevealAboveBottomOverlay(
+                          bottomInset: widget.bottomOverlayInset,
+                          sliver: ScrollAnchoringSliverList(
+                            key: _forwardSliverKey,
+                            delegate: SliverChildBuilderDelegate(
+                              _buildForwardListChild,
+                              childCount: forwardChildCount,
+                              semanticIndexOffset: earlierSemanticCount,
+                              semanticIndexCallback: (_, localIndex) =>
+                                  localIndex < _forwardChildren.length
+                                  ? localIndex
+                                  : null,
+                              findChildIndexCallback: (key) {
+                                if (key ==
+                                    const ValueKey<String>(
+                                      'acp-message-thread-footer',
+                                    )) {
+                                  return hasFooterRow
+                                      ? forwardChildCount - 1
+                                      : null;
+                                }
+                                if (key is! ValueKey<String>) return null;
+                                return _forwardChildIndexByKey[key.value];
+                              },
+                            ),
                           ),
                         ),
                       ),
@@ -2494,6 +2500,60 @@ class _LazyEarlierSliverChildDelegate extends SliverChildBuilderDelegate {
 
   @override
   int? get estimatedChildCount => estimateChildCount();
+}
+
+/// Shows a row its sliver holds clear of [bottomInset], the strip at the
+/// viewport's end that floating chrome covers.
+///
+/// A screen reader asks for the row it focuses to be shown on screen, and so
+/// does a text field that takes focus. The viewport counts its whole height
+/// as showing, so the request grows by the covered strip before it gets
+/// there.
+class _SliverRevealAboveBottomOverlay extends SingleChildRenderObjectWidget {
+  const _SliverRevealAboveBottomOverlay({
+    required this.bottomInset,
+    required Widget sliver,
+  }) : super(child: sliver);
+
+  final double bottomInset;
+
+  @override
+  _RenderSliverRevealAboveBottomOverlay createRenderObject(
+    BuildContext context,
+  ) => _RenderSliverRevealAboveBottomOverlay()..bottomInset = bottomInset;
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSliverRevealAboveBottomOverlay renderObject,
+  ) {
+    renderObject.bottomInset = bottomInset;
+  }
+}
+
+class _RenderSliverRevealAboveBottomOverlay extends RenderProxySliver {
+  double bottomInset = 0;
+
+  @override
+  void showOnScreen({
+    RenderObject? descendant,
+    Rect? rect,
+    Duration duration = Duration.zero,
+    Curve curve = Curves.ease,
+  }) {
+    final bounds = rect ?? (descendant ?? this).paintBounds;
+    super.showOnScreen(
+      descendant: descendant,
+      rect: Rect.fromLTRB(
+        bounds.left,
+        bounds.top,
+        bounds.right,
+        bounds.bottom + bottomInset,
+      ),
+      duration: duration,
+      curve: curve,
+    );
+  }
 }
 
 class _UserPromptNavigation extends StatelessWidget {
