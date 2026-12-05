@@ -9,15 +9,11 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
-import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
-import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_runtime_info.dart';
-import '../../domain/models/command_names.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
 import '../../domain/services/acp_executable_probe.dart';
-import '../../domain/services/acp_handoff_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
@@ -25,10 +21,13 @@ import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/monkeymux_service.dart';
-import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import 'acp_concurrency_choice.dart';
 import 'connection_attempt_dialog.dart';
+
+export '../../domain/models/acp_provider.dart' show applyAcpAgentLaunchSettings;
+export '../../domain/services/acp_handoff_agent_discovery.dart'
+    show RemoteAcpHandoffAgents, acpHandoffServiceProvider;
 
 /// Reuses an active SSH session for [hostId], or connects through the standard
 /// progress and error surface when the host is currently disconnected.
@@ -67,9 +66,7 @@ Future<SshConnectionResult> ensureAcpHostConnection(
 /// Returns the terminal sign-in command for [providerId], if the provider is
 /// a built-in that advertises one.
 AcpLaunchCommand? acpTerminalAuthCommandFor(String providerId) =>
-    acpBuiltinProviders
-        .firstWhereOrNull((provider) => provider.id == providerId)
-        ?.terminalAuthCommand;
+    acpBuiltinProviderForId(providerId)?.terminalAuthCommand;
 
 /// Resolves the terminal sign-in command using the same executable probe as
 /// native launch.
@@ -83,9 +80,7 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   SshSession? session,
   MonkeyMuxService? monkeyMux,
 }) async {
-  final provider = acpBuiltinProviders.firstWhereOrNull(
-    (candidate) => candidate.id == providerId,
-  );
+  final provider = acpBuiltinProviderForId(providerId);
   final command = provider?.terminalAuthCommand;
   if (command == null || session == null) {
     return command;
@@ -182,13 +177,18 @@ resolveAcpRemoteProviderLaunch({
   var probeFailed = false;
   final Map<String, String> found;
   Iterable<String> candidates = const [];
-  if (provider.id == AcpBuiltinProviderIds.antigravity) {
+  final supportCheck = provider.supportCheck;
+  if (supportCheck?.failClosed ?? false) {
     found = const {};
     try {
       candidates = [
-        await resolveAntigravityAcpExecutable(session, monkeyMux: monkeyMux),
+        await resolveBuiltinAcpExecutable(
+          session,
+          provider,
+          monkeyMux: monkeyMux,
+        ),
       ];
-    } on AntigravityAcpUnavailable catch (error) {
+    } on AcpProviderSupportUnavailable catch (error) {
       unavailableReason = error.message;
       probeFailed = error.probeFailed;
     }
@@ -227,13 +227,14 @@ resolveAcpRemoteProviderLaunch({
     }
   }
   for (final executable in candidates) {
-    final status = await _checkAcpSupport(
+    final status = await checkBuiltinAcpSupport(
       session,
       provider,
       executable,
-      monkeyMux,
+      monkeyMux: monkeyMux,
     );
-    if (status == AcpSupportStatus.missing) {
+    if (status == AcpSupportStatus.missing &&
+        supportCheck is AcpPythonExtraSupportCheck) {
       if (!context.mounted ||
           !await _confirmAcpSupportInstall(context, provider) ||
           !context.mounted ||
@@ -242,7 +243,7 @@ resolveAcpRemoteProviderLaunch({
             session,
             provider,
             command: buildAcpSupportRepairCommand(
-              provider.supportCheck!,
+              supportCheck,
               executable,
               isWindows: session.remoteIsWindows,
             ),
@@ -251,7 +252,7 @@ resolveAcpRemoteProviderLaunch({
           )) {
         return null;
       }
-      (_acpSupportedExecutables[session] ??= <String>{}).add(executable);
+      markBuiltinAcpSupportVerified(session, provider, executable);
     }
     if (!context.mounted) return null;
     final resolved = AcpLaunchCommand(
@@ -369,18 +370,18 @@ resolveAcpRemoteProviderLaunch({
             event: 'adapter_install',
             verify: () async {
               invalidateAcpRemoteExecutables(session);
-              if (provider.id == AcpBuiltinProviderIds.antigravity) {
+              if (supportCheck is AcpHelpOutputSupportCheck) {
                 try {
-                  await resolveAntigravityAcpExecutable(
+                  await resolveBuiltinAcpExecutable(
                     session,
+                    provider,
                     monkeyMux: monkeyMux,
                   );
                   return null;
-                } on AntigravityAcpUnavailable catch (error) {
+                } on AcpProviderSupportUnavailable catch (error) {
                   return error.probeFailed
                       ? error.message
-                      : 'The install finished, but the Antigravity CLI on '
-                            'this host still has no built-in ACP server.';
+                      : supportCheck.postInstallMissingMessage;
                 }
               }
               final installed = await loadAcpRemoteExecutables(
@@ -559,61 +560,6 @@ class _AcpMachineText extends StatelessWidget {
 }
 
 const _acpSupportInstallTimeout = Duration(minutes: 10);
-final _acpSupportedExecutables = Expando<Set<String>>('acp-supported');
-
-/// Runs [provider]'s support check against [executable].
-///
-/// A passing check is remembered for the SSH session. A check that fails to
-/// run or times out reports [AcpSupportStatus.unknown], which never blocks the
-/// launch.
-Future<AcpSupportStatus> _checkAcpSupport(
-  SshSession session,
-  AcpBuiltinProvider provider,
-  String executable,
-  MonkeyMuxService? monkeyMux,
-) async {
-  final check = provider.supportCheck;
-  if (check == null) return AcpSupportStatus.supported;
-  final supported = _acpSupportedExecutables[session] ??= <String>{};
-  if (supported.contains(executable)) return AcpSupportStatus.supported;
-  final startedAt = DateTime.now();
-  try {
-    final result = await runAcpSupportCommand(
-      session,
-      buildAcpSupportCheckCommand(
-        check,
-        executable,
-        isWindows: session.remoteIsWindows,
-      ),
-      acpSupportCheckTimeout,
-      monkeyMux: monkeyMux,
-    );
-    final status = parseAcpSupportCheckOutput(result.stdout);
-    if (status == AcpSupportStatus.supported) supported.add(executable);
-    DiagnosticsLogService.instance.info(
-      'acp.launch',
-      'support_check_complete',
-      fields: {
-        'connectionId': session.connectionId,
-        'provider': provider.telemetryCategory,
-        'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
-        'status': status.name,
-      },
-    );
-    return status;
-  } on Object catch (error) {
-    DiagnosticsLogService.instance.warning(
-      'acp.launch',
-      'support_check_failed',
-      fields: {
-        'connectionId': session.connectionId,
-        'provider': provider.telemetryCategory,
-        'errorType': error.runtimeType,
-      },
-    );
-    return AcpSupportStatus.unknown;
-  }
-}
 
 /// Explains that [provider] cannot serve ACP on this host and asks whether to
 /// install what it is missing.
@@ -769,53 +715,6 @@ Future<bool> _runAcpInstall(
     ),
   );
   return false;
-}
-
-/// Applies global terminal-agent settings before a provider's ACP entrypoint.
-///
-/// Direct ACP implementations use the same profile/YOLO argument plan as their
-/// terminal CLI. Adapter executables keep their pinned argv; native YOLO still
-/// applies generically when MonkeySSH answers ACP permission requests.
-AcpLaunchCommand applyAcpAgentLaunchSettings({
-  required AcpBuiltinProvider provider,
-  required AcpLaunchCommand command,
-  required bool startInYoloMode,
-}) {
-  if (!startInYoloMode) return command;
-  final tool = agentLaunchToolForBuiltinAcpProviderId(provider.id);
-  if (tool == null ||
-      !_isResolvedTerminalExecutable(tool, command.executable)) {
-    return command;
-  }
-  final profileSupport = provider.launchProfileSupport;
-  String? profile;
-  if (profileSupport != null &&
-      command.arguments.length >= 2 &&
-      command.arguments.first == profileSupport.profileOption) {
-    profile = command.arguments[1];
-  }
-  return AcpLaunchCommand(
-    executable: command.executable,
-    arguments: <String>[
-      ...buildAgentGlobalLaunchArguments(
-        tool,
-        startInYoloMode: true,
-        launchProfile: profile,
-        quoteProfileForShell: false,
-        acpEntrypoint: true,
-      ),
-      ...provider.launchCommand.arguments,
-    ],
-  );
-}
-
-bool _isResolvedTerminalExecutable(AgentLaunchTool tool, String executable) {
-  final name = normalizeCommandBasename(
-    executable.replaceAll(r'\', '/').split('/').last,
-  );
-  return tool.candidateCommandNames.any(
-    (candidate) => candidate.toLowerCase() == name,
-  );
 }
 
 /// Discovers and, when necessary, asks which isolated provider profile to use.
@@ -1059,148 +958,3 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
   }
   return result;
 }
-
-/// The built-in agents a host can run for a handed-off task, started the way
-/// the new-window menu starts them but without asking the user anything.
-///
-/// An agent whose ACP support is not installed is listed, since its command
-/// exists, but cannot be started: installing is the user's decision, which
-/// they make by opening that agent's chat themselves.
-final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
-  /// Creates the lookup.
-  RemoteAcpHandoffAgents({
-    required SshSession? Function(int hostId) sessionFor,
-    MonkeyMuxService? monkeyMux,
-  }) : _sessionFor = sessionFor,
-       _monkeyMux = monkeyMux;
-
-  final SshSession? Function(int hostId) _sessionFor;
-  final MonkeyMuxService? _monkeyMux;
-
-  /// The short id agents name [provider] by.
-  static String agentId(AcpBuiltinProvider provider) => switch (provider.tool) {
-    AgentLaunchTool.antigravity => 'antigravity',
-    AgentLaunchTool.cursorAgent => 'cursor',
-    final tool => tool.commandName,
-  };
-
-  @override
-  Future<List<AcpHandoffAgent>> list(
-    int hostId, {
-    required bool startInYoloMode,
-  }) async {
-    final session = _sessionFor(hostId);
-    if (session == null) return const <AcpHandoffAgent>[];
-    final found = await loadAcpRemoteExecutables(
-      session,
-      monkeyMux: _monkeyMux,
-    );
-    return Future.wait([
-      for (final provider in acpBuiltinProviders)
-        if (provider.executableProbe.requiredExecutableNames.every(
-              found.containsKey,
-            ) &&
-            provider.executableProbe.candidateExecutableNames.any(
-              found.containsKey,
-            ))
-          _resolve(session, provider, found, startInYoloMode: startInYoloMode),
-    ]);
-  }
-
-  Future<AcpHandoffAgent> _resolve(
-    SshSession session,
-    AcpBuiltinProvider provider,
-    Map<String, String> found, {
-    required bool startInYoloMode,
-  }) async {
-    final id = agentId(provider);
-    final aliases = [provider.tool.commandName, provider.tool.label];
-    AcpHandoffAgent unavailable(String problem) => AcpHandoffAgent.unavailable(
-      id: id,
-      providerId: provider.id,
-      label: provider.label,
-      aliases: aliases,
-      problem: problem,
-    );
-    try {
-      final Iterable<String> candidates;
-      if (provider.id == AcpBuiltinProviderIds.antigravity) {
-        try {
-          candidates = [
-            await resolveAntigravityAcpExecutable(
-              session,
-              monkeyMux: _monkeyMux,
-            ),
-          ];
-        } on AntigravityAcpUnavailable catch (error) {
-          return unavailable(error.message);
-        }
-      } else {
-        candidates = provider.executableProbe.candidateExecutableNames
-            .map((name) => found[name])
-            .nonNulls;
-      }
-      for (final executable in candidates) {
-        final status = await _checkAcpSupport(
-          session,
-          provider,
-          executable,
-          _monkeyMux,
-        );
-        if (status == AcpSupportStatus.missing) continue;
-        final launch = applyAcpAgentLaunchSettings(
-          provider: provider,
-          command: AcpLaunchCommand(
-            executable: executable,
-            arguments: provider.launchCommand.arguments,
-          ),
-          startInYoloMode: startInYoloMode,
-        );
-        return AcpHandoffAgent(
-          id: id,
-          providerId: provider.id,
-          label: provider.label,
-          aliases: aliases,
-          command: buildMonkeyMuxAcpProviderCommand(
-            [launch.executable, ...launch.arguments],
-            isWindows: session.remoteIsWindows,
-            providerId: provider.id,
-          ),
-        );
-      }
-    } on Object {
-      return unavailable(
-        'MonkeySSH could not check ${provider.label} on this machine.',
-      );
-    }
-    return unavailable(
-      '${provider.label} is not set up for native chat on this machine. The '
-      'user needs to start a ${provider.label} chat from MonkeySSH once, '
-      'which offers to install what is missing.',
-    );
-  }
-}
-
-/// The app's agent handoff service, registered with the session manager.
-///
-/// Read it once before native chats start so their agents get the handoff
-/// tools; the terminal screen does.
-final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
-  final sshService = ref.watch(sshServiceProvider);
-  final service = AcpHandoffService(
-    manager: ref.watch(acpSessionManagerProvider),
-    agents: RemoteAcpHandoffAgents(
-      sessionFor: (hostId) => sshService.getSessionsForHost(hostId).firstOrNull,
-      monkeyMux: ref.watch(monkeyMuxServiceProvider),
-    ),
-    isEnabled: () => ref.read(acpAgentHandoffNotifierProvider),
-  );
-  // Chats that are open learn at once that the setting changed.
-  ref
-    ..listen(
-      acpAgentHandoffNotifierProvider,
-      (_, _) => service.settingChanged(),
-    )
-    ..onDispose(service.dispose);
-  return service;
-});

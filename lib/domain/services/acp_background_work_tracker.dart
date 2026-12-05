@@ -3,6 +3,7 @@ import 'dart:async';
 import '../models/acp_background_work.dart';
 import '../models/acp_json.dart';
 import '../models/acp_timeline.dart' show acpScopedToolId;
+import '../models/acp_tool_meta.dart';
 import '../models/acp_updates.dart';
 
 /// Schedules [callback] after [delay]; replaceable in tests.
@@ -242,15 +243,13 @@ class AcpBackgroundWorkTracker {
     reset();
   }
 
-  static bool _isNested(AcpJsonMap meta) {
-    final claude = AcpJson.objectField(meta, 'claudeCode');
-    return claude != null && AcpJson.string(claude, 'parentToolUseId') != null;
-  }
+  static bool _isNested(AcpJsonMap meta) =>
+      acpMetaParentToolCallId(meta) != null;
 
-  /// The end of a model cycle: a usage report with the session's cost.
-  /// Claude Code also stamps it with `_claude/origin`.
+  /// The end of a model cycle: a usage report with the session's cost or a
+  /// provider origin marker (for example `_claude/origin`).
   static bool _endsAgentCycle(AcpJsonMap meta, AcpJsonMap extensions) =>
-      extensions['cost'] is Map || meta['_claude/origin'] is Map;
+      extensions['cost'] is Map || acpMetaHasOrigin(meta);
 
   void _agentOutput({required bool promptOpen}) {
     if (promptOpen) {

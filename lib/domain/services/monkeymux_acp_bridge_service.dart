@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -84,9 +83,9 @@ String buildMonkeyMuxAcpProviderCommand(
   Map<String, String> environment = const <String, String>{},
   String? workingDirectory,
 }) {
-  final builtinProvider = acpBuiltinProviders.firstWhereOrNull(
-    (provider) => provider.id == providerId,
-  );
+  final builtinProvider = providerId == null
+      ? null
+      : acpBuiltinProviderForId(providerId);
   final defaultEnvironment =
       builtinProvider?.defaultLaunchEnvironment ?? const <String, String>{};
   if (launchArgv.isEmpty ||
@@ -456,38 +455,43 @@ enum AcpSupportStatus {
 }
 
 /// Builds a remote command that runs [check] against the absolute
-/// [executable] with the same profile and `PATH` as a provider launch, and
-/// prints whether the installation can serve ACP.
+/// [executable] with the same profile and `PATH` as a provider launch.
 String buildAcpSupportCheckCommand(
   AcpSupportCheck check,
   String executable, {
   required bool isWindows,
 }) {
   _validateAcpSupportExecutable(executable);
-  if (isWindows) {
-    return buildWindowsPowerShellCommand(
-      powerShellUtf8OutputScript(
-        [
-          powerShellProfilePathPreamble,
-          '& ${_powerShellExecutable(executable)} ${check.arguments.map(powerShellSingleQuote).join(' ')} *> \$null;',
-          '[void]\$__flOut.Append(${powerShellSingleQuote(_acpSupportMarker)});',
-          r"if($LASTEXITCODE -eq 1){[void]$__flOut.Append('missing')}else{[void]$__flOut.Append('ready')};",
-        ].join(),
-      ),
-    );
-  }
-  return '$remoteProfileSourcingPrefix'
-      // A startup file can turn on errexit, which would end the shell at
-      // exit status 1 before the verdict is printed.
-      'set +e; '
-      '${shellEscapePosix(executable)} '
-      '${check.arguments.map(shellEscapePosix).join(' ')} '
-      '</dev/null >/dev/null 2>&1; '
-      r'if [ $? -eq 1 ]; then v=missing; else v=ready; fi; '
-      'printf "%s%s\\n" ${shellEscapePosix(_acpSupportMarker)} "\$v"';
+  return switch (check) {
+    AcpPythonExtraSupportCheck() =>
+      isWindows
+          ? buildWindowsPowerShellCommand(
+              powerShellUtf8OutputScript(
+                [
+                  powerShellProfilePathPreamble,
+                  '& ${_powerShellExecutable(executable)} ${check.arguments.map(powerShellSingleQuote).join(' ')} *> \$null;',
+                  '[void]\$__flOut.Append(${powerShellSingleQuote(_acpSupportMarker)});',
+                  r"if($LASTEXITCODE -eq 1){[void]$__flOut.Append('missing')}else{[void]$__flOut.Append('ready')};",
+                ].join(),
+              ),
+            )
+          : '$remoteProfileSourcingPrefix'
+                // A startup file can turn on errexit, which would end the shell
+                // at exit status 1 before the verdict is printed.
+                'set +e; '
+                '${shellEscapePosix(executable)} '
+                '${check.arguments.map(shellEscapePosix).join(' ')} '
+                '</dev/null >/dev/null 2>&1; '
+                r'if [ $? -eq 1 ]; then v=missing; else v=ready; fi; '
+                'printf "%s%s\\n" ${shellEscapePosix(_acpSupportMarker)} "\$v"',
+    AcpHelpOutputSupportCheck() => buildMonkeyMuxAcpProviderCommand([
+      executable,
+      ...check.arguments,
+    ], isWindows: isWindows),
+  };
 }
 
-/// Parses [buildAcpSupportCheckCommand] output.
+/// Parses [buildAcpSupportCheckCommand] output for exit-code verdict checks.
 AcpSupportStatus parseAcpSupportCheckOutput(String output) {
   for (final line in output.split(RegExp(r'[\r\n]+'))) {
     switch (line.trim()) {
@@ -499,6 +503,22 @@ AcpSupportStatus parseAcpSupportCheckOutput(String output) {
   }
   return AcpSupportStatus.unknown;
 }
+
+/// Evaluates the remote command result of [check] into an [AcpSupportStatus].
+AcpSupportStatus parseAcpSupportCheckResult(
+  AcpSupportCheck check, {
+  required String stdout,
+  required String output,
+  required int? exitCode,
+}) => switch (check) {
+  AcpPythonExtraSupportCheck() => parseAcpSupportCheckOutput(stdout),
+  AcpHelpOutputSupportCheck(:final requiredOutputPattern) =>
+    exitCode != 0
+        ? AcpSupportStatus.unknown
+        : requiredOutputPattern.hasMatch(output)
+        ? AcpSupportStatus.supported
+        : AcpSupportStatus.missing,
+};
 
 // Installs the requirements an extra declares into the running environment,
 // leaving the distribution itself alone so an editable checkout stays one.
@@ -548,6 +568,13 @@ String buildAcpSupportRepairCommand(
   String executable, {
   required bool isWindows,
 }) {
+  if (check is! AcpPythonExtraSupportCheck) {
+    throw ArgumentError.value(
+      check,
+      'check',
+      'Only Python-extra support checks have an in-place repair command.',
+    );
+  }
   _validateAcpSupportExecutable(executable);
   final extraArguments = [
     check.distribution,
@@ -677,7 +704,7 @@ final class MonkeyMuxAcpBridgeService {
     // Custom agents carry an arbitrary label and argv, which Windows cannot
     // always pass exactly. Built-in labels and argv are fixed and safe.
     if (installation.isWindows &&
-        !providerId.startsWith(acpBuiltinProviderIdPrefix) &&
+        isAcpCustomProviderId(providerId) &&
         acpWindowsCustomLaunchProblem(
               label: providerLabel,
               argv: launchArgv,
@@ -789,7 +816,7 @@ final class MonkeyMuxAcpBridgeService {
       if (error.message == monkeyMuxCursorKeychainLockedMessage) {
         throw const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.keychainLocked,
-          'Cursor Agent needs the Mac login keychain unlocked.',
+          'The agent needs the Mac login keychain unlocked.',
         );
       }
       rethrow;

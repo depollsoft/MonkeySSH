@@ -2528,36 +2528,18 @@ class AcpSessionManager {
 
   // ---- internal lifecycle ------------------------------------------------
 
-  // agy-acp kept its own session IDs in this host-side file. The CLI's
-  // built-in ACP server loads the conversation ID from the binding instead.
-  Future<String?> _antigravityResumeId(int hostId, String id) async {
+  Future<String?> _resolveLegacyResumeSessionId(
+    int hostId,
+    String id,
+    AcpLegacyResumeSessionIdResolver resolver,
+  ) async {
     try {
       final binding = await _connector.resolveCapabilityBinding(hostId);
       if (binding == null) return id;
-      final bytes = await binding.fileSystem.read(
-        '.agy-acp-state/sessions.json',
-        maxBytes: 4 * 1024 * 1024,
-      );
-      final Object? store = jsonDecode(utf8.decode(bytes));
-      if (store case {'sessions': final Map<String, Object?> sessions}) {
-        final entry = AcpJson.object(sessions[id]);
-        if (entry != null) {
-          // The old adapter assigned an ID before the first prompt. With no
-          // conversation yet, reopen that empty chat as a new native session.
-          if (entry.containsKey('conversationId') &&
-              entry['conversationId'] == null) {
-            return null;
-          }
-          final conversationId = AcpJson.identifier(entry, 'conversationId');
-          if (conversationId != null && conversationId.isNotEmpty) {
-            return conversationId;
-          }
-        }
-      }
+      return await resolver(id, readHostFile: binding.fileSystem.read);
     } on Object {
-      // A host using native ACP may have no adapter state file.
+      return id;
     }
-    return id;
   }
 
   Future<AcpSessionLaunchResult> _startBridgeAndSession({
@@ -2603,10 +2585,14 @@ class AcpSessionManager {
     required _SlotReservation? reservation,
   }) async {
     final startedAt = _clock();
-    final sessionId =
-        existingSessionId != null &&
-            launch.providerId == AcpBuiltinProviderIds.antigravity
-        ? await _antigravityResumeId(hostId, existingSessionId).timeout(
+    final resumeResolver = acpBuiltinProviderForId(launch.providerId)
+        ?.resolveLegacyResumeSessionId;
+    final sessionId = existingSessionId != null && resumeResolver != null
+        ? await _resolveLegacyResumeSessionId(
+            hostId,
+            existingSessionId,
+            resumeResolver,
+          ).timeout(
             const AcpClientCapabilityLimits().fileTimeout,
             onTimeout: () => existingSessionId,
           )
@@ -3473,9 +3459,7 @@ class AcpSessionManager {
         argv: acpAnyAgentLaunchCommand.argv,
       );
     }
-    final builtin = acpBuiltinProviders.firstWhereOrNull(
-      (provider) => provider.id == providerId,
-    );
+    final builtin = acpBuiltinProviderForId(providerId);
     if (builtin != null) {
       if (launchCommandOverride != null &&
           !isApprovedAcpBuiltinLaunchOverride(builtin, launchCommandOverride)) {
@@ -3707,7 +3691,7 @@ class AcpSessionManager {
   }
 
   AcpSessionError _mapBridgeError(Object error) {
-    if (error is AntigravityAcpUnavailable) {
+    if (error is AcpProviderSupportUnavailable) {
       return AcpSessionError(
         kind: error.probeFailed
             ? AcpSessionErrorKind.transport
@@ -3743,7 +3727,7 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.unsupportedVersion =>
             AcpSessionErrorKind.bridgeUnavailable,
           MonkeyMuxAcpBridgeErrorKind.keychainLocked =>
-            AcpSessionErrorKind.authenticationRequired,
+            AcpSessionErrorKind.keychainLocked,
           MonkeyMuxAcpBridgeErrorKind.providerExited =>
             AcpSessionErrorKind.providerExited,
           MonkeyMuxAcpBridgeErrorKind.replayOverflow ||
@@ -3772,7 +3756,7 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.invalidBridgeId =>
             'The saved native agent session is no longer available.',
           MonkeyMuxAcpBridgeErrorKind.keychainLocked =>
-            'Unlock the Mac login keychain to start Cursor Agent.',
+            'Unlock the Mac login keychain to start this agent.',
           MonkeyMuxAcpBridgeErrorKind.providerExited ||
           MonkeyMuxAcpBridgeErrorKind.providerUnavailable =>
             'The native agent process exited.',
@@ -5080,7 +5064,7 @@ class _SessionController {
             ? status
             : null,
         pendingAuthentication: false,
-        clearError: s.error?.kind == AcpSessionErrorKind.authenticationRequired,
+        clearError: s.error?.kind.requiresAuthentication ?? false,
       ),
     );
   }
@@ -7065,11 +7049,10 @@ class _SessionController {
           final mapped = _mapClientError(error);
           _update(
             (s) => s.copyWith(
-              status: mapped.kind == AcpSessionErrorKind.authenticationRequired
+              status: mapped.kind.requiresAuthentication
                   ? AcpConnectionStatus.authenticationRequired
                   : s.status,
-              pendingAuthentication:
-                  mapped.kind == AcpSessionErrorKind.authenticationRequired,
+              pendingAuthentication: mapped.kind.requiresAuthentication,
               promptStatus: AcpPromptStatus.idle,
               error: mapped,
               timeline: rolledBackTimeline,
@@ -7903,6 +7886,8 @@ class _SessionController {
       return;
     }
     final kind = switch (error.kind) {
+      MonkeyMuxAcpBridgeErrorKind.keychainLocked =>
+        AcpSessionErrorKind.keychainLocked,
       MonkeyMuxAcpBridgeErrorKind.providerExited ||
       MonkeyMuxAcpBridgeErrorKind.providerUnavailable =>
         AcpSessionErrorKind.providerExited,
@@ -7916,7 +7901,9 @@ class _SessionController {
       (s) => s.copyWith(
         error: AcpSessionError(
           kind: kind,
-          message: 'The agent connection reported an error.',
+          message: kind == AcpSessionErrorKind.keychainLocked
+              ? 'Unlock the Mac login keychain to start this agent.'
+              : 'The agent connection reported an error.',
         ),
       ),
     );

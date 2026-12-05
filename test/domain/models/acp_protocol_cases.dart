@@ -515,6 +515,32 @@ void registerAcpProtocolTests() {
         result.modes?.availableModes.first.description,
         contains('quality'),
       );
+
+      final options = AcpSessionOptions.fromJson({
+        '_meta': {
+          'x.ai/sessionConfig': {
+            'options': [
+              {
+                'id': 'high',
+                'category': 'mode',
+                'label': 'High Effort',
+                'selected': true,
+              },
+              {
+                'id': 'low',
+                'category': 'mode',
+                'label': 'Low Effort',
+                'selected': false,
+              },
+            ],
+          },
+        },
+      });
+      expect(options.modes?.currentModeId, 'high');
+      expect(options.modes?.availableModes.map((mode) => mode.id), [
+        'high',
+        'low',
+      ]);
     });
 
     test('bounds provider plan entry count and content', () {

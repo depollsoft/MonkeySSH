@@ -1121,6 +1121,63 @@ void main() {
       expect(manager.reconnects, hasLength(2));
       expect(result(), key);
     });
+
+    testWidgets('shows keychain unlock prompt for keychainLocked regardless of '
+        'provider', (tester) async {
+      final manager = FakeAcpSessionManager()
+        ..startNewSessionResult = const AcpSessionLaunchFailed(
+          null,
+          AcpSessionError(
+            kind: AcpSessionErrorKind.keychainLocked,
+            message: 'Unlock the Mac login keychain to start this agent.',
+          ),
+        );
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: AcpBuiltinProviderIds.copilotCli,
+        activeSession: signInSession(),
+        startSession: false,
+      );
+      final startButton = find.widgetWithText(FilledButton, 'Start session');
+      await tester.ensureVisible(startButton);
+      await tester.pumpAndSettle();
+      await tester.tap(startButton);
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(find.text('Unlock Mac keychain'), findsOneWidget);
+      expect(find.text('Sign in required'), findsNothing);
+      expect(find.textContaining('locked Mac login keychain'), findsOneWidget);
+      await tester.tap(find.text('Not now'));
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('shows sign-in prompt for authenticationRequired on Cursor '
+        'Agent instead of guessing keychain unlock', (tester) async {
+      final manager = FakeAcpSessionManager()
+        ..startNewSessionResult = authRequired;
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        activeSession: _cursorSession(),
+        startSession: false,
+      );
+      final startButton = find.widgetWithText(FilledButton, 'Start session');
+      await tester.ensureVisible(startButton);
+      await tester.pumpAndSettle();
+      await tester.tap(startButton);
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(find.text('Sign in required'), findsOneWidget);
+      expect(find.text('Unlock Mac keychain'), findsNothing);
+      await tester.tap(find.text('Not now'));
+      await tester.pumpAndSettle();
+    });
   });
 
   group('workspace options', () {

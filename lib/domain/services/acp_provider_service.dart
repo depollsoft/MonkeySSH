@@ -313,7 +313,7 @@ Future<AcpTerminalAuthLaunch?> currentAcpTerminalSignInLaunch(
   AcpTerminalAuthLaunch launch, {
   bool isWindows = false,
 }) async {
-  if (launch.providerId.startsWith(acpBuiltinProviderIdPrefix)) return launch;
+  if (isAcpAppDefinedProviderId(launch.providerId)) return launch;
   final definition = await lookup.getCustomProvider(launch.providerId);
   if (definition == null || !definition.isCommandApproved) return null;
   final current = AcpTerminalAuthLaunch.forMethod(

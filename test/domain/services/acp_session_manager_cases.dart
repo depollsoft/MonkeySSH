@@ -1832,7 +1832,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       );
     });
 
-    test('maps locked Cursor keychain to authentication required', () async {
+    test('maps locked keychain to keychainLocked', () async {
       connector.startError = const MonkeyMuxAcpBridgeException(
         MonkeyMuxAcpBridgeErrorKind.keychainLocked,
         'Cursor Agent needs the Mac login keychain unlocked.',
@@ -1846,12 +1846,42 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       expect(result, isA<AcpSessionLaunchFailed>());
       final error = (result as AcpSessionLaunchFailed).error;
-      expect(error.kind, AcpSessionErrorKind.authenticationRequired);
+      expect(error.kind, AcpSessionErrorKind.keychainLocked);
+      expect(error.kind.requiresAuthentication, isTrue);
       expect(
         error.message,
-        'Unlock the Mac login keychain to start Cursor Agent.',
+        'Unlock the Mac login keychain to start this agent.',
       );
     });
+
+    test(
+      'maps bridge-stream keychainLocked errors to keychainLocked',
+      () async {
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.cursorAgent,
+          cwd: '/repo',
+        ) as AcpSessionLaunchStarted;
+        final key = started.key;
+
+        connector
+            .errorsFor(key.bridgeId)
+            .add(
+              const MonkeyMuxAcpBridgeException(
+                MonkeyMuxAcpBridgeErrorKind.keychainLocked,
+                'Keychain is locked.',
+              ),
+            );
+        await _pump();
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.error?.kind, AcpSessionErrorKind.keychainLocked);
+        expect(state.error?.kind.requiresAuthentication, isTrue);
+        expect(
+          state.error?.message,
+          'Unlock the Mac login keychain to start this agent.',
+        );
+      },
+    );
 
     test(
       'resolves a tilde cwd before launching the bridge and ACP session',

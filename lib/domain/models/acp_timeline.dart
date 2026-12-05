@@ -8,6 +8,7 @@ import 'acp_attachment.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
 import 'acp_session_cursors.dart';
+import 'acp_tool_meta.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
 
@@ -71,25 +72,6 @@ final class AcpTimelineLimits {
 
   /// Maximum approximate total bytes retained across the whole timeline.
   final int maxTotalBytes;
-}
-
-/// Role of a streamed ACP message in the domain timeline.
-String? _claudeParentToolUseId(Map<String, Object?> meta) {
-  final claude = meta['claudeCode'];
-  if (claude is! Map) {
-    return null;
-  }
-  final value = claude['parentToolUseId'];
-  return value is String &&
-          value.isNotEmpty &&
-          value.length <= acpMaxIdentifierCharacters
-      ? value
-      : null;
-}
-
-bool _claudeSubagent(Map<String, Object?> meta) {
-  final claude = meta['claudeCode'];
-  return claude is Map && claude['subagent'] == true;
 }
 
 /// Identifier prefix of prompts this client appends before the agent echoes
@@ -567,9 +549,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
       parentToolCallId: child == null
-          ? (_claudeParentToolUseId(update.meta) ?? parentToolCallId)
+          ? (acpMetaParentToolCallId(update.meta) ?? parentToolCallId)
           : acpChildGroup(child),
-      isSubagent: isSubagent || _claudeSubagent(update.meta),
+      isSubagent: isSubagent || acpMetaIsSubagent(update.meta),
       meta: nextMeta,
       mcpUiAttachments: mergedAttachments,
       startedAt: nextStartedAt,
@@ -1662,7 +1644,7 @@ class AcpTimelineBuilder {
     if (role == null) return;
     final messageId = update.messageId;
     final parentToolCallId = child == null
-        ? _claudeParentToolUseId(update.meta)
+        ? acpMetaParentToolCallId(update.meta)
         : acpChildGroup(child);
     final block = update.content;
     if (parentToolCallId == null &&
@@ -2555,10 +2537,25 @@ AcpJsonMap _boundedToolMeta(AcpJsonMap meta, {int maxBytes = 4096}) {
   if (meta.isEmpty || maxBytes <= 2) return const <String, Object?>{};
   if (_approximateJsonBytes(meta) <= maxBytes) return meta;
   final preserved = <String, Object?>{};
+  bool tryPreserve(String key, Object value) {
+    final candidate = <String, Object?>{...preserved, key: value};
+    if (_approximateJsonBytes(candidate) <= maxBytes) {
+      preserved[key] = value;
+      return true;
+    }
+    return false;
+  }
+
   for (final key in const <String>[
-    'claudeCode',
     'terminal_info',
     'terminal_exit',
+    'toolName',
+    'tool_name',
+    'parentToolCallId',
+    'parentToolUseId',
+    'parent_tool_call_id',
+    'parent_tool_use_id',
+    'subagent',
     'reason',
     'explanation',
     'justification',
@@ -2567,17 +2564,19 @@ AcpJsonMap _boundedToolMeta(AcpJsonMap meta, {int maxBytes = 4096}) {
   ]) {
     final value = meta[key];
     if (value == null) continue;
-    final candidate = <String, Object?>{...preserved, key: value};
-    if (_approximateJsonBytes(candidate) <= maxBytes) {
-      preserved[key] = value;
+    tryPreserve(key, value);
+  }
+  for (final MapEntry(:key, :value) in acpProviderToolMetaNamespaces(meta)) {
+    if (!tryPreserve(key, value)) {
+      final compacted = compactAcpProviderMetaNamespace(value);
+      if (compacted.isNotEmpty) {
+        tryPreserve(key, compacted);
+      }
     }
   }
   final toolMeta = McpUiToolMeta.tryFromMeta(meta);
   if (toolMeta != null) {
-    final candidate = <String, Object?>{...preserved, 'ui': toolMeta.toJson()};
-    if (_approximateJsonBytes(candidate) <= maxBytes) {
-      preserved['ui'] = toolMeta.toJson();
-    }
+    tryPreserve('ui', toolMeta.toJson());
   }
   return preserved.isEmpty
       ? const <String, Object?>{}
@@ -3045,10 +3044,11 @@ List<McpUiAttachment> _mergeProxyAttachmentIntoList(
 bool _toolCallMatchesName(AcpToolCallEntry entry, String mcpToolName) {
   final target = mcpToolName.trim().toLowerCase();
   if (target.isEmpty) return false;
+  final metaToolName = acpMetaToolName(entry.meta);
   final candidates = <String>[
     if (entry.name != null) entry.name!,
     if (entry.title != null) entry.title!,
-    ..._claudeToolNames(entry.meta),
+    ?metaToolName,
   ];
   for (final raw in candidates) {
     final normalized = raw.trim().toLowerCase();
@@ -3065,11 +3065,4 @@ bool _toolCallMatchesName(AcpToolCallEntry entry, String mcpToolName) {
     }
   }
   return false;
-}
-
-Iterable<String> _claudeToolNames(AcpJsonMap meta) sync* {
-  final claude = AcpJson.objectField(meta, 'claudeCode');
-  if (claude == null) return;
-  final toolName = AcpJson.string(claude, 'toolName');
-  if (toolName != null && toolName.isNotEmpty) yield toolName;
 }
