@@ -1198,6 +1198,89 @@ func TestHandoffTurnTimeoutSeconds(t *testing.T) {
 			t.Fatalf("retry after timed-out switch = %q (err %v)", retryText, retryErr)
 		}
 	})
+
+	t.Run("task_send cancelled option-switch closes child to prevent overlapping retries", func(t *testing.T) {
+		startedSwitch := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+
+		child := newHandoffTestAgent(t, "Turn 1 ok.")
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]}]}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			select {
+			case startedSwitch <- struct{}{}:
+			default:
+			}
+			<-unblock
+			return `{}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		if text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Turn 1","summary":"Turn 1","wait_seconds":10}`); isErr || !strings.Contains(text, "Turn 1 ok.") {
+			t.Fatalf("turn 1 = %q (err %v)", text, isErr)
+		}
+
+		if text, isErr := rig.call("task_send",
+			`{"task_id":"t1","message":"Turn 2","model":"gpt-5.4-mini"}`); isErr {
+			t.Fatalf("task_send = %q", text)
+		}
+		select {
+		case <-startedSwitch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for option switch to start")
+		}
+		if text, isErr := rig.call("task_cancel", `{"task_id":"t1"}`); isErr {
+			t.Fatalf("task_cancel = %q", text)
+		}
+		statusText, statusErr := rig.call("task_status", `{"task_id":"t1","wait_seconds":5}`)
+		if statusErr || !strings.Contains(statusText, "was stopped") {
+			t.Fatalf("task_status = %q (err %v)", statusText, statusErr)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected child bridge to be closed after cancelled option switch")
+		}
+		retryText, retryErr := rig.call("task_send", `{"task_id":"t1","message":"Retry"}`)
+		if !retryErr || !strings.Contains(retryText, "has ended and takes no more messages") {
+			t.Fatalf("retry after cancelled switch = %q (err %v)", retryText, retryErr)
+		}
+	})
+
+	t.Run("timeout_seconds is not stretched by an active parent history load", func(t *testing.T) {
+		origLoadWait := acpHostLoadWait
+		acpHostLoadWait = 5 * time.Second
+		t.Cleanup(func() { acpHostLoadWait = origLoadWait })
+
+		child := newHandoffTestAgent(t, "Should not run.")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		// Simulate an active history load on the parent bridge.
+		rig.parent.mu.Lock()
+		if rig.parent.loadingSessions == nil {
+			rig.parent.loadingSessions = map[string]string{}
+		}
+		rig.parent.loadingSessions["load-req-1"] = "parent-1"
+		rig.parent.mu.Unlock()
+		t.Cleanup(func() {
+			rig.parent.mu.Lock()
+			delete(rig.parent.loadingSessions, "load-req-1")
+			rig.parent.mu.Unlock()
+		})
+
+		start := time.Now()
+		text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Blocked by load","summary":"Load","timeout_seconds":1,"wait_seconds":10}`)
+		elapsed := time.Since(start)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("timeout during parent history load = %q (err %v)", text, isErr)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("timeout took %v during parent history load, expected close to 30ms", elapsed)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected child bridge to be stopped after timeout during history load")
+		}
+	})
 }
 
 func TestHandoffConfigOptionModelSwitchChecksCurrentModelUpdate(t *testing.T) {
@@ -1289,6 +1372,55 @@ func TestHandoffDowngradedChildPermissionRequiresApprovalUnderYoloParent(t *test
 	select {
 	case ans := <-child.answers:
 		t.Fatalf("downgraded child permission request was unexpectedly auto-approved: %s", ans)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// A nested subagent spawned by the downgraded child must also inherit the
+	// intermediate Ask override rather than the root YOLO policy.
+	child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"subagent_update","sessionId":"nested-1","title":"Nested helper","state":{"state":"running"}}}}`)
+	deadline = time.Now().Add(2 * time.Second)
+	sawNestedAnnounce := false
+	for time.Now().Before(deadline) && !sawNestedAnnounce {
+		_ = conn.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read nested announce frame: %v", err)
+		}
+		if strings.Contains(string(frame.Data), `"sessionId":"nested-1"`) {
+			sawNestedAnnounce = true
+		}
+	}
+	if !sawNestedAnnounce {
+		t.Fatal("expected nested subagent announcement to be relayed")
+	}
+	parent.mu.Lock()
+	nestedAllows := parent.hostAutoApproveForSessionLocked("nested-1")
+	parent.mu.Unlock()
+	if nestedAllows {
+		t.Fatal("nested subagent under downgraded child must inherit Ask policy, not root YOLO")
+	}
+	child.publish(`{"jsonrpc":"2.0","id":"perm-nested","method":"session/request_permission","params":{"sessionId":"nested-1","toolCall":{"toolCallId":"tc-2","title":"Nested rm"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
+	deadline = time.Now().Add(2 * time.Second)
+	sawNestedPerm := false
+	for time.Now().Before(deadline) && !sawNestedPerm {
+		_ = conn.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read nested perm frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"method":"session/request_permission"`) &&
+			strings.Contains(data, `"nested-1"`) &&
+			strings.Contains(data, `"permissionPolicy":"ask"`) {
+			sawNestedPerm = true
+		}
+	}
+	if !sawNestedPerm {
+		t.Fatal("expected nested subagent permission request to be relayed with ask override")
+	}
+	select {
+	case ans := <-child.answers:
+		t.Fatalf("nested subagent permission request was unexpectedly auto-approved: %s", ans)
 	case <-time.After(50 * time.Millisecond):
 	}
 

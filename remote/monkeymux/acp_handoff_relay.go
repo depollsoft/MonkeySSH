@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -89,6 +90,10 @@ func handoffRefuseRequest(child *acpBridge, id json.RawMessage, permission bool)
 // task are published in the order they were worked out, and one that says
 // nothing new is left out unless repeat is set.
 func (s *handoffBridgeState) announce(b *acpBridge, task *handoffTask, repeat bool) {
+	s.announceContext(context.Background(), b, task, repeat)
+}
+
+func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, task *handoffTask, repeat bool) {
 	task.announcing.Lock()
 	defer task.announcing.Unlock()
 	s.mu.Lock()
@@ -123,7 +128,7 @@ func (s *handoffBridgeState) announce(b *acpBridge, task *handoffTask, repeat bo
 		}
 	}
 	b.addHostChild(task.shown)
-	b.hostPublishUpdate(task.session, update)
+	b.hostPublishUpdateContext(ctx, task.session, update)
 }
 
 // handoffSubagentTitle formats the title shown for a handed-off agent's
@@ -266,7 +271,11 @@ func handoffShowAs(data json.RawMessage, own string, shown string) json.RawMessa
 // showPrompt puts what the calling agent wrote to a task's agent at the
 // start of that agent's turn, as the message it answers.
 func (s *handoffBridgeState) showPrompt(b *acpBridge, task *handoffTask, text string) {
-	b.hostPublishUpdate(task.shown, map[string]any{
+	s.showPromptContext(context.Background(), b, task, text)
+}
+
+func (s *handoffBridgeState) showPromptContext(ctx context.Context, b *acpBridge, task *handoffTask, text string) {
+	b.hostPublishUpdateContext(ctx, task.shown, map[string]any{
 		"sessionUpdate": "user_message_chunk",
 		"content":       map[string]string{"type": "text", "text": text},
 	})

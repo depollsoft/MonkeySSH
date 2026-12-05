@@ -451,17 +451,24 @@ func (b *acpBridge) waitHostIdle(ctx context.Context, sessionID string) error {
 var errAcpHostPromptAborted = errors.New("host prompt aborted before send")
 
 func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
-	if sessionID != "" {
-		// Honor an explicit per-session override (such as a downgraded child's
-		// auto_approve: false) before inheriting the root session's policy.
-		if enabled, ok := b.hostAutoApproveBySession[sessionID]; ok {
+	seen := map[string]bool{}
+	for current := sessionID; current != "" && !seen[current]; {
+		seen[current] = true
+		// Honor the nearest explicit per-session override (such as a downgraded
+		// handoff child's auto_approve: false) before inheriting from ancestors
+		// or the bridge default.
+		if enabled, ok := b.hostAutoApproveBySession[current]; ok {
 			return enabled
 		}
-		if index, child := b.childIndex[sessionID]; child && b.childAssociations[index].root != "" {
-			if enabled, ok := b.hostAutoApproveBySession[b.childAssociations[index].root]; ok {
-				return enabled
-			}
+		index, child := b.childIndex[current]
+		if !child {
+			break
 		}
+		parent := b.childAssociations[index].Parent
+		if parent == "" {
+			parent = b.childAssociations[index].root
+		}
+		current = parent
 	}
 	return b.hostAutoApprove
 }
@@ -823,12 +830,18 @@ func (b *acpBridge) hostPublishRaw(data json.RawMessage) bool {
 
 // hostPublishUpdate publishes a live session/update for sessionID.
 func (b *acpBridge) hostPublishUpdate(sessionID string, update map[string]any) bool {
+	return b.hostPublishUpdateContext(context.Background(), sessionID, update)
+}
+
+// hostPublishUpdateContext publishes a live session/update for sessionID,
+// stopping its history-load wait if ctx ends first.
+func (b *acpBridge) hostPublishUpdateContext(ctx context.Context, sessionID string, update map[string]any) bool {
 	data, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "session/update",
 		"params":  map[string]any{"sessionId": sessionID, "update": update},
 	})
-	return err == nil && b.hostPublishLive(data)
+	return err == nil && b.hostPublishLiveContext(ctx, data)
 }
 
 // acpHostRelayFrame is one frame a driven bridge's provider wrote.
@@ -902,6 +915,16 @@ func (b *acpBridge) addHostChild(session string) {
 // what it streams, what it asks. During a history load a client reads
 // everything as the past, so the frame waits for the load to end.
 func (b *acpBridge) hostPublishLive(data json.RawMessage) bool {
+	return b.hostPublishLiveContext(context.Background(), data)
+}
+
+// hostPublishLiveContext is hostPublishLive bounded by ctx in addition to
+// acpHostLoadWait so timed-out handoff turns do not stall waiting for an active
+// parent history load.
+func (b *acpBridge) hostPublishLiveContext(ctx context.Context, data json.RawMessage) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(acpHostLoadWait)
 	for {
 		b.mu.Lock()
@@ -911,6 +934,8 @@ func (b *acpBridge) hostPublishLive(data json.RawMessage) bool {
 			return b.hostPublishRaw(data)
 		}
 		select {
+		case <-ctx.Done():
+			return b.hostPublishRaw(data)
 		case <-b.done:
 			return false
 		case <-time.After(acpHostIdlePoll):
@@ -936,6 +961,9 @@ func (b *acpBridge) hostChildFramesLocked(child string) []json.RawMessage {
 		}
 		if association.Update.Description != nil {
 			update["description"] = association.Update.Description
+		}
+		if association.Update.Meta != nil {
+			update["_meta"] = association.Update.Meta
 		}
 		frame, err := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",

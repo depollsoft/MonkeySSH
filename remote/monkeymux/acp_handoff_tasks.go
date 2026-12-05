@@ -1117,12 +1117,7 @@ func (s *handoffBridgeState) runTurn(
 	initialize json.RawMessage,
 	opts handoffTurnOptions,
 ) {
-	// Clients are told before anything else happens, so the user sees the
-	// agent from the moment it was given the task, and everything it then
-	// streams has a subagent to belong to.
-	s.announce(b, task, false)
-	s.showPrompt(b, task, shown)
-	status, result := s.driveTurn(b, task, turn, text, initialize, opts)
+	status, result := s.driveTurn(b, task, turn, text, shown, initialize, opts)
 	// Whatever it still asked the user has no one left to answer to.
 	s.withdrawRequests(b, task, "", true)
 	s.mu.Lock()
@@ -1136,13 +1131,17 @@ func (s *handoffBridgeState) runTurn(
 	s.scheduleWakeIfOwedLocked(task)
 	started := task.childSession != ""
 	s.mu.Unlock()
-	s.announce(b, task, false)
-	s.syncBusy(b, task.session)
 	if !started || !task.child.hostRunning() {
-		// An agent that never opened a session, or ended, has no follow-up.
+		// An agent that never opened a session, or ended, has no follow-up;
+		// stop it immediately before announce so an active parent history load
+		// cannot delay process cleanup.
 		s.closeTask(task)
+		s.announce(b, task, false)
+		s.syncBusy(b, task.session)
 		return
 	}
+	s.announce(b, task, false)
+	s.syncBusy(b, task.session)
 	go s.closeWhenIdle(task, turn)
 }
 
@@ -1151,6 +1150,7 @@ func (s *handoffBridgeState) driveTurn(
 	task *handoffTask,
 	turn int,
 	text string,
+	shown string,
 	initialize json.RawMessage,
 	opts handoffTurnOptions,
 ) (handoffTaskStatus, string) {
@@ -1224,10 +1224,12 @@ func (s *handoffBridgeState) driveTurn(
 			graceMu.Lock()
 			if !graceDone {
 				graceTimer = time.AfterFunc(handoffTimeoutGrace, func() {
+					// Hold graceMu through the hard stop so driveTurn's cleanup
+					// waits for any in-progress callback before settling the
+					// turn and allowing a follow-up turn to start.
 					graceMu.Lock()
-					done := graceDone
-					graceMu.Unlock()
-					if done {
+					defer graceMu.Unlock()
+					if graceDone {
 						return
 					}
 					cancelPrompt()
@@ -1255,6 +1257,13 @@ func (s *handoffBridgeState) driveTurn(
 		}()
 	}
 
+	// Clients are told before setup or prompting starts, so the user sees the
+	// agent from the moment it was given the task, and everything it then
+	// streams has a subagent to belong to. Bound any history-load wait by
+	// turnCtx so timeout_seconds cannot be stretched by a parent history load.
+	s.announceContext(turnCtx, b, task, false)
+	s.showPromptContext(turnCtx, b, task, shown)
+
 	if session == "" {
 		ctx, cancel := context.WithTimeout(turnCtx, handoffSetupTimeout)
 		s.mu.Lock()
@@ -1274,7 +1283,7 @@ func (s *handoffBridgeState) driveTurn(
 		if stopped {
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
-		if timedOut {
+		if timedOut || isTimedOut() {
 			return handoffTaskFailed, timeoutMessage("")
 		}
 		initRaw, err := child.hostRequest(ctx, "initialize", initialize)
@@ -1341,7 +1350,7 @@ func (s *handoffBridgeState) driveTurn(
 		if stopped {
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
-		if timedOut {
+		if timedOut || isTimedOut() {
 			return handoffTaskFailed, timeoutMessage("")
 		}
 	} else if opts.hasOptionSwitches() {
@@ -1363,15 +1372,21 @@ func (s *handoffBridgeState) driveTurn(
 			cleanup()
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
-		if timedOut {
+		if timedOut || isTimedOut() {
 			cleanup()
 			child.stop()
 			return handoffTaskFailed, timeoutMessage("")
 		}
 		problem := s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts)
+		setupErr := ctx.Err()
 		cleanup()
 		if problem != "" {
 			if isStopped() {
+				if setupErr != nil {
+					// A cancelled option switch may still be running remotely;
+					// stop the child so a follow-up retry cannot overlap it.
+					child.stop()
+				}
 				return handoffTaskCancelled, "It was stopped before it started."
 			}
 			if isTimedOut() {
@@ -1379,6 +1394,12 @@ func (s *handoffBridgeState) driveTurn(
 				// follow-up task_send cannot overlap unfinished switch work.
 				child.stop()
 				return handoffTaskFailed, timeoutMessage("")
+			}
+			if setupErr != nil {
+				// Stop the child when the built-in setup timeout or bridge
+				// shutdown interrupted the switch while keeping ordinary
+				// validation or agent-reported errors reusable.
+				child.stop()
 			}
 			return handoffTaskFailed, problem
 		}
@@ -1389,6 +1410,12 @@ func (s *handoffBridgeState) driveTurn(
 			child.stop()
 			return handoffTaskFailed, timeoutMessage("")
 		}
+	}
+	if isStopped() {
+		return handoffTaskCancelled, "It was stopped before it started."
+	}
+	if isTimedOut() {
+		return handoffTaskFailed, timeoutMessage("")
 	}
 	outcome, err := child.hostPrompt(promptCtx, session, text)
 	said := ""

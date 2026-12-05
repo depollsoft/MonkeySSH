@@ -4810,8 +4810,17 @@ class _SessionController {
   final _childParents = <String, String>{};
   final _childPermissionOverrides = <String, AcpPermissionPolicy>{};
 
-  AcpPermissionPolicy _effectiveChildPermissionPolicy(String child) =>
-      _childPermissionOverrides[child] ?? _permissionPolicy;
+  AcpPermissionPolicy _effectiveChildPermissionPolicy(String child) {
+    final seen = <String>{};
+    String? current = child;
+    while (current != null && seen.add(current)) {
+      if (_childPermissionOverrides[current] case final override?) {
+        return override;
+      }
+      current = _childParents[current];
+    }
+    return _permissionPolicy;
+  }
 
   static bool _subagentRequiresApproval(AcpJsonMap fields) =>
       AcpJson.object(
@@ -6756,10 +6765,12 @@ class _SessionController {
       if (requireApproval &&
           _childPermissionOverrides[child] != AcpPermissionPolicy.ask) {
         _childPermissionOverrides[child] = AcpPermissionPolicy.ask;
-        attachment.capabilityService?.setSessionPermissionPolicy(
-          child,
-          AcpPermissionPolicy.ask,
-        );
+        for (final trackedChild in _childParents.keys) {
+          attachment.capabilityService?.setSessionPermissionPolicy(
+            trackedChild,
+            _effectiveChildPermissionPolicy(trackedChild),
+          );
+        }
       }
       return true;
     }

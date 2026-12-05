@@ -380,6 +380,50 @@ void registerDomainServicesAcpHandoffServiceTests() {
       );
       await _pump();
       expect(stateOf(key).pendingPermissions, isEmpty);
+
+      // A nested subagent spawned under the downgraded child must also inherit
+      // the Ask override (even without _meta on the nested permission request).
+      const nestedSessionId = 'nested-subagent-1';
+      wire.notify('session/update', {
+        'sessionId': childSessionId,
+        'update': {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': nestedSessionId,
+          'title': 'Nested helper',
+          'state': {'state': 'running'},
+        },
+      });
+      await _pump();
+
+      wire.sendServerRequest('session/request_permission', {
+        'sessionId': nestedSessionId,
+        'toolCall': {
+          'toolCallId': 'tc-nested',
+          'title': 'Nested command',
+          'kind': 'execute',
+        },
+        'options': [
+          {
+            'optionId': 'allow-once',
+            'kind': 'allow_once',
+            'name': 'Allow once',
+          },
+          {'optionId': 'reject-once', 'kind': 'reject_once', 'name': 'Reject'},
+        ],
+      });
+      await _pump();
+
+      final nestedPending = stateOf(key).pendingPermissions;
+      expect(nestedPending, hasLength(1));
+      expect(nestedPending.single.sessionId, nestedSessionId);
+
+      await manager.respondToPermission(
+        key,
+        nestedPending.single.requestKey,
+        'reject-once',
+      );
+      await _pump();
+      expect(stateOf(key).pendingPermissions, isEmpty);
     });
   });
 }
