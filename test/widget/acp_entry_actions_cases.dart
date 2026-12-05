@@ -510,6 +510,105 @@ void registerWidgetAcpEntryActionsTests() {
       expect(find.descendant(of: rows.last, matching: _actions), findsNothing);
     });
 
+    testWidgets('a corner hanging across the earlier history seam', (
+      tester,
+    ) async {
+      FluttyTheme.debugUseSystemFonts = true;
+      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+      tester.view.physicalSize = const Size(400, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.light,
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(400, 600),
+              textScaler: TextScaler.linear(8 / 15),
+            ),
+            child: Scaffold(
+              body: AcpMessageThread(
+                controller: controller,
+                followTail: true,
+                entries: [
+                  for (var i = 0; i < 200; i++)
+                    _reply('msg-$i', '${List.filled(30, 'w').join(' ')} $i'),
+                ],
+                entryActions: AcpEntryActions(
+                  onCopy: (text, label) {},
+                  now: () => _now,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      controller.jumpTo(-120);
+      await tester.pumpAndSettle();
+
+      // The first row of each list meets at the seam; the earlier one is
+      // above it.
+      final seam =
+          [
+            for (final list
+                in tester.allRenderObjects
+                    .whereType<RenderSliverMultiBoxAdaptor>())
+              list.firstChild!,
+          ]..sort(
+            (a, b) => a
+                .localToGlobal(Offset.zero)
+                .dy
+                .compareTo(b.localToGlobal(Offset.zero).dy),
+          );
+      expect(seam, hasLength(2));
+      RenderAcpTrailingCorner cornerIn(RenderBox row) {
+        RenderAcpTrailingCorner? found;
+        void visit(RenderObject node) {
+          if (found != null) return;
+          if (node is RenderAcpTrailingCorner) {
+            found = node;
+            return;
+          }
+          node.visitChildren(visit);
+        }
+
+        visit(row);
+        return found!;
+      }
+
+      final above = seam.first;
+      final aboveBottom = above.localToGlobal(Offset(0, above.size.height)).dy;
+      final layout = cornerIn(above);
+      expect(layout.debugSharesLastLine, isTrue);
+      final corner = tester.getRect(
+        find.descendant(
+          of: find.byWidget(
+            tester.allWidgets.whereType<AcpTrailingCorner>().firstWhere(
+              (widget) => tester.renderObject(find.byWidget(widget)) == layout,
+            ),
+          ),
+          matching: _corner,
+        ),
+      );
+      expect(corner.bottom, greaterThan(aboveBottom + 3));
+
+      // Just across the seam, the tap is still the earlier row's.
+      await tester.tapAt(Offset(corner.center.dx, aboveBottom + 2));
+      await tester.pumpAndSettle();
+      expect(_actions, findsOneWidget);
+      var inAbove = false;
+      void visit(RenderObject node) {
+        if (node == tester.renderObject(_actions)) inAbove = true;
+        node.visitChildren(visit);
+      }
+
+      visit(above);
+      expect(inAbove, isTrue);
+    });
+
     testWidgets('a prompt bubble keeps the corner inside its border', (
       tester,
     ) async {

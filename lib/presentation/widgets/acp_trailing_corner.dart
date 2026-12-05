@@ -719,28 +719,53 @@ class RenderAcpTrailingCornerOverflow extends RenderProxyBox {
     return false;
   }
 
-  /// This row and, in a list, the rows either side of it.
+  /// This row and, in a list, the rows either side of it. The first row of
+  /// a list also gets the first row of every other list in its viewport,
+  /// which is the row across the seam where an earlier list grows upwards
+  /// from the same centre.
   Iterable<RenderAcpTrailingCornerOverflow> _rows() sync* {
     yield this;
-    RenderObject child = this;
+    var child = this as RenderObject;
     while (child.parent != null && child.parent is! RenderSliver) {
       child = child.parent!;
     }
+    final sliver = child.parent;
     final data = child.parentData;
-    if (child.parent is! RenderSliver ||
+    if (sliver is! RenderSliver ||
         data is! ContainerParentDataMixin<RenderBox>) {
       return;
     }
-    for (final sibling in [data.previousSibling, data.nextSibling]) {
-      // Down through the list's own single-child wrappers.
-      RenderObject? node = sibling;
-      while (node != null && node is! RenderAcpTrailingCornerOverflow) {
-        RenderObject? first;
-        node.visitChildren((child) => first ??= child);
-        node = first;
+    final neighbours = <RenderObject?>[data.previousSibling, data.nextSibling];
+    if (data.previousSibling == null) {
+      var viewport = sliver.parent;
+      while (viewport != null && viewport is! RenderViewportBase) {
+        viewport = viewport.parent;
       }
-      if (node is RenderAcpTrailingCornerOverflow) yield node;
+      void visit(RenderObject node) {
+        if (node is RenderSliverMultiBoxAdaptor) {
+          if (node != sliver) neighbours.add(node.firstChild);
+          return;
+        }
+        if (node is RenderSliver) node.visitChildren(visit);
+      }
+
+      viewport?.visitChildren(visit);
     }
+    for (final neighbour in neighbours) {
+      if (_wrapperIn(neighbour) case final row?) yield row;
+    }
+  }
+
+  /// The row wrapper at or under [node], down through a list's own
+  /// single-child wrappers.
+  static RenderAcpTrailingCornerOverflow? _wrapperIn(RenderObject? start) {
+    var node = start;
+    while (node != null && node is! RenderAcpTrailingCornerOverflow) {
+      RenderObject? first;
+      node.visitChildren((child) => first ??= child);
+      node = first;
+    }
+    return node is RenderAcpTrailingCornerOverflow ? node : null;
   }
 }
 
