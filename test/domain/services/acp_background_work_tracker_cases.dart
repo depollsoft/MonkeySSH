@@ -580,5 +580,208 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       expect(projected.watches['mon_live']?.expiresAt, isNull);
       expect(projected.watches['mon_persist_local']?.expiresAt, isNull);
     });
+
+    test('tracks Copilot CLI async shell with auto shellId and clears it on '
+        'read_bash shell_exit or nameless stop_bash', () {
+      // Start async shell without explicit shellId in rawInput, scoped like
+      // `_BridgeAttachment`.
+      final harness = _Harness()
+        ..feed(
+          [
+            {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'call_async_1',
+              'title': 'sleep 2 && echo ok',
+              'kind': 'execute',
+              'status': 'pending',
+              'rawInput': {
+                'command': 'sleep 2 && echo ok',
+                'description': 'Sleep and print ok',
+                'mode': 'async',
+              },
+            },
+            {
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'call_async_1',
+              'status': 'completed',
+              'content': [
+                {
+                  'type': 'content',
+                  'content': {
+                    'type': 'text',
+                    'text': '<command started in background with shellId: 0>',
+                  },
+                },
+              ],
+              'rawOutput': {
+                'content': '<command started in background with shellId: 0>',
+                'structuredContent': {'shellId': '0'},
+              },
+            },
+          ],
+          scope: 'root',
+          promptOpen: true,
+        );
+      var projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.commands.keys, ['call_async_1']);
+      expect(projected.commands['call_async_1']?.taskId, '0');
+
+      // An older bridge snapshot omitting taskId must not wipe local taskId.
+      final olderSnapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_async_1',
+            'title': 'sleep 2 && echo ok',
+            'command': 'sleep 2 && echo ok',
+          },
+        ],
+        'watches': const <Object?>[],
+      })!;
+      harness.tracker.replaceSnapshot(olderSnapshot);
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.commands['call_async_1']?.taskId, '0');
+
+      // Detached Copilot services do not enter active background commands.
+      harness.feed(
+        [
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_detached_1',
+            'title': 'npm run dev',
+            'kind': 'execute',
+            'status': 'completed',
+            'rawInput': {
+              'command': 'npm run dev',
+              'mode': 'async',
+              'detach': true,
+            },
+            'rawOutput': {
+              'content':
+                  '<command started in detached background with shellId: 9>',
+              'structuredContent': {'shellId': '9'},
+            },
+          },
+        ],
+        scope: 'root',
+        promptOpen: true,
+      );
+      expect(harness.tracker.state.commands, hasLength(1));
+
+      // Polling read_bash while still running keeps the command active.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_poll',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 1},
+          'rawOutput': {
+            'content': '<command with shellId: 0 is still running after 1s>',
+            'structuredContent': {'shellId': '0'},
+          },
+        }),
+        promptOpen: true,
+      );
+      expect(harness.tracker.state.commands, hasLength(1));
+
+      // read_bash reporting shell_exit clears the command.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_done',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 5},
+          'rawOutput': {
+            'content': 'ok\n<shellId: 0 completed with exit code 0>',
+            'contents': [
+              {'type': 'shell_exit', 'shellId': '0', 'exitCode': 0},
+            ],
+            'structuredContent': {'shellId': '0'},
+          },
+        }),
+        promptOpen: true,
+      );
+      expect(harness.tracker.state.commands, isEmpty);
+
+      // Start a second async shell and stop it via nameless stop_bash.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_async_2',
+          'title': 'sleep 60',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': 'sleep 60', 'mode': 'async'},
+          'rawOutput': {
+            'content': '<command started in background with shellId: 1>',
+            'structuredContent': {'shellId': '1'},
+          },
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.commands, hasLength(1));
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_stop_1',
+          'title': 'Stopping shell session',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'shellId': '1'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command with id: 1 stopped>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command with id: 1 stopped>',
+            'structuredContent': {'shellId': '1'},
+          },
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.commands, isEmpty);
+    });
+
+    test('endAgentTurn clears orphaned root tool calls so later unprompted '
+        'turns still expire', () {
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_cancelled_mid_flight',
+            'title': 'sleep 20',
+            'kind': 'execute',
+            'status': 'pending',
+          },
+        ], promptOpen: true);
+
+      // Turn ends (e.g. cancelled) without a terminal tool_call_update.
+      harness.tracker.endAgentTurn();
+
+      // A later unprompted update starts an unprompted turn that must expire
+      // after the idle timeout rather than staying pinned by the stale call.
+      harness.feed([probeAgentChunk('late note')]);
+      expect(harness.tracker.state.agentTurn, isTrue);
+      harness.elapse(const Duration(seconds: 8));
+      expect(harness.tracker.state.agentTurn, isFalse);
+    });
   });
 }

@@ -309,3 +309,145 @@ func TestAcpBackgroundWorkBroadcastsLiveChangesAfterMidLaunchAttach(t *testing.T
 		t.Fatalf("expected exit update directly for non-capable client, got %+v", noCapExit)
 	}
 }
+
+func TestAcpBackgroundWorkClearsCopilotAsyncShellOnExitStopAndMissingShell(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	bridge := &acpBridge{
+		id:        "bg-copilot",
+		state:     "running",
+		clients:   map[string]*acpBridgeClient{},
+		done:      make(chan struct{}),
+		startedAt: now,
+		now:       func() time.Time { return now },
+	}
+	t.Cleanup(func() { close(bridge.done) })
+
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "pending",
+		Capabilities: []string{acpBackgroundWorkCapability},
+	})
+	defer peer.Close()
+	if hello := readTestAcpFrame(t, reader, peer); hello.Type != "hello" {
+		t.Fatalf("expected hello, got %+v", hello)
+	}
+	if end := readTestAcpFrame(t, reader, peer); end.Type != "replay_end" {
+		t.Fatalf("expected replay_end, got %+v", end)
+	}
+
+	readSnap := func() []acpBackgroundCommandItem {
+		t.Helper()
+		frame := readTestAcpFrame(t, reader, peer)
+		if frame.Type != "output" || frame.Sequence != 0 {
+			t.Fatalf("expected unsequenced snapshot frame, got %+v", frame)
+		}
+		var rpc struct {
+			Method string `json:"method"`
+			Params struct {
+				Commands []acpBackgroundCommandItem `json:"commands"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(frame.Data, &rpc); err != nil {
+			t.Fatalf("unmarshal snapshot: %v", err)
+		}
+		if rpc.Method != acpBackgroundWorkSnapshotMethod {
+			t.Fatalf("method = %q, want %q", rpc.Method, acpBackgroundWorkSnapshotMethod)
+		}
+		return rpc.Params.Commands
+	}
+
+	// 1. Copilot async bash without shellId in rawInput gets shellId from structuredContent.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_async_0","title":"sleep 2 && echo ok","kind":"execute","status":"pending","rawInput":{"command":"sleep 2 && echo ok","description":"Run async test","mode":"async"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_async_0","status":"completed","content":[{"type":"content","content":{"type":"text","text":"<command started in background with shellId: 0>"}}],"rawOutput":{"content":"<command started in background with shellId: 0>","structuredContent":{"shellId":"0"}}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	cmds := readSnap()
+	if len(cmds) != 1 || cmds[0].ToolCallID != "call_async_0" || cmds[0].TaskID != "0" {
+		t.Fatalf("after async start, commands = %+v, want taskId=0", cmds)
+	}
+
+	// 2. Polling read_bash while still running must not clear it.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_poll","title":"Reading shell output","kind":"read","status":"completed","rawInput":{"shellId":"0","delay":1},"content":[{"type":"content","content":{"type":"text","text":"tick\n<command with shellId: 0 is still running after 1 seconds.>"}}],"rawOutput":{"content":"tick\n<command with shellId: 0 is still running after 1 seconds.>","structuredContent":{"shellId":"0"}}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if remaining, _ := bridge.background.snapshot(now); len(remaining) != 1 {
+		t.Fatalf("still-running read_bash cleared command: %+v", remaining)
+	}
+
+	// 3. Normal bash echoing fake stop/exit markers must not clear it.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_echo","title":"echo fake","kind":"execute","status":"completed","rawInput":{"command":"echo '<command with id: 0 stopped>'"},"content":[{"type":"content","content":{"type":"text","text":"<command with id: 0 stopped>\n<shellId: 0 completed with exit code 0>"}}]}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if remaining, _ := bridge.background.snapshot(now); len(remaining) != 1 {
+		t.Fatalf("echoed markers cleared command: %+v", remaining)
+	}
+
+	// 4. read_bash with >4096 chars of output and structured shell_exit clears it
+	// and broadcasts an empty snapshot.
+	big := make([]byte, 5000)
+	for i := range big {
+		big[i] = 'x'
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "root",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "call_read_exit",
+				"title":         "Reading shell output",
+				"kind":          "read",
+				"status":        "completed",
+				"rawInput":      map[string]any{"shellId": "0", "delay": 5},
+				"content": []map[string]any{
+					{"type": "content", "content": map[string]any{"type": "text", "text": string(big) + "\n<shellId: 0 completed with exit code 0>"}},
+				},
+				"rawOutput": map[string]any{
+					"content": string(big) + "\n<shellId: 0 completed with exit code 0>",
+					"contents": []map[string]any{
+						{"type": "shell_exit", "shellId": "0", "exitCode": 0},
+					},
+					"structuredContent": map[string]any{"shellId": "0"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal exit update: %v", err)
+	}
+	bgPublish(t, bridge, string(payload))
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 0 {
+		t.Fatalf("after shell_exit, commands = %+v, want empty", cmds)
+	}
+
+	// 5. Nameless Copilot stop_bash clears a running async shell.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_async_1","title":"sleep 60","kind":"execute","status":"completed","rawInput":{"command":"sleep 60","mode":"async"},"rawOutput":{"content":"<command started in background with shellId: 1>","structuredContent":{"shellId":"1"}}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 1 || cmds[0].TaskID != "1" {
+		t.Fatalf("after second async start, commands = %+v, want taskId=1", cmds)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_stop_1","title":"Stopping shell session","kind":"execute","status":"completed","rawInput":{"shellId":"1"},"content":[{"type":"content","content":{"type":"text","text":"<command with id: 1 stopped>"}}],"rawOutput":{"content":"<command with id: 1 stopped>","structuredContent":{"shellId":"1"}}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 0 {
+		t.Fatalf("after nameless stop_bash, commands = %+v, want empty", cmds)
+	}
+
+	// 6. Failed read_bash reporting an unknown shell clears that shell.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_async_2","title":"sleep 5","kind":"execute","status":"completed","rawInput":{"command":"sleep 5","mode":"async","shellId":"gone"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 1 || cmds[0].TaskID != "gone" {
+		t.Fatalf("after third async start, commands = %+v, want taskId=gone", cmds)
+	}
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_read_gone","title":"Reading shell output","kind":"read","status":"failed","rawInput":{"shellId":"gone","delay":5},"rawOutput":{"message":"shellId: gone not found or was never created.\n\n<no active shell sessions>","code":"failure"}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if cmds = readSnap(); len(cmds) != 0 {
+		t.Fatalf("after missing-shell failure, commands = %+v, want empty", cmds)
+	}
+
+	// 7. Detached Copilot services (detach=true) must not enter active background commands.
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_detached","title":"npm run dev","kind":"execute","status":"completed","rawInput":{"command":"npm run dev","mode":"async","detach":true},"content":[{"type":"content","content":{"type":"text","text":"<command started in detached background with shellId: det1>"}}],"rawOutput":{"content":"<command started in detached background with shellId: det1>","structuredContent":{"shellId":"det1"}}}}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	if remaining, _ := bridge.background.snapshot(now); len(remaining) != 0 {
+		t.Fatalf("detached command entered active commands: %+v", remaining)
+	}
+}

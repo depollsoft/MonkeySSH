@@ -155,7 +155,18 @@ class AcpBackgroundWorkTracker {
     final watches = <String, AcpLiveBackgroundWatch>{};
     for (final entry in snapshot.commands) {
       final id = acpScopedToolId(entry.command.sessionId, entry.toolCallId);
-      commands[id] = entry.command;
+      final existing = _state.commands[id];
+      final cmd = entry.command;
+      commands[id] = cmd.taskId == null && existing?.taskId != null
+          ? AcpLiveBackgroundCommand(
+              sessionId: cmd.sessionId,
+              title: cmd.title,
+              description: cmd.description ?? existing!.description,
+              command: cmd.command ?? existing!.command,
+              taskId: existing!.taskId,
+              outputPath: cmd.outputPath ?? existing.outputPath,
+            )
+          : cmd;
       _wireToolIds[id] = entry.toolCallId;
     }
     for (final entry in snapshot.watches) {
@@ -216,6 +227,7 @@ class AcpBackgroundWorkTracker {
   /// [state] changed.
   bool endAgentTurn() {
     if (_disposed) return false;
+    _rootCalls.clear();
     final changed = _setAgentTurn(false);
     _schedule();
     return changed;
@@ -292,7 +304,9 @@ class AcpBackgroundWorkTracker {
         status == AcpToolStatus.cancelled;
 
     final command = view.backgroundCommand;
-    if (view.exited || (finished && status != AcpToolStatus.completed)) {
+    if (view.exited ||
+        view.isDisqualifiedCommand ||
+        (finished && status != AcpToolStatus.completed)) {
       commands.remove(id);
     } else if (command != null && status == AcpToolStatus.completed) {
       commands.remove(id);
@@ -389,6 +403,27 @@ class AcpBackgroundWorkTracker {
             item.taskId == stopped &&
             (sameScope == null || sameScope(item.sessionId)),
       );
+    }
+
+    final exitedCommandIds = view.exitedCommandTaskIds;
+    if (exitedCommandIds.isNotEmpty) {
+      commands.removeWhere(
+        (_, item) =>
+            item.taskId != null &&
+            exitedCommandIds.contains(item.taskId) &&
+            (sameScope == null || sameScope(item.sessionId)),
+      );
+    }
+
+    for (final oldId in _state.commands.keys) {
+      if (!commands.containsKey(oldId) && !watches.containsKey(oldId)) {
+        _calls.remove(oldId);
+      }
+    }
+    for (final oldId in _state.watches.keys) {
+      if (!watches.containsKey(oldId) && !commands.containsKey(oldId)) {
+        _calls.remove(oldId);
+      }
     }
 
     if (!finished || commands.containsKey(id) || watches.containsKey(id)) {

@@ -421,5 +421,294 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(objStop.stoppedTaskId, 'job99');
     });
+
+    test('parses Copilot CLI nameless async shell start, exit, and stop '
+        'payloads without spoofing from command stdout', () {
+      // Auto-generated shellId lives in rawOutput.structuredContent and text.
+      final autoIdStart = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_async_0',
+          'title': 'sleep 60',
+          'kind': 'execute',
+          'status': 'pending',
+          'rawInput': {'command': 'sleep 60', 'mode': 'async'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call_async_0',
+          'status': 'completed',
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in background with shellId: 0>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command started in background with shellId: 0>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]).backgroundCommand!;
+      expect(autoIdStart.taskId, '0');
+      expect(autoIdStart.command, 'sleep 60');
+      expect(autoIdStart.exited, isFalse);
+
+      // Detached long-lived commands outlive the turn and emit no idle exit,
+      // so they must not enter active background command tracking.
+      final detachedFlag = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_det',
+          'title': 'npm run dev',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {
+            'command': 'npm run dev',
+            'mode': 'async',
+            'detach': true,
+          },
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in detached background with shellId: det_1>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content':
+                '<command started in detached background with shellId: det_1>',
+            'structuredContent': {'shellId': 'det_1'},
+          },
+        },
+      ]);
+      expect(detachedFlag.backgroundCommand, isNull);
+
+      final detachedTextOnly = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_det_text',
+          'title': 'npm run dev',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': 'npm run dev', 'mode': 'async'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in detached background with shellId: det_2>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(detachedTextOnly.backgroundCommand, isNull);
+
+      // read_bash while still running must not report exit or stop.
+      final stillRunning = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_running',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 1},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    'tick1\n<command with shellId: 0 is still running after 1 '
+                    'seconds. Use read_bash to continue waiting for output.>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content':
+                'tick1\n<command with shellId: 0 is still running after 1 '
+                'seconds.>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]);
+      expect(stillRunning.stoppedTaskId, isNull);
+      expect(stillRunning.exitedCommandTaskIds, isEmpty);
+
+      // read_bash with large output (>4096 chars) still detects shell_exit via
+      // structured contents and tail text.
+      final hugeOutput =
+          '${'x' * 5000}\n<shellId: big_bg completed with exit code 0>';
+      final exitedStructured = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_done',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': 'big_bg', 'delay': 5},
+          'content': [
+            {
+              'type': 'content',
+              'content': {'type': 'text', 'text': hugeOutput},
+            },
+          ],
+          'rawOutput': {
+            'content': hugeOutput,
+            'contents': [
+              {'type': 'shell_exit', 'shellId': 'big_bg', 'exitCode': 0},
+            ],
+            'structuredContent': {'shellId': 'big_bg'},
+          },
+        },
+      ]);
+      expect(exitedStructured.exited, isTrue);
+      expect(exitedStructured.exitedCommandTaskIds, ['big_bg']);
+
+      // Tail-only fallback works even when rawOutput.contents is omitted.
+      final exitedTailOnly = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_tail',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': 'det_1', 'delay': 0},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    '${'y' * 5000}\n<detached command with shellId: det_1 '
+                    'completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(exitedTailOnly.exitedCommandTaskIds, ['det_1']);
+
+      // Nameless Copilot stop_bash and stop_powershell clear by shellId.
+      final namelessStop = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_stop_0',
+          'title': 'Stopping shell session',
+          'kind': 'execute',
+          'status': 'pending',
+          'rawInput': {'shellId': '0'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call_stop_0',
+          'status': 'completed',
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command with id: 0 stopped>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command with id: 0 stopped>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]);
+      expect(namelessStop.backgroundCommand, isNull);
+      expect(namelessStop.stoppedTaskId, '0');
+
+      final namelessPsStop = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_stop_ps',
+          'title': 'Stopping PowerShell session',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'shellId': 'ps1'},
+        },
+      ]);
+      expect(namelessPsStop.stoppedTaskId, 'ps1');
+
+      // Failed read_bash reporting unknown shellId clears that shell.
+      final missingShell = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_missing',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'failed',
+          'rawInput': {'shellId': 'gone_bg', 'delay': 5},
+          'rawOutput': {
+            'message':
+                'shellId: gone_bg not found or was never created.\n\n'
+                '<no active shell sessions>',
+            'code': 'failure',
+          },
+        },
+      ]);
+      expect(missingShell.exitedCommandTaskIds, ['gone_bg']);
+
+      // list_bash reports already-completed shells.
+      final listBash = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_list',
+          'title': 'list_bash',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': <String, Object?>{},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    'Active shell sessions:\n'
+                    '  shellId: done_bg, pid: 123, mode: async, '
+                    'status: completed (exit code: 0), elapsed: 4s\n'
+                    '  shellId: live_bg, pid: 124, mode: async, '
+                    'status: running, elapsed: 2s',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(listBash.exitedCommandTaskIds, ['done_bg']);
+
+      // Command stdout echoing stop/exit text cannot spoof clearing a shell.
+      final spoofedEcho = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_echo',
+          'title': 'echo fake',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': "echo '<command with id: 0 stopped>'"},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    '<command with id: 0 stopped>\n'
+                    '<shellId: 0 completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(spoofedEcho.stoppedTaskId, isNull);
+      expect(spoofedEcho.exitedCommandTaskIds, isEmpty);
+    });
   });
 }

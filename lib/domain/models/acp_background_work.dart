@@ -19,11 +19,17 @@ const kAcpBackgroundWorkBridgeCapability = 'background_work';
 /// Characters of tool result text kept for recognizing background work.
 const _maxResultTextChars = 4096;
 
+/// Trailing characters of tool result text kept for end-of-output exit markers.
+const _maxTailTextChars = 512;
+
 /// Characters retained for one input field that background work reads.
 const _maxInputFieldChars = 1024;
 
 /// Maximum commands or watches accepted from a bridge snapshot.
 const _maxSnapshotItems = 64;
+
+/// Maximum shell exit identifiers kept per tool call.
+const _maxExitedShellIds = 16;
 
 /// Input fields that say how a tool call runs or waits in the background.
 const _inputKeys = <String>[
@@ -71,6 +77,32 @@ const _inputKeys = <String>[
 final _backgroundIdPattern = RegExp(
   r'\s*(?:command )?running in (?:the )?background with id:\s*'
   '([A-Za-z0-9_-]+)',
+  caseSensitive: false,
+);
+final _copilotBackgroundStartPattern = RegExp(
+  r'\s*<command started in background with shellId:\s*'
+  '([A-Za-z0-9_-]+)>',
+  caseSensitive: false,
+);
+final _copilotDetachedBackgroundStartPattern = RegExp(
+  r'\s*<command started in detached background with shellId:\s*'
+  '([A-Za-z0-9_-]+)>',
+  caseSensitive: false,
+);
+final _copilotShellStoppedPattern = RegExp(
+  r'\s*<(?:command|shell|powershell) with (?:id|shellId):\s*'
+  r'([A-Za-z0-9_-]+)\s+stopped>',
+  caseSensitive: false,
+);
+final _copilotShellExitTailPattern = RegExp(
+  r'<(?:detached command with )?shellId:\s*([A-Za-z0-9_-]+)\s+'
+  '(?:completed|exited|finished) with '
+  r'(?:(?:exit )?code\s+-?\d+|signal\s+[A-Za-z0-9_-]+)>\s*$',
+  caseSensitive: false,
+);
+final _copilotListExitedShellPattern = RegExp(
+  r'\bshellId:\s*([A-Za-z0-9_-]+)\b[^\n]*\bstatus:\s*'
+  r'(?:completed|exited|stopped|failed|killed)\b',
   caseSensitive: false,
 );
 const _outputFileMarker = 'output is being written to:';
@@ -123,9 +155,11 @@ enum AcpBackgroundWatchKind {
 ///
 /// Agents such as Claude Code return the call as soon as the command detaches,
 /// so the call completes while the command still runs. The call is backgrounded
-/// when its input sets `run_in_background` (or `mode: "async"` / `detach`), or
-/// its result names a background id. It ends with `_meta.terminal_exit`, which
-/// may carry no exit code, or an explicit stop tool call.
+/// when its input sets `run_in_background` (or `mode: "async"`), or its result
+/// names a background id. Detached long-lived commands (`detach: true`) are
+/// excluded because they outlive the turn and report no exit while idle. It
+/// ends with `_meta.terminal_exit`, a shell exit report, or an explicit stop
+/// tool call.
 @immutable
 final class AcpBackgroundCommandFacts {
   /// Creates background command facts.
@@ -229,31 +263,47 @@ final class AcpBackgroundToolView {
     this.hasTerminal = false,
     this.terminalOutput = '',
     this.contentText = '',
+    this.contentTail = '',
     this.rawOutputText = '',
+    this.rawOutputTail = '',
     this.rawOutputMap,
     this.toolResponse,
     this.exited = false,
+    this.hasShellExit = false,
+    this.exitedShellIds = const <String>[],
   });
 
   /// Reads a view from a merged timeline entry.
-  factory AcpBackgroundToolView.fromEntry(AcpToolCallEntry entry) =>
-      AcpBackgroundToolView(
-        toolCallId: entry.toolCallId,
-        name: entry.name ?? _toolNameOf(entry.meta),
-        title: entry.title,
-        kind: entry.toolKind,
-        status: entry.status,
-        input: _slimInput(entry.rawInput) ?? const <String, Object?>{},
-        hasTerminal:
-            entry.content.any((item) => item is AcpToolTerminal) ||
-            entry.streamedTerminalId != null,
-        terminalOutput: _head(entry.streamedTerminalOutput ?? ''),
-        contentText: _contentText(entry.content),
-        rawOutputText: _rawOutputText(entry.rawOutput),
-        rawOutputMap: _rawOutputMap(entry.rawOutput),
-        toolResponse: _toolResponseOf(entry.meta),
-        exited: acpToolTerminalExited(entry),
-      );
+  factory AcpBackgroundToolView.fromEntry(AcpToolCallEntry entry) {
+    final contentFull = _joinedContentText(entry.content);
+    final rawOutputFull = _joinedRawOutputText(entry.rawOutput);
+    final shellExit = _shellExitInfoOf(entry.rawOutput);
+    return AcpBackgroundToolView(
+      toolCallId: entry.toolCallId,
+      name: entry.name ?? _toolNameOf(entry.meta),
+      title: entry.title,
+      kind: entry.toolKind,
+      status: entry.status,
+      input: _slimInput(entry.rawInput) ?? const <String, Object?>{},
+      hasTerminal:
+          entry.content.any((item) => item is AcpToolTerminal) ||
+          entry.streamedTerminalId != null,
+      terminalOutput: _head(entry.streamedTerminalOutput ?? ''),
+      contentText: _head(contentFull),
+      contentTail: _tail(contentFull),
+      rawOutputText: _head(rawOutputFull),
+      rawOutputTail: _tail(rawOutputFull),
+      rawOutputMap: _rawOutputMap(entry.rawOutput),
+      toolResponse: _toolResponseOf(entry.meta),
+      exited:
+          entry.meta['terminal_exit'] is Map ||
+          entry.streamedTerminalExitCode != null ||
+          entry.streamedTerminalSignal != null ||
+          shellExit.hasShellExit,
+      hasShellExit: shellExit.hasShellExit,
+      exitedShellIds: shellExit.shellIds,
+    );
+  }
 
   /// Tool call identifier, used as a fallback task id for tools that do not
   /// report a separate id.
@@ -283,8 +333,14 @@ final class AcpBackgroundToolView {
   /// Start of the call's text content.
   final String contentText;
 
+  /// End of the call's text content, kept for end-of-output exit markers.
+  final String contentTail;
+
   /// Start of the call's raw text output.
   final String rawOutputText;
+
+  /// End of the call's raw text output, kept for end-of-output exit markers.
+  final String rawOutputTail;
 
   /// Slimmed object-valued `rawOutput` when the provider sends structured JSON.
   final AcpJsonMap? rawOutputMap;
@@ -293,8 +349,15 @@ final class AcpBackgroundToolView {
   /// `_meta.claudeCode.toolResponse`.
   final AcpJsonMap? toolResponse;
 
-  /// Whether the call's terminal exited.
+  /// Whether the call's terminal or shell exited.
   final bool exited;
+
+  /// Whether structured `rawOutput.contents` reported a `shell_exit` entry.
+  final bool hasShellExit;
+
+  /// Shell identifiers reported in structured `rawOutput.contents` `shell_exit`
+  /// entries.
+  final List<String> exitedShellIds;
 
   /// Returns this view with [update] merged in, the way the timeline merges
   /// tool call updates: fields an update carries replace earlier ones, and
@@ -306,6 +369,18 @@ final class AcpBackgroundToolView {
         AcpJson.objectField(meta, 'terminal_output_delta');
     final chunk = output == null ? null : AcpJson.string(output, 'data');
     final content = update.content;
+    final contentFull = content == null ? null : _joinedContentText(content);
+    final rawOutputFull = update.rawOutput == null
+        ? null
+        : _joinedRawOutputText(update.rawOutput);
+    final shellExit = update.rawOutput == null
+        ? null
+        : _shellExitInfoOf(update.rawOutput);
+    final mergedExitedShellIds = shellExit == null
+        ? exitedShellIds
+        : _mergeUniqueIds(exitedShellIds, shellExit.shellIds);
+    final mergedHasShellExit =
+        hasShellExit || (shellExit?.hasShellExit ?? false);
     return AcpBackgroundToolView(
       toolCallId: update.toolCallId.isNotEmpty ? update.toolCallId : toolCallId,
       name: update.name ?? _toolNameOf(meta) ?? name,
@@ -321,15 +396,21 @@ final class AcpBackgroundToolView {
           chunk == null || terminalOutput.length >= _maxResultTextChars
           ? terminalOutput
           : _head('$terminalOutput$chunk'),
-      contentText: content == null ? contentText : _contentText(content),
-      rawOutputText: update.rawOutput == null
+      contentText: contentFull == null ? contentText : _head(contentFull),
+      contentTail: contentFull == null ? contentTail : _tail(contentFull),
+      rawOutputText: rawOutputFull == null
           ? rawOutputText
-          : _rawOutputText(update.rawOutput),
+          : _head(rawOutputFull),
+      rawOutputTail: rawOutputFull == null
+          ? rawOutputTail
+          : _tail(rawOutputFull),
       rawOutputMap: update.rawOutput == null
           ? rawOutputMap
           : _rawOutputMap(update.rawOutput),
       toolResponse: _toolResponseOf(meta) ?? toolResponse,
-      exited: exited || meta['terminal_exit'] is Map,
+      exited: exited || meta['terminal_exit'] is Map || mergedHasShellExit,
+      hasShellExit: mergedHasShellExit,
+      exitedShellIds: mergedExitedShellIds,
     );
   }
 
@@ -361,15 +442,21 @@ final class AcpBackgroundToolView {
       hasTerminal ||
       AcpJson.string(input, 'command') != null;
 
+  /// Whether merged metadata explicitly disqualifies this call from being
+  /// tracked as an active background command (for example Copilot CLI
+  /// `detach: true` services, which outlive the turn and emit no idle exit).
+  bool get isDisqualifiedCommand =>
+      input['detach'] == true ||
+      _leading(_copilotDetachedBackgroundStartPattern) != null;
+
   /// The background command this call started, or `null`.
   AcpBackgroundCommandFacts? get backgroundCommand {
-    if (!_isCommand || watch != null) return null;
+    if (!_isCommand || watch != null || isDisqualifiedCommand) return null;
     final text = _resultText;
     final mode = AcpJson.string(input, 'mode')?.trim().toLowerCase();
     final flagged =
         input['run_in_background'] == true ||
         input['runInBackground'] == true ||
-        input['detach'] == true ||
         mode == 'async';
     final response = _responseOrJson;
     final structuredId =
@@ -380,7 +467,9 @@ final class AcpBackgroundToolView {
                   AcpJson.identifier(response, 'taskId') ??
                   AcpJson.identifier(response, 'task_id')
             : null);
-    final match = _leading(_backgroundIdPattern);
+    final match =
+        _leading(_backgroundIdPattern) ??
+        _leading(_copilotBackgroundStartPattern);
     if (!flagged && structuredId == null && match == null) return null;
     return AcpBackgroundCommandFacts(
       taskId:
@@ -612,6 +701,8 @@ final class AcpBackgroundToolView {
     if (status != AcpToolStatus.completed) return null;
     final response = _responseOrJson;
     final tool = _normalizedName;
+    final normalizedTitle = title?.trim().toLowerCase() ?? '';
+    final hasCommand = AcpJson.string(input, 'command') != null;
     final action =
         (AcpJson.string(input, 'Action') ?? AcpJson.string(input, 'action'))
             ?.trim()
@@ -622,9 +713,20 @@ final class AcpBackgroundToolView {
         tool == 'killbash' ||
         tool == 'stop_bash' ||
         tool == 'stopbash' ||
+        tool == 'stop_powershell' ||
+        tool == 'stoppowershell' ||
         tool == 'crondelete' ||
         tool == 'cron_delete' ||
-        (tool == 'manage_task' && action == 'kill');
+        (tool == 'manage_task' && action == 'kill') ||
+        (tool.isEmpty &&
+            !hasCommand &&
+            (normalizedTitle == 'stopping shell session' ||
+                normalizedTitle == 'stopping powershell session' ||
+                normalizedTitle == 'stop_bash' ||
+                normalizedTitle == 'stop_powershell'));
+    final stoppedMatch = !hasCommand
+        ? _leading(_copilotShellStoppedPattern)
+        : null;
     final id =
         AcpJson.identifier(response, 'task_id') ??
         AcpJson.identifier(response, 'taskId') ??
@@ -634,6 +736,7 @@ final class AcpBackgroundToolView {
         AcpJson.identifier(response, 'job_id') ??
         AcpJson.identifier(response, 'jobId') ??
         AcpJson.identifier(response, 'id') ??
+        stoppedMatch?.group(1) ??
         (stopTool
             ? AcpJson.identifier(input, 'task_id') ??
                   AcpJson.identifier(input, 'taskId') ??
@@ -647,7 +750,89 @@ final class AcpBackgroundToolView {
     if (id == null) return null;
     final message = AcpJson.string(response, 'message')?.toLowerCase() ?? '';
     final stopMessage = message.contains('stopped') || message.contains('kill');
-    return stopTool || stopMessage ? id : null;
+    return stopTool || stopMessage || stoppedMatch != null ? id : null;
+  }
+
+  /// Background command task ids this tool call confirmed have exited or no
+  /// longer exist (for example Copilot CLI `read_bash` / `read_powershell`
+  /// `shell_exit` entries, tail completion markers, or unknown-shell errors).
+  List<String> get exitedCommandTaskIds {
+    final ids = <String>[];
+    void add(String? candidate) {
+      if (candidate == null ||
+          candidate.isEmpty ||
+          ids.contains(candidate) ||
+          ids.length >= _maxExitedShellIds) {
+        return;
+      }
+      ids.add(candidate);
+    }
+
+    final response = _responseOrJson;
+    if (status != AcpToolStatus.cancelled) {
+      for (final shellId in exitedShellIds) {
+        add(shellId);
+      }
+      if (hasShellExit && ids.isEmpty) {
+        add(
+          AcpJson.identifier(response, 'shellId') ??
+              AcpJson.identifier(response, 'shell_id') ??
+              AcpJson.identifier(input, 'shellId') ??
+              AcpJson.identifier(input, 'shell_id'),
+        );
+      }
+    }
+
+    final hasCommand = AcpJson.string(input, 'command') != null;
+    if (!hasCommand &&
+        (status == AcpToolStatus.completed || status == AcpToolStatus.failed)) {
+      for (final tail in [contentTail, rawOutputTail, _tail(terminalOutput)]) {
+        if (tail.isEmpty) continue;
+        if (_copilotShellExitTailPattern.firstMatch(tail) case final match?) {
+          add(match.group(1));
+        }
+      }
+    }
+
+    if (!hasCommand && status == AcpToolStatus.failed) {
+      final shellId =
+          AcpJson.identifier(input, 'shellId') ??
+          AcpJson.identifier(input, 'shell_id') ??
+          AcpJson.identifier(response, 'shellId') ??
+          AcpJson.identifier(response, 'shell_id');
+      if (shellId != null) {
+        final message = (AcpJson.string(response, 'message') ?? _resultText)
+            .toLowerCase();
+        if (message.contains('unknown shell id') ||
+            message.contains('not found') ||
+            message.contains('no active shell sessions') ||
+            message.contains('already exited') ||
+            message.contains('already stopped')) {
+          add(shellId);
+        }
+      }
+    }
+
+    if (!hasCommand && status == AcpToolStatus.completed) {
+      final tool = _normalizedName;
+      final normalizedTitle = title?.trim().toLowerCase() ?? '';
+      final isListShellTool =
+          tool == 'list_bash' ||
+          tool == 'list_powershell' ||
+          (tool.isEmpty &&
+              (normalizedTitle == 'list_bash' ||
+                  normalizedTitle == 'list_powershell' ||
+                  normalizedTitle == 'listing shell sessions'));
+      if (isListShellTool) {
+        for (final match in _copilotListExitedShellPattern.allMatches(
+          _resultText,
+        )) {
+          add(match.group(1));
+        }
+      }
+    }
+
+    return ids;
   }
 
   @override
@@ -662,8 +847,15 @@ final class AcpBackgroundToolView {
           hasTerminal == other.hasTerminal &&
           terminalOutput == other.terminalOutput &&
           contentText == other.contentText &&
+          contentTail == other.contentTail &&
           rawOutputText == other.rawOutputText &&
+          rawOutputTail == other.rawOutputTail &&
           exited == other.exited &&
+          hasShellExit == other.hasShellExit &&
+          const ListEquality<String>().equals(
+            exitedShellIds,
+            other.exitedShellIds,
+          ) &&
           const DeepCollectionEquality().equals(input, other.input) &&
           const DeepCollectionEquality().equals(
             rawOutputMap,
@@ -684,8 +876,12 @@ final class AcpBackgroundToolView {
     hasTerminal,
     terminalOutput,
     contentText,
+    contentTail,
     rawOutputText,
+    rawOutputTail,
     exited,
+    hasShellExit,
+    const ListEquality<String>().hash(exitedShellIds),
     const DeepCollectionEquality().hash(input),
     const DeepCollectionEquality().hash(rawOutputMap),
     const DeepCollectionEquality().hash(toolResponse),
@@ -698,7 +894,8 @@ final class AcpBackgroundToolView {
 bool acpToolTerminalExited(AcpToolCallEntry entry) =>
     entry.meta['terminal_exit'] is Map ||
     entry.streamedTerminalExitCode != null ||
-    entry.streamedTerminalSignal != null;
+    entry.streamedTerminalSignal != null ||
+    _shellExitInfoOf(entry.rawOutput).hasShellExit;
 
 /// Background command facts of a merged timeline [entry], or `null`.
 AcpBackgroundCommandFacts? acpBackgroundCommandFacts(AcpToolCallEntry entry) {
@@ -1052,36 +1249,89 @@ AcpJsonMap? _toolResponseOf(AcpJsonMap meta) {
 
 AcpJsonMap? _rawOutputMap(Object? rawOutput) {
   final object = AcpJson.object(rawOutput);
-  return object == null ? null : _slimResponseMap(object);
+  if (object == null) return null;
+  final slim = _slimResponseMap(object);
+  return slim.isEmpty ? null : slim;
 }
 
-AcpJsonMap _slimResponseMap(AcpJsonMap response) => {
-  for (final key in const [
-    'backgroundTaskId',
-    'outputFile',
-    'taskId',
-    'task_id',
-    'TaskId',
-    'id',
-    'jobId',
-    'job_id',
-    'shellId',
-    'shell_id',
-    'timeoutMs',
-    'delaySeconds',
-    'delay_seconds',
-    'scheduledFor',
-    'scheduled_for',
-    'persistent',
-    'recurring',
-    'durable',
-    'cron',
-    'workflowName',
-    'workflow_name',
-    'message',
-  ])
-    key: ?_slimValue(response[key]),
-};
+AcpJsonMap _slimResponseMap(AcpJsonMap response) {
+  final structured = AcpJson.objectField(response, 'structuredContent');
+  return {
+    for (final key in const [
+      'backgroundTaskId',
+      'outputFile',
+      'taskId',
+      'task_id',
+      'TaskId',
+      'id',
+      'jobId',
+      'job_id',
+      'shellId',
+      'shell_id',
+      'timeoutMs',
+      'delaySeconds',
+      'delay_seconds',
+      'scheduledFor',
+      'scheduled_for',
+      'persistent',
+      'recurring',
+      'durable',
+      'cron',
+      'workflowName',
+      'workflow_name',
+      'message',
+    ])
+      key:
+          ?(_slimValue(response[key]) ??
+          (structured == null ? null : _slimValue(structured[key]))),
+  };
+}
+
+({bool hasShellExit, List<String> shellIds}) _shellExitInfoOf(
+  Object? rawOutput,
+) {
+  final object = AcpJson.object(rawOutput);
+  if (object == null) {
+    return (hasShellExit: false, shellIds: const <String>[]);
+  }
+  final contents = AcpJson.listField(object, 'contents');
+  if (contents == null || contents.isEmpty) {
+    return (hasShellExit: false, shellIds: const <String>[]);
+  }
+  var hasShellExit = false;
+  final shellIds = <String>[];
+  for (final item in contents) {
+    final entry = AcpJson.object(item);
+    if (entry == null) continue;
+    final type = AcpJson.string(entry, 'type')?.trim().toLowerCase();
+    if (type != 'shell_exit') continue;
+    hasShellExit = true;
+    final shellId =
+        AcpJson.identifier(entry, 'shellId') ??
+        AcpJson.identifier(entry, 'shell_id');
+    if (shellId != null &&
+        !shellIds.contains(shellId) &&
+        shellIds.length < _maxExitedShellIds) {
+      shellIds.add(shellId);
+    }
+  }
+  return (
+    hasShellExit: hasShellExit,
+    shellIds: shellIds.isEmpty ? const <String>[] : List.unmodifiable(shellIds),
+  );
+}
+
+List<String> _mergeUniqueIds(List<String> existing, List<String> added) {
+  if (added.isEmpty) return existing;
+  if (existing.isEmpty) return added;
+  final merged = List<String>.of(existing);
+  for (final id in added) {
+    if (!merged.contains(id) && merged.length < _maxExitedShellIds) {
+      merged.add(id);
+    }
+  }
+  return List<String>.unmodifiable(merged);
+}
 
 AcpJsonMap? _slimInput(Object? rawInput) {
   final input = AcpJson.object(rawInput);
@@ -1100,24 +1350,30 @@ String _head(String text) => text.length <= _maxResultTextChars
     ? text
     : text.substring(0, _maxResultTextChars);
 
-String _contentText(List<AcpToolContent> content) => _head(
-  [
-    for (final item in content)
-      if (item case AcpToolContentBlock(content: AcpTextContent(:final text)))
-        text,
-  ].join('\n'),
-);
+String _tail(String text) => text.length <= _maxTailTextChars
+    ? text
+    : text.substring(text.length - _maxTailTextChars);
 
-String _rawOutputText(Object? rawOutput) => switch (rawOutput) {
-  final String text => _head(text),
-  final List<Object?> items => _head(
-    [
-      for (final item in items)
+String _joinedContentText(List<AcpToolContent> content) => [
+  for (final item in content)
+    if (item case AcpToolContentBlock(content: AcpTextContent(:final text)))
+      text,
+].join('\n');
+
+String _joinedRawOutputText(Object? rawOutput) {
+  if (rawOutput is String) return rawOutput;
+  if (rawOutput is List<Object?>) {
+    return [
+      for (final item in rawOutput)
         if (item case {'type': 'text', 'text': final String text}) text,
-    ].join('\n'),
-  ),
-  _ => '',
-};
+    ].join('\n');
+  }
+  final map = AcpJson.object(rawOutput);
+  if (map == null) return '';
+  return AcpJson.string(map, 'content') ??
+      AcpJson.string(map, 'detailedContent') ??
+      '';
+}
 
 String? _outputPath(String text) {
   final start = text.toLowerCase().indexOf(_outputFileMarker);

@@ -7063,8 +7063,10 @@ class _SessionController {
               ? _timelineBuilder.snapshot()
               : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
           final mapped = _mapClientError(error);
+          _backgroundWork.endAgentTurn();
           _update(
             (s) => s.copyWith(
+              backgroundWork: _effectiveBackgroundWork(),
               status: mapped.kind == AcpSessionErrorKind.authenticationRequired
                   ? AcpConnectionStatus.authenticationRequired
                   : s.status,
@@ -7095,7 +7097,11 @@ class _SessionController {
   }
 
   Future<void> cancelPrompt() async {
-    _update((s) => s.copyWith(promptStatus: AcpPromptStatus.cancelling));
+    if (_promptActive ||
+        _detachedTurnInFlight ||
+        _state.promptStatus != AcpPromptStatus.idle) {
+      _update((s) => s.copyWith(promptStatus: AcpPromptStatus.cancelling));
+    }
     await attachment.client.cancel(_key.acpSessionId);
   }
 
@@ -7662,8 +7668,10 @@ class _SessionController {
       }
       if (_disposed || generation != _detachedTurnMonitorGeneration) return;
       _stopDetachedTurnMonitor();
+      _backgroundWork.endAgentTurn();
       _update(
         (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
           promptStatus: AcpPromptStatus.idle,
           lastActivityAt: _clock(),
         ),
