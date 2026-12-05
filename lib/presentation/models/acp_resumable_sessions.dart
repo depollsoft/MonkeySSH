@@ -25,9 +25,11 @@ Stream<DiscoveredSessionsResult> loadResumableAcpSessions({
   AcpSessionArchiveFilter? archived,
   Stream<DiscoveredSessionsResult> Function()? fallback,
 }) async* {
-  // Filesystem discovery knows nothing about ACP archive state, so never fall
-  // back to it when an explicit archive filter was requested.
-  final allowFallback = fallback != null && archived == null;
+  // Filesystem discovery knows nothing about ACP archive state, so allow it
+  // only for non-archived listings (`null` or `exclude`), never `include`/`only`.
+  final allowFallback =
+      fallback != null &&
+      (archived == null || archived == AcpSessionArchiveFilter.exclude);
   List<AcpSessionInfo>? listed;
   try {
     listed = await manager.listStoredSessions(

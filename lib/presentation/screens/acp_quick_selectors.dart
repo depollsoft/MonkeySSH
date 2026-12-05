@@ -136,12 +136,13 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     );
   }
 
-  void addOption(
+  bool addOption(
     String label,
     AcpSessionConfigOption option, {
     String falseLabel = 'Off',
     String trueLabel = 'On',
   }) {
+    final before = selectors.length;
     switch (option) {
       case AcpSelectConfigOption():
         addGeneric(label, option);
@@ -150,6 +151,7 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
       case AcpUnknownConfigOption():
         break;
     }
+    return selectors.length > before;
   }
 
   addGeneric('Model', modelOption, isModelOption: true);
@@ -212,8 +214,9 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     final label = !addedPrimarySpeed
         ? 'Speed'
         : (option.name.isEmpty ? option.id : option.name);
-    addedPrimarySpeed = true;
-    addOption(label, option, falseLabel: 'Standard', trueLabel: 'Fast');
+    if (addOption(label, option, falseLabel: 'Standard', trueLabel: 'Fast')) {
+      addedPrimarySpeed = true;
+    }
   }
 
   addGeneric('Effort', effortOption);
@@ -315,7 +318,8 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   // extension categories like collaboration_mode) instead of silently hiding
   // them.
   for (final option in session.configOptions) {
-    if (!displayedOptionIds.contains(option.id)) {
+    if (!displayedOptionIds.contains(option.id) &&
+        !_quickConfigOptionIsPermissionMode(option)) {
       addOption(option.name.isEmpty ? option.id : option.name, option);
     }
   }

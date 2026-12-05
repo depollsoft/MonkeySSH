@@ -542,5 +542,49 @@ void registerPresentationScreensAgentChatScreenTests() {
       await result[2].onSelected('high');
       expect(selected, [('ext-ctx', true), ('speed-tier', 'high')]);
     });
+
+    test(
+      'does not render a boolean permission toggle alongside a permission '
+      'select and keeps Speed label when an earlier speed option is unknown',
+      () {
+        final result = selectors(
+          fakeAcpSession(
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: 'perm-select',
+                name: 'Approval mode',
+                category: 'permissions',
+                currentValue: 'ask',
+                options: [
+                  AcpConfigValue(value: 'ask', name: 'Ask'),
+                  AcpConfigValue(value: 'auto', name: 'Auto'),
+                ],
+              ),
+              AcpBooleanConfigOption(
+                id: 'perm-bool',
+                name: 'Auto-approve edits',
+                category: 'permission',
+                currentValue: false,
+              ),
+              AcpUnknownConfigOption(
+                id: 'speed-unknown',
+                name: 'Future speed',
+                category: 'speed',
+                type: 'slider',
+                raw: {},
+              ),
+              AcpBooleanConfigOption(
+                id: 'speed-bool',
+                name: 'Fast mode',
+                category: 'speed',
+                currentValue: true,
+              ),
+            ],
+          ),
+        );
+
+        expect(result.map((item) => item.label), ['Speed', 'Permission']);
+      },
+    );
   });
 }

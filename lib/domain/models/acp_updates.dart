@@ -1220,13 +1220,12 @@ final class AcpStateUpdate extends AcpSessionUpdate {
   factory AcpStateUpdate.fromJson(AcpJsonMap json) {
     final rawStopReason = AcpJson.string(json, 'stopReason');
     final rawError = AcpJson.objectField(json, 'error');
-    final rawUsage = AcpJson.objectField(json, 'usage');
     final rawBackground = json['background'];
     return AcpStateUpdate(
       state: AcpSessionExecutionState.fromWire(AcpJson.string(json, 'state')),
       stopReason: rawStopReason == null ? null : AcpStopReason(rawStopReason),
       error: rawError == null ? null : AcpStateError.fromJson(rawError),
-      usage: rawUsage == null ? null : AcpTokenUsage.fromJson(rawUsage),
+      usage: AcpTokenUsage.tryFromJson(json['usage']),
       background: rawBackground is List
           ? AcpJson.objectList(rawBackground, AcpBackgroundWorkRef.fromJson)
           : null,

@@ -273,6 +273,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   (int, String)? _lastSyncedModeTarget;
   int _savedModeSyncGeneration = 0;
   bool _lastSupportsSystemPromptOverride = false;
+  bool _savedModeSyncScheduled = false;
 
   /// Settings each agent would start a new session with, read at most once
   /// per host and provider while the sheet is open.
@@ -367,6 +368,28 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     return selected.isEmpty ? '~' : selected;
   }
 
+  void _scheduleSavedSystemPromptModeSync({
+    required bool supportsSystemPromptOverride,
+  }) {
+    final hostId = _hostId;
+    if (!supportsSystemPromptOverride || hostId == null || _startsInWorktree) {
+      _lastSyncedModeTarget = null;
+      _savedModeSyncGeneration++;
+      return;
+    }
+    final target = (hostId, _instructionsTargetCwd);
+    if (_lastSyncedModeTarget == target) return;
+    if (_savedModeSyncScheduled) return;
+    _savedModeSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _savedModeSyncScheduled = false;
+      if (!mounted) return;
+      _syncSavedSystemPromptMode(
+        supportsSystemPromptOverride: _lastSupportsSystemPromptOverride,
+      );
+    });
+  }
+
   void _syncSavedSystemPromptMode({
     required bool supportsSystemPromptOverride,
   }) {
@@ -381,15 +404,43 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     _lastSyncedModeTarget = target;
     final generation = ++_savedModeSyncGeneration;
     final revision = _workspace.instructionsRevision;
+    final manager = ref.read(acpSessionManagerProvider);
+    final isLocalAbsolute = manager.canPeekWorkspaceInstructionsLocally(
+      target.$1,
+      target.$2,
+    );
+    if (!isLocalAbsolute) {
+      _workspace.markSavedSystemPromptModeUnknown(expectedRevision: revision);
+    }
     unawaited(() async {
-      final saved = await ref
-          .read(acpSessionManagerProvider)
-          .peekSavedWorkspaceInstructionsEntry(target.$1, target.$2);
+      AcpWorkspaceInstructions? saved;
+      var resolved = false;
+      if (isLocalAbsolute) {
+        saved = await manager.peekSavedWorkspaceInstructionsEntry(
+          target.$1,
+          target.$2,
+        );
+        resolved = true;
+      } else {
+        try {
+          saved = await manager.loadWorkspaceInstructionsEntry(
+            target.$1,
+            target.$2,
+          );
+          resolved = true;
+        } on Object {
+          resolved = false;
+        }
+      }
       if (!mounted || generation != _savedModeSyncGeneration) return;
-      _workspace.applySavedSystemPromptMode(
-        saved?.mode,
-        expectedRevision: revision,
-      );
+      if (resolved) {
+        _workspace.applySavedSystemPromptMode(
+          saved?.mode,
+          expectedRevision: revision,
+        );
+      } else {
+        _workspace.markSavedSystemPromptModeUnknown(expectedRevision: revision);
+      }
     }());
   }
 
@@ -1194,7 +1245,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           }),
         );
     _lastSupportsSystemPromptOverride = supportsSystemPromptOverride;
-    _syncSavedSystemPromptMode(
+    _scheduleSavedSystemPromptModeSync(
       supportsSystemPromptOverride: supportsSystemPromptOverride,
     );
 

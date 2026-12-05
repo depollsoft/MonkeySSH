@@ -37,6 +37,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
   int _instructionsRevision = 0;
   bool _instructionsEdited = false;
   bool _systemPromptModeExplicit = false;
+  bool _savedSystemPromptModeKnown = true;
 
   /// Monotonic counter incremented whenever the user edits instructions,
   /// explicitly picks Append/Replace, or switches folders.
@@ -45,15 +46,36 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
   /// How workspace instructions apply to the agent's system prompt.
   AcpSystemPromptMode get systemPromptMode => _systemPromptMode;
 
+  /// Whether the effective saved system-prompt mode for the current folder is
+  /// known (or explicitly overridden by the user).
+  bool get hasEffectiveSystemPromptMode =>
+      _instructionsEdited ||
+      _systemPromptModeExplicit ||
+      _savedSystemPromptModeKnown;
+
   /// Selects how workspace instructions apply (`append` or `override`).
   void setSystemPromptMode(AcpSystemPromptMode mode) {
     if (_systemPromptMode == mode && _systemPromptModeExplicit) return;
     _instructionsRevision++;
     _systemPromptMode = mode;
     _systemPromptModeExplicit = true;
+    _savedSystemPromptModeKnown = true;
     if (instructions.text.trim().isNotEmpty) {
       _instructionsEdited = true;
     }
+    notifyListeners();
+  }
+
+  /// Marks the saved system-prompt mode for the current folder as unresolved
+  /// (for example while resolving `~` or when the host is offline) so the
+  /// selector does not display a misleading default.
+  void markSavedSystemPromptModeUnknown({int? expectedRevision}) {
+    if (_instructionsEdited || _systemPromptModeExplicit) return;
+    if (expectedRevision != null && expectedRevision != _instructionsRevision) {
+      return;
+    }
+    if (!_savedSystemPromptModeKnown) return;
+    _savedSystemPromptModeKnown = false;
     notifyListeners();
   }
 
@@ -68,8 +90,9 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
       return;
     }
     final next = mode ?? AcpSystemPromptMode.append;
-    if (_systemPromptMode == next) return;
+    if (_systemPromptMode == next && _savedSystemPromptModeKnown) return;
     _systemPromptMode = next;
+    _savedSystemPromptModeKnown = true;
     notifyListeners();
   }
 
@@ -79,6 +102,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
     instructions.text = entry.text;
     _systemPromptMode = entry.mode;
     _systemPromptModeExplicit = false;
+    _savedSystemPromptModeKnown = true;
     notifyListeners();
   }
 
@@ -88,6 +112,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
     instructions.clear();
     _systemPromptMode = AcpSystemPromptMode.append;
     _systemPromptModeExplicit = false;
+    _savedSystemPromptModeKnown = true;
     notifyListeners();
   }
 
@@ -98,6 +123,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
     _systemPromptMode = AcpSystemPromptMode.append;
     _instructionsEdited = false;
     _systemPromptModeExplicit = false;
+    _savedSystemPromptModeKnown = true;
     notifyListeners();
   }
 
@@ -408,14 +434,31 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
                   label: Text('Replace'),
                 ),
               ],
-              selected: <AcpSystemPromptMode>{controller.systemPromptMode},
+              emptySelectionAllowed: !controller.hasEffectiveSystemPromptMode,
+              selected: controller.hasEffectiveSystemPromptMode
+                  ? <AcpSystemPromptMode>{controller.systemPromptMode}
+                  : const <AcpSystemPromptMode>{},
               showSelectedIcon: false,
               onSelectionChanged: enabled
-                  ? (selection) =>
-                        controller.setSystemPromptMode(selection.single)
+                  ? (selection) {
+                      if (selection.isEmpty) return;
+                      controller.setSystemPromptMode(selection.single);
+                    }
                   : null,
             ),
-            if (controller.systemPromptMode ==
+            if (!controller.hasEffectiveSystemPromptMode) ...[
+              const SizedBox(height: FluttyTheme.spacingXs),
+              Text(
+                'Uses any saved mode for this folder unless you choose Append '
+                'or Replace.',
+                key: const ValueKey(
+                  'acp-workspace-system-prompt-inherited-note',
+                ),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ] else if (controller.systemPromptMode ==
                 AcpSystemPromptMode.override) ...[
               const SizedBox(height: FluttyTheme.spacingXs),
               Text(

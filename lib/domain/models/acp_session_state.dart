@@ -393,6 +393,7 @@ final class AcpSessionState {
     required this.status,
     required this.createdAt,
     required this.lastActivityAt,
+    this.sessionUpdatedAt,
     this.title,
     this.attached = true,
     this.detachReason,
@@ -502,6 +503,10 @@ final class AcpSessionState {
 
   /// Most recent local activity timestamp.
   final DateTime lastActivityAt;
+
+  /// Optional agent-reported session update timestamp from
+  /// `session_info_update.updatedAt`, kept separate from [lastActivityAt].
+  final DateTime? sessionUpdatedAt;
 
   /// Most recent successful ACP initialization result, if any.
   final AcpInitializeResult? initialization;
@@ -713,6 +718,8 @@ final class AcpSessionState {
     AcpDetachReason? detachReason,
     bool clearDetachReason = false,
     DateTime? lastActivityAt,
+    DateTime? sessionUpdatedAt,
+    bool clearSessionUpdatedAt = false,
     AcpInitializeResult? initialization,
     List<AcpAuthMethod>? authMethods,
     bool? pendingAuthentication,
@@ -766,6 +773,9 @@ final class AcpSessionState {
         : (detachReason ?? this.detachReason),
     createdAt: createdAt,
     lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+    sessionUpdatedAt: clearSessionUpdatedAt
+        ? null
+        : (sessionUpdatedAt ?? this.sessionUpdatedAt),
     initialization: initialization ?? this.initialization,
     authMethods: authMethods ?? this.authMethods,
     pendingAuthentication: pendingAuthentication ?? this.pendingAuthentication,
@@ -833,6 +843,7 @@ final class AcpSessionState {
           detachReason == other.detachReason &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt &&
+          sessionUpdatedAt == other.sessionUpdatedAt &&
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
           authStatus == other.authStatus &&
@@ -925,7 +936,7 @@ final class AcpSessionState {
       promptStatus,
       steeringMessageId,
       editingQueuedMessageId,
-      lastTurnUsage,
+      sessionUpdatedAt,
     ),
     usage,
     lastTurnUsage,

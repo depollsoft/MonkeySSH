@@ -581,44 +581,141 @@ void registerDomainServicesAcpSessionMetaTests() {
         expect(await recents.list(), isEmpty);
       });
 
-      test('archiveRemoteSession forgets archived session from cached '
-          'session/list continuation pages', () async {
+      test('archiveSession fails cleanly without mutating recents when '
+          'untracked', () async {
+        final connector = _connector(archive: true);
+        final manager = build(connector);
+        final untrackedKey = AcpSessionKey.of(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          bridgeId: 'missing-bridge',
+          acpSessionId: 'untracked-1',
+        );
+        await recents.record(
+          AcpRecentSessionRef(
+            hostId: untrackedKey.hostId,
+            providerId: untrackedKey.providerId,
+            bridgeId: untrackedKey.bridgeId,
+            acpSessionId: untrackedKey.acpSessionId,
+            cwd: '/repo',
+            createdAt: DateTime.utc(2026, 11),
+            lastActivityAt: DateTime.utc(2026, 11, 2),
+          ),
+        );
+
+        await expectLater(
+          manager.archiveSession(untrackedKey),
+          throwsA(isA<StateError>()),
+        );
+        expect((await recents.list()).map((r) => r.key), [untrackedKey]);
+      });
+
+      test('archiveRemoteSession scopes bridge stop to the originating bridge '
+          'when two bridges reuse a session id', () async {
+        final connector = _connector(
+          archive: true,
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {'sessionId': 'shared-id'});
+              return true;
+            }
+            return false;
+          },
+        );
+        final manager = build(connector);
+        final key1 = await start(manager);
+        final key2 = await start(manager);
+        expect(key1.bridgeId, isNot(key2.bridgeId));
+        expect(key1.acpSessionId, 'shared-id');
+        expect(key2.acpSessionId, 'shared-id');
+
+        expect(await manager.archiveRemoteSession(key1, 'shared-id'), isNull);
+
+        expect(manager.state.byKeyValue(key1.value), isNull);
+        expect(manager.state.byKeyValue(key2.value), isNotNull);
+        expect(connector.stoppedBridges, contains(key1.bridgeId));
+        expect(connector.stoppedBridges, isNot(contains(key2.bridgeId)));
+        expect((await recents.list()).map((r) => r.key), [key2]);
+      });
+
+      test('page cache invalidation runs only after confirmed archive or '
+          'unarchive-before-resume', () async {
         final oversizedSessions = [
           for (var i = 0; i < 300; i++)
             {
               'sessionId': 'sess-$i',
               'cwd': '/repo',
               'title': 'Session $i',
-              'archived': false,
+              'archived': i == 281,
             },
         ];
+        var failArchive = true;
         final connector = _connector(
           archive: true,
           onRequest: (transport, id, method, params) {
-            if (method != 'session/list') return false;
-            transport.reply(id, {'sessions': oversizedSessions});
-            return true;
+            if (method == 'session/list') {
+              transport.reply(id, {'sessions': oversizedSessions});
+              return true;
+            }
+            if (method == 'session/archive' && failArchive) {
+              failArchive = false;
+              transport.replyError(id, -32000, 'Transient error');
+              return true;
+            }
+            return false;
           },
         );
         final manager = build(connector);
         final key = await start(manager);
 
+        // Failed archive must NOT evict sess-280 from cached continuations.
         final page1 = await manager.listStoredSessionsPage(key, cwd: '/repo');
         expect(page1.sessions, hasLength(256));
         expect(page1.nextCursor, isNotNull);
-
-        expect(await manager.archiveRemoteSession(key, 'sess-280'), isNull);
-
-        final page2 = await manager.listStoredSessionsPage(
+        expect(await manager.archiveRemoteSession(key, 'sess-280'), isNotNull);
+        final page2AfterFail = await manager.listStoredSessionsPage(
           key,
           cwd: '/repo',
           cursor: page1.nextCursor,
         );
         expect(
-          page2.sessions.map((s) => s.sessionId),
+          page2AfterFail.sessions.map((s) => s.sessionId),
+          contains('sess-280'),
+        );
+
+        // Confirmed archive DOES evict sess-280 from cached continuations.
+        final page1b = await manager.listStoredSessionsPage(key, cwd: '/repo');
+        expect(await manager.archiveRemoteSession(key, 'sess-280'), isNull);
+        final page2AfterArchive = await manager.listStoredSessionsPage(
+          key,
+          cwd: '/repo',
+          cursor: page1b.nextCursor,
+        );
+        expect(
+          page2AfterArchive.sessions.map((s) => s.sessionId),
           isNot(contains('sess-280')),
         );
-        expect(page2.sessions, hasLength(43));
+        expect(page2AfterArchive.sessions, hasLength(43));
+
+        // Confirmed unarchive-before-resume evicts sess-281 from the bridge's
+        // cached continuations too.
+        final page1c = await manager.listStoredSessionsPage(key, cwd: '/repo');
+        final resumed = await manager.resumeSessionInPlace(
+          key,
+          acpSessionId: 'sess-281',
+          unarchiveFirst: true,
+        );
+        expect(resumed, isA<AcpSessionLaunchStarted>());
+        final resumedKey = (resumed as AcpSessionLaunchStarted).key;
+        final page2AfterResume = await manager.listStoredSessionsPage(
+          resumedKey,
+          cwd: '/repo',
+          cursor: page1c.nextCursor,
+        );
+        expect(
+          page2AfterResume.sessions.map((s) => s.sessionId),
+          isNot(contains('sess-281')),
+        );
       });
 
       test('retrySetup preserves pending unarchiveFirst after pre-unarchive '
@@ -853,12 +950,144 @@ void registerDomainServicesAcpSessionMetaTests() {
           );
           expect(session.childUsages.containsKey('child-2'), isFalse);
           expect(session.title, 'Renamed remotely');
-          expect(session.lastActivityAt, DateTime.utc(2026, 11, 10, 15, 45));
+          expect(session.sessionUpdatedAt, DateTime.utc(2026, 11, 10, 15, 45));
+
+          // Metadata-only child update preserves childUsages['child-1'],
+          // whereas a distinct running -> idle without usage clears it.
+          transport.notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'child-1',
+              'title': 'Worker renamed',
+            },
+          });
+          await pumpAcpEventLoop();
+          expect(
+            manager.state.byKeyValue(key.value)!.childUsages['child-1'],
+            isNotNull,
+          );
+
+          transport
+            ..notify('session/update', {
+              'sessionId': key.acpSessionId,
+              'update': {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'child-1',
+                'state': {'state': 'running'},
+              },
+            })
+            ..notify('session/update', {
+              'sessionId': key.acpSessionId,
+              'update': {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'child-1',
+                'state': {'state': 'idle', 'stopReason': 'end_turn'},
+              },
+            });
+          await pumpAcpEventLoop();
+          expect(
+            manager.state
+                .byKeyValue(key.value)!
+                .childUsages
+                .containsKey('child-1'),
+            isFalse,
+          );
+
+          // Re-populate child-1 usage and verify detach clears childUsages.
+          transport.notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'child-1',
+              'state': {
+                'state': 'idle',
+                'usage': {
+                  'totalTokens': 30,
+                  'inputTokens': 20,
+                  'outputTokens': 10,
+                },
+              },
+            },
+          });
+          await pumpAcpEventLoop();
+          expect(
+            manager.state.byKeyValue(key.value)!.childUsages['child-1'],
+            isNotNull,
+          );
+          await manager.detachSession(key);
+          expect(manager.state.byKeyValue(key.value)!.childUsages, isEmpty);
         });
 
         test(
-          'clears lastTurnUsage when a subsequent completed turn omits usage '
-          '(v1 session/prompt and v2 state_update idle)',
+          'keeps sessionUpdatedAt separate from lastActivityAt, clamps future '
+          'timestamps, ignores replay, and persists explicit null clear',
+          () async {
+            var now = DateTime.utc(2026, 11, 10, 12);
+            final connector = _connector();
+            final manager = AcpSessionManager(
+              connector: connector,
+              recentSessions: recents,
+              isProUnlocked: () => true,
+              diagnostics: const NoopDiagnosticsLogger(),
+              clock: () => now,
+            );
+            addTearDown(manager.dispose);
+
+            final key = await start(manager);
+            final transport = connector.transports[key.bridgeId]!;
+            final initialActivity = manager.state
+                .byKeyValue(key.value)!
+                .lastActivityAt;
+
+            // Future remote timestamp is clamped to local clock.
+            transport.notify('session/update', {
+              'sessionId': key.acpSessionId,
+              'update': {
+                'sessionUpdate': 'session_info_update',
+                'updatedAt': '2030-01-01T00:00:00.000Z',
+              },
+            });
+            await pumpAcpEventLoop();
+            expect(manager.state.byKeyValue(key.value)!.sessionUpdatedAt, now);
+
+            // Replayed old timestamp does not overwrite sessionUpdatedAt.
+            transport.notify('session/update', {
+              'sessionId': key.acpSessionId,
+              'isReplay': true,
+              'update': {
+                'sessionUpdate': 'session_info_update',
+                'updatedAt': '2025-01-01T00:00:00.000Z',
+              },
+            });
+            await pumpAcpEventLoop();
+            expect(manager.state.byKeyValue(key.value)!.sessionUpdatedAt, now);
+
+            // Advance clock; explicit updatedAt: null clears sessionUpdatedAt
+            // without bumping lastActivityAt to now and persists to recents.
+            now = DateTime.utc(2026, 11, 10, 18);
+            transport.notify('session/update', {
+              'sessionId': key.acpSessionId,
+              'update': {
+                'sessionUpdate': 'session_info_update',
+                'updatedAt': null,
+              },
+            });
+            await pumpAcpEventLoop();
+            final afterClear = manager.state.byKeyValue(key.value)!;
+            expect(afterClear.sessionUpdatedAt, isNull);
+            expect(afterClear.lastActivityAt, initialActivity);
+
+            // Wait for debounced recent persistence (500ms).
+            await Future<void>.delayed(const Duration(milliseconds: 600));
+            final savedRecent = (await recents.list()).single;
+            expect(savedRecent.sessionUpdatedAt, isNull);
+          },
+        );
+
+        test(
+          'clears lastTurnUsage on distinct completed turn without usage while '
+          'preserving it across repeated v2 idle snapshots',
           () async {
             var promptCount = 0;
             final connector = _connector(
@@ -894,8 +1123,7 @@ void registerDomainServicesAcpSessionMetaTests() {
             await manager.prompt(key, const [AcpTextContent('Second turn')]);
             expect(manager.state.byKeyValue(key.value)!.lastTurnUsage, isNull);
 
-            // v2 state_update idle with usage sets lastTurnUsage, then a
-            // subsequent idle state_update omitting usage clears it.
+            // v2 state_update idle with usage sets lastTurnUsage.
             transport.notify('session/update', {
               'sessionId': key.acpSessionId,
               'update': {
@@ -915,14 +1143,36 @@ void registerDomainServicesAcpSessionMetaTests() {
               220,
             );
 
+            // Repeated idle snapshot (e.g. background terminal exit) omitting
+            // usage must PRESERVE lastTurnUsage.
             transport.notify('session/update', {
               'sessionId': key.acpSessionId,
               'update': {
                 'sessionUpdate': 'state_update',
                 'state': 'idle',
-                'stopReason': 'end_turn',
+                'background': const <Object?>[],
               },
             });
+            await pumpAcpEventLoop();
+            expect(
+              manager.state.byKeyValue(key.value)!.lastTurnUsage?.totalTokens,
+              220,
+            );
+
+            // A distinct turn (running -> idle) omitting usage CLEARS it.
+            transport
+              ..notify('session/update', {
+                'sessionId': key.acpSessionId,
+                'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+              })
+              ..notify('session/update', {
+                'sessionId': key.acpSessionId,
+                'update': {
+                  'sessionUpdate': 'state_update',
+                  'state': 'idle',
+                  'stopReason': 'end_turn',
+                },
+              });
             await pumpAcpEventLoop();
             expect(manager.state.byKeyValue(key.value)!.lastTurnUsage, isNull);
           },

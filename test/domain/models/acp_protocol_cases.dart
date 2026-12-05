@@ -1169,6 +1169,32 @@ void registerAcpProtocolTests() {
       });
       expect(partial, isNotNull);
       expect(partial!.thoughtTokens, isNull);
+
+      // v2 state_update uses the same strict tryFromJson parser.
+      final emptyStateUsage = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'state_update',
+        'state': 'idle',
+        'stopReason': 'end_turn',
+        'usage': <String, Object?>{},
+      }) as AcpStateUpdate;
+      expect(emptyStateUsage.usage, isNull);
+
+      final negativeStateUsage = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'state_update',
+        'state': 'idle',
+        'usage': {'totalTokens': 10, 'inputTokens': -1, 'outputTokens': 11},
+      }) as AcpStateUpdate;
+      expect(negativeStateUsage.usage, isNull);
+
+      final validStateUsage = AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'state_update',
+        'state': 'idle',
+        'usage': {'totalTokens': 10, 'inputTokens': 6, 'outputTokens': 4},
+      }) as AcpStateUpdate;
+      expect(
+        validStateUsage.usage,
+        const AcpTokenUsage(totalTokens: 10, inputTokens: 6, outputTokens: 4),
+      );
     });
 
     test(

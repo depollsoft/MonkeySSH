@@ -1011,5 +1011,112 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         expect(state().notice?.title, 'Notice 3');
       },
     );
+
+    test('reconnecting an older session does not overwrite a newer saved '
+        'systemPromptMode', () async {
+      final connector = _Connector(systemPromptOverride: true);
+      final manager = build(connector);
+
+      // Session A starts in /repo with nothing saved -> resolves to append.
+      final keyA = await start(manager);
+      // Session B starts in /repo saving Replace instructions.
+      await start(
+        manager,
+        workspace: AcpSessionWorkspaceOptions(
+          instructions: 'Be terse.',
+          systemPromptMode: AcpSystemPromptMode.override,
+        ),
+      );
+      expect(
+        await instructions.readEntry(1, '/repo'),
+        const AcpWorkspaceInstructions(
+          text: 'Be terse.',
+          mode: AcpSystemPromptMode.override,
+        ),
+      );
+
+      // Detach and reconnect A -> must NOT overwrite saved override mode
+      // back to append.
+      await manager.detachSession(keyA);
+      final reconnected = await manager.reconnectSession(
+        hostId: keyA.hostId,
+        providerId: keyA.providerId,
+        bridgeId: keyA.bridgeId,
+        acpSessionId: keyA.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(reconnected, isA<AcpSessionLaunchStarted>());
+
+      expect(
+        await instructions.readEntry(1, '/repo'),
+        const AcpWorkspaceInstructions(
+          text: 'Be terse.',
+          mode: AcpSystemPromptMode.override,
+        ),
+      );
+      final reconnectTransport = connector.transports[keyA.bridgeId]!;
+      expect(
+        reconnectTransport.paramsFor('session/load').last['systemPrompt'],
+        {
+          'mode': 'override',
+          'content': [
+            {'type': 'text', 'text': 'Be terse.'},
+          ],
+        },
+      );
+    });
+
+    test('agent retry notices append to the bounded notice queue and replace '
+        'only an earlier retry notice', () async {
+      final connector = _Connector();
+      final manager = build(connector);
+      final key = await start(manager);
+      final transport = connector.transports[key.bridgeId]!;
+      AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+
+      transport
+        ..notify('session/update', {
+          'sessionId': key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'notice',
+            'severity': 'info',
+            'title': 'Protocol notice 1',
+          },
+        })
+        ..notify('session/update', {
+          'sessionId': key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'notice',
+            'severity': 'warning',
+            'title': 'Protocol notice 2',
+          },
+        })
+        ..notify('_session/retrying', {
+          'sessionId': key.acpSessionId,
+          'category': 'rate_limited',
+          'detail': 'Attempt 1',
+        });
+      await _pump();
+
+      expect(state().notices.map((n) => n.title), [
+        'Protocol notice 1',
+        'Protocol notice 2',
+        'Rate limited — retrying',
+      ]);
+
+      // A second retry notification replaces only the prior retry notice.
+      transport.notify('_session/retrying', {
+        'sessionId': key.acpSessionId,
+        'category': 'timed_out',
+        'detail': 'Attempt 2',
+      });
+      await _pump();
+
+      expect(state().notices.map((n) => n.title), [
+        'Protocol notice 1',
+        'Protocol notice 2',
+        'Request timed out — retrying',
+      ]);
+    });
   });
 }

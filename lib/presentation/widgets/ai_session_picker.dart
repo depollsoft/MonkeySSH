@@ -987,12 +987,42 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     }
     if (!mounted) return;
     if (error == null) {
+      final nextArchived = !session.archived;
+      _statusLookup?.invalidate(session.sessionId);
+      final removedByFilter =
+          (_archiveFilter == AcpSessionArchiveFilter.exclude && nextArchived) ||
+          (_archiveFilter == AcpSessionArchiveFilter.only && !nextArchived);
+      // Apply the confirmed mutation locally right away so even a failed
+      // follow-up refresh cannot re-enable a row with stale archive state.
+      final targetKey = _aiSessionRowKey(session);
+      var removedIndex = -1;
+      final nextRows = <ToolSessionInfo>[];
+      for (var i = 0; i < _rows.length; i++) {
+        final row = _rows[i];
+        if (_aiSessionRowKey(row) == targetKey) {
+          if (removedByFilter) {
+            removedIndex = i;
+          } else {
+            nextRows.add(row.copyWith(archived: nextArchived));
+          }
+        } else {
+          nextRows.add(row);
+        }
+      }
+      if (removedIndex >= 0) {
+        _shiftGuardTimer?.cancel();
+        _shiftGuardTimer = Timer(_shiftTapGuard, () => _shiftGuardTimer = null);
+      }
       // Keep the row non-interactive until the refresh started after this
-      // mutation finishes updating or removing it.
+      // mutation finishes reconciling the list.
       unawaited(_loadSessions());
       setState(() {
+        _rows = nextRows;
         _busyArchiveSessionIds.remove(session.sessionId);
-        _pendingArchiveRefreshGenerations[session.sessionId] = _loadGeneration;
+        if (!removedByFilter) {
+          _pendingArchiveRefreshGenerations[session.sessionId] =
+              _loadGeneration;
+        }
         _actionError = null;
       });
     } else {
@@ -1345,8 +1375,11 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
                 : () => hold(session),
           );
           final lookup = _statusLookup;
-          // The open session is the current one; nothing to ask.
-          if (lookup == null || isCurrent) return row(open: false, key: rowKey);
+          // The open session is the current one; archived sessions are closed
+          // by spec (`session/archive`) and must never display an open marker.
+          if (lookup == null || isCurrent || session.archived) {
+            return row(open: false, key: rowKey);
+          }
           return AcpSessionStatusRequest(
             key: rowKey,
             lookup: lookup,

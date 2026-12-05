@@ -27,6 +27,7 @@ class AcpSessionStatusLookup extends ChangeNotifier {
   final int maxConcurrent;
 
   final Map<String, AcpSessionStatus?> _answers = <String, AcpSessionStatus?>{};
+  final Map<String, int> _generations = <String, int>{};
   final Queue<String> _queued = Queue<String>();
   final Set<String> _inFlight = <String>{};
   var _disposed = false;
@@ -55,6 +56,18 @@ class AcpSessionStatusLookup extends ChangeNotifier {
   /// Drops [sessionId] from the queue if its request has not started.
   void release(String sessionId) => _queued.remove(sessionId);
 
+  /// Clears any cached, queued, or in-flight status for [sessionId] so
+  /// subsequent builds do not display stale open state (for example after
+  /// archiving a session).
+  void invalidate(String sessionId) {
+    if (sessionId.isEmpty) return;
+    _generations[sessionId] = (_generations[sessionId] ?? 0) + 1;
+    final hadOpen = _answers[sessionId] == AcpSessionStatus.open;
+    _answers.remove(sessionId);
+    _queued.remove(sessionId);
+    if (hadOpen && !_disposed) notifyListeners();
+  }
+
   void _pump() {
     while (!_disposed &&
         _inFlight.length < maxConcurrent &&
@@ -66,18 +79,22 @@ class AcpSessionStatusLookup extends ChangeNotifier {
   }
 
   Future<void> _ask(String sessionId) async {
+    final generation = _generations[sessionId] ?? 0;
     AcpSessionStatus? status;
     try {
       // Yield first, so a request made during build starts after it.
       await Future<void>.value();
-      if (_disposed) return;
+      if (_disposed || (_generations[sessionId] ?? 0) != generation) return;
       status = await _query(sessionId);
     } on Object {
       status = null;
     } finally {
       _inFlight.remove(sessionId);
     }
-    if (_disposed) return;
+    if (_disposed || (_generations[sessionId] ?? 0) != generation) {
+      _pump();
+      return;
+    }
     _answers[sessionId] = status;
     if (status == AcpSessionStatus.open) notifyListeners();
     _pump();

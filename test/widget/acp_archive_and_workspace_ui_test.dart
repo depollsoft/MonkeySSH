@@ -74,20 +74,53 @@ void main() {
     );
 
     test(
-      'does not fall back to filesystem discovery when archive filter is set',
+      'falls back to filesystem discovery on exclude, but never on include or '
+      'only',
       () async {
         final manager = FakeAcpSessionManager()..storedSessions = const [];
         addTearDown(manager.dispose);
-        var fellBack = false;
 
-        final result = await loadResumableAcpSessions(
+        for (final filter in const [
+          AcpSessionArchiveFilter.only,
+          AcpSessionArchiveFilter.include,
+        ]) {
+          var fellBack = false;
+          final result = await loadResumableAcpSessions(
+            manager: manager,
+            key: key,
+            toolName: 'Claude Code',
+            max: 10,
+            archived: filter,
+            fallback: () {
+              fellBack = true;
+              return Stream.value(
+                DiscoveredSessionsResult(
+                  sessions: const [
+                    ToolSessionInfo(
+                      toolName: 'Claude Code',
+                      sessionId: 'disk-only',
+                    ),
+                  ],
+                  attemptedTools: const ['Claude Code'],
+                ),
+              );
+            },
+          ).single;
+
+          expect(fellBack, isFalse, reason: 'filter=$filter');
+          expect(result.sessions, isEmpty);
+        }
+
+        // Active (exclude) filter still falls back when session/list is empty.
+        var excludeFellBack = false;
+        final excludeResult = await loadResumableAcpSessions(
           manager: manager,
           key: key,
           toolName: 'Claude Code',
           max: 10,
-          archived: AcpSessionArchiveFilter.only,
+          archived: AcpSessionArchiveFilter.exclude,
           fallback: () {
-            fellBack = true;
+            excludeFellBack = true;
             return Stream.value(
               DiscoveredSessionsResult(
                 sessions: const [
@@ -102,11 +135,8 @@ void main() {
           },
         ).single;
 
-        expect(fellBack, isFalse);
-        expect(result.sessions, isEmpty);
-        expect(manager.storedSessionArchiveFilters, [
-          AcpSessionArchiveFilter.only,
-        ]);
+        expect(excludeFellBack, isTrue);
+        expect(excludeResult.sessions.single.sessionId, 'disk-only');
       },
     );
   });
@@ -415,28 +445,11 @@ void main() {
         expect(longPressed, isEmpty);
         expect(find.text('First session'), findsOneWidget);
 
-        // RPC completes, triggering refresh, which is still in flight ->
-        // s-1 must remain non-interactive until refresh finishes!
+        // RPC completes -> s-1 is pruned immediately under Active filter and
+        // s-2 shifts up under the shift guard so an immediate archive tap on
+        // s-2 is ignored.
         archiveGate.complete(null);
         await tester.pump();
-        await tester.tap(find.text('First session'));
-        await tester.pump();
-        await tester.longPress(find.text('First session'));
-        await tester.pump();
-        expect(picked, isNull);
-        expect(longPressed, isEmpty);
-
-        // Refresh completes and prunes s-1, shifting s-2 into its slot ->
-        // shift guard blocks an immediate accidental archive tap on s-2.
-        refreshController.add(
-          DiscoveredSessionsResult(
-            sessions: [initialRows[1]],
-            attemptedTools: const ['Claude Code'],
-          ),
-        );
-        await refreshController.close();
-        await tester.pump();
-
         expect(find.text('First session'), findsNothing);
         expect(find.text('Second session'), findsOneWidget);
 
@@ -445,6 +458,16 @@ void main() {
         );
         await tester.pump();
         expect(archiveCalls, ['s-1']);
+
+        // Complete the follow-up refresh stream and wait for the shift guard.
+        refreshController.add(
+          DiscoveredSessionsResult(
+            sessions: [initialRows[1]],
+            attemptedTools: const ['Claude Code'],
+          ),
+        );
+        await refreshController.close();
+        await tester.pump();
 
         // Once the shift guard expires, archiving s-2 works normally.
         await tester.pump(const Duration(milliseconds: 500));
@@ -455,6 +478,119 @@ void main() {
         expect(archiveCalls, ['s-1', 's-2']);
       },
     );
+
+    testWidgets('updates row optimistically in All view when follow-up refresh fails '
+        'and clears cached open status for archived rows', (tester) async {
+      final archiveGate = Completer<AcpSessionError?>();
+      final refreshController = StreamController<DiscoveredSessionsResult>();
+      addTearDown(() => unawaited(refreshController.close()));
+      var allLoadCount = 0;
+      ToolSessionInfo? picked;
+
+      const row = ToolSessionInfo(
+        toolName: 'Claude Code',
+        sessionId: 's-open',
+        summary: 'Open session',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () async {
+                  picked = await showModalBottomSheet<ToolSessionInfo>(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => AiSessionPickerSheet(
+                      toolName: 'Claude Code',
+                      supportsArchive: true,
+                      querySessionStatus: (_) async => AcpSessionStatus.open,
+                      loadSessions: (_) => const Stream.empty(),
+                      loadSessionsWithArchiveFilter: (_, filter) {
+                        if (filter != AcpSessionArchiveFilter.include) {
+                          return Stream.value(
+                            DiscoveredSessionsResult(
+                              sessions: const [row],
+                              attemptedTools: const ['Claude Code'],
+                            ),
+                          );
+                        }
+                        allLoadCount++;
+                        if (allLoadCount == 1) {
+                          return Stream.value(
+                            DiscoveredSessionsResult(
+                              sessions: const [row],
+                              attemptedTools: const ['Claude Code'],
+                            ),
+                          );
+                        }
+                        return refreshController.stream;
+                      },
+                      onArchiveSession: (_) => archiveGate.future,
+                      onUnarchiveSession: (_) async => null,
+                    ),
+                  );
+                },
+                child: const Text('Open picker'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Open picker'));
+      await tester.pumpAndSettle();
+
+      // Switch to All view; s-open shows open status before archiving.
+      final semantics = tester.ensureSemantics();
+      await tester.tap(find.text('All'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey<String>('ai-session-archived-badge-s-open')),
+        findsNothing,
+      );
+      expect(
+        find.bySemanticsLabel(RegExp('Open session.*open')),
+        findsOneWidget,
+      );
+
+      // Start archiving; RPC completes while refresh stays pending.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('ai-session-archive-action-s-open')),
+      );
+      await tester.pump();
+      archiveGate.complete(null);
+      await tester.pump();
+
+      // Row immediately reflects archived: true (badge shown) and remains
+      // non-interactive until refresh settles.
+      expect(
+        find.byKey(const ValueKey<String>('ai-session-archived-badge-s-open')),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Open session'));
+      await tester.pump();
+      expect(picked, isNull);
+
+      // Follow-up refresh errors -> row retains confirmed archived: true
+      // state, clears cached open status, and returns archived: true if picked.
+      refreshController.addError(StateError('network lost'));
+      await refreshController.close();
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey<String>('ai-session-archived-badge-s-open')),
+        findsOneWidget,
+      );
+      expect(find.bySemanticsLabel(RegExp('Open session.*open')), findsNothing);
+      expect(findTooltip('Unarchive session'), findsOneWidget);
+      await tester.tap(find.text('Open session'));
+      await tester.pumpAndSettle();
+      expect(picked?.archived, isTrue);
+      semantics.dispose();
+    });
 
     testWidgets(
       'rapid archive filter switching ignores stale loads across async cancel',
@@ -940,6 +1076,132 @@ void main() {
         expect(launchedWorkspace.systemPromptMode, AcpSystemPromptMode.append);
       },
     );
+
+    testWidgets(
+      'AcpNewSessionSheet resolves ~ saved override mode and shows inherited '
+      'state when ~ cannot be resolved',
+      (tester) async {
+        final key = fakeAcpKey();
+        const overrideCapabilities = AcpAgentCapabilities(
+          session: AcpSessionCapabilities(
+            systemPrompt: true,
+            systemPromptOverride: true,
+          ),
+        );
+
+        Future<void> pumpSheetWithManager(
+          _WorkspaceInstructionsFakeManager manager,
+        ) async {
+          final ssh = MockSshService();
+          when(() => ssh.allSessions).thenReturn(const <SshSession>[]);
+          when(() => ssh.getSessionsForHost(1))
+              .thenReturn(const <SshSession>[]);
+          when(() => ssh.getSession(1)).thenReturn(null);
+
+          final launchPrefs = MockHostCliLaunchPreferencesService();
+          when(() => launchPrefs.getPreferencesForHost(any()))
+              .thenAnswer((_) async => const HostCliLaunchPreferences());
+
+          final presetService = MockAgentLaunchPresetService();
+          when(presetService.getAllPresets).thenAnswer((_) async => const {});
+
+          final host = testHost(
+            label: 'devbox',
+            hostname: 'devbox.local',
+            username: 'dev',
+            remoteMuxBackend: 'monkeymux',
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                allHostsProvider.overrideWith((_) => Stream.value([host])),
+                acpProvidersProvider.overrideWith(
+                  (_) => Stream.value(<AcpProvider>[
+                    acpBuiltinProviders.firstWhere(
+                      (p) => p.id == AcpBuiltinProviderIds.copilotCli,
+                    ),
+                  ]),
+                ),
+                acpSessionManagerProvider.overrideWithValue(manager),
+                sshServiceProvider.overrideWithValue(ssh),
+                activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
+                hostCliLaunchPreferencesServiceProvider.overrideWithValue(
+                  launchPrefs,
+                ),
+                agentLaunchPresetServiceProvider.overrideWithValue(
+                  presetService,
+                ),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: Builder(
+                    builder: (context) => TextButton(
+                      onPressed: () => showAcpNewSessionSheet(
+                        context,
+                        initialHostId: 1,
+                        initialProviderId: AcpBuiltinProviderIds.copilotCli,
+                        initialWorkingDirectory: '~',
+                      ),
+                      child: const Text('Open sheet'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Open sheet'));
+          await tester.pumpAndSettle();
+        }
+
+        // Case 1: ~ resolves to saved Replace instructions -> shows Replace.
+        final resolvedManager = _WorkspaceInstructionsFakeManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: overrideCapabilities),
+          ],
+          savedEntry: const AcpWorkspaceInstructions(
+            text: 'Home override prompt',
+            mode: AcpSystemPromptMode.override,
+          ),
+        );
+        addTearDown(resolvedManager.dispose);
+        await pumpSheetWithManager(resolvedManager);
+
+        expect(resolvedManager.loadedInstructionPaths, [(1, '~')]);
+        final overrideNote = find.byKey(
+          const ValueKey('acp-workspace-system-prompt-override-note'),
+        );
+        await tester.ensureVisible(overrideNote);
+        await tester.pumpAndSettle();
+        expect(overrideNote, findsOneWidget);
+        Navigator.of(tester.element(find.byType(AcpSessionWorkspaceSection)))
+            .pop();
+        await tester.pumpAndSettle();
+
+        // Case 2: ~ fails to resolve -> selector shows unresolved/inherited
+        // state rather than falsely claiming Append.
+        final failedManager = _WorkspaceInstructionsFakeManager(
+          sessions: [
+            fakeAcpSession(key: key, capabilities: overrideCapabilities),
+          ],
+          failLoad: true,
+        );
+        addTearDown(failedManager.dispose);
+        await pumpSheetWithManager(failedManager);
+
+        final inheritedNote = find.byKey(
+          const ValueKey('acp-workspace-system-prompt-inherited-note'),
+        );
+        await tester.ensureVisible(inheritedNote);
+        await tester.pumpAndSettle();
+        expect(inheritedNote, findsOneWidget);
+        final segmented = tester.widget<SegmentedButton<AcpSystemPromptMode>>(
+          find.byKey(const ValueKey('acp-workspace-system-prompt-mode')),
+        );
+        expect(segmented.selected, isEmpty);
+      },
+    );
   });
 }
 
@@ -956,9 +1218,14 @@ class _FakeActiveSessions extends ActiveSessionsNotifier {
 }
 
 class _WorkspaceInstructionsFakeManager extends FakeAcpSessionManager {
-  _WorkspaceInstructionsFakeManager({super.sessions, this.savedEntry});
+  _WorkspaceInstructionsFakeManager({
+    super.sessions,
+    this.savedEntry,
+    this.failLoad = false,
+  });
 
   final AcpWorkspaceInstructions? savedEntry;
+  final bool failLoad;
   final List<(int, String)> loadedInstructionPaths = [];
 
   @override
@@ -967,6 +1234,7 @@ class _WorkspaceInstructionsFakeManager extends FakeAcpSessionManager {
     String cwd,
   ) async {
     loadedInstructionPaths.add((hostId, cwd));
+    if (failLoad) throw StateError('host offline');
     return savedEntry;
   }
 
@@ -974,5 +1242,5 @@ class _WorkspaceInstructionsFakeManager extends FakeAcpSessionManager {
   Future<AcpWorkspaceInstructions?> peekSavedWorkspaceInstructionsEntry(
     int hostId,
     String cwd,
-  ) async => savedEntry;
+  ) async => cwd.startsWith('/') ? savedEntry : null;
 }

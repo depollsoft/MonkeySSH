@@ -27,6 +27,7 @@ final class AcpRecentSessionRef {
     required this.acpSessionId,
     required this.createdAt,
     required this.lastActivityAt,
+    this.sessionUpdatedAt,
     this.title,
     this.cwd,
     this.mcpServerIds,
@@ -60,6 +61,7 @@ final class AcpRecentSessionRef {
       acpSessionId: acpSessionId,
       createdAt: createdAt,
       lastActivityAt: lastActivityAt,
+      sessionUpdatedAt: _readTimestamp(json['sessionUpdatedAt']),
       title: _readOptionalString(json['title'], kAcpRecentTitleMaxCharacters),
       cwd: _readOptionalString(json['cwd'], kAcpRecentCwdMaxCharacters),
       mcpServerIds: json.containsKey('mcpServerIds')
@@ -109,6 +111,9 @@ final class AcpRecentSessionRef {
   /// When the session was last active.
   final DateTime lastActivityAt;
 
+  /// Optional agent-reported session timestamp (`session_info_update.updatedAt`).
+  final DateTime? sessionUpdatedAt;
+
   /// Stable composite key for this reference.
   AcpSessionKey get key => AcpSessionKey.of(
     hostId: hostId,
@@ -130,6 +135,8 @@ final class AcpRecentSessionRef {
       'additionalDirectories': additionalDirectories,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'lastActivityAt': lastActivityAt.toUtc().toIso8601String(),
+    if (sessionUpdatedAt != null)
+      'sessionUpdatedAt': sessionUpdatedAt!.toUtc().toIso8601String(),
   };
 
   /// Returns a copy with selected fields replaced.
@@ -138,6 +145,8 @@ final class AcpRecentSessionRef {
     String? cwd,
     List<String>? mcpServerIds,
     List<String>? additionalDirectories,
+    DateTime? sessionUpdatedAt,
+    bool clearSessionUpdatedAt = false,
   }) => AcpRecentSessionRef(
     hostId: hostId,
     providerId: providerId,
@@ -149,6 +158,9 @@ final class AcpRecentSessionRef {
     additionalDirectories: additionalDirectories ?? this.additionalDirectories,
     createdAt: createdAt,
     lastActivityAt: lastActivityAt,
+    sessionUpdatedAt: clearSessionUpdatedAt
+        ? null
+        : (sessionUpdatedAt ?? this.sessionUpdatedAt),
   );
 
   /// Bounds persisted MCP server ids to valid, unique identifiers.
@@ -196,7 +208,8 @@ final class AcpRecentSessionRef {
             other.additionalDirectories,
           ) &&
           createdAt == other.createdAt &&
-          lastActivityAt == other.lastActivityAt;
+          lastActivityAt == other.lastActivityAt &&
+          sessionUpdatedAt == other.sessionUpdatedAt;
 
   @override
   int get hashCode => Object.hash(
@@ -212,6 +225,7 @@ final class AcpRecentSessionRef {
     const ListEquality<String>().hash(additionalDirectories),
     createdAt,
     lastActivityAt,
+    sessionUpdatedAt,
   );
 
   @override
