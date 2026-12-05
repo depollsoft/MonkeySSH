@@ -12,7 +12,9 @@ import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_surface.dart';
+import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_tool_call.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Minimum height (in logical pixels) for an inline-expanded [AcpMcpAppSurface].
 const double kMcpUiInlineMinHeight = 160;
@@ -899,33 +901,38 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
           ? 'MCP app context attached (${contexts.length})'
           : 'MCP app context attached (${contexts.length}): $titlesSummary',
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-          FluttyTheme.spacingSm,
-          FluttyTheme.spacingXs,
-          FluttyTheme.spacingSm,
+        padding: EdgeInsets.fromLTRB(
+          kAcpMessageThreadPadding.left,
+          6,
+          kAcpMessageThreadPadding.right,
           0,
         ),
         child: Tooltip(
           message: tooltipText,
-          child: DecoratedBox(
+          child: Material(
             key: const ValueKey('acp-mcp-ui-model-context-bar'),
-            decoration: BoxDecoration(
-              color: fillColor,
+            color: fillColor,
+            shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-              border: Border.all(color: borderColor),
+              side: BorderSide(color: borderColor),
             ),
+            clipBehavior: Clip.antiAlias,
             child: Padding(
-              padding: const EdgeInsetsDirectional.only(start: 12),
+              padding: const EdgeInsetsDirectional.only(
+                start: AcpCardMetrics.inset,
+              ),
               child: Row(
                 children: [
                   ExcludeSemantics(
-                    child: Icon(
-                      Icons.widgets_outlined,
-                      size: 16,
-                      color: accentColor,
+                    child: AcpCardLeading(
+                      child: Icon(
+                        Icons.widgets_outlined,
+                        size: AcpCardMetrics.leadingExtent,
+                        color: accentColor,
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: AcpCardMetrics.leadingGap),
                   Expanded(
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -961,11 +968,29 @@ class AcpMcpUiModelContextBar extends StatelessWidget {
                     key: const ValueKey('acp-mcp-ui-model-context-clear'),
                     tooltip: 'Clear MCP app context',
                     onPressed: onClear,
+                    padding: const EdgeInsetsDirectional.only(
+                      start:
+                          44 -
+                          AcpCardMetrics.disclosureSize -
+                          AcpCardMetrics.inset,
+                      end: AcpCardMetrics.inset,
+                    ),
                     constraints: const BoxConstraints(
                       minWidth: 44,
                       minHeight: 44,
                     ),
-                    iconSize: 18,
+                    style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsetsDirectional.only(
+                        start:
+                            44 -
+                            AcpCardMetrics.disclosureSize -
+                            AcpCardMetrics.inset,
+                        end: AcpCardMetrics.inset,
+                      ),
+                    ),
+                    iconSize: AcpCardMetrics.disclosureSize,
                     icon: Icon(
                       Icons.close_rounded,
                       color: scheme.onSurfaceVariant,

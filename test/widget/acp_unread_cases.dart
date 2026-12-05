@@ -98,6 +98,9 @@ List<d.AcpTimelineEntry> _seenEntries() => [
     ),
 ];
 
+String _longReply(String heading) =>
+    '$heading\n\n${List.filled(24, 'Detailed unread paragraph line.').join('\n\n')}';
+
 /// The digest bar's text, with the non-breaking spaces after counts read as
 /// plain spaces.
 String _shownDigest(WidgetTester tester) => tester
@@ -348,23 +351,28 @@ void registerAcpUnreadWidgetTests() {
       reportedFileChanges: 2,
     );
 
-    testWidgets('on a phone the digest bar shows Jump as an icon', (
-      tester,
-    ) async {
-      await tester.pumpWidget(
-        sizedBar(const AcpUnreadDigest(replies: 2), width: 390),
-      );
-      expect(find.text('Jump'), findsNothing);
-      final jump = find.byKey(const ValueKey('acp-unread-jump'));
-      expect(tester.widget(jump), isA<IconButton>());
-      expect(findTooltip('Jump to first unread'), findsOneWidget);
-      expect(tester.getSize(jump).height, greaterThanOrEqualTo(48));
-      final text = tester.getRect(
-        find.byKey(const ValueKey('acp-unread-digest-text')),
-      );
-      // Beside the text, not below it.
-      expect(tester.getRect(jump).left, greaterThanOrEqualTo(text.right));
-    });
+    testWidgets(
+      'on a phone the floating digest pill makes the body the jump target',
+      (tester) async {
+        await tester.pumpWidget(
+          sizedBar(const AcpUnreadDigest(replies: 2), width: 390),
+        );
+        expect(find.text('Jump'), findsNothing);
+        final jump = find.byKey(const ValueKey('acp-unread-jump'));
+        expect(jump, findsOneWidget);
+        expect(findTooltip('Jump to first unread'), findsOneWidget);
+        expect(tester.getSize(jump).height, greaterThanOrEqualTo(48));
+        final icon = tester.getRect(
+          find.byIcon(Icons.keyboard_double_arrow_up),
+        );
+        final text = tester.getRect(
+          find.byKey(const ValueKey('acp-unread-digest-text')),
+        );
+        final dismiss = tester.getRect(findTooltip('Dismiss'));
+        expect(icon.right, lessThan(text.left));
+        expect(dismiss.left, greaterThanOrEqualTo(text.right));
+      },
+    );
 
     testWidgets('the digest drops its tool breakdown before it truncates', (
       tester,
@@ -389,34 +397,195 @@ void registerAcpUnreadWidgetTests() {
       semantics.dispose();
     });
 
-    testWidgets('at a large text size the actions move below the digest', (
-      tester,
-    ) async {
-      await tester.pumpWidget(sizedBar(busy, width: 390, textScale: 2));
-      expect(tester.takeException(), isNull);
-      final text = find.byKey(const ValueKey('acp-unread-digest-text'));
-      final shown = tester.widget<Text>(text).data!;
-      // Nothing is cut off: the file changes, last in the line, still show.
-      expect(_shownDigest(tester), endsWith('2 reported file changes'));
-      final painter = TextPainter(
-        text: TextSpan(text: shown, style: tester.widget<Text>(text).style),
-        textDirection: TextDirection.ltr,
-        textScaler: const TextScaler.linear(2),
-        maxLines: tester.widget<Text>(text).maxLines,
-      )..layout(maxWidth: tester.getSize(text).width);
-      expect(painter.didExceedMaxLines, isFalse);
-      painter.dispose();
-      final jump = find.byKey(const ValueKey('acp-unread-jump'));
-      expect(find.text('Jump'), findsOneWidget);
-      expect(
-        tester.getRect(jump).top,
-        greaterThanOrEqualTo(tester.getRect(text).bottom),
-      );
-      expect(
-        tester.getRect(findTooltip('Dismiss')).top,
-        greaterThanOrEqualTo(tester.getRect(text).bottom),
-      );
-    });
+    testWidgets(
+      'at a large text size the digest pill wraps without truncating',
+      (tester) async {
+        await tester.pumpWidget(sizedBar(busy, width: 390, textScale: 2));
+        expect(tester.takeException(), isNull);
+        final text = find.byKey(const ValueKey('acp-unread-digest-text'));
+        final shown = tester.widget<Text>(text).data!;
+        // Nothing is cut off: the file changes, last in the line, still show.
+        expect(_shownDigest(tester), endsWith('2 reported file changes'));
+        final painter = TextPainter(
+          text: TextSpan(text: shown, style: tester.widget<Text>(text).style),
+          textDirection: TextDirection.ltr,
+          textScaler: const TextScaler.linear(2),
+          maxLines: tester.widget<Text>(text).maxLines,
+        )..layout(maxWidth: tester.getSize(text).width);
+        expect(painter.didExceedMaxLines, isFalse);
+        painter.dispose();
+        final jump = find.byKey(const ValueKey('acp-unread-jump'));
+        expect(tester.getSize(jump).height, greaterThanOrEqualTo(48));
+        expect(
+          tester.getSize(findTooltip('Dismiss')).height,
+          greaterThanOrEqualTo(48),
+        );
+      },
+    );
+
+    testWidgets(
+      'at 320 pt and 2x text a partial digest stacks without truncating',
+      (tester) async {
+        var jumped = false;
+        var dismissed = false;
+        const partial = AcpUnreadDigest(
+          replies: 2,
+          toolCalls: {AcpToolKind.edit: 2, AcpToolKind.execute: 2},
+          failedToolCalls: 1,
+          reportedFileChanges: 2,
+          pendingRequests: 1,
+          sessionError: true,
+          partial: true,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(320, 800),
+                textScaler: TextScaler.linear(2),
+              ),
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.topCenter,
+                  child: SizedBox(
+                    width: 296,
+                    child: AcpUnreadDigestBar(
+                      state: const AcpUnreadState(
+                        dividerEntryIndex: 0,
+                        earlierHistoryUnavailable: true,
+                        digest: partial,
+                      ),
+                      onJump: () => jumped = true,
+                      onDismiss: () => dismissed = true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        final text = find.byKey(const ValueKey('acp-unread-digest-text'));
+        final textWidget = tester.widget<Text>(text);
+        final shown = textWidget.data!;
+        expect(_shownDigest(tester), contains('1 request waiting'));
+        expect(_shownDigest(tester), endsWith('2 reported file changes'));
+        final painter = TextPainter(
+          text: TextSpan(text: shown, style: textWidget.style),
+          textDirection: TextDirection.ltr,
+          textScaler: const TextScaler.linear(2),
+          maxLines: textWidget.maxLines,
+        )..layout(maxWidth: tester.getSize(text).width);
+        expect(painter.didExceedMaxLines, isFalse);
+        painter.dispose();
+
+        final jump = find.byKey(const ValueKey('acp-unread-jump'));
+        final dismiss = findTooltip('Dismiss');
+        expect(find.text('Top'), findsOneWidget);
+        expect(tester.getSize(jump).height, greaterThanOrEqualTo(48));
+        expect(tester.getSize(dismiss).height, greaterThanOrEqualTo(48));
+        // Actions stack below the text rather than squeezing it.
+        expect(
+          tester.getTopLeft(jump).dy,
+          greaterThanOrEqualTo(tester.getBottomLeft(text).dy),
+        );
+        await tester.tap(jump);
+        await tester.tap(dismiss);
+        expect(jumped, isTrue);
+        expect(dismissed, isTrue);
+
+        // Even inside a short viewport (e.g. landscape with keyboard open),
+        // the stacked card scrolls its message rather than clipping actions.
+        jumped = false;
+        dismissed = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(320, 180),
+                textScaler: TextScaler.linear(2),
+                disableAnimations: true,
+              ),
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: 296,
+                      maxHeight: 140,
+                    ),
+                    child: AcpUnreadDigestBar(
+                      state: const AcpUnreadState(
+                        dividerEntryIndex: 0,
+                        earlierHistoryUnavailable: true,
+                        digest: partial,
+                      ),
+                      onJump: () => jumped = true,
+                      onDismiss: () => dismissed = true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        final constrainedSurface = tester.getRect(
+          find.byKey(const ValueKey('acp-unread-digest-surface')),
+        );
+        expect(constrainedSurface.height, lessThanOrEqualTo(140));
+        expect(
+          tester.getRect(jump).bottom,
+          lessThanOrEqualTo(constrainedSurface.bottom),
+        );
+        expect(
+          tester.getRect(dismiss).bottom,
+          lessThanOrEqualTo(constrainedSurface.bottom),
+        );
+        await tester.tap(jump);
+        await tester.tap(dismiss);
+        expect(jumped, isTrue);
+        expect(dismissed, isTrue);
+
+        // Ultra-short transient heights (e.g. mid keyboard animation in
+        // landscape) scroll cleanly without a RenderFlex overflow.
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(320, 120),
+                textScaler: TextScaler.linear(2),
+                disableAnimations: true,
+              ),
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: 296,
+                      maxHeight: 40,
+                    ),
+                    child: AcpUnreadDigestBar(
+                      state: const AcpUnreadState(
+                        dividerEntryIndex: 0,
+                        earlierHistoryUnavailable: true,
+                        digest: partial,
+                      ),
+                      onJump: () {},
+                      onDismiss: () {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('returning to a chat shows the divider and digest; jumping '
         'lands on the first unread item', (tester) async {
@@ -482,6 +651,86 @@ void registerAcpUnreadWidgetTests() {
       expect(firstUnread.bottom, lessThan(transcript.top + 200));
     });
 
+    testWidgets(
+      'the floating digest pill hides when the divider is on screen and '
+      'reappears when scrolled below it',
+      (tester) async {
+        final registry = AcpLastSeenRegistry();
+        final source = Object();
+        final before = fakeAcpSession(
+          timeline: d.AcpTimeline(
+            entries: [_message(d.AcpMessageRole.user, 0, 'Go')],
+            source: source,
+          ),
+        );
+        registry.record(fakeAcpKey(), before.timeline);
+        final shortAfter = before.copyWith(
+          timeline: d.AcpTimeline(
+            source: source,
+            entries: [
+              _message(d.AcpMessageRole.user, 0, 'Go'),
+              _message(d.AcpMessageRole.agent, 1, 'Short reply'),
+            ],
+          ),
+        );
+        await tester.pumpWidget(
+          _chat(FakeAcpSessionManager(sessions: [shortAfter]), registry),
+        );
+        await tester.pumpAndSettle();
+        // Divider is already in view, so the floating top pill stays hidden.
+        expect(find.text('unread since you left'), findsOneWidget);
+        expect(find.byType(AcpUnreadDigestBar), findsNothing);
+
+        // Unmount before opening a separate long-unread visit so the thread
+        // starts freshly at the tail with the divider above the viewport.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        final tallRegistry = AcpLastSeenRegistry()
+          ..record(fakeAcpKey(), before.timeline);
+        final tallAfter = before.copyWith(
+          timeline: d.AcpTimeline(
+            source: source,
+            entries: [
+              _message(d.AcpMessageRole.user, 0, 'Go'),
+              _message(d.AcpMessageRole.agent, 1, _longReply('First unread')),
+            ],
+          ),
+        );
+        await tester.pumpWidget(
+          _chat(FakeAcpSessionManager(sessions: [tallAfter]), tallRegistry),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
+        // The divider may still sit in the scroll view's cache extent above
+        // the viewport, so check its visible geometry rather than mount state.
+        final threadTop = tester.getRect(find.byType(AcpMessageThread)).top;
+        final offscreenDivider = find.text('unread since you left');
+        if (offscreenDivider.evaluate().isNotEmpty) {
+          expect(
+            tester.getRect(offscreenDivider).bottom,
+            lessThanOrEqualTo(threadTop + 48),
+          );
+        }
+
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, 1200));
+        await tester.pumpAndSettle();
+        final visibleDivider = find.text('unread since you left');
+        expect(visibleDivider, findsOneWidget);
+        expect(
+          tester.getRect(visibleDivider).top,
+          greaterThanOrEqualTo(threadTop),
+        );
+        expect(find.byType(AcpUnreadDigestBar), findsNothing);
+
+        await tester.drag(
+          find.byType(AcpMessageThread),
+          const Offset(0, -1200),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
+      },
+    );
+
     testWidgets('dismissing hides the digest but keeps the divider', (
       tester,
     ) async {
@@ -499,7 +748,7 @@ void registerAcpUnreadWidgetTests() {
           source: source,
           entries: [
             _message(d.AcpMessageRole.user, 0, 'Go'),
-            _message(d.AcpMessageRole.agent, 1, 'Went'),
+            _message(d.AcpMessageRole.agent, 1, _longReply('Went')),
           ],
         ),
       );
@@ -508,10 +757,11 @@ void registerAcpUnreadWidgetTests() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
-      expect(find.text('unread since you left'), findsOneWidget);
       await tester.tap(findTooltip('Dismiss'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsNothing);
+      await tester.drag(find.byType(AcpMessageThread), const Offset(0, 1200));
+      await tester.pumpAndSettle();
       expect(find.text('unread since you left'), findsOneWidget);
     });
 
@@ -530,7 +780,7 @@ void registerAcpUnreadWidgetTests() {
           source: source,
           entries: [
             _message(d.AcpMessageRole.user, 0, 'Go'),
-            _message(d.AcpMessageRole.agent, 1, 'Went'),
+            _message(d.AcpMessageRole.agent, 1, _longReply('Went')),
           ],
         ),
       );
@@ -559,8 +809,8 @@ void registerAcpUnreadWidgetTests() {
 
       await tester.tap(find.byKey(const ValueKey('acp-composer-field')));
       await tester.pump();
-      // Back from the composer: the bar's ✕, then Jump.
-      for (var i = 0; i < 4 && !focusOnJump(); i++) {
+      // Back from the composer: the pill's ✕, then Jump.
+      for (var i = 0; i < 6 && !focusOnJump(); i++) {
         await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
@@ -1012,9 +1262,9 @@ void registerAcpUnreadWidgetTests() {
       final before = fakeAcpSession(timeline: builder.snapshot());
       registry.record(fakeAcpKey(), before.timeline);
       builder.apply(
-        const d.AcpContentChunkUpdate(
+        d.AcpContentChunkUpdate(
           kind: 'agent_message_chunk',
-          content: AcpTextContent('Went'),
+          content: AcpTextContent(_longReply('Went')),
         ),
       );
       final manager = FakeAcpSessionManager(
@@ -1028,12 +1278,14 @@ void registerAcpUnreadWidgetTests() {
       await tester.pumpAndSettle();
       expect(findTooltip('Close search'), findsOneWidget);
       expect(find.byType(AcpUnreadDigestBar), findsNothing);
-      // Only the bar steps aside; the divider stays in the transcript.
-      expect(find.text('unread since you left'), findsOneWidget);
 
       await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
+      // Only the pill stepped aside; jumping still finds the divider.
+      await tester.tap(find.byKey(const ValueKey('acp-unread-jump')));
+      await tester.pumpAndSettle();
+      expect(find.text('unread since you left'), findsOneWidget);
     });
 
     testWidgets('sending a prompt from the chat clears the divider', (
@@ -1045,9 +1297,9 @@ void registerAcpUnreadWidgetTests() {
       final before = fakeAcpSession(timeline: builder.snapshot());
       registry.record(fakeAcpKey(), before.timeline);
       builder.apply(
-        const d.AcpContentChunkUpdate(
+        d.AcpContentChunkUpdate(
           kind: 'agent_message_chunk',
-          content: AcpTextContent('Went'),
+          content: AcpTextContent(_longReply('Went')),
         ),
       );
       final manager = FakeAcpSessionManager(
@@ -1065,6 +1317,8 @@ void registerAcpUnreadWidgetTests() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsNothing);
+      await tester.drag(find.byType(AcpMessageThread), const Offset(0, 1200));
+      await tester.pumpAndSettle();
       expect(find.text('unread since you left'), findsNothing);
     });
 
@@ -1081,7 +1335,7 @@ void registerAcpUnreadWidgetTests() {
           entries: [
             _message(d.AcpMessageRole.user, 0, 'Go'),
             for (var i = 1; i <= replies; i++)
-              _message(d.AcpMessageRole.agent, i, 'Reply $i'),
+              _message(d.AcpMessageRole.agent, i, _longReply('Reply $i')),
           ],
         ),
       );
@@ -1124,7 +1378,7 @@ void registerAcpUnreadWidgetTests() {
           entries: [
             _message(d.AcpMessageRole.user, 0, 'Go'),
             for (var i = 1; i <= replies; i++)
-              _message(d.AcpMessageRole.agent, i, 'Reply $i'),
+              _message(d.AcpMessageRole.agent, i, _longReply('Reply $i')),
           ],
         ),
       );
@@ -1156,6 +1410,8 @@ void registerAcpUnreadWidgetTests() {
       manager.emit(AcpSessionManagerState(sessions: [session(3)]));
       await tester.pumpAndSettle();
       expect(_shownDigest(tester), 'Since you left: 1 reply');
+      await tester.tap(find.byKey(const ValueKey('acp-unread-jump')));
+      await tester.pumpAndSettle();
       expect(find.text('unread since you left'), findsOneWidget);
     });
   });

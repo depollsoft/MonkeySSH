@@ -20,6 +20,7 @@ import 'acp_chat_typography.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import 'acp_turn_recovery_banner.dart';
 import 'keyboard_toolbar.dart' show KeyboardToolbarController;
 import 'terminal_menu_style.dart';
@@ -1253,12 +1254,15 @@ class _AcpComposerState extends State<AcpComposer>
                                         // Folded, the line sits between the buttons.
                                         padding: EdgeInsetsDirectional.only(
                                           start:
-                                              (6 +
+                                              (_composerToolbarInset +
                                                   _composerControlTapDimension -
                                                   10) *
                                               folded,
                                           end:
-                                              (6 + trailingWidth - 10) * folded,
+                                              (_composerToolbarInset +
+                                                  trailingWidth -
+                                                  10) *
+                                              folded,
                                         ),
                                         child: _ComposerReveal(
                                           fraction: unroll,
@@ -1304,13 +1308,15 @@ class _AcpComposerState extends State<AcpComposer>
                               // before send instead of stopping mid-letter. Always
                               // built, so the toolbar after it keeps its element.
                               PositionedDirectional(
-                                end: 6 + trailingWidth + 4,
+                                end: _composerToolbarInset + trailingWidth + 4,
                                 bottom: 0,
                                 width: 24,
                                 height: foldedHeight,
                                 child: IgnorePointer(
                                   child: Opacity(
-                                    opacity: folded,
+                                    opacity: _controller.text.isNotEmpty
+                                        ? folded
+                                        : 0,
                                     child: DecoratedBox(
                                       decoration: BoxDecoration(
                                         gradient: LinearGradient(
@@ -1474,7 +1480,9 @@ class _AcpComposerState extends State<AcpComposer>
 
 const _composerControlTapDimension = 44.0;
 const _composerControlVisualDimension = 38.0;
-const _composerToolbarInset = 6.0;
+// Matches the 4 px bottom toolbar inset so the 38 px circular buttons sit
+// concentric with the 55 px folded capsule ends (8.5 px margin all around).
+const _composerToolbarInset = 4.0;
 
 enum _AcpAddAction { photos, files, audio, remoteFiles }
 
@@ -1964,49 +1972,75 @@ class _EditingQueuedPromptBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Container(
+      child: Material(
         key: const ValueKey('acp-editing-queued-banner'),
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
+        color: scheme.surfaceContainerHighest,
+        shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
+          side: BorderSide(color: scheme.outlineVariant),
         ),
-        padding: const EdgeInsetsDirectional.only(
-          start: FluttyTheme.spacingMd,
-          end: FluttyTheme.spacingXs,
-        ),
-        child: Row(
-          children: [
-            ExcludeSemantics(
-              child: Icon(Icons.edit_outlined, size: 18, color: accent),
-            ),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: FluttyTheme.spacingSm,
-                ),
-                child: Text(
-                  'Editing queued message',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurface,
-                    fontWeight: FontWeight.w600,
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: AcpCardMetrics.inset,
+          ),
+          child: Row(
+            children: [
+              ExcludeSemantics(
+                child: AcpCardLeading(
+                  child: Icon(
+                    Icons.edit_outlined,
+                    size: AcpCardMetrics.leadingExtent,
+                    color: accent,
                   ),
                 ),
               ),
-            ),
-            IconButton(
-              key: const ValueKey('acp-editing-queued-cancel'),
-              tooltip: 'Cancel edit',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-              icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
-              onPressed: onCancel,
-            ),
-          ],
+              const SizedBox(width: AcpCardMetrics.leadingGap),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: FluttyTheme.spacingSm,
+                  ),
+                  child: Text(
+                    'Editing queued message',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const ValueKey('acp-editing-queued-cancel'),
+                tooltip: 'Cancel edit',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      44 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        44 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
+                icon: Icon(
+                  Icons.close,
+                  size: AcpCardMetrics.disclosureSize,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: onCancel,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2156,62 +2190,84 @@ class _ErrorBanner extends StatelessWidget {
     return Semantics(
       liveRegion: true,
       container: true,
-      child: Container(
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: scheme.errorContainer,
+      child: Material(
+        color: scheme.errorContainer,
+        shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.error.withAlpha(90)),
+          side: BorderSide(color: scheme.error.withAlpha(90)),
         ),
+        clipBehavior: Clip.antiAlias,
         // Same frame and dismiss target as the restored-draft note, so the
         // composer's two notes read as one system.
-        padding: const EdgeInsetsDirectional.only(
-          start: FluttyTheme.spacingMd,
-          top: FluttyTheme.spacingXs,
-          bottom: FluttyTheme.spacingXs,
-        ),
-        child: AcpNoticeLayout(
-          icon: Icon(
-            Icons.error_outline,
-            size: 18,
-            color: scheme.onErrorContainer,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: AcpCardMetrics.inset,
+            top: FluttyTheme.spacingXs,
+            bottom: FluttyTheme.spacingXs,
           ),
-          message: Padding(
-            padding: const EdgeInsets.symmetric(
-              vertical: FluttyTheme.spacingXs,
+          child: AcpNoticeLayout(
+            icon: Icon(
+              Icons.error_outline,
+              size: AcpCardMetrics.leadingExtent,
+              color: scheme.onErrorContainer,
             ),
-            child: Text(
-              error.message,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onErrorContainer,
+            message: Padding(
+              padding: const EdgeInsets.symmetric(
+                vertical: FluttyTheme.spacingXs,
+              ),
+              child: Text(
+                error.message,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onErrorContainer,
+                ),
               ),
             ),
+            actionLabels: [
+              if (onRetry != null) 'Retry',
+              if (onUpload != null) 'Upload',
+            ],
+            actions: [
+              if (onRetry != null)
+                TextButton(
+                  key: const ValueKey('acp-error-retry'),
+                  style: action,
+                  onPressed: onRetry,
+                  child: const Text('Retry'),
+                ),
+              if (onUpload != null)
+                TextButton(
+                  style: action,
+                  onPressed: onUpload,
+                  child: const Text('Upload'),
+                ),
+              IconButton(
+                tooltip: 'Dismiss error',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      48 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        48 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
+                icon: Icon(
+                  Icons.close,
+                  size: AcpCardMetrics.disclosureSize,
+                  color: scheme.onErrorContainer,
+                ),
+                onPressed: onDismiss,
+              ),
+            ],
           ),
-          actionLabels: [
-            if (onRetry != null) 'Retry',
-            if (onUpload != null) 'Upload',
-          ],
-          actions: [
-            if (onRetry != null)
-              TextButton(
-                key: const ValueKey('acp-error-retry'),
-                style: action,
-                onPressed: onRetry,
-                child: const Text('Retry'),
-              ),
-            if (onUpload != null)
-              TextButton(
-                style: action,
-                onPressed: onUpload,
-                child: const Text('Upload'),
-              ),
-            IconButton(
-              tooltip: 'Dismiss error',
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              icon: Icon(Icons.close, size: 18, color: scheme.onErrorContainer),
-              onPressed: onDismiss,
-            ),
-          ],
         ),
       ),
     );
