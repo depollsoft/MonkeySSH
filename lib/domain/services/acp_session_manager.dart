@@ -4808,6 +4808,25 @@ class _SessionController {
   // A child is registered synchronously on receipt, ahead of any capability
   // requests that follow it in the same read from the shared bridge.
   final _childParents = <String, String>{};
+  final _childPermissionOverrides = <String, AcpPermissionPolicy>{};
+
+  AcpPermissionPolicy _effectiveChildPermissionPolicy(String child) {
+    final seen = <String>{};
+    String? current = child;
+    while (current != null && seen.add(current)) {
+      if (_childPermissionOverrides[current] case final override?) {
+        return override;
+      }
+      current = _childParents[current];
+    }
+    return _permissionPolicy;
+  }
+
+  static bool _subagentRequiresApproval(AcpJsonMap fields) =>
+      AcpJson.object(
+        AcpJson.object(fields['_meta'])?['monkeyssh'],
+      )?['permissionPolicy'] ==
+      'ask';
   final _childLabels = <String, AcpChildLabel>{};
   Map<String, AcpChildLabel>? _loadingChildLabels;
   Map<String, ({bool needsTitle, bool needsDescription})>?
@@ -6732,12 +6751,29 @@ class _SessionController {
   /// names as its subagent, is a child of this conversation. A child seen
   /// for the first time is taken unless another conversation on the bridge
   /// has it.
-  bool _admitChild(String child, {required String announcedBy}) {
+  bool _admitChild(
+    String child, {
+    required String announcedBy,
+    bool requireApproval = false,
+  }) {
     if (child.isEmpty || child == _key.acpSessionId || child == announcedBy) {
       return false;
     }
     final parent = _childParents[child];
-    if (parent != null) return parent == announcedBy;
+    if (parent != null) {
+      if (parent != announcedBy) return false;
+      if (requireApproval &&
+          _childPermissionOverrides[child] != AcpPermissionPolicy.ask) {
+        _childPermissionOverrides[child] = AcpPermissionPolicy.ask;
+        for (final trackedChild in _childParents.keys) {
+          attachment.capabilityService?.setSessionPermissionPolicy(
+            trackedChild,
+            _effectiveChildPermissionPolicy(trackedChild),
+          );
+        }
+      }
+      return true;
+    }
     final claimed = _manager._controllers.values.any(
       (other) =>
           !identical(other, this) &&
@@ -6746,9 +6782,12 @@ class _SessionController {
     );
     if (_childParents.length >= 256 || claimed) return false;
     _childParents[child] = announcedBy;
+    if (requireApproval) {
+      _childPermissionOverrides[child] = AcpPermissionPolicy.ask;
+    }
     attachment.capabilityService?.setSessionPermissionPolicy(
       child,
-      _permissionPolicy,
+      _effectiveChildPermissionPolicy(child),
     );
     final registry = attachment.capabilityService?.registry;
     if (registry != null && registry.requests.isNotEmpty) {
@@ -6787,7 +6826,13 @@ class _SessionController {
       final child = AcpJson.identifier(fields, 'sessionId');
       if (child == null) return;
       final parent = _childParents[child];
-      if (!_admitChild(child, announcedBy: notification.sessionId)) return;
+      if (!_admitChild(
+        child,
+        announcedBy: notification.sessionId,
+        requireApproval: _subagentRequiresApproval(fields),
+      )) {
+        return;
+      }
       final historical = _isActivelyLoadingSession;
       if (fields.containsKey('title') || fields.containsKey('description')) {
         if (historical) {
@@ -8443,7 +8488,10 @@ class _SessionController {
       );
     }
     for (final child in _childParents.keys) {
-      attachment.capabilityService?.setSessionPermissionPolicy(child, policy);
+      attachment.capabilityService?.setSessionPermissionPolicy(
+        child,
+        _effectiveChildPermissionPolicy(child),
+      );
     }
     // A stored session loading in this chat's place answers to the same
     // control, so a change made while it loads applies to it at once.

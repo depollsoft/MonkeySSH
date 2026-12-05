@@ -204,6 +204,7 @@ type handoffTestAgent struct {
 	newSessionResult string
 	onModelRequest   func(method string, params json.RawMessage) (result string, rpcErr string)
 	afterModelReply  func(method string)
+	ignoreCancel     bool
 }
 
 type handoffTestTurn struct {
@@ -282,7 +283,7 @@ func (a *handoffTestAgent) run(lines <-chan string) {
 					res = `{"sessionId":"child-1"}`
 				}
 				a.publish(`{"jsonrpc":"2.0","id":%s,"result":%s}`, message.ID, res)
-			case "session/set_config_option", "session/set_model":
+			case "session/set_config_option", "session/set_model", "session/set_mode":
 				a.modelCalls <- line
 				if a.onModelRequest != nil {
 					res, rpcErr := a.onModelRequest(message.Method, message.Params)
@@ -323,7 +324,9 @@ func (a *handoffTestAgent) run(lines <-chan string) {
 				}
 				_ = json.Unmarshal(message.Params, &params)
 				a.cancels <- params.SessionID
-				finish(handoffTestTurn{stopReason: "cancelled"})
+				if !a.ignoreCancel {
+					finish(handoffTestTurn{stopReason: "cancelled"})
+				}
 			case "":
 				a.answers <- line
 			}

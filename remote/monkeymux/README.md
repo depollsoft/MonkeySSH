@@ -223,11 +223,17 @@ an agent it starts, which should leave out what only an attached client can
 serve (`fs`, `terminal`). A call made before the first configure waits 10
 seconds for it.
 
-For `delegate_task` the bridge starts the agent's `command` behind a second
-bridge of the same server, with no window, in the calling session's working
-directory. It then sends that bridge `initialize`, `session/new`, an optional
-model switch (`session/set_config_option` or legacy `session/set_model`) when
-`model` was given, and the task as a `session/prompt` itself.
+For `delegate_task` the bridge starts the agent's `command` (or `safeCommand`
+when `auto_approve: false` opts out of YOLO mode) behind a second bridge of the
+same server, with no window, in the calling session's working directory (or
+`cwd` when given). It then sends that bridge `initialize`, `session/new`, any
+requested option switches (`model`, `thought_level`, `mode`, `config_options`
+via `session/set_config_option`, legacy `session/set_model`, or legacy
+`session/set_mode`), and the task as a `session/prompt` itself (cancelling the
+turn automatically if `timeout_seconds` elapses). `task_send` accepts the same
+session option and timeout overrides before a follow-up turn, and `list_agents`
+surfaces known/cached models and supports `agent` and `probe: true` to inspect
+an agent's live options without auto-approval.
 
 Clients see the other agent as a subagent of the calling session, in the ACP
 frames an agent uses for subagents it runs itself, so a client that shows

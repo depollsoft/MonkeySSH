@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.289"
+	monkeyMuxVersion                  = "0.1.290"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -9573,6 +9573,7 @@ func offerAgentHandoff(bridge *acpBridge) {
 				child.hostAutoApprove = autoApprove
 			})
 	}
+	bridge.handoffCachedModels = loadAnyAgentCachedModels
 }
 
 func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage) {

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -296,6 +297,133 @@ void registerDomainServicesAcpHandoffServiceTests() {
       await _pump();
       expect(stateOf(key).timeline.entries, isEmpty);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test('AcpHandoffAgent serializes safeCommand only when present', () {
+      const withSafe = AcpHandoffAgent(
+        id: 'copilot',
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        label: 'Copilot CLI',
+        command: 'exec copilot --yolo --acp',
+        safeCommand: 'exec copilot --acp',
+      );
+      expect(withSafe.toJson()['safeCommand'], 'exec copilot --acp');
+
+      const withoutSafe = AcpHandoffAgent(
+        id: 'codex',
+        providerId: AcpBuiltinProviderIds.codex,
+        label: 'Codex',
+        command: 'exec codex-acp',
+      );
+      expect(withoutSafe.toJson().containsKey('safeCommand'), isFalse);
+    });
+
+    test('downgraded handoff child keeps Ask policy under YOLO parent and '
+        'parent policy toggles', () async {
+      final key = await start(autoApprove: true);
+      final wire = wireOf(key);
+      const childSessionId = 'handoff-bridge-t1';
+
+      // Bridge announces a downgraded child with _meta.monkeyssh.permissionPolicy=ask.
+      wire.notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': childSessionId,
+          'title': 'Codex · Careful review',
+          'state': {'state': 'running'},
+          'capabilities': <String, Object?>{'cancel': <String, Object?>{}},
+          '_meta': {
+            'monkeyssh': {'permissionPolicy': 'ask'},
+          },
+        },
+      });
+      await _pump();
+
+      // Parent toggles Ask -> YOLO; downgraded child must remain Ask.
+      await manager.setPermissionPolicy(key, AcpPermissionPolicy.ask);
+      await manager.setPermissionPolicy(key, AcpPermissionPolicy.yolo);
+      await _pump();
+
+      // Relayed permission request from the downgraded child must NOT be
+      // auto-approved; it must surface in pendingPermissions for user approval.
+      wire.sendServerRequest('session/request_permission', {
+        'sessionId': childSessionId,
+        'toolCall': {
+          'toolCallId': 'tc-1',
+          'title': 'Run command',
+          'kind': 'execute',
+        },
+        'options': [
+          {
+            'optionId': 'allow-once',
+            'kind': 'allow_once',
+            'name': 'Allow once',
+          },
+          {'optionId': 'reject-once', 'kind': 'reject_once', 'name': 'Reject'},
+        ],
+        '_meta': {
+          'monkeyssh': {'permissionPolicy': 'ask'},
+        },
+      });
+      await _pump();
+
+      final pending = stateOf(key).pendingPermissions;
+      expect(pending, hasLength(1));
+      expect(pending.single.sessionId, childSessionId);
+
+      // Clean up the pending request so teardown finishes cleanly.
+      await manager.respondToPermission(
+        key,
+        pending.single.requestKey,
+        'reject-once',
+      );
+      await _pump();
+      expect(stateOf(key).pendingPermissions, isEmpty);
+
+      // A nested subagent spawned under the downgraded child must also inherit
+      // the Ask override (even without _meta on the nested permission request).
+      const nestedSessionId = 'nested-subagent-1';
+      wire.notify('session/update', {
+        'sessionId': childSessionId,
+        'update': {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': nestedSessionId,
+          'title': 'Nested helper',
+          'state': {'state': 'running'},
+        },
+      });
+      await _pump();
+
+      wire.sendServerRequest('session/request_permission', {
+        'sessionId': nestedSessionId,
+        'toolCall': {
+          'toolCallId': 'tc-nested',
+          'title': 'Nested command',
+          'kind': 'execute',
+        },
+        'options': [
+          {
+            'optionId': 'allow-once',
+            'kind': 'allow_once',
+            'name': 'Allow once',
+          },
+          {'optionId': 'reject-once', 'kind': 'reject_once', 'name': 'Reject'},
+        ],
+      });
+      await _pump();
+
+      final nestedPending = stateOf(key).pendingPermissions;
+      expect(nestedPending, hasLength(1));
+      expect(nestedPending.single.sessionId, nestedSessionId);
+
+      await manager.respondToPermission(
+        key,
+        nestedPending.single.requestKey,
+        'reject-once',
+      );
+      await _pump();
+      expect(stateOf(key).pendingPermissions, isEmpty);
     });
   });
 }

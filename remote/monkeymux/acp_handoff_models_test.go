@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -10,28 +13,53 @@ import (
 )
 
 func TestHandoffDelegateTaskSchemaIncludesOptionalModel(t *testing.T) {
+	byName := map[string]handoffMcpTool{}
 	for _, tool := range handoffMcpTools {
-		if tool.Name != "delegate_task" {
-			continue
+		byName[tool.Name] = tool
+	}
+	checkOptional := func(toolName string, wantTypes map[string]string) {
+		tool, ok := byName[toolName]
+		if !ok {
+			t.Fatalf("%s tool not found", toolName)
 		}
 		required, ok := tool.InputSchema["required"].([]string)
 		if !ok {
-			t.Fatalf("delegate_task required = %#v", tool.InputSchema["required"])
-		}
-		if slices.Contains(required, "model") {
-			t.Fatalf("delegate_task required = %v, model must be optional", required)
+			t.Fatalf("%s required = %#v", toolName, tool.InputSchema["required"])
 		}
 		properties, ok := tool.InputSchema["properties"].(map[string]any)
 		if !ok {
-			t.Fatalf("delegate_task properties = %#v", tool.InputSchema["properties"])
+			t.Fatalf("%s properties = %#v", toolName, tool.InputSchema["properties"])
 		}
-		modelProp, ok := properties["model"].(map[string]any)
-		if !ok || modelProp["type"] != "string" {
-			t.Fatalf("delegate_task model property = %#v", properties["model"])
+		for field, wantType := range wantTypes {
+			if slices.Contains(required, field) {
+				t.Fatalf("%s required = %v, %q must be optional", toolName, required, field)
+			}
+			prop, ok := properties[field].(map[string]any)
+			if !ok || prop["type"] != wantType {
+				t.Fatalf("%s property %q = %#v, want type %q", toolName, field, properties[field], wantType)
+			}
 		}
-		return
 	}
-	t.Fatal("delegate_task tool not found")
+	checkOptional("delegate_task", map[string]string{
+		"model":           "string",
+		"thought_level":   "string",
+		"mode":            "string",
+		"cwd":             "string",
+		"auto_approve":    "boolean",
+		"config_options":  "object",
+		"timeout_seconds": "integer",
+	})
+	checkOptional("task_send", map[string]string{
+		"model":           "string",
+		"thought_level":   "string",
+		"mode":            "string",
+		"config_options":  "object",
+		"timeout_seconds": "integer",
+	})
+	checkOptional("list_agents", map[string]string{
+		"agent": "string",
+		"probe": "boolean",
+	})
 }
 
 func TestHandoffDelegateTaskValidatesModelArgument(t *testing.T) {
@@ -518,5 +546,947 @@ func TestFormatHandoffModelListTruncates(t *testing.T) {
 	wantAll := "m1 (Model 1), m2, m3 (Provider · Model 3)"
 	if gotAll != wantAll {
 		t.Fatalf("formatHandoffModelList all = %q, want %q", gotAll, wantAll)
+	}
+}
+
+func TestHandoffDelegateTaskThoughtLevelUsesRefreshedOptionsAfterModelSwitch(t *testing.T) {
+	child := newHandoffTestAgent(t, "Mini low done.")
+	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[` +
+		`{"value":"gpt-5.4","name":"GPT-5.4"},` +
+		`{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}` +
+		`]},` +
+		`{"id":"reasoning","category":"thought_level","type":"select","currentValue":"medium","options":[` +
+		`{"value":"medium","name":"Medium"},` +
+		`{"value":"high","name":"High"}` +
+		`]}]}`
+	child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+		var p struct {
+			ConfigID string `json:"configId"`
+			Value    string `json:"value"`
+		}
+		_ = json.Unmarshal(params, &p)
+		if p.ConfigID == "model" && p.Value == "gpt-5.4-mini" {
+			// Switching to mini changes available thought levels to low/medium.
+			return `{"configOptions":[` +
+				`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4-mini","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]},` +
+				`{"id":"reasoning","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"}]}` +
+				`]}`, ""
+		}
+		return `{"configOptions":[{"id":"reasoning","category":"thought_level","type":"select","currentValue":"low"}]}`, ""
+	}
+	child2 := newHandoffTestAgent(t, "Should not run.")
+	child2.newSessionResult = child.newSessionResult
+	child2.onModelRequest = child.onModelRequest
+	rig := newHandoffTestRig(t, handoffTestConfig, child, child2)
+
+	// Valid on the refreshed model: model switches first, then thought_level switches to "low".
+	text, isError := rig.call("delegate_task",
+		`{"agent":"codex","task":"Check","summary":"Check","model":"gpt-5.4-mini","thought_level":"Low","wait_seconds":10}`)
+	if isError || !strings.Contains(text, "Mini low done.") {
+		t.Fatalf("delegate_task = %q (error %v)", text, isError)
+	}
+	firstCall := <-child.modelCalls
+	secondCall := <-child.modelCalls
+	if !strings.Contains(firstCall, `"configId":"model"`) || !strings.Contains(secondCall, `"configId":"reasoning"`) || !strings.Contains(secondCall, `"value":"low"`) {
+		t.Fatalf("calls = %s ; %s", firstCall, secondCall)
+	}
+
+	// "high" was available on gpt-5.4 but removed after switching to gpt-5.4-mini.
+	text, isError = rig.call("delegate_task",
+		`{"agent":"codex","task":"Check","summary":"Check","model":"gpt-5.4-mini","thought_level":"high","wait_seconds":10}`)
+	if !isError || !strings.Contains(text, `Codex does not have thought_level "high". Available thought levels: low, medium.`) {
+		t.Fatalf("stale thought_level = %q (error %v)", text, isError)
+	}
+	select {
+	case prompt := <-child2.prompts:
+		t.Fatalf("prompt should not have been sent: %q", prompt)
+	default:
+	}
+}
+
+func TestHandoffDelegateTaskModeConfigAndLegacy(t *testing.T) {
+	t.Run("configOptions mode v2", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Plan ready.")
+		child.initResult = `{"protocolVersion":2,"info":{"name":"codex-v2","version":"2.0"},"capabilities":{}}`
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"configId":"mode","category":"mode","type":"select","currentValue":"code","options":[` +
+			`{"value":"code","name":"Code"},` +
+			`{"value":"plan","name":"Plan Mode"}` +
+			`]}]}`
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Plan refactor","summary":"Plan","mode":"Plan Mode","wait_seconds":10}`)
+		if isError || !strings.Contains(text, "Plan ready.") {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+		raw := <-child.modelCalls
+		if !strings.Contains(raw, `"method":"session/set_config_option"`) ||
+			!strings.Contains(raw, `"type":"id"`) ||
+			!strings.Contains(raw, `"value":"plan"`) {
+			t.Fatalf("mode call = %s", raw)
+		}
+	})
+
+	t.Run("legacy set_mode succeeds", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Legacy plan.")
+		child.newSessionResult = `{"sessionId":"child-1","modes":{"currentModeId":"code","availableModes":[` +
+			`{"id":"code","name":"Code"},` +
+			`{"id":"plan","name":"Plan"}` +
+			`]}}`
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Plan","summary":"Plan","mode":"Plan","wait_seconds":10}`)
+		if isError || !strings.Contains(text, "Legacy plan.") {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+		raw := <-child.modelCalls
+		if !strings.Contains(raw, `"method":"session/set_mode"`) || !strings.Contains(raw, `"modeId":"plan"`) {
+			t.Fatalf("legacy mode call = %s", raw)
+		}
+	})
+
+	t.Run("legacy set_mode rejected when current_mode_update keeps old mode", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = `{"sessionId":"child-1","modes":{"currentModeId":"code","availableModes":[` +
+			`{"id":"code","name":"Code"},` +
+			`{"id":"plan","name":"Plan"}` +
+			`]}}`
+		child.afterModelReply = func(method string) {
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}`)
+			}()
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isError := rig.call("delegate_task",
+			`{"agent":"codex","task":"Plan","summary":"Plan","mode":"plan","wait_seconds":10}`)
+		if !isError || !strings.Contains(text, `Codex did not switch to mode "plan" (kept "code").`) {
+			t.Fatalf("delegate_task = %q (error %v)", text, isError)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt should not have been sent: %q", prompt)
+		default:
+		}
+	})
+}
+
+func TestHandoffDelegateTaskCwdOverride(t *testing.T) {
+	baseDir := t.TempDir()
+	subDir := filepath.Join(baseDir, "subpkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(baseDir, "notadir.txt")
+	if err := os.WriteFile(filePath, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var launchedCwds []string
+	child1 := newHandoffTestAgent(t, "Abs ok.")
+	child2 := newHandoffTestAgent(t, "Rel ok.")
+	children := []*handoffTestAgent{child1, child2}
+	next := 0
+
+	parent, lines, sockPath := newMcpUiTestBridge(t)
+	parent.cwd = baseDir
+	parent.handoffLauncher = func(ctx context.Context, _ *acpBridge, agent handoffAgent, cwd string, autoApprove bool) (*acpBridge, error) {
+		launchedCwds = append(launchedCwds, cwd)
+		c := children[next]
+		next++
+		return c.bridge, nil
+	}
+	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	baseJSON, _ := json.Marshal(baseDir)
+	writeMcpUiClientInput(t, conn, fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":%s,"mcpServers":[%s]}}`,
+		baseJSON, handoffMarker(handoffTestScope)))
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"parent-1"}}`), "", nil)
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","method":"monkeyssh/handoff/configure","params":`+handoffTestConfig+`}`)
+	sendMcp, readMcp := handoffTestServer(t, sockPath, handoffTestScope)
+
+	call := func(args string) (string, bool) {
+		sendMcp(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":` + args + `}}`)
+		return handoffToolText(t, readMcp())
+	}
+
+	// Missing directory rejected before launch.
+	missingJSON, _ := json.Marshal(filepath.Join(baseDir, "nope"))
+	if text, isErr := call(fmt.Sprintf(`{"agent":"codex","task":"x","summary":"s","cwd":%s}`, missingJSON)); !isErr || !strings.Contains(text, "does not exist") {
+		t.Fatalf("missing cwd = %q (err %v)", text, isErr)
+	}
+	// File path rejected before launch.
+	fileJSON, _ := json.Marshal(filePath)
+	if text, isErr := call(fmt.Sprintf(`{"agent":"codex","task":"x","summary":"s","cwd":%s}`, fileJSON)); !isErr || !strings.Contains(text, "not a directory") {
+		t.Fatalf("file cwd = %q (err %v)", text, isErr)
+	}
+
+	// Absolute cwd works.
+	subJSON, _ := json.Marshal(subDir)
+	if text, isErr := call(fmt.Sprintf(`{"agent":"codex","task":"x","summary":"s","cwd":%s,"wait_seconds":10}`, subJSON)); isErr || !strings.Contains(text, "Abs ok.") {
+		t.Fatalf("abs cwd = %q (err %v)", text, isErr)
+	}
+	// Relative cwd resolves against parent scope.cwd.
+	if text, isErr := call(`{"agent":"codex","task":"x","summary":"s","cwd":"subpkg","wait_seconds":10}`); isErr || !strings.Contains(text, "Rel ok.") {
+		t.Fatalf("rel cwd = %q (err %v)", text, isErr)
+	}
+	if len(launchedCwds) != 2 || launchedCwds[0] != subDir || launchedCwds[1] != subDir {
+		t.Fatalf("launchedCwds = %#v, want [%q, %q]", launchedCwds, subDir, subDir)
+	}
+
+	// Verify the subagent announcement published the overridden cwd so clients
+	// validate workspace paths against the child's actual directory.
+	shown := handoffShownSession(parent.id, "t1")
+	wantCwdField := `"cwd":` + string(subJSON)
+	deadline := time.Now().Add(2 * time.Second)
+	sawCwd := false
+	for time.Now().Before(deadline) && !sawCwd {
+		_ = conn.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"sessionUpdate":"subagent_update"`) &&
+			strings.Contains(data, shown) &&
+			strings.Contains(data, wantCwdField) {
+			sawCwd = true
+		}
+	}
+	if !sawCwd {
+		t.Fatalf("expected subagent_update for %s to include %s", shown, wantCwdField)
+	}
+	// Reattaching clients must also receive the overridden cwd in the primed snapshot.
+	conn2, reader2, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	defer conn2.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	sawPrimedCwd := false
+	for time.Now().Before(deadline) && !sawPrimedCwd {
+		_ = conn2.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader2)
+		if err != nil {
+			t.Fatalf("read reattach frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"sessionUpdate":"subagent_update"`) &&
+			strings.Contains(data, shown) &&
+			strings.Contains(data, wantCwdField) {
+			sawPrimedCwd = true
+		}
+	}
+	if !sawPrimedCwd {
+		t.Fatalf("expected reattach subagent_update for %s to include %s", shown, wantCwdField)
+	}
+}
+
+func TestHandoffDelegateTaskAutoApproveDowngradeOnly(t *testing.T) {
+	t.Run("cannot escalate when parent requires approval", func(t *testing.T) {
+		rig := newHandoffTestRig(t, handoffTestConfig)
+		text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"x","summary":"s","auto_approve":true}`)
+		if !isErr || !strings.Contains(text, "Cannot enable `auto_approve`") {
+			t.Fatalf("escalate = %q (err %v)", text, isErr)
+		}
+	})
+
+	t.Run("downgrade uses safeCommand and disables autoApprove", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Careful done.")
+		var gotCommand string
+		var gotAutoApprove bool
+		parent, lines, sockPath := newMcpUiTestBridge(t)
+		parent.handoffLauncher = func(ctx context.Context, _ *acpBridge, agent handoffAgent, cwd string, autoApprove bool) (*acpBridge, error) {
+			gotCommand = agent.Command
+			gotAutoApprove = autoApprove
+			child.bridge.hostAutoApprove = autoApprove
+			return child.bridge, nil
+		}
+		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+		writeMcpUiClientInput(t, conn, handoffSessionRequest(1, handoffMarker(handoffTestScope)))
+		_ = waitProviderLine(t, lines, 2*time.Second)
+		parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"parent-1"}}`), "", nil)
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","method":"monkeyssh/handoff/configure","params":{"enabled":true,"autoApprove":true,"initialize":{"protocolVersion":1},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex --yolo --acp","safeCommand":"codex --acp"}]}}`)
+		sendMcp, readMcp := handoffTestServer(t, sockPath, handoffTestScope)
+
+		sendMcp(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"Review","summary":"Review","auto_approve":false,"wait_seconds":10}}}`)
+		text, isErr := handoffToolText(t, readMcp())
+		if isErr || !strings.Contains(text, "Careful done.") {
+			t.Fatalf("downgraded task = %q (err %v)", text, isErr)
+		}
+		if gotAutoApprove {
+			t.Fatal("expected autoApprove=false when task passed auto_approve:false")
+		}
+		if gotCommand != "codex --acp" {
+			t.Fatalf("command = %q, want safeCommand %q", gotCommand, "codex --acp")
+		}
+	})
+}
+
+func TestHandoffDelegateTaskGenericConfigOptionsAndValidation(t *testing.T) {
+	child1 := newHandoffTestAgent(t, "Fast on.")
+	child1.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"fast","name":"Fast Mode","type":"boolean","currentValue":false},` +
+		`{"id":"sandbox","name":"Sandbox","type":"select","currentValue":"read-only","options":[{"value":"read-only","name":"Read Only"},{"value":"workspace-write","name":"Workspace Write"}]}` +
+		`]}`
+	child1.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+		var p struct {
+			ConfigID string          `json:"configId"`
+			Type     string          `json:"type"`
+			Value    json.RawMessage `json:"value"`
+		}
+		_ = json.Unmarshal(params, &p)
+		if p.ConfigID == "fast" {
+			return `{"configOptions":[{"id":"fast","name":"Fast Mode","type":"boolean","currentValue":true},{"id":"sandbox","name":"Sandbox","type":"select","currentValue":"read-only","options":[{"value":"read-only","name":"Read Only"},{"value":"workspace-write","name":"Workspace Write"}]}]}`, ""
+		}
+		return `{"configOptions":[{"id":"fast","name":"Fast Mode","type":"boolean","currentValue":true},{"id":"sandbox","name":"Sandbox","type":"select","currentValue":"workspace-write","options":[{"value":"read-only","name":"Read Only"},{"value":"workspace-write","name":"Workspace Write"}]}]}`, ""
+	}
+	child2 := newHandoffTestAgent(t, "Should not run.")
+	child2.newSessionResult = child1.newSessionResult
+	child2.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+		// Silently keeps fast=false.
+		return `{"configOptions":[{"id":"fast","type":"boolean","currentValue":false}]}`, ""
+	}
+	child3 := newHandoffTestAgent(t, "Should not run.")
+	child3.newSessionResult = child1.newSessionResult
+	rig := newHandoffTestRig(t, handoffTestConfig, child1, child2, child3)
+
+	// Invalid value types (number, null) rejected at argument validation.
+	for _, args := range []string{
+		`{"agent":"codex","task":"x","summary":"s","config_options":{"fast":42}}`,
+		`{"agent":"codex","task":"x","summary":"s","config_options":{"fast":null}}`,
+	} {
+		if text, isErr := rig.call("delegate_task", args); !isErr || !strings.Contains(text, "non-empty strings or booleans") {
+			t.Fatalf("invalid config_option %s = %q (err %v)", args, text, isErr)
+		}
+	}
+
+	// Valid boolean + select config_options.
+	text, isErr := rig.call("delegate_task",
+		`{"agent":"codex","task":"x","summary":"s","config_options":{"Fast Mode":true,"sandbox":"Workspace Write"},"wait_seconds":10}`)
+	if isErr || !strings.Contains(text, "Fast on.") {
+		t.Fatalf("valid config_options = %q (err %v)", text, isErr)
+	}
+	call1 := <-child1.modelCalls
+	call2 := <-child1.modelCalls
+	if !strings.Contains(call1, `"configId":"fast"`) || !strings.Contains(call1, `"type":"boolean"`) || !strings.Contains(call1, `"value":true`) {
+		t.Fatalf("call1 = %s", call1)
+	}
+	if !strings.Contains(call2, `"configId":"sandbox"`) || !strings.Contains(call2, `"value":"workspace-write"`) {
+		t.Fatalf("call2 = %s", call2)
+	}
+
+	// Silently ignored boolean switch is caught.
+	text, isErr = rig.call("delegate_task",
+		`{"agent":"codex","task":"x","summary":"s","config_options":{"fast":true},"wait_seconds":10}`)
+	if !isErr || !strings.Contains(text, `Codex did not set config option "fast" to true (kept false).`) {
+		t.Fatalf("ignored bool = %q (err %v)", text, isErr)
+	}
+
+	// Unknown option lists available config options.
+	text, isErr = rig.call("delegate_task",
+		`{"agent":"codex","task":"x","summary":"s","config_options":{"unknown_opt":"foo"},"wait_seconds":10}`)
+	if !isErr || !strings.Contains(text, `Codex does not have config option "unknown_opt". Available config options:`) || !strings.Contains(text, "fast") {
+		t.Fatalf("unknown config_option = %q (err %v)", text, isErr)
+	}
+}
+
+func TestHandoffTaskSendSwitchesOptionsAndKeepsSessionOnError(t *testing.T) {
+	child := newHandoffTestAgent(t, "Turn done.")
+	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]},` +
+		`{"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"},{"value":"code","name":"Code"}]}` +
+		`]}`
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+	text, isErr := rig.call("delegate_task",
+		`{"agent":"codex","task":"Draft a plan","summary":"Plan","wait_seconds":10}`)
+	if isErr || !strings.Contains(text, "Turn done.") {
+		t.Fatalf("turn 1 = %q (err %v)", text, isErr)
+	}
+
+	// Invalid mode on task_send fails turn 2 without prompting and keeps the session open.
+	text, isErr = rig.call("task_send",
+		`{"task_id":"t1","message":"Now implement","mode":"nonexistent","wait_seconds":10}`)
+	if !isErr || !strings.Contains(text, `Codex does not have mode "nonexistent".`) {
+		t.Fatalf("invalid task_send = %q (err %v)", text, isErr)
+	}
+
+	// Retry task_send with valid mode + model succeeds on the same open session.
+	text, isErr = rig.call("task_send",
+		`{"task_id":"t1","message":"Now implement","model":"gpt-5.4-mini","mode":"Code","wait_seconds":10}`)
+	if isErr || !strings.Contains(text, "Turn done.") {
+		t.Fatalf("valid task_send = %q (err %v)", text, isErr)
+	}
+	call1 := <-child.modelCalls
+	call2 := <-child.modelCalls
+	if !strings.Contains(call1, `"configId":"model"`) || !strings.Contains(call1, `"value":"gpt-5.4-mini"`) {
+		t.Fatalf("task_send call1 = %s", call1)
+	}
+	if !strings.Contains(call2, `"configId":"mode"`) || !strings.Contains(call2, `"value":"code"`) {
+		t.Fatalf("task_send call2 = %s", call2)
+	}
+}
+
+func TestHandoffListAgentsCachedModelsAndLiveProbe(t *testing.T) {
+	t.Run("cached models from any-agent store", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := newAnyStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.updateModels(func(cache *anyModelCache) {
+			cache.Agents["codex"] = anyAgentModels{
+				Models: []anyModel{{ID: "gpt-5.4", Name: "GPT-5.4"}, {ID: "gpt-5.4-mini", Name: "GPT-5.4 Mini"}},
+				At:     time.Now().UTC(),
+			}
+			cache.Agents["stale"] = anyAgentModels{
+				Models: []anyModel{{ID: "old-model", Name: "Old"}},
+				At:     time.Now().UTC().Add(-(anyAgentModelsLife + time.Hour)),
+			}
+		})
+		if got := loadAnyAgentCachedModelsFromDir(dir, "stale", time.Now()); len(got) != 0 {
+			t.Fatalf("expected expired cache entry to be ignored, got %#v", got)
+		}
+
+		rig := newHandoffTestRig(t, handoffTestConfig)
+		rig.parent.handoffCachedModels = func(agentID string) []handoffModelOption {
+			return loadAnyAgentCachedModelsFromDir(dir, agentID, time.Now())
+		}
+		listed, isErr := rig.call("list_agents", `{}`)
+		if isErr || !strings.Contains(listed, "- codex: Codex (models: gpt-5.4, gpt-5.4-mini (GPT-5.4 Mini))") {
+			t.Fatalf("list_agents with cache = %q (err %v)", listed, isErr)
+		}
+		detail, isErr := rig.call("list_agents", `{"agent":"codex"}`)
+		if isErr || !strings.Contains(detail, "models (cached): gpt-5.4, gpt-5.4-mini (GPT-5.4 Mini)") {
+			t.Fatalf("list_agents single cached = %q (err %v)", detail, isErr)
+		}
+	})
+
+	t.Run("probe discovers live options with safeCommand and autoApprove=false", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should never be prompted.")
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]},` +
+			`{"id":"reasoning","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"}]},` +
+			`{"id":"mode","category":"mode","type":"select","currentValue":"code","options":[{"value":"code","name":"Code"},{"value":"plan","name":"Plan"}]},` +
+			`{"id":"fast","type":"boolean","currentValue":false}` +
+			`]}`
+		launches := 0
+		var probeCmd string
+		var probeAutoApprove bool
+		parent, lines, sockPath := newMcpUiTestBridge(t)
+		parent.handoffLauncher = func(ctx context.Context, _ *acpBridge, agent handoffAgent, cwd string, autoApprove bool) (*acpBridge, error) {
+			launches++
+			probeCmd = agent.Command
+			probeAutoApprove = autoApprove
+			return child.bridge, nil
+		}
+		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+		writeMcpUiClientInput(t, conn, handoffSessionRequest(1, handoffMarker(handoffTestScope)))
+		_ = waitProviderLine(t, lines, 2*time.Second)
+		parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"parent-1"}}`), "", nil)
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","method":"monkeyssh/handoff/configure","params":{"enabled":true,"autoApprove":true,"initialize":{"protocolVersion":1},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex --yolo --acp","safeCommand":"codex --acp"}]}}`)
+		sendMcp, readMcp := handoffTestServer(t, sockPath, handoffTestScope)
+
+		sendMcp(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_agents","arguments":{"agent":"codex","probe":true}}}`)
+		detail, isErr := handoffToolText(t, readMcp())
+		if isErr {
+			t.Fatalf("probe error = %q", detail)
+		}
+		for _, want := range []string{
+			"models: gpt-5.4 [default], gpt-5.4-mini (GPT-5.4 Mini)",
+			"thought_level: low, medium [default]",
+			"mode: code [default], plan",
+			"config_options: fast (boolean, default: false)",
+		} {
+			if !strings.Contains(detail, want) {
+				t.Fatalf("probe detail missing %q:\n%s", want, detail)
+			}
+		}
+		if probeAutoApprove || probeCmd != "codex --acp" {
+			t.Fatalf("probe launched with autoApprove=%v cmd=%q, want false and safeCommand", probeAutoApprove, probeCmd)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("probe must not prompt child: %q", prompt)
+		default:
+		}
+		// Second probe reuses cached in-memory options without launching again.
+		sendMcp(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_agents","arguments":{"agent":"codex","probe":true}}}`)
+		_, isErr = handoffToolText(t, readMcp())
+		if isErr || launches != 1 {
+			t.Fatalf("expected cached probe reuse (launches=%d, err=%v)", launches, isErr)
+		}
+	})
+}
+
+func TestHandoffIgnoresCrossSessionModelUpdate(t *testing.T) {
+	child := newHandoffTestAgent(t, "Opus answer.")
+	child.newSessionResult = `{"sessionId":"child-1","models":{"currentModelId":"claude-sonnet-4-6","availableModels":[` +
+		`{"modelId":"claude-sonnet-4-6","name":"Claude Sonnet 4.6"},` +
+		`{"modelId":"claude-opus-4-6","name":"Claude Opus 4.6"}` +
+		`]}}`
+	child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+		// Unrelated subagent session reports the old model; must be ignored.
+		child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"subagent-99","update":{"sessionUpdate":"current_model_update","currentModelId":"claude-sonnet-4-6"}}}`)
+		return `{}`, ""
+	}
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+	text, isErr := rig.call("delegate_task",
+		`{"agent":"codex","task":"Review","summary":"Review","model":"claude-opus-4-6","wait_seconds":10}`)
+	if isErr || !strings.Contains(text, "Opus answer.") {
+		t.Fatalf("cross-session update should not fail switch: %q (err %v)", text, isErr)
+	}
+}
+
+func TestHandoffTurnTimeoutSeconds(t *testing.T) {
+	savedUnit := handoffTimeoutUnit
+	savedGrace := handoffTimeoutGrace
+	handoffTimeoutUnit = 30 * time.Millisecond
+	handoffTimeoutGrace = 40 * time.Millisecond
+	t.Cleanup(func() {
+		handoffTimeoutUnit = savedUnit
+		handoffTimeoutGrace = savedGrace
+	})
+
+	t.Run("validation rejects out-of-range or non-integer values", func(t *testing.T) {
+		rig := newHandoffTestRig(t, handoffTestConfig)
+		for _, val := range []string{"0", "-5", "3601", "1.5"} {
+			text, isErr := rig.call("delegate_task",
+				fmt.Sprintf(`{"agent":"codex","task":"x","summary":"s","timeout_seconds":%s}`, val))
+			if !isErr || !strings.Contains(text, "`timeout_seconds` must be an integer between 1 and 3600.") {
+				t.Fatalf("timeout_seconds=%s => %q (err %v)", val, text, isErr)
+			}
+		}
+	})
+
+	t.Run("cancels slow prompt gracefully and reports timeout with partial output", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		done := make(chan struct {
+			text  string
+			isErr bool
+		}, 1)
+		go func() {
+			text, isErr := rig.call("delegate_task",
+				`{"agent":"codex","task":"Slow work","summary":"Slow","timeout_seconds":2,"wait_seconds":10}`)
+			done <- struct {
+				text  string
+				isErr bool
+			}{text, isErr}
+		}()
+
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{raw: `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial thoughts"}}}}`}
+
+		select {
+		case session := <-child.cancels:
+			if session != "child-1" {
+				t.Fatalf("cancelled session = %q, want child-1", session)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected session/cancel on timeout")
+		}
+
+		res := <-done
+		if !res.isErr || !strings.Contains(res.text, "It timed out after 2s.") || !strings.Contains(res.text, "Partial thoughts") {
+			t.Fatalf("timeout result = %q (err %v)", res.text, res.isErr)
+		}
+		// Child honored cancel cleanly, so it stays alive for a follow-up turn.
+		if !child.bridge.hostRunning() {
+			t.Fatal("expected responsive child to remain alive after graceful cancel")
+		}
+	})
+
+	t.Run("stops wedged child when session/cancel is ignored", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		child.ignoreCancel = true
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Wedged work","summary":"Wedged","timeout_seconds":1,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("wedged timeout = %q (err %v)", text, isErr)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected wedged child bridge to be stopped after grace timeout")
+		}
+	})
+
+	t.Run("timeout interrupts blocked model switch during setup", func(t *testing.T) {
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]}]}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			<-unblock
+			return `{}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Work","summary":"Work","model":"gpt-5.4-mini","timeout_seconds":1,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("setup timeout = %q (err %v)", text, isErr)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt should not have been sent: %q", prompt)
+		default:
+		}
+	})
+
+	t.Run("timeout works on task_send follow-up turn", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			_, _ = rig.call("delegate_task", `{"agent":"codex","task":"Turn 1","summary":"Turn 1","wait_seconds":10}`)
+		}()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "First ok."}
+		<-done1
+
+		text, isErr := rig.call("task_send",
+			`{"task_id":"t1","message":"Slow turn 2","timeout_seconds":1,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("task_send timeout = %q (err %v)", text, isErr)
+		}
+	})
+
+	t.Run("launch time counts toward timeout_seconds", func(t *testing.T) {
+		parent, lines, sockPath := newMcpUiTestBridge(t)
+		parent.handoffLauncher = func(ctx context.Context, _ *acpBridge, agent handoffAgent, cwd string, autoApprove bool) (*acpBridge, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+		writeMcpUiClientInput(t, conn, handoffSessionRequest(1, handoffMarker(handoffTestScope)))
+		_ = waitProviderLine(t, lines, 2*time.Second)
+		parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"parent-1"}}`), "", nil)
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","method":"monkeyssh/handoff/configure","params":`+handoffTestConfig+`}`)
+		sendMcp, readMcp := handoffTestServer(t, sockPath, handoffTestScope)
+
+		start := time.Now()
+		sendMcp(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"Slow launch","summary":"Launch","timeout_seconds":1,"wait_seconds":10}}}`)
+		text, isErr := handoffToolText(t, readMcp())
+		elapsed := time.Since(start)
+		if !isErr || !strings.Contains(text, "timed out after 1s while starting") {
+			t.Fatalf("launch timeout = %q (err %v)", text, isErr)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("launch timeout took %v, expected close to 30ms", elapsed)
+		}
+	})
+
+	t.Run("hard-stop watchdog stays active after manual cancel if child ignores session/cancel", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		child.ignoreCancel = true
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		if text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Stubborn work","summary":"Stubborn","timeout_seconds":2}`); isErr {
+			t.Fatalf("delegate_task = %q", text)
+		}
+		_ = handoffTestPrompt(t, child)
+		if text, isErr := rig.call("task_cancel", `{"task_id":"t1"}`); isErr {
+			t.Fatalf("task_cancel = %q", text)
+		}
+		// Child ignores session/cancel, so the watchdog must stop it and settle as stopped (not timed out).
+		statusText, statusErr := rig.call("task_status", `{"task_id":"t1","wait_seconds":5}`)
+		if statusErr || !strings.Contains(statusText, "was stopped") {
+			t.Fatalf("task_status = %q (err %v), want stopped", statusText, statusErr)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected wedged child to be stopped by timeout watchdog after manual cancel")
+		}
+	})
+
+	t.Run("task_send option-switch timeout closes child to prevent overlapping retries", func(t *testing.T) {
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+
+		child := newHandoffTestAgent(t, "Turn 1 ok.")
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]}]}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			<-unblock
+			return `{}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		if text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Turn 1","summary":"Turn 1","wait_seconds":10}`); isErr || !strings.Contains(text, "Turn 1 ok.") {
+			t.Fatalf("turn 1 = %q (err %v)", text, isErr)
+		}
+
+		text, isErr := rig.call("task_send",
+			`{"task_id":"t1","message":"Turn 2","model":"gpt-5.4-mini","timeout_seconds":1,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("task_send option-switch timeout = %q (err %v)", text, isErr)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected child bridge to be closed after indeterminate option-switch timeout")
+		}
+		retryText, retryErr := rig.call("task_send", `{"task_id":"t1","message":"Retry"}`)
+		if !retryErr || !strings.Contains(retryText, "has ended and takes no more messages") {
+			t.Fatalf("retry after timed-out switch = %q (err %v)", retryText, retryErr)
+		}
+	})
+
+	t.Run("task_send cancelled option-switch closes child to prevent overlapping retries", func(t *testing.T) {
+		startedSwitch := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+
+		child := newHandoffTestAgent(t, "Turn 1 ok.")
+		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+			`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[{"value":"gpt-5.4","name":"GPT-5.4"},{"value":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]}]}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			select {
+			case startedSwitch <- struct{}{}:
+			default:
+			}
+			<-unblock
+			return `{}`, ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		if text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Turn 1","summary":"Turn 1","wait_seconds":10}`); isErr || !strings.Contains(text, "Turn 1 ok.") {
+			t.Fatalf("turn 1 = %q (err %v)", text, isErr)
+		}
+
+		if text, isErr := rig.call("task_send",
+			`{"task_id":"t1","message":"Turn 2","model":"gpt-5.4-mini"}`); isErr {
+			t.Fatalf("task_send = %q", text)
+		}
+		select {
+		case <-startedSwitch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for option switch to start")
+		}
+		if text, isErr := rig.call("task_cancel", `{"task_id":"t1"}`); isErr {
+			t.Fatalf("task_cancel = %q", text)
+		}
+		statusText, statusErr := rig.call("task_status", `{"task_id":"t1","wait_seconds":5}`)
+		if statusErr || !strings.Contains(statusText, "was stopped") {
+			t.Fatalf("task_status = %q (err %v)", statusText, statusErr)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected child bridge to be closed after cancelled option switch")
+		}
+		retryText, retryErr := rig.call("task_send", `{"task_id":"t1","message":"Retry"}`)
+		if !retryErr || !strings.Contains(retryText, "has ended and takes no more messages") {
+			t.Fatalf("retry after cancelled switch = %q (err %v)", retryText, retryErr)
+		}
+	})
+
+	t.Run("timeout_seconds is not stretched by an active parent history load", func(t *testing.T) {
+		origLoadWait := acpHostLoadWait
+		acpHostLoadWait = 5 * time.Second
+		t.Cleanup(func() { acpHostLoadWait = origLoadWait })
+
+		child := newHandoffTestAgent(t, "Should not run.")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		// Simulate an active history load on the parent bridge.
+		rig.parent.mu.Lock()
+		if rig.parent.loadingSessions == nil {
+			rig.parent.loadingSessions = map[string]string{}
+		}
+		rig.parent.loadingSessions["load-req-1"] = "parent-1"
+		rig.parent.mu.Unlock()
+		t.Cleanup(func() {
+			rig.parent.mu.Lock()
+			delete(rig.parent.loadingSessions, "load-req-1")
+			rig.parent.mu.Unlock()
+		})
+
+		start := time.Now()
+		text, isErr := rig.call("delegate_task",
+			`{"agent":"codex","task":"Blocked by load","summary":"Load","timeout_seconds":1,"wait_seconds":10}`)
+		elapsed := time.Since(start)
+		if !isErr || !strings.Contains(text, "It timed out after 1s.") {
+			t.Fatalf("timeout during parent history load = %q (err %v)", text, isErr)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("timeout took %v during parent history load, expected close to 30ms", elapsed)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("expected child bridge to be stopped after timeout during history load")
+		}
+	})
+}
+
+func TestHandoffConfigOptionModelSwitchChecksCurrentModelUpdate(t *testing.T) {
+	child := newHandoffTestAgent(t, "Should not run.")
+	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[` +
+		`{"value":"gpt-5.4","name":"GPT-5.4"},` +
+		`{"value":"gpt-5.4-pro","name":"GPT-5.4 Pro"}` +
+		`]}]}`
+	child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+		child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"current_model_update","currentModelId":"gpt-5.4"}}}`)
+		return `{}`, ""
+	}
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+	text, isErr := rig.call("delegate_task",
+		`{"agent":"codex","task":"Review","summary":"Review","model":"gpt-5.4-pro","wait_seconds":10}`)
+	if !isErr || !strings.Contains(text, `Codex did not switch to model "gpt-5.4-pro" (kept "gpt-5.4").`) {
+		t.Fatalf("configOption + current_model_update = %q (err %v)", text, isErr)
+	}
+	select {
+	case prompt := <-child.prompts:
+		t.Fatalf("prompt should not have been sent: %q", prompt)
+	default:
+	}
+}
+
+func TestHandoffDowngradedChildPermissionRequiresApprovalUnderYoloParent(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	parent, lines, sockPath := newMcpUiTestBridge(t)
+	parent.handoffLauncher = func(ctx context.Context, _ *acpBridge, agent handoffAgent, cwd string, autoApprove bool) (*acpBridge, error) {
+		child.bridge.hostAutoApprove = autoApprove
+		return child.bridge, nil
+	}
+	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	writeMcpUiClientInput(t, conn, handoffSessionRequest(1, handoffMarker(handoffTestScope)))
+	_ = waitProviderLine(t, lines, 2*time.Second)
+	parent.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"parent-1"}}`), "", nil)
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","method":"monkeyssh/handoff/configure","params":{"enabled":true,"autoApprove":true,"sessionId":"parent-1","initialize":{"protocolVersion":1},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex --yolo --acp","safeCommand":"codex --acp"}]}}`)
+	sendMcp, readMcp := handoffTestServer(t, sockPath, handoffTestScope)
+
+	sendMcp(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"Run command","summary":"Run","auto_approve":false}}}`)
+	text, isErr := handoffToolText(t, readMcp())
+	if isErr {
+		t.Fatalf("delegate_task = %q", text)
+	}
+	_ = handoffTestPrompt(t, child)
+	shown := handoffShownSession(parent.id, "t1")
+
+	// Parent bridge must keep autoApprove=true for parent-1, but false for the downgraded child.
+	parent.mu.Lock()
+	parentAllows := parent.hostAutoApproveForSessionLocked("parent-1")
+	childAllows := parent.hostAutoApproveForSessionLocked(shown)
+	parent.mu.Unlock()
+	if !parentAllows || childAllows {
+		t.Fatalf("parentAllows=%v childAllows=%v, want true/false", parentAllows, childAllows)
+	}
+
+	// Re-applying parent YOLO configure must preserve the child's Ask override.
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":9,"method":"monkeyssh/handoff/configure","params":{"enabled":true,"autoApprove":true,"sessionId":"parent-1","initialize":{"protocolVersion":1},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex --yolo --acp","safeCommand":"codex --acp"}]}}`)
+	parent.mu.Lock()
+	childAllowsAfter := parent.hostAutoApproveForSessionLocked(shown)
+	parent.mu.Unlock()
+	if childAllowsAfter {
+		t.Fatal("parent YOLO configure must not override downgraded child's Ask policy")
+	}
+
+	// Child asks for permission; parent must relay it with _meta.monkeyssh.permissionPolicy="ask"
+	// rather than auto-approving.
+	child.publish(`{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"child-1","toolCall":{"toolCallId":"tc-1","title":"Run rm"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
+	deadline := time.Now().Add(2 * time.Second)
+	sawPermWithAskMeta := false
+	for time.Now().Before(deadline) && !sawPermWithAskMeta {
+		_ = conn.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"method":"session/request_permission"`) &&
+			strings.Contains(data, shown) &&
+			strings.Contains(data, `"permissionPolicy":"ask"`) {
+			sawPermWithAskMeta = true
+		}
+	}
+	if !sawPermWithAskMeta {
+		t.Fatal("expected relayed permission request with _meta.monkeyssh.permissionPolicy=ask")
+	}
+	select {
+	case ans := <-child.answers:
+		t.Fatalf("downgraded child permission request was unexpectedly auto-approved: %s", ans)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// A nested subagent spawned by the downgraded child must also inherit the
+	// intermediate Ask override rather than the root YOLO policy.
+	child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"subagent_update","sessionId":"nested-1","title":"Nested helper","state":{"state":"running"}}}}`)
+	deadline = time.Now().Add(2 * time.Second)
+	sawNestedAnnounce := false
+	for time.Now().Before(deadline) && !sawNestedAnnounce {
+		_ = conn.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read nested announce frame: %v", err)
+		}
+		if strings.Contains(string(frame.Data), `"sessionId":"nested-1"`) {
+			sawNestedAnnounce = true
+		}
+	}
+	if !sawNestedAnnounce {
+		t.Fatal("expected nested subagent announcement to be relayed")
+	}
+	parent.mu.Lock()
+	nestedAllows := parent.hostAutoApproveForSessionLocked("nested-1")
+	parent.mu.Unlock()
+	if nestedAllows {
+		t.Fatal("nested subagent under downgraded child must inherit Ask policy, not root YOLO")
+	}
+	child.publish(`{"jsonrpc":"2.0","id":"perm-nested","method":"session/request_permission","params":{"sessionId":"nested-1","toolCall":{"toolCallId":"tc-2","title":"Nested rm"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
+	deadline = time.Now().Add(2 * time.Second)
+	sawNestedPerm := false
+	for time.Now().Before(deadline) && !sawNestedPerm {
+		_ = conn.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read nested perm frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"method":"session/request_permission"`) &&
+			strings.Contains(data, `"nested-1"`) &&
+			strings.Contains(data, `"permissionPolicy":"ask"`) {
+			sawNestedPerm = true
+		}
+	}
+	if !sawNestedPerm {
+		t.Fatal("expected nested subagent permission request to be relayed with ask override")
+	}
+	select {
+	case ans := <-child.answers:
+		t.Fatalf("nested subagent permission request was unexpectedly auto-approved: %s", ans)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Reattaching client must receive the primed subagent_update with _meta.monkeyssh.permissionPolicy="ask".
+	conn2, reader2, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+	defer conn2.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	sawPrimedAskMeta := false
+	for time.Now().Before(deadline) && !sawPrimedAskMeta {
+		_ = conn2.SetReadDeadline(deadline)
+		frame, err := readAcpWireFrame(reader2)
+		if err != nil {
+			t.Fatalf("read reattach frame: %v", err)
+		}
+		data := string(frame.Data)
+		if strings.Contains(data, `"sessionUpdate":"subagent_update"`) &&
+			strings.Contains(data, shown) &&
+			strings.Contains(data, `"permissionPolicy":"ask"`) {
+			sawPrimedAskMeta = true
+		}
+	}
+	if !sawPrimedAskMeta {
+		t.Fatal("expected reattaching client to receive primed subagent_update with permissionPolicy=ask")
 	}
 }

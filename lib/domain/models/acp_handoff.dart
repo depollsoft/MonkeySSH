@@ -37,6 +37,7 @@ final class AcpHandoffAgent {
     required this.providerId,
     required this.label,
     required String this.command,
+    this.safeCommand,
     this.aliases = const <String>[],
   }) : problem = null;
 
@@ -48,7 +49,8 @@ final class AcpHandoffAgent {
     required this.label,
     required String this.problem,
     this.aliases = const <String>[],
-  }) : command = null;
+  }) : command = null,
+       safeCommand = null;
 
   /// Short id an agent names it by, for example `codex`.
   final String id;
@@ -65,6 +67,10 @@ final class AcpHandoffAgent {
   /// The remote shell command that starts its ACP process.
   final String? command;
 
+  /// Optional non-YOLO command used when a delegated task or live probe opts
+  /// out of auto-approval while the parent chat runs in YOLO mode.
+  final String? safeCommand;
+
   /// Why it cannot be started, or `null` when it can.
   final String? problem;
 
@@ -75,6 +81,7 @@ final class AcpHandoffAgent {
     if (aliases.isNotEmpty) 'aliases': aliases,
     'providerId': providerId,
     'command': ?command,
+    'safeCommand': ?safeCommand,
     'problem': ?problem,
   };
 }
