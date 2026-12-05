@@ -459,6 +459,7 @@ Map<String, AcpSubagentToolActivity> _subagentToolActivity(
                   status: running
                       ? AcpToolStatus.running
                       : AcpToolStatus.pending,
+                  startedAt: live.startedAt,
                 ),
       additionalCount: previous == null ? 0 : previous.additionalCount + 1,
       running: running || (previous?.running ?? false),

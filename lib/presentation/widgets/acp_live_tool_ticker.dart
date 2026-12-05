@@ -175,7 +175,12 @@ class _AcpDebouncedLiveToolTickerState
       _hideTimer = null;
       _rememberActive();
       if (_shown) return;
-      if (_appearTimer != null && oldWidget.appearDelay == widget.appearDelay) {
+      final activeChanged =
+          oldWidget.active?.id != active.id ||
+          oldWidget.active?.startedAt != active.startedAt;
+      if (_appearTimer != null &&
+          !activeChanged &&
+          oldWidget.appearDelay == widget.appearDelay) {
         return;
       }
       final remaining = _remainingAppearDelay(active, isInitialMount: false);

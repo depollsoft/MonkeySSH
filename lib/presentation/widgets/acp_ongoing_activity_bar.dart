@@ -194,7 +194,9 @@ class _AcpDebouncedOngoingActivityState
         _shown = true;
         return;
       }
-      if (_appearTimer != null && oldWidget.appearDelay == widget.appearDelay) {
+      if (_appearTimer != null &&
+          oldWidget.earliestToolStartedAt == widget.earliestToolStartedAt &&
+          oldWidget.appearDelay == widget.appearDelay) {
         return;
       }
       final remaining = _remainingAppearDelay(isInitialMount: false);

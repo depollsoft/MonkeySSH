@@ -341,10 +341,18 @@ void main() {
       await tester.pump(const Duration(milliseconds: 160));
       expect(find.byType(AcpToolCallView), findsNWidgets(2));
 
+      // Expanding a child row and then collapsing the group keeps the child's
+      // expanded output mounted mid-collapse instead of resetting child state.
+      await tester.tap(find.byKey(const ValueKey('group-tool-m1')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(find.textContaining('alpha'), findsOneWidget);
+
       await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 75));
       expect(find.byType(AcpToolCallView), findsNWidgets(2));
+      expect(find.textContaining('alpha'), findsOneWidget);
       await tester.pump(const Duration(milliseconds: 120));
       expect(find.byType(AcpToolCallView), findsNothing);
     });
@@ -456,26 +464,124 @@ void main() {
     );
 
     testWidgets(
-      'freshly mounted group with newly started active call dwells before '
-      'showing ticker',
+      'freshly mounted ticker with newly started active call dwells before '
+      'showing and expands immediately when already past dwell',
       (tester) async {
-        final startedAt = DateTime.now();
-        final entries = [
-          _entry('f1', title: 'Edit a', kind: AcpToolKind.edit),
-          _entry(
-            'f2',
-            title: 'Edit b',
-            kind: AcpToolKind.edit,
-            status: AcpToolStatus.pending,
-            startedAt: startedAt,
+        var clock = DateTime(2026, 12, 4, 19);
+        final freshCall = AcpToolCall(
+          id: 'f2',
+          title: 'Edit b',
+          kind: AcpToolKind.edit,
+          startedAt: clock,
+        );
+        await tester.pumpWidget(
+          _wrap(
+            AcpDebouncedLiveToolTicker(
+              active: freshCall,
+              additionalActiveCount: 0,
+              isRunning: false,
+              now: () => clock,
+            ),
           ),
-        ];
-        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: entries)));
+        );
+        clock = clock.add(const Duration(milliseconds: 100));
         await tester.pump(const Duration(milliseconds: 100));
         expect(find.byType(AcpLiveToolTicker), findsNothing);
 
+        clock = clock.add(kAcpLiveToolTickerAppearDelay);
         await tester.pump(kAcpLiveToolTickerAppearDelay);
         expect(find.byType(AcpLiveToolTicker), findsOneWidget);
+
+        // Mounting an already-running call older than the dwell shows right
+        // away without waiting another 400ms.
+        final oldCall = AcpToolCall(
+          id: 'f3',
+          title: 'Run tests',
+          kind: AcpToolKind.execute,
+          status: AcpToolStatus.running,
+          startedAt: clock.subtract(const Duration(seconds: 2)),
+        );
+        await tester.pumpWidget(
+          _wrap(
+            AcpDebouncedLiveToolTicker(
+              key: const ValueKey('already-running-ticker'),
+              active: oldCall,
+              additionalActiveCount: 0,
+              isRunning: true,
+              now: () => clock,
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(AcpLiveToolTicker), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'recomputes ticker dwell when active tool changes before dwell expires',
+      (tester) async {
+        final base = [
+          _entry('r1', title: 'Edit a', kind: AcpToolKind.edit),
+          _entry('r2', title: 'Edit b', kind: AcpToolKind.edit),
+        ];
+        await tester.pumpWidget(_wrap(AcpToolCallGroupView(entries: base)));
+        await tester.pump();
+
+        // Tool r3 starts and runs for 300ms (still below the 400ms dwell).
+        await tester.pumpWidget(
+          _wrap(
+            AcpToolCallGroupView(
+              entries: [
+                ...base,
+                _entry(
+                  'r3',
+                  title: 'Edit c',
+                  kind: AcpToolKind.edit,
+                  status: AcpToolStatus.running,
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+
+        // Tool r3 finishes and r4 starts in the same rebuild: the dwell
+        // resets for r4, so after 110ms (410ms total) r4 still has not flashed
+        // the ticker.
+        await tester.pumpWidget(
+          _wrap(
+            AcpToolCallGroupView(
+              entries: [
+                ...base,
+                _entry('r3', title: 'Edit c', kind: AcpToolKind.edit),
+                _entry(
+                  'r4',
+                  title: 'Edit d',
+                  kind: AcpToolKind.edit,
+                  status: AcpToolStatus.running,
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 110));
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
+
+        // Completing r4 after 110ms never surfaces the ticker.
+        await tester.pumpWidget(
+          _wrap(
+            AcpToolCallGroupView(
+              entries: [
+                ...base,
+                _entry('r3', title: 'Edit c', kind: AcpToolKind.edit),
+                _entry('r4', title: 'Edit d', kind: AcpToolKind.edit),
+              ],
+            ),
+          ),
+        );
+        await tester.pump(kAcpLiveToolTickerAppearDelay);
+        expect(find.byType(AcpLiveToolTicker), findsNothing);
       },
     );
 

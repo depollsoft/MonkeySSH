@@ -686,9 +686,13 @@ class _AcpToolExpandTransitionState extends State<AcpToolExpandTransition>
     if (!widget.expanded && _controller.isDismissed) {
       return const SizedBox(width: double.infinity);
     }
-    final content = widget.expanded
-        ? _buildContent(context)
-        : IgnorePointer(child: ExcludeSemantics(child: _buildContent(context)));
+    final content = IgnorePointer(
+      ignoring: !widget.expanded,
+      child: ExcludeSemantics(
+        excluding: !widget.expanded,
+        child: _buildContent(context),
+      ),
+    );
     return ClipRect(
       child: SizeTransition(
         sizeFactor: _animation,
