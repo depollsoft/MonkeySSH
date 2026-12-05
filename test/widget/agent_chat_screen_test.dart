@@ -4772,6 +4772,80 @@ void main() {
       },
     );
 
+    testWidgets(
+      'space beside the suggestion chips passes scrolls to the transcript',
+      (tester) async {
+        const size = Size(1200, 800);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(size);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 40; i++)
+                    AcpMessageEntry(
+                      order: i,
+                      role: i.isEven
+                          ? AcpMessageRole.user
+                          : AcpMessageRole.agent,
+                      messageId: 'chips-$i',
+                      content: [AcpTextContent('Transcript entry $i ' * 3)],
+                    ),
+                ],
+              ),
+            ).copyWith(
+              promptSuggestions: const [
+                AcpPromptSuggestion(prompt: [AcpTextContent('Open a PR')]),
+              ],
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, size: size, embedded: true, preferredFontSize: 8),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        final position = tester
+            .state<ScrollableState>(
+              find
+                  .descendant(
+                    of: find.byType(AcpMessageThread),
+                    matching: find.byType(Scrollable),
+                  )
+                  .first,
+            )
+            .position;
+        final chip = tester.getRect(find.byType(ActionChip));
+        final composer = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        // A wide layout: a gutter before the chip, and the rest of the row
+        // after it is empty.
+        expect(chip.left, greaterThan(40));
+        expect(composer.right - chip.right, greaterThan(40));
+
+        for (final dx in [chip.left / 2, (chip.right + composer.right) / 2]) {
+          final before = position.pixels;
+          expect(before, greaterThan(100));
+          await tester.dragFrom(
+            Offset(dx, chip.center.dy),
+            const Offset(0, 60),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            position.pixels,
+            lessThan(before - 20),
+            reason: 'a drag at x=$dx should scroll the transcript',
+          );
+        }
+      },
+    );
+
     test(
       'resolveFloatingChatBottomSafeInset hugs iOS home indicator and Android '
       'gesture bar while preserving 3-button navigation clearance',
