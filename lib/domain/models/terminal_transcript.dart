@@ -11,6 +11,7 @@ class TerminalTranscript {
   TerminalTranscript({int maxLines = 200})
     : terminal = Terminal(maxLines: maxLines)
         ..kittyGraphicsEnabled = false
+        ..setCursorVisibleMode(false)
         ..resize(columns, rows);
 
   /// Plays [output] in one go and returns its plain text.
@@ -31,9 +32,14 @@ class TerminalTranscript {
   bool _hasText = false;
 
   /// Feeds [chunk] to the terminal. Escape sequences may span chunks.
+  ///
+  /// The cursor stays hidden even if the output shows it: nobody types here,
+  /// and an idle block cursor reads as a missing glyph.
   void write(String chunk) {
     if (chunk.isEmpty) return;
-    terminal.write(chunk.replaceAll('\n', '\r\n'));
+    terminal
+      ..write(chunk.replaceAll('\n', '\r\n'))
+      ..setCursorVisibleMode(false);
   }
 
   /// Whether the output has shown any text yet. It stays true once it has, so

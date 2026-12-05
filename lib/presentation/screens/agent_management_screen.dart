@@ -1124,19 +1124,33 @@ class _ActionOutputTerminal extends StatelessWidget {
   final TerminalTranscript output;
   final String label;
 
+  static const _rows = 6;
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final terminalTheme = TerminalThemes.defaultThemeForBrightness(
       theme.brightness,
     );
-    const fontSize = 12.0;
     const padding = 6.0;
-    // Six rows at the terminal's 1.2 line height, scaled with the text.
-    final height =
-        6 * 1.2 * MediaQuery.textScalerOf(context).scale(fontSize) +
-        2 * padding +
-        1;
+    final xtermTheme = terminalTheme.toXtermTheme();
+    final textStyle = TerminalStyle.fromTextStyle(
+      resolveMonospaceTextStyle(
+        'JetBrains Mono',
+        platform: theme.platform,
+        fontSize: 12,
+      ),
+    );
+    // Exactly [_rows] whole rows: the view rounds its cell height up to a
+    // whole pixel, and any slack above the grid would show part of the row
+    // that scrolled off.
+    final painter = MonkeyTerminalPainter(
+      theme: xtermTheme,
+      textStyle: textStyle,
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+    final cellHeight = painter.cellSize.height;
+    painter.dispose();
     return Semantics(
       container: true,
       label: '$label output',
@@ -1146,18 +1160,12 @@ class _ActionOutputTerminal extends StatelessWidget {
         child: ColoredBox(
           color: terminalTheme.background,
           child: SizedBox(
-            height: height,
+            height: _rows * cellHeight + 2 * padding,
             child: IgnorePointer(
               child: MonkeyTerminalView(
                 output.terminal,
-                theme: terminalTheme.toXtermTheme(),
-                textStyle: TerminalStyle.fromTextStyle(
-                  resolveMonospaceTextStyle(
-                    'JetBrains Mono',
-                    platform: theme.platform,
-                    fontSize: fontSize,
-                  ),
-                ),
+                theme: xtermTheme,
+                textStyle: textStyle,
                 padding: const EdgeInsets.all(padding),
                 readOnly: true,
                 hardwareKeyboardOnly: true,

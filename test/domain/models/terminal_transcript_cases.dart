@@ -13,6 +13,13 @@ void registerDomainModelsTerminalTranscriptTests() {
       expect(transcript.text, '◇  Upgraded to 1.2.3');
     });
 
+    test('the cursor stays hidden when the output shows it', () {
+      final transcript = TerminalTranscript();
+      expect(transcript.terminal.cursorVisibleMode, isFalse);
+      transcript.write('\x1b[?25l◐  Upgrading\x1b[?25h');
+      expect(transcript.terminal.cursorVisibleMode, isFalse);
+    });
+
     test('bare newlines start a line and carriage returns overwrite it', () {
       expect(
         TerminalTranscript.render('\nfetching\nresolving\n 10%\r 55%\r100%\n'),

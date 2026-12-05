@@ -1212,6 +1212,16 @@ void main() {
       find.descendant(of: panel, matching: find.byType(MonkeyTerminalView)),
       findsOneWidget,
     );
+    // Six whole rows and no slack above them, where part of the row that
+    // scrolled off would show.
+    final view = tester.state<MonkeyTerminalViewState>(
+      find.descendant(of: panel, matching: find.byType(MonkeyTerminalView)),
+    );
+    expect(view.widget.terminal.viewHeight, 6);
+    expect(
+      tester.getSize(panel).height,
+      6 * view.renderTerminal.cellSize.height + 12,
+    );
     final node = tester.getSemantics(panel);
     expect(node.label, '${definition.label} output');
     expect(node.value, startsWith('line 1\n'));
