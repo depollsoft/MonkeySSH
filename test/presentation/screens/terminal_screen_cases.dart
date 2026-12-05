@@ -12895,9 +12895,17 @@ void registerTerminalScreenTests({required int partIndex}) {
       for (final boundWindow in [false, true]) {
         for (final nativeReplacement in [false, true]) {
           for (final navigationDuringRestore in [false, true]) {
-            for (final failSelectionLookup in [false, true]) {
-              for (final navigationDuringAttach in [false, true]) {
+            for (final lookupMode in [0, 1, 2]) {
+              final failSelectionLookup = lookupMode == 1;
+              final staleListDuringClose = lookupMode == 2;
+              for (final attachNavigationMode in [0, 1, 2]) {
+                final navigationDuringAttach = attachNavigationMode != 0;
+                final reselectOpeningDuringAttach = attachNavigationMode == 2;
                 if (navigationDuringRestore && failSelectionLookup) {
+                  continue;
+                }
+                if (staleListDuringClose &&
+                    (navigationDuringRestore || navigationDuringAttach)) {
                   continue;
                 }
                 if (navigationDuringAttach &&
@@ -12912,7 +12920,9 @@ void registerTerminalScreenTests({required int partIndex}) {
                   '${nativeReplacement ? 'native chat' : 'terminal'} '
                   'with bound window $boundWindow, navigation race '
                   '$navigationDuringRestore, attach race '
-                  '$navigationDuringAttach, lookup failure $failSelectionLookup',
+                  '$navigationDuringAttach, reselect opening '
+                  '$reselectOpeningDuringAttach, stale list '
+                  '$staleListDuringClose, lookup failure $failSelectionLookup',
                   (tester) async {
                     await tester.binding.setSurfaceSize(const Size(1100, 800));
                     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -12982,6 +12992,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                     var gateNextSelectionLookup = false;
                     var selectionLookupStarted = false;
                     final selectionLookup = Completer<List<TmuxWindow>>();
+                    Completer<List<TmuxWindow>>? pendingListRequest;
+                    var refreshLookupStarted = false;
                     var gateNextWindowSelection = false;
                     var windowSelectionStarted = false;
                     final windowSelection = Completer<void>();
@@ -12995,6 +13007,20 @@ void registerTerminalScreenTests({required int partIndex}) {
                     ).thenAnswer((_) async => true);
                     when(() => monkeyMuxService.listWindows(session, 'work'))
                         .thenAnswer((_) async {
+                          final pending = pendingListRequest;
+                          if (pending != null) {
+                            return pending.future;
+                          }
+                          return windows;
+                        });
+                    when(() => monkeyMuxService.refreshWindows(session, 'work'))
+                        .thenAnswer((_) async {
+                          refreshLookupStarted = true;
+                          final pending = pendingListRequest;
+                          if (pending != null) {
+                            await pending.future;
+                            pendingListRequest = null;
+                          }
                           if (failNextSelectionLookup) {
                             failNextSelectionLookup = false;
                             throw Exception('window list unavailable');
@@ -13078,6 +13104,10 @@ void registerTerminalScreenTests({required int partIndex}) {
                       terminalWindow.copyWith(isActive: !nativeReplacement),
                       replacementWindow.copyWith(isActive: nativeReplacement),
                     ];
+                    if (staleListDuringClose) {
+                      pendingListRequest = Completer<List<TmuxWindow>>();
+                      unawaited(monkeyMuxService.listWindows(session, 'work'));
+                    }
                     await tester.tap(
                       find.descendant(
                         of: closingRow,
@@ -13092,6 +13122,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                       await tester.tap(
                         find.widgetWithText(FilledButton, 'Close window'),
                       );
+                    }
+                    if (staleListDuringClose) {
+                      for (var i = 0; i < 20 && !refreshLookupStarted; i++) {
+                        await tester.pump(const Duration(milliseconds: 50));
+                      }
+                      expect(refreshLookupStarted, isTrue);
+                      pendingListRequest!.complete([
+                        terminalWindow,
+                        closingWindow.copyWith(isActive: true),
+                        replacementWindow,
+                      ]);
                     }
                     if (navigationDuringRestore) {
                       for (var i = 0; i < 20 && !selectionLookupStarted; i++) {
@@ -13110,11 +13151,21 @@ void registerTerminalScreenTests({required int partIndex}) {
                         await tester.pump(const Duration(milliseconds: 50));
                       }
                       expect(windowSelectionStarted, isTrue);
-                      tester
-                          .widget<MuxWindowRow>(
-                            find.byKey(ValueKey(('native-session', newerKey))),
-                          )
-                          .onTap();
+                      if (reselectOpeningDuringAttach) {
+                        tester
+                            .widget<ListTile>(
+                              find.byKey(const ValueKey('monkeymux-window-2')),
+                            )
+                            .onTap!();
+                      } else {
+                        tester
+                            .widget<MuxWindowRow>(
+                              find.byKey(
+                                ValueKey(('native-session', newerKey)),
+                              ),
+                            )
+                            .onTap();
+                      }
                       await tester.pump();
                       windowSelection.complete();
                     }
@@ -13128,15 +13179,18 @@ void registerTerminalScreenTests({required int partIndex}) {
                       expect(acpManager.stopped, [closingKey.value]);
                     }
                     if (navigationDuringRestore || navigationDuringAttach) {
+                      final expectedKey = reselectOpeningDuringAttach
+                          ? replacementKey
+                          : newerKey;
                       expect(
                         tester
                             .widget<AgentChatScreen>(
                               find.byType(AgentChatScreen),
                             )
                             .bridgeId,
-                        newerKey.bridgeId,
+                        expectedKey.bridgeId,
                       );
-                      expect(session.activeNativeAcpSessionKey, newerKey);
+                      expect(session.activeNativeAcpSessionKey, expectedKey);
                     } else if (nativeReplacement && !failSelectionLookup) {
                       expect(
                         tester

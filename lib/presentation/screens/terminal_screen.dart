@@ -1034,6 +1034,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   String? _openingNativeAcpSessionId;
   String? _openingNativeAcpSessionRef;
   int? _openingNativeAcpRequestGeneration;
+  int? _openingNativeAcpNavigationGeneration;
   String? _nativeAcpReconnectOwnedKeyValue;
   Future<void>? _openingNativeAcpWindow;
   _NativeAcpLaunchState? _nativeAcpLaunchState;
@@ -9849,6 +9850,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted || !identical(sshSession, _activeSession())) {
       return Future<void>.value();
     }
+    final opening = _openingNativeAcpWindow;
+    final sameOpening =
+        opening != null &&
+        _openingNativeAcpBridgeId == bridgeId &&
+        _openingNativeAcpSessionId == requestedSessionId &&
+        _openingNativeAcpSessionRef == requestedSessionRef &&
+        _openingNativeAcpRequestGeneration == _nativeAcpWindowRequestGeneration;
+    if (sameOpening &&
+        _openingNativeAcpNavigationGeneration ==
+            _nativeAcpNavigationGeneration &&
+        (navigationGeneration == null ||
+            navigationGeneration == _nativeAcpNavigationGeneration)) {
+      return opening;
+    }
     if (!restoringViewport && navigationGeneration == null) {
       _nativeAcpNavigationGeneration++;
     }
@@ -9856,15 +9871,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         navigationGeneration ?? _nativeAcpNavigationGeneration;
     if (requestedNavigationGeneration != _nativeAcpNavigationGeneration) {
       return Future<void>.value();
-    }
-    final opening = _openingNativeAcpWindow;
-    if (opening != null &&
-        _openingNativeAcpBridgeId == bridgeId &&
-        _openingNativeAcpSessionId == requestedSessionId &&
-        _openingNativeAcpSessionRef == requestedSessionRef &&
-        _openingNativeAcpRequestGeneration ==
-            _nativeAcpWindowRequestGeneration) {
-      return opening;
     }
     if (opening != null && requestGeneration == null) {
       _cancelNativeAcpWindowOpen();
@@ -9903,6 +9909,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _openingNativeAcpSessionId = requestedSessionId;
     _openingNativeAcpSessionRef = requestedSessionRef;
     _openingNativeAcpRequestGeneration = requestedGeneration;
+    _openingNativeAcpNavigationGeneration = requestedNavigationGeneration;
     _openingNativeAcpWindow = completer.future;
     _nativeAcpWindowCancellation = cancellation;
     _autoOpenedNativeAcpBridgeId = bridgeId;
@@ -9948,6 +9955,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _openingNativeAcpSessionId = null;
           _openingNativeAcpSessionRef = null;
           _openingNativeAcpRequestGeneration = null;
+          _openingNativeAcpNavigationGeneration = null;
         }
         if (identical(_nativeAcpWindowCancellation, cancellation)) {
           _nativeAcpWindowCancellation = null;
@@ -10379,7 +10387,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           sessionName != null) {
         // The server chooses the replacement window. Its previous snapshot may
         // still name the closed window, and a native replacement has no terminal UI.
-        final windows = await _monkeyMuxService.listWindows(
+        final windows = await _monkeyMuxService.refreshWindows(
           session,
           sessionName,
         );
