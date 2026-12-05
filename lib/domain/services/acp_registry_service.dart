@@ -17,6 +17,9 @@ const defaultAcpRegistryCacheTtl = Duration(minutes: 15);
 /// Maximum accepted response payload size for `registry.json` (4 MiB).
 const defaultAcpRegistryMaxResponseBytes = 4 * 1024 * 1024;
 
+/// Maximum number of HTTPS redirects followed while fetching the registry.
+const _maxRegistryRedirects = 5;
+
 /// Error raised when the Official ACP Registry catalog cannot be fetched or
 /// decoded safely.
 final class AcpRegistryFetchException implements Exception {
@@ -156,11 +159,9 @@ class AcpRegistryService {
     );
 
     try {
-      final request = http.Request('GET', _registryUri)
-        ..headers['Accept'] = 'application/json'
-        ..headers['User-Agent'] = 'MonkeySSH';
-
-      final streamedResponse = await _client.send(request).timeout(_timeout);
+      final streamedResponse = await _sendWithValidatedRedirects(
+        stopwatch: stopwatch,
+      );
       final statusCode = streamedResponse.statusCode;
       if (statusCode != 200) {
         // Best-effort cancellation of unread error response streams without
@@ -243,6 +244,107 @@ class AcpRegistryService {
         'Could not load the ACP Registry. Try again.',
       );
     }
+  }
+
+  Future<http.StreamedResponse> _sendWithValidatedRedirects({
+    required Stopwatch stopwatch,
+  }) async {
+    var currentUri = _registryUri;
+    for (var redirectCount = 0; ; redirectCount++) {
+      final remaining = _timeout - stopwatch.elapsed;
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('ACP Registry request timed out.');
+      }
+
+      final request = http.Request('GET', currentUri)
+        ..followRedirects = false
+        ..maxRedirects = 0
+        ..headers['Accept'] = 'application/json'
+        ..headers['User-Agent'] = 'MonkeySSH';
+
+      final response = await _client.send(request).timeout(remaining);
+      final responseUrl = response.request?.url;
+      if (responseUrl != null) {
+        try {
+          _validateRegistryUri(responseUrl);
+        } on FormatException {
+          unawaited(_drainSafely(response.stream));
+          _logFailure(
+            errorType: 'insecure_redirect',
+            statusCode: response.statusCode,
+          );
+          throw AcpRegistryFetchException(
+            'ACP Registry redirected to an insecure or invalid URL.',
+            statusCode: response.statusCode,
+          );
+        }
+      }
+
+      if (!_isRedirectStatus(response.statusCode)) {
+        return response;
+      }
+
+      unawaited(_drainSafely(response.stream));
+      final location = _headerValue(response.headers, 'location')?.trim();
+      if (location == null || location.isEmpty) {
+        _logFailure(
+          errorType: 'invalid_redirect',
+          statusCode: response.statusCode,
+        );
+        throw AcpRegistryFetchException(
+          'ACP Registry returned a redirect without a destination.',
+          statusCode: response.statusCode,
+        );
+      }
+
+      final Uri nextUri;
+      try {
+        nextUri = _validateRegistryUri(currentUri.resolve(location));
+      } on FormatException {
+        _logFailure(
+          errorType: 'insecure_redirect',
+          statusCode: response.statusCode,
+        );
+        throw AcpRegistryFetchException(
+          'ACP Registry redirected to an insecure or invalid URL.',
+          statusCode: response.statusCode,
+        );
+      }
+
+      if (redirectCount >= _maxRegistryRedirects) {
+        _logFailure(
+          errorType: 'too_many_redirects',
+          statusCode: response.statusCode,
+        );
+        throw AcpRegistryFetchException(
+          'ACP Registry returned too many redirects.',
+          statusCode: response.statusCode,
+        );
+      }
+
+      currentUri = nextUri;
+    }
+  }
+
+  static bool _isRedirectStatus(int statusCode) =>
+      statusCode == 301 ||
+      statusCode == 302 ||
+      statusCode == 303 ||
+      statusCode == 307 ||
+      statusCode == 308;
+
+  static String? _headerValue(Map<String, String> headers, String name) {
+    final direct = headers[name];
+    if (direct != null) {
+      return direct;
+    }
+    final target = name.toLowerCase();
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == target) {
+        return entry.value;
+      }
+    }
+    return null;
   }
 
   Future<Uint8List> _readBoundedBody(

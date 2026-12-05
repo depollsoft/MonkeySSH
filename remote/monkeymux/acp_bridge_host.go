@@ -25,7 +25,11 @@ const (
 	// later learns the same from the bridge status and the transcript.
 	acpHostPromptMethod = "monkeyssh/host/prompt"
 
-	acpHostMessageMaxBytes = 256 * 1024
+	acpHostMessageMaxBytes      = 256 * 1024
+	acpHostTurnMaxBytes         = 512 * 1024
+	acpHostMaxTrackedMessages   = 64
+	acpHostMaxEvictedMessageIDs = 256
+	acpHostMaxTrackedToolCalls  = 256
 )
 
 var (
@@ -51,40 +55,182 @@ type acpHostRPCError struct {
 
 func (e *acpHostRPCError) Error() string { return e.Message }
 
-// acpHostTurn gathers the agent's message while a bridge prompt runs. The
-// result of a turn is its last message: text after the last tool call, or
-// the message before that when the agent ended on a tool call.
-type acpHostTurn struct {
-	current   strings.Builder
-	previous  string
+type acpHostMessage struct {
 	messageID string
-	idle      chan acpStateUpdate
+	text      strings.Builder
+}
+
+// acpHostTurn gathers the agent's message while a bridge prompt runs. The
+// result of a turn is its last message in first-seen order: text after the
+// last tool call, or the message before that when the agent ended on a tool
+// call. Updates to an earlier known messageId replace or append in place
+// without overtaking newer messages.
+type acpHostTurn struct {
+	messages       []*acpHostMessage
+	byID           map[string]*acpHostMessage
+	active         *acpHostMessage
+	totalBytes     int
+	evictedIDs     map[string]struct{}
+	evictedIDOrder []string
+	seenTools      map[string]struct{}
+	seenToolOrder  []string
+	idle           chan acpStateUpdate
 }
 
 func (t *acpHostTurn) rotate() {
-	if strings.TrimSpace(t.current.String()) != "" {
-		t.previous = t.current.String()
+	t.active = nil
+}
+
+func acpNormalizeMessageID(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
 	}
-	t.current.Reset()
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return s
+	}
+	return string(trimmed)
+}
+
+func acpUpdateToolCallID(data json.RawMessage) string {
+	var envelope struct {
+		Params struct {
+			Update struct {
+				ToolCallID string `json:"toolCallId"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		return ""
+	}
+	return envelope.Params.Update.ToolCallID
+}
+
+func (t *acpHostTurn) recordToolStart(toolCallID string) bool {
+	if toolCallID == "" {
+		return false
+	}
+	if _, seen := t.seenTools[toolCallID]; seen {
+		return false
+	}
+	if t.seenTools == nil {
+		t.seenTools = make(map[string]struct{})
+	}
+	t.seenTools[toolCallID] = struct{}{}
+	t.seenToolOrder = append(t.seenToolOrder, toolCallID)
+	for len(t.seenToolOrder) > acpHostMaxTrackedToolCalls {
+		oldest := t.seenToolOrder[0]
+		t.seenToolOrder = t.seenToolOrder[1:]
+		delete(t.seenTools, oldest)
+	}
+	return true
+}
+
+func (t *acpHostTurn) isEvictedMessageID(messageID string) bool {
+	if messageID == "" || t.evictedIDs == nil {
+		return false
+	}
+	_, evicted := t.evictedIDs[messageID]
+	return evicted
+}
+
+func (t *acpHostTurn) appendMessage(messageID string) *acpHostMessage {
+	msg := &acpHostMessage{messageID: messageID}
+	t.messages = append(t.messages, msg)
+	if messageID != "" {
+		if t.byID == nil {
+			t.byID = make(map[string]*acpHostMessage)
+		}
+		t.byID[messageID] = msg
+	}
+	t.active = msg
+	return msg
+}
+
+func (t *acpHostTurn) writeMessageText(msg *acpHostMessage, text string) {
+	if text == "" {
+		return
+	}
+	remaining := acpHostMessageMaxBytes - msg.text.Len()
+	if remaining <= 0 {
+		return
+	}
+	if len(text) > remaining {
+		text = text[:remaining]
+	}
+	msg.text.WriteString(text)
+	t.totalBytes += len(text)
+}
+
+func (t *acpHostTurn) replaceMessageText(msg *acpHostMessage, text string) {
+	t.totalBytes -= msg.text.Len()
+	msg.text.Reset()
+	t.writeMessageText(msg, text)
+}
+
+func (t *acpHostTurn) trim() {
+	for len(t.messages) > 1 && (len(t.messages) > acpHostMaxTrackedMessages || t.totalBytes > acpHostTurnMaxBytes) {
+		oldest := t.messages[0]
+		t.messages[0] = nil
+		t.messages = t.messages[1:]
+		t.totalBytes -= oldest.text.Len()
+		if t.active == oldest {
+			t.active = nil
+		}
+		if oldest.messageID != "" {
+			delete(t.byID, oldest.messageID)
+			if t.evictedIDs == nil {
+				t.evictedIDs = make(map[string]struct{})
+			}
+			if _, exists := t.evictedIDs[oldest.messageID]; !exists {
+				t.evictedIDs[oldest.messageID] = struct{}{}
+				t.evictedIDOrder = append(t.evictedIDOrder, oldest.messageID)
+				for len(t.evictedIDOrder) > acpHostMaxEvictedMessageIDs {
+					dropped := t.evictedIDOrder[0]
+					t.evictedIDOrder = t.evictedIDOrder[1:]
+					delete(t.evictedIDs, dropped)
+				}
+			}
+		}
+	}
 }
 
 func (t *acpHostTurn) observe(kind string, data json.RawMessage) {
 	switch kind {
-	case "tool_call", "tool_call_update":
+	case "tool_call":
+		if toolID := acpUpdateToolCallID(data); toolID != "" {
+			t.recordToolStart(toolID)
+		}
 		t.rotate()
+	case "tool_call_update":
+		if toolID := acpUpdateToolCallID(data); toolID != "" && t.recordToolStart(toolID) {
+			t.rotate()
+		}
 	case "agent_message_chunk":
 		chunk := parseAcpTextChunk(data)
 		if chunk == nil {
 			return
 		}
-		messageID := string(chunk.update["messageId"])
-		if messageID != t.messageID {
-			t.rotate()
-			t.messageID = messageID
+		messageID := acpNormalizeMessageID(chunk.update["messageId"])
+		var target *acpHostMessage
+		if messageID != "" {
+			if t.isEvictedMessageID(messageID) {
+				return
+			}
+			if existing := t.byID[messageID]; existing != nil {
+				target = existing
+			} else {
+				target = t.appendMessage(messageID)
+			}
+		} else {
+			if t.active == nil || t.active.messageID != "" {
+				t.appendMessage("")
+			}
+			target = t.active
 		}
-		if t.current.Len() < acpHostMessageMaxBytes {
-			t.current.WriteString(chunk.text.String())
-		}
+		t.writeMessageText(target, chunk.text.String())
+		t.trim()
 	case "agent_message":
 		t.observeWholeMessage(data)
 	}
@@ -103,37 +249,47 @@ func (t *acpHostTurn) observeWholeMessage(data json.RawMessage) {
 	if !hasContent {
 		return
 	}
-	messageID := string(envelope.Params.Update["messageId"])
-	if messageID != t.messageID {
-		t.rotate()
-		t.messageID = messageID
-	}
-	t.current.Reset()
+	var assembled strings.Builder
 	trimmed := bytes.TrimSpace(rawContent)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(trimmed, &blocks) != nil {
-		return
-	}
-	for _, block := range blocks {
-		if block.Type != "text" || block.Text == "" {
-			continue
+	if len(trimmed) > 0 && string(trimmed) != "null" {
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
 		}
-		remaining := acpHostMessageMaxBytes - t.current.Len()
-		if remaining <= 0 {
-			break
+		if json.Unmarshal(trimmed, &blocks) != nil {
+			return
 		}
-		if len(block.Text) > remaining {
-			t.current.WriteString(block.Text[:remaining])
-			break
+		for _, block := range blocks {
+			if block.Type != "text" || block.Text == "" {
+				continue
+			}
+			remaining := acpHostMessageMaxBytes - assembled.Len()
+			if remaining <= 0 {
+				break
+			}
+			if len(block.Text) > remaining {
+				assembled.WriteString(block.Text[:remaining])
+				break
+			}
+			assembled.WriteString(block.Text)
 		}
-		t.current.WriteString(block.Text)
 	}
+	messageID := acpNormalizeMessageID(envelope.Params.Update["messageId"])
+	var target *acpHostMessage
+	if messageID != "" {
+		if t.isEvictedMessageID(messageID) {
+			return
+		}
+		if existing := t.byID[messageID]; existing != nil {
+			target = existing
+		} else {
+			target = t.appendMessage(messageID)
+		}
+	} else {
+		target = t.appendMessage("")
+	}
+	t.replaceMessageText(target, assembled.String())
+	t.trim()
 }
 
 func (t *acpHostTurn) observeState(update acpStateUpdate) {
@@ -147,10 +303,12 @@ func (t *acpHostTurn) observeState(update acpStateUpdate) {
 }
 
 func (t *acpHostTurn) message() string {
-	if text := strings.TrimSpace(t.current.String()); text != "" {
-		return text
+	for i := len(t.messages) - 1; i >= 0; i-- {
+		if text := strings.TrimSpace(t.messages[i].text.String()); text != "" {
+			return text
+		}
 	}
-	return strings.TrimSpace(t.previous)
+	return ""
 }
 
 // acpHostTurnResult is how a bridge prompt ended.

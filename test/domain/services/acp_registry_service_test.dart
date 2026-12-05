@@ -867,5 +867,119 @@ void main() {
         ),
       );
     });
+
+    test('disables automatic redirects, follows validated HTTPS redirects, and rejects HTTP downgrades or loops', () async {
+      final seenFollowRedirects = <bool>[];
+      final seenUrls = <Uri>[];
+      final httpsRedirectClient = MockClient((request) async {
+        seenFollowRedirects.add(request.followRedirects);
+        seenUrls.add(request.url);
+        if (request.url.path == '/registry/v1/latest/registry.json') {
+          return http.Response(
+            '',
+            302,
+            headers: const <String, String>{
+              'Location': 'https://mirror.agentclientprotocol.com/v1/reg.json',
+            },
+          );
+        }
+        if (request.url.path == '/v1/reg.json') {
+          return http.Response(
+            '',
+            307,
+            headers: const <String, String>{'location': '/v1/final.json'},
+          );
+        }
+        return http.Response(jsonEncode(_sampleRegistryJson()), 200);
+      });
+
+      final validRedirectService = AcpRegistryService(
+        client: httpsRedirectClient,
+      );
+      final catalog = await validRedirectService.fetchCatalog();
+      expect(catalog.agents, hasLength(3));
+      expect(seenFollowRedirects, everyElement(isFalse));
+      expect(seenUrls, <Uri>[
+        defaultAcpRegistryUri,
+        Uri.parse('https://mirror.agentclientprotocol.com/v1/reg.json'),
+        Uri.parse('https://mirror.agentclientprotocol.com/v1/final.json'),
+      ]);
+
+      // Rejects HTTPS -> HTTP downgrade redirect.
+      final httpDowngrade = AcpRegistryService(
+        client: MockClient(
+          (request) async => http.Response(
+            '',
+            302,
+            headers: const <String, String>{
+              'location': 'http://insecure.example.com/registry.json',
+            },
+          ),
+        ),
+      );
+      await expectLater(
+        httpDowngrade.fetchCatalog(),
+        throwsA(
+          isA<AcpRegistryFetchException>()
+              .having((e) => e.statusCode, 'statusCode', 302)
+              .having((e) => e.message, 'message', contains('insecure')),
+        ),
+      );
+
+      // Rejects redirect containing embedded credentials (userInfo).
+      final userInfoRedirect = AcpRegistryService(
+        client: MockClient(
+          (request) async => http.Response(
+            '',
+            301,
+            headers: const <String, String>{
+              'location': 'https://user:pass@cdn.example.com/registry.json',
+            },
+          ),
+        ),
+      );
+      await expectLater(
+        userInfoRedirect.fetchCatalog(),
+        throwsA(isA<AcpRegistryFetchException>()),
+      );
+
+      // Rejects redirect without Location header.
+      final missingLocation = AcpRegistryService(
+        client: MockClient((request) async => http.Response('', 302)),
+      );
+      await expectLater(
+        missingLocation.fetchCatalog(),
+        throwsA(
+          isA<AcpRegistryFetchException>().having(
+            (e) => e.message,
+            'message',
+            contains('without a destination'),
+          ),
+        ),
+      );
+
+      // Rejects redirect loops exceeding the hop cap.
+      final loopService = AcpRegistryService(
+        client: MockClient(
+          (request) async => http.Response(
+            '',
+            302,
+            headers: <String, String>{
+              'location': 'https://cdn.agentclientprotocol.com/loop',
+            },
+          ),
+        ),
+      );
+      await expectLater(
+        loopService.fetchCatalog(),
+        throwsA(
+          isA<AcpRegistryFetchException>().having(
+            (e) => e.message,
+            'message',
+            contains('too many redirects'),
+          ),
+        ),
+      );
+    });
   });
 }

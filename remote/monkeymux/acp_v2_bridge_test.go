@@ -1158,6 +1158,186 @@ func TestMcpOverAcpHostRelayAndClientDisconnectFailFast(t *testing.T) {
 	})
 }
 
+func TestAcpHostTurnToolUpdateNoTruncateAndV2MessageOrder(t *testing.T) {
+	t.Run("ordinary tool_call_update between chunks preserves prefix", func(t *testing.T) {
+		turn := &acpHostTurn{}
+		turn.observe("agent_message_chunk", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before tool"}}}}`))
+		turn.observe("tool_call", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","status":"in_progress"}}}`))
+		turn.observe("agent_message_chunk", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}`))
+		// Later status/content patch for the already-started tool call must not rotate.
+		turn.observe("tool_call_update", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed"}}}`))
+		turn.observe("agent_message_chunk", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world"}}}}`))
+		if got := turn.message(); got != "Hello world" {
+			t.Fatalf("turn.message() = %q, want %q", got, "Hello world")
+		}
+	})
+
+	t.Run("v2 first-seen tool_call_update rotates once and subsequent patches do not", func(t *testing.T) {
+		turn := &acpHostTurn{}
+		turn.observe("agent_message_chunk", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"preamble"}}}}`))
+		turn.observe("tool_call_update", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"v2-tc-1","status":"running"}}}`))
+		turn.observe("agent_message_chunk", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Part 1 "}}}}`))
+		turn.observe("tool_call_update", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"v2-tc-1","status":"completed"}}}`))
+		turn.observe("agent_message_chunk", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Part 2"}}}}`))
+		if got := turn.message(); got != "Part 1 Part 2" {
+			t.Fatalf("turn.message() = %q, want %q", got, "Part 1 Part 2")
+		}
+	})
+
+	t.Run("v2 whole message update to earlier messageId preserves latest message", func(t *testing.T) {
+		turn := &acpHostTurn{}
+		turn.observe("agent_message", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"msg-A","content":[{"type":"text","text":"draft A"}]}}}`))
+		turn.observe("agent_message", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"msg-B","content":[{"type":"text","text":"final B"}]}}}`))
+		turn.observe("agent_message", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"msg-A","content":[{"type":"text","text":"updated A"}]}}}`))
+		if got := turn.message(); got != "final B" {
+			t.Fatalf("turn.message() = %q, want %q", got, "final B")
+		}
+		// If B is cleared, A's in-place update is returned.
+		turn.observe("agent_message", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"msg-B","content":[]}}}`))
+		if got := turn.message(); got != "updated A" {
+			t.Fatalf("turn.message() after clearing B = %q, want %q", got, "updated A")
+		}
+	})
+
+	t.Run("bounded message storage ignores late updates to evicted earlier IDs", func(t *testing.T) {
+		turn := &acpHostTurn{}
+		for i := 0; i < acpHostMaxTrackedMessages+10; i++ {
+			frame := fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"m-%d","content":[{"type":"text","text":"text-%d"}]}}}`, i, i)
+			turn.observe("agent_message", json.RawMessage(frame))
+		}
+		if len(turn.messages) > acpHostMaxTrackedMessages {
+			t.Fatalf("len(turn.messages) = %d, exceeds cap %d", len(turn.messages), acpHostMaxTrackedMessages)
+		}
+		// Late update to evicted m-0 must not overtake the latest message.
+		turn.observe("agent_message", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"m-0","content":[{"type":"text","text":"stale m-0"}]}}}`))
+		want := fmt.Sprintf("text-%d", acpHostMaxTrackedMessages+9)
+		if got := turn.message(); got != want {
+			t.Fatalf("turn.message() after late evicted update = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestAcpV2TranscriptTailReconcilesUserMessageEchoAckAndUpserts(t *testing.T) {
+	extractUserMessages := func(frames []acpWireMessage) []struct {
+		Kind      string
+		MessageID string
+		Text      string
+	} {
+		var out []struct {
+			Kind      string
+			MessageID string
+			Text      string
+		}
+		for _, frame := range frames {
+			var env struct {
+				Params struct {
+					Update struct {
+						Kind      string          `json:"sessionUpdate"`
+						MessageID string          `json:"messageId"`
+						Content   json.RawMessage `json:"content"`
+					} `json:"update"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(frame.Data, &env) != nil {
+				continue
+			}
+			u := env.Params.Update
+			if u.Kind != "user_message" && u.Kind != "user_message_chunk" {
+				continue
+			}
+			text := ""
+			if u.Kind == "user_message_chunk" {
+				var blk struct {
+					Text string `json:"text"`
+				}
+				_ = json.Unmarshal(u.Content, &blk)
+				text = blk.Text
+			} else {
+				var blks []struct {
+					Text string `json:"text"`
+				}
+				_ = json.Unmarshal(u.Content, &blks)
+				for _, b := range blks {
+					text += b.Text
+				}
+			}
+			out = append(out, struct {
+				Kind      string
+				MessageID string
+				Text      string
+			}{Kind: u.Kind, MessageID: u.MessageID, Text: text})
+		}
+		return out
+	}
+
+	t.Run("echo before ack without client messageId deduplicates and preserves later upsert on reconnect", func(t *testing.T) {
+		bridge := &acpBridge{id: "b-echo", state: "running"}
+		bridge.mu.Lock()
+		bridge.recordPromptTranscriptLocked("p1", "session/prompt", json.RawMessage(`{"sessionId":"s1","prompt":[{"type":"text","text":"hello v2"}]}`))
+		bridge.appendTranscriptLocked("user_message", "s1", 1, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-1","content":[{"type":"text","text":"hello v2"}]}}}`))
+		bridge.finishTranscriptRequestLocked("p1", acpEnvelope{Result: json.RawMessage(`{"messageId":"srv-1"}`)})
+		bridge.appendTranscriptLocked("agent_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"ag-1","content":[{"type":"text","text":"reply"}]}}}`))
+		// Later provider upsert for srv-1 must replace in place without duplicating.
+		bridge.appendTranscriptLocked("user_message", "s1", 3, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-1","content":[{"type":"text","text":"hello v2 edited"}]}}}`))
+		replayed := bridge.appendTranscriptTailLocked(nil)
+		bridge.mu.Unlock()
+
+		msgs := extractUserMessages(replayed)
+		if len(msgs) != 1 {
+			t.Fatalf("replayed user messages = %+v, want exactly 1", msgs)
+		}
+		if msgs[0].Kind != "user_message" || msgs[0].MessageID != "srv-1" || msgs[0].Text != "hello v2 edited" {
+			t.Fatalf("replayed user message = %+v, want user_message srv-1 'hello v2 edited'", msgs[0])
+		}
+		// User message must remain before the agent reply.
+		if len(replayed) != 2 {
+			t.Fatalf("replayed frame count = %d, want 2 (user + agent)", len(replayed))
+		}
+		if !strings.Contains(string(replayed[0].Data), `"srv-1"`) || !strings.Contains(string(replayed[1].Data), `"ag-1"`) {
+			t.Fatalf("unexpected replay order: [0]=%s [1]=%s", replayed[0].Data, replayed[1].Data)
+		}
+	})
+
+	t.Run("ack before echo without client messageId reconciles ID and avoids duplicate on reconnect", func(t *testing.T) {
+		bridge := &acpBridge{id: "b-ack", state: "running"}
+		bridge.mu.Lock()
+		bridge.recordPromptTranscriptLocked("p1", "session/prompt", json.RawMessage(`{"sessionId":"s1","prompt":[{"type":"text","text":"ack first"}]}`))
+		bridge.finishTranscriptRequestLocked("p1", acpEnvelope{Result: json.RawMessage(`{"messageId":"srv-ack-1"}`)})
+		// Even if agent output arrives before echo, ID reconciliation must still merge the echo.
+		bridge.appendTranscriptLocked("agent_message", "s1", 1, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"ag-1","content":[{"type":"text","text":"thinking"}]}}}`))
+		bridge.appendTranscriptLocked("user_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-ack-1","content":[{"type":"text","text":"ack first (normalized)"}]}}}`))
+		replayed := bridge.appendTranscriptTailLocked(nil)
+		bridge.mu.Unlock()
+
+		msgs := extractUserMessages(replayed)
+		if len(msgs) != 1 {
+			t.Fatalf("replayed user messages = %+v, want exactly 1", msgs)
+		}
+		if msgs[0].Kind != "user_message" || msgs[0].MessageID != "srv-ack-1" || msgs[0].Text != "ack first (normalized)" {
+			t.Fatalf("replayed user message = %+v, want user_message srv-ack-1 'ack first (normalized)'", msgs[0])
+		}
+	})
+
+	t.Run("late normalized user_message after agent output reconciled when ack arrives", func(t *testing.T) {
+		bridge := &acpBridge{id: "b-late-ack", state: "running"}
+		bridge.mu.Lock()
+		bridge.recordPromptTranscriptLocked("p1", "session/prompt", json.RawMessage(`{"sessionId":"s1","prompt":[{"type":"text","text":"original"}]}`))
+		bridge.appendTranscriptLocked("agent_message", "s1", 1, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"ag-1","content":[{"type":"text","text":"done"}]}}}`))
+		bridge.appendTranscriptLocked("user_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-late","content":[{"type":"text","text":"normalized"}]}}}`))
+		bridge.finishTranscriptRequestLocked("p1", acpEnvelope{Result: json.RawMessage(`{"messageId":"srv-late"}`)})
+		replayed := bridge.appendTranscriptTailLocked(nil)
+		bridge.mu.Unlock()
+
+		msgs := extractUserMessages(replayed)
+		if len(msgs) != 1 {
+			t.Fatalf("replayed user messages = %+v, want exactly 1", msgs)
+		}
+		if msgs[0].Kind != "user_message" || msgs[0].MessageID != "srv-late" || msgs[0].Text != "normalized" {
+			t.Fatalf("replayed user message = %+v, want user_message srv-late 'normalized'", msgs[0])
+		}
+	})
+}
+
 type noopNetConn struct{}
 
 func (noopNetConn) Read([]byte) (int, error)         { return 0, errors.New("closed") }
