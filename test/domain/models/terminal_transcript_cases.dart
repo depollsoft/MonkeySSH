@@ -52,6 +52,12 @@ void registerDomainModelsTerminalTranscriptTests() {
       // A wide character that does not fit in the last column leaves it
       // blank and moves to the next row; that blank is not text.
       expect(TerminalTranscript.render('${'a' * 119}中x'), '${'a' * 119}中x');
+      // After a tab past the last stop a wide character wraps without
+      // leaving a blank cell, so the tab keeps all of its gap.
+      expect(
+        TerminalTranscript.render('${'a' * 112}\t中'),
+        '${'a' * 112}${' ' * 8}中',
+      );
     });
 
     test('long lines stay whole and old lines scroll away', () {
@@ -75,6 +81,12 @@ void registerDomainModelsTerminalTranscriptTests() {
       final text = TerminalTranscript.render(output.toString());
       expect(text, startsWith('root cause\ncleanup 0\n'));
       expect(text, endsWith('\ncleanup 1499'));
+      // A scroll adds up to a screen of rows in one escape.
+      for (final scroll in ['\x1b[24S', '\x1b[999S']) {
+        final scrolled = TerminalTranscript.render('root cause\n${scroll}done');
+        expect(scrolled, startsWith('root cause\n'));
+        expect(scrolled, endsWith('done'));
+      }
     });
 
     test('keeps at least a screen of rows', () {

@@ -27,17 +27,24 @@ class TerminalTranscript {
   /// Plays [output] in one go and returns all of its plain text.
   static String render(String output) {
     // Only line breaks, wraps and escapes add rows. A wrap takes half a row
-    // of printed text, a tab, or an escape that moves the cursor, so this
-    // bounds the rows the output can need.
+    // of printed text, a tab, or an escape that moves the cursor. Each of
+    // those adds a row at most, except a scroll (CSI n S), which adds up to a
+    // screen. So this bounds the rows the output can need.
     var breaks = 0;
     for (final unit in output.codeUnits) {
       if (unit == 0x09 || (unit >= 0x0a && unit <= 0x0c) || unit == 0x1b) {
         breaks++;
       }
     }
+    for (final scroll in _scrollUp.allMatches(output)) {
+      final count = int.tryParse(scroll.group(1)!.split(';').first) ?? 1;
+      breaks += count.clamp(1, defaultRows) - 1;
+    }
     final maxLines = defaultRows + breaks + 2 * output.length ~/ columns + 1;
     return (TerminalTranscript(maxLines: maxLines)..write(output)).text;
   }
+
+  static final _scrollUp = RegExp(r'\x1b\[([0-9;]*)S');
 
   /// Grid width. Tools without a TTY assume 80 columns; a wider grid keeps a
   /// long line they redraw in place from wrapping and leaving its first row
@@ -97,8 +104,13 @@ class TerminalTranscript {
 
   /// Empty cells at the end of [line], which [BufferLine.getText] drops. When
   /// the line continues on [next] they are a gap inside the text, left by a
-  /// tab or an erase, except the last column a wide character that did not
-  /// fit there left blank.
+  /// tab or an erase.
+  ///
+  /// The exception is the last column a wide character that did not fit
+  /// there left blank: a single empty cell before a wide character on [next].
+  /// A tab past the last stop waits to wrap instead, so a wide character
+  /// after it leaves no such cell. A tab from the last column to the wrap
+  /// reads the same as that blank cell, and loses its one space.
   static int _gapBeforeWrap(BufferLine line, BufferLine next) {
     var end = line.length;
     while (end > 0 &&
@@ -107,7 +119,7 @@ class TerminalTranscript {
       end--;
     }
     final gap = line.length - end;
-    return gap > 0 && next.length > 0 && next.getWidth(0) == 2 ? gap - 1 : gap;
+    return gap == 1 && next.length > 0 && next.getWidth(0) == 2 ? 0 : gap;
   }
 }
 
