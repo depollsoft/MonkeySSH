@@ -92,6 +92,7 @@ import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/snippet_key_sender.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_key_input.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -2676,6 +2677,8 @@ void registerTerminalScreenTests({required int partIndex}) {
     ) async {
       await openTerminalOverflowMenu(tester);
       await tester.tap(terminalSubmenuButton(label));
+      // A submenu measures itself for one frame before it shows.
+      await tester.pump();
       await tester.pump();
     }
 
@@ -4361,61 +4364,102 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(terminalMenuItemButton('Agent management'), findsOneWidget);
       });
 
-      testWidgets(
-        'chat overflow submenus open beside their parent on a phone',
-        (tester) async {
-          tester.view
-            ..physicalSize = const Size(390, 844)
-            ..devicePixelRatio = 1;
-          addTearDown(() {
+      for (final keyboardInset in [0.0, 336.0]) {
+        testWidgets(
+          'chat overflow submenus attach to the row that opens them on a '
+          'phone, keyboard inset $keyboardInset',
+          (tester) async {
             tester.view
-              ..resetPhysicalSize()
-              ..resetDevicePixelRatio();
-          });
-          final key = fakeAcpKey(hostId: host.id);
-          final manager = FakeAcpSessionManager(
-            sessions: [
-              fakeAcpSession(
-                key: key,
-                capabilities: const AcpAgentCapabilities(
-                  loadSession: true,
-                  auth: AcpAuthCapabilities(logout: true),
+              ..physicalSize = const Size(390, 844)
+              ..devicePixelRatio = 1
+              ..viewInsets = FakeViewPadding(bottom: keyboardInset);
+            addTearDown(() {
+              tester.view
+                ..resetPhysicalSize()
+                ..resetDevicePixelRatio()
+                ..resetViewInsets();
+            });
+            final key = fakeAcpKey(hostId: host.id);
+            final manager = FakeAcpSessionManager(
+              sessions: [
+                fakeAcpSession(
+                  key: key,
+                  capabilities: const AcpAgentCapabilities(
+                    loadSession: true,
+                    auth: AcpAuthCapabilities(logout: true),
+                  ),
                 ),
-              ),
-            ],
-          );
-          addTearDown(manager.dispose);
-          session.activeNativeAcpSessionKey = key;
-          addTearDown(() => session.activeNativeAcpSessionKey = null);
-          await pumpScreen(tester, acpSessionManager: manager);
-          await openTerminalOverflowMenu(tester);
-          await _settle(tester);
-
-          for (final (submenu, action) in [
-            ('Manage session', 'Sign out of Copilot CLI'),
-            ('Options', 'Change theme'),
-          ]) {
-            final trigger = terminalSubmenuButton(submenu);
-            final parent = tester.getRect(trigger);
-            await tester.tap(trigger);
+              ],
+            );
+            addTearDown(manager.dispose);
+            session.activeNativeAcpSessionKey = key;
+            addTearDown(() => session.activeNativeAcpSessionKey = null);
+            await pumpScreen(tester, acpSessionManager: manager);
+            await openTerminalOverflowMenu(tester);
             await _settle(tester);
 
-            final item = terminalMenuItemButton(action);
-            final child = tester.getRect(item);
-            expect(child.right, lessThanOrEqualTo(parent.left));
-            expect(child.left, greaterThanOrEqualTo(0));
-            expect(
-              tester
-                  .renderObject<RenderParagraph>(find.text(action))
-                  .didExceedMaxLines,
-              isFalse,
-            );
-            expect(item.hitTestable(), findsOneWidget);
-            expect(trigger.hitTestable(), findsOneWidget);
-          }
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
+            for (final (submenu, action) in [
+              ('Manage session', 'Sign out of Copilot CLI'),
+              ('Options', 'Change theme'),
+            ]) {
+              final trigger = terminalSubmenuButton(submenu);
+              await tester.ensureVisible(trigger);
+              await _settle(tester);
+              await tester.tap(trigger);
+              await _settle(tester);
+
+              final row = tester.getRect(trigger);
+              final item = terminalMenuItemButton(action);
+              final panel = tester.getRect(
+                find
+                    .ancestor(
+                      of: item,
+                      matching: find.byType(SingleChildScrollView),
+                    )
+                    .first,
+              );
+              // The submenu sits over the edge of its parent and leaves most
+              // of the row that opened it showing.
+              expect(panel.right, greaterThan(row.left));
+              expect(panel.right, lessThan(row.center.dx));
+              expect(
+                panel.left,
+                greaterThanOrEqualTo(TerminalMenuStyles.screenMargin),
+              );
+              // It stays beside the row that opened it, even when it has to
+              // move up to clear the keyboard.
+              expect(panel.top, lessThanOrEqualTo(row.top));
+              expect(panel.bottom, greaterThanOrEqualTo(row.bottom));
+              expect(panel.bottom, lessThanOrEqualTo(844 - keyboardInset));
+              // The row stays filled and its arrow points at the submenu.
+              expect(
+                tester
+                    .widget<SubmenuButton>(trigger)
+                    .style
+                    ?.backgroundColor
+                    ?.resolve({}),
+                isNotNull,
+              );
+              expect(
+                find.descendant(
+                  of: trigger,
+                  matching: find.byIcon(Icons.arrow_left),
+                ),
+                findsOneWidget,
+              );
+              expect(
+                tester
+                    .renderObject<RenderParagraph>(find.text(action))
+                    .didExceedMaxLines,
+                isFalse,
+              );
+              expect(item.hitTestable(), findsOneWidget);
+              expect(trigger.hitTestable(), findsOneWidget);
+            }
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      }
 
       testWidgets(
         'terminal overflow groups actions into terminal, workspace, options, '
@@ -20160,7 +20204,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
-        'terminal overflow menu cascades beside the Paste row on desktop',
+        'terminal overflow menu cascades from the Paste row on desktop',
         (tester) async {
           await pumpScreen(tester);
 
@@ -20171,9 +20215,13 @@ void registerTerminalScreenTests({required int partIndex}) {
           final trigger = terminalSubmenuButton('Paste');
           await tester.tap(trigger);
           await _settle(tester);
+          // With room beside the menu, the submenu only covers its edge.
           expect(
             tester.getTopRight(terminalMenuItemButton('Paste files')).dx,
-            lessThanOrEqualTo(tester.getTopLeft(trigger).dx),
+            closeTo(
+              tester.getTopLeft(trigger).dx + TerminalMenuStyles.cascadeOverlap,
+              0.5,
+            ),
           );
         },
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),

@@ -136,6 +136,7 @@ import '../widgets/system_bottom_inset.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_key_input.dart';
 import '../widgets/terminal_menu_style.dart';
+import '../widgets/terminal_overflow_submenu_button.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_paste_upload_strip.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
@@ -1537,7 +1538,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     activeWindowMouseReportSgr: _activeWindowMouseReportSgr,
   );
 
-  MenuStyle _terminalOverflowMenuStyle({
+  double? _terminalOverflowMenuMaxHeight({
     required BuildContext context,
     required bool isMobilePlatform,
   }) {
@@ -1550,13 +1551,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (isMobilePlatform && mediaQuery.viewInsets.bottom > 0) {
       _scheduleTerminalOverflowMenuAnchorTopUpdate(context);
     }
-    final anchorTop = _terminalOverflowMenuAnchorTopCache;
-    final maxHeight = resolveTerminalOverflowMenuMaxHeight(
+    return resolveTerminalOverflowMenuMaxHeight(
       mediaQuery: mediaQuery,
       isMobilePlatform: isMobilePlatform,
-      anchorTop: anchorTop,
+      anchorTop: _terminalOverflowMenuAnchorTopCache,
     );
-    return TerminalMenuStyles.overflowMenuStyle(context, maxHeight: maxHeight);
   }
 
   EdgeInsetsGeometry _terminalOverflowMenuReservedPadding({
@@ -1759,16 +1758,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required IconData icon,
     required String label,
     required List<Widget> menuChildren,
-  }) => SubmenuButton(
-    alignmentOffset: const Offset(TerminalMenuStyles.cascadeGap, 0),
-    style: TerminalMenuStyles.overflowItemButtonStyle(context),
-    leadingIcon: Icon(icon, size: TerminalMenuStyles.iconSize),
-    menuStyle: _terminalOverflowMenuStyle(
+  }) => TerminalOverflowSubmenuButton(
+    icon: icon,
+    label: label,
+    maxHeight: _terminalOverflowMenuMaxHeight(
       context: context,
       isMobilePlatform: isMobile,
     ),
     menuChildren: menuChildren,
-    child: Text(label),
   );
 
   Widget _terminalOverflowMenuDivider(BuildContext context) =>
@@ -12074,9 +12071,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     key: _terminalOverflowMenuButtonKey,
     childFocusNode: TerminalMenuStyles.anchorFocusNode,
     crossAxisUnconstrained: false,
-    style: _terminalOverflowMenuStyle(
-      context: context,
-      isMobilePlatform: isMobile,
+    style: TerminalMenuStyles.overflowMenuStyle(
+      context,
+      maxHeight: _terminalOverflowMenuMaxHeight(
+        context: context,
+        isMobilePlatform: isMobile,
+      ),
     ),
     reservedPadding: _terminalOverflowMenuReservedPadding(
       context: context,

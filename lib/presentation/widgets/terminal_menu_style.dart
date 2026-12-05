@@ -12,6 +12,22 @@ class TerminalMenuStyles {
   /// Gap between a menu and an adjacent cascading menu.
   static const cascadeGap = 8.0;
 
+  /// How far an overflow submenu sits over the edge of the menu it opens from.
+  static const cascadeOverlap = 6.0;
+
+  /// Narrowest an overflow menu is when the screen has room for it.
+  static const overflowMenuMinWidth = 224.0;
+
+  /// Widest an overflow menu grows before its labels wrap.
+  static const overflowMenuMaxWidth = 280.0;
+
+  /// Clear strip on each side of an overflow menu panel.
+  ///
+  /// `MenuAnchor` places a menu flush against the safe area and uses its
+  /// `reservedPadding` only to limit the menu's size, so the panel carries
+  /// its own distance from the screen edge.
+  static const overflowMenuGutter = screenMargin;
+
   /// Height of each terminal menu row.
   static const itemHeight = 44.0;
 
@@ -88,14 +104,18 @@ class TerminalMenuStyles {
   /// On dark themes depth comes from the Raised Slate surface and 1px hairline
   /// border at elevation 0; light themes keep restrained elevation alongside
   /// the same hairline border.
+  ///
+  /// [minWidth] and [maxWidth] size the visible panel. The menu is laid out
+  /// [overflowMenuGutter] wider on each side.
   static MenuStyle overflowMenuStyle(
     BuildContext context, {
+    double minWidth = overflowMenuMinWidth,
+    double maxWidth = overflowMenuMaxWidth,
     double? maxHeight,
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
-    final maxWidth = _overflowMenuMaxWidth(context);
     return MenuStyle(
       backgroundColor: WidgetStatePropertyAll<Color>(surfaceColor(context)),
       elevation: WidgetStatePropertyAll<double>(isDark ? 0 : 1),
@@ -103,32 +123,26 @@ class TerminalMenuStyles {
         isDark ? Colors.transparent : theme.shadowColor.withAlpha(32),
       ),
       shape: WidgetStatePropertyAll<OutlinedBorder>(
-        RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(borderRadius),
-          side: BorderSide(color: colorScheme.outline),
+        _GutteredBorder(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: BorderSide(color: colorScheme.outline),
+          ),
         ),
       ),
       padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
-        EdgeInsets.symmetric(vertical: overflowMenuVerticalPadding),
+        EdgeInsets.symmetric(
+          horizontal: overflowMenuGutter,
+          vertical: overflowMenuVerticalPadding,
+        ),
       ),
-      minimumSize: WidgetStatePropertyAll(Size(maxWidth.clamp(0.0, 224.0), 0)),
-      maximumSize: WidgetStatePropertyAll(
-        Size(maxWidth, maxHeight ?? double.infinity),
+      minimumSize: WidgetStatePropertyAll<Size>(
+        Size(minWidth + 2 * overflowMenuGutter, 0),
+      ),
+      maximumSize: WidgetStatePropertyAll<Size>(
+        Size(maxWidth + 2 * overflowMenuGutter, maxHeight ?? double.infinity),
       ),
     );
-  }
-
-  // Leave room for both panels so Material can flip a submenu to the other
-  // side of its trigger instead of clamping it over the parent.
-  static double _overflowMenuMaxWidth(BuildContext context) {
-    final media = MediaQuery.of(context);
-    final available =
-        media.size.width -
-        media.padding.horizontal -
-        media.viewInsets.horizontal -
-        2 * screenMargin -
-        cascadeGap;
-    return (available / 2).clamp(0.0, 280.0);
   }
 
   /// Returns the shared terminal menu button style.
@@ -152,20 +166,24 @@ class TerminalMenuStyles {
   ///
   /// Primary labels use [ColorScheme.onSurface] while resting icons step back
   /// to [ColorScheme.onSurfaceVariant]. Destructive actions pair
-  /// [ColorScheme.error] ink with an explicit icon.
+  /// [ColorScheme.error] ink with an explicit icon. A row whose submenu is
+  /// [open] stays filled, which ties the submenu to the row it came from.
   static ButtonStyle overflowItemButtonStyle(
     BuildContext context, {
     bool destructive = false,
+    bool open = false,
   }) => ButtonStyle(
     minimumSize: const WidgetStatePropertyAll<Size>(Size(0, itemHeight)),
-    // SubmenuButton lays its contents out at their intrinsic width even
-    // when the outer menu is constrained. Wrap labels inside the panel.
-    maximumSize: WidgetStatePropertyAll(
-      Size(_overflowMenuMaxWidth(context), double.infinity),
-    ),
     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    backgroundColor: open
+        ? WidgetStatePropertyAll<Color>(
+            Theme.of(context).colorScheme.onSurface.withAlpha(26),
+          )
+        : null,
+    // The vertical padding only shows on a label that wraps, where it keeps
+    // the row's lines apart from the rows above and below.
     padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
-      EdgeInsets.symmetric(horizontal: itemHorizontalPadding),
+      EdgeInsets.symmetric(horizontal: itemHorizontalPadding, vertical: 6),
     ),
     foregroundColor: WidgetStateProperty.resolveWith<Color?>((states) {
       final colorScheme = Theme.of(context).colorScheme;
@@ -251,4 +269,56 @@ class TerminalMenuStyles {
   static final _shape = RoundedRectangleBorder(
     borderRadius: BorderRadius.circular(borderRadius),
   );
+}
+
+/// Draws [shape] inside the left and right gutters of an overflow menu.
+///
+/// The menu's fill, clip, shadow and hit area all follow this border, so the
+/// gutters stay clear and a tap in one lands on whatever is behind the menu.
+@immutable
+class _GutteredBorder extends OutlinedBorder {
+  _GutteredBorder(this.shape) : super(side: shape.side);
+
+  final OutlinedBorder shape;
+
+  Rect _panel(Rect rect) => Rect.fromLTRB(
+    rect.left + TerminalMenuStyles.overflowMenuGutter,
+    rect.top,
+    rect.right - TerminalMenuStyles.overflowMenuGutter,
+    rect.bottom,
+  );
+
+  @override
+  EdgeInsetsGeometry get dimensions => shape.dimensions.add(
+    const EdgeInsets.symmetric(
+      horizontal: TerminalMenuStyles.overflowMenuGutter,
+    ),
+  );
+
+  @override
+  Path getInnerPath(Rect rect, {TextDirection? textDirection}) =>
+      shape.getInnerPath(_panel(rect), textDirection: textDirection);
+
+  @override
+  Path getOuterPath(Rect rect, {TextDirection? textDirection}) =>
+      shape.getOuterPath(_panel(rect), textDirection: textDirection);
+
+  @override
+  void paint(Canvas canvas, Rect rect, {TextDirection? textDirection}) =>
+      shape.paint(canvas, _panel(rect), textDirection: textDirection);
+
+  @override
+  OutlinedBorder copyWith({BorderSide? side}) =>
+      _GutteredBorder(shape.copyWith(side: side));
+
+  @override
+  ShapeBorder scale(double t) =>
+      _GutteredBorder(shape.scale(t) as OutlinedBorder);
+
+  @override
+  bool operator ==(Object other) =>
+      other is _GutteredBorder && other.shape == shape;
+
+  @override
+  int get hashCode => Object.hash(_GutteredBorder, shape);
 }
