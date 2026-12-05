@@ -1,10 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:xterm/xterm.dart' show TerminalStyle;
 
 import '../../app/theme.dart';
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage.dart';
 import '../../domain/models/monetization.dart';
+import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/monetization_service.dart';
@@ -12,8 +14,10 @@ import '../../domain/services/ssh_service.dart';
 import '../view_models/agent_management_view_model.dart';
 import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_usage_summary.dart';
+import '../widgets/monkey_terminal_view.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/system_vertical_bar.dart';
+import '../widgets/terminal_text_style.dart';
 import 'agent_management_presentation.dart';
 
 /// Manages coding-agent CLIs and ACP adapters on an active remote host.
@@ -577,7 +581,7 @@ class _RuntimeSection extends StatelessWidget {
         queued: queuedActions.contains(id),
         rechecking: recheckingActions.contains(id),
         locked: locked,
-        actionOutput: actionOutput[id]?.text,
+        actionOutput: actionOutput[id],
         onAction: () => onAction(runtime),
         onRecheck: () => onRecheck(runtime),
       );
@@ -858,7 +862,7 @@ class _RuntimeRow extends StatefulWidget {
   final bool queued;
   final bool rechecking;
   final bool locked;
-  final String? actionOutput;
+  final TerminalTranscript? actionOutput;
   final AgentUsage? usage;
   final bool checkingUsage;
   final VoidCallback onAction;
@@ -1089,26 +1093,74 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                       runtime.latestVersion == null)
                     const Text('No installation details detected yet.'),
                 ],
-                if (widget.busy &&
-                    widget.actionOutput != null &&
-                    widget.actionOutput!.trim().isNotEmpty) ...[
+                if (widget.actionOutput case final output?
+                    when widget.busy && output.hasText) ...[
                   const SizedBox(height: 12),
-                  const Divider(height: 1),
-                  const SizedBox(height: 8),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 88),
-                    child: SingleChildScrollView(
-                      reverse: true,
-                      child: SelectableText(
-                        widget.actionOutput!.trim(),
-                        style: FluttyTheme.monoStyle.copyWith(fontSize: 12),
-                      ),
-                    ),
+                  _ActionOutputTerminal(
+                    key: ValueKey('agent-output-${runtime.definition.id}'),
+                    output: output,
+                    label: runtime.definition.label,
                   ),
                 ],
               ],
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+/// A running install or update's output in a small read-only terminal sized
+/// to the row, so spinners and progress bars redraw in place.
+class _ActionOutputTerminal extends StatelessWidget {
+  const _ActionOutputTerminal({
+    required this.output,
+    required this.label,
+    super.key,
+  });
+
+  final TerminalTranscript output;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final terminalTheme = TerminalThemes.defaultThemeForBrightness(
+      theme.brightness,
+    );
+    const fontSize = 12.0;
+    const padding = 6.0;
+    // Six rows at the terminal's 1.2 line height, scaled with the text.
+    final height =
+        6 * 1.2 * MediaQuery.textScalerOf(context).scale(fontSize) +
+        2 * padding +
+        1;
+    return Semantics(
+      container: true,
+      label: '$label output',
+      value: output.text,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        child: ColoredBox(
+          color: terminalTheme.background,
+          child: SizedBox(
+            height: height,
+            child: MonkeyTerminalView(
+              output.terminal,
+              theme: terminalTheme.toXtermTheme(),
+              textStyle: TerminalStyle.fromTextStyle(
+                resolveMonospaceTextStyle(
+                  'JetBrains Mono',
+                  platform: theme.platform,
+                  fontSize: fontSize,
+                ),
+              ),
+              padding: const EdgeInsets.all(padding),
+              readOnly: true,
+              hardwareKeyboardOnly: true,
+            ),
+          ),
         ),
       ),
     );

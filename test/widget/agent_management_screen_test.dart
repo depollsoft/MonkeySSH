@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
+import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 
 import '../helpers/mocks.dart';
 
@@ -1173,6 +1174,49 @@ void main() {
           service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
     ).called(2);
   });
+  testWidgets('live update output plays in a small terminal', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final definition = agentCliRuntimeDefinitions.first;
+    final result = Completer<AgentRuntimeActionResult>();
+    late ValueChanged<String> output;
+    when(
+      () => service.installOrUpdate(
+        session,
+        definition,
+        update: true,
+        current: runtimes.first,
+        onOutput: any(named: 'onOutput'),
+      ),
+    ).thenAnswer((invocation) {
+      output = invocation.namedArguments[#onOutput] as ValueChanged<String>;
+      return result.future;
+    });
+    await pumpScreen(tester);
+    final panel = find.byKey(const ValueKey('agent-output-cli:claude'));
+
+    await tester.tap(find.byKey(const ValueKey('agent-action-cli:claude')));
+    await pumpFrames(tester);
+    expect(panel, findsNothing);
+
+    output('\x1b[999D\x1b[J◐  Updating');
+    output('\x1b[999D\x1b[J◓  Updating.');
+    await pumpFrames(tester);
+    expect(
+      find.descendant(of: panel, matching: find.byType(MonkeyTerminalView)),
+      findsOneWidget,
+    );
+    final node = tester.getSemantics(panel);
+    expect(node.label, '${definition.label} output');
+    expect(node.value, '◓  Updating.');
+
+    result.complete(
+      const AgentRuntimeActionResult(succeeded: true, output: 'updated'),
+    );
+    await tester.pumpAndSettle();
+    expect(panel, findsNothing);
+    semantics.dispose();
+  });
+
   for (final returnsFailure in [false, true]) {
     testWidgets(
       'recheck ${returnsFailure ? 'returned failure' : 'exception'} shows an error dialog and restores the row',

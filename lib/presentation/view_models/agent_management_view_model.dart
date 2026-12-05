@@ -40,8 +40,8 @@ class AgentManagementViewModel extends ChangeNotifier {
   List<AgentRuntimeInfo> runtimes = const [];
   final Set<String> runningActions = <String>{};
 
-  /// Live output of each running action, played through a terminal so
-  /// spinners and progress bars redraw in place.
+  /// Live output of each running action, played through a terminal the row
+  /// shows, so spinners and progress bars redraw in place.
   final Map<String, TerminalTranscript> actionOutput =
       <String, TerminalTranscript>{};
   bool refreshing = false;
