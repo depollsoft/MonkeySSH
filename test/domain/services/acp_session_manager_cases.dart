@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_activity.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -4486,12 +4487,17 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
       });
 
-      test('cancel notifies the agent', () async {
+      test('cancel notifies the agent without stranding idle promptStatus in '
+          'cancelling', () async {
         final key = await startCopilot();
         await manager.cancelPrompt(key);
         final server = connector.servers[key.bridgeId]!;
         await _pump();
         expect(server.cancelledSessions, [key.acpSessionId]);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
       });
     });
 
@@ -7902,6 +7908,88 @@ void registerDomainServicesAcpSessionManagerTests() {
         final afterExit = manager.state.byKeyValue(key.value)!.backgroundWork;
         expect(afterExit.commands, isEmpty);
         expect(afterExit.watches['toolu_mon']?.description, 'CI checks');
+      });
+
+      test('Copilot CLI async bash clears active work once read_bash reports '
+          'shell_exit', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+        final promptFuture = manager.prompt(key, const [
+          AcpTextContent('run async'),
+        ]);
+        await _pump();
+
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_copilot_async',
+            'title': 'sleep 2 && echo ok',
+            'kind': 'execute',
+            'status': 'pending',
+            'rawInput': {'command': 'sleep 2 && echo ok', 'mode': 'async'},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call_copilot_async',
+            'status': 'completed',
+            'content': [
+              {
+                'type': 'content',
+                'content': {
+                  'type': 'text',
+                  'text': '<command started in background with shellId: 0>',
+                },
+              },
+            ],
+            'rawOutput': {
+              'content': '<command started in background with shellId: 0>',
+              'structuredContent': {'shellId': '0'},
+            },
+          });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          hasLength(1),
+        );
+
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_copilot_read',
+            'title': 'Reading shell output',
+            'kind': 'read',
+            'status': 'pending',
+            'rawInput': {'shellId': '0', 'delay': 5},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call_copilot_read',
+            'status': 'completed',
+            'content': [
+              {
+                'type': 'content',
+                'content': {
+                  'type': 'text',
+                  'text': 'ok\n<shellId: 0 completed with exit code 0>',
+                },
+              },
+            ],
+            'rawOutput': {
+              'content': 'ok\n<shellId: 0 completed with exit code 0>',
+              'contents': [
+                {'type': 'shell_exit', 'shellId': '0', 'exitCode': 0},
+              ],
+              'structuredContent': {'shellId': '0'},
+            },
+          })
+          ..completeNextPrompt();
+        await promptFuture;
+        await _pump();
+
+        final done = manager.state.byKeyValue(key.value)!;
+        expect(done.promptStatus, AcpPromptStatus.idle);
+        expect(done.backgroundWork, AcpBackgroundWork.none);
+        expect(done.hasActiveWork, isFalse);
       });
     });
   });

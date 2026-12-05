@@ -50,6 +50,8 @@ class AcpBackgroundWorkTracker {
   final _calls = <String, AcpBackgroundToolView>{};
   final _wireToolIds = <String, String>{};
   final _snapshotWatchIds = <String>{};
+  final _excludedCommandIds = <String>{};
+  final _excludedWatchIds = <String>{};
   final _rootCalls = <String>{};
   AcpBackgroundWork _state = AcpBackgroundWork.none;
   DateTime? _lastAgentOutputAt;
@@ -114,6 +116,10 @@ class AcpBackgroundWorkTracker {
         scopeFor(entry.command.sessionId),
         entry.toolCallId,
       );
+      if (_excludedCommandIds.contains(id)) {
+        _recordExcluded(_excludedCommandIds, id);
+        continue;
+      }
       if (!commands.containsKey(id)) {
         commands[id] = entry.command;
         _wireToolIds[id] = entry.toolCallId;
@@ -127,6 +133,10 @@ class AcpBackgroundWorkTracker {
         scopeFor(entry.watch.sessionId),
         entry.toolCallId,
       );
+      if (_excludedWatchIds.contains(id)) {
+        _recordExcluded(_excludedWatchIds, id);
+        continue;
+      }
       if (!watches.containsKey(id)) {
         watches[id] = entry.watch;
         _wireToolIds[id] = entry.toolCallId;
@@ -155,12 +165,31 @@ class AcpBackgroundWorkTracker {
     final watches = <String, AcpLiveBackgroundWatch>{};
     for (final entry in snapshot.commands) {
       final id = acpScopedToolId(entry.command.sessionId, entry.toolCallId);
-      commands[id] = entry.command;
+      if (_excludedCommandIds.contains(id)) {
+        _recordExcluded(_excludedCommandIds, id);
+        continue;
+      }
+      final existing = _state.commands[id];
+      final cmd = entry.command;
+      commands[id] = cmd.taskId == null && existing?.taskId != null
+          ? AcpLiveBackgroundCommand(
+              sessionId: cmd.sessionId,
+              title: cmd.title,
+              description: cmd.description ?? existing!.description,
+              command: cmd.command ?? existing!.command,
+              taskId: existing!.taskId,
+              outputPath: cmd.outputPath ?? existing.outputPath,
+            )
+          : cmd;
       _wireToolIds[id] = entry.toolCallId;
     }
     for (final entry in snapshot.watches) {
       if (_expired(entry.watch, now)) continue;
       final id = acpScopedToolId(entry.watch.sessionId, entry.toolCallId);
+      if (_excludedWatchIds.contains(id)) {
+        _recordExcluded(_excludedWatchIds, id);
+        continue;
+      }
       watches[id] = entry.watch;
       _wireToolIds[id] = entry.toolCallId;
       _snapshotWatchIds.add(id);
@@ -216,6 +245,7 @@ class AcpBackgroundWorkTracker {
   /// [state] changed.
   bool endAgentTurn() {
     if (_disposed) return false;
+    _rootCalls.clear();
     final changed = _setAgentTurn(false);
     _schedule();
     return changed;
@@ -229,6 +259,8 @@ class AcpBackgroundWorkTracker {
     _calls.clear();
     _wireToolIds.clear();
     _snapshotWatchIds.clear();
+    _excludedCommandIds.clear();
+    _excludedWatchIds.clear();
     _rootCalls.clear();
     _lastAgentOutputAt = null;
     final changed = !_state.isEmpty;
@@ -292,9 +324,15 @@ class AcpBackgroundWorkTracker {
         status == AcpToolStatus.cancelled;
 
     final command = view.backgroundCommand;
-    if (view.exited || (finished && status != AcpToolStatus.completed)) {
-      commands.remove(id);
+    if (view.exited ||
+        view.isDisqualifiedCommand ||
+        (finished && status != AcpToolStatus.completed)) {
+      final removed = commands.remove(id) != null;
+      if (view.isDisqualifiedCommand || command != null || removed) {
+        _recordExcluded(_excludedCommandIds, id);
+      }
     } else if (command != null && status == AcpToolStatus.completed) {
+      _excludedCommandIds.remove(id);
       commands.remove(id);
       commands[id] = AcpLiveBackgroundCommand(
         sessionId: sessionId,
@@ -319,8 +357,11 @@ class AcpBackgroundWorkTracker {
     if (status == AcpToolStatus.failed ||
         status == AcpToolStatus.cancelled ||
         view.isDisqualifiedWatch) {
-      watches.remove(id);
+      final removed = watches.remove(id) != null;
       _snapshotWatchIds.remove(id);
+      if (view.isDisqualifiedWatch || watch != null || removed) {
+        _recordExcluded(_excludedWatchIds, id);
+      }
     } else if (watch != null && watchActive) {
       final now = _clock();
       final startedAt = existingWatch?.startedAt ?? now;
@@ -343,6 +384,7 @@ class AcpBackgroundWorkTracker {
             existingWatch?.expiresAt ?? startedAt.add(defaultWatchTimeout);
       }
       if (expiresAt == null || now.isBefore(expiresAt)) {
+        _excludedWatchIds.remove(id);
         final taskId =
             !watch.hasExplicitTaskId &&
                 existingWatch != null &&
@@ -391,6 +433,33 @@ class AcpBackgroundWorkTracker {
       );
     }
 
+    final exitedCommandIds = view.exitedCommandTaskIds;
+    if (exitedCommandIds.isNotEmpty) {
+      commands.removeWhere(
+        (_, item) =>
+            item.taskId != null &&
+            exitedCommandIds.contains(item.taskId) &&
+            (sameScope == null || sameScope(item.sessionId)),
+      );
+    }
+
+    for (final oldId in _state.commands.keys) {
+      if (!commands.containsKey(oldId)) {
+        _recordExcluded(_excludedCommandIds, oldId);
+        if (!watches.containsKey(oldId)) {
+          _calls.remove(oldId);
+        }
+      }
+    }
+    for (final oldId in _state.watches.keys) {
+      if (!watches.containsKey(oldId)) {
+        _recordExcluded(_excludedWatchIds, oldId);
+        if (!commands.containsKey(oldId)) {
+          _calls.remove(oldId);
+        }
+      }
+    }
+
     if (!finished || commands.containsKey(id) || watches.containsKey(id)) {
       _calls[id] = view;
       while (_calls.length > _maxTrackedCalls) {
@@ -417,6 +486,15 @@ class AcpBackgroundWorkTracker {
       (id, _) => !commands.containsKey(id) && !watches.containsKey(id),
     );
     _snapshotWatchIds.retainAll(watches.keys);
+  }
+
+  static void _recordExcluded(Set<String> excluded, String id) {
+    excluded
+      ..remove(id)
+      ..add(id);
+    while (excluded.length > _maxTrackedCalls) {
+      excluded.remove(excluded.first);
+    }
   }
 
   static void _trim(Map<String, Object> items) {

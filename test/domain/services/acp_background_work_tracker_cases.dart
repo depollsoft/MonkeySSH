@@ -525,6 +525,7 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       expect(projected.watches, isEmpty);
 
       // Explicit failure also retracts a snapshot-backed watch.
+      harness.tracker.reset();
       harness.tracker.replaceSnapshot(snapshot);
       harness.tracker.observe(
         scope: 'root',
@@ -544,6 +545,7 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
 
       // Persistent monitor with timeout_ms stays persistent both locally and
       // when a sparse update after a snapshot carries timeoutMs.
+      harness.tracker.reset();
       harness.tracker.replaceSnapshot(snapshot);
       harness.tracker.observe(
         scope: 'root',
@@ -579,6 +581,357 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       );
       expect(projected.watches['mon_live']?.expiresAt, isNull);
       expect(projected.watches['mon_persist_local']?.expiresAt, isNull);
+    });
+
+    test('tracks Copilot CLI async shell with auto shellId and clears it on '
+        'read_bash shell_exit or nameless stop_bash', () {
+      // Start async shell without explicit shellId in rawInput, scoped like
+      // `_BridgeAttachment`.
+      final harness = _Harness()
+        ..feed(
+          [
+            {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'call_async_1',
+              'title': 'sleep 2 && echo ok',
+              'kind': 'execute',
+              'status': 'pending',
+              'rawInput': {
+                'command': 'sleep 2 && echo ok',
+                'description': 'Sleep and print ok',
+                'mode': 'async',
+              },
+            },
+            {
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'call_async_1',
+              'status': 'completed',
+              'content': [
+                {
+                  'type': 'content',
+                  'content': {
+                    'type': 'text',
+                    'text': '<command started in background with shellId: 0>',
+                  },
+                },
+              ],
+              'rawOutput': {
+                'content': '<command started in background with shellId: 0>',
+                'structuredContent': {'shellId': '0'},
+              },
+            },
+          ],
+          scope: 'root',
+          promptOpen: true,
+        );
+      var projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.commands.keys, ['call_async_1']);
+      expect(projected.commands['call_async_1']?.taskId, '0');
+
+      // An older bridge snapshot omitting taskId must not wipe local taskId.
+      final olderSnapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_async_1',
+            'title': 'sleep 2 && echo ok',
+            'command': 'sleep 2 && echo ok',
+          },
+        ],
+        'watches': const <Object?>[],
+      })!;
+      harness.tracker.replaceSnapshot(olderSnapshot);
+      projected = harness.tracker.project(
+        ownsSession: (id) => id == 'root',
+        scopeFor: (id) => id == 'root' ? null : id,
+      );
+      expect(projected.commands['call_async_1']?.taskId, '0');
+
+      // Detached Copilot services do not enter active background commands.
+      harness.feed(
+        [
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_detached_1',
+            'title': 'npm run dev',
+            'kind': 'execute',
+            'status': 'completed',
+            'rawInput': {
+              'command': 'npm run dev',
+              'mode': 'async',
+              'detach': true,
+            },
+            'rawOutput': {
+              'content':
+                  '<command started in detached background with shellId: 9>',
+              'structuredContent': {'shellId': '9'},
+            },
+          },
+        ],
+        scope: 'root',
+        promptOpen: true,
+      );
+      expect(harness.tracker.state.commands, hasLength(1));
+
+      // Polling read_bash while still running keeps the command active.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_poll',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 1},
+          'rawOutput': {
+            'content': '<command with shellId: 0 is still running after 1s>',
+            'structuredContent': {'shellId': '0'},
+          },
+        }),
+        promptOpen: true,
+      );
+      expect(harness.tracker.state.commands, hasLength(1));
+
+      // read_bash reporting shell_exit clears the command.
+      harness.tracker.observe(
+        scope: 'root',
+        sessionId: 'root',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_done',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 5},
+          'rawOutput': {
+            'content': 'ok\n<shellId: 0 completed with exit code 0>',
+            'contents': [
+              {'type': 'shell_exit', 'shellId': '0', 'exitCode': 0},
+            ],
+            'structuredContent': {'shellId': '0'},
+          },
+        }),
+        promptOpen: true,
+      );
+      expect(harness.tracker.state.commands, isEmpty);
+
+      // Start a second async shell and stop it via nameless stop_bash.
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_async_2',
+          'title': 'sleep 60',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': 'sleep 60', 'mode': 'async'},
+          'rawOutput': {
+            'content': '<command started in background with shellId: 1>',
+            'structuredContent': {'shellId': '1'},
+          },
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.commands, hasLength(1));
+
+      harness.feed([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_stop_1',
+          'title': 'Stopping shell session',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'shellId': '1'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command with id: 1 stopped>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command with id: 1 stopped>',
+            'structuredContent': {'shellId': '1'},
+          },
+        },
+      ], promptOpen: true);
+      expect(harness.tracker.state.commands, isEmpty);
+    });
+
+    test('legacy bridge snapshots do not reinstate locally excluded commands '
+        'or watches and respect session scoping', () {
+      final harness = _Harness()
+        // 1. Live detached service and durable cron in sess-a are excluded locally.
+        ..feed(
+          [
+            {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'call_det',
+              'title': 'npm run dev',
+              'kind': 'execute',
+              'status': 'completed',
+              'rawInput': {
+                'command': 'npm run dev',
+                'mode': 'async',
+                'detach': true,
+              },
+              'rawOutput': {
+                'content':
+                    '<command started in detached background with shellId: 9>',
+                'structuredContent': {'shellId': '9'},
+              },
+            },
+            {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'cron_dur',
+              'title': 'CronCreate',
+              'status': 'completed',
+              'rawInput': {
+                'cron': '0 9 * * *',
+                'prompt': 'Daily',
+                'durable': true,
+              },
+            },
+          ],
+          scope: 'sess-a',
+          promptOpen: true,
+        );
+      expect(harness.tracker.state.commands, isEmpty);
+      expect(harness.tracker.state.watches, isEmpty);
+
+      // An older bridge still treats detach=true and durable crons as active
+      // and sends a snapshot after the live completion update. Exclusions are
+      // scoped to sess-a, so sess-b's items with the same toolCallId stay live.
+      final legacySnapshot = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': [
+          {
+            'sessionId': 'sess-a',
+            'toolCallId': 'call_det',
+            'title': 'npm run dev',
+            'command': 'npm run dev',
+          },
+          {
+            'sessionId': 'sess-b',
+            'toolCallId': 'call_det',
+            'title': 'sleep 30',
+            'command': 'sleep 30',
+            'taskId': 'b0',
+          },
+        ],
+        'watches': [
+          {
+            'sessionId': 'sess-a',
+            'toolCallId': 'cron_dur',
+            'taskId': 'cron_dur',
+            'kind': 'cron',
+            'startedAtMs': harness.now.millisecondsSinceEpoch,
+            'recurring': true,
+          },
+          {
+            'sessionId': 'sess-b',
+            'toolCallId': 'cron_dur',
+            'taskId': 'cron_dur',
+            'kind': 'cron',
+            'startedAtMs': harness.now.millisecondsSinceEpoch,
+            'recurring': true,
+          },
+        ],
+      })!;
+      harness.tracker.replaceSnapshot(legacySnapshot);
+      var projA = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-a',
+        scopeFor: (id) => id == 'sess-a' ? null : id,
+      );
+      var projB = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-b',
+        scopeFor: (id) => id == 'sess-b' ? null : id,
+      );
+      expect(projA.commands, isEmpty);
+      expect(projA.watches, isEmpty);
+      expect(projB.commands.keys, ['call_det']);
+      expect(projB.watches.keys, ['cron_dur']);
+
+      // 2. A command cleared locally via shell_exit stays excluded when a
+      // legacy bridge later re-emits it in a snapshot.
+      harness.tracker.observe(
+        scope: 'sess-b',
+        sessionId: 'sess-b',
+        update: AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_b0',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': 'b0', 'delay': 1},
+          'rawOutput': {
+            'contents': [
+              {'type': 'shell_exit', 'shellId': 'b0', 'exitCode': 0},
+            ],
+            'structuredContent': {'shellId': 'b0'},
+          },
+        }),
+        promptOpen: true,
+        sameScope: (other) => other == 'sess-b',
+      );
+      expect(harness.tracker.state.commands, isEmpty);
+
+      final changed = harness.tracker.replaceSnapshot(legacySnapshot);
+      expect(changed, isFalse);
+      expect(harness.tracker.state.commands, isEmpty);
+
+      // 3. adoptSnapshot honors the same exclusions until reset().
+      expect(
+        harness.tracker.adoptSnapshot(
+          legacySnapshot,
+          ownsSession: (_) => true,
+          scopeFor: (id) => id,
+        ),
+        isFalse,
+      );
+      expect(harness.tracker.state.commands, isEmpty);
+
+      harness.tracker.reset();
+      expect(harness.tracker.replaceSnapshot(legacySnapshot), isTrue);
+      projA = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-a',
+        scopeFor: (id) => id == 'sess-a' ? null : id,
+      );
+      projB = harness.tracker.project(
+        ownsSession: (id) => id == 'sess-b',
+        scopeFor: (id) => id == 'sess-b' ? null : id,
+      );
+      expect(projA.commands.keys, ['call_det']);
+      expect(projA.watches.keys, ['cron_dur']);
+      expect(projB.commands.keys, ['call_det']);
+      expect(projB.watches.keys, ['cron_dur']);
+    });
+
+    test('endAgentTurn clears orphaned root tool calls so later unprompted '
+        'turns still expire', () {
+      final harness = _Harness()
+        ..feed([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_cancelled_mid_flight',
+            'title': 'sleep 20',
+            'kind': 'execute',
+            'status': 'pending',
+          },
+        ], promptOpen: true);
+
+      // Turn ends (e.g. cancelled) without a terminal tool_call_update.
+      harness.tracker.endAgentTurn();
+
+      // A later unprompted update starts an unprompted turn that must expire
+      // after the idle timeout rather than staying pinned by the stale call.
+      harness.feed([probeAgentChunk('late note')]);
+      expect(harness.tracker.state.agentTurn, isTrue);
+      harness.elapse(const Duration(seconds: 8));
+      expect(harness.tracker.state.agentTurn, isFalse);
     });
   });
 }
