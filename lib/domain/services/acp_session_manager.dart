@@ -6952,6 +6952,47 @@ class _SessionController {
         _loadingTimelineBuilder ?? _timelineBuilder,
       );
     }
+    if (!notification.isReplay && !_isActivelyLoadingSession) {
+      final isChild = notification.sessionId != _key.acpSessionId;
+      switch (update) {
+        case AcpPlanUpdate(:final entries):
+          _diagnostics.info(
+            'acp.session',
+            'plan_update',
+            fields: {
+              'kind': isChild ? 'child_v1' : 'v1',
+              'providerId': _key.providerId,
+              'itemCount': entries.length,
+            },
+          );
+        case AcpActivityUpdate(kind: 'plan_update', :final fields):
+          final plan = AcpJson.objectField(fields, 'plan');
+          final planType =
+              AcpJson.string(plan ?? const {}, 'type') ?? 'unknown';
+          final rawEntries = plan?['entries'];
+          _diagnostics.info(
+            'acp.session',
+            'plan_update',
+            fields: {
+              'kind': isChild ? 'child_v2' : 'v2',
+              'planType': planType,
+              'providerId': _key.providerId,
+              'itemCount': rawEntries is List ? rawEntries.length : 0,
+            },
+          );
+        case AcpActivityUpdate(kind: 'plan_removed'):
+          _diagnostics.info(
+            'acp.session',
+            'plan_update',
+            fields: {
+              'kind': isChild ? 'child_v2_removed' : 'v2_removed',
+              'providerId': _key.providerId,
+            },
+          );
+        default:
+          break;
+      }
+    }
     _update((s) {
       var next = s.copyWith(lastActivityAt: _clock());
       if (update is AcpNoticeUpdate) {

@@ -16,6 +16,7 @@ class AcpSubagentRow extends StatelessWidget {
     required this.agent,
     required this.onTap,
     this.surface,
+    this.taskProgress,
     super.key,
   });
 
@@ -28,6 +29,10 @@ class AcpSubagentRow extends StatelessWidget {
   /// The fill the row sits on, which its status colors are made legible
   /// against. The page's when null.
   final Color? surface;
+
+  /// Optional task progress counter `(done, total)` from the child session's
+  /// latest checklist plan.
+  final ({int done, int total})? taskProgress;
 
   @override
   Widget build(BuildContext context) {
@@ -92,6 +97,10 @@ class AcpSubagentRow extends StatelessWidget {
             size: AcpCardMetrics.leadingExtent,
             color: statusColor,
           );
+    final progress = taskProgress;
+    final statusDisplay = progress == null
+        ? agent.statusLabel
+        : '${agent.statusLabel} · ${progress.done}/${progress.total}';
     return Semantics(
       button: true,
       label: [
@@ -99,6 +108,8 @@ class AcpSubagentRow extends StatelessWidget {
         agent.title,
         ?description,
         agent.statusLabel,
+        if (progress != null)
+          '${progress.done} of ${progress.total} tasks complete',
         if (activity != null) activity.call.reason ?? activity.call.title,
         if (activity != null && activity.additionalCount > 0)
           '${activity.additionalCount} more',
@@ -154,7 +165,7 @@ class AcpSubagentRow extends StatelessWidget {
                           maxWidth: constraints.maxWidth * .42,
                         ),
                         child: Text(
-                          agent.statusLabel,
+                          statusDisplay,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: AcpChatTypography.monoStyleOf(context)

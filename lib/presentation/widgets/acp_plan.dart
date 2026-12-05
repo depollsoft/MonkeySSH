@@ -2,6 +2,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_markdown.dart';
@@ -13,6 +14,15 @@ extension AcpPlanItemStatusPresentation on AcpPlanItemStatus {
     AcpPlanItemStatus.pending => Icons.radio_button_unchecked,
     AcpPlanItemStatus.inProgress => Icons.adjust,
     AcpPlanItemStatus.completed => Icons.check_circle,
+    AcpPlanItemStatus.skipped => Icons.remove_circle_outline,
+  };
+
+  /// Spoken status label for screen readers.
+  String get semanticLabel => switch (this) {
+    AcpPlanItemStatus.pending => 'Pending',
+    AcpPlanItemStatus.inProgress => 'In progress',
+    AcpPlanItemStatus.completed => 'Completed',
+    AcpPlanItemStatus.skipped => 'Skipped',
   };
 }
 
@@ -55,7 +65,7 @@ class AcpPlanView extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final total = plan.totalCount;
-    final completed = plan.completedCount;
+    final completed = plan.finishedCount;
     final isFileReference = plan.isFileReference;
     final fileTarget = plan.path ?? plan.uri;
 
@@ -125,9 +135,11 @@ class AcpPlanView extends StatelessWidget {
                   borderRadius: BorderRadius.circular(2),
                   child: LinearProgressIndicator(
                     value: plan.progress,
-                    minHeight: 4,
+                    minHeight: 3,
                     backgroundColor: scheme.outlineVariant,
-                    valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      scheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
               ],
@@ -306,19 +318,27 @@ class _PlanItemRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final completed = item.status == AcpPlanItemStatus.completed;
+    final finished =
+        item.status == AcpPlanItemStatus.completed ||
+        item.status == AcpPlanItemStatus.skipped;
     final inProgress = item.status == AcpPlanItemStatus.inProgress;
-    final statusWord = completed
-        ? 'Completed'
-        : inProgress
-        ? 'In progress'
-        : 'Pending';
-    final iconColor = completed || inProgress
-        ? scheme.primary
+    final statusWord = item.status.semanticLabel;
+    // One Signal Rule: Signal Teal marks only the active in-progress step.
+    // Completed, skipped, and pending steps stay muted and rely on icon shape.
+    final iconColor = inProgress
+        ? legibleColor(
+            scheme.primary,
+            background: theme.scaffoldBackgroundColor,
+          )
         : scheme.onSurfaceVariant;
+    final showHighPriority = !finished && item.priority == AcpPlanPriority.high;
     return Semantics(
       container: true,
-      label: '$statusWord, ${item.title}',
+      label: [
+        statusWord,
+        item.title,
+        if (showHighPriority) 'high priority',
+      ].join(', '),
       excludeSemantics: true,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
@@ -334,14 +354,32 @@ class _PlanItemRow extends StatelessWidget {
               child: Text(
                 item.title,
                 style: theme.textTheme.bodySmall?.copyWith(
-                  color: completed ? scheme.onSurfaceVariant : scheme.onSurface,
-                  decoration: completed
-                      ? TextDecoration.lineThrough
-                      : TextDecoration.none,
+                  color: finished ? scheme.onSurfaceVariant : scheme.onSurface,
                   fontWeight: inProgress ? FontWeight.w600 : FontWeight.w400,
                 ),
               ),
             ),
+            if (item.status == AcpPlanItemStatus.skipped) ...[
+              const SizedBox(width: FluttyTheme.spacingSm),
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Text(
+                  'skipped',
+                  style: AcpChatTypography.monoStyleOf(context)
+                      .copyWith(fontSize: 11, color: scheme.onSurfaceVariant),
+                ),
+              ),
+            ] else if (showHighPriority) ...[
+              const SizedBox(width: FluttyTheme.spacingSm),
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Text(
+                  'high',
+                  style: AcpChatTypography.monoStyleOf(context)
+                      .copyWith(fontSize: 11, color: scheme.onSurfaceVariant),
+                ),
+              ),
+            ],
           ],
         ),
       ),

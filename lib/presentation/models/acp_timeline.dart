@@ -328,20 +328,24 @@ Map<String, AcpToolCall> acpToolCallsById(Iterable<AcpTimelineEntry> entries) {
 }
 
 /// A plan / task list emitted by the assistant.
-
 final class AcpPlanEntry extends AcpTimelineEntry {
   /// Creates a plan entry.
   const AcpPlanEntry({
     required super.id,
     required this.plan,
     super.parentToolCallId,
+    this.updateSequence = 0,
   });
 
   /// The plan to render.
   final AcpPlan plan;
 
+  /// Monotonic update order used to pick the most recently updated plan when
+  /// multiple plans exist in the same conversation.
+  final int updateSequence;
+
   @override
-  List<Object?> get props => [id, plan];
+  List<Object?> get props => [id, plan, updateSequence];
 }
 
 /// A tool call and its (possibly merged) updates.
@@ -1565,6 +1569,9 @@ enum AcpPlanItemStatus {
 
   /// Completed.
   completed,
+
+  /// Skipped, cancelled, or no longer needed.
+  skipped,
 }
 
 /// Priority of a single plan item.
@@ -1636,15 +1643,36 @@ class AcpPlan extends Equatable {
       ((uri != null && uri!.trim().isNotEmpty) ||
           (path != null && path!.trim().isNotEmpty));
 
+  /// Whether this plan has structured checklist items.
+  bool get hasItems => items.isNotEmpty;
+
+  /// Whether this plan is a standalone Markdown or file/URI document without
+  /// checklist items.
+  bool get isDocument =>
+      items.isEmpty &&
+      ((markdown != null && markdown!.trim().isNotEmpty) || isFileReference);
+
   /// The number of completed items.
   int get completedCount =>
       items.where((i) => i.status == AcpPlanItemStatus.completed).length;
+
+  /// The number of finished items (completed or skipped/cancelled).
+  int get finishedCount => items
+      .where(
+        (i) =>
+            i.status == AcpPlanItemStatus.completed ||
+            i.status == AcpPlanItemStatus.skipped,
+      )
+      .length;
+
+  /// Whether this plan has items and every item is completed or skipped.
+  bool get isAllFinished => totalCount > 0 && finishedCount >= totalCount;
 
   /// The total number of items.
   int get totalCount => items.length;
 
   /// Completion fraction in the range `0.0`–`1.0`.
-  double get progress => totalCount == 0 ? 0 : completedCount / totalCount;
+  double get progress => totalCount == 0 ? 0 : finishedCount / totalCount;
 
   @override
   List<Object?> get props => [items, markdown, path, uri];

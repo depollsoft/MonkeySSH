@@ -484,7 +484,11 @@ final class _ExportWriter {
 }
 
 String _planItem(AcpPlanItem item) {
-  final mark = item.status == AcpPlanItemStatus.completed ? 'x' : ' ';
+  final mark = switch (item.status) {
+    AcpPlanItemStatus.completed => 'x',
+    AcpPlanItemStatus.skipped => '-',
+    AcpPlanItemStatus.pending || AcpPlanItemStatus.inProgress => ' ',
+  };
   return '- [$mark] ${_oneLine(item.title)}';
 }
 

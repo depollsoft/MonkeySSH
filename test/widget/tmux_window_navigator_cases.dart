@@ -2097,6 +2097,94 @@ void registerTmuxWindowNavigatorTests() {
           }
         });
 
+        testWidgets(
+          'renders mono task counter and muted done state on handle chip',
+          (tester) async {
+            final nativeKey = fakeAcpKey(acpSessionId: 'acp-1');
+            final acpManager = FakeAcpSessionManager(
+              sessions: [
+                fakeAcpSession(
+                  key: nativeKey,
+                  providerLabel: 'Claude Code',
+                  title: 'Tasks session',
+                ),
+              ],
+            );
+            addTearDown(acpManager.dispose);
+
+            final actions = AcpChatActionsController();
+            final owner = Object();
+            addTearDown(actions.dispose);
+            actions
+              ..attach(
+                owner,
+                openSearch: () {},
+                exportTranscript: () {},
+                resumeSession: () {},
+              )
+              ..updateActivityChip(
+                owner,
+                AcpChatActivityChip(
+                  label: '2 running',
+                  counter: '3/7',
+                  icon: Icons.graphic_eq_rounded,
+                  needsInput: false,
+                  onTap: () {},
+                ),
+              );
+
+            await pumpBar(
+              tester,
+              activeNativeAcpSessionKey: nativeKey,
+              nativeChatActions: actions,
+              acpManager: acpManager,
+              initiallyExpanded: false,
+            );
+
+            final chip = find.byKey(
+              const ValueKey('tmux-handle-activity-chip'),
+            );
+            expect(chip, findsOneWidget);
+            expect(
+              find.descendant(
+                of: chip,
+                matching: find.textContaining('2 running · 3/7'),
+              ),
+              findsOneWidget,
+            );
+            expect(
+              find.bySemanticsLabel('Ongoing activity: 2 running · 3/7'),
+              findsOneWidget,
+            );
+
+            actions.updateActivityChip(
+              owner,
+              AcpChatActivityChip(
+                label: 'done',
+                counter: '7/7',
+                counterLeads: true,
+                muted: true,
+                icon: Icons.task_alt,
+                needsInput: false,
+                onTap: () {},
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            expect(
+              find.descendant(
+                of: chip,
+                matching: find.textContaining('7/7 done'),
+              ),
+              findsOneWidget,
+            );
+            expect(
+              find.bySemanticsLabel('Ongoing activity: 7/7 done'),
+              findsOneWidget,
+            );
+          },
+        );
+
         // While its program waits on the user, a window's bell goes to the
         // slot the push for that request uses (one notification on Android)
         // and says what it waits for; otherwise it stays out of that slot so

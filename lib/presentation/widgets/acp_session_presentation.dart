@@ -10,9 +10,45 @@ import 'package:material_ui/material_ui.dart';
 import '../../domain/models/acp_background_work.dart';
 import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/acp_timeline.dart' show AcpActivityRecord;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+
+/// Computes `(completed, total)` for the session's latest root checklist plan,
+/// covering both ACP v1 [AcpSessionState.plan] and ACP v2 `plan_update`
+/// records.
+({int completed, int total}) acpCurrentPlanProgress(AcpSessionState session) {
+  bool isFinished(String status) => switch (status) {
+    'completed' || 'cancelled' || 'canceled' || 'skipped' || 'failed' => true,
+    _ => false,
+  };
+
+  if (session.plan.isNotEmpty) {
+    final done = session.plan
+        .where((entry) => isFinished(entry.status.value))
+        .length;
+    return (completed: done, total: session.plan.length);
+  }
+
+  AcpActivityRecord? latestV2;
+  for (final entry in session.timeline.entries) {
+    if (entry is! AcpActivityRecord ||
+        entry.scope != null ||
+        entry.kind != 'plan' ||
+        entry.fields['type'] != 'items') {
+      continue;
+    }
+    if (latestV2 == null || entry.updateSequence >= latestV2.updateSequence) {
+      latestV2 = entry;
+    }
+  }
+  if (latestV2 == null) return (completed: 0, total: 0);
+  final entries = AcpPlanUpdate.fromJson(latestV2.fields).entries;
+  if (entries.isEmpty) return (completed: 0, total: 0);
+  final done = entries.where((entry) => isFinished(entry.status.value)).length;
+  return (completed: done, total: entries.length);
+}
 
 /// A short, mono status label plus a color role for an ACP connection status.
 @immutable
@@ -81,6 +117,7 @@ final class AcpActivitySnapshot {
         watchingCount++;
       }
     }
+    final planProgress = acpCurrentPlanProgress(session);
     return AcpActivitySnapshot(
       status: session.status,
       promptStatus: session.promptStatus,
@@ -89,10 +126,8 @@ final class AcpActivitySnapshot {
           session.pendingPermissions.isNotEmpty ||
           session.pendingWrites.isNotEmpty ||
           session.pendingElicitations.isNotEmpty,
-      planItemCount: session.plan.length,
-      completedPlanItemCount: session.plan
-          .where((entry) => entry.status == AcpPlanStatus.completed)
-          .length,
+      planItemCount: planProgress.total,
+      completedPlanItemCount: planProgress.completed,
       watchingCount: watchingCount,
       scheduledCount: scheduledCount,
     );

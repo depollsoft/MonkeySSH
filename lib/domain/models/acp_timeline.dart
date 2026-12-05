@@ -782,6 +782,7 @@ final class AcpActivityRecord extends AcpTimelineEntry {
     required this.fields,
     required this.body,
     this.contentRevision = 0,
+    this.updateSequence = 0,
   });
   @override
   final int order;
@@ -800,6 +801,12 @@ final class AcpActivityRecord extends AcpTimelineEntry {
 
   /// Fingerprint of the latest full activity-body replacement, between chunks.
   final int contentRevision;
+
+  /// Monotonic sequence number of the latest update that touched this record.
+  ///
+  /// Because records stay at their first-seen [order] when patched in place,
+  /// [updateSequence] identifies which record was updated most recently.
+  final int updateSequence;
 
   /// Content assembled from snapshots and streamed chunks.
   final AcpMessageEntry body;
@@ -1394,6 +1401,7 @@ class AcpTimelineBuilder {
   final bool _recordTimestamps;
   final _queuedPrompts = <String, AcpMessageEntry>{};
   int _nextOrder = 0;
+  int _nextActivityUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
   AcpJsonMap? _openTailMeta;
@@ -2083,6 +2091,7 @@ class AcpTimelineBuilder {
       fields: Map.unmodifiable(fields),
       body: _boundedMessageEntry(body),
       contentRevision: revision,
+      updateSequence: ++_nextActivityUpdateSequence,
     );
     if (previous == null) {
       _entries.add(record);

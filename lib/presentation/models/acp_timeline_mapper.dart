@@ -303,7 +303,20 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
 
   final plan = _mapPlan(state.plan);
   if (plan != null) {
-    entries.add(AcpPlanEntry(id: 'plan', plan: plan));
+    var maxPlanUpdateSequence = 0;
+    for (final entry in entries) {
+      if (entry is AcpPlanEntry &&
+          entry.updateSequence > maxPlanUpdateSequence) {
+        maxPlanUpdateSequence = entry.updateSequence;
+      }
+    }
+    entries.add(
+      AcpPlanEntry(
+        id: 'plan',
+        plan: plan,
+        updateSequence: maxPlanUpdateSequence + 1,
+      ),
+    );
   }
 
   final usage = _mapUsage(state.usage);
@@ -380,7 +393,12 @@ AcpTimelineEntry? _mapActivity(
     };
     return plan == null
         ? null
-        : AcpPlanEntry(id: id, parentToolCallId: parent, plan: plan);
+        : AcpPlanEntry(
+            id: id,
+            parentToolCallId: parent,
+            plan: plan,
+            updateSequence: record.updateSequence,
+          );
   }
   if (record.kind == 'child') {
     final label = acpSubagentLabel(
@@ -2629,6 +2647,10 @@ AcpPlanItemStatus _mapPlanStatus(d.AcpPlanStatus status) =>
     switch (status.value) {
       'in_progress' => AcpPlanItemStatus.inProgress,
       'completed' => AcpPlanItemStatus.completed,
+      'cancelled' ||
+      'canceled' ||
+      'skipped' ||
+      'failed' => AcpPlanItemStatus.skipped,
       _ => AcpPlanItemStatus.pending,
     };
 

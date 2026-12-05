@@ -15,10 +15,20 @@ final class AcpChatActivityChip {
     required this.icon,
     required this.needsInput,
     required this.onTap,
+    this.counter,
+    this.counterLeads = false,
+    this.muted = false,
   });
 
-  /// Short status summary such as `1 queued` or `2 running`.
+  /// Short status summary such as `1 queued`, `2 running`, or a task title.
   final String label;
+
+  /// Optional mono task counter such as `3/7`.
+  final String? counter;
+
+  /// Whether [counter] precedes [label] (`3/7 Run tests`) instead of trailing
+  /// after a dot separator (`2 running · 3/7`).
+  final bool counterLeads;
 
   /// Semantic icon matching the ongoing-activity header.
   final IconData icon;
@@ -26,15 +36,30 @@ final class AcpChatActivityChip {
   /// Whether at least one activity is waiting on the user.
   final bool needsInput;
 
-  /// Opens the full ongoing-activity sheet for the active native chat.
+  /// Whether the chip shows a quiet completed or document state in muted ink
+  /// instead of Signal Teal.
+  final bool muted;
+
+  /// Opens the full agent-work sheet for the active native chat.
   final VoidCallback onTap;
 
-  /// Whether [other] displays the same icon, label, and urgency.
+  /// Plain-text summary for semantics and tooltips.
+  String get plainText {
+    final count = counter;
+    if (count == null || count.isEmpty) return label;
+    if (label.isEmpty) return count;
+    return counterLeads ? '$count $label' : '$label · $count';
+  }
+
+  /// Whether [other] displays the same icon, label, counter, and tone.
   bool matchesDisplay(AcpChatActivityChip? other) =>
       other != null &&
       other.label == label &&
+      other.counter == counter &&
+      other.counterLeads == counterLeads &&
       other.icon == icon &&
-      other.needsInput == needsInput;
+      other.needsInput == needsInput &&
+      other.muted == muted;
 }
 
 /// Forwards transcript and session actions to the currently mounted native chat.
@@ -46,6 +71,7 @@ class AcpChatActionsController {
   Object? _owner;
   Object? _chipOwner;
   VoidCallback? _openSearch;
+  VoidCallback? _openTasks;
   VoidCallback? _exportTranscript;
   VoidCallback? _resumeSession;
   VoidCallback? _openSettings;
@@ -99,6 +125,9 @@ class AcpChatActionsController {
   /// Opens the find bar over the transcript.
   void openSearch() => _openSearch?.call();
 
+  /// Opens the agent tasks and activity sheet focused on the tasks section.
+  void openTasks() => _openTasks?.call();
+
   /// Opens the Markdown export preview for the loaded transcript.
   void exportTranscript() => _exportTranscript?.call();
 
@@ -129,6 +158,7 @@ class AcpChatActionsController {
     required VoidCallback openSearch,
     required VoidCallback exportTranscript,
     required VoidCallback resumeSession,
+    VoidCallback? openTasks,
     VoidCallback? openSettings,
     VoidCallback? openModelProviders,
     VoidCallback? reconnect,
@@ -139,6 +169,7 @@ class AcpChatActionsController {
     final ownerChanged = !identical(_owner, owner);
     _owner = owner;
     _openSearch = openSearch;
+    _openTasks = openTasks;
     _exportTranscript = exportTranscript;
     _resumeSession = resumeSession;
     _openSettings = openSettings;
@@ -157,6 +188,7 @@ class AcpChatActionsController {
     if (!identical(_owner, owner)) return;
     _owner = null;
     _openSearch = null;
+    _openTasks = null;
     _exportTranscript = null;
     _resumeSession = null;
     _openSettings = null;

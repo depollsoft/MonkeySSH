@@ -71,9 +71,6 @@ enum AcpActivityPhase {
   /// A monitor, watch, or scheduled wakeup is waiting passively in the
   /// background.
   waiting,
-
-  /// Remaining checklist work, independent of execution.
-  plan,
 }
 
 /// The kind of work to identify in the disclosure.
@@ -89,9 +86,6 @@ enum AcpActivityKind {
 
   /// A permission, file write, or elicitation.
   decision,
-
-  /// A structured plan with unfinished steps.
-  checklist,
 
   /// A command the agent moved to the background.
   background,
@@ -147,25 +141,21 @@ class AcpOngoingItem {
   final DateTime? until;
 }
 
-/// Summarizes confirmed work, keeping plan progress outside execution counts.
+/// Summarizes confirmed live work (decisions, subagents, tools, background
+/// tasks, watches, schedules).
 String acpActivitySummary(
   List<AcpOngoingItem> items, {
   bool nameSingleAgent = true,
 }) {
+  if (items.isEmpty) return '';
   final counts = <AcpActivityPhase, int>{};
   for (final item in items) {
     counts.update(item.phase, (n) => n + 1, ifAbsent: () => 1);
   }
-  final live = items.where((item) => item.phase != AcpActivityPhase.plan);
-  if (live.isEmpty) {
-    return items.length == 1
-        ? 'Plan · ${items.single.detail}'
-        : '${items.length} unfinished plans';
-  }
   if (nameSingleAgent &&
-      live.length == 1 &&
-      live.first.kind == AcpActivityKind.subagent) {
-    final child = live.first;
+      items.length == 1 &&
+      items.first.kind == AcpActivityKind.subagent) {
+    final child = items.first;
     final verb = switch (child.phase) {
       _ when child.stop == AcpSubagentStop.stopping => 'is stopping',
       AcpActivityPhase.needsInput => 'needs input',
@@ -175,13 +165,13 @@ String acpActivitySummary(
     return '${child.title} $verb';
   }
   if (nameSingleAgent &&
-      live.length == 1 &&
-      live.first.phase == AcpActivityPhase.waiting) {
-    return live.first.title;
+      items.length == 1 &&
+      items.first.phase == AcpActivityPhase.waiting) {
+    return items.first.title;
   }
   var watching = 0;
   var scheduled = 0;
-  for (final item in live) {
+  for (final item in items) {
     if (item.phase != AcpActivityPhase.waiting) continue;
     if (item.kind == AcpActivityKind.schedule) {
       scheduled++;
@@ -211,7 +201,6 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   final decisions = <AcpOngoingItem>[];
   final work = <AcpOngoingItem>[];
-  final plans = <AcpOngoingItem>[];
   final blockedOwners = <String?>{};
   final blockedTools = <String>{};
   // A row leads with the reason its tool call gave, when it gave one.
@@ -347,24 +336,6 @@ List<AcpOngoingItem> acpOngoingActivity(
             target: target,
           );
         }
-      case AcpPlanEntry(:final plan):
-        if (plan.completedCount >= plan.totalCount) return;
-        final step =
-            plan.items
-                .where((i) => i.status == AcpPlanItemStatus.inProgress)
-                .firstOrNull ??
-            plan.items
-                .where((i) => i.status != AcpPlanItemStatus.completed)
-                .first;
-        plans.add(
-          AcpOngoingItem(
-            AcpActivityKind.checklist,
-            AcpActivityPhase.plan,
-            step.title,
-            '${plan.completedCount} of ${plan.totalCount} complete',
-            target,
-          ),
-        );
       default:
         break;
     }
@@ -456,6 +427,5 @@ List<AcpOngoingItem> acpOngoingActivity(
     ...decisions,
     ...work.where((i) => i.phase == AcpActivityPhase.needsInput),
     ...work.where((i) => i.phase != AcpActivityPhase.needsInput),
-    ...plans,
   ];
 }
