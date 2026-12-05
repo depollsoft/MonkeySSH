@@ -979,7 +979,7 @@ func (s *handoffBridgeState) stopTask(b *acpBridge, task *handoffTask, quiet boo
 		setupCancel()
 	}
 	var err error
-	if childSession != "" {
+	if setupCancel == nil && childSession != "" {
 		err = task.child.hostNotify("session/cancel", map[string]string{"sessionId": childSession})
 	}
 	s.withdrawRequests(b, task, "", true)
@@ -1241,7 +1241,7 @@ func (s *handoffBridgeState) driveTurn(
 			if setupCancel != nil {
 				setupCancel()
 			}
-			if !manuallyStopped && childSession != "" {
+			if !manuallyStopped && setupCancel == nil && childSession != "" {
 				_ = child.hostNotify("session/cancel", map[string]string{"sessionId": childSession})
 			}
 			if !manuallyStopped {
@@ -1346,7 +1346,10 @@ func (s *handoffBridgeState) driveTurn(
 		if !stopped && !timedOut {
 			task.childSession = session
 		}
+		task.setupCancel = nil
+		task.setupSession = ""
 		s.mu.Unlock()
+		cancel()
 		if stopped {
 			return handoffTaskCancelled, "It was stopped before it started."
 		}
