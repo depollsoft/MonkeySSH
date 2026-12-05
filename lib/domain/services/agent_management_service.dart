@@ -1559,19 +1559,24 @@ class AgentManagementService {
       ?guardedListener,
     ];
     bool requested() => observers.any((observer) => observer());
+    Map<String, AgentUsage>? latestPartial;
     late final Future<Map<String, AgentUsage>> check;
+    var registered = false;
     void notifyPartial(Map<String, AgentUsage> partial) {
       final copy = Map<String, AgentUsage>.unmodifiable(partial);
-      final currentEntry = _inFlightUsageChecks[session.connectionId];
-      if (currentEntry != null && identical(currentEntry.future, check)) {
-        _inFlightUsageChecks[session.connectionId] = (
-          session: currentEntry.session,
-          selection: currentEntry.selection,
-          observers: currentEntry.observers,
-          updateListeners: currentEntry.updateListeners,
-          latestPartial: copy,
-          future: check,
-        );
+      latestPartial = copy;
+      if (registered) {
+        final currentEntry = _inFlightUsageChecks[session.connectionId];
+        if (currentEntry != null && identical(currentEntry.future, check)) {
+          _inFlightUsageChecks[session.connectionId] = (
+            session: currentEntry.session,
+            selection: currentEntry.selection,
+            observers: currentEntry.observers,
+            updateListeners: currentEntry.updateListeners,
+            latestPartial: copy,
+            future: check,
+          );
+        }
       }
       if (updateListeners.isEmpty) return;
       for (final listener in List.of(updateListeners)) {
@@ -1599,9 +1604,10 @@ class AgentManagementService {
       selection: selection,
       observers: observers,
       updateListeners: updateListeners,
-      latestPartial: null,
+      latestPartial: latestPartial,
       future: check,
     );
+    registered = true;
     final result = await check;
     // Dispatched reads still cache useful responses and cooldowns, but cancelled
     // callers receive no result and cannot publish it into a different window.
@@ -2996,7 +3002,8 @@ String buildAgentMetadataProbeCommand(
     }
     return buildCompactWindowsPowerShellCommand(
       '$preamble'
-      '${_windowsParallelRecords(records, maxRunspacesExpr: r'if ($__flCustomNpmReg) { 4 } else { 12 }')}',
+      r'$__flMetaRs = if ($__flCustomNpmReg) { 4 } else { 12 }; '
+      '${_windowsParallelRecords(records, maxRunspacesExpr: r'$__flMetaRs')}',
     );
   }
 

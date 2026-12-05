@@ -85,7 +85,6 @@ class AgentManagementViewModel extends ChangeNotifier {
     _usageClock = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted && usage.isNotEmpty) notifyListeners();
     });
-    service().invalidateResolvedPath(session());
     unawaited(refresh(automatic: true));
   }
 

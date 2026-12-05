@@ -5133,6 +5133,101 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(secondPartials, hasLength(1));
     });
 
+    test('readUsage replays synchronously cached partial usage to late listeners before stdout arrives', () async {
+      final client = MockSshClient();
+      final discovery = _MockDiscovery();
+      final session = _remoteSession(client, connectionId: 926);
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+
+      final claude = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions[0],
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0.0',
+        executablePath: '/usr/local/bin/claude',
+      );
+      final copilot = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions[1],
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.0.0',
+        executablePath: '/usr/local/bin/copilot',
+      );
+
+      final stdout = StreamController<Uint8List>();
+      final done = Completer<void>();
+      final slowExec = _MockExecSession();
+      when(() => slowExec.channel).thenReturn(MockUnderlyingSshChannel());
+      when(() => slowExec.stdout).thenAnswer((_) => stdout.stream);
+      when(() => slowExec.stderr)
+          .thenAnswer((_) => const Stream<Uint8List>.empty());
+      when(() => slowExec.done).thenAnswer((_) => done.future);
+      when(() => slowExec.exitCode).thenReturn(0);
+      when(slowExec.close).thenReturn(null);
+
+      var execCall = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            execCall++;
+            if (execCall == 1) {
+              return _execOutput(
+                '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":10}]}\n',
+              );
+            }
+            return slowExec;
+          });
+
+      final service = _unlockedManagementService(discovery);
+      await service.readUsage(session, [claude]);
+
+      final firstPartials = <Map<String, AgentUsage>>[];
+      final secondPartials = <Map<String, AgentUsage>>[];
+      final first = service.readUsage(session, [
+        claude,
+        copilot,
+      ], onUpdate: firstPartials.add);
+      await pumpEventQueue();
+      expect(firstPartials, hasLength(1));
+      expect(firstPartials.single.keys, ['cli:claude']);
+
+      // Late-joining listener before any stdout arrives must immediately
+      // receive the cached claude snapshot.
+      final second = service.readUsage(session, [
+        claude,
+        copilot,
+      ], onUpdate: secondPartials.add);
+      await pumpEventQueue();
+      expect(secondPartials, hasLength(1));
+      expect(secondPartials.single.keys, ['cli:claude']);
+
+      stdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '__monkeyssh_usage__={"id":"copilot","status":"available","windows":[{"label":"Premium requests","usedPercent":30}]}\n',
+          ),
+        ),
+      );
+      await stdout.close();
+      done.complete();
+      await Future.wait([first, second]);
+      expect(secondPartials, hasLength(2));
+    });
+
+    test(
+      'Windows metadata probe computes runspace cap outside parentheses',
+      () {
+        final script = decodeEncodedPowerShell(
+          buildAgentMetadataProbeCommand(
+            agentRuntimeDefinitions,
+            windows: true,
+          ),
+        );
+        expect(script, isNot(contains('(if (')));
+        expect(
+          script,
+          contains(r'$__flMetaRs = if ($__flCustomNpmReg) { 4 } else { 12 };'),
+        );
+      },
+    );
+
     test('invalidateResolvedPath prevents stale probes from poisoning cache or reusing in-flight refresh', () async {
       final client = MockSshClient();
       final discovery = _MockDiscovery();

@@ -639,9 +639,12 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       expect(shouldContinue(), isFalse);
     });
 
-    test('initialize and recheck invalidate cached resolved PATH', () async {
+    test('explicit refresh and recheck invalidate cached resolved PATH while initialize preserves it', () async {
       model.initialize();
       await pumpEventQueue();
+      verifyNever(() => service.invalidateResolvedPath(session));
+
+      await model.refresh();
       verify(() => service.invalidateResolvedPath(session)).called(1);
 
       final target = runtimes.first;
