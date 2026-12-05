@@ -9997,21 +9997,36 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         (_) {},
         onError: (Object _, StackTrace _) {},
       );
-      return settledOpening.then(
-        (_) => _openServerOwnedNativeAcpWindow(
-          sshSession,
-          windowIndex: windowIndex,
-          windowId: windowId,
-          bridgeId: bridgeId,
-          providerId: providerId,
-          workingDirectory: workingDirectory,
-          requestedSessionId: requestedSessionId,
-          requestedSessionRef: requestedSessionRef,
-          requestGeneration: requestedGeneration,
-          restoringViewport: restoringViewport,
-          navigationGeneration: requestedNavigationGeneration,
-        ),
-      );
+      final tracksNavigation = requestGeneration == null;
+      if (tracksNavigation) {
+        _nativeAcpPendingNavigationGenerations.add(
+          requestedNavigationGeneration,
+        );
+      }
+      return settledOpening.then((_) async {
+        try {
+          await _openServerOwnedNativeAcpWindow(
+            sshSession,
+            windowIndex: windowIndex,
+            windowId: windowId,
+            bridgeId: bridgeId,
+            providerId: providerId,
+            workingDirectory: workingDirectory,
+            requestedSessionId: requestedSessionId,
+            requestedSessionRef: requestedSessionRef,
+            requestGeneration: requestedGeneration,
+            restoringViewport: restoringViewport,
+            navigationGeneration: requestedNavigationGeneration,
+          );
+        } finally {
+          if (tracksNavigation) {
+            _nativeAcpPendingNavigationGenerations.remove(
+              requestedNavigationGeneration,
+            );
+            await _retryPendingNativeAcpCloseRecovery();
+          }
+        }
+      });
     }
 
     final completer = Completer<void>();
