@@ -55,7 +55,8 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
             : buildAgentBatchProbeCommand(definitions, windows: true);
         var script = decodeEncodedPowerShell(command).replaceFirst(
           powerShellProfilePathPreamble,
-          '\$env:Path=${powerShellSingleQuote(root.path)} + [IO.Path]::PathSeparator + \$env:Path;',
+          '\$env:Path=${powerShellSingleQuote(root.path)} + [IO.Path]::PathSeparator + \$env:Path;'
+          '${metadata ? r"$env:NPM_CONFIG_REGISTRY='https://npm.internal.test';" : ''}',
         );
         if (!Platform.isWindows) {
           script = '\$env:Path=\$env:PATH; $script';
@@ -103,19 +104,23 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
   test('POSIX metadata requests overlap without mixing records', () async {
     final root = await Directory.systemTemp.createTemp('parallel-metadata-');
     addTearDown(() => root.delete(recursive: true));
-    final npm = File('${root.path}/.local/bin/npm');
-    await npm.parent.create(recursive: true);
-    await npm.writeAsString('''
+    final bin = Directory('${root.path}/.local/bin')
+      ..createSync(recursive: true);
+    final curl = File('${bin.path}/curl');
+    await curl.writeAsString('''
 #!/bin/sh
-[ "\$1" = view ] || exit 0
-touch '${root.path}/'"\$2".ready
+pkg=\$(printf '%s\n' "\$*" | sed -nE 's@.*registry\\.npmjs\\.org/([^/]+)/latest.*@\\1@p')
+[ -n "\$pkg" ] || exit 1
+touch '${root.path}/'"\$pkg".ready
 attempt=0
 while [ "\$(find '${root.path}' -name '*.ready' | wc -l | tr -d ' ')" -lt 2 ]; do
   attempt=\$((attempt+1)); [ "\$attempt" -lt 300 ] || exit 1; sleep 0.01
 done
-echo 1.2.3
+echo '{"version":"1.2.3"}'
 ''');
-    await Process.run('chmod', ['+x', npm.path]);
+    final npm = File('${bin.path}/npm')
+      ..writeAsStringSync('#!/bin/sh\nexit 1\n');
+    await Process.run('chmod', ['+x', curl.path, npm.path]);
     final definitions = [
       for (final name in ['alpha', 'beta'])
         AgentRuntimeDefinition(
@@ -141,7 +146,7 @@ echo 1.2.3
     final values = parseAgentMetadataProbeOutput(result.stdout as String);
     expect(values.keys, unorderedEquals(['cli:alpha', 'cli:beta']));
     expect(
-      values.values.map((v) => v.latestVersionOutput),
+      values.values.map((v) => parseAgentVersion(v.latestVersionOutput ?? '')),
       everyElement('1.2.3'),
     );
   }, skip: Platform.isWindows);

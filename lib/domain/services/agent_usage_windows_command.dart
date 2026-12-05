@@ -5,7 +5,11 @@ import 'dart:convert';
 import 'windows_remote_powershell.dart';
 
 /// Launches the stdin-delivered quota probe in the same environment as versions.
-String buildWindowsAgentUsageCommand(Map<String, String> executables) {
+String buildWindowsAgentUsageCommand(
+  Map<String, String> executables, {
+  Map<String, String> versions = const {},
+  String? resolvedPath,
+}) {
   final input = base64.encode(utf8.encode(jsonEncode(executables)));
   final missingNode = base64.encode(
     utf8.encode(
@@ -20,8 +24,16 @@ String buildWindowsAgentUsageCommand(Map<String, String> executables) {
       "process.env.MONKEYSSH_USAGE_PROBE='1';"
       "const r=require('readline').createInterface({input:process.stdin});"
       "r.once('line',s=>{r.close();eval(Buffer.from(s,'base64').toString())})";
+  final pathSetup = resolvedPath != null && resolvedPath.isNotEmpty
+      ? '\$env:Path=${powerShellSingleQuote(resolvedPath)};'
+            r"$ErrorActionPreference='SilentlyContinue';"
+            r"$ProgressPreference='SilentlyContinue';"
+      : powerShellProfilePathPreamble;
+  final versionsSetup = versions.isEmpty
+      ? ''
+      : '\$env:MONKEYSSH_AGENT_VERSIONS=${powerShellSingleQuote(jsonEncode(versions))};';
   return buildCompactWindowsPowerShellCommand(
-    '$powerShellProfilePathPreamble'
+    '$pathSetup$versionsSetup'
     // An SSH service can miss fnm/Volta PATH entries. npm launchers also live
     // beside their node.exe; use a resolved CLI's installation as a fallback.
     r'$__flNode=(Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source;'

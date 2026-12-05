@@ -1906,9 +1906,12 @@ esac
           reason: definition.id,
         );
         if (definition.officialVersionLookup != null) continue;
+        // Without a custom npm registry, direct registry HTTP runs first.
         expect(
-          snapshots[definition.id]?.latestVersionOutput,
-          '1.1.0',
+          parseAgentVersion(
+            snapshots[definition.id]?.latestVersionOutput ?? '',
+          ),
+          '1.2.0',
           reason: definition.id,
         );
       }
@@ -1926,16 +1929,19 @@ esac
         );
       }
     }
-    // A native or Bun installation may have no usable npm command.
-    npm.writeAsStringSync('#!/bin/sh\nexit 1\n');
-    final fallback = await Process.run(
+    // A custom npm registry prefers `npm view` over direct registry.npmjs.org.
+    final customRegistry = await Process.run(
       'bash',
       [script.path],
-      environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+      environment: {
+        'HOME': root.path,
+        'PATH': '${bin.path}:/usr/bin:/bin',
+        'NPM_CONFIG_REGISTRY': 'https://npm.internal.example',
+      },
       includeParentEnvironment: false,
     );
-    final fallbackSnapshots = parseAgentMetadataProbeOutput(
-      fallback.stdout as String,
+    final customRegistrySnapshots = parseAgentMetadataProbeOutput(
+      customRegistry.stdout as String,
     );
     for (final definition in agentRuntimeDefinitions.where(
       (d) =>
@@ -1943,15 +1949,35 @@ esac
           d.officialVersionLookup == null,
     )) {
       expect(
-        parseAgentVersion(
-          fallbackSnapshots[definition.id]?.latestVersionOutput ?? '',
-        ),
-        '1.2.0',
+        customRegistrySnapshots[definition.id]?.latestVersionOutput,
+        '1.1.0',
         reason: definition.id,
       );
     }
-    // Offline HTTP must not invent a latest version from an error response.
+    // When direct HTTP is unavailable, npm view still answers.
     curl.writeAsStringSync('#!/bin/sh\nexit 22\n');
+    final npmFallback = await Process.run(
+      'bash',
+      [script.path],
+      environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+      includeParentEnvironment: false,
+    );
+    final npmFallbackSnapshots = parseAgentMetadataProbeOutput(
+      npmFallback.stdout as String,
+    );
+    for (final definition in agentRuntimeDefinitions.where(
+      (d) =>
+          d.registry == AgentPackageRegistry.npm &&
+          d.officialVersionLookup == null,
+    )) {
+      expect(
+        npmFallbackSnapshots[definition.id]?.latestVersionOutput,
+        '1.1.0',
+        reason: definition.id,
+      );
+    }
+    // Offline HTTP with no working npm must not invent a latest version.
+    npm.writeAsStringSync('#!/bin/sh\nexit 1\n');
     final offline = await Process.run(
       'bash',
       [script.path],
@@ -2272,10 +2298,7 @@ EOF
     final layout = script.indexOf(r"'install\managed-install.json'");
     expect(layout, greaterThan(0));
     expect(script, contains("'__monkeyssh_agent_source__=Pi installer'"));
-    expect(
-      script.indexOf(r'if($__flManaged){$__flLine=$null}'),
-      greaterThan(layout),
-    );
+    expect(script.indexOf(r'if(!$__flManaged){'), greaterThan(layout));
     expect(script, contains('https://pi.dev/api/latest-version'));
     expect(script, isNot(contains('npm view')));
   });
@@ -4583,5 +4606,343 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       verify(() => monkeyMux.runClientCommand(session, 'main', any()))
           .called(greaterThanOrEqualTo(1));
     });
+  });
+
+  group('agent management speed optimizations', () {
+    test(
+      'caches resolved PATH across batch, metadata, and usage probes',
+      () async {
+        final client = MockSshClient();
+        final discovery = _MockDiscovery();
+        final session = _remoteSession(client, connectionId: 920);
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+        when(() => discovery.invalidateSession(session)).thenReturn(null);
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.first as String;
+              commands.add(command);
+              if (command.contains('__monkeyssh_agent_path__')) {
+                return _execOutput(
+                  '__monkeyssh_agent_env_path__=/custom/bin:/usr/bin:/bin\n'
+                  '__monkeyssh_agent_runtime__=cli:claude\n'
+                  '__monkeyssh_agent_path__=/custom/bin/claude\n'
+                  '__monkeyssh_agent_version__=2.1.0\n'
+                  '__monkeyssh_agent_runtime_end__\n',
+                );
+              }
+              if (command.contains('__monkeyssh_agent_latest__')) {
+                return _execOutput(
+                  '__monkeyssh_agent_runtime__=cli:claude\n'
+                  '__monkeyssh_agent_latest__=2.1.0\n'
+                  '__monkeyssh_agent_runtime_end__\n',
+                );
+              }
+              return _execOutput(
+                '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":10}]}\n',
+              );
+            });
+
+        final service = _unlockedManagementService(discovery);
+        final runtimes = await service.refreshAll(session);
+        await service.readUsage(session, runtimes);
+        await service.inspect(session, agentCliRuntimeDefinitions.first);
+
+        // Only the initial batch probe sources login profiles; metadata, usage,
+        // and subsequent inspect reuse the cached PATH directly.
+        expect(commands, hasLength(5));
+        expect(commands[0], contains('__fl_profile_path='));
+        for (var i = 1; i < commands.length; i++) {
+          expect(
+            commands[i],
+            isNot(contains('__fl_profile_path=')),
+            reason: 'cmd $i',
+          );
+          expect(
+            commands[i],
+            contains("export PATH='/custom/bin:/usr/bin:/bin'; "),
+            reason: 'cmd $i',
+          );
+        }
+
+        // Explicit invalidation forces the next batch probe to re-source profiles.
+        service.invalidateResolvedPath(session);
+        await service.inspect(session, agentCliRuntimeDefinitions.first);
+        expect(commands[5], contains('__fl_profile_path='));
+        expect(commands[6], isNot(contains('__fl_profile_path=')));
+      },
+    );
+
+    test(
+      'refreshAll attaches to an in-flight checkForUpdates without re-probing',
+      () async {
+        final client = MockSshClient();
+        final discovery = _MockDiscovery();
+        final session = _remoteSession(client, connectionId: 921);
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+        when(() => discovery.invalidateSession(session)).thenReturn(null);
+        final metadataGate = Completer<SSHSession>();
+        var executeCount = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) {
+              executeCount++;
+              final command = invocation.positionalArguments.first as String;
+              if (command.contains('__monkeyssh_agent_path__')) {
+                return Future.value(
+                  _execOutput(
+                    '__monkeyssh_agent_runtime__=cli:claude\n'
+                    '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+                    '__monkeyssh_agent_version__=1.0.0\n'
+                    '__monkeyssh_agent_runtime_end__\n',
+                  ),
+                );
+              }
+              return metadataGate.future;
+            });
+
+        final service = _unlockedManagementService(discovery);
+        final background = service.checkForUpdates(session);
+        await pumpEventQueue();
+        expect(executeCount, 2);
+
+        final discovered = <AgentRuntimeInfo>[];
+        final refresh = service.refreshAll(
+          session,
+          onDiscovered: discovered.addAll,
+        );
+        await pumpEventQueue();
+        // Discovery was already complete on the in-flight check, so refreshAll
+        // fires onDiscovered immediately without starting another SSH probe.
+        expect(
+          discovered.any(
+            (r) =>
+                r.definition.id == 'cli:claude' &&
+                r.status == AgentRuntimeStatus.installed,
+          ),
+          isTrue,
+        );
+        expect(executeCount, 2);
+
+        metadataGate.complete(
+          _execOutput(
+            '__monkeyssh_agent_runtime__=cli:claude\n'
+            '__monkeyssh_agent_latest__=1.2.0\n'
+            '__monkeyssh_agent_runtime_end__\n',
+          ),
+        );
+        final results = await Future.wait([background, refresh]);
+        expect(executeCount, 2);
+        for (final runtimes in results) {
+          final claude = runtimes.firstWhere(
+            (r) => r.definition.id == 'cli:claude',
+          );
+          expect(claude.status, AgentRuntimeStatus.updateAvailable);
+          expect(claude.latestVersion, '1.2.0');
+        }
+      },
+    );
+
+    test(
+      'readUsage streams per-agent updates as lines arrive on SSH stdout',
+      () async {
+        final client = MockSshClient();
+        final discovery = _MockDiscovery();
+        final session = _remoteSession(client, connectionId: 922);
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+        final stdout = StreamController<Uint8List>();
+        final done = Completer<void>();
+        final exec = _MockExecSession();
+        when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
+        when(() => exec.stdout).thenAnswer((_) => stdout.stream);
+        when(() => exec.stderr)
+            .thenAnswer((_) => const Stream<Uint8List>.empty());
+        when(() => exec.done).thenAnswer((_) => done.future);
+        when(() => exec.exitCode).thenReturn(0);
+        when(exec.close).thenReturn(null);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => exec);
+
+        final claude = AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions[0],
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0.0',
+          executablePath: '/usr/local/bin/claude',
+        );
+        final copilot = AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions[1],
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '1.0.0',
+          executablePath: '/usr/local/bin/copilot',
+        );
+
+        final partials = <Map<String, AgentUsage>>[];
+        final service = _unlockedManagementService(discovery);
+        final pending = service.readUsage(session, [
+          claude,
+          copilot,
+        ], onUpdate: partials.add);
+        await pumpEventQueue();
+
+        stdout.add(
+          Uint8List.fromList(
+            utf8.encode(
+              '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":20}]}\n',
+            ),
+          ),
+        );
+        await pumpEventQueue();
+
+        expect(partials, hasLength(1));
+        expect(partials.single.keys, ['cli:claude']);
+        expect(
+          partials.single['cli:claude']?.status,
+          AgentUsageStatus.available,
+        );
+
+        stdout.add(
+          Uint8List.fromList(
+            utf8.encode(
+              '__monkeyssh_usage__={"id":"copilot","status":"available","windows":[{"label":"Premium requests","usedPercent":40}]}\n',
+            ),
+          ),
+        );
+        await stdout.close();
+        done.complete();
+
+        final full = await pending;
+        expect(partials, hasLength(2));
+        expect(
+          partials.last.keys,
+          unorderedEquals(['cli:claude', 'cli:copilot']),
+        );
+        expect(full['cli:claude']?.status, AgentUsageStatus.available);
+        expect(full['cli:copilot']?.status, AgentUsageStatus.available);
+      },
+    );
+
+    test('POSIX probes avoid npm list, brew list, node, and cursor-agent --version on fast paths', () async {
+      final root = await Directory.systemTemp.createTemp(
+        'monkeyssh-fast-path-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final npmRoot = Directory('${root.path}/node');
+      final bin = Directory('${npmRoot.path}/bin')..createSync(recursive: true);
+      final nm = Directory('${npmRoot.path}/lib/node_modules')
+        ..createSync(recursive: true);
+      Directory('${nm.path}/npm').createSync(recursive: true);
+      final acpDef = agentStandaloneAcpRuntimeDefinitions.first;
+      final acpPkg = Directory('${nm.path}/${acpDef.packageName}')
+        ..createSync(recursive: true);
+      File('${acpPkg.path}/package.json').writeAsStringSync(
+        jsonEncode({'name': acpDef.packageName, 'version': '2.3.4'}),
+      );
+      final acpEntry = File('${acpPkg.path}/index.js')
+        ..writeAsStringSync('#!/bin/sh\nexit 1\n');
+      Link('${bin.path}/${acpDef.executableNames.first}')
+          .createSync(acpEntry.path);
+
+      // Sentinels fail the test if slow subprocesses get spawned on the fast path.
+      final slowCalled = File('${root.path}/slow-called');
+      final npmBin = File('${bin.path}/npm')
+        ..writeAsStringSync(
+          '#!/bin/sh\necho "npm \$*" >> "${slowCalled.path}"\nexit 1\n',
+        );
+      final brewBin = File('${bin.path}/brew')
+        ..writeAsStringSync(
+          '#!/bin/sh\necho "brew \$*" >> "${slowCalled.path}"\nexit 1\n',
+        );
+      final nodeBin = File('${bin.path}/node')
+        ..writeAsStringSync(
+          '#!/bin/sh\necho "node \$*" >> "${slowCalled.path}"\nexit 1\n',
+        );
+      final curlBin = File('${bin.path}/curl')
+        ..writeAsStringSync('#!/bin/sh\necho \'{"version":"2.5.0"}\'\n');
+
+      final cursorDir = Directory(
+        '${root.path}/.local/share/cursor-agent/versions/2026.12.04-abc1234',
+      )..createSync(recursive: true);
+      final cursorTarget = File('${cursorDir.path}/cursor-agent')
+        ..writeAsStringSync(
+          '#!/bin/sh\necho "cursor \$*" >> "${slowCalled.path}"\nexit 1\n',
+        );
+      Link('${bin.path}/cursor-agent').createSync(cursorTarget.path);
+
+      final hermesKeg = Directory(
+        '${root.path}/brew/Cellar/hermes-agent/0.25.0/bin',
+      )..createSync(recursive: true);
+      final hermesTarget = File('${hermesKeg.path}/hermes')
+        ..writeAsStringSync('#!/bin/sh\necho 0.25.0\n');
+      Link('${bin.path}/hermes').createSync(hermesTarget.path);
+
+      await Process.run('chmod', [
+        '+x',
+        acpEntry.path,
+        npmBin.path,
+        brewBin.path,
+        nodeBin.path,
+        curlBin.path,
+        cursorTarget.path,
+        hermesTarget.path,
+      ]);
+
+      final cursorDef = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:cursor',
+      );
+      final hermesDef = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:hermes',
+      );
+      final batchScript = File('${root.path}/batch.sh')
+        ..writeAsStringSync(
+          buildAgentBatchProbeCommand(
+            [acpDef, cursorDef],
+            windows: false,
+            resolvedPath: '${bin.path}:/usr/bin:/bin',
+          ),
+        );
+      final batchResult = await Process.run(
+        'bash',
+        [batchScript.path],
+        environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+        includeParentEnvironment: false,
+      );
+      expect(batchResult.exitCode, 0, reason: '${batchResult.stderr}');
+      final batchSnapshots = parseAgentBatchProbeOutput(
+        batchResult.stdout as String,
+      );
+      expect(batchSnapshots[acpDef.id]?.versionOutput, '2.3.4');
+      expect(batchSnapshots[cursorDef.id]?.versionOutput, '2026.12.04-abc1234');
+
+      final metaScript = File('${root.path}/meta.sh')
+        ..writeAsStringSync(
+          buildAgentMetadataProbeCommand(
+            [acpDef, hermesDef],
+            windows: false,
+            resolvedPath: '${bin.path}:/usr/bin:/bin',
+          ),
+        );
+      final metaResult = await Process.run(
+        'bash',
+        [metaScript.path],
+        environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+        includeParentEnvironment: false,
+      );
+      expect(metaResult.exitCode, 0, reason: '${metaResult.stderr}');
+      final metaSnapshots = parseAgentMetadataProbeOutput(
+        metaResult.stdout as String,
+      );
+      expect(metaSnapshots[acpDef.id]?.detectionSource, 'npm global');
+      expect(metaSnapshots[acpDef.id]?.installedVersionOutput, '2.3.4');
+      expect(
+        parseAgentVersion(metaSnapshots[acpDef.id]?.latestVersionOutput ?? ''),
+        '2.5.0',
+      );
+      expect(metaSnapshots[hermesDef.id]?.detectionSource, 'Homebrew');
+      expect(metaSnapshots[hermesDef.id]?.installedVersionOutput, '0.25.0');
+      expect(
+        slowCalled.existsSync(),
+        isFalse,
+        reason: slowCalled.existsSync() ? slowCalled.readAsStringSync() : null,
+      );
+    }, skip: Platform.isWindows);
   });
 }

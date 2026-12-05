@@ -658,6 +658,28 @@ test('Antigravity runs `agy -p /usage --output-format json` on 1.1.11+ and stops
       await assert.rejects(antigravity(fake, {ports: []}), /needsRunning/);
     });
 
+    // Known version skips spawning `--version` and still fails closed below 1.1.11.
+    const noVersionCalled = path.join(dir, 'version-called');
+    const knownVersionAgy = makeFakeAgy('agy-known', `
+      if (process.argv.includes('--version')) {
+        require('fs').writeFileSync(${JSON.stringify(noVersionCalled)}, 'VERSION');
+        process.exit(1);
+      }
+      const args = process.argv.slice(2);
+      if (args.slice(0, 4).join(' ') !== '-p /usage --output-format json' || args[4] !== '--print-timeout') process.exit(9);
+      console.log(JSON.stringify({
+        status: 'SUCCESS',
+        command: {name: 'usage', data: {groups: [{name: 'Gemini Models', buckets: [
+          {name: 'Weekly', remaining_fraction: 0.8},
+        ]}]}},
+      }));
+    `);
+    assert.equal(await antigravityCli(knownVersionAgy, undefined, Date.now() + 14000, 3000, '1.1.10'), null);
+    assert.equal(fs.existsSync(noVersionCalled), false);
+    const knownRes = await antigravityCli(knownVersionAgy, undefined, Date.now() + 14000, 3000, '1.5.25');
+    assert.equal(knownRes.windows.length, 1);
+    assert.equal(fs.existsSync(noVersionCalled), false);
+
     // 1.1.11 invokes `-p /usage --output-format json` without --print-timeout and disables auto-update.
     const cli1111 = makeFakeAgy('agy-1111', `
       if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== '1') process.exit(8);

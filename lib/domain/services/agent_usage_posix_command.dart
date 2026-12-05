@@ -9,16 +9,20 @@ const posixAgentUsageCacheMissMarker = '__monkeyssh_usage_cache_miss__';
 /// Runs the usage reader or reports its missing runtime for each selected agent.
 String buildPosixAgentUsageCommand(
   String bootstrap,
-  Map<String, String> agents,
-) {
+  Map<String, String> agents, {
+  Map<String, String> versions = const {},
+}) {
   final input = base64.encode(utf8.encode(jsonEncode(agents)));
   final missing = agents.keys.map(
     (id) => shellEscapePosix(
       '__monkeyssh_usage__=${jsonEncode({'id': id, 'status': 'runtimeUnavailable'})}',
     ),
   );
+  final versionsEnv = versions.isEmpty
+      ? ''
+      : 'MONKEYSSH_AGENT_VERSIONS=${shellEscapePosix(jsonEncode(versions))} ';
   return 'if command -v node >/dev/null 2>&1; then '
-      'node -e ${shellEscapePosix(bootstrap)} ${shellEscapePosix(input)} 2>/dev/null; '
+      '${versionsEnv}node -e ${shellEscapePosix(bootstrap)} ${shellEscapePosix(input)} 2>/dev/null; '
       "else printf '%s\\n' ${missing.join(' ')}; fi";
 }
 
@@ -31,6 +35,7 @@ String buildPosixAgentUsageCommand(
 String buildCachedPosixAgentUsageCommand({
   required String sha256Hex,
   required Map<String, String> agents,
+  Map<String, String> versions = const {},
 }) {
   final fileTag = sha256Hex.substring(0, 16);
   final loader = <String>[
@@ -55,7 +60,7 @@ String buildCachedPosixAgentUsageCommand({
     "if(__s){process.env.MONKEYSSH_USAGE_PROBE='1';eval(__s);}",
     "else{process.stdout.write('$posixAgentUsageCacheMissMarker\\n');}",
   ].join();
-  return buildPosixAgentUsageCommand(loader, agents);
+  return buildPosixAgentUsageCommand(loader, agents, versions: versions);
 }
 
 /// Bootstraps the POSIX usage probe from inline base64 [source], atomically
@@ -65,6 +70,7 @@ String buildBootstrapPosixAgentUsageCommand({
   required String source,
   required String sha256Hex,
   required Map<String, String> agents,
+  Map<String, String> versions = const {},
 }) {
   final fileTag = sha256Hex.substring(0, 16);
   final bootstrap = <String>[
@@ -116,5 +122,5 @@ String buildBootstrapPosixAgentUsageCommand({
     '}}}}}}catch(_){}',
     'eval(__s)',
   ].join();
-  return buildPosixAgentUsageCommand(bootstrap, agents);
+  return buildPosixAgentUsageCommand(bootstrap, agents, versions: versions);
 }
