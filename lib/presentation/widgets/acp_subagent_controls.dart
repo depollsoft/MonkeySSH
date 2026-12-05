@@ -73,7 +73,6 @@ class AcpSubagentStopButton extends StatelessWidget {
       foregroundColor: foreground,
       minimumSize: const Size(44, 44),
       padding: const EdgeInsets.only(left: 6, right: FluttyTheme.spacingXs),
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
     );
     if (stop == AcpSubagentStop.stopping) {
       return Semantics(

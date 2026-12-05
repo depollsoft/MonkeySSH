@@ -455,10 +455,15 @@ void registerWidgetAcpSubagentControlsTests() {
           expect(x, moreOrLessEquals(chevronCenters.first, epsilon: 0.5));
         }
 
-        // Stop text and status-only labels share the same right-hand column.
+        // Stop text and status-only labels share the same right-hand column,
+        // and Stop keeps a 48dp padded hit target on Android.
         final stopRight = tester.getRect(find.text('Stop').first).right;
         final queuedRight = tester.getRect(find.text('Queued')).right;
         expect(stopRight, moreOrLessEquals(queuedRight, epsilon: 1.5));
+        expect(
+          tester.getSize(_stopButton().first).height,
+          greaterThanOrEqualTo(48),
+        );
 
         // No duplicate inline ticker and no redundant parent-name subtitle.
         expect(find.byType(AcpLiveToolTicker), findsNothing);
@@ -640,6 +645,243 @@ void registerWidgetAcpSubagentControlsTests() {
           contrastRatio(headerIcon.color!, sheetSurface),
           greaterThanOrEqualTo(4.5),
         );
+      },
+    );
+
+    testWidgets(
+      'reordering subagents during dwell keeps still-dwelling tools hidden',
+      (tester) async {
+        p.AcpSubagentTranscriptEntry makeAgent(
+          String id,
+          String title, {
+          String statusLabel = 'Working',
+        }) => p.AcpSubagentTranscriptEntry(
+          id: 'sub-$id',
+          launchToolCallId: acpChildGroup(id),
+          sessionId: id,
+          owner: p.AcpStatusEntry(
+            id: 'owner-$id',
+            message: title,
+            subagentStatus: statusLabel,
+          ),
+          entries: const [],
+        );
+
+        Future<void> render({
+          required List<AcpOngoingItem> items,
+          required List<p.AcpSubagentTranscriptEntry> agents,
+        }) => tester.pumpWidget(
+          _wrap(
+            AcpOngoingActivityList(
+              items: items,
+              agents: agents,
+              onOpenAgent: (_) {},
+              onSelect: (_) {},
+              onStop: (_) {},
+            ),
+          ),
+        );
+
+        final alpha = makeAgent('alpha', 'Alpha agent');
+        final beta = makeAgent('beta', 'Beta agent');
+
+        // Initial mount with both agents idle on tools.
+        await render(items: const [], agents: [alpha, beta]);
+        await tester.pump();
+
+        // Start a brand-new foreground tool on Alpha so it enters dwell.
+        final dwellingTool = AcpOngoingItem(
+          AcpActivityKind.tool,
+          AcpActivityPhase.running,
+          'Run focused tests',
+          'Alpha agent · Running',
+          const AcpActivityEntryTarget(0, 'alpha:tool-1'),
+          ownerGroupId: acpChildGroup('alpha'),
+          startedAt: DateTime.now(),
+        );
+        await render(items: [dwellingTool], agents: [alpha, beta]);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Run focused tests'), findsNothing);
+
+        // Insert a root decision ahead of the agents (shifts Alpha 0 -> 1).
+        const rootDecision = AcpOngoingItem(
+          AcpActivityKind.decision,
+          AcpActivityPhase.needsInput,
+          'Approve deploy',
+          'Permission',
+          AcpActivityRequestTarget('root-perm'),
+        );
+        await render(
+          items: [rootDecision, dwellingTool],
+          agents: [alpha, beta],
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Approve deploy'), findsOneWidget);
+        expect(find.text('Run focused tests'), findsNothing);
+
+        // Promote Beta for input ahead of Alpha (shifts Alpha 1 -> 2).
+        final betaDecision = AcpOngoingItem(
+          AcpActivityKind.decision,
+          AcpActivityPhase.needsInput,
+          'Confirm write',
+          'Permission',
+          const AcpActivityRequestTarget('beta-perm'),
+          ownerGroupId: acpChildGroup('beta'),
+        );
+        await render(
+          items: [rootDecision, dwellingTool, betaDecision],
+          agents: [
+            alpha,
+            makeAgent('beta', 'Beta agent', statusLabel: 'Needs input'),
+          ],
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Confirm write'), findsOneWidget);
+        expect(find.text('Run focused tests'), findsNothing);
+
+        // Once the original dwell finishes, Alpha's tool appears cleanly.
+        await tester.pump(kAcpLiveToolTickerAppearDelay);
+        await tester.pump(const Duration(milliseconds: 160));
+        expect(find.text('Run focused tests'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'queued foreground tools share the dwell lifecycle across pending to '
+      'running transitions',
+      (tester) async {
+        final alpha = p.AcpSubagentTranscriptEntry(
+          id: 'sub-alpha',
+          launchToolCallId: acpChildGroup('alpha'),
+          sessionId: 'alpha',
+          owner: const p.AcpStatusEntry(
+            id: 'owner-alpha',
+            message: 'Alpha agent',
+            subagentStatus: 'Working',
+          ),
+          entries: const [],
+        );
+
+        Future<void> render(List<AcpOngoingItem> items) => tester.pumpWidget(
+          _wrap(
+            AcpOngoingActivityList(
+              items: items,
+              agents: [alpha],
+              onOpenAgent: (_) {},
+              onSelect: (_) {},
+              onStop: (_) {},
+            ),
+          ),
+        );
+
+        await render(const []);
+        await tester.pump();
+
+        // Arrive as pending (queued): must dwell rather than flashing in.
+        final startedAt = DateTime.now();
+        await render([
+          AcpOngoingItem(
+            AcpActivityKind.tool,
+            AcpActivityPhase.queued,
+            'Inspect diff',
+            'Alpha agent · Queued',
+            const AcpActivityEntryTarget(0, 'alpha:tool-q'),
+            ownerGroupId: acpChildGroup('alpha'),
+            startedAt: startedAt,
+          ),
+        ]);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Inspect diff'), findsNothing);
+
+        // Promote to running within 400ms: stays hidden without bouncing.
+        await render([
+          AcpOngoingItem(
+            AcpActivityKind.tool,
+            AcpActivityPhase.running,
+            'Inspect diff',
+            'Alpha agent · Running',
+            const AcpActivityEntryTarget(0, 'alpha:tool-q'),
+            ownerGroupId: acpChildGroup('alpha'),
+            startedAt: startedAt,
+          ),
+        ]);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Inspect diff'), findsNothing);
+
+        // Appears once after the dwell window elapses.
+        await tester.pump(kAcpLiveToolTickerAppearDelay);
+        await tester.pump(const Duration(milliseconds: 160));
+        expect(find.text('Inspect diff'), findsOneWidget);
+        expect(find.text('Running'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'completed running tool does not reappear after remaining plan work '
+      'finishes',
+      (tester) async {
+        final alpha = p.AcpSubagentTranscriptEntry(
+          id: 'sub-alpha',
+          launchToolCallId: acpChildGroup('alpha'),
+          sessionId: 'alpha',
+          owner: const p.AcpStatusEntry(
+            id: 'owner-alpha',
+            message: 'Alpha agent',
+            subagentStatus: 'Working',
+          ),
+          entries: const [],
+        );
+        final runningTool = AcpOngoingItem(
+          AcpActivityKind.tool,
+          AcpActivityPhase.running,
+          'Run linter',
+          'Alpha agent · Running',
+          const AcpActivityEntryTarget(0, 'alpha:lint'),
+          ownerGroupId: acpChildGroup('alpha'),
+          startedAt: DateTime.now().subtract(const Duration(seconds: 2)),
+        );
+        final planItem = AcpOngoingItem(
+          AcpActivityKind.checklist,
+          AcpActivityPhase.plan,
+          'Finish verification',
+          '1 of 2 complete',
+          const AcpActivityEntryTarget(0, 'alpha:plan'),
+          ownerGroupId: acpChildGroup('alpha'),
+          subtitle: '1 of 2 complete',
+        );
+
+        Future<void> render(List<AcpOngoingItem> items) => tester.pumpWidget(
+          _wrap(
+            AcpOngoingActivityList(
+              items: items,
+              agents: [alpha],
+              onOpenAgent: (_) {},
+              onSelect: (_) {},
+              onStop: (_) {},
+            ),
+          ),
+        );
+
+        // Mount with both an active tool and an unfinished plan.
+        await render([runningTool, planItem]);
+        await tester.pump();
+        expect(find.text('Run linter'), findsOneWidget);
+        expect(find.text('Finish verification'), findsOneWidget);
+
+        // Running tool finishes while the plan remains.
+        await render([planItem]);
+        await tester.pump();
+        expect(find.text('Run linter'), findsNothing);
+        expect(find.text('Finish verification'), findsOneWidget);
+
+        // Plan later finishes while Alpha is still working: the already
+        // completed tool must not reappear during a grace interval.
+        await render(const []);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Run linter'), findsNothing);
+        expect(find.text('Finish verification'), findsNothing);
+        await tester.pump(kAcpLiveToolTickerHideDelay);
+        expect(find.text('Run linter'), findsNothing);
       },
     );
   });

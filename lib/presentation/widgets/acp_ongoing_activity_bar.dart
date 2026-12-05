@@ -655,6 +655,10 @@ class _AcpOngoingActivityListState extends State<AcpOngoingActivityList> {
         ),
     ];
 
+    final sectionIndexByKey = <Key, int>{
+      for (var i = 0; i < sections.length; i++) ?sections[i].widget.key: i,
+    };
+
     final hasRootDecisions = tree.rootDecisions.isNotEmpty;
     final decisionEnd = tree.rootDecisions.length;
     final agentEnd = decisionEnd + tree.agents.length;
@@ -665,6 +669,7 @@ class _AcpOngoingActivityListState extends State<AcpOngoingActivityList> {
       shrinkWrap: widget.shrinkWrap,
       padding: widget.padding,
       itemCount: sections.length,
+      findItemIndexCallback: (key) => sectionIndexByKey[key],
       separatorBuilder: (context, index) {
         final nextIndex = index + 1;
         final crossesSection =
@@ -795,7 +800,8 @@ String _phaseStatusLabel(AcpOngoingItem item) => switch (item.phase) {
 bool _isDwellableForegroundTool(AcpOngoingItem item) =>
     (item.kind == AcpActivityKind.tool ||
         item.kind == AcpActivityKind.terminal) &&
-    item.phase == AcpActivityPhase.running &&
+    (item.phase == AcpActivityPhase.running ||
+        item.phase == AcpActivityPhase.queued) &&
     item.startedAt != null;
 
 /// Renders a top-level ongoing activity item owned by the root agent.
@@ -1110,11 +1116,11 @@ class _OngoingAgentSubtreeState extends State<_OngoingAgentSubtree> {
           _retainedEphemeral = const [];
         });
       });
-    } else if (!_agentWorking || hasImmediateOther) {
+    } else {
       _hideTimer?.cancel();
       _hideTimer = null;
       _holdingHiddenEphemeral = false;
-      if (!_agentWorking) _retainedEphemeral = const [];
+      _retainedEphemeral = const [];
     }
   }
 
