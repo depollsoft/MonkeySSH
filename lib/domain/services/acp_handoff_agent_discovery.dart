@@ -100,24 +100,43 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
           monkeyMux: _monkeyMux,
         );
         if (status == AcpSupportStatus.missing) continue;
+        final baseCommand = AcpLaunchCommand(
+          executable: executable,
+          arguments: provider.launchCommand.arguments,
+        );
         final launch = applyAcpAgentLaunchSettings(
           provider: provider,
-          command: AcpLaunchCommand(
-            executable: executable,
-            arguments: provider.launchCommand.arguments,
-          ),
+          command: baseCommand,
           startInYoloMode: startInYoloMode,
         );
+        final command = buildMonkeyMuxAcpProviderCommand(
+          [launch.executable, ...launch.arguments],
+          isWindows: session.remoteIsWindows,
+          providerId: provider.id,
+        );
+        String? safeCommand;
+        if (startInYoloMode) {
+          final safeLaunch = applyAcpAgentLaunchSettings(
+            provider: provider,
+            command: baseCommand,
+            startInYoloMode: false,
+          );
+          final builtSafe = buildMonkeyMuxAcpProviderCommand(
+            [safeLaunch.executable, ...safeLaunch.arguments],
+            isWindows: session.remoteIsWindows,
+            providerId: provider.id,
+          );
+          if (builtSafe != command) {
+            safeCommand = builtSafe;
+          }
+        }
         return AcpHandoffAgent(
           id: id,
           providerId: provider.id,
           label: provider.label,
           aliases: aliases,
-          command: buildMonkeyMuxAcpProviderCommand(
-            [launch.executable, ...launch.arguments],
-            isWindows: session.remoteIsWindows,
-            providerId: provider.id,
-          ),
+          command: command,
+          safeCommand: safeCommand,
         );
       }
     } on Object {

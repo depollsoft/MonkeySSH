@@ -297,5 +297,24 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(stateOf(key).timeline.entries, isEmpty);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
+
+    test('AcpHandoffAgent serializes safeCommand only when present', () {
+      const withSafe = AcpHandoffAgent(
+        id: 'copilot',
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        label: 'Copilot CLI',
+        command: 'exec copilot --yolo --acp',
+        safeCommand: 'exec copilot --acp',
+      );
+      expect(withSafe.toJson()['safeCommand'], 'exec copilot --acp');
+
+      const withoutSafe = AcpHandoffAgent(
+        id: 'codex',
+        providerId: AcpBuiltinProviderIds.codex,
+        label: 'Codex',
+        command: 'exec codex-acp',
+      );
+      expect(withoutSafe.toJson().containsKey('safeCommand'), isFalse);
+    });
   });
 }

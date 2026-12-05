@@ -342,8 +342,11 @@ type acpBridge struct {
 	hostChildReplays map[string]string
 	// handoffLauncher starts the agents this bridge's agent hands tasks
 	// to; handoffParent is the bridge whose agent started this one.
-	handoffLauncher handoffLauncher
-	handoffParent   string
+	// handoffCachedModels optionally looks up cached models for an agent id
+	// (wired to the any-agent disk cache on real servers).
+	handoffLauncher     handoffLauncher
+	handoffCachedModels func(agentID string) []handoffModelOption
+	handoffParent       string
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
