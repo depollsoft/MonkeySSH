@@ -301,10 +301,12 @@ class DeploymentContractsTest(unittest.TestCase):
             workflow = self.workflows[name]
             triggers = workflow.get('on', workflow.get('true'))
             self.assertIn('pull_request', triggers)
-            self.assertIn('ready_for_review', triggers['pull_request']['types'])
+            self.assertEqual(triggers['pull_request']['types'], ['labeled'])
             self.assertNotIn('workflow_run', triggers)
+            self.assertIn("github.event.label.name != 'ready-for-ci'", workflow['concurrency']['group'])
             for job_name, job in workflow['jobs'].items():
                 self.assertIn('!github.event.pull_request.draft', job['if'], (name, job_name))
+                self.assertIn("github.event.label.name == 'ready-for-ci'", job['if'], (name, job_name))
             job = workflow['jobs']['compute-version']
             self.assertIn('head.repo.full_name == github.repository', job['if'])
             version_step = next(s for s in job['steps'] if s.get('id') == 'version')

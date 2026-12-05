@@ -3,6 +3,7 @@ name: Security
 on:
   pull_request:
     branches: [main]
+    types: [labeled]
   push:
     branches: [main]
   schedule:
@@ -10,7 +11,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: security-${{ github.workflow }}-${{ github.ref }}
+  group: security-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'pull_request' && github.event.label.name != 'ready-for-ci' && '-other-label' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -19,7 +20,7 @@ permissions:
 jobs:
   dependency-review:
     name: Dependency Review
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.label.name == 'ready-for-ci')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -270,6 +271,7 @@ jobs:
 
   secret-scan:
     name: Secret Scan
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ready-for-ci'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

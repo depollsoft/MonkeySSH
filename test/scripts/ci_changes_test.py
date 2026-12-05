@@ -1244,6 +1244,180 @@ class WorkflowContractsTest(unittest.TestCase):
             f'Missing from cache-probe sparse-checkout: {(hashed_paths | {"scripts/ci_cache_probe.py"}) - sparse}',
         )
 
+    def test_pull_request_workflows_gate_on_ready_for_ci_label(self):
+        # All four PR workflows trigger only on `labeled` so intermediate agent
+        # and review pushes stay silent, and isolate unrelated labels in their
+        # concurrency groups so adding another label cannot cancel a live run.
+        for name in ['ci.yml', 'security.yml', 'preview.yml', 'preview-ios.yml']:
+            with self.subTest(workflow=name):
+                workflow = self.workflows[name]
+                triggers = workflow.get('on', workflow.get('true'))
+                self.assertEqual(triggers['pull_request']['types'], ['labeled'])
+                self.assertIn(
+                    "github.event.label.name != 'ready-for-ci' && '-other-label'",
+                    workflow['concurrency']['group'],
+                )
+
+        ci_jobs = self.workflows['ci.yml']['jobs']
+        self.assertEqual(
+            ci_jobs['changes']['if'],
+            "github.event_name != 'pull_request' || github.event.label.name == 'ready-for-ci'",
+        )
+        gate = ci_jobs['ci']
+        self.assertEqual(gate['permissions'], {
+            'checks': 'read',
+            'contents': 'read',
+            'issues': 'write',
+            'pull-requests': 'write',
+        })
+        clear_step = next(s for s in gate['steps'] if s.get('name') == 'Clear ready-for-ci label')
+        self.assertTrue(clear_step['continue-on-error'])
+        self.assertIn("github.event_name == 'pull_request'", clear_step['if'])
+        self.assertIn("github.event.label.name == 'ready-for-ci'", clear_step['if'])
+        self.assertIn('head.repo.full_name == github.repository', clear_step['if'])
+
+        sec_jobs = self.workflows['security.yml']['jobs']
+        self.assertEqual(
+            sec_jobs['dependency-review']['if'],
+            "github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.label.name == 'ready-for-ci')",
+        )
+        self.assertEqual(
+            sec_jobs['secret-scan']['if'],
+            "github.event_name != 'pull_request' || github.event.label.name == 'ready-for-ci'",
+        )
+
+    def test_ci_gate_unrelated_label_preserves_prior_status_and_blocks_missing(self):
+        gate_script = self.workflows['ci.yml']['jobs']['ci']['steps'][0]['run']
+        base_env = {
+            'GITHUB_REPOSITORY': 'depollsoft/MonkeySSH',
+            'PR_HEAD_SHA': 'a' * 40,
+            'CURRENT_RUN_ID': '999',
+            'GH_TOKEN': 'test-token',
+            'CHANGES_RESULT': 'skipped',
+            'CACHE_PROBE_RESULT': 'skipped',
+            'MONKEYMUX_ASSETS_RESULT': 'skipped',
+            'WARM_LINUX_FLUTTER_RESULT': 'skipped',
+            'CHECK_RESULT': 'skipped',
+            'TOOLING_RESULT': 'skipped',
+            'TEST_RESULT': 'skipped',
+            'TERMINAL_TEST_RESULT': 'skipped',
+            'ESCTEST_RESULT': 'skipped',
+            'GO_TEST_RESULT': 'skipped',
+            'FUNCTIONS_TEST_RESULT': 'skipped',
+            'ANDROID_RESULT': 'skipped',
+            'IOS_RESULT': 'skipped',
+            'MACOS_RESULT': 'skipped',
+            'WARM_WINDOWS_PUB_RESULT': 'skipped',
+            'WARM_WINDOWS_GO_RESULT': 'skipped',
+            'WINDOWS_RESULT': 'skipped',
+            'LINUX_RESULT': 'skipped',
+        }
+
+        def run_gate(event_label, pages_json, gh_exit=0, event_name='pull_request', changes_result='skipped'):
+            with tempfile.TemporaryDirectory() as temp:
+                bin_dir = Path(temp)
+                gh = bin_dir / 'gh'
+                gh.write_text(
+                    '#!/bin/sh\n'
+                    'cat "$FAKE_GH_BODY"\n'
+                    'exit "$FAKE_GH_EXIT"\n',
+                )
+                gh.chmod(0o755)
+                body = bin_dir / 'pages.json'
+                body.write_text(pages_json)
+                env = {
+                    **os.environ,
+                    **base_env,
+                    'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+                    'EVENT_NAME': event_name,
+                    'EVENT_LABEL': event_label,
+                    'CHANGES_RESULT': changes_result,
+                    'FAKE_GH_BODY': str(body),
+                    'FAKE_GH_EXIT': str(gh_exit),
+                }
+                return subprocess.run(
+                    ['bash', '-e', '-c', gate_script],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+
+        # No prior CI check run: unrelated label must fail closed, not bypass.
+        res = run_gate('bug', json.dumps({'check_runs': []}))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ready-for-ci", res.stdout)
+
+        # Prior CI check run failed (and current run's own check is ignored).
+        pages = json.dumps({'check_runs': [
+            {'id': 10, 'app': {'slug': 'github-actions'}, 'status': 'completed',
+             'conclusion': 'success', 'details_url': 'https://github.com/x/y/actions/runs/100/job/10'},
+            {'id': 20, 'app': {'slug': 'github-actions'}, 'status': 'completed',
+             'conclusion': 'failure', 'details_url': 'https://github.com/x/y/actions/runs/200/job/20'},
+            {'id': 30, 'app': {'slug': 'third-party-app'}, 'status': 'completed',
+             'conclusion': 'success', 'details_url': 'https://example.com/30'},
+            {'id': 40, 'app': {'slug': 'github-actions'}, 'status': 'completed',
+             'conclusion': 'success', 'details_url': 'https://github.com/x/y/actions/runs/999/job/40'},
+        ]})
+        res = run_gate('bug', pages)
+        self.assertNotEqual(res.returncode, 0)
+
+        # Prior completed GitHub Actions CI run succeeded across paginated output.
+        paginated = (
+            json.dumps({'check_runs': [
+                {'id': 10, 'app': {'slug': 'github-actions'}, 'status': 'completed',
+                 'conclusion': 'failure', 'details_url': 'https://github.com/x/y/actions/runs/100/job/10'},
+            ]}) + '\n' +
+            json.dumps({'check_runs': [
+                {'id': 25, 'app': {'slug': 'github-actions'}, 'status': 'completed',
+                 'conclusion': 'success', 'details_url': 'https://github.com/x/y/actions/runs/250/job/25'},
+                {'id': 26, 'app': {'slug': 'github-actions'}, 'status': 'in_progress',
+                 'conclusion': None, 'details_url': 'https://github.com/x/y/actions/runs/260/job/26'},
+            ]})
+        )
+        res = run_gate('enhancement', paginated)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('Preserving prior passing CI check', res.stdout)
+
+        # API error fails closed even if stdout contains stale data.
+        res = run_gate('enhancement', paginated, gh_exit=1)
+        self.assertNotEqual(res.returncode, 0)
+
+        # Defense in depth: ready-for-ci PR run requires changes == success.
+        res = run_gate('ready-for-ci', '', changes_result='skipped')
+        self.assertNotEqual(res.returncode, 0)
+        res = run_gate('ready-for-ci', '', changes_result='success')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_ci_gate_clear_label_handles_200_204_404_and_fails_on_500(self):
+        clear_script = next(
+            s['run'] for s in self.workflows['ci.yml']['jobs']['ci']['steps']
+            if s.get('name') == 'Clear ready-for-ci label'
+        )
+        for http_code, should_pass in [('200', True), ('204', True), ('404', True), ('500', False)]:
+            with self.subTest(http_code=http_code), tempfile.TemporaryDirectory() as temp:
+                bin_dir = Path(temp)
+                curl = bin_dir / 'curl'
+                curl.write_text('#!/bin/sh\nprintf "%s" "$FAKE_HTTP_CODE"\n')
+                curl.chmod(0o755)
+                res = subprocess.run(
+                    ['bash', '-e', '-c', clear_script],
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+                        'GITHUB_API_URL': 'https://api.github.com',
+                        'GITHUB_REPOSITORY': 'depollsoft/MonkeySSH',
+                        'PR_NUMBER': '123',
+                        'GH_TOKEN': 'test-token',
+                        'FAKE_HTTP_CODE': http_code,
+                    },
+                )
+                if should_pass:
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                else:
+                    self.assertNotEqual(res.returncode, 0)
+
 
 class TestShardAndHelperScriptsTest(unittest.TestCase):
     def test_ci_test_shard_covers_every_repo_test_file_exactly_once(self):
