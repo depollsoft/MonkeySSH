@@ -3511,8 +3511,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(lastVisibleNoInset, isNotNull);
 
-    // Re-mount at scroll offset 0 with a 180px floating overlay at the bottom:
-    // entries hidden behind the bottom 180px must not count as seen.
+    // Mount a new thread, by its key, at scroll offset 0 with a 180px floating
+    // overlay at the bottom: entries hidden behind the bottom 180px must not
+    // count as seen. Updating the first thread would keep its end anchored
+    // and its last visible entry.
     final insetController = ScrollController();
     addTearDown(insetController.dispose);
     await tester.pumpWidget(
@@ -3523,6 +3525,7 @@ void main() {
             width: 390,
             height: 400,
             child: AcpMessageThread(
+              key: const ValueKey('inset-thread'),
               controller: insetController,
               entries: entries,
               bottomOverlayInset: 180,
@@ -3552,6 +3555,7 @@ void main() {
             width: 390,
             height: 400,
             child: AcpMessageThread(
+              key: const ValueKey('inset-thread'),
               controller: insetController,
               entries: entries,
               bottomOverlayInset: 240,
@@ -3573,6 +3577,7 @@ void main() {
             width: 390,
             height: 400,
             child: AcpMessageThread(
+              key: const ValueKey('inset-thread'),
               controller: insetController,
               entries: entries,
               bottomOverlayInset: 120,
