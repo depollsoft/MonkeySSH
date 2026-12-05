@@ -1336,6 +1336,29 @@ func TestAcpV2TranscriptTailReconcilesUserMessageEchoAckAndUpserts(t *testing.T)
 			t.Fatalf("replayed user message = %+v, want user_message srv-late 'normalized'", msgs[0])
 		}
 	})
+
+	t.Run("explicit content null clear followed by concrete update replays final concrete content", func(t *testing.T) {
+		bridge := &acpBridge{id: "b-null-clear", state: "running"}
+		bridge.mu.Lock()
+		bridge.recordPromptTranscriptLocked("p1", "session/prompt", json.RawMessage(`{"sessionId":"s1","prompt":[{"type":"text","text":"initial"}]}`))
+		bridge.appendTranscriptLocked("user_message", "s1", 1, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-null","content":[{"type":"text","text":"initial"}]}}}`))
+		// Explicit content: null clears the message in place while keeping messageId tracked.
+		bridge.appendTranscriptLocked("user_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-null","content":null}}}`))
+		clearedReplay := bridge.appendTranscriptTailLocked(nil)
+		// Subsequent concrete update replaces the null clear in place.
+		bridge.appendTranscriptLocked("user_message", "s1", 3, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-null","content":[{"type":"text","text":"restored"}]}}}`))
+		finalReplay := bridge.appendTranscriptTailLocked(nil)
+		bridge.mu.Unlock()
+
+		clearedMsgs := extractUserMessages(clearedReplay)
+		if len(clearedMsgs) != 1 || clearedMsgs[0].MessageID != "srv-null" || clearedMsgs[0].Text != "" {
+			t.Fatalf("after null clear replay = %+v, want single empty user_message srv-null", clearedMsgs)
+		}
+		finalMsgs := extractUserMessages(finalReplay)
+		if len(finalMsgs) != 1 || finalMsgs[0].MessageID != "srv-null" || finalMsgs[0].Text != "restored" {
+			t.Fatalf("after concrete restore replay = %+v, want single user_message srv-null 'restored'", finalMsgs)
+		}
+	})
 }
 
 type noopNetConn struct{}

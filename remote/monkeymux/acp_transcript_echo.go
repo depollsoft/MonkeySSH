@@ -349,23 +349,25 @@ func parseAcpUserMessageUpdate(data json.RawMessage) (acpUserMessageUpdate, bool
 			strings.TrimSpace(string(update.Meta.ClaudeCode.ParentToolUseID)) != "null",
 	}
 	trimmedContent := strings.TrimSpace(string(update.Content))
-	if trimmedContent != "" && trimmedContent != "null" {
+	if trimmedContent != "" {
 		msg.hasContent = true
-		var rawBlocks []json.RawMessage
-		if json.Unmarshal(update.Content, &rawBlocks) == nil {
-			blocks := make([]acpEchoBlock, 0, len(rawBlocks))
-			ok := true
-			for _, raw := range rawBlocks {
-				block, parsed := parseAcpEchoBlock(raw)
-				if !parsed {
-					ok = false
-					break
+		if trimmedContent != "null" {
+			var rawBlocks []json.RawMessage
+			if json.Unmarshal(update.Content, &rawBlocks) == nil {
+				blocks := make([]acpEchoBlock, 0, len(rawBlocks))
+				ok := true
+				for _, raw := range rawBlocks {
+					block, parsed := parseAcpEchoBlock(raw)
+					if !parsed {
+						ok = false
+						break
+					}
+					blocks = append(blocks, block)
 				}
-				blocks = append(blocks, block)
-			}
-			if ok {
-				msg.blocks = blocks
-				msg.blocksOK = true
+				if ok {
+					msg.blocks = blocks
+					msg.blocksOK = true
+				}
 			}
 		}
 	}
