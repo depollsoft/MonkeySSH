@@ -86,12 +86,7 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
                 ),
                 const SizedBox(height: 28),
                 Text(
-                  switch (widget.tool) {
-                    AgentLaunchTool.codex => r'$ codex',
-                    AgentLaunchTool.antigravity => r'$ agy',
-                    AgentLaunchTool.grokBuild => r'$ grok',
-                    _ => r'$ claude',
-                  },
+                  '\$ ${widget.tool.commandName}',
                   style: TextStyle(
                     fontFamily: 'JetBrains Mono',
                     color: scheme.onSurfaceVariant,

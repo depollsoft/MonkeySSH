@@ -382,7 +382,10 @@ func TestRestoreRelaunchesRunningAliasOnly(t *testing.T) {
 	}{
 		{"claude", "claude", ""},
 		{"antigravity", "agy", ""},
+		{"antigravity", "antigravity-cli", "antigravity-cli"},
 		{"codex", "codex", ""},
+		{"codex", "codex-cli", "codex-cli"},
+		{"copilot", "github-copilot", "github-copilot"},
 		{"opencode", "opencode2", "opencode2"},
 		{"claude", "claude-code", "claude-code"},
 	} {

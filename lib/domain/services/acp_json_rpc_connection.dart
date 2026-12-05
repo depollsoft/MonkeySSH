@@ -19,6 +19,20 @@ const acpRequestCancelledErrorCode = -32800;
 /// Protocol-level notification that cancels one outstanding request.
 const acpCancelRequestMethod = r'$/cancel_request';
 
+/// Whether a JSON-RPC request replays stored ACP session history (`session/load`
+/// in ACP v1, or `session/resume` with a non-null `replayFrom` cursor in ACP v2).
+///
+/// Ordinary `session/resume` calls without `replayFrom` do not replay history
+/// and return `false`.
+bool isAcpReplayingLoadMethod(String method, Object? params) {
+  if (method == 'session/load') return true;
+  if (method == 'session/resume') {
+    final map = AcpJson.object(params);
+    return map != null && map['replayFrom'] != null;
+  }
+  return false;
+}
+
 /// Base class for ACP JSON-RPC failures.
 sealed class AcpJsonRpcException implements Exception {
   const AcpJsonRpcException(this.message);
@@ -314,11 +328,13 @@ final class AcpJsonRpcConnection {
   final AcpRequestIdFactory _requestIdFactory;
   final _frameBytes = BytesBuilder(copy: false);
 
-  /// True up to the load response frame, including within one transport read.
+  /// True up to the load response frame (v1 `session/load` or v2 replaying
+  /// `session/resume`), including within one transport read.
   bool isLoadingSession(String id) =>
       _pending.values.any((request) => request.loadingSessionId == id);
 
-  /// The id of the pending `session/load` request for session [id], if any.
+  /// The id of the pending replaying history-load request for session [id], if
+  /// any (`session/load` or `session/resume` with `replayFrom`).
   AcpRequestId? loadRequestId(String id) {
     for (final request in _pending.values) {
       if (request.loadingSessionId == id) return request.id;
@@ -409,7 +425,7 @@ final class AcpJsonRpcConnection {
     pending = _PendingResponse(
       id: requestId,
       completer: completer,
-      loadingSessionId: method == 'session/load'
+      loadingSessionId: isAcpReplayingLoadMethod(method, params)
           ? AcpJson.identifier(AcpJson.object(params) ?? const {}, 'sessionId')
           : null,
       timer: timer,

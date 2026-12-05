@@ -1322,6 +1322,18 @@ void main() {
       ),
       {'npx': 'C:/Program Files/nodejs/npx.cmd'},
     );
+    final parsed = parseMonkeyMuxAcpExecutableProbeResult(
+      'muse\u001f/opt/My Tools/muse\u001foverride\n'
+      'npx\u001f/opt/homebrew/bin/npx\n'
+      'claude-agent-acp\u001f/usr/bin/claude-agent-acp\u001funknown\n',
+      const {'muse', 'npx', 'claude-agent-acp'},
+      dependencyNames: const {'muse'},
+    );
+    expect(parsed.paths, {
+      'muse': '/opt/My Tools/muse',
+      'npx': '/opt/homebrew/bin/npx',
+    });
+    expect(parsed.overrides, {'muse'});
     expect(
       () => buildMonkeyMuxAcpExecutableProbeCommand(const {'npx; unsafe'}),
       throwsArgumentError,

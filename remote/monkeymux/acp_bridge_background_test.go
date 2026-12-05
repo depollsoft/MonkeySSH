@@ -522,6 +522,56 @@ func TestAcpBackgroundWorkClearsCopilotAsyncShellOnExitStopAndMissingShell(t *te
 	}
 }
 
+func TestAcpBackgroundWorkTracksCustomProviderMetaNamespace(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	bridge := &acpBridge{
+		id:        "bg-custom-meta-bridge",
+		state:     "running",
+		clients:   map[string]*acpBridgeClient{},
+		done:      make(chan struct{}),
+		startedAt: now,
+		now:       func() time.Time { return now },
+	}
+	t.Cleanup(func() { close(bridge.done) })
+
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"call_custom_bg","status":"completed","rawInput":{"command":"sleep 30","description":"Custom background job","run_in_background":true},"_meta":{"ui":{"toolName":"IgnoredUI","toolResponse":{"backgroundTaskId":"ui-bg"}},"customAgent":{"toolName":"Bash","toolResponse":{"backgroundTaskId":"custom-bg-1","outputFile":"/tmp/custom-bg-1.log"}}}}}}`)
+
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "pending",
+		Capabilities: []string{acpBackgroundWorkCapability},
+	})
+	defer peer.Close()
+
+	hello := readTestAcpFrame(t, reader, peer)
+	if hello.Type != "hello" {
+		t.Fatalf("expected hello, got %+v", hello)
+	}
+	snapFrame := readTestAcpFrame(t, reader, peer)
+	if snapFrame.Type != "output" || snapFrame.Sequence != 0 {
+		t.Fatalf("expected unsequenced primed output frame, got %+v", snapFrame)
+	}
+	var rpc struct {
+		Method string `json:"method"`
+		Params struct {
+			Commands []acpBackgroundCommandItem `json:"commands"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(snapFrame.Data, &rpc); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if rpc.Method != acpBackgroundWorkSnapshotMethod {
+		t.Fatalf("method = %q, want %q", rpc.Method, acpBackgroundWorkSnapshotMethod)
+	}
+	if len(rpc.Params.Commands) != 1 {
+		t.Fatalf("commands = %+v, want 1", rpc.Params.Commands)
+	}
+	got := rpc.Params.Commands[0]
+	if got.TaskID != "custom-bg-1" || got.OutputPath != "/tmp/custom-bg-1.log" || got.Command != "sleep 30" {
+		t.Fatalf("command = %+v, want taskId=custom-bg-1 outputPath=/tmp/custom-bg-1.log command='sleep 30'", got)
+	}
+}
+
 func TestAcpBackgroundWorkAntigravitySwarmWorkflowAndScheduleLifecycle(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 5, 7, 20, 0, 0, time.UTC)

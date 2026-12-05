@@ -821,6 +821,10 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           acpSafeAgentDisplayLabel(fixture(AcpBuiltinProviderIds.openCode)),
           'OpenCode',
         );
+        expect(
+          acpSafeAgentDisplayLabel(fixture(kAcpAnyAgentProviderId)),
+          kAcpAnyAgentLabel,
+        );
       });
 
       test('falls back to the generic label for an unrecognized provider id, '

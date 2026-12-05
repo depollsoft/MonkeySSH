@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -211,7 +212,7 @@ void main() {
           .thenAnswer((invocation) {
             calls++;
             final command = invocation.positionalArguments.single as String;
-            if (kind != 'acp' || command.contains('copilot --acp')) {
+            if (kind != 'acp' || command.contains('--acp')) {
               return opening.future;
             }
             return Future.value(_buildExecSession());
@@ -519,6 +520,27 @@ branch refs/heads/fix/session-resumption
         ),
         '/Users/depoll/Code/flutty',
       );
+      for (final statePath in const [
+        '/Users/depoll/.claude/projects/demo',
+        '/Users/depoll/.codex/sessions',
+        '/Users/depoll/.cursor/chats/abc',
+        '/Users/depoll/.pi/agent/sessions',
+        '/Users/depoll/.hermes/state',
+        '/Users/depoll/.openclaw/sessions',
+        '/Users/depoll/.grok/sessions',
+        '/Users/depoll/.local/share/muse/sessions',
+      ]) {
+        expect(
+          resolveAgentSessionScopeWorkingDirectory(
+            activeWorkingDirectory: statePath,
+            sessionWorkingDirectory: Uri.parse(
+              'file:///Users/depoll/Code/flutty',
+            ),
+          ),
+          '/Users/depoll/Code/flutty',
+          reason: 'Expected $statePath to be recognized as a tool state dir',
+        );
+      }
     });
 
     test('prefers a more specific terminal cwd over a broader pane cwd', () {
@@ -931,6 +953,135 @@ branch refs/heads/fix/session-resumption
         "cursor-agent --resume 'f21ed2df-500d-46a5-b55f-12b64268491f'",
       );
     });
+
+    test('supports Windows resume commands without POSIX cd chaining', () {
+      final discovery = AgentSessionDiscoveryService();
+      const codex = ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d',
+        workingDirectory: r'C:\Users\dev\repo',
+      );
+      final codexCmd = discovery.buildResumeCommand(codex, windows: true);
+      expect(codexCmd, isNot(contains('cd ')));
+      expect(codexCmd, contains('codex resume'));
+      expect(codexCmd, contains('019dcbf6-c80e-7c30-b7fa-3d352bda8c4d'));
+
+      const openCode = ToolSessionInfo(
+        toolName: 'OpenCode',
+        sessionId: 'ses_win_123',
+        workingDirectory: r'C:\Users\dev\repo',
+      );
+      final openCodeYolo = discovery.buildResumeCommand(
+        openCode,
+        startInYoloMode: true,
+        windows: true,
+      );
+      expect(openCodeYolo, isNot(contains('cd ')));
+      final decodedOpenCodeYolo = decodeEncodedPowerShell(openCodeYolo);
+      expect(decodedOpenCodeYolo, contains('OPENCODE_PERMISSION'));
+      expect(decodedOpenCodeYolo, contains('--session'));
+      expect(decodedOpenCodeYolo, contains('ses_win_123'));
+
+      final openCode2Windows = discovery.buildResumeCommand(
+        openCode,
+        startInYoloMode: true,
+        windows: true,
+        executable: 'opencode2',
+      );
+      expect(
+        decodeEncodedPowerShell(openCode2Windows),
+        r"""$env:OPENCODE_PERMISSION='{"*":"allow"}'; & 'opencode2' --auto --session 'ses_win_123'""",
+      );
+
+      const copilot = ToolSessionInfo(
+        toolName: 'Copilot CLI',
+        sessionId: 'cop-123',
+        workingDirectory: '/work/repo',
+      );
+      expect(
+        discovery.buildResumeCommand(copilot, executable: 'github-copilot'),
+        "cd '/work/repo' && 'github-copilot' --resume 'cop-123'",
+      );
+      expect(
+        discovery.buildResumeCommand(
+          copilot,
+          windows: true,
+          executable: 'github-copilot',
+        ),
+        'github-copilot --resume "cop-123"',
+      );
+    });
+
+    test('scopeDiscoveredSessions respects originWorkingDirectory', () {
+      final discovery = AgentSessionDiscoveryService();
+      final relocated = ToolSessionInfo(
+        toolName: 'Pi',
+        sessionId: 'pi-relocated',
+        workingDirectory: '/Users/dev/other-worktree',
+        originWorkingDirectory: '/Users/dev/repo',
+        summary: 'Relocated Pi task',
+        lastActive: DateTime.utc(2026, 4, 12, 12),
+      );
+      final local = ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: 'codex-local',
+        workingDirectory: '/Users/dev/repo',
+        summary: 'Local Codex task',
+        lastActive: DateTime.utc(2026, 4, 12, 11),
+      );
+      final unrelated = ToolSessionInfo(
+        toolName: 'Claude Code',
+        sessionId: 'claude-other',
+        workingDirectory: '/Users/dev/unrelated',
+        summary: 'Unrelated task',
+        lastActive: DateTime.utc(2026, 4, 12, 13),
+      );
+
+      final scoped = discovery.scopeDiscoveredSessions(
+        [relocated, local, unrelated],
+        workingDirectory: '/Users/dev/repo',
+        max: 10,
+      );
+      expect(scoped.map((info) => info.sessionId), [
+        'pi-relocated',
+        'codex-local',
+      ]);
+    });
+
+    test(
+      'registers all session-discovery adapters and collects CODEX_HOME',
+      () {
+        final discovery = AgentSessionDiscoveryService();
+        expect(discovery.registeredAdapterTools, [
+          AgentLaunchTool.openCode,
+          AgentLaunchTool.codex,
+          AgentLaunchTool.copilotCli,
+          AgentLaunchTool.claudeCode,
+          AgentLaunchTool.antigravity,
+          AgentLaunchTool.cursorAgent,
+          AgentLaunchTool.pi,
+          AgentLaunchTool.hermes,
+          AgentLaunchTool.grokBuild,
+          AgentLaunchTool.museCode,
+        ]);
+
+        final captured = parseProfileEnvironmentCapture(
+          _capturedEnvironment({
+            'PATH': '/usr/bin',
+            'CODEX_HOME': '/custom/codex',
+            'OPENCODE_DB': '/custom/opencode.db',
+            'HERMES_HOME': '/custom/hermes',
+            'GROK_HOME': '/custom/grok',
+            'XDG_DATA_HOME': '/custom/xdg',
+          }),
+        );
+        expect(captured, contains("export CODEX_HOME='/custom/codex'"));
+        expect(captured, contains("export OPENCODE_DB='/custom/opencode.db'"));
+        expect(captured, contains("export HERMES_HOME='/custom/hermes'"));
+        expect(captured, contains("export GROK_HOME='/custom/grok'"));
+        expect(captured, contains("export XDG_DATA_HOME='/custom/xdg'"));
+      },
+    );
   });
 
   group('compareDiscoveredSessionsByRecency', () {
@@ -1189,6 +1340,22 @@ cwd: /tmp/demo
       // the content.
       expect(metadata.userSummary, 'Second prompt');
       expect(metadata.lastPrompt, 'Ship the fi');
+    });
+
+    test('extracts aiTitle and updates it when newer records appear', () {
+      final metadata = parseClaudeSessionMetadata('''
+{"type":"user","isMeta":false,"message":{"role":"user","content":"Initial user prompt"}}
+{"type":"ai-title","aiTitle":"Generated title"}
+{"type":"last-prompt","lastPrompt":"Follow up prompt"}
+{"type":"ai-title","aiTitle":"Refined AI title"}
+''');
+
+      expect(metadata.parsedAny, isTrue);
+      expect(metadata.customTitle, isNull);
+      expect(metadata.agentName, isNull);
+      expect(metadata.aiTitle, 'Refined AI title');
+      expect(metadata.lastPrompt, 'Follow up prompt');
+      expect(metadata.userSummary, 'Initial user prompt');
     });
   });
 
@@ -2075,7 +2242,7 @@ branch refs/heads/feature
 ''',
           );
         }
-        if (command.contains('copilot --acp')) {
+        if (command.contains('--acp')) {
           return _buildAcpSessionListExecSession(
             requestedCwds: requestedCwds,
             sessions: const [
@@ -2116,7 +2283,7 @@ branch refs/heads/feature
         }),
       );
       expect(
-        commands.where((command) => command.contains('copilot --acp')),
+        commands.where((command) => command.contains('--acp')),
         hasLength(1),
       );
       expect(
@@ -2142,7 +2309,7 @@ branch refs/heads/main
 ''',
             );
           }
-          if (command.contains('copilot --acp')) {
+          if (command.contains('--acp')) {
             return _buildAcpSessionListExecSession(
               sessions: const [
                 {
@@ -2196,7 +2363,7 @@ branch refs/heads/main
 ''',
           );
         }
-        if (command.contains('copilot --acp')) {
+        if (command.contains('--acp')) {
           return _buildAcpSessionListExecSession(
             sessions: const [
               {
@@ -3153,10 +3320,10 @@ branch refs/heads/main
             '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d.jsonl';
         const sessionId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d';
         _stubDiscoveryExec(client, (command) async {
-          if (command.contains('find ~/.codex/sessions')) {
+          if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
             return _buildExecSession(stdout: rolloutPath);
           }
-          if (command.contains('~/.codex/session_index.jsonl')) {
+          if (command.contains(r'"$CODEX_ROOT/session_index.jsonl"')) {
             return _buildExecSession(
               stdout:
                   '{"id":"$sessionId","thread_name":"Fix tmux titles",'
@@ -3253,7 +3420,7 @@ branch refs/heads/main
         final client = MockSshClient();
         var snapshotChars = 0;
         _stubDiscoveryExec(client, (command) async {
-          if (command.contains('find ~/.codex/sessions')) {
+          if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
             return _buildExecSession(
               stdout: _listedFileLine(rollout.path, mtime: 1777000000),
             );
@@ -3368,7 +3535,7 @@ branch refs/heads/main
           '{"timestamp":"$created","type":"session_meta",'
           '"payload":{"id":"$id","cwd":"/repo"}}\n';
       _stubDiscoveryExec(client, (command) async {
-        if (command.contains('find ~/.codex/sessions')) {
+        if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
           return _buildExecSession(
             stdout: [
               _listedFileLine(
@@ -5086,7 +5253,7 @@ HEAD b
             stdout: '[{"id":"session-1","title":"OpenCode only","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]',
           );
         }
-        if (command.contains('find ~/.codex/sessions')) {
+        if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
           return _buildExecSession(stdout: '/tmp/rollout-should-not-run.jsonl');
         }
         return _buildExecSession();
@@ -5109,7 +5276,9 @@ HEAD b
         hasLength(1),
       );
       expect(
-        commands.where((command) => command.contains('find ~/.codex/sessions')),
+        commands.where(
+          (command) => command.contains(r'find "$CODEX_ROOT/sessions"'),
+        ),
         isEmpty,
       );
     });
@@ -5546,7 +5715,7 @@ branch refs/heads/main
           return _buildExecSession();
         });
 
-        for (final toolName in ['Claude Code', 'Codex', 'Cursor Agent']) {
+        for (final toolName in ['Claude Code', 'Cursor Agent']) {
           await AgentSessionDiscoveryService()
               .discoverSessionsStream(
                 _buildDiscoverySession(client),
@@ -5558,7 +5727,6 @@ branch refs/heads/main
 
         expect(commands, anyElement(contains('worktree list --porcelain')));
         expect(commands, anyElement(contains('.claude/history.jsonl')));
-        expect(commands, anyElement(contains('find ~/.codex/sessions')));
         expect(commands, isNot(anyElement(contains('. ~/.zshrc'))));
         expect(commands.where(isEnvironmentCapture), isEmpty);
       },
@@ -5825,7 +5993,7 @@ branch refs/heads/main
       final promptSearch = Completer<void>();
       _stubDiscoveryExec(client, (command) async {
         commands.add(command);
-        if (command.contains('find ~/.codex/sessions')) {
+        if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
           return _buildExecSession(
             stdout:
                 '1776682800\t9000000\t$named\n1776686400\t9000000\t$unnamed',
@@ -6281,7 +6449,7 @@ branch refs/heads/main
       const userPath = '$root/rollout-2026-11-29T18-02-57-$userId.jsonl';
 
       _stubDiscoveryExec(client, (command) async {
-        if (command.contains('find ~/.codex/sessions')) {
+        if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
           return _buildExecSession(
             stdout:
                 '1796009432\t4000\t$guardianPath\n'
@@ -6617,7 +6785,7 @@ branch refs/heads/main
           '"payload":{"id":"$id","cwd":"/repo","source":"vscode"}}';
 
       _stubDiscoveryExec(client, (command) async {
-        if (command.contains('find ~/.codex/sessions')) {
+        if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
           return _buildExecSession(
             stdout:
                 '1796010000\t1000\t$emptyPath\n'
@@ -6662,6 +6830,154 @@ branch refs/heads/main
       expect(codex.single.summary, 'Fix preview discovery');
     });
 
+    test('Codex POSIX discovery honors CODEX_HOME for both rollouts and session_index.jsonl', () async {
+      final home = await Directory.systemTemp.createTemp('codex-home-posix-');
+      addTearDown(() => home.delete(recursive: true));
+      final defaultRoot = Directory('${home.path}/.codex');
+      final customRoot = Directory('${home.path}/custom codex profile');
+      const defaultId = '11111111-1111-4111-8111-111111111111';
+      const customId = '22222222-2222-4222-8222-222222222222';
+
+      Future<void> seedCodexRoot(
+        Directory root,
+        String sessionId,
+        String title,
+        String updatedAt,
+      ) async {
+        final sessionsDir = await Directory('${root.path}/sessions/2026/12/05')
+            .create(recursive: true);
+        await File(
+          '${sessionsDir.path}/rollout-2026-12-05T10-00-00-$sessionId.jsonl',
+        ).writeAsString(
+          '${jsonEncode({
+            'timestamp': updatedAt,
+            'type': 'session_meta',
+            'payload': {'id': sessionId, 'cwd': '/repo'},
+          })}\n',
+        );
+        await File('${root.path}/session_index.jsonl').writeAsString(
+          '${jsonEncode({'id': sessionId, 'thread_name': title, 'updated_at': updatedAt})}\n',
+        );
+      }
+
+      await seedCodexRoot(
+        defaultRoot,
+        defaultId,
+        'Default Codex thread',
+        '2026-12-05T12:00:00Z',
+      );
+      await seedCodexRoot(
+        customRoot,
+        customId,
+        'Custom CODEX_HOME thread',
+        '2026-12-05T11:00:00Z',
+      );
+
+      Future<DiscoveredSessionsResult> discoverWithEnv(
+        Map<String, String> capturedEnv,
+      ) async {
+        final client = MockSshClient();
+        _stubDiscoveryExec(client, (command) async {
+          if (command.contains('__flutty_agent_discovery_env__:done')) {
+            return _buildExecSession(
+              stdout: _capturedEnvironment({
+                'PATH': '/usr/bin:/bin',
+                ...capturedEnv,
+              }),
+            );
+          }
+          final result = await Process.run(
+            '/bin/sh',
+            ['-c', command],
+            environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+            includeParentEnvironment: false,
+          );
+          return _buildExecSession(stdout: result.stdout as String);
+        });
+        return _realProcessDiscovery()
+            .discoverSessionsStream(
+              _buildDiscoverySession(client),
+              workingDirectory: '/repo',
+              toolName: 'Codex',
+            )
+            .last;
+      }
+
+      final defaultResult = await discoverWithEnv(const {});
+      expect(defaultResult.sessions.map((s) => s.sessionId), [defaultId]);
+      expect(defaultResult.sessions.single.summary, 'Default Codex thread');
+
+      final customResult = await discoverWithEnv({
+        'CODEX_HOME': customRoot.path,
+      });
+      expect(customResult.sessions.map((s) => s.sessionId), [customId]);
+      expect(customResult.sessions.single.summary, 'Custom CODEX_HOME thread');
+    }, skip: Platform.isWindows);
+
+    test('Codex Windows discovery honors CODEX_HOME for both rollouts and session_index.jsonl', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      const customId = '33333333-3333-4333-8333-333333333333';
+      const customRollout =
+          'D:/codex-custom/sessions/2026/12/05/'
+          'rollout-2026-12-05T10-00-00-$customId.jsonl';
+      final decodedScripts = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        final script = decodeEncodedPowerShell(command);
+        decodedScripts.add(script);
+        if (script.contains('rollout-*.jsonl')) {
+          return _buildExecSession(stdout: '1796464800\t$customRollout\n');
+        }
+        if (script.contains('session_index.jsonl')) {
+          return _buildExecSession(
+            stdout:
+                '${jsonEncode({'id': customId, 'thread_name': 'Windows CODEX_HOME thread', 'updated_at': '2026-12-05T10:00:00Z'})}\n',
+          );
+        }
+        if (script.contains(customRollout)) {
+          return _buildExecSession(
+            stdout: _remoteSnapshotLine(
+              customRollout,
+              '${jsonEncode({
+                'timestamp': '2026-12-05T10:00:00Z',
+                'type': 'session_meta',
+                'payload': {'id': customId, 'cwd': r'C:\repo'},
+              })}\n',
+            ),
+          );
+        }
+        return _buildExecSession();
+      });
+
+      final session = _buildDiscoverySession(client);
+      final result = await AgentSessionDiscoveryService()
+          .discoverSessionsStream(
+            session,
+            workingDirectory: r'C:\repo',
+            toolName: 'Codex',
+          )
+          .last;
+
+      expect(result.sessions.map((s) => s.sessionId), [customId]);
+      expect(result.sessions.single.summary, 'Windows CODEX_HOME thread');
+      final rolloutScript = decodedScripts.firstWhere(
+        (s) => s.contains('rollout-*.jsonl'),
+      );
+      expect(rolloutScript, contains(r'$__flOverrideBase=$env:CODEX_HOME;'));
+      expect(rolloutScript, contains(r"$__flRelRoots=@('sessions');"));
+      final indexScript = decodedScripts.firstWhere(
+        (s) => s.contains('session_index.jsonl'),
+      );
+      expect(indexScript, contains(r'$__flOverrideBase=$env:CODEX_HOME;'));
+      expect(
+        indexScript,
+        contains(
+          r"$__flPath=Join-Path ([string]$__flOverrideBase).Trim() 'session_index.jsonl'",
+        ),
+      );
+    });
+
     test('Antigravity does not fall back to filesystem .db files when '
         'conversation_summaries.db succeeds with zero root rows', () async {
       final client = MockSshClient();
@@ -6698,6 +7014,36 @@ branch refs/heads/main
         commands.where((c) => c.contains('antigravity-cli/conversations')),
         isEmpty,
       );
+    });
+
+    test('buildAcpSessionListCommand sanitizes hyphenated command names to valid POSIX shell identifiers', () async {
+      final discovery = AgentSessionDiscoveryService();
+      final cursorCommand = discovery.buildAcpSessionListCommand(
+        AgentLaunchTool.cursorAgent,
+        '/tmp/project',
+        changeToWorkingDirectory: true,
+      );
+      expect(cursorCommand, contains('__fl_cursor_agent=cursor-agent;'));
+      expect(cursorCommand, contains(r'"$__fl_cursor_agent" acp'));
+      expect(cursorCommand, isNot(contains('__fl_cursor-agent')));
+
+      for (final tool in AgentLaunchTool.values) {
+        final command = discovery.buildAcpSessionListCommand(
+          tool,
+          '/tmp/project',
+          changeToWorkingDirectory: true,
+        );
+        expect(command, isNot(contains('__fl_${tool.commandName}-')));
+        if (!Platform.isWindows) {
+          final syntax = await Process.run('/bin/sh', ['-n', '-c', command]);
+          expect(
+            syntax.exitCode,
+            0,
+            reason:
+                'Invalid POSIX sh syntax for ${tool.name}: $command\n${syntax.stderr}',
+          );
+        }
+      }
     });
   });
 }

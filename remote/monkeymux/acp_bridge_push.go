@@ -14,11 +14,13 @@ import (
 // ACP methods that mean the agent is blocked on the user. Both are part of the
 // ACP specification, so these signals are generic across agents.
 const (
-	acpPermissionRequestMethod = "session/request_permission"
-	acpElicitationMethod       = "elicitation/create"
-	acpPromptMethod            = "session/prompt"
-	acpPushKindPermission      = "permission"
-	acpPushKindInput           = "input"
+	acpPermissionRequestMethod       = "session/request_permission"
+	acpElicitationMethod             = "elicitation/create"
+	acpPromptMethod                  = "session/prompt"
+	acpPushKindPermission            = "permission"
+	acpPushKindInput                 = "input"
+	acpMaxObservedMessageSessions    = 64
+	acpMaxObservedMessagesPerSession = 64
 )
 
 // acpBridgePushSignals counts the bridge events push notifications care about.
@@ -37,8 +39,22 @@ type acpBridgePushSignals struct {
 	// pruned when counted.
 	attention map[string]acpAttentionRequest
 	// prompts maps in-flight client session/prompt request ids to their
-	// session ids.
-	prompts map[string]string
+	// session, submission order/sequence, and settlement state.
+	prompts         map[string]acpPendingPrompt
+	nextPromptOrder uint64
+	// activeTurns holds sessions whose async ACP v2 turn is running (acked by
+	// session/prompt or reported active by state_update) and will complete on
+	// state_update { state: "idle" }.
+	activeTurns map[string]acpActiveTurn
+	// lastIdleSeq records the bridge sequence of the latest live idle (or
+	// unknown) state_update observed per session.
+	lastIdleSeq map[string]uint64
+	// observedUserMessages records live user_message messageIds observed per
+	// session together with the bridge sequence at which they appeared, so a
+	// late prompt ack for a message already inserted before idle does not
+	// reactivate activeTurns.
+	observedUserMessages    map[string]*acpObservedMessages
+	observedMessageSessions []string
 	// heldTurns holds the sessions whose prompt turn ended while their
 	// subagents still worked. Each counts as one completed turn once none of
 	// its subagents works and no prompt of the session is in flight.
@@ -62,18 +78,122 @@ func acpPushSessionIDRef(id string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// acpActiveTurn tracks an active foreground turn for a session.
+// boundPromptID, when non-empty, names the single unacknowledged prompt that
+// initiated this running interval before its acknowledgment arrived.
+type acpActiveTurn struct {
+	boundPromptID string
+}
+
+type acpObservedMessages struct {
+	seqByID map[string]uint64
+	order   []string
+}
+
+// acpPendingPrompt tracks an in-flight session/prompt request so out-of-order
+// ACP v2 state_update transitions and late acknowledgments keep foreground
+// state accurate without settling overlapping prompts early.
+type acpPendingPrompt struct {
+	sessionID    string
+	submittedSeq uint64
+	order        uint64
+	settled      bool
+}
+
 func (p *acpBridgePushSignals) trackClientRequestLocked(method string, id string, params json.RawMessage) {
+	p.trackClientRequestAtLocked(method, id, params, 0)
+}
+
+func (p *acpBridgePushSignals) trackClientRequestAtLocked(method string, id string, params json.RawMessage, submittedSeq uint64) {
 	if method != acpPromptMethod || id == "" {
 		return
 	}
 	if p.prompts == nil {
-		p.prompts = map[string]string{}
+		p.prompts = map[string]acpPendingPrompt{}
 	}
-	p.prompts[id] = acpSessionID(params)
+	p.nextPromptOrder++
+	p.prompts[id] = acpPendingPrompt{
+		sessionID:    acpSessionID(params),
+		submittedSeq: submittedSeq,
+		order:        p.nextPromptOrder,
+	}
 }
 
 func (p *acpBridgePushSignals) forgetClientRequestLocked(id string) {
+	prompt, ok := p.prompts[id]
+	if !ok {
+		return
+	}
 	delete(p.prompts, id)
+	if turn, active := p.activeTurns[prompt.sessionID]; active && turn.boundPromptID == id {
+		turn.boundPromptID = ""
+		p.activeTurns[prompt.sessionID] = turn
+	}
+}
+
+func (p *acpBridgePushSignals) observeUserMessageLocked(sessionID string, messageID string, eventSeq uint64) {
+	if sessionID == "" || messageID == "" || eventSeq == 0 {
+		return
+	}
+	if p.observedUserMessages == nil {
+		p.observedUserMessages = map[string]*acpObservedMessages{}
+	}
+	observed := p.observedUserMessages[sessionID]
+	if observed == nil {
+		for len(p.observedMessageSessions) >= acpMaxObservedMessageSessions {
+			evicted := p.observedMessageSessions[0]
+			p.observedMessageSessions = p.observedMessageSessions[1:]
+			delete(p.observedUserMessages, evicted)
+			delete(p.lastIdleSeq, evicted)
+		}
+		observed = &acpObservedMessages{seqByID: map[string]uint64{}}
+		p.observedUserMessages[sessionID] = observed
+		p.observedMessageSessions = append(p.observedMessageSessions, sessionID)
+	}
+	if _, exists := observed.seqByID[messageID]; exists {
+		return
+	}
+	for len(observed.order) >= acpMaxObservedMessagesPerSession {
+		evicted := observed.order[0]
+		observed.order = observed.order[1:]
+		delete(observed.seqByID, evicted)
+	}
+	observed.order = append(observed.order, messageID)
+	observed.seqByID[messageID] = eventSeq
+}
+
+func (p *acpBridgePushSignals) messageSettledByIdleLocked(sessionID string, messageID string) bool {
+	if sessionID == "" || messageID == "" {
+		return false
+	}
+	idleSeq := p.lastIdleSeq[sessionID]
+	if idleSeq == 0 {
+		return false
+	}
+	observed := p.observedUserMessages[sessionID]
+	if observed == nil {
+		return false
+	}
+	msgSeq, ok := observed.seqByID[messageID]
+	return ok && msgSeq <= idleSeq
+}
+
+func (p *acpBridgePushSignals) oldestUnsettledPromptLocked(sessionID string, eventSeq uint64, requireBeforeEvent bool) (string, bool) {
+	bestID := ""
+	var bestOrder uint64
+	for id, prompt := range p.prompts {
+		if prompt.sessionID != sessionID || prompt.settled {
+			continue
+		}
+		if requireBeforeEvent && eventSeq > 0 && prompt.submittedSeq >= eventSeq {
+			continue
+		}
+		if bestID == "" || prompt.order < bestOrder {
+			bestID = id
+			bestOrder = prompt.order
+		}
+	}
+	return bestID, bestID != ""
 }
 
 // acpAttentionRequest is a provider request that waits on the user.
@@ -114,7 +234,7 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 			RequestID json.RawMessage `json:"requestId"`
 		}
 		if json.Unmarshal(params, &scope) == nil && len(scope.RequestID) > 0 {
-			sessionRef = acpPushSessionIDRef(p.prompts[acpRequestKey(scope.RequestID)])
+			sessionRef = acpPushSessionIDRef(p.prompts[acpRequestKey(scope.RequestID)].sessionID)
 		}
 	}
 	p.attention[id] = acpAttentionRequest{method: method, generation: generation, sessionRef: sessionRef}
@@ -126,11 +246,18 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 // user. A turn held earlier for the same session counts together with this
 // one.
 func (p *acpBridgePushSignals) observeProviderResponseLocked(id string, busy func(sessionID string) bool) {
-	sessionID, ok := p.prompts[id]
+	prompt, ok := p.prompts[id]
 	if !ok {
 		return
 	}
 	delete(p.prompts, id)
+	sessionID := prompt.sessionID
+	if turn, active := p.activeTurns[sessionID]; active && turn.boundPromptID == id {
+		delete(p.activeTurns, sessionID)
+	}
+	if prompt.settled {
+		return
+	}
 	if busy != nil && busy(sessionID) {
 		if p.heldTurns == nil {
 			p.heldTurns = map[string]struct{}{}
@@ -140,6 +267,130 @@ func (p *acpBridgePushSignals) observeProviderResponseLocked(id string, busy fun
 	}
 	delete(p.heldTurns, sessionID)
 	p.completeTurnLocked(sessionID)
+}
+
+// observeAsyncPromptAckLocked handles the immediate insertion response to an
+// async ACP v2 session/prompt request. A successful ack transitions the
+// session into activeTurns so completion counts when state_update reports
+// idle; a pre-insertion error, a prompt settled before its ack, or a messageId
+// already inserted before an idle transition clears the prompt without
+// (re)activating activeTurns.
+func (p *acpBridgePushSignals) observeAsyncPromptAckLocked(id string, succeeded bool, messageID string) {
+	prompt, ok := p.prompts[id]
+	if !ok {
+		return
+	}
+	delete(p.prompts, id)
+	sessionID := prompt.sessionID
+	if turn, active := p.activeTurns[sessionID]; active && turn.boundPromptID == id {
+		turn.boundPromptID = ""
+		p.activeTurns[sessionID] = turn
+	}
+	if !succeeded || sessionID == "" || prompt.settled {
+		return
+	}
+	if p.messageSettledByIdleLocked(sessionID, messageID) {
+		return
+	}
+	if p.activeTurns == nil {
+		p.activeTurns = map[string]acpActiveTurn{}
+	}
+	if _, active := p.activeTurns[sessionID]; !active {
+		p.activeTurns[sessionID] = acpActiveTurn{}
+	}
+}
+
+// observeStateUpdateLocked tracks ACP v2 state_update transitions for push
+// turn-completion signals. Running binds at most the oldest unsettled pending
+// prompt when transitioning from idle so overlapping queued prompts are not
+// settled early. An idle arriving without running settles only the oldest
+// unsettled prompt submitted strictly before this notification (ignoring
+// initial idle snapshots before submission or during session setup).
+func (p *acpBridgePushSignals) observeStateUpdateLocked(
+	sessionID string,
+	state string,
+	eventSeq uint64,
+	setupInFlight bool,
+	busy func(sessionID string) bool,
+) {
+	if sessionID == "" {
+		return
+	}
+	switch state {
+	case "running", "requires_action":
+		if p.activeTurns == nil {
+			p.activeTurns = map[string]acpActiveTurn{}
+		}
+		if _, active := p.activeTurns[sessionID]; !active {
+			boundID, _ := p.oldestUnsettledPromptLocked(sessionID, eventSeq, true)
+			p.activeTurns[sessionID] = acpActiveTurn{boundPromptID: boundID}
+		}
+	case "idle":
+		if eventSeq > 0 {
+			if p.lastIdleSeq == nil {
+				p.lastIdleSeq = map[string]uint64{}
+			}
+			if eventSeq > p.lastIdleSeq[sessionID] {
+				p.lastIdleSeq[sessionID] = eventSeq
+			}
+		}
+		turn, active := p.activeTurns[sessionID]
+		if active {
+			delete(p.activeTurns, sessionID)
+			if turn.boundPromptID != "" {
+				if prompt, ok := p.prompts[turn.boundPromptID]; ok {
+					prompt.settled = true
+					p.prompts[turn.boundPromptID] = prompt
+				}
+			}
+		} else {
+			if setupInFlight {
+				return
+			}
+			settledID, ok := p.oldestUnsettledPromptLocked(sessionID, eventSeq, true)
+			if !ok {
+				return
+			}
+			prompt := p.prompts[settledID]
+			prompt.settled = true
+			p.prompts[settledID] = prompt
+		}
+		if busy != nil && busy(sessionID) {
+			if p.heldTurns == nil {
+				p.heldTurns = map[string]struct{}{}
+			}
+			p.heldTurns[sessionID] = struct{}{}
+			return
+		}
+		delete(p.heldTurns, sessionID)
+		p.completeTurnLocked(sessionID)
+	case "unknown":
+		if eventSeq > 0 {
+			if p.lastIdleSeq == nil {
+				p.lastIdleSeq = map[string]uint64{}
+			}
+			if eventSeq > p.lastIdleSeq[sessionID] {
+				p.lastIdleSeq[sessionID] = eventSeq
+			}
+		}
+		if turn, active := p.activeTurns[sessionID]; active {
+			delete(p.activeTurns, sessionID)
+			if turn.boundPromptID != "" {
+				if prompt, ok := p.prompts[turn.boundPromptID]; ok {
+					prompt.settled = true
+					p.prompts[turn.boundPromptID] = prompt
+				}
+			}
+		}
+	}
+}
+
+func (p *acpBridgePushSignals) clearActiveTurnsLocked() {
+	p.activeTurns = nil
+	p.prompts = nil
+	p.lastIdleSeq = nil
+	p.observedUserMessages = nil
+	p.observedMessageSessions = nil
 }
 
 func (p *acpBridgePushSignals) completeTurnLocked(sessionID string) {
@@ -169,8 +420,11 @@ func (p *acpBridgePushSignals) settleHeldTurnsLocked(busy func(sessionID string)
 }
 
 func (p *acpBridgePushSignals) promptInFlightLocked(sessionID string) bool {
+	if _, active := p.activeTurns[sessionID]; active {
+		return true
+	}
 	for _, prompt := range p.prompts {
-		if prompt == sessionID {
+		if prompt.sessionID == sessionID && !prompt.settled {
 			return true
 		}
 	}

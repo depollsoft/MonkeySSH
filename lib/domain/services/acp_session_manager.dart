@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:uuid/uuid.dart';
 
 import '../models/acp_authentication.dart';
 import '../models/acp_background_work.dart';
@@ -17,6 +18,7 @@ import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
 import '../models/acp_model_provider_override.dart';
+import '../models/acp_permission_policy.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_recent_session.dart';
@@ -36,13 +38,16 @@ import 'acp_bridge_connector.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
 import 'acp_concurrency_policy.dart';
+import 'acp_copilot_event_bridge.dart';
 import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
+import 'acp_mcp_over_acp_bridge.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
 import 'acp_recent_sessions_service.dart';
+import 'acp_session_page_cache.dart';
 import 'acp_telemetry.dart';
 import 'acp_telemetry_adapter.dart';
 import 'acp_workspace_instructions_store.dart';
@@ -235,6 +240,8 @@ class AcpSessionManager {
     AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
     DateTime Function() clock = DateTime.now,
     Duration detachedTurnPollInterval = const Duration(seconds: 3),
+    Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
+    String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
        _recentSessions = recentSessions,
        _isProUnlocked = isProUnlocked,
@@ -246,7 +253,9 @@ class AcpSessionManager {
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance,
        _telemetry = telemetry,
        _clock = clock,
-       _detachedTurnPollInterval = detachedTurnPollInterval;
+       _detachedTurnPollInterval = detachedTurnPollInterval,
+       _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
+       _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
   final AcpBridgeConnector _connector;
   final AcpRecentSessionsService _recentSessions;
@@ -260,6 +269,8 @@ class AcpSessionManager {
   final AcpTelemetrySink _telemetry;
   final DateTime Function() _clock;
   final Duration _detachedTurnPollInterval;
+  final Duration? _sessionLoadReplayIdleGap;
+  final String Function() _idempotencyKeyFactory;
 
   final Map<String, _SessionController> _controllers =
       <String, _SessionController>{};
@@ -398,6 +409,7 @@ class AcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
@@ -409,7 +421,11 @@ class AcpSessionManager {
     chooseAuthentication: chooseAuthentication,
     launchCommandOverride: launchCommandOverride,
     providerLabelOverride: providerLabelOverride,
-    autoApprovePermissions: autoApprovePermissions,
+    permissionPolicy:
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : AcpPermissionPolicy.ask),
     replace: replace,
     workspace: workspace,
     onSessionPublished: onSessionPublished,
@@ -433,6 +449,7 @@ class AcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
@@ -444,7 +461,11 @@ class AcpSessionManager {
     chooseAuthentication: chooseAuthentication,
     launchCommandOverride: launchCommandOverride,
     providerLabelOverride: providerLabelOverride,
-    autoApprovePermissions: autoApprovePermissions,
+    permissionPolicy:
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : AcpPermissionPolicy.ask),
     replace: replace,
     existingSessionId: acpSessionId,
     workspace: workspace,
@@ -455,7 +476,7 @@ class AcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     required List<AcpSessionKey> replace,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
@@ -503,7 +524,7 @@ class AcpSessionManager {
       cwd: workingDirectory.value!,
       workspace: resolvedWorkspace.value!,
       existingSessionId: existingSessionId,
-      autoApprovePermissions: autoApprovePermissions,
+      permissionPolicy: permissionPolicy,
       confirmInstall: confirmInstall,
       chooseAuthentication: chooseAuthentication,
       replace: replace,
@@ -519,7 +540,7 @@ class AcpSessionManager {
     required String cwd,
     required _ResolvedWorkspace workspace,
     required String? existingSessionId,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required AcpAuthenticationChooser? chooseAuthentication,
     required List<AcpSessionKey> replace,
@@ -546,7 +567,7 @@ class AcpSessionManager {
                 cwd: cwd,
                 workspace: workspace,
                 existingSessionId: existingSessionId,
-                autoApprovePermissions: autoApprovePermissions,
+                permissionPolicy: permissionPolicy,
                 confirmInstall: confirmInstall,
                 chooseAuthentication: chooseAuthentication,
                 replace: const <AcpSessionKey>[],
@@ -569,7 +590,7 @@ class AcpSessionManager {
             confirmInstall: confirmInstall,
             chooseAuthentication: chooseAuthentication,
             existingSessionId: existingSessionId,
-            autoApprovePermissions: autoApprovePermissions,
+            permissionPolicy: permissionPolicy,
             workspace: workspace,
             onSessionPublished: onSessionPublished,
             reservation: _reserveSlot(),
@@ -613,6 +634,7 @@ class AcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
@@ -637,7 +659,11 @@ class AcpSessionManager {
       chooseAuthentication: chooseAuthentication,
       launchCommandOverride: launchCommandOverride,
       providerLabelOverride: providerLabelOverride,
-      autoApprovePermissions: autoApprovePermissions,
+      permissionPolicy:
+          permissionPolicy ??
+          (autoApprovePermissions
+              ? AcpPermissionPolicy.yolo
+              : AcpPermissionPolicy.ask),
       selectOnSuccess: selectOnSuccess,
       knownRemoteBridge: knownRemoteBridge,
       replace: replace,
@@ -678,7 +704,7 @@ class AcpSessionManager {
     required AcpAuthenticationChooser? chooseAuthentication,
     required AcpLaunchCommand? launchCommandOverride,
     required String? providerLabelOverride,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     required bool selectOnSuccess,
     required MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     required List<AcpSessionKey> replace,
@@ -720,7 +746,7 @@ class AcpSessionManager {
             chooseAuthentication: chooseAuthentication,
             launchCommandOverride: launchCommandOverride,
             providerLabelOverride: providerLabelOverride,
-            autoApprovePermissions: autoApprovePermissions,
+            permissionPolicy: permissionPolicy,
             selectOnSuccess: selectOnSuccess,
             knownRemoteBridge: knownRemoteBridge,
             replace: replace,
@@ -857,7 +883,7 @@ class AcpSessionManager {
         chooseAuthentication: chooseAuthentication,
         launchCommandOverride: launchCommandOverride,
         providerLabelOverride: providerLabelOverride,
-        autoApprovePermissions: autoApprovePermissions,
+        permissionPolicy: permissionPolicy,
         selectOnSuccess: selectOnSuccess,
         knownRemoteBridge: null,
         replace: const <AcpSessionKey>[],
@@ -927,7 +953,7 @@ class AcpSessionManager {
             confirmInstall: confirmInstall,
             chooseAuthentication: chooseAuthentication,
             existingSessionId: acpSessionId,
-            autoApprovePermissions: autoApprovePermissions,
+            permissionPolicy: permissionPolicy,
             workspace: reconnectWorkspace,
             onSessionPublished: onSessionPublished,
             reservation: reservation,
@@ -1061,7 +1087,7 @@ class AcpSessionManager {
           existingSessionId: acpSessionId,
           confirmInstall: null,
           chooseAuthentication: chooseAuthentication,
-          autoApprovePermissions: autoApprovePermissions,
+          permissionPolicy: permissionPolicy,
           workspace: reconnectWorkspace,
           liveBridge: liveBridge,
           selectOnSuccess: selectOnSuccess,
@@ -1350,6 +1376,15 @@ class AcpSessionManager {
   Future<void> cancelPrompt(AcpSessionKey key) =>
       _requireController(key).cancelPrompt();
 
+  /// Cancels one running tool call advertising `capabilities.cancel` (ACP v2).
+  Future<void> cancelToolCall(AcpSessionKey key, String toolCallId) =>
+      _requireController(key).cancelToolCall(toolCallId);
+
+  /// Cancels one running display terminal advertising `capabilities.cancel`
+  /// (ACP v2).
+  Future<void> cancelTerminal(AcpSessionKey key, String terminalId) =>
+      _requireController(key).cancelTerminal(terminalId);
+
   /// Stops the current work of [key]'s subagent [childSessionId], when that
   /// child is working and advertises `cancel`. Its parents keep running.
   Future<void> cancelSubagent(AcpSessionKey key, String childSessionId) =>
@@ -1363,11 +1398,25 @@ class AcpSessionManager {
   }) =>
       _requireController(key).setConfigOption(configId: configId, value: value);
 
+  /// Changes MonkeySSH's local permission policy (`ask`, `autoAcceptEdits`,
+  /// or `yolo`) for one live session.
+  Future<void> setPermissionPolicy(
+    AcpSessionKey key,
+    AcpPermissionPolicy policy,
+  ) => _requireController(key).setPermissionPolicy(policy);
+
   /// Changes MonkeySSH's Ask/YOLO behavior for one live session.
   Future<void> setAutoApprovePermissions(
     AcpSessionKey key, {
     required bool enabled,
-  }) => _requireController(key).setAutoApprovePermissions(enabled: enabled);
+  }) => setPermissionPolicy(
+    key,
+    enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
+  );
+
+  /// Returns the MCP-over-ACP bridge bound to [key]'s attachment, if any.
+  AcpMcpOverAcpBridge? mcpBridgeFor(AcpSessionKey key) =>
+      _controllerFor(key)?.attachment.capabilityService?.mcpBridge;
 
   /// Sets the legacy session mode.
   Future<void> setMode(AcpSessionKey key, String modeId) =>
@@ -1747,7 +1796,7 @@ class AcpSessionManager {
     }
     final cwd = controller._cwd;
     final workspace = controller._workspace;
-    final autoApprove = controller._autoApprovePermissions;
+    final permissionPolicy = controller._permissionPolicy;
     _diagnostics.info(
       'acp.manager',
       'restart_after_sign_in',
@@ -1770,7 +1819,7 @@ class AcpSessionManager {
         cwd: cwd,
         confirmInstall: null,
         existingSessionId: key.acpSessionId,
-        autoApprovePermissions: autoApprove,
+        permissionPolicy: permissionPolicy,
         workspace: workspace,
         reservation: reservation,
       );
@@ -2027,6 +2076,9 @@ class AcpSessionManager {
       final current = _currentKey(key);
       final controller = _controllers[current.value];
       final deleting = () async {
+        controller?.attachment.sessionPageCache.forgetSession(
+          current.acpSessionId,
+        );
         await controller?.deleteRemoteSession();
         await _stopAll([current]);
         await _recentSessions.remove(current);
@@ -2112,6 +2164,27 @@ class AcpSessionManager {
     message: 'The agent can no longer fork from this point.',
   );
 
+  /// Lists one bounded page of stored sessions from [key]'s running agent,
+  /// slicing oversized agent responses through [AcpSessionPageCache].
+  Future<AcpSessionListResult> listStoredSessionsPage(
+    AcpSessionKey key, {
+    String? cwd,
+    String? cursor,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final controller = _controllerFor(key);
+    if (controller == null || !controller.state.isLive) {
+      throw StateError('Session is not attached.');
+    }
+    final client = controller.attachment.client;
+    return controller.attachment.sessionPageCache.fetchPage(
+      cwd: cwd,
+      cursor: cursor,
+      fetchFromAgent: ({cwd, cursor}) =>
+          client.listSessions(cwd: cwd, cursor: cursor, timeout: timeout),
+    );
+  }
+
   /// Lists stored sessions that [key]'s running agent reports, newest first.
   ///
   /// The agent answers from its own store, so every id is one it can load.
@@ -2131,16 +2204,18 @@ class AcpSessionManager {
       throw StateError('Session is not attached.');
     }
     final client = controller.attachment.client;
+    final pageCache = controller.attachment.sessionPageCache;
     Future<List<AcpSessionInfo>> read(String? scope) async {
       final sessions = <AcpSessionInfo>[];
       final seen = <String>{};
       String? cursor;
       // Bounded so a provider that keeps returning a cursor cannot loop.
       for (var page = 0; page < _maxStoredSessionPages; page++) {
-        final result = await client.listSessions(
+        final result = await pageCache.fetchPage(
           cwd: scope,
           cursor: cursor,
-          timeout: timeout,
+          fetchFromAgent: ({cwd, cursor}) =>
+              client.listSessions(cwd: cwd, cursor: cursor, timeout: timeout),
         );
         for (final session in result.sessions) {
           if (seen.add(session.sessionId)) sessions.add(session);
@@ -2383,6 +2458,7 @@ class AcpSessionManager {
       );
     }
     if (state.promptStatus != AcpPromptStatus.idle ||
+        state.backgroundWork.agentTurn ||
         current.hasQueuedPrompts) {
       return refuse(
         AcpSessionErrorKind.unknown,
@@ -2441,7 +2517,7 @@ class AcpSessionManager {
           cwd: workingDirectory.value!,
           existingSessionId: acpSessionId,
           confirmInstall: null,
-          autoApprovePermissions: current._autoApprovePermissions,
+          permissionPolicy: current._permissionPolicy,
           workspace: workspace.value!,
           replacing: current,
           loadStoredSession: true,
@@ -2457,10 +2533,8 @@ class AcpSessionManager {
       }
       if (result case AcpSessionLaunchStarted(key: final resumedKey)) {
         final resumed = _controllers[resumedKey.value];
-        // Carry over an ask/auto-approve change made while it loaded.
-        await resumed?.setAutoApprovePermissions(
-          enabled: current._autoApprovePermissions,
-        );
+        // Carry over a permission-policy change made while it loaded.
+        await resumed?.setPermissionPolicy(current._permissionPolicy);
         final hint = title?.trim();
         if (resumed != null &&
             hint != null &&
@@ -2533,36 +2607,18 @@ class AcpSessionManager {
 
   // ---- internal lifecycle ------------------------------------------------
 
-  // agy-acp kept its own session IDs in this host-side file. The CLI's
-  // built-in ACP server loads the conversation ID from the binding instead.
-  Future<String?> _antigravityResumeId(int hostId, String id) async {
+  Future<String?> _resolveLegacyResumeSessionId(
+    int hostId,
+    String id,
+    AcpLegacyResumeSessionIdResolver resolver,
+  ) async {
     try {
       final binding = await _connector.resolveCapabilityBinding(hostId);
       if (binding == null) return id;
-      final bytes = await binding.fileSystem.read(
-        '.agy-acp-state/sessions.json',
-        maxBytes: 4 * 1024 * 1024,
-      );
-      final Object? store = jsonDecode(utf8.decode(bytes));
-      if (store case {'sessions': final Map<String, Object?> sessions}) {
-        final entry = AcpJson.object(sessions[id]);
-        if (entry != null) {
-          // The old adapter assigned an ID before the first prompt. With no
-          // conversation yet, reopen that empty chat as a new native session.
-          if (entry.containsKey('conversationId') &&
-              entry['conversationId'] == null) {
-            return null;
-          }
-          final conversationId = AcpJson.identifier(entry, 'conversationId');
-          if (conversationId != null && conversationId.isNotEmpty) {
-            return conversationId;
-          }
-        }
-      }
+      return await resolver(id, readHostFile: binding.fileSystem.read);
     } on Object {
-      // A host using native ACP may have no adapter state file.
+      return id;
     }
-    return id;
   }
 
   Future<AcpSessionLaunchResult> _startBridgeAndSession({
@@ -2571,7 +2627,7 @@ class AcpSessionManager {
     required String cwd,
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required String? existingSessionId,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
@@ -2584,7 +2640,7 @@ class AcpSessionManager {
         cwd: cwd,
         confirmInstall: confirmInstall,
         existingSessionId: existingSessionId,
-        autoApprovePermissions: autoApprovePermissions,
+        permissionPolicy: permissionPolicy,
         workspace: workspace,
         chooseAuthentication: chooseAuthentication,
         onSessionPublished: onSessionPublished,
@@ -2601,17 +2657,21 @@ class AcpSessionManager {
     required String cwd,
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required String? existingSessionId,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
     required AcpAuthenticationChooser? chooseAuthentication,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
   }) async {
     final startedAt = _clock();
-    final sessionId =
-        existingSessionId != null &&
-            launch.providerId == AcpBuiltinProviderIds.antigravity
-        ? await _antigravityResumeId(hostId, existingSessionId).timeout(
+    final resumeResolver = acpBuiltinProviderForId(launch.providerId)
+        ?.resolveLegacyResumeSessionId;
+    final sessionId = existingSessionId != null && resumeResolver != null
+        ? await _resolveLegacyResumeSessionId(
+            hostId,
+            existingSessionId,
+            resumeResolver,
+          ).timeout(
             const AcpClientCapabilityLimits().fileTimeout,
             onTimeout: () => existingSessionId,
           )
@@ -2656,7 +2716,7 @@ class AcpSessionManager {
       chooseAuthentication: chooseAuthentication,
       startedBridge: true,
       bridgeStartedAt: startedAt,
-      autoApprovePermissions: autoApprovePermissions,
+      permissionPolicy: permissionPolicy,
       workspace: workspace,
       onSessionPublished: onSessionPublished,
       reservation: reservation,
@@ -2670,7 +2730,7 @@ class AcpSessionManager {
     required String cwd,
     required String? existingSessionId,
     required MonkeyMuxInstallConfirmation? confirmInstall,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
     AcpAuthenticationChooser? chooseAuthentication,
     MonkeyMuxAcpBridgeMetadata? liveBridge,
@@ -2704,10 +2764,10 @@ class AcpSessionManager {
           capabilityServiceFactory: _capabilityServiceFactory(
             hostId: hostId,
             cwd: cwd,
-            autoApprovePermissions: autoApprovePermissions,
+            permissionPolicy: permissionPolicy,
           ),
-          diagnostics: _diagnostics,
           clock: _clock,
+          diagnostics: _diagnostics,
           // Only a process this launch started lacks the saved settings.
           afterFreshInitialize: startedBridge
               ? _savedModelProviderApplier(hostId, launch.providerId)
@@ -2724,7 +2784,7 @@ class AcpSessionManager {
       workspace: workspace,
       clock: _clock,
       diagnostics: _diagnostics,
-      autoApprovePermissions: autoApprovePermissions,
+      permissionPolicy: permissionPolicy,
       // A stored session the running agent does not own yet needs the same
       // history load as one opened on a new bridge.
       freshBridge: startedBridge || loadStoredSession,
@@ -2920,7 +2980,7 @@ class AcpSessionManager {
                         cwd: cwd,
                         workspace: workspace,
                         existingSessionId: existingSessionId,
-                        autoApprovePermissions: autoApprovePermissions,
+                        permissionPolicy: permissionPolicy,
                         confirmInstall: null,
                         chooseAuthentication: chooseAuthentication,
                         replace: replace,
@@ -2930,7 +2990,7 @@ class AcpSessionManager {
                         hostId: hostId,
                         providerId: launch.providerId,
                         cwd: cwd,
-                        autoApprovePermissions: autoApprovePermissions,
+                        permissionPolicy: permissionPolicy,
                         replace: replace,
                         chooseAuthentication: chooseAuthentication,
                         existingSessionId: existingSessionId,
@@ -2949,7 +3009,9 @@ class AcpSessionManager {
                   cwd: cwd,
                   chooseAuthentication: chooseAuthentication,
                   providerLabelOverride: launch.label,
-                  autoApprovePermissions: autoApprovePermissions,
+                  autoApprovePermissions:
+                      permissionPolicy == AcpPermissionPolicy.yolo,
+                  permissionPolicy: permissionPolicy,
                   replace: replace,
                   workspace: workspace.options,
                   onSessionPublished: onSessionPublished,
@@ -3233,7 +3295,7 @@ class AcpSessionManager {
   Future<AcpClientCapabilityService> Function() _capabilityServiceFactory({
     required int hostId,
     required String cwd,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     AcpPendingRequestRegistry? existingRegistry,
   }) => () async {
     AcpHostCapabilityBinding? binding;
@@ -3252,7 +3314,7 @@ class AcpSessionManager {
       terminalExecutor: binding?.terminalExecutor,
       allowedRoots: <String>[cwd],
       registry: existingRegistry ?? AcpPendingRequestRegistry(),
-      autoApprovePermissions: autoApprovePermissions,
+      permissionPolicy: permissionPolicy,
       diagnostics: _diagnostics,
     );
   };
@@ -3478,9 +3540,7 @@ class AcpSessionManager {
         argv: acpAnyAgentLaunchCommand.argv,
       );
     }
-    final builtin = acpBuiltinProviders.firstWhereOrNull(
-      (provider) => provider.id == providerId,
-    );
+    final builtin = acpBuiltinProviderForId(providerId);
     if (builtin != null) {
       if (launchCommandOverride != null &&
           !isApprovedAcpBuiltinLaunchOverride(builtin, launchCommandOverride)) {
@@ -3712,7 +3772,7 @@ class AcpSessionManager {
   }
 
   AcpSessionError _mapBridgeError(Object error) {
-    if (error is AntigravityAcpUnavailable) {
+    if (error is AcpProviderSupportUnavailable) {
       return AcpSessionError(
         kind: error.probeFailed
             ? AcpSessionErrorKind.transport
@@ -3748,7 +3808,7 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.unsupportedVersion =>
             AcpSessionErrorKind.bridgeUnavailable,
           MonkeyMuxAcpBridgeErrorKind.keychainLocked =>
-            AcpSessionErrorKind.authenticationRequired,
+            AcpSessionErrorKind.keychainLocked,
           MonkeyMuxAcpBridgeErrorKind.providerExited =>
             AcpSessionErrorKind.providerExited,
           MonkeyMuxAcpBridgeErrorKind.replayOverflow ||
@@ -3777,7 +3837,7 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.invalidBridgeId =>
             'The saved native agent session is no longer available.',
           MonkeyMuxAcpBridgeErrorKind.keychainLocked =>
-            'Unlock the Mac login keychain to start Cursor Agent.',
+            'Unlock the Mac login keychain to start this agent.',
           MonkeyMuxAcpBridgeErrorKind.providerExited ||
           MonkeyMuxAcpBridgeErrorKind.providerUnavailable =>
             'The native agent process exited.',
@@ -3900,23 +3960,24 @@ class _BridgeAttachment {
     required AcpBridgeSession session,
     required Future<AcpClientCapabilityService> Function()
     capabilityServiceFactory,
+    DateTime Function() clock = DateTime.now,
     AcpInitializeResult? initialization,
     AcpClientCapabilityService? capabilityService,
     DiagnosticsLogger? diagnostics,
-    DateTime Function()? clock,
     Future<int> Function(AcpClient client)? afterFreshInitialize,
   }) : _session = session,
        _capabilityServiceFactory = capabilityServiceFactory,
        _initialization = initialization,
        _capabilityService = capabilityService,
        _afterFreshInitialize = afterFreshInitialize,
+       sessionPageCache = AcpSessionPageCache(clock: clock),
        authStatus = AcpAuthStatusTracker(
          session.client,
          transportStates: session.transportStates,
          diagnostics: diagnostics,
        ) {
     _backgroundWork = AcpBackgroundWorkTracker(
-      clock: clock ?? DateTime.now,
+      clock: clock,
       onExpired: _notifyBackgroundWorkChanged,
     );
     if (session.client.latestBackgroundWorkSnapshot case final snapshot?) {
@@ -3938,6 +3999,9 @@ class _BridgeAttachment {
   final String providerId;
   final AcpBridgeSession _session;
   final Future<AcpClientCapabilityService> Function() _capabilityServiceFactory;
+
+  /// Client-side pagination cache for oversized `session/list` responses.
+  final AcpSessionPageCache sessionPageCache;
 
   /// The connection's sign-in state, shared by every session on it.
   final AcpAuthStatusTracker authStatus;
@@ -4161,7 +4225,13 @@ class _BridgeAttachment {
       client.restoreInitialization(retainedInitialization);
       return retainedInitialization;
     }
-    final result = await service.initialize(client);
+    final extraCapabilitiesMeta = isAcpCopilotProvider(providerId: providerId)
+        ? acpCopilotInitializeMetaExtras()
+        : const <String, Object?>{};
+    final result = await service.initialize(
+      client,
+      extraCapabilitiesMeta: extraCapabilitiesMeta,
+    );
     _initialization = result;
     // Provider settings must reach the agent before session/new or load.
     final applySaved = _afterFreshInitialize;
@@ -4255,13 +4325,45 @@ class _QueuedAcpPrompt {
   _QueuedAcpPrompt({
     required this.content,
     required this.localMessageId,
+    required this.idempotencyKey,
     required this.encodedBytes,
   });
 
   List<AcpContentBlock> content;
   final String localMessageId;
+  String idempotencyKey;
   int encodedBytes;
   final Completer<AcpPromptResult> completer = Completer<AcpPromptResult>();
+}
+
+final class _V2TurnOutcome {
+  const _V2TurnOutcome.result(this.result) : error = null;
+
+  const _V2TurnOutcome.error(this.error) : result = null;
+
+  final AcpPromptResult? result;
+  final Object? error;
+}
+
+final class _PendingV2Turn {
+  _PendingV2Turn({
+    required this.attachment,
+    required this.wasForegroundActiveAtDispatch,
+  });
+
+  final _BridgeAttachment attachment;
+  final bool wasForegroundActiveAtDispatch;
+  final Completer<_V2TurnOutcome> completer = Completer<_V2TurnOutcome>();
+  bool sent = false;
+  bool inserted = false;
+  bool sawPriorForegroundIdle = false;
+  _V2TurnOutcome? bufferedFastIdleOutcome;
+
+  void settle(_V2TurnOutcome outcome) {
+    if (!completer.isCompleted) {
+      completer.complete(outcome);
+    }
+  }
 }
 
 /// Maximum retained entries for session-scoped lists (plan steps, available
@@ -4288,7 +4390,7 @@ class _SessionController {
     required _ResolvedWorkspace workspace,
     required DateTime Function() clock,
     required DiagnosticsLogger diagnostics,
-    required bool autoApprovePermissions,
+    required AcpPermissionPolicy permissionPolicy,
     required bool freshBridge,
     required Duration detachedTurnPollInterval,
     this.openedByUser = true,
@@ -4299,7 +4401,7 @@ class _SessionController {
        _workspace = workspace,
        _clock = clock,
        _diagnostics = diagnostics,
-       _autoApprovePermissions = autoApprovePermissions,
+       _permissionPolicy = permissionPolicy,
        _freshBridge = freshBridge,
        _detachedTurnPollInterval = detachedTurnPollInterval;
 
@@ -4330,12 +4432,42 @@ class _SessionController {
   String? _workspaceNotice;
   final DateTime Function() _clock;
   final DiagnosticsLogger _diagnostics;
-  bool _autoApprovePermissions;
+  AcpPermissionPolicy _permissionPolicy;
+  bool get _autoApprovePermissions =>
+      _permissionPolicy == AcpPermissionPolicy.yolo;
   bool _freshBridge;
   // A new controller has no local prompts, even after a complete bridge replay:
   // providers can omit prompt echoes and return only setup from session/resume.
   bool _needsInitialHistory = false;
   final Duration _detachedTurnPollInterval;
+  AcpCopilotEventBridge? _copilotBridge;
+  var _sessionSetupChangeCount = 0;
+  void Function(AcpSessionNotification notification)? _onLoadReplayActivity;
+  _PendingV2Turn? _pendingV2Turn;
+  AcpSessionExecutionState? _liveRootExecutionState;
+  var _unpromptedTurnGeneration = 0;
+  final LinkedHashMap<String, String> _remoteToLocalUserMessageIds =
+      LinkedHashMap<String, String>();
+  static const _maxCorrelatedUserMessageIds = 512;
+
+  bool get _isPromptOpen =>
+      _promptActive ||
+      _detachedTurnInFlight ||
+      _state.promptStatus != AcpPromptStatus.idle;
+
+  bool get _isActivelyLoadingSession =>
+      attachment.client.connection.isLoadingSession(_key.acpSessionId);
+
+  AcpCopilotEventBridge? _ensureCopilotBridge() {
+    if (_copilotBridge != null) return _copilotBridge;
+    if (isAcpCopilotProvider(
+      providerId: _key.providerId,
+      agentInfo: _knownInitialization?.agentInfo,
+    )) {
+      _copilotBridge = AcpCopilotEventBridge(clock: _clock);
+    }
+    return _copilotBridge;
+  }
 
   late AcpTimelineBuilder _timelineBuilder = AcpTimelineBuilder(clock: _clock);
   late final AcpBackgroundWorkTracker _backgroundWork =
@@ -4382,6 +4514,7 @@ class _SessionController {
   final _mergedPermissionToolCalls = <String>{};
 
   StreamSubscription<AcpSessionNotification>? _updatesSub;
+  StreamSubscription<AcpExtensionNotification>? _extensionNotificationsSub;
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
   StreamSubscription<void>? _backgroundWorkChangesSub;
@@ -4526,17 +4659,38 @@ class _SessionController {
     }
   }
 
+  static bool _supportsAntigravitySystemPromptAppend(
+    AcpAgentCapabilities caps,
+  ) {
+    final agy =
+        AcpJson.objectField(caps.meta, 'antigravity') ??
+        AcpJson.objectField(
+          AcpJson.objectField(caps.extensions, '_meta') ??
+              const <String, Object?>{},
+          'antigravity',
+        );
+    final systemPrompt = agy == null
+        ? null
+        : AcpJson.objectField(agy, 'systemPrompt');
+    return systemPrompt?['append'] == true;
+  }
+
   /// Filters this session's workspace by the agent's advertised capabilities
   /// and surfaces a non-blocking notice for anything that could not be sent.
   AcpSessionWorkspaceSetup _workspaceSetup(AcpInitializeResult? init) {
+    final resolvedInit =
+        init ?? attachment.initialization ?? _state.initialization;
+    final capabilities =
+        resolvedInit?.agentCapabilities ?? const AcpAgentCapabilities();
+    final useAntigravitySystemPrompt =
+        !capabilities.session.systemPrompt &&
+        _supportsAntigravitySystemPromptAppend(capabilities);
     final setup = planAcpSessionWorkspaceSetup(
-      instructions: _workspace.instructions,
+      instructions: useAntigravitySystemPrompt ? null : _workspace.instructions,
       mcpServers: _workspace.mcpServers,
       additionalDirectories: _workspace.additionalDirectories,
-      capabilities:
-          (init ?? attachment.initialization ?? _state.initialization)
-              ?.agentCapabilities ??
-          const AcpAgentCapabilities(),
+      capabilities: capabilities,
+      isV2: resolvedInit?.isV2 ?? false,
     );
     if (_workspace.mcpServers.isNotEmpty ||
         _workspace.additionalDirectories.isNotEmpty) {
@@ -4737,7 +4891,7 @@ class _SessionController {
       providerLabel: _providerLabel,
       cwd: _cwd,
       status: AcpConnectionStatus.connecting,
-      autoApprovePermissions: _autoApprovePermissions,
+      permissionPolicy: _permissionPolicy,
       createdAt: now,
       lastActivityAt: now,
     );
@@ -4792,9 +4946,9 @@ class _SessionController {
       // policy the bridge started with. Register this session's own choice
       // before the load, which can ask for permission or write a file.
       if (existingSessionId != null) {
-        attachment.capabilityService?.setSessionAutoApprovePermissions(
+        attachment.capabilityService?.setSessionPermissionPolicy(
           existingSessionId,
-          enabled: _autoApprovePermissions,
+          _permissionPolicy,
         );
       }
 
@@ -4863,9 +5017,9 @@ class _SessionController {
         bridgeId: bridgeId,
         acpSessionId: resolvedSessionId,
       );
-      attachment.capabilityService?.setSessionAutoApprovePermissions(
+      attachment.capabilityService?.setSessionPermissionPolicy(
         resolvedSessionId,
-        enabled: _autoApprovePermissions,
+        _permissionPolicy,
       );
       _syncAllowedRoots();
       _update(
@@ -4928,7 +5082,7 @@ class _SessionController {
     try {
       return await _establishSession(existingSessionId, init);
     } on _LaunchException catch (error) {
-      final methods = usableAcpAuthMethods(init.authMethods);
+      final methods = displayableAcpAuthMethods(init.authMethods);
       if (chooseAuthentication == null ||
           error.error.kind != AcpSessionErrorKind.authenticationRequired ||
           methods.isEmpty ||
@@ -5085,7 +5239,7 @@ class _SessionController {
             ? status
             : null,
         pendingAuthentication: false,
-        clearError: s.error?.kind == AcpSessionErrorKind.authenticationRequired,
+        clearError: s.error?.kind.requiresAuthentication ?? false,
       ),
     );
   }
@@ -5280,6 +5434,20 @@ class _SessionController {
       if (existingSessionId == null) {
         final sessionNew = Stopwatch()..start();
         final picks = _workspace.initialConfigOptions;
+        final trimmedInstructions = _workspace.instructions?.trim();
+        final antigravityExtraMeta =
+            !caps.session.systemPrompt &&
+                _supportsAntigravitySystemPromptAppend(caps) &&
+                trimmedInstructions != null &&
+                trimmedInstructions.isNotEmpty
+            ? <String, Object?>{
+                'antigravity': <String, Object?>{
+                  'systemPrompt': <String, Object?>{
+                    'append': trimmedInstructions,
+                  },
+                },
+              }
+            : const <String, Object?>{};
         final result = await attachment.client.newSession(
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
@@ -5288,6 +5456,7 @@ class _SessionController {
           initialConfigOptions: caps.session.options
               ? picks
               : const <String, Object>{},
+          extraMeta: antigravityExtraMeta,
         );
         _applySetupResult(result);
         _noteIgnoredInitialConfigOptions(picks, result);
@@ -5451,6 +5620,8 @@ class _SessionController {
     }
 
     var loaded = false;
+    var replayIdleWon = false;
+    Timer? replayIdleTimer;
     try {
       // Cached initialization can finish before the SSH handshake. Its replay
       // must reach the existing timeline before session/load starts a new one.
@@ -5568,8 +5739,83 @@ class _SessionController {
         );
         if (historyLoad != null) _historyLoadLateWrites = [];
       }
-      final result = await loading;
-      await settleHistoryLoad();
+      final replayIdleGap = !attachment.client.isV2 && historyLoad == null
+          ? _manager._sessionLoadReplayIdleGap
+          : null;
+      final AcpSessionSetupResult result;
+      if (replayIdleGap != null) {
+        final loadRace = Completer<AcpSessionSetupResult>();
+        void completeWithReplayIdle() {
+          if (loadRace.isCompleted) return;
+          replayIdleWon = true;
+          final initModeMeta = AcpJson.objectField(
+            _knownInitialization?.meta ?? const <String, Object?>{},
+            'modeState',
+          );
+          final fallbackModes =
+              _state.modeState ??
+              (initModeMeta == null
+                  ? null
+                  : AcpSessionModeState.fromJson(initModeMeta));
+          loadRace.complete(
+            AcpSessionSetupResult(
+              sessionId: sessionId,
+              modes: fallbackModes,
+              models: _state.modelState,
+              configOptions: _state.configOptions,
+              availableCommands: _state.availableCommands.isEmpty
+                  ? null
+                  : _state.availableCommands,
+              meta: const <String, Object?>{'sessionLoadReady': 'replay_idle'},
+            ),
+          );
+        }
+
+        _onLoadReplayActivity = (notification) {
+          if (loadRace.isCompleted) return;
+          if (!_isQualifyingLoadReplayNotification(notification)) return;
+          replayIdleTimer?.cancel();
+          replayIdleTimer = Timer(replayIdleGap, completeWithReplayIdle);
+        };
+
+        final loadAttachment = attachment;
+        final setupEpochBeforeWait = _sessionSetupChangeCount;
+        unawaited(
+          loading.then(
+            (rpcResult) {
+              replayIdleTimer?.cancel();
+              if (!loadRace.isCompleted) {
+                loadRace.complete(rpcResult);
+              } else if (replayIdleWon &&
+                  !_disposed &&
+                  identical(attachment, loadAttachment) &&
+                  _key.acpSessionId == sessionId) {
+                if (_sessionSetupChangeCount == setupEpochBeforeWait) {
+                  _applySetupResult(rpcResult);
+                }
+                unawaited(_drainPromptQueue());
+              }
+            },
+            onError: (Object error, StackTrace stackTrace) {
+              replayIdleTimer?.cancel();
+              if (!loadRace.isCompleted) {
+                loadRace.completeError(error, stackTrace);
+              } else if (replayIdleWon &&
+                  !_disposed &&
+                  identical(attachment, loadAttachment) &&
+                  _key.acpSessionId == sessionId) {
+                unawaited(_drainPromptQueue());
+              }
+            },
+          ),
+        );
+        result = await loadRace.future;
+      } else {
+        result = await loading;
+      }
+      if (!replayIdleWon) {
+        await settleHistoryLoad();
+      }
       loaded = true;
       return result;
     } on AcpRemoteException catch (error) {
@@ -5583,8 +5829,10 @@ class _SessionController {
       _historyRestoreUnavailable = true;
       return null;
     } finally {
+      replayIdleTimer?.cancel();
+      _onLoadReplayActivity = null;
       // A load that failed still takes the worker's unread output back.
-      if (historyLoad != null) await historyLoad.finish();
+      if (historyLoad != null && !replayIdleWon) await historyLoad.finish();
       _historyLoadLateWrites = null;
       await _drainHistoryReplayNotifications();
       // Some live providers acknowledge load with only setup/usage. Keep
@@ -5636,6 +5884,7 @@ class _SessionController {
         if (hydratedStates != null) {
           _state = _state.copyWith(childStates: hydratedStates);
         }
+        _remoteToLocalUserMessageIds.clear();
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
@@ -5701,8 +5950,37 @@ class _SessionController {
         configOptions: result.configOptions.isEmpty
             ? s.configOptions
             : _bounded(result.configOptions, _maxSessionListEntries),
+        availableCommands: result.availableCommands == null
+            ? s.availableCommands
+            : _bounded(result.availableCommands!, _maxSessionListEntries),
       ),
     );
+  }
+
+  static bool _isQualifyingLoadReplayNotification(
+    AcpSessionNotification notification,
+  ) {
+    if (notification.isReplay ||
+        notification.meta['isReplay'] == true ||
+        notification.update.meta['isReplay'] == true) {
+      return true;
+    }
+    return switch (notification.update) {
+      AcpContentChunkUpdate(:final content) =>
+        content is! AcpTextContent || content.text.isNotEmpty,
+      AcpMessageUpdate() ||
+      AcpToolCallUpdate() ||
+      AcpToolCallContentChunkUpdate() ||
+      AcpPlanUpdate() ||
+      AcpActivityUpdate() ||
+      AcpAvailableCommandsUpdate() ||
+      AcpCurrentModeUpdate() ||
+      AcpCurrentModelUpdate() ||
+      AcpConfigOptionsUpdate() ||
+      AcpSessionInfoUpdate() ||
+      AcpUsageUpdate() => true,
+      _ => false,
+    };
   }
 
   void _subscribeTransport() {
@@ -5726,10 +6004,13 @@ class _SessionController {
 
   void _subscribeSessionNotifications() {
     _updatesSub?.cancel();
+    _extensionNotificationsSub?.cancel();
     _mcpUiToolEventsSub?.cancel();
     _updatesSub = attachment.notifications
         .where((notification) => _ownsSession(notification.sessionId))
         .listen(_onSessionUpdate);
+    _extensionNotificationsSub = attachment.client.extensionNotifications
+        .listen(_onExtensionNotification);
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
     _hostPromptsSub?.cancel();
     _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
@@ -5756,6 +6037,88 @@ class _SessionController {
     if (next != _state.backgroundWork) {
       _update((s) => s.copyWith(backgroundWork: next));
     }
+  }
+
+  void _onExtensionNotification(AcpExtensionNotification notification) {
+    if (_disposed) return;
+    if (notification.method == kAcpCopilotSessionEventMethod) {
+      final bridge = _ensureCopilotBridge();
+      if (bridge == null) return;
+      final result = bridge.handleExtensionNotification(notification);
+      for (final endedChildId in result.endedChildSessionIds) {
+        attachment.capabilityService?.clearTrackedToolCalls(endedChildId);
+      }
+      for (final synthesized in result.synthesizedUpdates) {
+        if (_ownsSession(synthesized.sessionId)) {
+          _onSessionUpdate(synthesized);
+        }
+      }
+      if (result.foregroundSignal != null &&
+          result.foregroundSessionId == _key.acpSessionId &&
+          !_isActivelyLoadingSession) {
+        final hadTurn = _backgroundWork.state.agentTurn;
+        if (_backgroundWork.observeForegroundSignal(
+          running:
+              result.foregroundSignal == AcpCopilotForegroundSignal.running,
+          promptOpen: _isPromptOpen,
+        )) {
+          if (hadTurn != _backgroundWork.state.agentTurn) {
+            _unpromptedTurnGeneration++;
+          }
+          _update(
+            (s) => s.copyWith(backgroundWork: _effectiveBackgroundWork()),
+          );
+        }
+      }
+      return;
+    }
+    if (notification.method == '_session/retrying') {
+      _onSessionRetryingNotification(notification);
+    }
+  }
+
+  void _onSessionRetryingNotification(AcpExtensionNotification notification) {
+    if (notification.isReplay || _isActivelyLoadingSession) return;
+    final params = AcpJson.object(notification.params);
+    if (params == null) return;
+    final sessionId = AcpJson.identifier(params, 'sessionId');
+    if (sessionId == null || !_ownsSession(sessionId)) return;
+    final rawCategory = AcpJson.string(params, 'category');
+    final category = switch (rawCategory) {
+      'rate_limited' => 'rate_limited',
+      'timed_out' => 'timed_out',
+      'connection' => 'connection',
+      'server_error' => 'server_error',
+      _ => 'unknown',
+    };
+    final rawDetail = AcpJson.string(params, 'detail');
+    final compactDetail = rawDetail == null
+        ? ''
+        : _compactAcpErrorText(rawDetail);
+    final boundedDetail = compactDetail.isEmpty
+        ? null
+        : compactDetail.length <= 240
+        ? compactDetail
+        : '${compactDetail.substring(0, 239)}…';
+    final title = switch (category) {
+      'rate_limited' => 'Rate limited — retrying',
+      'timed_out' => 'Request timed out — retrying',
+      'connection' => 'Connection interrupted — retrying',
+      'server_error' => 'Agent service error — retrying',
+      _ => 'Agent retrying request',
+    };
+    _diagnostics.info(
+      'acp.session',
+      'agent_retrying',
+      fields: {'category': category},
+    );
+    final notice = AcpNoticeUpdate.fromJson(<String, Object?>{
+      'sessionUpdate': 'notice',
+      'severity': 'warning',
+      'title': title,
+      'description': ?boundedDetail,
+    });
+    _update((s) => s.copyWith(notice: notice, lastActivityAt: _clock()));
   }
 
   void _onMcpUiToolEvent(McpUiToolEvent event) {
@@ -5960,9 +6323,9 @@ class _SessionController {
     );
     if (_childParents.length >= 256 || claimed) return false;
     _childParents[child] = announcedBy;
-    attachment.capabilityService?.setSessionAutoApprovePermissions(
+    attachment.capabilityService?.setSessionPermissionPolicy(
       child,
-      enabled: _autoApprovePermissions,
+      _permissionPolicy,
     );
     final registry = attachment.capabilityService?.registry;
     if (registry != null && registry.requests.isNotEmpty) {
@@ -5974,9 +6337,26 @@ class _SessionController {
   }
 
   void _onSessionUpdate(
-    AcpSessionNotification notification, {
+    AcpSessionNotification rawNotification, {
     int? receivedRequests,
   }) {
+    var notification = rawNotification;
+    final copilotBridge = _ensureCopilotBridge();
+    if (copilotBridge != null) {
+      final transformed = copilotBridge.transformSessionNotification(
+        notification,
+      );
+      if (!identical(transformed, notification)) {
+        notification = transformed;
+        if (notification.update case final AcpToolCallUpdate enrichedTool) {
+          attachment.capabilityService?.observeToolCallUpdate(
+            notification.sessionId,
+            enrichedTool,
+          );
+        }
+      }
+    }
+    _onLoadReplayActivity?.call(notification);
     if (notification.update case AcpActivityUpdate(
       kind: 'subagent_update',
       :final fields,
@@ -5985,9 +6365,7 @@ class _SessionController {
       if (child == null) return;
       final parent = _childParents[child];
       if (!_admitChild(child, announcedBy: notification.sessionId)) return;
-      final historical = attachment.client.connection.isLoadingSession(
-        _key.acpSessionId,
-      );
+      final historical = _isActivelyLoadingSession;
       if (fields.containsKey('title') || fields.containsKey('description')) {
         if (historical) {
           final target = _loadingChildLabels;
@@ -6043,6 +6421,9 @@ class _SessionController {
         }
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
+        if (state == 'idle' && child.startsWith(kAcpCopilotTaskSessionPrefix)) {
+          attachment.capabilityService?.clearTrackedToolCalls(child);
+        }
         if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
           attachment.client.cancelBufferedSessionRequests(
             child,
@@ -6099,21 +6480,27 @@ class _SessionController {
       }
     }
     if (notification.update case final AcpToolCallUpdate update
-        when !notification.isReplay &&
-            !attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
+        when !notification.isReplay && !_isActivelyLoadingSession) {
       _recordLiveTool(notification.sessionId, update);
     }
+    if (notification.update case final AcpStateUpdate stateUpdate
+        when notification.sessionId == _key.acpSessionId &&
+            !notification.isReplay &&
+            !_isActivelyLoadingSession) {
+      _onLiveRootStateUpdate(stateUpdate);
+    }
+    final hadAgentTurnBeforeObserve = _backgroundWork.state.agentTurn;
     if (!notification.isReplay &&
-        !attachment.client.connection.isLoadingSession(_key.acpSessionId) &&
+        !_isActivelyLoadingSession &&
         _backgroundWork.observe(
           scope: _childScope(notification.sessionId),
           sessionId: notification.sessionId,
           update: notification.update,
-          promptOpen:
-              _promptActive ||
-              _detachedTurnInFlight ||
-              _state.promptStatus != AcpPromptStatus.idle,
+          promptOpen: _isPromptOpen,
         )) {
+      if (hadAgentTurnBeforeObserve != _backgroundWork.state.agentTurn) {
+        _unpromptedTurnGeneration++;
+      }
       _state = _state.copyWith(backgroundWork: _effectiveBackgroundWork());
     }
     // Classify a suggestion list on arrival: the update pump can apply it
@@ -6124,10 +6511,88 @@ class _SessionController {
             attachment.client.connection.isLoadingSession(
               notification.sessionId,
             ) ||
-            attachment.client.connection.isLoadingSession(_key.acpSessionId))) {
+            _isActivelyLoadingSession)) {
       return;
     }
     _enqueueTimelineUpdate(notification);
+  }
+
+  void _onLiveRootStateUpdate(AcpStateUpdate update) {
+    _liveRootExecutionState = update.state;
+    final pending = _pendingV2Turn;
+    final matchesPending =
+        pending != null &&
+        !pending.completer.isCompleted &&
+        identical(pending.attachment, attachment);
+
+    if (update.state == AcpSessionExecutionState.running ||
+        update.state == AcpSessionExecutionState.requiresAction) {
+      if (matchesPending &&
+          !pending.inserted &&
+          pending.sent &&
+          (!pending.wasForegroundActiveAtDispatch ||
+              pending.sawPriorForegroundIdle)) {
+        // A fresh running transition before ack proves any earlier idle was
+        // not the completion of this prompt.
+        pending.bufferedFastIdleOutcome = null;
+      }
+      return;
+    }
+
+    if (update.state != AcpSessionExecutionState.idle) return;
+
+    if (matchesPending) {
+      final outcome =
+          update.stopReason == AcpStopReason.error && update.error != null
+          ? _V2TurnOutcome.error(
+              AcpRemoteException(
+                code: update.error!.code,
+                message: update.error!.message,
+                data: update.error!.data,
+              ),
+            )
+          : _V2TurnOutcome.result(
+              AcpPromptResult(
+                stopReason: update.stopReason ?? AcpStopReason.endTurn,
+                usage: update.usage,
+                meta: update.meta,
+                extensions: update.extensions,
+              ),
+            );
+      if (pending.inserted) {
+        _pendingV2Turn = null;
+        pending.settle(outcome);
+        return;
+      }
+      if (!pending.sent) {
+        // Request has not started writing yet, so this idle belongs to prior
+        // work rather than the prompt being dispatched.
+      } else if (pending.wasForegroundActiveAtDispatch &&
+          !pending.sawPriorForegroundIdle) {
+        // Earlier foreground work was active at dispatch; its idle settles that
+        // earlier work and must not complete the newly queued prompt awaiting
+        // insertion.
+        pending.sawPriorForegroundIdle = true;
+      } else {
+        // Genuine fast idle after our prompt left the client (and after any
+        // prior foreground work already went idle). Buffer until the async ack
+        // confirms insertion so synchronous results or RPC errors stay intact.
+        pending.bufferedFastIdleOutcome = outcome;
+        return;
+      }
+    }
+    if (update.stopReason == AcpStopReason.error && update.error != null) {
+      final mapped = _mapClientError(
+        AcpRemoteException(
+          code: update.error!.code,
+          message: update.error!.message,
+          data: update.error!.data,
+        ),
+      );
+      _update(
+        (s) => s.copyWith(error: mapped, lastStopReason: AcpStopReason.error),
+      );
+    }
   }
 
   static AcpChildLabel _patchChildLabel(
@@ -6214,7 +6679,7 @@ class _SessionController {
     // reattaching to a running turn, while its new output is still live.
     if (notification.isReplay ||
         _loadingTimelineBuilder != null ||
-        attachment.client.connection.isLoadingSession(_key.acpSessionId)) {
+        _isActivelyLoadingSession) {
       _historicalNotifications[notification] = true;
     }
     _pendingSessionUpdates.addLast(notification);
@@ -6361,11 +6826,84 @@ class _SessionController {
     }
   }
 
+  void _correlateUserPromptMessageId({
+    required String sessionId,
+    required String localMessageId,
+    required String remoteMessageId,
+  }) {
+    if (remoteMessageId == localMessageId) return;
+    final correlationKey = '$sessionId\u0000$remoteMessageId';
+    final alreadyMaterialized = _timelineBuilder.snapshot().entries.any(
+      (entry) =>
+          entry is AcpMessageEntry &&
+          entry.role == AcpMessageRole.user &&
+          entry.parentToolCallId == null &&
+          entry.messageId == remoteMessageId &&
+          entry.content.isNotEmpty,
+    );
+    if (alreadyMaterialized) {
+      _remoteToLocalUserMessageIds.remove(correlationKey);
+      final deduped = _timelineBuilder.removeLocalUserPrompt(localMessageId);
+      _update((s) => s.copyWith(timeline: deduped));
+      return;
+    }
+    _remoteToLocalUserMessageIds.remove(correlationKey);
+    while (_remoteToLocalUserMessageIds.length >=
+        _maxCorrelatedUserMessageIds) {
+      _remoteToLocalUserMessageIds.remove(
+        _remoteToLocalUserMessageIds.keys.first,
+      );
+    }
+    _remoteToLocalUserMessageIds[correlationKey] = localMessageId;
+  }
+
+  AcpSessionUpdate _resolveCorrelatedTimelineUpdate(
+    AcpSessionNotification notification,
+    AcpTimelineBuilder timeline,
+  ) {
+    final update = notification.update;
+    if (!identical(timeline, _timelineBuilder) ||
+        _historicalNotifications[notification] == true ||
+        notification.sessionId != _key.acpSessionId ||
+        _remoteToLocalUserMessageIds.isEmpty) {
+      return update;
+    }
+    if (update is AcpMessageUpdate && update.kind == 'user_message') {
+      final mapped =
+          _remoteToLocalUserMessageIds['${notification.sessionId}\u0000${update.messageId}'];
+      if (mapped != null) {
+        return AcpMessageUpdate(
+          kind: update.kind,
+          messageId: mapped,
+          content: update.content,
+          hasContent: update.hasContent,
+          meta: update.meta,
+          extensions: update.extensions,
+        );
+      }
+    } else if (update is AcpContentChunkUpdate &&
+        update.kind == 'user_message_chunk' &&
+        update.messageId != null) {
+      final mapped =
+          _remoteToLocalUserMessageIds['${notification.sessionId}\u0000${update.messageId}'];
+      if (mapped != null) {
+        return AcpContentChunkUpdate(
+          kind: update.kind,
+          content: update.content,
+          messageId: mapped,
+          meta: update.meta,
+          extensions: update.extensions,
+        );
+      }
+    }
+    return update;
+  }
+
   void _applyUpdateToTimeline(
     AcpSessionNotification notification,
     AcpTimelineBuilder timeline,
   ) => timeline.apply(
-    notification.update,
+    _resolveCorrelatedTimelineUpdate(notification, timeline),
     childSessionId: _childScope(notification.sessionId),
     createSnapshot: false,
     // Only live output gets a time; replayed history carries none.
@@ -6381,8 +6919,13 @@ class _SessionController {
     final update = notification.update;
     if (notification.sessionId == _key.acpSessionId &&
         (update is AcpToolCallUpdate ||
+            update is AcpToolCallContentChunkUpdate ||
+            update is AcpTerminalUpdate ||
+            update is AcpTerminalOutputChunkUpdate ||
             update.kind == 'agent_message_chunk' ||
-            update.kind == 'agent_thought_chunk')) {
+            update.kind == 'agent_thought_chunk' ||
+            update.kind == 'agent_message' ||
+            update.kind == 'agent_thought')) {
       _rootOutputRevision++;
     }
     if (toTimeline) {
@@ -6392,7 +6935,11 @@ class _SessionController {
           when late.length < _maxHistoryLoadLateWrites &&
               switch (update) {
                 AcpContentChunkUpdate() ||
+                AcpMessageUpdate() ||
                 AcpToolCallUpdate() ||
+                AcpToolCallContentChunkUpdate() ||
+                AcpTerminalUpdate() ||
+                AcpTerminalOutputChunkUpdate() ||
                 AcpActivityUpdate() ||
                 AcpCursorUpdate() => true,
                 AcpPlanUpdate() => notification.sessionId != _key.acpSessionId,
@@ -6426,12 +6973,18 @@ class _SessionController {
             availableCommands: _bounded(commands, _maxSessionListEntries),
           );
         case AcpConfigOptionsUpdate(:final options):
+          if (!_isActivelyLoadingSession && !notification.isReplay) {
+            _sessionSetupChangeCount++;
+          }
           next = next.copyWith(
             configOptions: _bounded(options, _maxSessionListEntries),
           );
         case AcpUsageUpdate():
           next = next.copyWith(usage: update);
         case AcpCurrentModeUpdate(:final modeId):
+          if (!_isActivelyLoadingSession && !notification.isReplay) {
+            _sessionSetupChangeCount++;
+          }
           final modes = next.modeState;
           if (modes != null) {
             next = next.copyWith(
@@ -6476,9 +7029,29 @@ class _SessionController {
         // Cursors are tracked by the timeline, which owns their anchors.
         case AcpCursorUpdate():
         case AcpContentChunkUpdate():
+        case AcpMessageUpdate():
         case AcpToolCallUpdate():
+        case AcpToolCallContentChunkUpdate():
+        case AcpTerminalUpdate():
+        case AcpTerminalOutputChunkUpdate():
+        case AcpReplayCompleteUpdate():
         case AcpUnknownSessionUpdate():
           break;
+        case AcpStateUpdate(
+          :final state,
+          :final stopReason,
+          :final usage,
+          :final background,
+        ):
+          next = next.copyWith(
+            lastTurnUsage: usage ?? next.lastTurnUsage,
+            v2BackgroundWork: background == null
+                ? next.v2BackgroundWork
+                : _bounded(background, _maxSessionListEntries),
+            lastStopReason: state == AcpSessionExecutionState.idle
+                ? (stopReason ?? next.lastStopReason)
+                : next.lastStopReason,
+          );
       }
       return next;
     }, notifyManager: false);
@@ -6526,10 +7099,12 @@ class _SessionController {
               ),
               options: permission.options,
               requestedAt: request.requestedAt,
-              title: toolCall.title,
+              title: permission.title ?? toolCall.title,
+              description: permission.description,
               toolKind: toolCall.toolKind,
               subject: acpToolCallSubject(toolCall),
               fullSubject: acpToolCallFullSubject(toolCall),
+              isInteraction: isAcpInteractionPermissionRequest(permission),
             ),
           );
         case cap.AcpPendingFileWrite(:final path, :final content):
@@ -6548,12 +7123,24 @@ class _SessionController {
       }
     }
     _mergedPermissionToolCalls.retainAll(pendingPermissionKeys);
+    final pendingElicitations = _elicitationsFor(requests);
+    final hasPendingCapabilityRequest =
+        permissions.isNotEmpty ||
+        writes.isNotEmpty ||
+        pendingElicitations.isNotEmpty;
+    if (_state.attached && _state.status == AcpConnectionStatus.ready) {
+      _backgroundWork.setPendingCapabilityRequests(
+        hasPending: hasPendingCapabilityRequest,
+        promptOpen: _isPromptOpen,
+      );
+    }
     _update(
       (s) => s.copyWith(
         pendingPermissions: permissions,
         pendingWrites: writes,
-        pendingElicitations: _elicitationsFor(requests),
+        pendingElicitations: pendingElicitations,
         awaitingElicitations: _awaitingElicitationsFor(),
+        backgroundWork: _effectiveBackgroundWork(),
       ),
     );
     if (_historyReplayPublicationHeld) _publishPendingRequestsDuringReplay();
@@ -6746,6 +7333,7 @@ class _SessionController {
     final queued = _QueuedAcpPrompt(
       content: snapshot,
       localMessageId: localMessageId,
+      idempotencyKey: _manager._idempotencyKeyFactory(),
       encodedBytes: encodedBytes,
     );
     _promptQueue.addLast(queued);
@@ -6836,6 +7424,7 @@ class _SessionController {
 
     existing
       ..content = snapshot
+      ..idempotencyKey = _manager._idempotencyKeyFactory()
       ..encodedBytes = encodedBytes;
     _queuedPromptBytes = nextQueuedBytes;
 
@@ -6938,18 +7527,22 @@ class _SessionController {
   /// sends after the response is a turn it started on its own.
   AcpTimeline _endPromptTurn() {
     _applyReceivedSessionUpdates();
-    _backgroundWork.endAgentTurn();
+    if (_backgroundWork.endAgentTurn()) {
+      _unpromptedTurnGeneration++;
+    }
     return _timelineBuilder.closeOpenMessage();
   }
 
   Future<void> _drainPromptQueue() async {
-    // A new session takes prompts only once session/new has named it.
+    // A new session takes prompts only once session/new has named it and any
+    // active session/load RPC has settled.
     if (_key.acpSessionId.isEmpty ||
         _dispatchHolds > 0 ||
         _promptActive ||
         _detachedTurnInFlight ||
         _disposed ||
         _historyReplayPublicationHeld ||
+        _isActivelyLoadingSession ||
         _state.status != AcpConnectionStatus.ready) {
       return;
     }
@@ -6962,6 +7555,7 @@ class _SessionController {
           !_disposed &&
           !_detachedTurnInFlight &&
           !_historyReplayPublicationHeld &&
+          !_isActivelyLoadingSession &&
           _state.status == AcpConnectionStatus.ready &&
           _holdsAttachment &&
           _state.attached) {
@@ -6975,7 +7569,14 @@ class _SessionController {
               queued.content,
             );
         final outputAtDispatch = _rootOutputRevision;
-        _backgroundWork.endAgentTurn();
+        final wasForegroundActiveAtDispatch =
+            _liveRootExecutionState == AcpSessionExecutionState.running ||
+            _liveRootExecutionState ==
+                AcpSessionExecutionState.requiresAction ||
+            _backgroundWork.state.agentTurn;
+        if (_backgroundWork.endAgentTurn()) {
+          _unpromptedTurnGeneration++;
+        }
         _update(
           (s) => s.copyWith(
             backgroundWork: _effectiveBackgroundWork(),
@@ -6988,12 +7589,55 @@ class _SessionController {
         );
         final promptAttachment = attachment;
         var sent = false;
+        final v2Turn = promptAttachment.client.isV2
+            ? _PendingV2Turn(
+                attachment: promptAttachment,
+                wasForegroundActiveAtDispatch: wasForegroundActiveAtDispatch,
+              )
+            : null;
+        if (v2Turn != null) {
+          _pendingV2Turn = v2Turn;
+        }
         try {
-          final result = await promptAttachment.client.prompt(
+          final ackOrResult = await promptAttachment.client.prompt(
             sessionId: _key.acpSessionId,
             content: queued.content,
-            onSent: () => sent = true,
+            idempotencyKey: promptAttachment.client.isV2
+                ? queued.idempotencyKey
+                : null,
+            onSent: () {
+              sent = true;
+              v2Turn?.sent = true;
+            },
           );
+          if (ackOrResult.messageId case final remoteMessageId?
+              when remoteMessageId.isNotEmpty) {
+            _correlateUserPromptMessageId(
+              sessionId: _key.acpSessionId,
+              localMessageId: queued.localMessageId,
+              remoteMessageId: remoteMessageId,
+            );
+          }
+          final AcpPromptResult result;
+          if (ackOrResult.isAsyncAck && v2Turn != null) {
+            v2Turn.inserted = true;
+            if (v2Turn.bufferedFastIdleOutcome case final fastOutcome?) {
+              if (identical(_pendingV2Turn, v2Turn)) {
+                _pendingV2Turn = null;
+              }
+              v2Turn.settle(fastOutcome);
+            }
+            final outcome = await v2Turn.completer.future;
+            if (outcome.error case final turnError?) {
+              Error.throwWithStackTrace(turnError, StackTrace.current);
+            }
+            result = outcome.result!;
+          } else {
+            if (identical(_pendingV2Turn, v2Turn)) {
+              _pendingV2Turn = null;
+            }
+            result = ackOrResult;
+          }
           final endedTimeline = _endPromptTurn();
           _update(
             (s) => s.copyWith(
@@ -7001,6 +7645,7 @@ class _SessionController {
               timeline: endedTimeline,
               promptStatus: AcpPromptStatus.idle,
               lastStopReason: result.stopReason,
+              lastTurnUsage: result.usage ?? s.lastTurnUsage,
               lastActivityAt: _clock(),
             ),
           );
@@ -7008,6 +7653,13 @@ class _SessionController {
             queued.completer.complete(result);
           }
         } on Object catch (error, stackTrace) {
+          if (identical(_pendingV2Turn, v2Turn)) {
+            _pendingV2Turn = null;
+          }
+          if (error is AcpRemoteException &&
+              AcpCopilotEventBridge.isDeadSessionError(error)) {
+            promptAttachment.markTerminated();
+          }
           final detached =
               !identical(attachment, promptAttachment) ||
               !_holdsAttachment ||
@@ -7072,11 +7724,10 @@ class _SessionController {
           _update(
             (s) => s.copyWith(
               backgroundWork: _effectiveBackgroundWork(),
-              status: mapped.kind == AcpSessionErrorKind.authenticationRequired
+              status: mapped.kind.requiresAuthentication
                   ? AcpConnectionStatus.authenticationRequired
                   : s.status,
-              pendingAuthentication:
-                  mapped.kind == AcpSessionErrorKind.authenticationRequired,
+              pendingAuthentication: mapped.kind.requiresAuthentication,
               promptStatus: AcpPromptStatus.idle,
               error: mapped,
               timeline: rolledBackTimeline,
@@ -7102,12 +7753,84 @@ class _SessionController {
   }
 
   Future<void> cancelPrompt() async {
-    if (_promptActive ||
-        _detachedTurnInFlight ||
-        _state.promptStatus != AcpPromptStatus.idle) {
-      _update((s) => s.copyWith(promptStatus: AcpPromptStatus.cancelling));
+    final unpromptedAgentTurn =
+        !_promptActive &&
+        !_detachedTurnInFlight &&
+        _state.promptStatus == AcpPromptStatus.idle;
+    if (unpromptedAgentTurn) {
+      final cancelAttachment = attachment;
+      final sessionId = _key.acpSessionId;
+      final hadAgentTurn = _backgroundWork.state.agentTurn;
+      final turnGeneration = _unpromptedTurnGeneration;
+      await cancelAttachment.client.cancel(sessionId);
+      // Bind local foreground cleanup strictly to the attachment and unprompted
+      // turn that were active when cancel was issued. Never blindly cancel
+      // unrelated capability requests owned by independent background work or
+      // requests that arrived while `session/cancel` was awaited.
+      if (_disposed ||
+          !identical(attachment, cancelAttachment) ||
+          _key.acpSessionId != sessionId ||
+          _promptActive ||
+          _detachedTurnInFlight ||
+          _state.promptStatus != AcpPromptStatus.idle ||
+          _unpromptedTurnGeneration != turnGeneration) {
+        return;
+      }
+      if (hadAgentTurn && _backgroundWork.endAgentTurn()) {
+        _unpromptedTurnGeneration++;
+        _update((s) => s.copyWith(backgroundWork: _effectiveBackgroundWork()));
+      }
+      return;
     }
+    _update((s) => s.copyWith(promptStatus: AcpPromptStatus.cancelling));
     await attachment.client.cancel(_key.acpSessionId);
+  }
+
+  ({String sessionId, String rawId}) _unwrapScopedEntityId(
+    String scopedId,
+    String prefix,
+  ) {
+    final header = '$prefix\u0000';
+    if (!scopedId.startsWith(header)) {
+      return (sessionId: _key.acpSessionId, rawId: scopedId);
+    }
+    final rest = scopedId.substring(header.length);
+    final colon = rest.indexOf(':');
+    if (colon <= 0) {
+      return (sessionId: _key.acpSessionId, rawId: scopedId);
+    }
+    final length = int.tryParse(rest.substring(0, colon));
+    if (length == null || length <= 0 || colon + 1 + length > rest.length) {
+      return (sessionId: _key.acpSessionId, rawId: scopedId);
+    }
+    final childId = rest.substring(colon + 1, colon + 1 + length);
+    final rawId = rest.substring(colon + 1 + length);
+    if (!_ownsSession(childId) || rawId.isEmpty) {
+      return (sessionId: _key.acpSessionId, rawId: scopedId);
+    }
+    return (sessionId: childId, rawId: rawId);
+  }
+
+  Future<void> cancelToolCall(String toolCallId) async {
+    if (!attachment.client.isV2) {
+      throw const AcpUnsupportedCapabilityException('tool_call/cancel');
+    }
+    final resolved = _unwrapScopedEntityId(toolCallId, 'tool');
+    await attachment.client.cancelToolCall(
+      sessionId: resolved.sessionId,
+      toolCallId: resolved.rawId,
+    );
+  }
+
+  Future<void> cancelTerminal(String terminalId) async {
+    if (!attachment.client.isV2) {
+      throw const AcpUnsupportedCapabilityException('terminal/cancel');
+    }
+    final resolved = _unwrapScopedEntityId(terminalId, 'term');
+    await attachment.client.cancelTerminal(
+      sessionId: resolved.sessionId,
+      terminalId: resolved.rawId,
+    );
   }
 
   /// Sends `session/cancel` for one working child that advertises `cancel`.
@@ -7152,39 +7875,37 @@ class _SessionController {
     unawaited(attachment.capabilityService?.cancelSessionRequests(child));
   }
 
-  Future<void> setAutoApprovePermissions({required bool enabled}) async {
-    if (_autoApprovePermissions == enabled) return;
-    _autoApprovePermissions = enabled;
+  Future<void> setPermissionPolicy(AcpPermissionPolicy policy) async {
+    if (_permissionPolicy == policy) return;
+    _permissionPolicy = policy;
     // A handed-off chat approves on its own only when this one does.
     unawaited(_configureHandoff());
     // A new session still being set up gets the choice once it is named.
     if (_key.acpSessionId.isNotEmpty) {
-      attachment.capabilityService?.setSessionAutoApprovePermissions(
+      attachment.capabilityService?.setSessionPermissionPolicy(
         _key.acpSessionId,
-        enabled: enabled,
+        policy,
       );
     }
     for (final child in _childParents.keys) {
-      attachment.capabilityService?.setSessionAutoApprovePermissions(
-        child,
-        enabled: enabled,
-      );
+      attachment.capabilityService?.setSessionPermissionPolicy(child, policy);
     }
     // A stored session loading in this chat's place answers to the same
     // control, so a change made while it loads applies to it at once.
     if (_replacementSessionId case final replacement?) {
-      attachment.capabilityService?.setSessionAutoApprovePermissions(
+      attachment.capabilityService?.setSessionPermissionPolicy(
         replacement,
-        enabled: enabled,
+        policy,
       );
     }
-    _update((state) => state.copyWith(autoApprovePermissions: enabled));
+    _update((state) => state.copyWith(permissionPolicy: policy));
   }
 
   Future<void> setConfigOption({
     required String configId,
     required Object value,
   }) async {
+    _sessionSetupChangeCount++;
     final options = await attachment.client.setConfigOption(
       sessionId: _key.acpSessionId,
       configId: configId,
@@ -7196,6 +7917,7 @@ class _SessionController {
   }
 
   Future<void> setMode(String modeId) async {
+    _sessionSetupChangeCount++;
     await attachment.client.setMode(
       sessionId: _key.acpSessionId,
       modeId: modeId,
@@ -7216,6 +7938,7 @@ class _SessionController {
   }
 
   Future<void> setModel(String modelId) async {
+    _sessionSetupChangeCount++;
     await attachment.client.setModel(
       sessionId: _key.acpSessionId,
       modelId: modelId,
@@ -7284,7 +8007,7 @@ class _SessionController {
         workspace: _workspace,
         clock: _clock,
         diagnostics: _diagnostics,
-        autoApprovePermissions: _autoApprovePermissions,
+        permissionPolicy: _permissionPolicy,
         freshBridge: false,
         detachedTurnPollInterval: _detachedTurnPollInterval,
       ).._acquireLease(attachment);
@@ -7362,15 +8085,15 @@ class _SessionController {
       providerLabel: _providerLabel,
       cwd: _cwd,
       status: AcpConnectionStatus.ready,
-      autoApprovePermissions: _autoApprovePermissions,
+      permissionPolicy: _permissionPolicy,
       createdAt: now,
       lastActivityAt: now,
       initialization: attachment.initialization,
       authMethods: attachment.initialization?.authMethods ?? const [],
     );
-    attachment.capabilityService?.setSessionAutoApprovePermissions(
+    attachment.capabilityService?.setSessionPermissionPolicy(
       acpSessionId,
-      enabled: _autoApprovePermissions,
+      _permissionPolicy,
     );
     unawaited(_configureHandoff());
     _syncAllowedRoots();
@@ -7420,6 +8143,10 @@ class _SessionController {
       return;
     }
     _stopDetachedTurnMonitor();
+    _failPendingV2Turn(const AcpConnectionClosedException());
+    _liveRootExecutionState = null;
+    _unpromptedTurnGeneration++;
+    _copilotBridge?.reset();
     _update(
       (s) => s.copyWith(
         status: AcpConnectionStatus.detached,
@@ -7507,12 +8234,12 @@ class _SessionController {
         capabilityServiceFactory: _manager._capabilityServiceFactory(
           hostId: hostId,
           cwd: _cwd,
-          autoApprovePermissions: _autoApprovePermissions,
+          permissionPolicy: _permissionPolicy,
           existingRegistry: priorRegistry,
         ),
+        clock: _clock,
         initialization: priorInitialization,
         capabilityService: priorCapabilityService,
-        clock: _clock,
       );
       _manager._attachments[bridgeKey.value] = target;
     }
@@ -7916,6 +8643,8 @@ class _SessionController {
       return;
     }
     final kind = switch (error.kind) {
+      MonkeyMuxAcpBridgeErrorKind.keychainLocked =>
+        AcpSessionErrorKind.keychainLocked,
       MonkeyMuxAcpBridgeErrorKind.providerExited ||
       MonkeyMuxAcpBridgeErrorKind.providerUnavailable =>
         AcpSessionErrorKind.providerExited,
@@ -7929,7 +8658,9 @@ class _SessionController {
       (s) => s.copyWith(
         error: AcpSessionError(
           kind: kind,
-          message: 'The agent connection reported an error.',
+          message: kind == AcpSessionErrorKind.keychainLocked
+              ? 'Unlock the Mac login keychain to start this agent.'
+              : 'The agent connection reported an error.',
         ),
       ),
     );
@@ -7957,6 +8688,10 @@ class _SessionController {
     _recentPersistTimer = null;
     _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
+    _failPendingV2Turn(const AcpConnectionClosedException());
+    _liveRootExecutionState = null;
+    _unpromptedTurnGeneration++;
+    _copilotBridge?.reset();
     while (_promptQueue.isNotEmpty) {
       final queued = _promptQueue.removeFirst();
       if (queued.localMessageId == _state.steeringMessageId) continue;
@@ -7980,8 +8715,17 @@ class _SessionController {
     }
   }
 
+  void _failPendingV2Turn(Object error) {
+    final pending = _pendingV2Turn;
+    _pendingV2Turn = null;
+    pending?.settle(_V2TurnOutcome.error(error));
+  }
+
   Future<void> _cancelSubscriptions() async {
+    _failPendingV2Turn(const AcpConnectionClosedException());
+    _liveRootExecutionState = null;
     await _updatesSub?.cancel();
+    await _extensionNotificationsSub?.cancel();
     await _mcpUiToolEventsSub?.cancel();
     await _hostPromptsSub?.cancel();
     _hostPromptsSub = null;
@@ -7997,6 +8741,7 @@ class _SessionController {
     await _authStatusSub?.cancel();
     _authStatusSub = null;
     _updatesSub = null;
+    _extensionNotificationsSub = null;
     _mcpUiToolEventsSub = null;
     _capabilityRequestsSub = null;
     _transportSub = null;
@@ -8083,6 +8828,18 @@ class _SessionController {
         kind: AcpSessionErrorKind.authenticationRequired,
         message: 'The agent requires authentication.',
       ),
+    final AcpRemoteException remote
+        when AcpCopilotEventBridge.isDeadSessionError(remote) =>
+      const AcpSessionError(
+        kind: AcpSessionErrorKind.providerExited,
+        message: 'The Copilot session expired and must be restarted.',
+        retryable: true,
+      ),
+    AcpRemoteException(code: -31001) => const AcpSessionError(
+      kind: AcpSessionErrorKind.protocol,
+      message: 'Rate limit reached. Please wait a moment and try again.',
+      retryable: true,
+    ),
     final AcpRemoteException remote => AcpSessionError(
       kind: AcpSessionErrorKind.protocol,
       message: _safeAcpRemoteError(remote),

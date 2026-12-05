@@ -4,12 +4,16 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
@@ -214,6 +218,8 @@ void registerAcpConnectionSupportTests() {
         'claude-agent-acp',
         ['claude', '/login'],
       ),
+      // Standard PATH install for Muse uses the clean bare command name.
+      (AcpBuiltinProviderIds.museCode, 'muse', ['muse', 'login']),
     ]) {
       test('terminal sign-in substitutes the installed probe candidate: '
           '$providerId installed=$installed', () async {
@@ -1018,6 +1024,360 @@ void registerAcpConnectionSupportTests() {
       expect(executedCommands.single, contains('cursor-agent'));
       expect(executedCommands.single, contains('claude-agent-acp'));
       expect(executedCommands.single, contains('npx'));
+    });
+
+    test('handoff agent IDs come from the shared agent catalog', () {
+      for (final provider in acpBuiltinProviders) {
+        expect(
+          RemoteAcpHandoffAgents.agentId(provider),
+          agentDescriptorFor(provider.tool).identity.handoffId,
+          reason: provider.id,
+        );
+      }
+    });
+
+    test(
+      'selects Cursor sign-in vs keychain unlock recovery by error kind',
+      () async {
+        expect(
+          acpTerminalAuthCommandFor(
+            AcpBuiltinProviderIds.cursorAgent,
+            errorKind: AcpSessionErrorKind.authenticationRequired,
+          )?.argv,
+          ['cursor-agent', 'login'],
+        );
+        expect(
+          acpTerminalAuthCommandFor(
+            AcpBuiltinProviderIds.cursorAgent,
+            errorKind: AcpSessionErrorKind.keychainLocked,
+          )?.argv,
+          ['monkeymux', 'cursor-agent-auth'],
+        );
+        expect(
+          acpTerminalAuthCommandFor(
+            AcpBuiltinProviderIds.copilotCli,
+            errorKind: AcpSessionErrorKind.keychainLocked,
+          ),
+          isNull,
+        );
+
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          _,
+        ) async {
+          final channel = MockSSHSession();
+          when(() => channel.stdout).thenAnswer(
+            (_) => Stream<Uint8List>.value(
+              Uint8List.fromList(utf8.encode('agent\u001f/opt/tools/agent\n')),
+            ),
+          );
+          when(() => channel.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => channel.done).thenAnswer((_) async {});
+          when(() => channel.exitCode).thenReturn(0);
+          when(channel.close).thenReturn(null);
+          return channel;
+        });
+        final session = SshSession(
+          connectionId: 93,
+          hostId: 3,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+
+        final signIn = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.cursorAgent,
+          session: session,
+          errorKind: AcpSessionErrorKind.authenticationRequired,
+        );
+        expect(signIn?.argv, ['agent', 'login']);
+
+        final unlock = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.cursorAgent,
+          session: session,
+          errorKind: AcpSessionErrorKind.keychainLocked,
+        );
+        expect(unlock?.argv, ['monkeymux', 'cursor-agent-auth']);
+
+        final copilotKeychain = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          session: session,
+          errorKind: AcpSessionErrorKind.keychainLocked,
+        );
+        expect(copilotKeychain, isNull);
+      },
+    );
+
+    testWidgets(
+      'Muse sign-in recovery preserves MUSE_CODE_EXECUTABLE path with spaces and quotes it when copying',
+      (tester) async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      'muse-code-acp\u001f/opt/tools/muse-code-acp\n'
+                      'muse\u001f/opt/My Tools/muse\u001foverride\n'
+                      '$acpExecutableProbeCompleteMarker\n',
+                    ),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        final session = SshSession(
+          connectionId: 94,
+          hostId: 7,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+
+        final resolved = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.museCode,
+          session: session,
+        );
+        expect(resolved?.argv, ['/opt/My Tools/muse', 'login']);
+        expect(
+          formatAcpTerminalAuthCommand(resolved!),
+          "'/opt/My Tools/muse' login",
+        );
+
+        final sshService = MockSshService();
+        when(() => sshService.getSessionsForHost(7)).thenReturn([session]);
+        final monkeyMuxService = MockMonkeyMuxService();
+        String? copied;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                copied = (call.arguments as Map)['text'] as String?;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null);
+        });
+
+        late WidgetRef capturedRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              sshServiceProvider.overrideWithValue(sshService),
+              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) {
+                    capturedRef = ref;
+                    return const SizedBox();
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await copyAcpTerminalAuthCommand(
+          tester.element(find.byType(Scaffold)),
+          capturedRef,
+          providerId: AcpBuiltinProviderIds.museCode,
+          hostId: 7,
+        );
+        expect(copied, "'/opt/My Tools/muse' login");
+      },
+    );
+
+    test('formatAcpTerminalAuthCommand quotes POSIX and Windows recovery paths safely', () {
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: "/opt/Bob's Tools/muse",
+            arguments: const ['login'],
+          ),
+        ),
+        "'/opt/Bob'\"'\"'s Tools/muse' login",
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: '/opt/tools/opencode2',
+            arguments: const ['auth', 'login'],
+          ),
+        ),
+        '/opt/tools/opencode2 auth login',
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: 'C:/tools/opencode2.exe',
+            arguments: const ['auth', 'login'],
+          ),
+          windows: true,
+        ),
+        r'C:\tools\opencode2.exe auth login',
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: 'C:/Program Files/My Tools/muse.exe',
+            arguments: const ['login'],
+          ),
+          windows: true,
+        ),
+        'powershell -NoProfile -Command '
+        r'''"& 'C:\Program Files\My Tools\muse.exe' login"''',
+      );
+      final withDollar = formatAcpTerminalAuthCommand(
+        AcpLaunchCommand(
+          executable: r'C:/My $Tools/muse.exe',
+          arguments: const ['login'],
+        ),
+        windows: true,
+      );
+      expect(
+        decodeEncodedPowerShell(withDollar),
+        r"& 'C:\My $Tools\muse.exe' login",
+      );
+      // Never emit a `.ps1` shim path on Windows (fails in cmd.exe and under
+      // restricted PowerShell execution policies).
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: 'C:/Users/dev/AppData/Roaming/npm/muse.ps1',
+            arguments: const ['login'],
+          ),
+          windows: true,
+        ),
+        'muse login',
+      );
+      expect(
+        formatAcpTerminalAuthCommand(
+          AcpLaunchCommand(
+            executable: r'C:\My Tools\cursor-agent.PS1',
+            arguments: const ['login'],
+          ),
+          windows: true,
+        ),
+        'cursor-agent login',
+      );
+    });
+
+    test('Windows terminal sign-in keeps bare names on PATH, avoids .ps1 overrides, and quotes .exe/.cmd overrides', () async {
+      SshSession buildWindowsSession(int connectionId, String probeOutput) {
+        final client = MockSshClient();
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      '$probeOutput\n$acpExecutableProbeCompleteMarker\n',
+                    ),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        return SshSession(
+          connectionId: connectionId,
+          hostId: 7,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'win.example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+      }
+
+      // Standard PATH npm `.ps1` shims emit bare commands.
+      final pathSession = buildWindowsSession(
+        96,
+        'opencode2\u001fC:/Users/dev/AppData/Roaming/npm/opencode2.ps1\n'
+        'agent\u001fC:/Users/dev/AppData/Roaming/npm/agent.ps1\n'
+        'muse\u001fC:/Users/dev/AppData/Roaming/npm/muse.ps1',
+      );
+      final openCode = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.openCode,
+        session: pathSession,
+      );
+      expect(
+        formatAcpTerminalAuthCommand(openCode!, windows: true),
+        'opencode2 auth login',
+      );
+      final cursor = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.cursorAgent,
+        session: pathSession,
+      );
+      expect(
+        formatAcpTerminalAuthCommand(cursor!, windows: true),
+        'agent login',
+      );
+      final museOnPath = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.museCode,
+        session: pathSession,
+      );
+      expect(
+        formatAcpTerminalAuthCommand(museOnPath!, windows: true),
+        'muse login',
+      );
+
+      // Windows `.ps1` explicit override still falls back cleanly to bare name.
+      final ps1OverrideSession = buildWindowsSession(
+        97,
+        'muse\u001fC:/My Tools/muse.ps1\u001foverride',
+      );
+      final musePs1Override = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.museCode,
+        session: ps1OverrideSession,
+      );
+      expect(musePs1Override?.argv, ['muse', 'login']);
+      expect(
+        formatAcpTerminalAuthCommand(musePs1Override!, windows: true),
+        'muse login',
+      );
+
+      // Windows `.exe` / `.cmd` explicit override outside PATH keeps quoted path.
+      final exeOverrideSession = buildWindowsSession(
+        98,
+        'muse\u001fC:/My Tools/muse.exe\u001foverride',
+      );
+      final museExeOverride = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.museCode,
+        session: exeOverrideSession,
+      );
+      expect(museExeOverride?.argv, ['C:/My Tools/muse.exe', 'login']);
+      expect(
+        formatAcpTerminalAuthCommand(museExeOverride!, windows: true),
+        'powershell -NoProfile -Command '
+        r'''"& 'C:\My Tools\muse.exe' login"''',
+      );
     });
   });
 }

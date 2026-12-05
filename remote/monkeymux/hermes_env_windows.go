@@ -30,7 +30,7 @@ func hermesLaunchArguments(root int) []string {
 			slices.Sort(descendants)
 			for _, child := range descendants {
 				name := hermesExecutableName(processes[child].comm)
-				if name == "hermes" || name == "hermes-agent" || strings.HasPrefix(name, "python") {
+				if agentToolFromCommandName(name) == "hermes" || strings.HasPrefix(name, "python") {
 					if argv := windowsProcessCommandLine(child); hermesCommandStart(argv) >= 0 {
 						return argv
 					}

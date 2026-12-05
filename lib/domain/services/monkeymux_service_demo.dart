@@ -309,6 +309,20 @@ Status
 ${_ansi('38;5;245', 'Actions: plan · inspect · patch · verify')}
 ''';
   }
+  if (tool != null) {
+    return '''
+${_ansi('48;5;236;38;5;231;1', ' ${tool.label} (demo) ')} ${_ansi('38;5;245', 'Window ${window.index} · $title')}
+
+Workspace
+  ${_ansi('38;5;111', path.replaceFirst('/home/reviewer/', '~/'))}
+
+Status
+  ${_ansi('38;5;70', '●')} local demo transport online
+  ${_ansi('38;5;70', '●')} MonkeyMux navigator online
+
+${_ansi('38;5;245', 'Command: ${tool.commandName}')}
+''';
+  }
   return '''
 ${_ansi('48;5;236;38;5;231;1', ' MonkeySSH SFTP / Shell (demo) ')} ${_ansi('38;5;245', 'Window ${window.index} · $title')}
 

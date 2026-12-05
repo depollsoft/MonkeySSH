@@ -31,6 +31,7 @@ import '../models/terminal_program_status.dart';
 import '../models/terminal_progress.dart';
 import '../models/terminal_theme.dart';
 import '../models/tmux_state.dart' show isValidTmuxWindowId;
+import 'agent_session_discovery/agent_discovery_constants.dart';
 import 'app_review_demo_service.dart';
 import 'app_review_prompt_service.dart';
 import 'background_ssh_service.dart';
@@ -3743,10 +3744,10 @@ String _diagnosticSshCommandKind(String command) {
       trimmed.contains('/tmux ')) {
     return 'tmux';
   }
-  if (trimmed.contains('__flutty_agent_discovery_exec_done__')) {
+  if (trimmed.contains(agentSessionDiscoveryExecDoneMarker)) {
     return 'agent_session_discovery';
   }
-  if (trimmed.contains('.copilot/session-state')) {
+  if (trimmed.contains(agentActiveSessionMetadataCommandMarker)) {
     return 'active_session_metadata';
   }
   if (trimmed.contains(_automaticPortWatcherSnapshotBeginMarker)) {

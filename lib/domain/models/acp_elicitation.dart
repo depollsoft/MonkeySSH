@@ -382,8 +382,11 @@ final class AcpElicitationSchema {
         ),
       );
     }
+    final sorted = _shouldSortNumerically(fields)
+        ? sortAcpElicitationFieldsNumerically(fields)
+        : fields;
     return AcpElicitationSchema(
-      fields: fields,
+      fields: _linkInferredCompanions(sorted),
       title: _label(json, 'title'),
       description: _label(json, 'description'),
     );
@@ -1036,15 +1039,7 @@ List<AcpElicitationOption> _titledOptions(List<Object?> raw) {
   return options;
 }
 
-/// The `_meta` key under which Claude Code's adapter forwards an option's
-/// preview.
-const _claudeOptionMetaKey = '_claude/askUserQuestionOption';
-
-String? _optionPreview(AcpJsonMap json) {
-  final meta = AcpJson.object(
-    AcpJson.object(json['_meta'])?[_claudeOptionMetaKey],
-  );
-  final preview = meta?['preview'];
+String? _validOptionPreview(Object? preview) {
   // A preview is optional decoration; one too large to show is left out
   // rather than refusing the whole question.
   if (preview is! String ||
@@ -1053,6 +1048,23 @@ String? _optionPreview(AcpJsonMap json) {
     return null;
   }
   return preview;
+}
+
+/// Optional option preview, read from top-level `preview`, `_meta.preview`, or
+/// any nested `_meta` namespace object (for example Claude Code's
+/// `_meta["_claude/askUserQuestionOption"].preview`).
+String? _optionPreview(AcpJsonMap json) {
+  final direct = _validOptionPreview(json['preview']);
+  if (direct != null) return direct;
+  final meta = AcpJson.object(json['_meta']);
+  if (meta == null) return null;
+  final metaDirect = _validOptionPreview(meta['preview']);
+  if (metaDirect != null) return metaDirect;
+  for (final value in meta.values) {
+    final nested = _validOptionPreview(AcpJson.object(value)?['preview']);
+    if (nested != null) return nested;
+  }
+  return null;
 }
 
 /// The property a free-text field supplements, from a `_meta` namespace that
@@ -1066,6 +1078,185 @@ String? _companionOf(AcpJsonMap json) {
     if (questionId is String && questionId.isNotEmpty) return questionId;
   }
   return null;
+}
+
+final _numberedQuestionPattern = RegExp(r'^q(\d+)(?:_(other|custom))?$');
+final _openCodeCustomPattern = RegExp(r'^(q\d+)_custom$');
+final _antigravityOtherPattern = RegExp(r'^(q\d+)_other$');
+
+const _openCodeCustomDescriptions = <String>{
+  'Type your own answer',
+  'Add your own answer',
+};
+
+bool _shouldSortNumerically(List<AcpElicitationField> fields) =>
+    fields.length > 1 &&
+    fields.every((field) => _numberedQuestionPattern.hasMatch(field.name));
+
+/// Sorts `q1, q2, ..., q10` elicitation fields (and their `_other` / `_custom`
+/// companions) by numeric question index rather than lexicographic key order.
+///
+/// Any field not matching `^q\d+(?:_(?:other|custom))?$` keeps its relative
+/// order after numbered fields.
+List<AcpElicitationField> sortAcpElicitationFieldsNumerically(
+  List<AcpElicitationField> fields,
+) {
+  final indexed =
+      <
+          ({
+            int originalIndex,
+            int? number,
+            int suffixRank,
+            AcpElicitationField field,
+          })
+        >[
+          for (var i = 0; i < fields.length; i++)
+            () {
+              final match = _numberedQuestionPattern.firstMatch(fields[i].name);
+              if (match == null) {
+                return (
+                  originalIndex: i,
+                  number: null,
+                  suffixRank: 0,
+                  field: fields[i],
+                );
+              }
+              final suffix = match.group(2);
+              return (
+                originalIndex: i,
+                number: int.tryParse(match.group(1)!),
+                suffixRank: suffix == null ? 0 : (suffix == 'other' ? 1 : 2),
+                field: fields[i],
+              );
+            }(),
+        ]
+        ..sort((a, b) {
+          final aNum = a.number;
+          final bNum = b.number;
+          if (aNum != null && bNum != null) {
+            final byNumber = aNum.compareTo(bNum);
+            if (byNumber != 0) return byNumber;
+            final bySuffix = a.suffixRank.compareTo(b.suffixRank);
+            if (bySuffix != 0) return bySuffix;
+            return a.originalIndex.compareTo(b.originalIndex);
+          }
+          if (aNum != null) return -1;
+          if (bNum != null) return 1;
+          return a.originalIndex.compareTo(b.originalIndex);
+        });
+  return List<AcpElicitationField>.unmodifiable(
+    indexed.map((entry) => entry.field),
+  );
+}
+
+bool _isEligibleCompanionCandidate(AcpElicitationField field) =>
+    field is AcpStringElicitationField &&
+    field.options == null &&
+    field.format == null &&
+    !field.isRequired &&
+    field.companionOf == null;
+
+AcpStringElicitationField _withCompanionOf(
+  AcpStringElicitationField field,
+  String target,
+) => AcpStringElicitationField(
+  name: field.name,
+  isRequired: field.isRequired,
+  title: field.title,
+  description: field.description,
+  minLength: field.minLength,
+  maxLength: field.maxLength,
+  pattern: field.pattern,
+  format: field.format,
+  options: field.options,
+  defaultValue: field.defaultValue,
+  companionOf: target,
+);
+
+List<AcpElicitationField> _linkInferredCompanions(
+  List<AcpElicitationField> fields,
+) {
+  final byName = <String, AcpElicitationField>{
+    for (final field in fields) field.name: field,
+  };
+  final claimedPrimaries = <String>{
+    for (final field in fields)
+      if (field is AcpStringElicitationField && field.companionOf != null)
+        field.companionOf!,
+  };
+  final inferredLinks = <String, String>{};
+
+  // Pass 1: Provider-specific companion pairs (OpenCode `qN_custom` and
+  // Antigravity `qN_other` for single-choice and multi-select).
+  for (final field in fields) {
+    if (!_isEligibleCompanionCandidate(field)) continue;
+    final stringField = field as AcpStringElicitationField;
+
+    final openCodeMatch = _openCodeCustomPattern.firstMatch(stringField.name);
+    if (openCodeMatch != null) {
+      final target = openCodeMatch.group(1)!;
+      final primary = byName[target];
+      final description = stringField.description?.trim();
+      if (!claimedPrimaries.contains(target) &&
+          primary is AcpStringElicitationField &&
+          primary.options != null &&
+          description != null &&
+          _openCodeCustomDescriptions.contains(description)) {
+        inferredLinks[stringField.name] = target;
+        claimedPrimaries.add(target);
+        continue;
+      }
+    }
+
+    final agyMatch = _antigravityOtherPattern.firstMatch(stringField.name);
+    if (agyMatch != null) {
+      final target = agyMatch.group(1)!;
+      final primary = byName[target];
+      final isOtherTitle = stringField.title?.trim().toLowerCase() == 'other';
+      final isChoice =
+          primary is AcpMultiSelectElicitationField ||
+          (primary is AcpStringElicitationField && primary.options != null);
+      if (!claimedPrimaries.contains(target) && isChoice && isOtherTitle) {
+        inferredLinks[stringField.name] = target;
+        claimedPrimaries.add(target);
+        continue;
+      }
+    }
+  }
+
+  // Pass 2: Generic optional single-choice `<id>` + optional `<id>__other` or
+  // `<id>_other`.
+  for (final field in fields) {
+    if (field is! AcpStringElicitationField ||
+        field.options == null ||
+        field.isRequired ||
+        claimedPrimaries.contains(field.name)) {
+      continue;
+    }
+    for (final candidateName in <String>[
+      '${field.name}__other',
+      '${field.name}_other',
+    ]) {
+      final candidate = byName[candidateName];
+      if (candidate != null &&
+          !inferredLinks.containsKey(candidateName) &&
+          _isEligibleCompanionCandidate(candidate)) {
+        inferredLinks[candidateName] = field.name;
+        claimedPrimaries.add(field.name);
+        break;
+      }
+    }
+  }
+
+  if (inferredLinks.isEmpty) return fields;
+  return <AcpElicitationField>[
+    for (final field in fields)
+      if (field is AcpStringElicitationField &&
+          inferredLinks.containsKey(field.name))
+        _withCompanionOf(field, inferredLinks[field.name]!)
+      else
+        field,
+  ];
 }
 
 List<AcpElicitationOption> _untitledOptions(List<Object?> raw) {

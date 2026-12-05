@@ -468,7 +468,7 @@ void registerAcpPermissionSurfaceTests() {
     );
 
     testWidgets(
-      'keeps persistent-only rules inside More instead of promoting them',
+      'promotes persistent-only rules to primary buttons when one-time options are absent',
       (tester) async {
         final selected = <String>[];
         await _pump(tester, [
@@ -492,15 +492,11 @@ void registerAcpPermissionSurfaceTests() {
           ),
         ]);
 
-        // Neither persistent rule should be promoted onto the primary row.
-        expect(find.text('Always allow'), findsNothing);
-        expect(find.text('Always reject'), findsNothing);
-        expect(find.text('More'), findsOneWidget);
-
-        await tester.tap(find.text('More'));
-        await tester.pumpAndSettle();
+        // When no allow_once/reject_once exists, up to 2 options are promoted
+        // so the primary row is not empty.
         expect(find.text('Always allow'), findsOneWidget);
         expect(find.text('Always reject'), findsOneWidget);
+        expect(find.text('More'), findsOneWidget);
 
         await tester.tap(find.text('Always allow'));
         await tester.pumpAndSettle();

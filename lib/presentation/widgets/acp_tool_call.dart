@@ -196,6 +196,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       call.diffs.isNotEmpty ||
       call.resources.isNotEmpty ||
       call.terminalIds.isNotEmpty ||
+      call.displayTerminals.isNotEmpty ||
       (call.presentation != null &&
           _presentationHasDetails(call.presentation!));
 
@@ -206,6 +207,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       _isActive(call) &&
       ((call.rawOutput?.isNotEmpty ?? false) ||
           call.terminalIds.isNotEmpty ||
+          call.displayTerminals.isNotEmpty ||
           call.diffs.isNotEmpty ||
           (call.presentation != null &&
               _presentationHasLiveContent(call.presentation!)));
@@ -525,7 +527,8 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     switch (presentation) {
       case final AcpCommandToolPresentation p:
         final exit = AcpTerminalExitBadge.resolve(
-          running: _isActive(call),
+          running: _isActive(call) && !p.exited,
+          exited: p.exited,
           exitCode: p.exitCode,
           signal: p.signal,
           interrupted: p.interrupted,
@@ -1185,6 +1188,34 @@ class _ToolCallDetails extends StatelessWidget {
       }
     }
 
+    final primaryDisplayTerminalId =
+        presentation is AcpCommandToolPresentation && !commandBodySuppressed
+        ? presentation.terminalId
+        : null;
+    for (final displayTerminal in toolCall.displayTerminals) {
+      if (displayTerminal.terminalId == primaryDisplayTerminalId) continue;
+      final running = active && !displayTerminal.exited;
+      final exitBadge = AcpTerminalExitBadge.resolve(
+        running: running,
+        exited: displayTerminal.exited,
+        exitCode: displayTerminal.exitCode,
+        signal: displayTerminal.signal,
+      );
+      sections.add(
+        AcpLiveTerminalPane(
+          key: ValueKey('display-terminal-${displayTerminal.terminalId}'),
+          command: displayTerminal.command,
+          cwd: displayTerminal.cwd,
+          stdout: displayTerminal.output,
+          running: running,
+          truncated: displayTerminal.outputTruncated,
+          exitBadge: exitBadge,
+          embedded: true,
+          onTapPath: acpPathTapHandler(onTapLink),
+        ),
+      );
+    }
+
     if (!presentationHandlesDiffs && toolCall.diffs.isNotEmpty) {
       final canOpen = onOpenLocation != null || onTapLink != null;
       void openDiffPath(String path) {
@@ -1303,6 +1334,30 @@ class _ToolCallDetails extends StatelessWidget {
               fontSize: 11.5,
               color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
+          ),
+        );
+      }
+    }
+    if (toolCall.displayTerminals.isNotEmpty) {
+      for (final displayTerminal in toolCall.displayTerminals) {
+        final running = active && !displayTerminal.exited;
+        final exitBadge = AcpTerminalExitBadge.resolve(
+          running: running,
+          exited: displayTerminal.exited,
+          exitCode: displayTerminal.exitCode,
+          signal: displayTerminal.signal,
+        );
+        children.add(
+          AcpLiveTerminalPane(
+            key: ValueKey('display-terminal-${displayTerminal.terminalId}'),
+            command: displayTerminal.command,
+            cwd: displayTerminal.cwd,
+            stdout: displayTerminal.output,
+            running: running,
+            truncated: displayTerminal.outputTruncated,
+            exitBadge: exitBadge,
+            embedded: true,
+            onTapPath: acpPathTapHandler(onTapLink),
           ),
         );
       }

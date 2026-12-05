@@ -1,9 +1,13 @@
+import 'agent_catalog.dart';
+
 /// Extracts a normalized version from common CLI output.
 String? parseAgentVersion(String output) {
-  // Muse prints the marketing version first and its actual release in brackets.
-  final muse = RegExp(r'Muse Code [^\r\n]*\((\d+\.\d+\.\d+-R\d+(?:\.\d+)?)\)')
-      .firstMatch(output);
-  if (muse != null) return muse.group(1);
+  for (final descriptor in agentCatalog) {
+    final pattern = descriptor.identity.versionOutputPattern;
+    if (pattern == null) continue;
+    final match = pattern.firstMatch(output);
+    if (match != null) return match.group(1);
+  }
   final match = RegExp(
     r'(?<![A-Za-z0-9.])[vV]?(\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)',
   ).firstMatch(output.replaceAll(RegExp(r'\x1b\[[0-?]*[ -/]*[@-~]'), ''));

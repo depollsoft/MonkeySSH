@@ -1,12 +1,8 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +25,7 @@ type agentSessionWatch struct {
 	unresolvedPolls               int
 	baseline                      map[string]bool
 	firstSeen                     map[string]time.Time
-	processPIDs, claudePIDs       map[int]bool
+	processPIDs, toolPIDs         map[int]bool
 	done, exited                  bool
 }
 
@@ -46,11 +42,11 @@ func (w *agentSessionWatch) pollInterval() time.Duration {
 }
 
 type agentSessionCandidate struct {
-	id, path, cwd string
-	created       time.Time
-	ownerPID      int
-	ownershipPath string
-	registry      bool
+	id, path, cwd    string
+	created, updated time.Time
+	ownerPID         int
+	ownershipPath    string
+	registry         bool
 }
 
 type agentSessionStoreSnapshot struct {
@@ -82,7 +78,7 @@ func newAgentSessionWatch(tool, cwd string, started time.Time, baseline []agentS
 // Register the pending launch before taking the baseline. A concurrent launch
 // cannot claim its file while this process is starting but is not yet a window.
 func (s *muxServer) prepareAgentSessionWatch(tool, cwd string, options createWindowOptions) (*agentSessionWatch, func()) {
-	if !fileBackedAgent(tool) || options.agentSessionIdentityExact {
+	if options.nativeAcpBridgeID != "" || !fileBackedAgent(tool) || options.agentSessionIdentityExact {
 		return nil, func() {}
 	}
 	s.mu.Lock()
@@ -159,6 +155,10 @@ func buildForeignOwnershipSnapshot(tool, home string) *foreignOwnershipSnapshot 
 	if s.processes == nil {
 		return s
 	}
+	sessions := agentRegistry[tool].sessions
+	if sessions == nil {
+		return s
+	}
 	add := func(id string, pid int) {
 		if _, alive := s.processes[pid]; id == "" || !alive {
 			return
@@ -170,20 +170,13 @@ func buildForeignOwnershipSnapshot(tool, home string) *foreignOwnershipSnapshot 
 		}
 		s.owners[id] = append(s.owners[id], pid)
 	}
-	switch tool {
-	case "claude":
-		for _, candidate := range readClaudeSessionRegistry(home) {
-			add(candidate.id, candidate.ownerPID)
+	if sessions.foreignOwners != nil {
+		for _, owner := range sessions.foreignOwners(home) {
+			add(owner.id, owner.pid)
 		}
 		return s
-	case "copilot":
-		locks, _ := filepath.Glob(filepath.Join(home, ".copilot", "session-state", "*", "inuse.*.lock"))
-		for _, lock := range locks {
-			add(filepath.Base(filepath.Dir(lock)), pidFromCopilotLockPath(lock))
-		}
-		return s
-	case "codex", "antigravity", "opencode", "cursor-agent", "muse":
-	default:
+	}
+	if sessions.sessionIDFromOpenPath == nil {
 		return s
 	}
 	roots := []int{}
@@ -201,7 +194,7 @@ func buildForeignOwnershipSnapshot(tool, home string) *foreignOwnershipSnapshot 
 			// Workers can hold exact ownership signals under other executable
 			// names. Probe each member once, even with nested tool roots.
 			for _, path := range processOpenFilePathsForMetadata(pid) {
-				add(s.sessionIDForPath(path), pid)
+				add(sessions.sessionIDFromOpenPath(s.home, normalizedMetadataPath(path)), pid)
 			}
 			break
 		}
@@ -211,44 +204,6 @@ func buildForeignOwnershipSnapshot(tool, home string) *foreignOwnershipSnapshot 
 
 // OpenCode's shared database cannot identify a particular session row.
 const foreignOwnershipAnySession = "*"
-
-func (s *foreignOwnershipSnapshot) sessionIDForPath(path string) string {
-	path = normalizedMetadataPath(path)
-	switch s.tool {
-	case "muse":
-		return museSessionIDFromPath(path)
-	case "codex":
-		return codexSessionIDFromRolloutFile(path)
-	case "antigravity":
-		root := filepath.Join(s.home, ".gemini", "antigravity-cli")
-		dir, name := filepath.Dir(path), filepath.Base(path)
-		if dir == normalizedMetadataPath(filepath.Join(root, "presence")) {
-			if id, ok := strings.CutSuffix(name, ".lock"); ok {
-				return id
-			}
-		}
-		if dir == normalizedMetadataPath(filepath.Join(root, "conversations")) {
-			for _, suffix := range []string{".db", ".db-wal", ".db-shm"} {
-				if id, ok := strings.CutSuffix(name, suffix); ok {
-					return id
-				}
-			}
-		}
-	case "opencode":
-		db := normalizedMetadataPath(filepath.Join(s.home, ".local", "share", "opencode", "opencode.db"))
-		if path == db || path == db+"-wal" || path == db+"-shm" {
-			return foreignOwnershipAnySession
-		}
-	case "cursor-agent":
-		root := normalizedMetadataPath(filepath.Join(s.home, ".cursor", "chats"))
-		rel, err := filepath.Rel(root, path)
-		parts := strings.Split(filepath.ToSlash(rel), "/")
-		if err == nil && len(parts) >= 3 && parts[0] != ".." {
-			return parts[1]
-		}
-	}
-	return ""
-}
 
 // The captured process table supplies liveness until the next poll. Unknown
 // ownership excludes every inferred ID rather than risking a foreign binding.
@@ -291,13 +246,6 @@ func agentProcessTree(processes map[int]processInfo, pid int) map[int]struct{} {
 	return pids
 }
 
-func agentSessionWindowPIDs(windows []map[int]struct{}) map[int]struct{} {
-	if len(windows) > 0 {
-		return windows[0]
-	}
-	return nil
-}
-
 // Probe before taking the server lock; process open-file queries can block.
 func excludeForeignAgentSessions(tool string, candidates []agentSessionCandidate, pids map[int]struct{}, watch *agentSessionWatch, assignedID string) []agentSessionCandidate {
 	checked, excluded := map[string]bool{}, map[string]bool{}
@@ -329,13 +277,9 @@ func excludeForeignAgentSessions(tool string, candidates []agentSessionCandidate
 func exactAgentSessionForProcess(tool, cwd string, process processInfo, processes map[int]processInfo) *muxWindow {
 	var candidates []agentSessionCandidate
 	home, _ := os.UserHomeDir()
-	switch tool {
-	case "claude":
-		candidates = readClaudeSessionRegistry(home)
-	case "copilot":
-		candidates = readAgentSessionCandidates(tool)
-	case "antigravity":
-		candidates = readAntigravityConversationCandidates(home)
+	sessions := agentRegistry[tool].sessions
+	if sessions != nil && sessions.readExactCandidates != nil {
+		candidates = sessions.readExactCandidates(home)
 	}
 	pids := agentProcessTree(processes, process.pid)
 	watch := newAgentSessionWatch(tool, cwd, processStartedAtForMetadata(process.pid), candidates)
@@ -344,26 +288,27 @@ func exactAgentSessionForProcess(tool, cwd string, process processInfo, processe
 		return w
 	}
 	watch.pid, watch.pidStarted = process.pid, watch.started
-	watch.processPIDs, watch.claudePIDs = map[int]bool{}, map[int]bool{}
+	watch.processPIDs, watch.toolPIDs = map[int]bool{}, map[int]bool{}
 	var openPaths []string
 	for pid := range pids {
 		watch.processPIDs[pid] = true
-		if pid == process.pid || agentToolFromCommandName(commandNameFromProcessFields(processes[pid].comm, processes[pid].args)) == "claude" {
-			watch.claudePIDs[pid] = true
+		if pid == process.pid || agentToolFromCommandName(commandNameFromProcessFields(processes[pid].comm, processes[pid].args)) == tool {
+			watch.toolPIDs[pid] = true
 		}
-		if tool == "muse" || tool == "codex" || tool == "claude" || tool == "antigravity" {
+		if sessions != nil && sessions.probeOpenFiles {
 			openPaths = append(openPaths, processOpenFilePathsForMetadata(pid)...)
 		}
 	}
+	openEvidence := decodeOpenPathEvidence(tool, openPaths)
 	s := &muxServer{windows: []*muxWindow{w}}
-	s.bindAgentSessionCandidatesLocked(w, watch, candidates, agentSessionIDFromArgs(tool, process.args), openPaths, time.Now())
+	s.bindAgentSessionCandidatesLocked(w, watch, candidates, agentSessionIDFromArgs(tool, process.args), openEvidence, time.Now())
 	return w
 }
 
-// agentSessionFileMetadata is what a Codex rollout or Claude transcript's
-// contents yielded. A poll reuses it while the file keeps its identity, size
-// and modification time, so long-lived installs with thousands of sessions do
-// not reopen every historical file each interval.
+// agentSessionFileMetadata is what a session file's contents yielded. A poll
+// reuses it while the file keeps its identity, size and modification time, so
+// long-lived installs with thousands of sessions do not reopen every
+// historical file each interval.
 type agentSessionFileMetadata struct {
 	info    os.FileInfo
 	id, cwd string
@@ -376,259 +321,82 @@ var agentSessionFileCache struct {
 	roots map[string]map[string]agentSessionFileMetadata
 }
 
-func readAgentSessionCandidates(tool string) []agentSessionCandidate {
-	home, err := os.UserHomeDir()
-	if err != nil {
+// readCachedSessionFiles walks root and decodes matching files, caching parsed
+// metadata by file identity, size, and mtime. When maxDepth > 0, only files at
+// exactly maxDepth components below root are included and deeper directories
+// are skipped.
+func readCachedSessionFiles(
+	root string,
+	maxDepth int,
+	match func(path string) bool,
+	decode func(path string) (id, cwd string),
+) []agentSessionCandidate {
+	if root == "" {
 		return nil
 	}
+	agentSessionFileCache.Lock()
+	previous := agentSessionFileCache.roots[root]
+	agentSessionFileCache.Unlock()
+	current := make(map[string]agentSessionFileMetadata, len(previous))
 	var candidates []agentSessionCandidate
-	switch tool {
-	case "muse":
-		return readMuseSessionCandidates()
-	case "codex", "claude":
-		root, match, decode := filepath.Join(home, ".codex", "sessions"), isCodexRolloutPath, codexSessionIDFromRolloutFile
-		if tool == "claude" {
-			root, match, decode = filepath.Join(home, ".claude", "projects"), isClaudeProjectSessionPath, claudeSessionIDFromProjectFile
-		}
-		agentSessionFileCache.Lock()
-		previous := agentSessionFileCache.roots[root]
-		agentSessionFileCache.Unlock()
-		current := make(map[string]agentSessionFileMetadata, len(previous))
-		// The baseline must include old files too, even if they later gain a new
-		// mtime: walk the whole tree, with no top-N limit and no ordering.
-		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if entry.IsDir() {
-				if tool == "claude" && path != root && filepath.Dir(filepath.Dir(path)) == root {
-					return filepath.SkipDir // Only project/<session>.jsonl, never nested subagent transcripts.
-				}
-				return nil
-			}
-			if !match(path) || tool == "claude" && filepath.Dir(filepath.Dir(path)) != root {
-				return nil
-			}
-			info, err := os.Stat(path)
-			if err != nil {
-				return nil
-			}
-			metadata, ok := previous[path]
-			if !ok || !os.SameFile(metadata.info, info) || metadata.info.Size() != info.Size() || !metadata.info.ModTime().Equal(info.ModTime()) {
-				metadata = agentSessionFileMetadata{info: info, id: decode(path)}
-				if tool == "codex" {
-					metadata.cwd = normalizedMetadataPath(codexRolloutWorkingDirectory(path))
-				}
-			}
-			current[path] = metadata
-			candidates = append(candidates, agentSessionCandidate{id: metadata.id, path: path, cwd: metadata.cwd, created: info.ModTime()})
+	// The baseline must include old files too, even if they later gain a new
+	// mtime: walk the whole tree, with no top-N limit and no ordering.
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
 			return nil
-		})
-		agentSessionFileCache.Lock()
-		if agentSessionFileCache.roots == nil {
-			agentSessionFileCache.roots = map[string]map[string]agentSessionFileMetadata{}
 		}
-		agentSessionFileCache.roots[root] = current
-		agentSessionFileCache.Unlock()
-		if tool == "claude" {
-			candidates = append(candidates, readClaudeSessionRegistry(home)...)
+		depth := 0
+		if maxDepth > 0 && path != root {
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				return nil
+			}
+			depth = strings.Count(filepath.ToSlash(rel), "/") + 1
 		}
-	case "copilot":
-		dirs, _ := filepath.Glob(filepath.Join(home, ".copilot", "session-state", "*"))
-		for _, dir := range dirs {
-			info, err := os.Stat(dir)
-			if err != nil || !info.IsDir() {
-				continue
+		if entry.IsDir() {
+			if maxDepth > 0 && depth >= maxDepth {
+				return filepath.SkipDir
 			}
-			candidate := agentSessionCandidate{id: filepath.Base(dir), path: filepath.Join(dir, "events.jsonl"),
-				cwd: copilotSessionWorkingDirectory(filepath.Join(dir, "events.jsonl"))}
-			// A directory alone confirms a wrapper-assigned ID. PID locks work
-			// even before workspace.yaml/events.jsonl have been flushed.
-			candidates = append(candidates, candidate)
-			locks, _ := filepath.Glob(filepath.Join(dir, "inuse.*.lock"))
-			for _, lock := range locks {
-				pid := pidFromCopilotLockPath(lock)
-				if pid <= 0 {
-					continue
-				}
-				owned := candidate
-				owned.ownerPID, owned.created = pid, copilotLockModTime(lock)
-				candidates = append(candidates, owned)
-			}
+			return nil
 		}
-	case "opencode":
-		// The existing reader intentionally exposes update time, not creation time.
-		// Read creation times separately so an old row outside its 200-row limit
-		// cannot become a 'new' session merely by being updated.
-		created := openCodeSessionCreationTimes(filepath.Join(home, ".local", "share", "opencode", "opencode.db"))
-		for _, entry := range readOpenCodeSessionEntries() {
-			candidates = append(candidates, agentSessionCandidate{id: entry.sessionID, cwd: entry.directory, created: created[entry.sessionID]})
+		if (maxDepth > 0 && depth != maxDepth) || !match(path) {
+			return nil
 		}
-	case "cursor-agent":
-		dirs, _ := filepath.Glob(filepath.Join(home, ".cursor", "chats", "*", "*"))
-		for _, dir := range dirs {
-			info, err := os.Stat(dir)
-			if err != nil || !info.IsDir() {
-				continue
-			}
-			path := filepath.Join(dir, "meta.json")
-			data, err := os.ReadFile(path)
-			if os.IsNotExist(err) {
-				// Directory creation can precede metadata. It can confirm an
-				// assigned ID, but provides no timing/cwd fallback evidence.
-				candidates = append(candidates, agentSessionCandidate{id: filepath.Base(dir), path: path})
-				continue
-			}
-			var raw struct {
-				Cwd         string `json:"cwd"`
-				CreatedAtMs int64  `json:"createdAtMs"`
-				IsSubagent  bool   `json:"isSubagent"`
-			}
-			if err != nil || json.Unmarshal(data, &raw) != nil || raw.IsSubagent {
-				continue
-			}
-			created := time.Time{}
-			if raw.CreatedAtMs > 0 {
-				created = time.UnixMilli(raw.CreatedAtMs)
-			}
-			candidates = append(candidates, agentSessionCandidate{id: filepath.Base(dir), path: path,
-				cwd: normalizedMetadataPath(normalizedAgentWorkspacePath(raw.Cwd)), created: created})
-		}
-	case "antigravity":
-		candidates = append(candidates, readAntigravityConversationCandidates(home)...)
-		// history.jsonl contains repeated records. Use the earliest record for each
-		// conversation, never its most recent activity as a creation timestamp.
-		byID := map[string]agentSessionCandidate{}
-		dbs, _ := filepath.Glob(filepath.Join(home, ".gemini", "antigravity-cli", "conversations", "*.db"))
-		onDisk := map[string]bool{}
-		for _, path := range dbs {
-			onDisk[strings.TrimSuffix(filepath.Base(path), ".db")] = true
-		}
-		for _, entry := range readAntigravityHistoryEntries() {
-			if onDisk[entry.conversationID] {
-				continue
-			}
-			prior, ok := byID[entry.conversationID]
-			if !ok || entry.updatedAt.Before(prior.created) {
-				byID[entry.conversationID] = agentSessionCandidate{id: entry.conversationID, cwd: entry.workspace, created: entry.updatedAt}
-			}
-		}
-		for _, candidate := range byID {
-			candidates = append(candidates, candidate)
-		}
-	}
-	return candidates
-}
-
-func readClaudeSessionRegistry(home string) []agentSessionCandidate {
-	paths, _ := filepath.Glob(filepath.Join(home, ".claude", "sessions", "*.json"))
-	var candidates []agentSessionCandidate
-	for _, path := range paths {
-		if candidate := readClaudeSessionRegistryEntry(path); candidate.id != "" {
-			candidates = append(candidates, candidate)
-		}
-	}
-	return candidates
-}
-
-func readClaudeSessionRegistryEntry(path string) agentSessionCandidate {
-	var raw struct {
-		PID       int    `json:"pid"`
-		SessionID string `json:"sessionId"`
-		Cwd       string `json:"cwd"`
-		StartedAt int64  `json:"startedAt"`
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &raw) != nil || raw.PID <= 0 || raw.SessionID == "" ||
-		strconv.Itoa(raw.PID) != strings.TrimSuffix(filepath.Base(path), ".json") {
-		return agentSessionCandidate{}
-	}
-	return agentSessionCandidate{id: raw.SessionID, cwd: normalizedMetadataPath(raw.Cwd),
-		created: unixDatabaseTime(strconv.FormatInt(raw.StartedAt, 10)), ownerPID: raw.PID, registry: true}
-}
-
-func readAntigravityConversationCandidates(home string) []agentSessionCandidate {
-	root := filepath.Join(home, ".gemini", "antigravity-cli")
-	// Read the live database in place, as OpenCode discovery does, so SQLite
-	// includes committed WAL rows. Never copy or modify the user's database.
-	type summary struct {
-		ID         string `json:"conversation_id"`
-		Workspaces string `json:"workspace_uris"`
-		Parent     string `json:"parent_conversation_id"`
-		Depth      int    `json:"nesting_depth"`
-	}
-	summaries := map[string]summary{}
-	db := filepath.Join(root, "conversation_summaries.db")
-	if _, err := os.Stat(db); err == nil {
-		if sqlite, err := exec.LookPath("sqlite3"); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), processMetadataTimeout)
-			output, err := exec.CommandContext(ctx, sqlite, "-readonly", "-json", db,
-				"SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries;").Output()
-			cancel()
-			var rows []summary
-			if err == nil && json.Unmarshal(output, &rows) == nil {
-				for _, row := range rows {
-					summaries[row.ID] = row
-				}
-			}
-		}
-	}
-	paths, _ := filepath.Glob(filepath.Join(root, "conversations", "*.db"))
-	var candidates []agentSessionCandidate
-	for _, path := range paths {
 		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
+		if err != nil {
+			return nil
 		}
-		id := strings.TrimSuffix(filepath.Base(path), ".db")
-		// Without a summary row (sqlite3 missing, query failed, or the row not
-		// written yet) nothing proves the conversation is top-level, and a
-		// subagent database held open by the pane's tree would otherwise pass
-		// as an exact signal. Missing metadata means pending, not top-level.
-		row, known := summaries[id]
-		if !known || row.Parent != "" || row.Depth > 0 {
-			continue
+		metadata, ok := previous[path]
+		if !ok || !os.SameFile(metadata.info, info) || metadata.info.Size() != info.Size() || !metadata.info.ModTime().Equal(info.ModTime()) {
+			id, cwd := decode(path)
+			metadata = agentSessionFileMetadata{info: info, id: id, cwd: cwd}
 		}
-		candidate := agentSessionCandidate{id: id, path: path, created: info.ModTime(),
-			ownershipPath: filepath.Join(root, "presence", id+".lock")}
-		var workspaces []string
-		if json.Unmarshal([]byte(row.Workspaces), &workspaces) != nil && row.Workspaces != "" {
-			workspaces = []string{row.Workspaces}
-		}
-		if len(workspaces) == 0 {
-			candidates = append(candidates, candidate)
-		}
-		for _, workspace := range workspaces {
-			candidate.cwd = normalizedMetadataPath(normalizedAgentWorkspacePath(workspace))
-			candidates = append(candidates, candidate)
-		}
+		current[path] = metadata
+		candidates = append(candidates, agentSessionCandidate{
+			id:      metadata.id,
+			path:    path,
+			cwd:     metadata.cwd,
+			created: info.ModTime(),
+			updated: info.ModTime(),
+		})
+		return nil
+	})
+	agentSessionFileCache.Lock()
+	if agentSessionFileCache.roots == nil {
+		agentSessionFileCache.roots = map[string]map[string]agentSessionFileMetadata{}
 	}
+	agentSessionFileCache.roots[root] = current
+	agentSessionFileCache.Unlock()
 	return candidates
 }
 
-func openCodeSessionCreationTimes(path string) map[string]time.Time {
-	result := map[string]time.Time{}
-	if _, err := os.Stat(path); err != nil {
-		return result
+func readAgentSessionCandidates(tool string) []agentSessionCandidate {
+	sessions := agentRegistry[tool].sessions
+	if sessions == nil || sessions.readCandidates == nil {
+		return nil
 	}
-	sqlite, err := exec.LookPath("sqlite3")
-	if err != nil {
-		return result
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), processMetadataTimeout)
-	defer cancel()
-	output, err := exec.CommandContext(ctx, sqlite, "-readonly", "-separator", "\x1f", path,
-		"SELECT id, time_created FROM session WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 200;").Output()
-	if err != nil {
-		return result
-	}
-	for _, line := range strings.Split(string(output), "\n") {
-		fields := strings.Split(line, "\x1f")
-		if len(fields) == 2 {
-			result[fields[0]] = unixDatabaseTime(fields[1])
-		}
-	}
-	return result
+	home, _ := os.UserHomeDir()
+	return sessions.readCandidates(home)
 }
 
 // Concurrent window refreshes share one read, including the first cache miss.
@@ -668,11 +436,13 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 	now := time.Now()
 	s.mu.Lock()
 	w := s.windowByIDLocked(windowID)
-	if w == nil || w.closed {
+	if w == nil || w.closed || w.nativeAcpBridgeID != "" {
 		s.mu.Unlock()
 		return
 	}
 	tool, cwd, panePID := w.agentToolLocked(), w.cwd, w.processID()
+	sessions := agentRegistry[tool].sessions
+	followChanges := sessions != nil && sessions.followSessionChanges
 	exact := w.agentSessionIdentityExact
 	assignedID := ""
 	if w.agentSessionAssigned {
@@ -699,7 +469,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 			watch.unresolvedPolls++
 		}
 	}
-	if exact && tool == "claude" {
+	if exact && followChanges && sessions.readRegistryForPID != nil {
 		if watch != nil && watch.exited {
 			s.mu.Unlock()
 			return
@@ -732,7 +502,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 			if err != nil {
 				return
 			}
-			candidate := readClaudeSessionRegistryEntry(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
+			candidate := sessions.readRegistryForPID(home, pid)
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s.windowByIDLocked(windowID) != w || w.closed || w.agentSessionWatch != watch || watch.exited ||
@@ -749,7 +519,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 			watch.registryPID = candidate.ownerPID
 			return
 		}
-		// A hook can arrive before discovery knows the Claude PID. Discover it
+		// A hook can arrive before discovery knows the agent PID. Discover it
 		// once so later refreshes can follow the registry without scanning.
 	}
 	panePIDs := map[int]struct{}{}
@@ -785,7 +555,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		return
 	}
 	needsBaseline := watch == nil || watch.tool != tool || (watch.pid != 0 && watch.pid != process.pid) || watch.exited
-	if !needsBaseline && w.agentSessionIdentityExact && tool != "claude" {
+	if !needsBaseline && w.agentSessionIdentityExact && !followChanges {
 		s.mu.Unlock()
 		return
 	}
@@ -808,8 +578,9 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		matchCwd = fallbackWatch.cwd
 	}
 	candidates = agentSessionCandidatesForDirectory(tool, matchCwd, candidates)
-	processPIDs, claudePIDs := map[int]bool{}, map[int]bool{}
+	processPIDs, toolPIDs := map[int]bool{}, map[int]bool{}
 	var openPaths []string
+	probeOpenFiles := sessions != nil && sessions.probeOpenFiles && (needsBaseline || !exact)
 	for pid, child := range processes {
 		if ancestorPanePID(processes, pid, panePIDs) != panePID {
 			continue
@@ -818,15 +589,16 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 			continue
 		}
 		processPIDs[pid] = true
-		if pid == process.pid || agentToolFromCommandName(commandNameFromProcessFields(child.comm, child.args)) == "claude" {
-			claudePIDs[pid] = true
+		if pid == process.pid || agentToolFromCommandName(commandNameFromProcessFields(child.comm, child.args)) == tool {
+			toolPIDs[pid] = true
 		}
-		if tool == "muse" || tool == "codex" || tool == "antigravity" || (tool == "claude" && !exact) {
+		if probeOpenFiles {
 			openPaths = append(openPaths, processOpenFilePathsForMetadata(pid)...)
 		}
 	}
 	candidates = excludeForeignAgentSessions(tool, candidates, agentProcessTree(processes, process.pid), fallbackWatch, assignedID)
 	argsID := agentSessionIDFromArgs(tool, process.args)
+	openEvidence := decodeOpenPathEvidence(tool, openPaths)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.windowByIDLocked(windowID) != w || w.closed || w.agentSessionWatch != watch {
@@ -845,13 +617,52 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 			return
 		}
 		w.agentSessionWatch = watch
-		if w.agentSessionIdentityExact && tool != "claude" {
+		if w.agentSessionIdentityExact && !followChanges {
 			watch.done = true
 		}
 	}
 	watch.pid, watch.pidStarted, watch.lastPoll = process.pid, started, now
-	watch.processPIDs, watch.claudePIDs = processPIDs, claudePIDs
-	s.bindAgentSessionCandidatesLocked(w, watch, candidates, argsID, openPaths, now)
+	watch.processPIDs, watch.toolPIDs = processPIDs, toolPIDs
+	s.bindAgentSessionCandidatesLocked(w, watch, candidates, argsID, openEvidence, now)
+}
+
+type decodedOpenPathEvidence struct {
+	openNormalized map[string]bool
+	direct         []agentSessionCandidate
+	invalid        map[string]bool
+}
+
+// decodeOpenPathEvidence decodes direct open-file session metadata off the
+// server mutex so filesystem I/O (such as scanning Muse session files on a slow
+// or network-mounted store) never blocks unrelated window or control operations.
+func decodeOpenPathEvidence(tool string, openPaths []string) decodedOpenPathEvidence {
+	evidence := decodedOpenPathEvidence{
+		openNormalized: make(map[string]bool, len(openPaths)),
+	}
+	sessions := agentRegistry[tool].sessions
+	var directFn func(string) (string, bool)
+	if sessions != nil {
+		directFn = sessions.directOpenPathIdentity
+	}
+	for _, path := range openPaths {
+		normalized := normalizedMetadataPath(path)
+		evidence.openNormalized[normalized] = true
+		if directFn == nil {
+			continue
+		}
+		id, reject := directFn(path)
+		if reject {
+			if evidence.invalid == nil {
+				evidence.invalid = map[string]bool{}
+			}
+			evidence.invalid[normalized] = true
+			continue
+		}
+		if id != "" {
+			evidence.direct = append(evidence.direct, agentSessionCandidate{id: id, path: path})
+		}
+	}
+	return evidence
 }
 
 func (s *muxServer) exactAgentSessionOwnerLocked(tool, id string, except *muxWindow) bool {
@@ -859,69 +670,43 @@ func (s *muxServer) exactAgentSessionOwnerLocked(tool, id string, except *muxWin
 		return false
 	}
 	for _, other := range s.windows {
-		if other != except && !other.closed && (other.agentSessionWatch == nil || !other.agentSessionWatch.exited) && other.agentSessionIdentityExact && other.agentToolLocked() == tool && other.agentSessionID == id {
+		if other != except && !other.closed && other.nativeAcpBridgeID == "" && (other.agentSessionWatch == nil || !other.agentSessionWatch.exited) && other.agentSessionIdentityExact && other.agentToolLocked() == tool && other.agentSessionID == id {
 			return true
 		}
 	}
 	return false
 }
 
-// Resolve Claude's directory encoding/relocation fallback before taking s.mu:
-// that fallback may read transcript ends. Never mutate the shared store cache.
 func agentSessionCandidatesForDirectory(tool, cwd string, candidates []agentSessionCandidate) []agentSessionCandidate {
-	cwd = normalizedMetadataPath(cwd)
-	if tool != "claude" {
+	sessions := agentRegistry[tool].sessions
+	if sessions == nil || sessions.filterForCwd == nil {
 		return candidates
 	}
-	matched := make([]agentSessionCandidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.registry {
-			matched = append(matched, candidate)
-		} else if claudeSessionMatchesWorkingDirectory(candidate.path, cwd) {
-			candidate.cwd = cwd
-			matched = append(matched, candidate)
-		}
-	}
-	return matched
+	return sessions.filterForCwd(normalizedMetadataPath(cwd), candidates)
 }
 
-func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentSessionWatch, candidates []agentSessionCandidate, argsID string, openPaths []string, now time.Time) {
-	if watch.done || watch.exited || w.closed || (w.agentSessionIdentityExact && watch.tool != "claude") {
+func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentSessionWatch, candidates []agentSessionCandidate, argsID string, openEvidence decodedOpenPathEvidence, now time.Time) {
+	sessions := agentRegistry[watch.tool].sessions
+	followChanges := sessions != nil && sessions.followSessionChanges
+	if watch.done || watch.exited || w.closed || (w.agentSessionIdentityExact && !followChanges) {
 		return
 	}
-	open := map[string]bool{}
-	for _, path := range openPaths {
-		open[normalizedMetadataPath(path)] = true
-	}
+	open := openEvidence.openNormalized
 	eligible, direct, registries := map[string]agentSessionCandidate{}, map[string]agentSessionCandidate{}, map[string]agentSessionCandidate{}
-	invalidMusePaths := map[string]bool{}
+	invalidOpenPaths := openEvidence.invalid
 	// An open path is exact even if it lives outside the default home or was
-	// unlinked after opening. Decode it with the same readers as store entries.
-	for _, path := range openPaths {
-		id := ""
-		switch watch.tool {
-		case "muse":
-			id = museSessionIDFromPath(path)
-			if id != "" {
-				if _, valid := readMuseSessionMetadata(path, id); !valid {
-					invalidMusePaths[normalizedMetadataPath(path)] = true
-					id = ""
-				}
-			}
-		case "codex":
-			id = codexSessionIDFromRolloutFile(path)
-		case "claude":
-			id = claudeSessionIDFromProjectFile(path)
-		}
-		if id != "" && !s.exactAgentSessionOwnerLocked(watch.tool, id, w) {
-			direct[id] = agentSessionCandidate{id: id, path: path}
+	// unlinked after opening. Evidence was pre-decoded off s.mu.
+	for _, candidate := range openEvidence.direct {
+		if candidate.id != "" && !s.exactAgentSessionOwnerLocked(watch.tool, candidate.id, w) {
+			direct[candidate.id] = candidate
 		}
 	}
 	var confirmed, locked agentSessionCandidate
 	lockAmbiguous := false
 	argument := agentSessionCandidate{id: argsID}
+	probeOpenFiles := sessions != nil && sessions.probeOpenFiles
 	for _, candidate := range candidates {
-		if watch.tool == "muse" && invalidMusePaths[normalizedMetadataPath(candidate.path)] {
+		if invalidOpenPaths[normalizedMetadataPath(candidate.path)] {
 			continue // A cached entry cannot override a failed live metadata check.
 		}
 		if candidate.id == "" || s.exactAgentSessionOwnerLocked(watch.tool, candidate.id, w) {
@@ -929,20 +714,20 @@ func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentS
 		}
 		sameCwd := watch.cwd != "" && normalizedMetadataPath(candidate.cwd) == watch.cwd
 		if candidate.registry {
-			owns := candidate.ownerPID == watch.pid || watch.claudePIDs[candidate.ownerPID]
+			owns := candidate.ownerPID == watch.pid || watch.toolPIDs[candidate.ownerPID]
 			// startedAt also rejects a stale registry whose PID has been reused.
 			if owns && (candidate.created.IsZero() || watch.started.IsZero() || sessionUpdatedDuringProcess(candidate.created, watch.started)) && (watch.registryPID == 0 || watch.registryPID == candidate.ownerPID) {
 				registries[candidate.id] = candidate
 			}
-		} else if watch.tool == "copilot" && (candidate.ownerPID == watch.pid || watch.processPIDs[candidate.ownerPID]) && candidate.ownerPID > 0 && (watch.started.IsZero() || sessionUpdatedDuringProcess(candidate.created, watch.started)) {
+		} else if candidate.ownerPID > 0 && (candidate.ownerPID == watch.pid || watch.processPIDs[candidate.ownerPID]) && (watch.started.IsZero() || sessionUpdatedDuringProcess(candidate.created, watch.started)) {
 			if locked.id == "" || candidate.created.After(locked.created) {
 				locked, lockAmbiguous = candidate, false
 			} else if candidate.created.Equal(locked.created) && candidate.id != locked.id {
 				lockAmbiguous = true
 			}
 		}
-		if (watch.tool == "muse" || watch.tool == "codex" || watch.tool == "claude") && candidate.path != "" && open[normalizedMetadataPath(candidate.path)] ||
-			watch.tool == "antigravity" && ((candidate.ownershipPath != "" && open[normalizedMetadataPath(candidate.ownershipPath)]) || (candidate.path != "" && open[normalizedMetadataPath(candidate.path)])) {
+		if probeOpenFiles && ((candidate.ownershipPath != "" && open[normalizedMetadataPath(candidate.ownershipPath)]) ||
+			(candidate.path != "" && open[normalizedMetadataPath(candidate.path)])) {
 			direct[candidate.id] = candidate
 		}
 		if candidate.id == argsID {
@@ -971,9 +756,9 @@ func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentS
 		direct[locked.id] = locked
 	}
 	// Resume arguments establish ownership before a lazy store file exists.
-	// A contradictory open Muse log must not fall back to argument-only binding.
-	// A wrapper-assigned ID still needs store confirmation.
-	if len(direct) == 0 && argsID != "" && len(invalidMusePaths) == 0 && !w.agentSessionAssigned && !w.agentSessionIdentityExact && !s.exactAgentSessionOwnerLocked(watch.tool, argsID, w) {
+	// A contradictory open session log must not fall back to argument-only
+	// binding. A wrapper-assigned ID still needs store confirmation.
+	if len(direct) == 0 && argsID != "" && len(invalidOpenPaths) == 0 && !w.agentSessionAssigned && !w.agentSessionIdentityExact && !s.exactAgentSessionOwnerLocked(watch.tool, argsID, w) {
 		direct[argsID] = argument
 	}
 	var chosen agentSessionCandidate
@@ -982,7 +767,7 @@ func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentS
 			chosen = candidate
 		}
 	} else if len(registries) > 1 {
-		// The launched Claude process takes precedence over nested Claude processes.
+		// The launched process takes precedence over nested agent processes.
 		for _, candidate := range registries {
 			if candidate.ownerPID == watch.pid {
 				chosen = candidate
@@ -997,7 +782,7 @@ func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentS
 			chosen = confirmed
 		} else if len(direct) == 0 && !w.agentSessionAssigned && len(eligible) == 1 && s.agentSessionBindings.pending == 0 {
 			for _, other := range s.windows {
-				if other != w && !other.closed && !other.agentSessionIdentityExact && (other.agentSessionWatch == nil || !other.agentSessionWatch.exited) && other.agentToolLocked() == watch.tool && normalizedMetadataPath(other.cwd) == watch.cwd {
+				if other != w && !other.closed && other.nativeAcpBridgeID == "" && !other.agentSessionIdentityExact && (other.agentSessionWatch == nil || !other.agentSessionWatch.exited) && other.agentToolLocked() == watch.tool && normalizedMetadataPath(other.cwd) == watch.cwd {
 					return
 				}
 			}
@@ -1018,12 +803,11 @@ func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentS
 	if chosen.registry {
 		watch.registryPID = chosen.ownerPID
 	}
-	// Claude registries remain authoritative after /clear and fork.
-	watch.done = watch.tool != "claude"
+	watch.done = !followChanges
 }
 
-// Cursor's old periodic workspace fallback remains available after the watch,
-// but must not defeat either an active ambiguous watch or an exact owner.
+// Periodic workspace fallback remains available after the watch, but must not
+// defeat either an active ambiguous watch or an exact owner.
 func (s *muxServer) allowAgentSessionFallbackLocked(w *muxWindow, tool, id string) bool {
 	if s.exactAgentSessionOwnerLocked(tool, id, w) {
 		return false
@@ -1035,10 +819,10 @@ func (s *muxServer) allowAgentSessionFallbackLocked(w *muxWindow, tool, id strin
 	if w.agentSessionAssigned || (watch != nil && (!watch.done || watch.exited)) {
 		return false
 	}
-	// The periodic Cursor path predates the multi-pane workspace guard used
-	// during restore. Do not let it mark a shared-workspace guess as exact.
+	// The periodic path predates the multi-pane workspace guard used during
+	// restore. Do not let it mark a shared-workspace guess as exact.
 	for _, other := range s.windows {
-		if other != w && !other.closed && other.agentToolLocked() == tool && normalizedMetadataPath(other.cwd) == normalizedMetadataPath(w.cwd) {
+		if other != w && !other.closed && other.nativeAcpBridgeID == "" && other.agentToolLocked() == tool && normalizedMetadataPath(other.cwd) == normalizedMetadataPath(w.cwd) {
 			return false
 		}
 	}
@@ -1106,6 +890,9 @@ func protectLiveAgentSessionInference(restore *serverRestore) func() {
 		processes := processTableForMetadata()
 		for i := range restore.Windows {
 			window, original := &restore.Windows[i], originals[i]
+			if original.NativeAcpBridgeID != "" {
+				continue
+			}
 			tool := agentToolCandidateForRestore(original)
 			if !fileBackedAgent(tool) || (original.AgentSessionIdentityExact && original.AgentSessionID != "") {
 				continue

@@ -126,8 +126,7 @@ AttentionReason? acpSessionWaitingReason(
   MonkeyMuxAcpBridgeMetadata? bridge,
   bool attachedHere = false,
 }) {
-  final authFailed =
-      session.error?.kind == AcpSessionErrorKind.authenticationRequired;
+  final authFailed = session.error?.kind.requiresAuthentication ?? false;
   switch (session.status) {
     case AcpConnectionStatus.closed ||
         AcpConnectionStatus.bridgeExpired ||

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
 import 'acp_timeline.dart' show AcpToolCallEntry;
+import 'acp_tool_meta.dart';
 import 'acp_updates.dart';
 
 /// Bridge-originated notification carrying live background commands and watches
@@ -1442,16 +1443,10 @@ final class AcpBackgroundWork {
   );
 }
 
-String? _toolNameOf(AcpJsonMap meta) {
-  final claude = AcpJson.objectField(meta, 'claudeCode');
-  return claude == null ? null : AcpJson.string(claude, 'toolName');
-}
+String? _toolNameOf(AcpJsonMap meta) => acpMetaToolName(meta);
 
 AcpJsonMap? _toolResponseOf(AcpJsonMap meta) {
-  final claude = AcpJson.objectField(meta, 'claudeCode');
-  final response = claude == null
-      ? null
-      : AcpJson.objectField(claude, 'toolResponse');
+  final response = acpMetaToolResponse(meta);
   return response == null ? null : _slimResponseMap(response);
 }
 

@@ -170,6 +170,78 @@
         "session": "café",
         "title": "Agent finished",
         "body": "café · café"
+      },
+      {
+        "kind": "finished",
+        "agent": "copilot",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "Copilot finished",
+        "body": "build-box · main"
+      },
+      {
+        "kind": "input",
+        "agent": "codex",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "Codex has a question",
+        "body": "build-box · main"
+      },
+      {
+        "kind": "finished",
+        "agent": "opencode",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "OpenCode finished",
+        "body": "build-box · main"
+      },
+      {
+        "kind": "permission",
+        "agent": "antigravity",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "Antigravity needs approval",
+        "body": "build-box · main"
+      },
+      {
+        "kind": "finished",
+        "agent": "hermes",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "Hermes finished",
+        "body": "build-box · main"
+      },
+      {
+        "kind": "input",
+        "agent": "openclaw",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "OpenClaw has a question",
+        "body": "build-box · main"
+      },
+      {
+        "kind": "permission",
+        "agent": "grok",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "Grok needs approval",
+        "body": "build-box · main"
+      },
+      {
+        "kind": "finished",
+        "agent": "muse",
+        "windowTitle": null,
+        "hostLabel": "build-box",
+        "session": "main",
+        "title": "Muse Code finished",
+        "body": "build-box · main"
       }
     ]
   }

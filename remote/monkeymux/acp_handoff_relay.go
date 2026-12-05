@@ -36,8 +36,13 @@ import (
 var handoffRelayedUpdates = map[string]bool{
 	"agent_message_chunk":      true,
 	"agent_thought_chunk":      true,
+	"agent_message":            true,
+	"agent_thought":            true,
 	"tool_call":                true,
 	"tool_call_update":         true,
+	"tool_call_content_chunk":  true,
+	"terminal_update":          true,
+	"terminal_output_chunk":    true,
 	"plan":                     true,
 	"plan_update":              true,
 	"plan_removed":             true,

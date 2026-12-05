@@ -37,7 +37,7 @@ import '../../domain/models/acp_content.dart'
 import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
-    show AcpAuthState, AcpSteeringOutcome, AcpStopReason;
+    show AcpAuthState, AcpSteeringOutcome;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -56,7 +56,6 @@ import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
-import '../../domain/services/pi_model_scope_metadata_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
@@ -71,6 +70,7 @@ import '../controllers/system_keyboard_visibility_controller.dart';
 import '../models/acp_attachment_picker_adapters.dart';
 import '../models/acp_fork_points.dart';
 import '../models/acp_ongoing_activity.dart';
+import '../models/acp_provider_chat_adapter.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/acp_subagent_presentation.dart';
 import '../models/acp_timeline.dart' as ui;
@@ -435,12 +435,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   AcpStatusDisplay? _pendingPreviewActivity;
   String? _lastPublishedPreview;
   AcpNativePreviewSnapshot? _lastPublishedNativePreview;
-  String? _piModelScopeIdentity;
-  List<String>? _piEnabledModelPatterns;
-  var _piModelScopeLoading = false;
-
-  /// The Copilot Fusion tier last set from this screen.
-  String? _copilotFusionTier;
+  String? _providerChatAdapterProviderId;
+  AcpProviderChatState? _providerChatState;
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
   List<ui.AcpTimelineEntry>? _lastEntries;
@@ -464,6 +460,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       bridgeId: widget.bridgeId,
       acpSessionId: widget.acpSessionId,
     );
+    _syncProviderChatAdapter();
     _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
     _inlineTerminals = ref.read(acpInlineTerminalsProvider)
       ..addListener(_onInlineTerminalsChanged);
@@ -635,6 +632,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ..remove(_key, _isOnScreen)
       ..add(next, _isOnScreen);
     _key = next;
+    _syncProviderChatAdapter();
     _stickyPromptVisible = false;
     _unreadDividerPosition = null;
     _composer.rebindSession(next, session: session);
@@ -729,8 +727,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   Widget _buildSetupFailure(AcpSetupFailure failure) {
     final signIn = failure.terminalAuthentication;
     final canOpenTerminal =
-        signIn == null &&
-        failure.error.kind == AcpSessionErrorKind.authenticationRequired;
+        signIn == null && failure.error.kind.requiresAuthentication;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(FluttyTheme.spacingLg),
@@ -769,7 +766,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             if (canOpenTerminal) ...[
               const SizedBox(height: FluttyTheme.spacingLg),
               OutlinedButton.icon(
-                onPressed: _openTerminalForAuth,
+                onPressed: () =>
+                    _openTerminalForAuth(errorKind: failure.error.kind),
                 icon: const Icon(Icons.terminal),
                 label: const Text('Open Terminal'),
               ),
@@ -908,6 +906,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       ..dispose();
     _draftPersistence.dispose();
     _inlineTerminalToolbar.dispose();
+    _providerChatState?.dispose();
     _composer.dispose();
     super.dispose();
   }
@@ -1158,7 +1157,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             _connecting = false;
             _connectError = error;
           });
-          if (_providerSignInRequested) await _openTerminalForAuth();
+          if (_providerSignInRequested) {
+            await _openTerminalForAuth(errorKind: error.kind);
+          }
         case AcpSessionLaunchBlocked() || null:
           setState(() => _connecting = false);
       }
@@ -1215,6 +1216,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         .read(hostCliLaunchPreferencesServiceProvider)
         .getPreferencesForHost(_key.hostId);
     if (!mounted) return null;
+    final existingPolicy = manager.state
+        .byKeyValue(_key.value)
+        ?.permissionPolicy;
     return runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
@@ -1234,6 +1238,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             onProviderCommand: () => _providerSignInRequested = true,
           ),
           autoApprovePermissions: launchPreferences.startInYoloMode,
+          permissionPolicy: existingPolicy,
           replace: replace,
           takeOver: takeOver,
         );
@@ -1261,43 +1266,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   static Future<SftpClient> _throwNoSession() =>
       throw StateError('No SSH session');
 
-  void _ensurePiModelScope(AcpSessionState session) {
-    if (_key.providerId != AcpBuiltinProviderIds.pi) {
-      return;
-    }
-    final connectionId = _currentConnectionId();
-    if (connectionId == null) {
-      return;
-    }
-    final identity = '$connectionId:${session.cwd}';
-    if (_piModelScopeLoading || _piModelScopeIdentity == identity) {
-      return;
-    }
-    _piModelScopeLoading = true;
-    unawaited(_loadPiModelScope(identity, session.cwd));
-  }
-
-  Future<void> _loadPiModelScope(String identity, String? cwd) async {
-    List<String>? patterns;
-    try {
-      final sftp = await _ensureSftpClient();
-      if (sftp != null) {
-        patterns = await const PiModelScopeMetadataService().load(
-          sftp,
-          cwd: cwd,
+  void _syncProviderChatAdapter() {
+    if (_providerChatAdapterProviderId == _key.providerId) return;
+    _providerChatState?.dispose();
+    _providerChatAdapterProviderId = _key.providerId;
+    _providerChatState = acpProviderChatAdapterFor(_key.providerId)
+        ?.createState(
+          onChanged: () {
+            if (mounted) setState(() {});
+          },
         );
-      }
-    } on Object {
-      patterns = null;
-    }
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _piModelScopeIdentity = identity;
-      _piEnabledModelPatterns = patterns;
-      _piModelScopeLoading = false;
-    });
   }
 
   void _publishScrollState() {
@@ -1472,28 +1450,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final selectors = buildAcpQuickSelectors(
       session,
       providerId: _key.providerId,
-      piEnabledModelPatterns: _piEnabledModelPatterns,
+      providerChatState: _providerChatState,
       setConfigOption: (configId, value) =>
           manager.setConfigOption(_key, configId: configId, value: value),
       setModel: (value) => manager.setModel(_key, value),
       setMode: (value) => manager.setMode(_key, value),
-      setAutoApprovePermissions: ({required enabled}) =>
-          manager.setAutoApprovePermissions(_key, enabled: enabled),
+      setPermissionPolicy: (policy) =>
+          manager.setPermissionPolicy(_key, policy),
       switchAgents: _handingOffTo == null && _resumingSessionTitle == null
           ? _switchAgents
           : const <AcpHandoffAgent>[],
       switchAgent: _handOffTo,
-      copilotFusionTier: _copilotFusionTier,
-      setCopilotFusionTier: (tier) async {
-        final result = await manager.prompt(_key, [
-          AcpTextContent(copilotFusionTierCommand(tier)),
-        ]);
-        if (result.stopReason != AcpStopReason.endTurn) {
-          throw StateError('Copilot did not set the Fusion tier');
-        }
-        if (mounted) {
-          setState(() => _copilotFusionTier = tier);
-        }
+      sendPrompt: (text) async {
+        final result = await manager.prompt(_key, [AcpTextContent(text)]);
+        return result.stopReason;
       },
     );
     if (selectors.isEmpty) {
@@ -2279,7 +2249,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       );
     }
 
-    _ensurePiModelScope(session);
+    _providerChatState?.syncSession(
+      session,
+      connectionId: _currentConnectionId(),
+      ensureSftpClient: _ensureSftpClient,
+    );
     _lastSession = session;
     final baseEntries = _lastBaseEntries = _timelineMapperCache.map(session);
     final inlineTerminals = _inlineTerminals.sessionsFor(_key);
@@ -3570,7 +3544,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     final needsSignIn =
         status == AcpConnectionStatus.authenticationRequired ||
         (!transitioning &&
-            session.error?.kind == AcpSessionErrorKind.authenticationRequired);
+            (session.error?.kind.requiresAuthentication ?? false));
     final (message, icon, tone) = switch (status) {
       AcpConnectionStatus.idle => (
         'agent is getting ready',
@@ -3644,8 +3618,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   Widget _buildConnectError(AcpSessionError error) {
-    final canOpenTerminal =
-        error.kind == AcpSessionErrorKind.authenticationRequired;
+    final canOpenTerminal = error.kind.requiresAuthentication;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(FluttyTheme.spacingLg),
@@ -3660,7 +3633,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             const SizedBox(height: FluttyTheme.spacingLg),
             if (canOpenTerminal)
               OutlinedButton.icon(
-                onPressed: _openTerminalForAuth,
+                onPressed: () => _openTerminalForAuth(errorKind: error.kind),
                 icon: const Icon(Icons.terminal),
                 label: const Text('Open Terminal'),
               ),
@@ -3712,9 +3685,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       await _ensureConnected();
       return;
     }
-    final methods = usableAcpAuthMethods(session.authMethods);
+    final methods = displayableAcpAuthMethods(session.authMethods);
     if (methods.isEmpty) {
-      await _openTerminalForAuth();
+      await _openTerminalForAuth(errorKind: session.error?.kind);
       return;
     }
     final manager = ref.read(acpSessionManagerProvider);
@@ -3737,7 +3710,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         );
     if (!mounted) return;
     if (providerCommand) {
-      await _openTerminalForAuth();
+      await _openTerminalForAuth(
+        errorKind: AcpSessionErrorKind.authenticationRequired,
+      );
       return;
     }
     switch (choice) {
@@ -3814,12 +3789,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     );
   }
 
-  Future<void> _openTerminalForAuth() async {
+  Future<void> _openTerminalForAuth({AcpSessionErrorKind? errorKind}) async {
     await copyAcpTerminalAuthCommand(
       context,
       ref,
       providerId: widget.providerId,
       hostId: widget.hostId,
+      errorKind: errorKind,
     );
     if (!mounted) return;
     if (widget.embedded) {
@@ -4325,6 +4301,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             providerId: kAcpAnyAgentProviderId,
             cwd: session.cwd,
             autoApprovePermissions: session.autoApprovePermissions,
+            permissionPolicy: session.permissionPolicy,
             replace: replace,
           )
         : manager.resumeProviderSession(
@@ -4336,6 +4313,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             ),
             cwd: session.cwd,
             autoApprovePermissions: session.autoApprovePermissions,
+            permissionPolicy: session.permissionPolicy,
             replace: replace,
           );
     AcpSessionLaunchResult? result;

@@ -1,0 +1,206 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared cross-boundary agent identity and protocol contract consumed by Dart (lib/domain/models/agent_catalog.dart), Go (remote/monkeymux/agent_registry.go), and cross-platform push notification tests.",
+  "anyAgentProviderId": "builtin:any-agent",
+  "steeringMinVersions": {
+    "@agentclientprotocol/codex-acp": "2.4.0",
+    "@agentclientprotocol/claude-agent-acp": "0.64.0"
+  },
+  "piUsageProviders": {
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "openai-codex": "OpenAI Codex",
+    "github-copilot": "GitHub Copilot",
+    "google-antigravity": "Google Antigravity",
+    "google-gemini-cli": "Google Gemini",
+    "openrouter": "OpenRouter",
+    "nous": "Nous"
+  },
+  "agents": [
+    {
+      "wireId": "claude",
+      "dartToolName": "claudeCode",
+      "usageId": "claude",
+      "handoffId": "claude",
+      "acpProviderId": "builtin:claude-agent-acp",
+      "label": "Claude Code",
+      "pushLabel": "Claude Code",
+      "commandNames": [
+        "claude",
+        "claude-code"
+      ],
+      "titleAliases": [
+        "claude",
+        "claude code"
+      ]
+    },
+    {
+      "wireId": "copilot",
+      "dartToolName": "copilotCli",
+      "usageId": "copilot",
+      "handoffId": "copilot",
+      "acpProviderId": "builtin:copilot-cli",
+      "label": "Copilot CLI",
+      "pushLabel": "Copilot",
+      "commandNames": [
+        "copilot",
+        "github-copilot"
+      ],
+      "titleAliases": [
+        "copilot",
+        "copilot cli",
+        "github copilot"
+      ]
+    },
+    {
+      "wireId": "codex",
+      "dartToolName": "codex",
+      "usageId": "codex",
+      "handoffId": "codex",
+      "acpProviderId": "builtin:codex-acp",
+      "label": "Codex",
+      "pushLabel": "Codex",
+      "commandNames": [
+        "codex",
+        "codex-cli"
+      ],
+      "titleAliases": [
+        "codex"
+      ]
+    },
+    {
+      "wireId": "opencode",
+      "dartToolName": "openCode",
+      "usageId": "opencode",
+      "handoffId": "opencode",
+      "acpProviderId": "builtin:opencode",
+      "label": "OpenCode",
+      "pushLabel": "OpenCode",
+      "commandNames": [
+        "opencode2",
+        "opencode",
+        "open-code"
+      ],
+      "titleAliases": [
+        "opencode",
+        "open code"
+      ]
+    },
+    {
+      "wireId": "antigravity",
+      "dartToolName": "antigravity",
+      "usageId": "antigravity",
+      "handoffId": "antigravity",
+      "acpProviderId": "builtin:antigravity-acp",
+      "label": "Antigravity",
+      "pushLabel": "Antigravity",
+      "commandNames": [
+        "agy",
+        "antigravity",
+        "antigravity-cli"
+      ],
+      "titleAliases": [
+        "agy",
+        "antigravity"
+      ]
+    },
+    {
+      "wireId": "cursor-agent",
+      "dartToolName": "cursorAgent",
+      "usageId": "cursor",
+      "handoffId": "cursor",
+      "acpProviderId": "builtin:cursor-agent-acp",
+      "label": "Cursor Agent",
+      "pushLabel": "Cursor Agent",
+      "commandNames": [
+        "cursor-agent"
+      ],
+      "titleAliases": [
+        "cursor agent",
+        "cursor-agent",
+        "cursor cli"
+      ]
+    },
+    {
+      "wireId": "pi",
+      "dartToolName": "pi",
+      "usageId": "pi",
+      "handoffId": "pi",
+      "acpProviderId": "builtin:pi-acp",
+      "label": "Pi",
+      "pushLabel": "Pi",
+      "commandNames": [
+        "pi"
+      ],
+      "titleAliases": [
+        "pi",
+        "π"
+      ]
+    },
+    {
+      "wireId": "hermes",
+      "dartToolName": "hermes",
+      "usageId": "hermes",
+      "handoffId": "hermes",
+      "acpProviderId": "builtin:hermes-acp",
+      "label": "Hermes",
+      "pushLabel": "Hermes",
+      "commandNames": [
+        "hermes",
+        "hermes-agent"
+      ],
+      "titleAliases": [
+        "hermes",
+        "hermes agent"
+      ]
+    },
+    {
+      "wireId": "openclaw",
+      "dartToolName": "openclaw",
+      "usageId": "openclaw",
+      "handoffId": "openclaw",
+      "acpProviderId": "builtin:openclaw-acp",
+      "label": "OpenClaw",
+      "pushLabel": "OpenClaw",
+      "commandNames": [
+        "openclaw"
+      ],
+      "titleAliases": [
+        "openclaw",
+        "openclaw tui"
+      ]
+    },
+    {
+      "wireId": "grok",
+      "dartToolName": "grokBuild",
+      "usageId": "grok",
+      "handoffId": "grok",
+      "acpProviderId": "builtin:grok-build",
+      "label": "Grok Build",
+      "pushLabel": "Grok",
+      "commandNames": [
+        "grok"
+      ],
+      "titleAliases": [
+        "grok",
+        "grok build"
+      ]
+    },
+    {
+      "wireId": "muse",
+      "dartToolName": "museCode",
+      "usageId": "muse",
+      "handoffId": "muse",
+      "acpProviderId": "builtin:muse-code",
+      "label": "Muse Code",
+      "pushLabel": "Muse Code",
+      "commandNames": [
+        "muse"
+      ],
+      "titleAliases": [
+        "muse",
+        "muse code"
+      ]
+    }
+  ]
+}
