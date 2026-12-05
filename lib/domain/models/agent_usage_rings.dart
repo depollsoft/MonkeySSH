@@ -1,7 +1,6 @@
 import 'acp_protocol.dart';
-import 'acp_provider.dart';
 import 'acp_session_state.dart';
-import 'agent_launch_preset.dart';
+import 'agent_catalog.dart';
 import 'agent_usage.dart';
 
 /// One independently reported allowance, expressed as a percentage remaining.
@@ -45,21 +44,15 @@ class AgentUsageRings {
   );
 }
 
-// Names emitted by the existing Pi multi-provider quota probe.
-const _piUsageProviders = {
-  'anthropic': 'Anthropic',
-  'openai': 'OpenAI',
-  'openai-codex': 'OpenAI Codex',
-  'github-copilot': 'GitHub Copilot',
-  'google-antigravity': 'Google Antigravity',
-  'google-gemini-cli': 'Google Gemini',
-  'openrouter': 'OpenRouter',
-  'nous': 'Nous',
-};
-
-/// Reads Pi's live provider-qualified model selection, never a saved default.
-String? piUsageModelProvider(AcpSessionState? session) {
-  if (session == null || session.key.providerId != AcpBuiltinProviderIds.pi) {
+/// Reads the live provider-qualified model selection (`provider/model`) for an
+/// agent whose usage rings are scoped by model provider.
+///
+/// Never falls back to a saved default; returns `null` for agents that do not
+/// support provider-scoped usage rings or when the active provider is unknown.
+String? usageModelProviderForSession(AcpSessionState? session) {
+  if (session == null) return null;
+  final descriptor = agentDescriptorForAcpProviderId(session.key.providerId);
+  if (descriptor == null || !descriptor.usage.supportsModelProvider) {
     return null;
   }
   final option = session.configOptions
@@ -71,90 +64,126 @@ String? piUsageModelProvider(AcpSessionState? session) {
   final separator = model.indexOf('/');
   if (separator <= 0 || separator == model.length - 1) return null;
   final provider = model.substring(0, separator);
-  return _piUsageProviders.containsKey(provider) ? provider : null;
+  return switch (descriptor.usage.ringStrategy) {
+    MultiProviderScopedRingStrategy(:final providerLabels) =>
+      providerLabels.containsKey(provider) ? provider : null,
+    _ => provider,
+  };
 }
 
-/// Agents with numerical quota readers, including Pi's known active provider.
+/// Reads Pi's live provider-qualified model selection, never a saved default.
+String? piUsageModelProvider(AcpSessionState? session) {
+  if (session == null ||
+      session.key.providerId !=
+          agentDescriptorFor(AgentLaunchTool.pi).identity.acpProviderId) {
+    return null;
+  }
+  return usageModelProviderForSession(session);
+}
+
+/// Agents with numerical quota readers, including multi-provider agents with a
+/// known active model provider.
 bool supportsAgentUsageRings(AgentLaunchTool tool, {String? modelProvider}) =>
-    switch (tool) {
-      AgentLaunchTool.claudeCode ||
-      AgentLaunchTool.codex ||
-      AgentLaunchTool.museCode ||
-      AgentLaunchTool.antigravity ||
-      AgentLaunchTool.grokBuild => true,
-      AgentLaunchTool.pi => _piUsageProviders.containsKey(modelProvider),
-      _ => false,
+    switch (agentDescriptorFor(tool).usage.ringStrategy) {
+      AccountWindowsRingStrategy() ||
+      NamedWindowRingStrategy() ||
+      AllGroupSegmentsRingStrategy() => true,
+      MultiProviderScopedRingStrategy(:final providerLabels) =>
+        providerLabels.containsKey(modelProvider),
+      NoUsageRingsStrategy() => false,
     };
 
-bool _usesAccountWindows(AgentLaunchTool tool, String? modelProvider) =>
-    tool == AgentLaunchTool.claudeCode ||
-    tool == AgentLaunchTool.codex ||
-    tool == AgentLaunchTool.museCode ||
-    (tool == AgentLaunchTool.pi &&
-        const {'anthropic', 'openai', 'openai-codex'}.contains(modelProvider));
+bool _usesAccountWindows(
+  AgentUsageRingStrategy strategy,
+  String? modelProvider,
+) => switch (strategy) {
+  AccountWindowsRingStrategy() => true,
+  MultiProviderScopedRingStrategy(:final accountWindowProviders) =>
+    accountWindowProviders.contains(modelProvider),
+  NamedWindowRingStrategy() ||
+  AllGroupSegmentsRingStrategy() ||
+  NoUsageRingsStrategy() => false,
+};
 
 String? _ringWindowLabel(
-  AgentLaunchTool tool,
+  AgentUsageRingStrategy strategy,
   AgentUsageWindow window,
   String? modelProvider,
-) {
-  if (tool != AgentLaunchTool.pi) return window.label;
-  final provider = _piUsageProviders[modelProvider];
-  if (provider == null || !window.label.startsWith('$provider · ')) return null;
-  return window.label.substring(provider.length + 3);
-}
+) => switch (strategy) {
+  MultiProviderScopedRingStrategy(:final providerLabels) => () {
+    final provider = providerLabels[modelProvider];
+    if (provider == null || !window.label.startsWith('$provider · ')) {
+      return null;
+    }
+    return window.label.substring(provider.length + 3);
+  }(),
+  _ => window.label,
+};
+
+bool _hasBlockingNotice(
+  AgentUsageRingStrategy strategy,
+  List<AgentUsageNotice> notices,
+  String? modelProvider,
+) => switch (strategy) {
+  MultiProviderScopedRingStrategy(:final providerLabels) => () {
+    final providerLabel = providerLabels[modelProvider];
+    return notices.any(
+      (notice) =>
+          notice.provider == providerLabel ||
+          notice.provider.startsWith('$providerLabel · '),
+    );
+  }(),
+  _ => notices.isNotEmpty,
+};
 
 /// Categories used by the ring and its reset scheduler.
-/// Grok paid spending/prepaid balances remain separate from included credits.
+/// Paid spending/prepaid balances remain separate from included allowances.
 bool isAgentUsageRingWindow(
   AgentLaunchTool tool,
   AgentUsageWindow window, {
   String? modelProvider,
 }) {
-  final label = _ringWindowLabel(tool, window, modelProvider);
+  final strategy = agentDescriptorFor(tool).usage.ringStrategy;
+  final label = _ringWindowLabel(strategy, window, modelProvider);
   if (label == null) return false;
-  if (_usesAccountWindows(tool, modelProvider)) {
+  if (_usesAccountWindows(strategy, modelProvider)) {
     return label == '5 hours' || label == 'Weekly';
   }
-  return switch (tool) {
-    AgentLaunchTool.grokBuild => label == 'Included credits',
-    AgentLaunchTool.antigravity || AgentLaunchTool.pi => true,
-    _ => false,
+  return switch (strategy) {
+    NamedWindowRingStrategy(:final windowLabel) => label == windowLabel,
+    AllGroupSegmentsRingStrategy() || MultiProviderScopedRingStrategy() => true,
+    AccountWindowsRingStrategy() || NoUsageRingsStrategy() => false,
   };
 }
 
 /// Hard display-age limit, independent of how long an SSH request is queued.
 Duration agentUsageSnapshotMaxAge(AgentLaunchTool tool) {
   final refreshGrace =
-      agentUsageRefreshInterval(tool) + const Duration(minutes: 1);
+      agentDescriptorFor(tool).usage.refreshInterval +
+      const Duration(minutes: 1);
   return refreshGrace > const Duration(minutes: 5)
       ? refreshGrace
       : const Duration(minutes: 5);
 }
 
 /// Projects the same reported numerical allowances used by Agent Management.
-/// Claude/Codex scoped model limits are not substitutes for account-wide limits.
-/// Antigravity shows its reported groups rather than guessing an active model.
+/// Account-window agents do not substitute scoped model limits for account-wide
+/// limits. Group-segment agents show their reported groups rather than guessing
+/// an active model.
 AgentUsageRings? resolveAgentUsageRings(
   AgentLaunchTool tool,
   AgentUsage? usage, {
   required DateTime now,
   String? modelProvider,
 }) {
+  final strategy = agentDescriptorFor(tool).usage.ringStrategy;
   final staleAfter = agentUsageSnapshotMaxAge(tool);
   if (!supportsAgentUsageRings(tool, modelProvider: modelProvider) ||
       usage == null ||
       usage.status != AgentUsageStatus.available ||
       usage.checkedAt == null ||
       now.difference(usage.checkedAt!) >= staleAfter ||
-      usage.notices.any(
-        (notice) =>
-            tool != AgentLaunchTool.pi ||
-            notice.provider == _piUsageProviders[modelProvider] ||
-            notice.provider.startsWith(
-              '${_piUsageProviders[modelProvider]} · ',
-            ),
-      )) {
+      _hasBlockingNotice(strategy, usage.notices, modelProvider)) {
     return null;
   }
 
@@ -179,14 +208,15 @@ AgentUsageRings? resolveAgentUsageRings(
   double? named(String label) {
     final matches = eligible
         .where(
-          (window) => _ringWindowLabel(tool, window, modelProvider) == label,
+          (window) =>
+              _ringWindowLabel(strategy, window, modelProvider) == label,
         )
         .toList();
     return matches.length == 1 ? remaining(matches.single) : null;
   }
 
   final AgentUsageRings rings;
-  if (_usesAccountWindows(tool, modelProvider)) {
+  if (_usesAccountWindows(strategy, modelProvider)) {
     rings = AgentUsageRings(
       shortTerm: named('5 hours'),
       weekly: named('Weekly'),

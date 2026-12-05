@@ -11,6 +11,7 @@ import 'acp_session_state_cases.dart';
 import 'acp_timeline_cases.dart';
 import 'acp_timeline_times_cases.dart';
 import 'acp_tool_subject_cases.dart';
+import 'agent_catalog_cases.dart';
 import 'agent_launch_preset_cases.dart';
 import 'agent_usage_rings_cases.dart';
 import 'agent_worktree_cases.dart';
@@ -38,6 +39,7 @@ void main() {
   registerDomainModelsAcpTimelineTests();
   registerDomainModelsAcpTimelineTimesTests();
   registerDomainModelsAcpToolSubjectTests();
+  registerDomainModelsAgentCatalogTests();
   registerDomainModelsAgentLaunchPresetTests();
   registerDomainModelsAgentUsageRingsTests();
   registerDomainModelsAgentWorktreeTests();

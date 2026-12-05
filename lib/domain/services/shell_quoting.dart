@@ -1,6 +1,8 @@
 /// Shared POSIX shell quoting, path escaping, and remote PATH/profile helpers.
 library;
 
+import '../models/agent_catalog.dart';
+
 /// Quotes [value] as a single POSIX shell word using single quotes and `'\''`
 /// for embedded apostrophes.
 String shellEscapePosix(String value) => "'${value.replaceAll("'", r"'\''")}'";
@@ -36,10 +38,27 @@ String shellEscapePosixPath(
   return shellEscapePosix(path);
 }
 
-/// Fast PATH export that prepends common user and Homebrew tool directories
-/// without sourcing interactive shell startup files.
-const String remoteFastPathPrefix =
-    r'export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/homebrew/bin:$HOME/homebrew/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"; ';
+const _commonRemotePosixPathEntries = <String>[
+  r'$HOME/.local/bin',
+  r'$HOME/bin',
+  r'$HOME/.bun/bin',
+  r'$HOME/.cargo/bin',
+  r'$HOME/homebrew/bin',
+  r'$HOME/homebrew/sbin',
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  '/usr/bin',
+  '/bin',
+  '/usr/sbin',
+  '/sbin',
+];
+
+/// Fast PATH export that prepends agent-specific, user, and Homebrew tool
+/// directories without sourcing interactive shell startup files.
+final String remoteFastPathPrefix =
+    'export PATH="'
+    '${[...agentPosixPathEntries, ..._commonRemotePosixPathEntries].join(':')}'
+    r'${PATH:+:$PATH}"; ';
 
 /// POSIX command prefix that sources login and interactive shell startup files
 /// quietly and ensures [remoteFastPathPrefix] directories are on `PATH`.
@@ -47,7 +66,7 @@ const String remoteFastPathPrefix =
 /// Every dot-source is guarded by `[ -r ... ]` (and shell-specific files by
 /// `BASH_VERSION` / `ZSH_VERSION`) so POSIX `/bin/sh` / `dash` does not abort
 /// on missing dotfiles or incompatible zsh/bash syntax.
-const String remoteProfileSourcingPrefix =
+final String remoteProfileSourcingPrefix =
     '$remoteFastPathPrefix'
     '{ [ -r ~/.profile ] && . ~/.profile; '
     r'[ -n "${BASH_VERSION:-}" ] && [ -r ~/.bash_profile ] && . ~/.bash_profile; '
