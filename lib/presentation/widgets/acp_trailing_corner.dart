@@ -601,7 +601,7 @@ class RenderAcpTrailingCornerOverflow extends RenderProxyBox {
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     if (super.hitTest(result, position: position)) return true;
-    if (!(Offset(0, -reach) & Size(size.width, size.height + 2 * reach))
+    if (!(const Offset(0, -reach) & Size(size.width, size.height + 2 * reach))
         .contains(position)) {
       return false;
     }
