@@ -1472,6 +1472,8 @@ void registerDomainServicesShellCompletionServiceTests() {
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'main';
       final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
+          .thenAnswer((_) async => true);
       final capturedCommands = <String>[];
       final capturedTimeouts = <Duration?>[];
       var calls = 0;
@@ -1524,6 +1526,148 @@ void registerDomainServicesShellCompletionServiceTests() {
       expect(capturedCommands[1].length, lessThan(8191));
       expect(capturedTimeouts, [service.historyTimeout, service.timeout]);
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+    });
+
+    test('falls back to SSH exec for quoted Windows completions on older MonkeyMux helpers', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final executed = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            executed.add(invocation.positionalArguments.first as String);
+            final exec = MockSessionWithChannel();
+            when(() => exec.stdout).thenAnswer(
+              (_) => Stream<Uint8List>.fromIterable([
+                Uint8List.fromList(utf8.encode('command\tgit\n')),
+              ]),
+            );
+            when(() => exec.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => exec.done).thenAnswer((_) => Future<void>.value());
+            return exec;
+          });
+      final session =
+          _buildShellCompletionSession(client, connectionId: 772, hostId: 78)
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
+          .thenAnswer((_) async => false);
+      when(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+        ),
+      ).thenAnswer(
+        (_) async => const TerminalClientCommandResult(
+          output: '__FLUTTY_HISTORY_START__\n__FLUTTY_HISTORY_DONE__\n',
+          exitCode: 0,
+        ),
+      );
+
+      final service = ShellCompletionService(monkeyMux: monkeyMux);
+      final suggestions = await service.complete(
+        session,
+        const ShellCompletionInvocation(
+          commandLine: 'gi',
+          cursorOffset: 2,
+          token: 'gi',
+          tokenStart: 0,
+          mode: ShellCompletionMode.command,
+          workingDirectory: r'C:\Users\dev',
+          words: ['gi'],
+          windows: true,
+        ),
+      );
+
+      expect(suggestions.map((s) => s.label), contains('git'));
+      // Short -EncodedCommand history still uses MonkeyMux, while the compact
+      // double-quoted completion script runs over SSH exec.
+      verify(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(that: isNot(contains('"'))),
+          timeout: service.historyTimeout,
+        ),
+      ).called(1);
+      expect(executed, hasLength(1));
+      expect(executed.single, contains('"'));
+    });
+
+    test('bounds MonkeyMux capability lookup so a stalled channel falls back to SSH exec', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final executed = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            executed.add(invocation.positionalArguments.first as String);
+            final exec = MockSessionWithChannel();
+            when(() => exec.stdout).thenAnswer(
+              (_) => Stream<Uint8List>.fromIterable([
+                Uint8List.fromList(utf8.encode('command\tgit\n')),
+              ]),
+            );
+            when(() => exec.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => exec.done).thenAnswer((_) => Future<void>.value());
+            return exec;
+          });
+      final session =
+          _buildShellCompletionSession(client, connectionId: 773, hostId: 79)
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
+          .thenAnswer((_) => Completer<bool>().future);
+      when(
+        () => monkeyMux.runClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+        ),
+      ).thenAnswer(
+        (_) async => const TerminalClientCommandResult(
+          output: '__FLUTTY_HISTORY_START__\n__FLUTTY_HISTORY_DONE__\n',
+          exitCode: 0,
+        ),
+      );
+
+      final service = ShellCompletionService(
+        monkeyMux: monkeyMux,
+        timeout: const Duration(milliseconds: 50),
+        historyTimeout: const Duration(milliseconds: 50),
+      );
+      final suggestions = await service
+          .complete(
+            session,
+            const ShellCompletionInvocation(
+              commandLine: 'gi',
+              cursorOffset: 2,
+              token: 'gi',
+              tokenStart: 0,
+              mode: ShellCompletionMode.command,
+              workingDirectory: r'C:\Users\dev',
+              words: ['gi'],
+              windows: true,
+            ),
+          )
+          .timeout(const Duration(seconds: 2));
+
+      expect(suggestions.map((s) => s.label), contains('git'));
+      expect(executed, hasLength(1));
+      expect(executed.single, contains('"'));
     });
   });
 }

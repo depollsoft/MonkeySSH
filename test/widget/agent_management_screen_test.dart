@@ -1880,4 +1880,43 @@ void main() {
       );
     }
   });
+
+  testWidgets('failed row recheck keeps agent order instead of dropping rows', (
+    tester,
+  ) async {
+    final cliDefs = agentCliRuntimeDefinitions.take(3).toList();
+    runtimes = [
+      for (final def in cliDefs)
+        AgentRuntimeInfo(
+          definition: def,
+          status: AgentRuntimeStatus.failed,
+          message: 'The host did not run the check. Try again.',
+        ),
+    ];
+    when(() => service.inspect(session, cliDefs.first)).thenAnswer(
+      (_) async => AgentRuntimeInfo(
+        definition: cliDefs.first,
+        status: AgentRuntimeStatus.failed,
+        message: 'The host did not run the check. Try again.',
+      ),
+    );
+    await pumpScreen(tester);
+
+    double rowTop(String id) =>
+        tester.getTopLeft(find.byKey(ValueKey('agent-runtime-$id'))).dy;
+
+    expect(rowTop(cliDefs[0].id), lessThan(rowTop(cliDefs[1].id)));
+    expect(rowTop(cliDefs[1].id), lessThan(rowTop(cliDefs[2].id)));
+
+    await tester.tap(find.byKey(ValueKey('agent-recheck-${cliDefs.first.id}')));
+    await pumpFrames(tester);
+
+    expect(find.text('${cliDefs.first.label} failed'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('agent-absent-toggle-cli')), findsNothing);
+    expect(rowTop(cliDefs[0].id), lessThan(rowTop(cliDefs[1].id)));
+    expect(rowTop(cliDefs[1].id), lessThan(rowTop(cliDefs[2].id)));
+  });
 }

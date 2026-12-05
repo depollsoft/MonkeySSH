@@ -165,6 +165,7 @@ class AcpChatScrollState {
     required this.autoScroll,
     this.targetAtTop = false,
     this.anchor,
+    this.expandedActivities = const <String>{},
   });
 
   /// Logical scroll offset from the viewport's center anchor.
@@ -181,6 +182,10 @@ class AcpChatScrollState {
   /// Transcript child at scroll offset `0.0`, so restoring [offset] aligns
   /// with the same origin across remounts.
   final AcpThreadScrollAnchor? anchor;
+
+  /// Activity and large-prompt disclosure keys expanded when this state was
+  /// recorded, so restoring [offset] lays out the same rows.
+  final Set<String> expandedActivities;
 }
 
 /// Receives retained scroll state together with its originating session.
@@ -384,6 +389,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   late bool _showJumpToLatest;
   late bool _targetAtTop = widget.initialScrollState?.targetAtTop ?? false;
   late AcpThreadScrollAnchor? _scrollAnchor = widget.initialScrollState?.anchor;
+  late Set<String> _expandedActivities = Set<String>.unmodifiable(
+    widget.initialScrollState?.expandedActivities ?? const <String>{},
+  );
   var _initialScrollSettled = false;
   var _initialScrollScheduled = false;
   Timer? _initialScrollSettleTimer;
@@ -1290,6 +1298,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         autoScroll: _autoScroll,
         targetAtTop: _targetAtTop,
         anchor: _scrollAnchor,
+        expandedActivities: _expandedActivities,
       ),
     );
   }
@@ -1923,6 +1932,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   void _handleScrollAnchorChanged(AcpThreadScrollAnchor? anchor) {
     _scrollAnchor = anchor;
+    _publishScrollState();
+  }
+
+  void _handleExpandedActivitiesChanged(Set<String> expanded) {
+    _expandedActivities = expanded;
     _publishScrollState();
   }
 
@@ -2918,6 +2932,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               onTargetAtTopChanged: _handleTargetAtTopChanged,
               initialScrollAnchor: _scrollAnchor,
               onScrollAnchorChanged: _handleScrollAnchorChanged,
+              initialExpandedActivities: _expandedActivities,
+              onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
               onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
               unreadDivider: unread?.dividerEntryIndex == null
                   ? null

@@ -4499,6 +4499,115 @@ void main() {
     expect(findTooltip('Jump to latest'), findsOneWidget);
   });
 
+  testWidgets(
+    'embedded native chat preserves expanded paste and reading line across remount',
+    (tester) async {
+      final largePaste = List.generate(
+        120,
+        (index) =>
+            '2026-12-05T18:55:${(index % 60).toString().padLeft(2, '0')}Z '
+            'DEBUG acp.paste marker_line_$index details=ok',
+      ).join('\n');
+      final entries = <AcpTimelineEntry>[
+        AcpMessageEntry(
+          order: 0,
+          role: AcpMessageRole.user,
+          messageId: 'paste-msg',
+          content: [
+            const AcpTextContent('Inspect this log'),
+            AcpTextContent(largePaste),
+          ],
+        ),
+        for (var index = 1; index <= 6; index++)
+          AcpMessageEntry(
+            order: index,
+            role: AcpMessageRole.agent,
+            messageId: 'reply-$index',
+            content: [AcpTextContent('Follow-up reply $index ' * 6)],
+          ),
+      ];
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(timeline: AcpTimeline(entries: entries))],
+      );
+      AcpChatScrollState? retained;
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          onScrollChanged: (_, state) => retained = state,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Scroll to the collapsed paste and expand it.
+      final toggleFinder = find.byWidgetPredicate(
+        (widget) =>
+            widget.key is ValueKey<String> &&
+            (widget.key! as ValueKey<String>).value.startsWith(
+              'acp-user-text-toggle-',
+            ),
+      );
+      await tester.scrollUntilVisible(
+        toggleFinder,
+        -250,
+        scrollable: find
+            .descendant(
+              of: find.byType(AcpMessageThread),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pump();
+      await tester.tap(toggleFinder.first);
+      await tester.pumpAndSettle();
+
+      // Scroll inside the expanded paste until a mid-paste line is visible.
+      final targetLine = find.textContaining('marker_line_60');
+      await tester.scrollUntilVisible(
+        targetLine,
+        250,
+        scrollable: find
+            .descendant(
+              of: find.byType(AcpMessageThread),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      expect(targetLine, findsOneWidget);
+      expect(retained?.expandedActivities, isNotEmpty);
+      final expectedOffset = retained!.offset;
+
+      // Unmount (switch to another chat) and remount with retained scroll state.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          initialScrollState: retained,
+          onScrollChanged: (_, state) => retained = state,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final restoredPosition = tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byType(AcpMessageThread),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position;
+      expect(restoredPosition.pixels, closeTo(expectedOffset, 1));
+      expect(targetLine, findsOneWidget);
+    },
+  );
+
   testWidgets('a native window remounted on a top target keeps it through '
       'the keyboard', (tester) async {
     final manager = FakeAcpSessionManager(

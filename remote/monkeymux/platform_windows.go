@@ -684,21 +684,34 @@ func detachedDaemonSysProcAttrs() []*syscall.SysProcAttr {
 	}
 }
 
+func windowsCmdRunCommandLine(shell string, command string) string {
+	// Pass the command verbatim via SysProcAttr.CmdLine rather than
+	// exec.Command(shell, "/c", command): Go's syscall.EscapeArg escapes
+	// internal double quotes as `\"`, which cmd.exe forwards literally to child
+	// processes (breaking `powershell ... -Command "& (...)"`). With
+	// `/s /c "<command>"`, cmd.exe strips only the outermost quotes and runs
+	// <command> as written.
+	trimmed := strings.TrimRight(command, "\r\n")
+	return syscall.EscapeArg(shell) + ` /s /c "` + trimmed + `"`
+}
+
 // newRunCommand builds the bounded metadata command using the platform shell.
 func newRunCommand(command string) *exec.Cmd {
 	shell := commandShellPath()
 	var cmd *exec.Cmd
+	attrs := &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
+	}
 	if isCmdShell(shell) {
 		// ComSpec is the platform shell selected by the signed-in user environment.
-		cmd = exec.Command(shell, "/c", command) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+		cmd = exec.Command(shell) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+		attrs.CmdLine = windowsCmdRunCommandLine(shell, command)
 	} else {
 		// Non-cmd ComSpec values are invoked as the configured PowerShell host.
 		cmd = exec.Command(shell, "-NoLogo", "-NonInteractive", "-Command", command) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
-	}
+	cmd.SysProcAttr = attrs
 	return cmd
 }
 

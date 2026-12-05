@@ -12,6 +12,110 @@ const int kAcpMarkdownVirtualChunkChars = 8 * 1024;
 /// Smaller bound for literal user text, whose long wrapped lines are costly.
 const int kAcpTextVirtualChunkChars = 2 * 1024;
 
+/// Minimum character count that collapses a large pasted or user text block.
+const int kAcpLargePasteThresholdChars = 2000;
+
+/// Minimum line count that collapses a large pasted or user text block.
+const int kAcpLargePasteThresholdLines = 20;
+
+/// Counts logical lines in [text], ignoring a single trailing newline.
+int acpUserTextLineCount(String text) {
+  if (text.isEmpty) return 0;
+  final end = text.codeUnitAt(text.length - 1) == 0x0A
+      ? text.length - 1
+      : text.length;
+  var lines = 1;
+  for (var i = 0; i < end; i++) {
+    if (text.codeUnitAt(i) == 0x0A) lines++;
+  }
+  return lines;
+}
+
+/// Whether [text] is large enough to collapse into a compact preview block in
+/// the composer or transcript.
+bool shouldCollapseAcpUserText(String text) =>
+    text.length >= kAcpLargePasteThresholdChars ||
+    acpUserTextLineCount(text) >= kAcpLargePasteThresholdLines;
+
+/// Returns the exact UTF-8 byte length of [text] without allocating a buffer.
+int acpTextUtf8ByteLength(String text) {
+  var bytes = 0;
+  final length = text.length;
+  for (var i = 0; i < length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xD800 &&
+        unit <= 0xDBFF &&
+        i + 1 < length &&
+        text.codeUnitAt(i + 1) >= 0xDC00 &&
+        text.codeUnitAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/// Extracts a bounded leading preview of [text] without scanning past the
+/// first [maxLines] lines or [maxChars] UTF-16 code units.
+String acpUserTextPreview(String text, {int maxLines = 4, int maxChars = 480}) {
+  if (text.isEmpty || maxLines <= 0 || maxChars <= 0) return '';
+  final scanLimit = text.length < maxChars * 4 ? text.length : maxChars * 4;
+  var start = 0;
+  var lineStart = 0;
+  while (lineStart < scanLimit) {
+    var lineEnd = scanLimit;
+    var hasNewline = false;
+    var hasNonWhitespace = false;
+    for (var i = lineStart; i < scanLimit; i++) {
+      final unit = text.codeUnitAt(i);
+      if (unit == 0x0A) {
+        lineEnd = i;
+        hasNewline = true;
+        break;
+      }
+      if (unit != 0x20 && unit != 0x09 && unit != 0x0D) {
+        hasNonWhitespace = true;
+        break;
+      }
+    }
+    if (hasNonWhitespace) {
+      start = lineStart;
+      break;
+    }
+    if (!hasNewline) {
+      start = 0;
+      break;
+    }
+    lineStart = lineEnd + 1;
+  }
+  final endLimit = start + maxChars < text.length
+      ? start + maxChars
+      : text.length;
+  var end = endLimit;
+  var lines = 0;
+  for (var i = start; i < endLimit; i++) {
+    if (text.codeUnitAt(i) == 0x0A) {
+      lines++;
+      if (lines >= maxLines) {
+        end = i;
+        break;
+      }
+    }
+  }
+  if (end > start &&
+      end < text.length &&
+      _isHighSurrogate(text.codeUnitAt(end - 1))) {
+    end--;
+  }
+  return text.substring(start, end).trimRight();
+}
+
 final _fenceOpenPattern = RegExp('^(`{3,}|~{3,})');
 
 /// Cached segmentation result that supports O(tail) incremental updates when

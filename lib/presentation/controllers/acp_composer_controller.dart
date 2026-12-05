@@ -20,24 +20,18 @@ import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_slash_command.dart';
+import '../widgets/acp_markdown_virtualization.dart'
+    show acpUserTextLineCount, shouldCollapseAcpUserText;
 import 'acp_turn_recovery.dart';
 
 export '../../domain/models/acp_composer_draft.dart'
     show AcpRestoredDraftNotice;
-
-/// Minimum insertion size promoted to a compact pasted-text chip.
-const int kAcpLargePasteThresholdChars = 2000;
-
-/// Minimum line count promoted to a compact pasted-text chip.
-const int kAcpLargePasteThresholdLines = 20;
-
-int _acpComposerPasteLineCount(String text) =>
-    text.codeUnits.where((unit) => unit == 10).length + 1;
+export '../widgets/acp_markdown_virtualization.dart'
+    show kAcpLargePasteThresholdChars, kAcpLargePasteThresholdLines;
 
 /// Whether [text] is large enough to collapse out of the editable field.
 bool shouldCollapseAcpComposerPaste(String text) =>
-    text.length >= kAcpLargePasteThresholdChars ||
-    _acpComposerPasteLineCount(text) >= kAcpLargePasteThresholdLines;
+    shouldCollapseAcpUserText(text);
 
 /// Coarse activity of the composer's primary action.
 enum AcpComposerActivity {
@@ -769,7 +763,7 @@ class AcpComposerController extends ChangeNotifier {
       );
       return false;
     }
-    final lineCount = _acpComposerPasteLineCount(text);
+    final lineCount = acpUserTextLineCount(text);
     return addAttachment(
       AcpAttachmentCandidate.memory(
         name: lineCount == 1 ? 'Pasted text' : 'Pasted text · $lineCount lines',
