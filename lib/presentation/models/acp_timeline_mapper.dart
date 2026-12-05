@@ -22,6 +22,10 @@ import '../../domain/models/acp_session_state.dart' as d;
 import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_updates.dart' as d;
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/services/remote_file_service.dart'
+    show normalizeSftpAbsolutePath;
+import '../screens/sftp_browser_logic.dart'
+    show isPreviewableImageFileName, isSvgFileName;
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
@@ -765,8 +769,16 @@ AcpImageContent? _mapImage(d.AcpImageContent block) {
   final cached = _sharedMappedImages[block];
   if (cached != null) return cached;
   final uri = block.uri;
-  final data = block.data;
-  final mimeType = block.mimeType.isEmpty ? null : block.mimeType;
+  var data = block.data;
+  var mimeType = block.mimeType.isEmpty ? null : block.mimeType;
+  if (data.startsWith('data:')) {
+    final separator = data.indexOf(',');
+    final header = separator < 0 ? '' : data.substring(5, separator);
+    if (header.toLowerCase().endsWith(';base64')) {
+      mimeType ??= header.substring(0, header.length - ';base64'.length);
+      data = data.substring(separator + 1);
+    }
+  }
   AcpImageContent? image;
   // Preflight the decoded size from the base64 length before ever decoding, so
   // an oversized payload can never force an unbounded allocation into memory.
@@ -1185,10 +1197,54 @@ AcpToolCallEntry _mapToolCall(
       sessionLinks: sessionLinks.values.toList(growable: false),
       locations: mappedLocations,
       diffs: diffs,
-      images: images,
+      images: _readImagePreviews(entry, presentation, images),
       audio: audio,
     ),
   );
+}
+
+/// A completed read can outlive its embedded image bytes in bounded history.
+/// Only pair a single result with an unambiguous raster file on this host.
+List<AcpImageContent> _readImagePreviews(
+  d.AcpToolCallEntry entry,
+  AcpToolPresentation? presentation,
+  List<AcpImageContent> images,
+) {
+  if (presentation is! AcpReadToolPresentation ||
+      entry.status != d.AcpToolStatus.completed ||
+      images.length > 1) {
+    return images;
+  }
+  // Prefer the link the user can open: the input may be relative even when
+  // the agent reports an absolute location for the same file.
+  final path = entry.locations.firstOrNull?.path ?? presentation.filePath;
+  if (path == null ||
+      !isPreviewableImageFileName(path) ||
+      isSvgFileName(path) ||
+      path.startsWith('//') ||
+      path.startsWith(r'\\') ||
+      entry.locations.any((location) => location.path != path) ||
+      entry.content.whereType<d.AcpToolContentBlock>().any(
+        (block) =>
+            block.content is d.AcpImageContent && !_isForUser(block.content),
+      )) {
+    return images;
+  }
+  // POSIX paths from tools are literal: do not decode '%' or strip '#'.
+  final uri = path.startsWith('/') ? path : normalizeSftpAbsolutePath(path);
+  if (uri == null) return images;
+  final image = images.firstOrNull;
+  final source = image?.uri;
+  if (source != null &&
+      (source.startsWith('/') || source.startsWith('file:'))) {
+    return images;
+  }
+  final embedded =
+      image?.dataUri ??
+      (source != null && source.startsWith('data:') ? source : null);
+  return [
+    AcpImageContent(uri: uri, dataUri: embedded, mimeType: image?.mimeType),
+  ];
 }
 
 /// [formatAcpToolPayload] memoised per decoded JSON payload object, which the
@@ -1221,21 +1277,11 @@ AcpToolCallEntry _mapToolCall(
       final map = value;
       if (map['type']?.toString().toLowerCase() == 'image') {
         if (images.length >= maxImages) return;
-        var data = map['data'] is String ? map['data']! as String : '';
-        var mimeType = map['mimeType'] is String
+        final data = map['data'] is String ? map['data']! as String : '';
+        final mimeType = map['mimeType'] is String
             ? map['mimeType']! as String
             : (map['mime_type'] is String ? map['mime_type']! as String : '');
         final uri = map['uri'] is String ? map['uri']! as String : null;
-        if (data.startsWith('data:')) {
-          final separator = data.indexOf(',');
-          final header = separator < 0 ? '' : data.substring(5, separator);
-          if (separator >= 0 && header.toLowerCase().endsWith(';base64')) {
-            if (mimeType.isEmpty) {
-              mimeType = header.substring(0, header.length - ';base64'.length);
-            }
-            data = data.substring(separator + 1);
-          }
-        }
         final image = _mapImage(
           d.AcpImageContent(data: data, mimeType: mimeType, uri: uri),
         );

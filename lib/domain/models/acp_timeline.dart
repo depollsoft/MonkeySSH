@@ -2745,6 +2745,13 @@ Object? _boundStructuredToolPayload(
       final value = entry.value;
       final Object? boundedValue;
       if (value is String) {
+        // A partial base64 image isn't a smaller image. Keep its metadata so
+        // a file read can still show the original without retaining junk.
+        if (key == 'data' &&
+            payload['type'] == 'image' &&
+            _approximateJsonBytes(value) > valueBudget) {
+          continue;
+        }
         final isOutputField = const {
           'stdout',
           'stderr',

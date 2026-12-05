@@ -1613,13 +1613,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       return null;
     }
     if (uri.startsWith('file:')) {
-      final parsed = Uri.tryParse(uri);
-      final path = parsed?.path;
-      return (path != null && path.isNotEmpty)
+      final path = resolveAcpMarkdownPath(uri);
+      return (path != null && path.startsWith('/') && !path.startsWith('//'))
           ? _readRemoteImageBytes(path)
           : null;
     }
-    if (uri.startsWith('/')) {
+    if (uri.startsWith('/') && !uri.startsWith('//')) {
+      return _readRemoteImageBytes(uri);
+    }
+    if (RegExp('^[A-Za-z]:/').hasMatch(uri)) {
       return _readRemoteImageBytes(uri);
     }
     // http(s) and unknown schemes are never fetched implicitly.

@@ -782,7 +782,6 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       ),
     );
 
-    final imageActions = AcpImageActions.maybeOf(context);
     final hasPresentation = call.presentation != null;
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -798,29 +797,6 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               FluttyTheme.spacingSm,
             ),
             child: AcpSessionLinks(links: call.sessionLinks),
-          ),
-        if (call.images.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              FluttyTheme.spacingSm,
-              0,
-              FluttyTheme.spacingSm,
-              FluttyTheme.spacingSm,
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (var index = 0; index < call.images.length; index++) ...[
-                  if (index > 0) const SizedBox(height: FluttyTheme.spacingSm),
-                  AcpInlineImage(
-                    image: call.images[index],
-                    resolver: imageActions?.resolver,
-                    onTap: imageActions?.onTap,
-                  ),
-                ],
-              ],
-            ),
           ),
         if (call.audio.isNotEmpty)
           Padding(
@@ -926,13 +902,34 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       status.label,
     ].join(', ');
 
-    return Semantics(
+    final tool = Semantics(
       container: true,
       button: hasDisclosure,
       expanded: hasDisclosure ? expanded : null,
       onTap: onHeaderTap,
       label: semanticLabel,
       child: surface,
+    );
+    if (call.images.isEmpty) return tool;
+    final imageActions = AcpImageActions.maybeOf(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        tool,
+        for (final image in call.images)
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingSm),
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: AcpInlineImage(
+                image: image,
+                resolver: imageActions?.resolver,
+                onTap: imageActions?.onTap,
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

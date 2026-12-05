@@ -597,6 +597,95 @@ void registerAcpTimelineMapperTests() {
       expect(tool.toolCall.rawOutput, isNot(contains(imageData)));
     });
 
+    test('keeps one embedded preview when view returns a data URI twice', () {
+      const path = '/tmp/result.png';
+      const data = 'data:image/png;base64,aGk=';
+      final timeline = AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'view',
+            order: 0,
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: path)],
+            content: const [
+              AcpToolContentBlock(
+                content: AcpImageContent(data: data, mimeType: 'image/png'),
+              ),
+            ],
+            rawOutput: const {
+              'type': 'image',
+              'data': data,
+              'mimeType': 'image/png',
+            },
+          ),
+        ],
+      );
+      final entry =
+          mapAcpSessionTimeline(_state(timeline: timeline)).single
+              as p.AcpToolCallEntry;
+      final image = entry.toolCall.images.single;
+      expect(image.dataUri, data);
+      expect(image.uri, path);
+    });
+
+    test(
+      'does not infer image previews from failed, ambiguous, or private reads',
+      () {
+        const path = '/tmp/result.png';
+        final timeline = AcpTimeline(
+          entries: [
+            for (final (index, (status, locations, content)) in [
+              (
+                AcpToolStatus.failed,
+                const [AcpToolLocation(path: path)],
+                const <AcpToolContent>[],
+              ),
+              (
+                AcpToolStatus.completed,
+                const [
+                  AcpToolLocation(path: path),
+                  AcpToolLocation(path: '/tmp/other.png'),
+                ],
+                const <AcpToolContent>[],
+              ),
+              (
+                AcpToolStatus.completed,
+                const [AcpToolLocation(path: 'https://example.org/result.png')],
+                const <AcpToolContent>[],
+              ),
+              (
+                AcpToolStatus.completed,
+                const [AcpToolLocation(path: path)],
+                const [
+                  AcpToolContentBlock(
+                    content: AcpImageContent(
+                      data: 'aGk=',
+                      mimeType: 'image/png',
+                      annotations: AcpAnnotations(audience: ['assistant']),
+                    ),
+                  ),
+                ],
+              ),
+            ].indexed)
+              AcpToolCallEntry(
+                toolCallId: 'read$index',
+                order: index,
+                status: status,
+                toolKind: AcpToolKind.read,
+                locations: locations,
+                content: content,
+              ),
+          ],
+        );
+        for (final entry in mapAcpSessionTimeline(
+          _state(timeline: timeline),
+        ).whereType<p.AcpToolCallEntry>()) {
+          expect(entry.toolCall.images, isEmpty);
+        }
+      },
+    );
+
     test('promotes textual unified diff output to a rich diff model', () {
       final timeline = AcpTimeline(
         entries: [

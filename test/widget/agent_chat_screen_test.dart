@@ -53,6 +53,7 @@ import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
@@ -65,6 +66,7 @@ import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
@@ -2261,6 +2263,76 @@ void main() {
         .where((safeArea) => safeArea.bottom);
     expect(pillSafeAreas, isNotEmpty);
   });
+
+  testWidgets(
+    'a trimmed Copilot view shows the remote PNG outside the tool card',
+    (tester) async {
+      const path = '/tmp/capture #1.png';
+      final png = buildTestPng(80, 40);
+      final data = base64Encode([...png, ...List<int>.filled(2048, 0)]);
+      final history =
+          AcpTimelineBuilder(
+            limits: const AcpTimelineLimits(maxEntryBytes: 1024),
+          )..apply(
+            AcpToolCallUpdate(
+              toolCallId: 'view',
+              isInitial: true,
+              title: 'Viewing capture',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: path)],
+              rawInput: const {'path': 'capture #1.png'},
+              rawOutput: {
+                'content': [
+                  {'type': 'image', 'mimeType': 'image/png', 'data': data},
+                ],
+              },
+            ),
+          );
+      final timeline = history.snapshot();
+      expect(timeline.overflowed, isTrue);
+      expect(
+        jsonEncode((timeline.entries.single as AcpToolCallEntry).rawOutput),
+        isNot(contains('"data"')),
+      );
+      final sftp = MockSftpClient();
+      final file = MockSftpFile();
+      when(() => sftp.stat(path))
+          .thenAnswer((_) async => SftpFileAttrs(size: png.length));
+      when(() => sftp.open(path)).thenAnswer((_) async => file);
+      when(file.read).thenAnswer((_) => Stream.value(png));
+      when(file.close).thenAnswer((_) async {});
+
+      await tester.pumpWidget(
+        _wrap(
+          FakeAcpSessionManager(sessions: [fakeAcpSession(timeline: timeline)]),
+          hasActiveSshSession: true,
+          sftpClient: sftp,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final preview = find.byType(AcpInlineImage);
+      expect(
+        find.descendant(of: preview, matching: find.byType(Image)),
+        findsOneWidget,
+      );
+      expect(
+        find.ancestor(of: preview, matching: find.byType(AcpCardFrame)),
+        findsNothing,
+      );
+      verify(file.close).called(1);
+      await tester.tap(preview);
+      await tester.pumpAndSettle();
+      expect(find.text('capture #1.png'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(ImageViewerScreen),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets('opens an inline image at source resolution for zooming', (
     tester,
