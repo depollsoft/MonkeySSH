@@ -173,6 +173,8 @@ final _markdownInlineLink = RegExp(r'\[[^\]]+\]\([^)]+\)');
 final _markdownInlineCode = RegExp('`[^`]+`');
 final _markdownTableLine = RegExp(r'^\|.+\|$', multiLine: true);
 
+final _hunkRange = RegExp(r'^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@');
+
 final _numberedLinePattern = RegExp(r'^\s*(\d+)(?:→|\t)(.*)$');
 final _grepMatchPattern = RegExp(r'^([^\s:][^:]*):(\d+)(?::\d+)?:(.*)$');
 final _grepPathLinePattern = RegExp(r'^([^\s:][^:]*):(\d+)$');
@@ -220,9 +222,13 @@ String? extractAcpToolSubject(
   required Map<String, Object?>? inputMap,
   required List<AcpDiff> diffs,
   required String title,
+  List<AcpDisplayTerminal> displayTerminals = const [],
 }) {
   final candidate =
       _subjectFromInput(inputMap) ??
+      (displayTerminals.isNotEmpty
+          ? _normalizeSubject(displayTerminals.first.command)
+          : null) ??
       (diffs.isNotEmpty ? _normalizeSubject(diffs.first.path) : null) ??
       (entry.locations.isNotEmpty
           ? _normalizeSubject(
@@ -820,27 +826,47 @@ List<AcpDiff> _computeSynthesizedDiffs({
   var added = 0;
   var removed = 0;
   for (final diff in diffs) {
+    if (diff.isPatchless) continue;
     if (diff.fastLineCounts case final counts?) {
       added += counts.added;
       removed += counts.removed;
       continue;
     }
+    final text = diff.unifiedDiff;
+    if (text.isEmpty) continue;
     var inHunk = false;
-    for (final line in diff.unifiedDiff.split('\n')) {
+    int? oldLeft;
+    int? newLeft;
+    for (final line in LineSplitter.split(text)) {
       if (line.startsWith('@@')) {
+        final match = _hunkRange.firstMatch(line);
         inHunk = true;
+        oldLeft = match == null ? null : int.parse(match.group(1) ?? '1');
+        newLeft = match == null ? null : int.parse(match.group(2) ?? '1');
         continue;
       }
-      if (!inHunk) {
-        if (line.startsWith('---') ||
-            line.startsWith('+++') ||
-            line.startsWith('diff ') ||
-            line.startsWith('index ')) {
-          continue;
-        }
-      }
-      if (line.startsWith('+++') || line.startsWith('---')) {
+      final counted = oldLeft != null && newLeft != null;
+      if (inHunk && counted && oldLeft <= 0 && newLeft <= 0) {
         inHunk = false;
+      }
+      if (inHunk && (counted || !line.startsWith('diff '))) {
+        if (line.startsWith('+')) {
+          added++;
+          if (counted) newLeft = newLeft - 1;
+        } else if (line.startsWith('-')) {
+          removed++;
+          if (counted) oldLeft = oldLeft - 1;
+        } else if (counted && !line.startsWith(r'\')) {
+          oldLeft = oldLeft - 1;
+          newLeft = newLeft - 1;
+        }
+        continue;
+      }
+      inHunk = false;
+      if (line.startsWith('---') ||
+          line.startsWith('+++') ||
+          line.startsWith('diff ') ||
+          line.startsWith('index ')) {
         continue;
       }
       if (line.startsWith('+')) {
@@ -869,6 +895,7 @@ AcpToolPresentation? buildAcpToolPresentation({
   required List<AcpToolLocation> locations,
   required List<String> terminalIds,
   required int maxToolTextChars,
+  List<AcpDisplayTerminal> displayTerminals = const [],
   Map<String, Object?>? rawOutputMap,
   String? promotedReason,
   String? consumedReasonKey,
@@ -890,6 +917,7 @@ AcpToolPresentation? buildAcpToolPresentation({
   final isCommand =
       kind == AcpToolKind.execute ||
       terminalIds.isNotEmpty ||
+      displayTerminals.isNotEmpty ||
       entry.streamedTerminalId != null ||
       entry.streamedTerminalOutput != null ||
       entry.streamedTerminalExitCode != null ||
@@ -908,6 +936,7 @@ AcpToolPresentation? buildAcpToolPresentation({
       visibleOutputBlocks: visibleOutputBlocks,
       selectedRawOutput: selectedRawOutput,
       terminalIds: terminalIds,
+      primaryDisplayTerminal: displayTerminals.firstOrNull,
       maxToolTextChars: maxToolTextChars,
       background: background,
     );
@@ -932,10 +961,11 @@ AcpToolPresentation? buildAcpToolPresentation({
     final isNewFile =
         diffs.isNotEmpty &&
         diffs.every(
-          (diff) =>
-              diff.oldText == null &&
-              (diff.newText != null ||
-                  diff.unifiedDiff.contains('--- /dev/null')),
+          (diff) => diff.changes.isNotEmpty
+              ? diff.changes.every((change) => change.operation == 'add')
+              : diff.oldText == null &&
+                    (diff.newText != null ||
+                        diff.unifiedDiff.contains('--- /dev/null')),
         );
     return AcpEditToolPresentation(
       diffs: diffs,
@@ -1018,12 +1048,15 @@ AcpCommandToolPresentation _buildCommandPresentation({
   required String? selectedRawOutput,
   required List<String> terminalIds,
   required int maxToolTextChars,
+  AcpDisplayTerminal? primaryDisplayTerminal,
   AcpBackgroundCommandFacts? background,
 }) {
   final metaResponse = asToolJsonMap(acpMetaToolResponseRaw(entry.meta));
 
-  final command = _extractCommandLine(inputMap);
+  final command =
+      _extractCommandLine(inputMap) ?? primaryDisplayTerminal?.command;
   final cwd =
+      primaryDisplayTerminal?.cwd ??
       entry.streamedTerminalCwd ??
       _firstString(inputMap, const [
         'cwd',
@@ -1037,8 +1070,14 @@ AcpCommandToolPresentation _buildCommandPresentation({
     'justification',
     'reason',
   ]);
-  final terminalId = terminalIds.firstOrNull ?? entry.streamedTerminalId;
-  final streamedOutput = entry.streamedTerminalOutput;
+  final terminalId =
+      primaryDisplayTerminal?.terminalId ??
+      terminalIds.firstOrNull ??
+      entry.streamedTerminalId;
+  final streamedOutput =
+      primaryDisplayTerminal != null && primaryDisplayTerminal.output.isNotEmpty
+      ? primaryDisplayTerminal.output
+      : entry.streamedTerminalOutput;
 
   final explicitStdout =
       _firstStringAllowEmpty(outputMap, const ['stdout', 'output']) ??
@@ -1078,6 +1117,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
       : null;
 
   final exitCode =
+      primaryDisplayTerminal?.exitCode ??
       entry.streamedTerminalExitCode ??
       _firstInt(outputMap, const [
         'exitCode',
@@ -1095,19 +1135,24 @@ AcpCommandToolPresentation _buildCommandPresentation({
       ]) ??
       _firstInt(metaResponse, const ['exitCode', 'exit_code', 'returncode']);
   final signal =
+      primaryDisplayTerminal?.signal ??
       entry.streamedTerminalSignal ??
       _firstString(outputMap, const ['signal']) ??
       _firstString(rawOutputMap, const ['signal']) ??
       _firstString(metaResponse, const ['signal']);
+  final exited =
+      primaryDisplayTerminal?.exited ?? (exitCode != null || signal != null);
   final interrupted =
       outputMap?['interrupted'] == true ||
       rawOutputMap?['interrupted'] == true ||
       metaResponse?['interrupted'] == true;
   final hasStreamContent =
       terminalIds.isNotEmpty ||
+      primaryDisplayTerminal != null ||
       (streamedOutput?.isNotEmpty ?? false) ||
       (contentText?.isNotEmpty ?? false);
   final outputTruncated =
+      (primaryDisplayTerminal?.outputTruncated ?? false) ||
       entry.streamedTerminalOutputTruncated ||
       outputMap?['truncated'] == true ||
       outputMap?['_truncated'] == true ||
@@ -1124,11 +1169,16 @@ AcpCommandToolPresentation _buildCommandPresentation({
     stderr: stderr,
     exitCode: exitCode,
     signal: signal,
+    exited: exited,
     interrupted: interrupted,
-    isLiveOutput: isActive && hasStreamContent,
+    isLiveOutput:
+        isActive &&
+        !(primaryDisplayTerminal?.exited ?? false) &&
+        hasStreamContent,
     outputTruncated: outputTruncated,
     runsInBackground: background != null,
     outputPath: background?.outputPath,
+    canCancel: primaryDisplayTerminal?.canCancel ?? false,
   );
 }
 
@@ -1620,6 +1670,7 @@ AcpToolStatus _parseBatchStatus(String? status) => switch (status
   'success' ||
   'succeeded' => AcpToolStatus.completed,
   'in_progress' || 'running' || 'active' || 'started' => AcpToolStatus.running,
+  'paused' => AcpToolStatus.paused,
   'failed' || 'error' || 'errored' => AcpToolStatus.failed,
   'cancelled' || 'canceled' || 'aborted' => AcpToolStatus.cancelled,
   _ => AcpToolStatus.pending,

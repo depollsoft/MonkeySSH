@@ -13,6 +13,11 @@ import 'package:material_ui/material_ui.dart';
 /// widget in place either way means a corner appearing never remounts the
 /// child.
 ///
+/// Only what the corner draws, its text or icon, has to fit on the shared
+/// line. The rest of its box is tap area, which may reach over the line
+/// above and past the child's bottom without adding height; a tap there
+/// that lands on text or other content goes to that content.
+///
 /// [actions], shown beside the corner while it is open, never move the
 /// text or change the height: they sit just before the corner on its line,
 /// and where that would cover text they get a small opaque surface, like a
@@ -23,15 +28,22 @@ class AcpTrailingCorner extends MultiChildRenderObjectWidget {
     required Widget child,
     Widget? corner,
     Widget? actions,
+    this.reserveTapArea = false,
     super.key,
   }) : assert(actions == null || corner != null),
        super(children: [child, ?corner, if (corner != null) ?actions]);
+
+  /// Whether a corner on a shared line still counts its whole tap area
+  /// towards the height, so nothing hangs below this box. For a parent
+  /// that draws a border around it, such as a bubble.
+  final bool reserveTapArea;
 
   @override
   RenderAcpTrailingCorner createRenderObject(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return RenderAcpTrailingCorner(
       textDirection: Directionality.of(context),
+      reserveTapArea: reserveTapArea,
       popoverColor: scheme.surfaceContainerHigh,
       popoverBorderColor: scheme.outlineVariant,
     );
@@ -45,6 +57,7 @@ class AcpTrailingCorner extends MultiChildRenderObjectWidget {
     final scheme = Theme.of(context).colorScheme;
     renderObject
       ..textDirection = Directionality.of(context)
+      ..reserveTapArea = reserveTapArea
       ..popoverColor = scheme.surfaceContainerHigh
       ..popoverBorderColor = scheme.outlineVariant;
   }
@@ -64,9 +77,11 @@ class RenderAcpTrailingCorner extends RenderBox
   /// Creates the render object.
   RenderAcpTrailingCorner({
     required TextDirection textDirection,
+    bool reserveTapArea = false,
     Color popoverColor = const Color(0xFFFFFFFF),
     Color popoverBorderColor = const Color(0x1F000000),
   }) : _textDirection = textDirection,
+       _reserveTapArea = reserveTapArea,
        _popoverColor = popoverColor,
        _popoverBorderColor = popoverBorderColor;
 
@@ -111,9 +126,47 @@ class RenderAcpTrailingCorner extends RenderBox
     markNeedsLayout();
   }
 
+  bool _reserveTapArea;
+
+  /// Whether a corner on a shared line counts its whole tap area towards
+  /// the height.
+  bool get reserveTapArea => _reserveTapArea;
+  set reserveTapArea(bool value) {
+    if (value == _reserveTapArea) return;
+    _reserveTapArea = value;
+    markNeedsLayout();
+  }
+
+  RenderAcpTrailingCornerOverflow? _overflow;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    for (var node = parent; node != null; node = node.parent) {
+      if (node is RenderAcpTrailingCornerOverflow) {
+        _overflow = node.._corners.add(this);
+        break;
+      }
+    }
+  }
+
+  @override
+  void detach() {
+    _overflow?._corners.remove(this);
+    _overflow = null;
+    super.detach();
+  }
+
   /// Whether the last layout put the corner on the child's last line.
   bool get debugSharesLastLine => _sharesLastLine;
   bool _sharesLastLine = false;
+
+  /// What the corner draws, within the corner's box.
+  Rect _cornerVisible = Rect.zero;
+
+  /// Content near the child's bottom that takes taps ahead of the corner's
+  /// padding.
+  List<Rect> _contentBoxes = const [];
 
   @override
   void setupParentData(RenderBox child) {
@@ -170,14 +223,17 @@ class RenderAcpTrailingCorner extends RenderBox
   @override
   void performLayout() {
     final content = _content;
+    _actionsCoverText = false;
+    _cornerVisible = Rect.zero;
+    _contentBoxes = const [];
     if (content == null) {
+      _sharesLastLine = false;
       size = constraints.smallest;
       return;
     }
     content.layout(constraints, parentUsesSize: true);
     (content.parentData! as AcpTrailingCornerParentData).offset = Offset.zero;
     final corner = _corner;
-    _actionsCoverText = false;
     if (corner == null) {
       _sharesLastLine = false;
       size = constraints.constrain(content.size);
@@ -197,17 +253,26 @@ class RenderAcpTrailingCorner extends RenderBox
     // descendant that changes size relays this out, since every box between
     // here and the text was laid out with parentUsesSize.
     _Geometry? geometry;
+    var visible = Offset.zero & corner.size;
     if (!rtl) {
-      invokeLayoutCallback<BoxConstraints>(
-        (_) => geometry = _geometry(content),
-      );
+      invokeLayoutCallback<BoxConstraints>((_) {
+        geometry = _geometry(content);
+        visible = _visibleRect(corner);
+      });
     }
-    final y =
-        _sharedLineTop(geometry, content.size, x, corner.size) ??
-        content.size.height;
-    _sharesLastLine = y < content.size.height;
+    final shared = _sharedLineTop(geometry, content.size, x, visible);
+    final y = shared ?? content.size.height;
+    _sharesLastLine = shared != null;
+    _cornerVisible = visible;
+    _contentBoxes = shared == null
+        ? const []
+        : [...geometry!.textBoxes, ...geometry!.visuals];
     (corner.parentData! as AcpTrailingCornerParentData).offset = Offset(x, y);
-    var height = math.max(content.size.height, y + corner.size.height);
+    // On a shared line only what the corner draws counts towards the
+    // height; its tap area may hang below, unless it is reserved.
+    var height = shared == null || _reserveTapArea
+        ? math.max(content.size.height, y + corner.size.height)
+        : math.max(content.size.height, y + visible.bottom);
     // The open actions follow the corner's placement and never change it,
     // so opening them moves nothing. Only when they cannot fit beside it at
     // all do they wrap below it.
@@ -232,20 +297,24 @@ class RenderAcpTrailingCorner extends RenderBox
       }
       (actions.parentData! as AcpTrailingCornerParentData).offset = at;
       final rect = at & actions.size;
+      final under = geometry;
       _actionsCoverText =
-          geometry?.textBoxes.any((box) => box.overlaps(rect)) ?? false;
+          under != null &&
+          (under.textBoxes.any((box) => box.overlaps(rect)) ||
+              under.visuals.any((box) => box.overlaps(rect)));
     }
     size = constraints.constrain(Size(width, height));
   }
 
   /// Where the corner's top goes to share the last line, or null when it
-  /// needs a line of its own: when the line ends too late, or when its tap
-  /// area would overlap any glyph or other visible content.
+  /// needs a line of its own: when the line ends too late, or when what it
+  /// draws ([visible], within the corner's box at [x]) would overlap any
+  /// glyph or other visible content.
   static double? _sharedLineTop(
     _Geometry? geometry,
     Size content,
     double x,
-    Size corner,
+    Rect visible,
   ) {
     if (geometry == null) return null;
     final line = geometry.line;
@@ -254,25 +323,50 @@ class RenderAcpTrailingCorner extends RenderBox
     }
     // Centred on the last line, so the time reads as part of it, but below
     // any glyph of the lines above that it would reach.
-    var top = (line.top + line.bottom) / 2 - corner.height / 2;
+    final centred = (line.top + line.bottom) / 2 - visible.center.dy;
+    var top = centred;
     for (final box in geometry.textBoxes) {
       if (box.bottom <= line.top + 0.5 &&
-          box.right > x &&
-          box.left < x + corner.width) {
-        top = math.max(top, box.bottom);
+          box.right > x + visible.left &&
+          box.left < x + visible.right) {
+        top = math.max(top, box.bottom - visible.top);
       }
     }
     // Pushed down more than half a line, it reads as a line of its own.
-    if (top - ((line.top + line.bottom) / 2 - corner.height / 2) >
-        (line.bottom - line.top) / 2) {
-      return null;
-    }
-    final hit = Offset(x, top) & corner;
-    if (geometry.textBoxes.any((box) => box.overlaps(hit)) ||
-        geometry.visuals.any((rect) => rect.overlaps(hit))) {
+    if (top - centred > (line.bottom - line.top) / 2) return null;
+    final shown = visible.shift(Offset(x, top));
+    // The gap is kept clear of every text beside it, not only of the one
+    // that ends lowest.
+    final clear = Rect.fromLTRB(x - gap, shown.top, shown.right, shown.bottom);
+    if (geometry.textBoxes.any((box) => box.overlaps(clear)) ||
+        geometry.visuals.any((rect) => rect.overlaps(shown))) {
       return null;
     }
     return top;
+  }
+
+  /// The bounds of what [corner] draws, its text and icons, within its box;
+  /// the whole box when it holds neither.
+  static Rect _visibleRect(RenderBox corner) {
+    Rect? bounds;
+    void visit(RenderObject node) {
+      if (node is RenderBox && !node.hasSize) return;
+      if (node is RenderOffstage && node.offstage) return;
+      if (node is RenderParagraph || node is RenderImage) {
+        final box = node as RenderBox;
+        final rect = MatrixUtils.transformRect(
+          box.getTransformTo(corner),
+          Offset.zero & box.size,
+        );
+        bounds = bounds?.expandToInclude(rect) ?? rect;
+        return;
+      }
+      node.visitChildren(visit);
+    }
+
+    visit(corner);
+    final box = Offset.zero & corner.size;
+    return bounds?.intersect(box) ?? box;
   }
 
   /// The child's last line of text, the glyph boxes of the text near its
@@ -338,8 +432,8 @@ class RenderAcpTrailingCorner extends RenderBox
       for (final (box, rect, _) in visuals)
         if (rect.bottom >= near)
           ...switch (box) {
-            RenderParagraph() => _lineBoxes(box, rect.topLeft),
-            RenderEditable() => _lineBoxes(box, rect.topLeft),
+            RenderParagraph() => _lineBoxes(box, rect.topLeft, near),
+            RenderEditable() => _lineBoxes(box, rect.topLeft, near),
             _ => const <Rect>[],
           },
     ];
@@ -356,7 +450,8 @@ class RenderAcpTrailingCorner extends RenderBox
     );
   }
 
-  static List<Rect> _lineBoxes(RenderBox text, Offset origin) {
+  /// The glyph boxes of [text] that end at or below [near].
+  static List<Rect> _lineBoxes(RenderBox text, Offset origin, double near) {
     final boxes = switch (text) {
       RenderParagraph() => text.getBoxesForSelection(
         TextSelection(
@@ -371,7 +466,10 @@ class RenderAcpTrailingCorner extends RenderBox
       ),
       _ => const <TextBox>[],
     };
-    return [for (final box in boxes) box.toRect().shift(origin)];
+    return [
+      for (final box in boxes)
+        if (box.bottom + origin.dy >= near) box.toRect().shift(origin),
+    ];
   }
 
   static bool _paints(Decoration decoration) => switch (decoration) {
@@ -472,30 +570,202 @@ class RenderAcpTrailingCorner extends RenderBox
   }
 
   @override
-  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
-      defaultHitTestChildren(result, position: position);
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final corner = _corner;
+    var child = lastChild;
+    while (child != null) {
+      final box = child;
+      final data = box.parentData! as AcpTrailingCornerParentData;
+      if (box != corner || !_cornerYields(position, data.offset, box.size)) {
+        final hit = result.addWithPaintOffset(
+          offset: data.offset,
+          position: position,
+          hitTest: (result, transformed) =>
+              box.hitTest(result, position: transformed),
+        );
+        if (hit) return true;
+      }
+      child = data.previousSibling;
+    }
+    return false;
+  }
 
-  // The corner and its actions can reach above a one-line child; they still
-  // take taps there.
+  /// Whether a tap at [position] in the corner's box belongs to the content
+  /// under it: outside what the corner draws, and on text or other content.
+  /// Not while the open actions' surface hides that content.
+  bool _cornerYields(Offset position, Offset offset, Size size) =>
+      !(_actionsCoverText && _actions != null) &&
+      (offset & size).contains(position) &&
+      !_cornerVisible.shift(offset).contains(position) &&
+      _contentBoxes.any((box) => box.contains(position));
+
+  // The corner and its actions can reach above a one-line child and below
+  // a shared last line; they still take taps there.
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) =>
+      hitTestOverflow(result, position: position) ||
+      super.hitTest(result, position: position);
+
+  /// Hit tests the parts of the corner and its actions that lie outside
+  /// this box. No content lies there, so nothing yields.
+  ///
+  /// Ancestors only pass on positions inside their own bounds, so one that
+  /// should let those parts take taps wraps this in an
+  /// [AcpTrailingCornerOverflow].
+  bool hitTestOverflow(BoxHitTestResult result, {required Offset position}) {
+    if (!hasSize || size.contains(position)) return false;
+    for (final box in [_corner, _actions]) {
+      if (box == null) continue;
+      final offset = (box.parentData! as AcpTrailingCornerParentData).offset;
+      if ((offset & box.size).contains(position) &&
+          result.addWithPaintOffset(
+            offset: offset,
+            position: position,
+            hitTest: (result, transformed) =>
+                box.hitTest(result, position: transformed),
+          )) {
+        result.add(BoxHitTestEntry(this, position));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// How far [position] is from the centre of the corner or actions box it
+  /// falls in outside this box; null when it falls in neither.
+  double? overflowDistance(Offset position) {
+    if (!hasSize || size.contains(position)) return null;
+    double? nearest;
+    for (final box in [_corner, _actions]) {
+      if (box == null) continue;
+      final rect =
+          (box.parentData! as AcpTrailingCornerParentData).offset & box.size;
+      if (!rect.contains(position)) continue;
+      final distance = (position - rect.center).distance;
+      if (nearest == null || distance < nearest) nearest = distance;
+    }
+    return nearest;
+  }
+}
+
+/// Lets the corners of [AcpTrailingCorner]s take taps where they reach
+/// outside their row. Wrap each row of a list in one.
+///
+/// A corner on a shared last line adds no height, so its tap area hangs
+/// below its row, into the gap that belongs to the next row, and above a
+/// one-line row. The boxes between a row and its corner drop positions
+/// outside their bounds. So a tap that nothing in this row takes is offered
+/// to the corners of this row and of the rows before and after it; where
+/// two corners reach the same spot, the nearer one takes it.
+class AcpTrailingCornerOverflow extends SingleChildRenderObjectWidget {
+  /// Creates the wrapper.
+  const AcpTrailingCornerOverflow({required Widget super.child, super.key});
+
+  @override
+  RenderAcpTrailingCornerOverflow createRenderObject(BuildContext context) =>
+      RenderAcpTrailingCornerOverflow();
+}
+
+/// Render object for [AcpTrailingCornerOverflow].
+class RenderAcpTrailingCornerOverflow extends RenderProxyBox {
+  /// How far outside its row a corner can reach: its tap area is at most
+  /// this much taller than what it draws, on either side.
+  static const reach = 16.0;
+
+  /// The corners under this row; they register as they attach, so a missed
+  /// hit never walks the row's subtree.
+  final Set<RenderAcpTrailingCorner> _corners = {};
+
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    if (!size.contains(position)) {
-      for (final box in [_corner, _actions]) {
-        if (box == null) continue;
-        final offset = (box.parentData! as AcpTrailingCornerParentData).offset;
-        if ((offset & box.size).contains(position) &&
-            result.addWithPaintOffset(
-              offset: offset,
-              position: position,
-              hitTest: (result, transformed) =>
-                  box.hitTest(result, position: transformed),
-            )) {
-          result.add(BoxHitTestEntry(this, position));
-          return true;
+    if (super.hitTest(result, position: position)) return true;
+    // Only the row that owns the spot offers it around, so a neighbour
+    // never takes a tap ahead of the row it lands in.
+    if (!size.contains(position)) return false;
+    final toGlobal = getTransformTo(null);
+    final global = MatrixUtils.transformPoint(toGlobal, position);
+    final candidates = <(double, RenderAcpTrailingCorner, Matrix4)>[];
+    for (final row in _rows()) {
+      if (row._corners.isEmpty || !row.attached || !row.hasSize) continue;
+      final rowFromGlobal = Matrix4.tryInvert(row.getTransformTo(null));
+      if (rowFromGlobal == null) continue;
+      final local = MatrixUtils.transformPoint(rowFromGlobal, global);
+      if (!(Offset.zero & row.size).inflate(reach).contains(local)) continue;
+      for (final corner in row._corners) {
+        if (!corner.attached || !corner.hasSize) continue;
+        final fromGlobal = Matrix4.tryInvert(corner.getTransformTo(null));
+        if (fromGlobal == null) continue;
+        final distance = corner.overflowDistance(
+          MatrixUtils.transformPoint(fromGlobal, global),
+        );
+        if (distance != null) {
+          candidates.add((distance, corner, fromGlobal.multiplied(toGlobal)));
         }
       }
     }
-    return super.hitTest(result, position: position);
+    candidates.sort((a, b) => a.$1.compareTo(b.$1));
+    for (final (_, corner, transform) in candidates) {
+      final hit = result.addWithRawTransform(
+        transform: transform,
+        position: position,
+        hitTest: (result, transformed) =>
+            corner.hitTestOverflow(result, position: transformed),
+      );
+      if (hit) {
+        result.add(BoxHitTestEntry(this, position));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// This row and, in a list, the rows either side of it. The first row of
+  /// a list also gets the first row of every other list in its viewport,
+  /// which is the row across the seam where an earlier list grows upwards
+  /// from the same centre.
+  Iterable<RenderAcpTrailingCornerOverflow> _rows() sync* {
+    yield this;
+    var child = this as RenderObject;
+    while (child.parent != null && child.parent is! RenderSliver) {
+      child = child.parent!;
+    }
+    final sliver = child.parent;
+    final data = child.parentData;
+    if (sliver is! RenderSliver ||
+        data is! ContainerParentDataMixin<RenderBox>) {
+      return;
+    }
+    final neighbours = <RenderObject?>[data.previousSibling, data.nextSibling];
+    if (data.previousSibling == null) {
+      var viewport = sliver.parent;
+      while (viewport != null && viewport is! RenderViewportBase) {
+        viewport = viewport.parent;
+      }
+      void visit(RenderObject node) {
+        if (node is RenderSliverMultiBoxAdaptor) {
+          if (node != sliver) neighbours.add(node.firstChild);
+          return;
+        }
+        if (node is RenderSliver) node.visitChildren(visit);
+      }
+
+      viewport?.visitChildren(visit);
+    }
+    for (final neighbour in neighbours) {
+      if (_wrapperIn(neighbour) case final row?) yield row;
+    }
+  }
+
+  /// The row wrapper at or under [node], down through a list's own
+  /// single-child wrappers.
+  static RenderAcpTrailingCornerOverflow? _wrapperIn(RenderObject? start) {
+    var node = start;
+    while (node != null && node is! RenderAcpTrailingCornerOverflow) {
+      RenderObject? first;
+      node.visitChildren((child) => first ??= child);
+      node = first;
+    }
+    return node is RenderAcpTrailingCornerOverflow ? node : null;
   }
 }
 

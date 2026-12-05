@@ -389,6 +389,8 @@ class AcpUserPromptView extends StatelessWidget {
               child: AcpTrailingCorner(
                 corner: trailing,
                 actions: trailingActions,
+                // Keeps the bubble's bottom inset and the corner inside it.
+                reserveTapArea: true,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,

@@ -24,6 +24,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -236,6 +237,7 @@ class _GatedNativeAcpLaunchSessionManager extends FakeAcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
@@ -251,6 +253,7 @@ class _GatedNativeAcpLaunchSessionManager extends FakeAcpSessionManager {
       launchCommandOverride: launchCommandOverride,
       providerLabelOverride: providerLabelOverride,
       autoApprovePermissions: autoApprovePermissions,
+      permissionPolicy: permissionPolicy,
       replace: replace,
       workspace: workspace,
       onSessionPublished: onSessionPublished,

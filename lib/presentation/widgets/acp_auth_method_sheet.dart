@@ -9,8 +9,10 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/router.dart';
 import '../../app/theme.dart';
@@ -179,6 +181,7 @@ class AcpAuthMethodSheet extends StatefulWidget {
   const AcpAuthMethodSheet({
     required this.request,
     this.offerProviderCommand = false,
+    this.onOpenLink,
     super.key,
   });
 
@@ -187,6 +190,9 @@ class AcpAuthMethodSheet extends StatefulWidget {
 
   /// Whether to offer the provider's own command-line sign-in.
   final bool offerProviderCommand;
+
+  /// Optional external link opener override for `env_var` documentation links.
+  final Future<bool> Function(Uri uri)? onOpenLink;
 
   @override
   State<AcpAuthMethodSheet> createState() => _AcpAuthMethodSheetState();
@@ -206,6 +212,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   }
 
   Future<void> _choose(AcpAuthMethod method) async {
+    if (method.isEnvVar) return;
     if (method.isTerminal) {
       Navigator.of(context)
           .pop(AcpAuthMethodChosen(AcpAuthenticationInTerminal(method)));
@@ -283,10 +290,31 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     );
   }
 
+  Future<void> _openDocsLink(Uri uri) async {
+    final opener = widget.onOpenLink;
+    final opened = opener != null
+        ? await opener(uri)
+        : await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!opened && mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('Could not open documentation link.')),
+      );
+    }
+  }
+
   List<Widget> _buildChooser(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final error = _error;
+    final displayable = displayableAcpAuthMethods(widget.request.methods);
+    final interactiveMethods = [
+      for (final method in displayable)
+        if (!method.isEnvVar) method,
+    ];
+    final envVarMethods = [
+      for (final method in displayable)
+        if (method.isEnvVar) method,
+    ];
     return [
       Text(
         '${widget.request.providerLabel} needs you to sign in before it can '
@@ -311,14 +339,44 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
           ],
         ),
       ],
-      const SizedBox(height: FluttyTheme.spacingMd),
-      for (final method in widget.request.methods) ...[
-        _AuthMethodTile(
-          key: ValueKey('acp-auth-method-${method.id}'),
-          method: method,
-          onTap: () => unawaited(_choose(method)),
+      if (interactiveMethods.isNotEmpty) ...[
+        const SizedBox(height: FluttyTheme.spacingMd),
+        for (final method in interactiveMethods) ...[
+          _AuthMethodTile(
+            key: ValueKey('acp-auth-method-${method.id}'),
+            method: method,
+            onTap: () => unawaited(_choose(method)),
+          ),
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ],
+      ],
+      if (envVarMethods.isNotEmpty) ...[
+        SizedBox(
+          height: interactiveMethods.isEmpty
+              ? FluttyTheme.spacingMd
+              : FluttyTheme.spacingSm,
+        ),
+        Text(
+          'Environment variable setup',
+          style: theme.textTheme.titleSmall?.copyWith(color: scheme.onSurface),
+        ),
+        const SizedBox(height: FluttyTheme.spacingXs),
+        Text(
+          'Configure these environment variables on the remote host or in your '
+          'custom provider environment, then reconnect.',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+          ),
         ),
         const SizedBox(height: FluttyTheme.spacingSm),
+        for (final method in envVarMethods) ...[
+          _EnvVarAuthMethodCard(
+            key: ValueKey('acp-auth-env-var-${method.id}'),
+            method: method,
+            onOpenLink: _openDocsLink,
+          ),
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ],
       ],
       const SizedBox(height: FluttyTheme.spacingSm),
       if (widget.offerProviderCommand) ...[
@@ -332,7 +390,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
       ],
       TextButton(
         onPressed: () => Navigator.of(context).pop(),
-        child: const Text('Not now'),
+        child: Text(interactiveMethods.isEmpty ? 'Close' : 'Not now'),
       ),
     ];
   }
@@ -488,6 +546,195 @@ class _AuthMethodTile extends StatelessWidget {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Guidance card for an `env_var` authentication method.
+///
+/// Displays variable names (with copy buttons) and any validated external
+/// documentation link; never invokes `authenticate` or `auth/login`.
+class _EnvVarAuthMethodCard extends StatelessWidget {
+  const _EnvVarAuthMethodCard({
+    required this.method,
+    required this.onOpenLink,
+    super.key,
+  });
+
+  final AcpAuthMethod method;
+  final Future<void> Function(Uri uri) onOpenLink;
+
+  Future<void> _copyVarName(BuildContext context, String name) async {
+    await Clipboard.setData(ClipboardData(text: name));
+    await HapticFeedback.selectionClick();
+    if (!context.mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+        ?.showSnackBar(SnackBar(content: Text('Copied $name')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final description = method.description?.trim();
+    final validatedLink = method.validatedLink;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.vpn_key_outlined,
+                  size: 20,
+                  color: scheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  child: Text(
+                    _methodTitle(method),
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Text(
+                  AcpAuthMethod.envVarType,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontSize: 11,
+                  ),
+                ),
+              ],
+            ),
+            if (description != null && description.isNotEmpty) ...[
+              const SizedBox(height: FluttyTheme.spacingXs),
+              Text(
+                description,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            const SizedBox(height: FluttyTheme.spacingSm),
+            for (final (index, envVar) in method.vars.indexed) ...[
+              if (index > 0) const SizedBox(height: FluttyTheme.spacingXs),
+              _EnvVarRow(
+                envVar: envVar,
+                onCopy: () => unawaited(_copyVarName(context, envVar.name)),
+              ),
+            ],
+            if (validatedLink != null) ...[
+              const SizedBox(height: FluttyTheme.spacingSm),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  onPressed: () => unawaited(onOpenLink(validatedLink)),
+                  icon: const Icon(Icons.open_in_new, size: 16),
+                  label: Text('Open docs (${validatedLink.host})'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EnvVarRow extends StatelessWidget {
+  const _EnvVarRow({required this.envVar, required this.onCopy});
+
+  final AcpAuthEnvVar envVar;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final label = envVar.label?.trim();
+    final showLabel = label != null && label.isNotEmpty && label != envVar.name;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 6, 4, 6),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Wrap(
+                    spacing: FluttyTheme.spacingXs,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        envVar.name,
+                        style: FluttyTheme.monoStyle.copyWith(
+                          color: scheme.onSurface,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (envVar.optional)
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: scheme.outlineVariant),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 1,
+                            ),
+                            child: Text(
+                              'Optional',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (showLabel) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      label,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Copy ${envVar.name}',
+              onPressed: onCopy,
+              icon: const Icon(Icons.copy_rounded, size: 18),
+              visualDensity: VisualDensity.compact,
+            ),
+          ],
         ),
       ),
     );

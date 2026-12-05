@@ -113,6 +113,13 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
       }
       return CursorBlock(size: 11, color: primaryText);
     }
+    if (summary.isPaused) {
+      return Icon(
+        Icons.pause_circle_outline,
+        size: 15,
+        color: surfaces.mutedText,
+      );
+    }
     if (summary.isPending) {
       return Icon(Icons.schedule, size: 15, color: surfaces.mutedText);
     }
@@ -288,6 +295,15 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
                                               fontSize: 11,
                                               fontWeight: FontWeight.w600,
                                               color: primaryText,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ] else if (summary.isPaused) ...[
+                                          Text(
+                                            'paused',
+                                            style: monoStyle.copyWith(
+                                              fontSize: 11,
+                                              color: surfaces.mutedText,
                                             ),
                                           ),
                                           const SizedBox(width: 4),

@@ -1,0 +1,133 @@
+import 'dart:convert';
+
+/// Default UTF-16 code unit cap retained by [AcpV2TerminalDecoder] (64 KiB).
+const int kAcpV2TerminalDecoderDefaultMaxChars = 64 * 1024;
+
+/// Stateful incremental decoder for ACP v2 `terminal_output_chunk` and
+/// `terminal_update` base64 output streams.
+///
+/// Each base64 chunk is decoded independently into raw bytes and fed into a
+/// chunked [Utf8Decoder] so multi-byte UTF-8 sequences split across chunk
+/// boundaries decode cleanly without corruption. Retained output is tail-bounded
+/// to [maxChars] UTF-16 code units without splitting UTF-16 surrogate pairs.
+final class AcpV2TerminalDecoder {
+  /// Creates a terminal output decoder bounded to [maxChars] UTF-16 code units.
+  AcpV2TerminalDecoder({this.maxChars = kAcpV2TerminalDecoderDefaultMaxChars})
+    : assert(maxChars >= 0) {
+    _resetSink();
+  }
+
+  /// Maximum UTF-16 code units retained in [output].
+  final int maxChars;
+
+  late ByteConversionSink _byteSink;
+  String _output = '';
+  bool _truncated = false;
+
+  /// Current bounded decoded output (never logged).
+  String get output => _output;
+
+  /// Whether earlier characters were dropped to stay within [maxChars].
+  bool get truncated => _truncated;
+
+  /// Decodes one RFC 4648 base64 chunk independently and feeds its bytes into
+  /// the incremental UTF-8 decoder.
+  ///
+  /// Malformed base64 chunks are ignored rather than throwing so a misbehaving
+  /// agent cannot crash the session timeline.
+  void addBase64Chunk(String base64Data) {
+    if (base64Data.isEmpty) return;
+    final bytes = _decodeBase64Safe(base64Data);
+    if (bytes == null || bytes.isEmpty) return;
+    _byteSink.add(bytes);
+  }
+
+  /// Replaces all accumulated output with a full base64 snapshot from
+  /// `terminal_update.output`.
+  ///
+  /// Passing `null` or an empty string clears all accumulated output and resets
+  /// decoder state.
+  void replaceBase64Snapshot(String? base64Data) {
+    reset();
+    if (base64Data == null || base64Data.isEmpty) return;
+    addBase64Chunk(base64Data);
+  }
+
+  /// Flushes any trailing incomplete UTF-8 byte sequence (for example when the
+  /// terminal reports `exitStatus`), emitting replacement characters if needed,
+  /// and resets the UTF-8 chunk state for any subsequent chunks.
+  void flush() {
+    _byteSink.close();
+    _resetSink();
+  }
+
+  /// Clears all retained output and resets UTF-8 decoder state.
+  void reset() {
+    _output = '';
+    _truncated = false;
+    _resetSink();
+  }
+
+  void _resetSink() {
+    _byteSink = const Utf8Decoder(allowMalformed: true)
+        .startChunkedConversion(_CallbackStringSink(_appendDecoded));
+  }
+
+  void _appendDecoded(String piece) {
+    if (piece.isEmpty) return;
+    if (maxChars == 0) {
+      _output = '';
+      _truncated = true;
+      return;
+    }
+    final combined = _output.isEmpty ? piece : '$_output$piece';
+    if (combined.length > maxChars) {
+      _output = _tailSubstring(combined, maxChars);
+      _truncated = true;
+    } else {
+      _output = combined;
+    }
+  }
+
+  static List<int>? _decodeBase64Safe(String raw) {
+    final stripped = raw.replaceAll(RegExp(r'\s+'), '');
+    if (stripped.isEmpty) return const <int>[];
+    final remainder = stripped.length % 4;
+    if (remainder == 1) return null;
+    final normalized = remainder == 0
+        ? stripped
+        : stripped.padRight(stripped.length + (4 - remainder), '=');
+    try {
+      return base64.decode(normalized);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static String _tailSubstring(String value, int maxCodeUnits) {
+    if (value.length <= maxCodeUnits) return value;
+    var start = value.length - maxCodeUnits;
+    if (start > 0 &&
+        start < value.length &&
+        (value.codeUnitAt(start) & 0xFC00) == 0xDC00) {
+      start++;
+    }
+    return value.substring(start);
+  }
+}
+
+final class _CallbackStringSink extends StringConversionSinkBase {
+  _CallbackStringSink(this._onChunk);
+
+  final void Function(String chunk) _onChunk;
+
+  @override
+  void addSlice(String str, int start, int end, bool isLast) {
+    if (end > start) {
+      _onChunk(str.substring(start, end));
+    }
+  }
+
+  @override
+  void close() {}
+}

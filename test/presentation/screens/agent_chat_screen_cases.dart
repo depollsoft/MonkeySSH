@@ -195,12 +195,16 @@ void registerPresentationScreensAgentChatScreenTests() {
     test('empty sessions expose the fallback permission choices', () async {
       final result = selectors(fakeAcpSession());
       expect(result.map((item) => item.label), ['Permission']);
-      expect(result.single.currentValue, 'false');
+      expect(result.single.currentValue, 'ask');
       expect(
         result.single.choices.map((choice) => (choice.value, choice.label)),
-        [('false', 'Ask'), ('true', 'YOLO')],
+        [
+          ('ask', 'Ask'),
+          ('autoAcceptEdits', 'Auto-accept edits'),
+          ('yolo', 'YOLO'),
+        ],
       );
-      await result.single.onSelected('true');
+      await result.single.onSelected('yolo');
       expect(selected, [('autoApprove', true)]);
     });
 
