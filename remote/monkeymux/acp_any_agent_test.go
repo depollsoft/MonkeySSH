@@ -1965,3 +1965,224 @@ func TestAnyAgentConcurrentSwitchAndBackendUpdatesNeverLoseOrClobberCommands(t *
 		}
 	}
 }
+
+func TestAnyAgentIgnoresRetiredBackendNotificationsAfterReplacement(t *testing.T) {
+	store, err := newAnyStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+
+	outRead, outWrite := io.Pipe()
+	router := newAnyAgentRouter(outWrite, store, func(handoffAgent, string) (*anyBackendProcess, error) {
+		return nil, errors.New("unexpected backend launch")
+	})
+	router.agents = []handoffAgent{
+		{ID: "alpha", Label: "Alpha", Command: "run"},
+	}
+	close(router.configured)
+
+	newAlphaBackend := func(ownSession string, initialCommand string) *anyBackend {
+		ready := make(chan struct{})
+		close(ready)
+		backend := &anyBackend{
+			agent:     router.agents[0],
+			conn:      newAnyConn(io.Discard),
+			ready:     ready,
+			sessionID: ownSession,
+			commands:  json.RawMessage(fmt.Sprintf(`[{"name":%q}]`, initialCommand)),
+		}
+		backend.applySetup(json.RawMessage(fmt.Sprintf(
+			`{"sessionId":%q,"models":{"currentModelId":"a1","availableModels":[{"modelId":"a1","name":"A One"}]},"modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"code","name":"Code"}]}}`,
+			ownSession,
+		)))
+		return backend
+	}
+
+	retired := newAlphaBackend("alpha-own-1", "old-cmd")
+	retired.status = map[string][]byte{
+		"usage_update": []byte(`{"existing":"old"}`),
+	}
+	replacement := newAlphaBackend("alpha-own-2", "initial-live-cmd")
+
+	session := router.addSession("sess-1", json.RawMessage(`{"cwd":"/tmp"}`))
+	session.current = "alpha"
+	session.announced = true
+	// Install the replacement backend for the same agent ID so the retired
+	// instance still matches session.current by agent ID but fails the
+	// installed-backend identity check.
+	session.backends["alpha"] = replacement
+
+	frames := make(chan anyFrame, 64)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(frames)
+		reader := bufio.NewReader(outRead)
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			var frame anyFrame
+			if json.Unmarshal(line, &frame) == nil {
+				frames <- frame
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		session.emit.Lock()
+		router.mu.Lock()
+		session.announced = false
+		router.mu.Unlock()
+		session.emit.Unlock()
+		_ = outWrite.Close()
+		<-readerDone
+	}()
+
+	deliver := func(backend *anyBackend, raw string) {
+		t.Helper()
+		var frame anyFrame
+		if err := json.Unmarshal([]byte(raw), &frame); err != nil {
+			t.Fatalf("unmarshal notify frame: %v", err)
+		}
+		router.backendNotify(session, backend, frame, []byte(raw))
+	}
+	drainUntilSync := func(syncID string) []anyFrame {
+		t.Helper()
+		session.emit.Lock()
+		router.client.respond(json.RawMessage(fmt.Sprintf("%q", syncID)), nil, nil)
+		session.emit.Unlock()
+		var emitted []anyFrame
+		for {
+			frame := <-frames
+			if frame.Method == "" && string(frame.ID) == fmt.Sprintf("%q", syncID) {
+				return emitted
+			}
+			emitted = append(emitted, frame)
+		}
+	}
+
+	// Late notifications from the retired backend must neither mutate cached
+	// state nor emit anything to the client.
+	deliver(retired, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"retired-cmd"}]}}}`)
+	deliver(retired, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-1","update":{"sessionUpdate":"usage_update","used":999,"size":200000}}}`)
+	deliver(retired, `{"jsonrpc":"2.0","method":"session/status_note","params":{"sessionId":"alpha-own-1","note":"retired"}}`)
+	deliver(retired, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}`)
+	deliver(retired, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"retired-model","options":[{"value":"retired-model","name":"Retired Model"}]}]}}}`)
+	deliver(retired, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-1","update":{"sessionUpdate":"session_info_update","title":"Retired Title"}}}`)
+
+	if got := drainUntilSync("sync-retired"); len(got) != 0 {
+		t.Fatalf("retired backend emitted %d frame(s) to client: %+v", len(got), got)
+	}
+
+	router.mu.Lock()
+	if got := string(retired.commands); got != `[{"name":"old-cmd"}]` {
+		router.mu.Unlock()
+		t.Fatalf("retired backend cached commands mutated: got %s", got)
+	}
+	if got := string(replacement.commands); got != `[{"name":"initial-live-cmd"}]` {
+		router.mu.Unlock()
+		t.Fatalf("replacement backend cached commands mutated: got %s", got)
+	}
+	if got := string(retired.status["usage_update"]); got != `{"existing":"old"}` {
+		router.mu.Unlock()
+		t.Fatalf("retired backend cached status mutated: got %s", got)
+	}
+	if _, leaked := retired.status["session/status_note"]; leaked {
+		router.mu.Unlock()
+		t.Fatalf("retired backend cached non-update status")
+	}
+	if len(replacement.status) != 0 {
+		router.mu.Unlock()
+		t.Fatalf("replacement backend status mutated by retired backend: %v", replacement.status)
+	}
+	if !strings.Contains(string(retired.modes), `"currentValue":"ask"`) {
+		router.mu.Unlock()
+		t.Fatalf("retired backend mode mutated: %s", retired.modes)
+	}
+	if retired.currentModel != "a1" {
+		router.mu.Unlock()
+		t.Fatalf("retired backend model mutated: %q", retired.currentModel)
+	}
+	if session.title != "" {
+		router.mu.Unlock()
+		t.Fatalf("session title mutated by retired backend: %q", session.title)
+	}
+	cachedModels := router.models.Agents["alpha"]
+	if cachedModels.Current == "retired-model" {
+		router.mu.Unlock()
+		t.Fatalf("retired backend leaked current model into cache: %+v", cachedModels)
+	}
+	for _, cached := range cachedModels.Models {
+		if cached.ID == "retired-model" {
+			router.mu.Unlock()
+			t.Fatalf("retired backend leaked model into cache: %+v", cachedModels)
+		}
+	}
+	router.mu.Unlock()
+
+	// Notifications from the installed replacement backend must update cached
+	// state and reach the client normally.
+	deliver(replacement, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-2","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"replacement-cmd"}]}}}`)
+	deliver(replacement, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-2","update":{"sessionUpdate":"usage_update","used":123,"size":200000}}}`)
+	deliver(replacement, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-2","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}`)
+	deliver(replacement, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-2","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"a2","options":[{"value":"a1","name":"A One"},{"value":"a2","name":"A Two"}]}]}}}`)
+	deliver(replacement, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-2","update":{"sessionUpdate":"session_info_update","title":"Replacement Title"}}}`)
+
+	got := drainUntilSync("sync-replacement")
+	var sawCommands, sawUsage, sawModeConfig, sawModelConfig, sawInfo bool
+	for _, frame := range got {
+		if frame.Method != "session/update" {
+			t.Fatalf("unexpected non-update frame: %+v", frame)
+		}
+		params := string(frame.Params)
+		if strings.Contains(params, "retired-cmd") ||
+			strings.Contains(params, "retired-model") ||
+			strings.Contains(params, "Retired Title") ||
+			strings.Contains(params, `"used":999`) {
+			t.Fatalf("retired backend content leaked to client: %s", params)
+		}
+		switch {
+		case strings.Contains(params, `"available_commands_update"`):
+			anyTestContains(t, params, `"sessionId":"sess-1"`, `"replacement-cmd"`, `"name":"clear"`)
+			sawCommands = true
+		case strings.Contains(params, `"usage_update"`):
+			anyTestContains(t, params, `"sessionId":"sess-1"`, `"used":123`)
+			sawUsage = true
+		case strings.Contains(params, `"config_option_update"`):
+			if strings.Contains(params, `"currentValue":"code"`) {
+				sawModeConfig = true
+			}
+			if strings.Contains(params, `"alpha/a2"`) {
+				sawModelConfig = true
+			}
+		case strings.Contains(params, `"session_info_update"`):
+			anyTestContains(t, params, `"sessionId":"sess-1"`, `"title":"Replacement Title"`)
+			sawInfo = true
+		}
+	}
+	if !sawCommands || !sawUsage || !sawModeConfig || !sawModelConfig || !sawInfo {
+		t.Fatalf("missing replacement updates: commands=%v usage=%v mode=%v model=%v info=%v (got %d frames)",
+			sawCommands, sawUsage, sawModeConfig, sawModelConfig, sawInfo, len(got))
+	}
+
+	router.mu.Lock()
+	if got := string(replacement.commands); !strings.Contains(got, `"replacement-cmd"`) {
+		router.mu.Unlock()
+		t.Fatalf("replacement backend commands not updated: %s", got)
+	}
+	if got := string(replacement.status["usage_update"]); !strings.Contains(got, `"used":123`) {
+		router.mu.Unlock()
+		t.Fatalf("replacement backend usage status not updated: %s", got)
+	}
+	if replacement.currentModel != "a2" {
+		router.mu.Unlock()
+		t.Fatalf("replacement backend currentModel = %q, want a2", replacement.currentModel)
+	}
+	if session.title != "Replacement Title" {
+		router.mu.Unlock()
+		t.Fatalf("session.title = %q, want Replacement Title", session.title)
+	}
+	router.mu.Unlock()
+}
