@@ -3808,7 +3808,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted) return;
     }
     var forceNew = false;
-    if (connectionId == null && nativeTarget == null) {
+    if (connectionId == null) {
       final choice = resolveMuxSessionConnection(
         hostId: widget.hostId,
         sessionName: _initialTmuxSessionName,

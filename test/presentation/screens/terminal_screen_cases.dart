@@ -14890,6 +14890,167 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
+      testWidgets(
+        'unmatched ACP notification with named workspace opens a fresh '
+        'connection instead of reusing a connection in another workspace',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
+          final freshClient = _MockSshClient();
+          final freshShell = _MockShellChannel();
+          final freshStdout = StreamController<Uint8List>.broadcast();
+          final freshStderr = StreamController<Uint8List>.broadcast();
+          addTearDown(() async {
+            await freshStdout.close();
+            await freshStderr.close();
+          });
+          when(() => freshShell.stdout).thenAnswer((_) => freshStdout.stream);
+          when(() => freshShell.stderr).thenAnswer((_) => freshStderr.stream);
+          when(() => freshShell.done)
+              .thenAnswer((_) => Completer<void>().future);
+          when(() => freshShell.write(any())).thenAnswer((_) {});
+          when(() => freshShell.resizeTerminal(any(), any(), any(), any()))
+              .thenAnswer((_) {});
+          when(freshShell.close).thenAnswer((_) {});
+          when(() => freshClient.execute(any(), pty: _interactivePty()))
+              .thenAnswer((_) async => freshShell);
+          when(() => freshClient.shell(pty: _interactivePty()))
+              .thenAnswer((_) async => freshShell);
+
+          const bridgeId = 'aaaa9999bbbb8888cccc7777dddd6666';
+          final targetKey = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: bridgeId,
+            acpSessionId: 'work-target-session',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(
+                key: targetKey,
+                title: 'Work chat',
+                cwd: '/work/MonkeySSH',
+              ),
+            ],
+          );
+          addTearDown(acpManager.dispose);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'other',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          // Existing healthy connection is attached to a different workspace.
+          session
+            ..getOrCreateTerminal()
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'other';
+
+          final freshSession = SshSession(
+            connectionId: session.connectionId + 1,
+            hostId: host.id,
+            client: freshClient,
+            config: session.config,
+          );
+          final activeSessions = _TestActiveSessionsNotifier(
+            session,
+            reconnectSession: freshSession,
+            reuseExistingOnConnect: true,
+          )..disconnectedConnectionIds.add(freshSession.connectionId);
+
+          when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+          when(() => monkeyMuxService.clearCache(any()))
+              .thenAnswer((_) async {});
+          when(() => monkeyMuxService.listWindows(session, 'other')).thenAnswer(
+            (_) async => const [
+              TmuxWindow(
+                index: 0,
+                id: '@9',
+                name: 'other-shell',
+                isActive: true,
+              ),
+            ],
+          );
+          when(
+            () => monkeyMuxInstallerService.ensureInstalled(
+              freshSession,
+              priority: any(named: 'priority'),
+              confirmInstall: any(named: 'confirmInstall'),
+              reuseInstallation: any(named: 'reuseInstallation'),
+            ),
+          ).thenAnswer(
+            (_) async => const MonkeyMuxInstallation(
+              executablePath: '/tmp/monkeymux',
+              platform: 'darwin-arm64',
+              version: '0.1.279',
+            ),
+          );
+          const workWindows = [
+            TmuxWindow(
+              index: 0,
+              id: '@2',
+              name: 'Copilot',
+              isActive: true,
+              nativeAcpBridgeId: bridgeId,
+              nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+              currentPath: '/work/MonkeySSH',
+            ),
+          ];
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(
+              freshSession,
+              'work',
+            ),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(freshSession, 'work'))
+              .thenAnswer((_) async => workWindows);
+          when(() => monkeyMuxService.watchWindowChanges(freshSession, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(
+            () => monkeyMuxService.selectWindow(
+              freshSession,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {});
+          when(() => tmuxService.prefetchInstalledAgentTools(freshSession))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            resolveConnection: true,
+            openedFromNotification: true,
+            initialTmuxSessionName: 'work',
+            initialTmuxWindowIndex: 0,
+            initialTmuxWindowId: '@2',
+            initialNativeAcpSessionKey: targetKey,
+            activeSessions: activeSessions,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+            overrides: [
+              monkeyMuxInstallerServiceProvider.overrideWithValue(
+                monkeyMuxInstallerService,
+              ),
+            ],
+          );
+          await _settle(tester);
+
+          expect(activeSessions.connectForceNewValues, [true]);
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          expect(
+            tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .acpSessionId,
+            targetKey.acpSessionId,
+          );
+        },
+      );
+
       // A native chat over a shell window hides the terminal, which drops
       // output instead of parsing it, including the replay of a window created
       // from the chat. Returning must not leave the screen from before it.
