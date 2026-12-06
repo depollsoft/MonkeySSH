@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2462,6 +2464,826 @@ func TestAnyAgentRetiredStartupDoesNotOverwriteReplacementModelCacheOrEmitConfig
 			router.mu.Unlock()
 			assertModels("in-memory", memEntry)
 			assertModels("persisted", store.loadModels().Agents["alpha"])
+		})
+	}
+}
+
+func TestAnyAgentSetOptionPreservesFollowUpNotificationsAndIgnoresRetiredBackend(t *testing.T) {
+	t.Run("set_mode_followed_by_current_mode_update", func(t *testing.T) {
+		dir := t.TempDir()
+		launch := func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
+			inRead, inWrite := io.Pipe()
+			outRead, outWrite := io.Pipe()
+			var stopOnce sync.Once
+			stop := func() {
+				stopOnce.Do(func() {
+					_ = inWrite.Close()
+					_ = inRead.Close()
+					_ = outWrite.Close()
+				})
+			}
+			go func() {
+				defer func() { _ = outWrite.Close() }()
+				reader := bufio.NewReader(inRead)
+				for {
+					line, err := reader.ReadBytes('\n')
+					if len(bytes.TrimSpace(line)) > 0 {
+						var msg struct {
+							ID     json.RawMessage `json:"id"`
+							Method string          `json:"method"`
+						}
+						_ = json.Unmarshal(line, &msg)
+						switch msg.Method {
+						case "initialize":
+							_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}`+"\n", msg.ID)
+						case "session/new":
+							_, _ = fmt.Fprintf(outWrite,
+								`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"alpha-own-1","models":{"availableModels":[{"modelId":"a1","name":"A One"}],"currentModelId":"a1"},"modes":{"availableModes":[{"id":"ask","name":"Ask"},{"id":"plan","name":"Plan"},{"id":"code","name":"Code"}],"currentModeId":"ask"}}}`+"\n",
+								msg.ID)
+						case "session/set_mode":
+							// Write the RPC reply and a subsequent mode notification in one burst
+							// so the reader processes them back-to-back without yielding.
+							burst := fmt.Sprintf(
+								`{"jsonrpc":"2.0","id":%s,"result":{}}`+"\n"+
+									`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}`+"\n",
+								msg.ID)
+							_, _ = io.WriteString(outWrite, burst)
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			return &anyBackendProcess{stdin: inWrite, stdout: outRead, stop: stop}, nil
+		}
+
+		inRead, inWrite := io.Pipe()
+		outRead, outWrite := io.Pipe()
+		store, err := newAnyStore(dir)
+		if err != nil {
+			t.Fatalf("newAnyStore: %v", err)
+		}
+		router := newAnyAgentRouter(outWrite, store, launch)
+		done := make(chan struct{})
+		go func() {
+			router.serve(inRead)
+			_ = outWrite.Close()
+			close(done)
+		}()
+		frames := make(chan anyFrame, 256)
+		go func() {
+			defer close(frames)
+			reader := bufio.NewReader(outRead)
+			for {
+				line, err := reader.ReadBytes('\n')
+				if line = bytes.TrimSpace(line); len(line) > 0 {
+					var frame anyFrame
+					if json.Unmarshal(line, &frame) == nil {
+						frames <- frame
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			_ = inWrite.Close()
+			<-done
+			_ = outRead.Close()
+		})
+		send := func(format string, args ...any) {
+			t.Helper()
+			if _, err := fmt.Fprintf(inWrite, format+"\n", args...); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+		}
+		readUntil := func(match func(anyFrame) bool) anyFrame {
+			t.Helper()
+			deadline := time.After(5 * time.Second)
+			for {
+				select {
+				case frame, ok := <-frames:
+					if !ok {
+						t.Fatal("router stopped")
+					}
+					if match(frame) {
+						return frame
+					}
+				case <-deadline:
+					t.Fatal("timed out waiting for frame")
+				}
+			}
+		}
+
+		send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"alpha","label":"Alpha","providerId":"p","command":"alpha"}]}}`, anyAgentMethodConfigure)
+		send(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":1}}`)
+		readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"init"` })
+		send(`{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+		created := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"new"` })
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
+			t.Fatalf("bad session/new result: %s", created.Result)
+		}
+
+		send(`{"jsonrpc":"2.0","id":"set-mode","method":"session/set_config_option","params":{"sessionId":%q,"configId":%q,"value":"plan"}}`,
+			createdResult.SessionID, anyAgentModeOption)
+
+		// The RPC reply must arrive with "plan" before the follow-up "code" update,
+		// and cached state must settle on "code" without being overwritten by "plan".
+		var sawReply, sawCodeUpdate bool
+		deadline := time.After(5 * time.Second)
+		for !sawReply || !sawCodeUpdate {
+			select {
+			case frame, ok := <-frames:
+				if !ok {
+					t.Fatal("router stopped waiting for mode reply/update")
+				}
+				if frame.Method == "" && string(frame.ID) == `"set-mode"` {
+					if frame.Error != nil {
+						t.Fatalf("set-mode error: %+v", frame.Error)
+					}
+					if sawCodeUpdate {
+						t.Fatalf("set-mode reply arrived after follow-up code update: %s", frame.Result)
+					}
+					anyTestContains(t, string(frame.Result), `"id":"any_agent_mode"`, `"currentValue":"plan"`)
+					sawReply = true
+				}
+				if frame.Method == "session/update" && strings.Contains(string(frame.Params), `"config_option_update"`) &&
+					strings.Contains(string(frame.Params), `"currentValue":"code"`) {
+					sawCodeUpdate = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for set-mode reply/update (reply=%v code=%v)", sawReply, sawCodeUpdate)
+			}
+		}
+
+		router.mu.Lock()
+		session := router.sessions[createdResult.SessionID]
+		backend := session.backends["alpha"]
+		gotModes := string(backend.modes)
+		router.mu.Unlock()
+		anyTestContains(t, gotModes, `"currentValue":"code"`)
+	})
+
+	t.Run("set_config_option_followed_by_config_option_update", func(t *testing.T) {
+		dir := t.TempDir()
+		optionJSON := func(effort string) string {
+			return fmt.Sprintf(
+				`[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"a1","options":[{"value":"a1","name":"A One"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":%q,"options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}]`,
+				effort)
+		}
+		launch := func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
+			inRead, inWrite := io.Pipe()
+			outRead, outWrite := io.Pipe()
+			var stopOnce sync.Once
+			stop := func() {
+				stopOnce.Do(func() {
+					_ = inWrite.Close()
+					_ = inRead.Close()
+					_ = outWrite.Close()
+				})
+			}
+			go func() {
+				defer func() { _ = outWrite.Close() }()
+				reader := bufio.NewReader(inRead)
+				for {
+					line, err := reader.ReadBytes('\n')
+					if len(bytes.TrimSpace(line)) > 0 {
+						var msg struct {
+							ID     json.RawMessage `json:"id"`
+							Method string          `json:"method"`
+						}
+						_ = json.Unmarshal(line, &msg)
+						switch msg.Method {
+						case "initialize":
+							_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}`+"\n", msg.ID)
+						case "session/new":
+							_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"alpha-own-1","configOptions":%s}}`+"\n",
+								msg.ID, optionJSON("low"))
+						case "session/set_config_option":
+							burst := fmt.Sprintf(
+								`{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}`+"\n"+
+									`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-own-1","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}`+"\n",
+								msg.ID, optionJSON("medium"), optionJSON("high"))
+							_, _ = io.WriteString(outWrite, burst)
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			return &anyBackendProcess{stdin: inWrite, stdout: outRead, stop: stop}, nil
+		}
+
+		inRead, inWrite := io.Pipe()
+		outRead, outWrite := io.Pipe()
+		store, err := newAnyStore(dir)
+		if err != nil {
+			t.Fatalf("newAnyStore: %v", err)
+		}
+		router := newAnyAgentRouter(outWrite, store, launch)
+		done := make(chan struct{})
+		go func() {
+			router.serve(inRead)
+			_ = outWrite.Close()
+			close(done)
+		}()
+		frames := make(chan anyFrame, 256)
+		go func() {
+			defer close(frames)
+			reader := bufio.NewReader(outRead)
+			for {
+				line, err := reader.ReadBytes('\n')
+				if line = bytes.TrimSpace(line); len(line) > 0 {
+					var frame anyFrame
+					if json.Unmarshal(line, &frame) == nil {
+						frames <- frame
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			_ = inWrite.Close()
+			<-done
+			_ = outRead.Close()
+		})
+		send := func(format string, args ...any) {
+			t.Helper()
+			if _, err := fmt.Fprintf(inWrite, format+"\n", args...); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+		}
+		readUntil := func(match func(anyFrame) bool) anyFrame {
+			t.Helper()
+			deadline := time.After(5 * time.Second)
+			for {
+				select {
+				case frame, ok := <-frames:
+					if !ok {
+						t.Fatal("router stopped")
+					}
+					if match(frame) {
+						return frame
+					}
+				case <-deadline:
+					t.Fatal("timed out waiting for frame")
+				}
+			}
+		}
+
+		send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"alpha","label":"Alpha","providerId":"p","command":"alpha"}]}}`, anyAgentMethodConfigure)
+		send(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":1}}`)
+		readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"init"` })
+		send(`{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+		created := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"new"` })
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
+			t.Fatalf("bad session/new result: %s", created.Result)
+		}
+
+		send(`{"jsonrpc":"2.0","id":"set-opt","method":"session/set_config_option","params":{"sessionId":%q,"configId":"effort","value":"medium"}}`,
+			createdResult.SessionID)
+
+		var sawReply, sawHighUpdate bool
+		deadline := time.After(5 * time.Second)
+		for !sawReply || !sawHighUpdate {
+			select {
+			case frame, ok := <-frames:
+				if !ok {
+					t.Fatal("router stopped waiting for option reply/update")
+				}
+				if frame.Method == "" && string(frame.ID) == `"set-opt"` {
+					if frame.Error != nil {
+						t.Fatalf("set-opt error: %+v", frame.Error)
+					}
+					if sawHighUpdate {
+						t.Fatalf("set-opt reply arrived after follow-up high update: %s", frame.Result)
+					}
+					anyTestContains(t, string(frame.Result), `"id":"effort"`, `"currentValue":"medium"`)
+					sawReply = true
+				}
+				if frame.Method == "session/update" && strings.Contains(string(frame.Params), `"config_option_update"`) &&
+					strings.Contains(string(frame.Params), `"currentValue":"high"`) {
+					sawHighUpdate = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for set-opt reply/update (reply=%v high=%v)", sawReply, sawHighUpdate)
+			}
+		}
+
+		router.mu.Lock()
+		session := router.sessions[createdResult.SessionID]
+		backend := session.backends["alpha"]
+		var joinedOptions strings.Builder
+		for _, opt := range backend.options {
+			joinedOptions.Write(opt)
+		}
+		router.mu.Unlock()
+		anyTestContains(t, joinedOptions.String(), `"id":"effort"`, `"currentValue":"high"`)
+	})
+
+	t.Run("retired_backend_set_option_reply_does_not_overwrite_replacement", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := newAnyStore(dir)
+		if err != nil {
+			t.Fatalf("newAnyStore: %v", err)
+		}
+		inSetOpt := make(chan struct{})
+		releaseReply := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseReply) }) }
+		t.Cleanup(release)
+
+		optionJSON := func(model, effort string) string {
+			return fmt.Sprintf(
+				`[{"id":"model","name":"Model","category":"model","type":"select","currentValue":%q,"options":[{"value":%q,"name":%q}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":%q,"options":[{"value":%q,"name":%q}]}]`,
+				model, model, model, effort, effort, effort)
+		}
+
+		launch := func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
+			inRead, inWrite := io.Pipe()
+			outRead, outWrite := io.Pipe()
+			var stopOnce sync.Once
+			stop := func() {
+				stopOnce.Do(func() {
+					// For alpha-v1, allow the held set_config_option reply to be written
+					// on stdout before closing when releaseReply closes.
+					_ = inWrite.Close()
+					_ = inRead.Close()
+				})
+			}
+			go func() {
+				defer func() { _ = outWrite.Close() }()
+				reader := bufio.NewReader(inRead)
+				for {
+					line, err := reader.ReadBytes('\n')
+					if len(bytes.TrimSpace(line)) > 0 {
+						var msg struct {
+							ID     json.RawMessage `json:"id"`
+							Method string          `json:"method"`
+						}
+						_ = json.Unmarshal(line, &msg)
+						switch msg.Method {
+						case "initialize":
+							_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}`+"\n", msg.ID)
+						case "session/new":
+							if agent.Command == "alpha-v1" {
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"alpha-v1-1","configOptions":%s}}`+"\n",
+									msg.ID, optionJSON("v1-model", "low"))
+							} else {
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"alpha-v2-1","configOptions":%s}}`+"\n",
+									msg.ID, optionJSON("fresh-model", "fresh-val"))
+							}
+						case "session/set_config_option":
+							if agent.Command == "alpha-v1" {
+								close(inSetOpt)
+								<-releaseReply
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}`+"\n",
+									msg.ID, optionJSON("retired-model", "retired-val"))
+								return
+							}
+							_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}`+"\n",
+								msg.ID, optionJSON("fresh-model", "fresh-val"))
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			return &anyBackendProcess{stdin: inWrite, stdout: outRead, stop: stop}, nil
+		}
+
+		inRead, inWrite := io.Pipe()
+		outRead, outWrite := io.Pipe()
+		router := newAnyAgentRouter(outWrite, store, launch)
+		done := make(chan struct{})
+		go func() {
+			router.serve(inRead)
+			_ = outWrite.Close()
+			close(done)
+		}()
+		frames := make(chan anyFrame, 256)
+		go func() {
+			defer close(frames)
+			reader := bufio.NewReader(outRead)
+			for {
+				line, err := reader.ReadBytes('\n')
+				if line = bytes.TrimSpace(line); len(line) > 0 {
+					var frame anyFrame
+					if json.Unmarshal(line, &frame) == nil {
+						frames <- frame
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			release()
+			_ = inWrite.Close()
+			<-done
+			_ = outRead.Close()
+		})
+		send := func(format string, args ...any) {
+			t.Helper()
+			if _, err := fmt.Fprintf(inWrite, format+"\n", args...); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+		}
+		readUntil := func(match func(anyFrame) bool) anyFrame {
+			t.Helper()
+			deadline := time.After(5 * time.Second)
+			for {
+				select {
+				case frame, ok := <-frames:
+					if !ok {
+						t.Fatal("router stopped")
+					}
+					if match(frame) {
+						return frame
+					}
+				case <-deadline:
+					t.Fatal("timed out waiting for frame")
+				}
+			}
+		}
+
+		send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"alpha","label":"Alpha","providerId":"p","command":"alpha-v1"}]}}`, anyAgentMethodConfigure)
+		send(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":1}}`)
+		readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"init"` })
+		send(`{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+		created := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"new"` })
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
+			t.Fatalf("bad session/new result: %s", created.Result)
+		}
+
+		// Start setAgentOption against alpha-v1 and wait until alpha-v1 holds the reply.
+		send(`{"jsonrpc":"2.0","id":"set-opt","method":"session/set_config_option","params":{"sessionId":%q,"configId":"effort","value":"retired-val"}}`,
+			createdResult.SessionID)
+		select {
+		case <-inSetOpt:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for alpha-v1 to receive session/set_config_option")
+		}
+
+		// Replace alpha-v1 with alpha-v2 and bring alpha-v2 online.
+		send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"alpha","label":"Alpha","providerId":"p","command":"alpha-v2"}]}}`, anyAgentMethodConfigure)
+		send(`{"jsonrpc":"2.0","id":"pick-v2","method":"session/set_config_option","params":{"sessionId":%q,"configId":%q,"value":"alpha/"}}`,
+			createdResult.SessionID, anyAgentModelOption)
+		readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"pick-v2"` })
+		readUntil(func(f anyFrame) bool {
+			return f.Method == "session/update" && strings.Contains(string(f.Params), `"alpha/fresh-model"`)
+		})
+
+		// Release alpha-v1's late RPC reply and verify it advertises alpha-v2's
+		// state and does not overwrite alpha-v2's options or model cache.
+		release()
+		reply := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"set-opt"` })
+		if reply.Error != nil {
+			t.Fatalf("set-opt returned error: %+v", reply.Error)
+		}
+		anyTestContains(t, string(reply.Result), `"alpha/fresh-model"`, `"fresh-val"`)
+		if strings.Contains(string(reply.Result), "retired-model") || strings.Contains(string(reply.Result), "retired-val") {
+			t.Fatalf("retired backend reply leaked into client response: %s", reply.Result)
+		}
+
+		router.mu.Lock()
+		session := router.sessions[createdResult.SessionID]
+		replacement := session.backends["alpha"]
+		var joinedOptions strings.Builder
+		for _, opt := range replacement.options {
+			joinedOptions.Write(opt)
+		}
+		memModels := router.models.Agents["alpha"]
+		router.mu.Unlock()
+
+		anyTestContains(t, joinedOptions.String(), `"fresh-val"`)
+		if strings.Contains(joinedOptions.String(), "retired-val") {
+			t.Fatalf("retired backend overwrote replacement options: %s", joinedOptions.String())
+		}
+		if memModels.Current != "fresh-model" {
+			t.Fatalf("in-memory model cache Current = %q, want fresh-model", memModels.Current)
+		}
+		if persisted := store.loadModels().Agents["alpha"]; persisted.Current != "fresh-model" {
+			t.Fatalf("persisted model cache Current = %q, want fresh-model", persisted.Current)
+		}
+	})
+}
+
+func TestAnyAgentRestoresResumeMetadataWhenResumedBackendExitsDuringStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		pickModel      string
+		exitDuringCall string
+	}{
+		{name: "exit_immediately_after_resume_reply", pickModel: "", exitDuringCall: "session/resume"},
+		{name: "exit_during_set_model_after_resume", pickModel: "a2", exitDuringCall: "session/set_config_option"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var mu sync.Mutex
+			var attempts int
+			var attemptMethods [][]string
+			var attemptResumedIDs []string
+			var attemptPrompts [][]string
+			attempt1Stop := make(chan struct{})
+			var stop1Once sync.Once
+			stopAttempt1 := func() { stop1Once.Do(func() { close(attempt1Stop) }) }
+			t.Cleanup(stopAttempt1)
+
+			setup := `{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"a1","options":[{"value":"a1","name":"A One"},{"value":"a2","name":"A Two"}]}]}`
+
+			launch := func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
+				mu.Lock()
+				attempts++
+				attempt := attempts
+				attemptMethods = append(attemptMethods, nil)
+				attemptResumedIDs = append(attemptResumedIDs, "")
+				attemptPrompts = append(attemptPrompts, nil)
+				mu.Unlock()
+
+				inRead, inWrite := io.Pipe()
+				outRead, outWrite := io.Pipe()
+				var stopOnce sync.Once
+				stop := func() {
+					stopOnce.Do(func() {
+						_ = inWrite.Close()
+						_ = inRead.Close()
+						_ = outWrite.Close()
+					})
+				}
+				if attempt == 1 {
+					go func() {
+						<-attempt1Stop
+						stop()
+					}()
+				}
+				go func() {
+					defer func() { _ = outWrite.Close() }()
+					reader := bufio.NewReader(inRead)
+					for {
+						line, err := reader.ReadBytes('\n')
+						if len(bytes.TrimSpace(line)) > 0 {
+							var msg struct {
+								ID     json.RawMessage `json:"id"`
+								Method string          `json:"method"`
+								Params struct {
+									SessionID string `json:"sessionId"`
+									Prompt    []struct {
+										Text string `json:"text"`
+									} `json:"prompt"`
+								} `json:"params"`
+							}
+							_ = json.Unmarshal(line, &msg)
+							mu.Lock()
+							attemptMethods[attempt-1] = append(attemptMethods[attempt-1], msg.Method)
+							if msg.Method == "session/resume" {
+								attemptResumedIDs[attempt-1] = msg.Params.SessionID
+							}
+							if msg.Method == "session/prompt" {
+								var texts []string
+								for _, block := range msg.Params.Prompt {
+									texts = append(texts, block.Text)
+								}
+								attemptPrompts[attempt-1] = append(attemptPrompts[attempt-1], strings.Join(texts, "\n"))
+							}
+							mu.Unlock()
+
+							switch msg.Method {
+							case "initialize":
+								_, _ = fmt.Fprintf(outWrite,
+									`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}`+"\n",
+									msg.ID)
+							case "session/new":
+								_, _ = fmt.Fprintf(outWrite,
+									`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"alpha-own-%d","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"a1","options":[{"value":"a1","name":"A One"},{"value":"a2","name":"A Two"}]}]}}`+"\n",
+									msg.ID, attempt)
+							case "session/resume":
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":%s}`+"\n", msg.ID, setup)
+								if attempt == 2 && tc.exitDuringCall == "session/resume" {
+									return
+								}
+							case "session/set_config_option":
+								if attempt == 2 && tc.exitDuringCall == "session/set_config_option" {
+									return
+								}
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{}}`+"\n", msg.ID)
+							case "session/prompt":
+								_, _ = fmt.Fprintf(outWrite,
+									`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}`+"\n",
+									msg.Params.SessionID)
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`+"\n", msg.ID)
+							}
+						}
+						if err != nil {
+							return
+						}
+					}
+				}()
+				return &anyBackendProcess{stdin: inWrite, stdout: outRead, stop: stop}, nil
+			}
+
+			inRead, inWrite := io.Pipe()
+			outRead, outWrite := io.Pipe()
+			store, err := newAnyStore(dir)
+			if err != nil {
+				t.Fatalf("newAnyStore: %v", err)
+			}
+			router := newAnyAgentRouter(outWrite, store, launch)
+			done := make(chan struct{})
+			go func() {
+				router.serve(inRead)
+				_ = outWrite.Close()
+				close(done)
+			}()
+			frames := make(chan anyFrame, 256)
+			go func() {
+				defer close(frames)
+				reader := bufio.NewReader(outRead)
+				for {
+					line, err := reader.ReadBytes('\n')
+					if line = bytes.TrimSpace(line); len(line) > 0 {
+						var frame anyFrame
+						if json.Unmarshal(line, &frame) == nil {
+							frames <- frame
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				_ = inWrite.Close()
+				<-done
+				_ = outRead.Close()
+			})
+			send := func(format string, args ...any) {
+				t.Helper()
+				if _, err := fmt.Fprintf(inWrite, format+"\n", args...); err != nil {
+					t.Fatalf("send: %v", err)
+				}
+			}
+			readUntil := func(match func(anyFrame) bool) anyFrame {
+				t.Helper()
+				deadline := time.After(5 * time.Second)
+				for {
+					select {
+					case frame, ok := <-frames:
+						if !ok {
+							t.Fatal("router stopped")
+						}
+						if match(frame) {
+							return frame
+						}
+					case <-deadline:
+						t.Fatal("timed out waiting for frame")
+					}
+				}
+			}
+
+			send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"alpha","label":"Alpha","providerId":"p","command":"alpha"}]}}`, anyAgentMethodConfigure)
+			send(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":1}}`)
+			readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"init"` })
+			send(`{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+			created := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"new"` })
+			var createdResult struct {
+				SessionID string `json:"sessionId"`
+			}
+			if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
+				t.Fatalf("bad session/new result: %s", created.Result)
+			}
+			sessionID := createdResult.SessionID
+
+			// Run one turn on attempt 1 so alpha joins alpha-own-1 and advances seen.
+			send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first question"}]}}`, sessionID)
+			p1 := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"p1"` })
+			if p1.Error != nil {
+				t.Fatalf("first prompt failed: %+v", p1.Error)
+			}
+
+			// Stop attempt 1 cleanly after it has started so backendStopped records resume metadata.
+			router.mu.Lock()
+			session := router.sessions[sessionID]
+			backend1 := session.backends["alpha"]
+			wantSeen := backend1.seen
+			router.mu.Unlock()
+			if wantSeen == 0 {
+				t.Fatal("expected attempt 1 to advance backend.seen")
+			}
+
+			stopAttempt1()
+			select {
+			case <-backend1.conn.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for attempt 1 connection to close")
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			var resumedBeforeAttempt2 anyBackendMeta
+			var ok bool
+			for {
+				router.mu.Lock()
+				stopped := session.backends["alpha"] == nil
+				resumedBeforeAttempt2, ok = session.resume["alpha"]
+				if stopped && ok && tc.pickModel != "" {
+					session.picked["alpha"] = tc.pickModel
+				}
+				router.mu.Unlock()
+				if stopped && ok {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for attempt 1 backendStopped (stopped=%v resume=%+v ok=%v)",
+						stopped, resumedBeforeAttempt2, ok)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if resumedBeforeAttempt2.SessionID != "alpha-own-1" || resumedBeforeAttempt2.Seen != wantSeen {
+				t.Fatalf("resume before attempt 2 = %+v, want alpha-own-1 seen=%d",
+					resumedBeforeAttempt2, wantSeen)
+			}
+
+			// Attempt 2 resumes alpha-own-1 and exits before backend.started is set.
+			send(`{"jsonrpc":"2.0","id":"p2","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"second question"}]}}`, sessionID)
+			p2 := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"p2"` })
+			if p2.Error == nil {
+				t.Fatalf("attempt 2 unexpectedly succeeded: %+v", p2)
+			}
+			if tc.exitDuringCall == "session/set_config_option" && !strings.Contains(p2.Error.Message, "stopped before it was ready") {
+				t.Fatalf("attempt 2 answer = %+v, want stopped before it was ready", p2)
+			}
+			if tc.exitDuringCall == "session/resume" &&
+				!strings.Contains(p2.Error.Message, "stopped before it was ready") &&
+				!strings.Contains(p2.Error.Message, "stopped before it finished") {
+				t.Fatalf("attempt 2 answer = %+v, want stopped error", p2)
+			}
+
+			// Wait for attempt 2 cleanup if it crossed backend.started right before EOF.
+			deadline = time.Now().Add(5 * time.Second)
+			var resumedAfterAttempt2 anyBackendMeta
+			var gotPicked string
+			for {
+				router.mu.Lock()
+				stopped := session.backends["alpha"] == nil
+				resumedAfterAttempt2, ok = session.resume["alpha"]
+				gotPicked = session.picked["alpha"]
+				router.mu.Unlock()
+				if stopped && ok {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for attempt 2 cleanup (stopped=%v resume=%+v ok=%v)",
+						stopped, resumedAfterAttempt2, ok)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if resumedAfterAttempt2.SessionID != "alpha-own-1" || resumedAfterAttempt2.Seen != wantSeen {
+				t.Fatalf("resume after attempt 2 = %+v, want alpha-own-1 seen=%d",
+					resumedAfterAttempt2, wantSeen)
+			}
+			if tc.pickModel != "" && gotPicked != tc.pickModel {
+				t.Fatalf("picked model after startup crash = %q, want %q", gotPicked, tc.pickModel)
+			}
+
+			// Attempt 3 must resume alpha-own-1 rather than opening a fresh session/new,
+			// and must not replay the already-seen first turn as a handoff note.
+			send(`{"jsonrpc":"2.0","id":"p3","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"second question"}]}}`, sessionID)
+			p3 := readUntil(func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"p3"` })
+			if p3.Error != nil {
+				t.Fatalf("attempt 3 prompt failed: %+v", p3.Error)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if attempts != 3 {
+				t.Fatalf("attempts = %d, want 3", attempts)
+			}
+			if attemptResumedIDs[2] != "alpha-own-1" {
+				t.Fatalf("attempt 3 resumed sessionId = %q (methods=%v), want alpha-own-1",
+					attemptResumedIDs[2], attemptMethods[2])
+			}
+			if slices.Contains(attemptMethods[2], "session/new") {
+				t.Fatalf("attempt 3 opened a fresh session/new instead of resuming: methods=%v", attemptMethods[2])
+			}
+			if len(attemptPrompts[2]) != 1 || strings.Contains(attemptPrompts[2][0], "first question") {
+				t.Fatalf("attempt 3 prompts = %q, expected resumed conversation without replaying first turn",
+					attemptPrompts[2])
+			}
 		})
 	}
 }
