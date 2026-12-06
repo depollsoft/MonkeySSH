@@ -6668,30 +6668,70 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         final prefixDir = Directory('${root.path}\\custom-prefix')
           ..createSync(recursive: true);
         final etcDir = Directory('${prefixDir.path}\\etc')..createSync();
-        File('${etcDir.path}\\npmrc')
-            .writeAsStringSync('registry=https://private.corp.example/npm/\n');
+        final npmrc = File('${etcDir.path}\\npmrc');
 
-        final command = buildAgentBatchProbeCommand([
-          agentCliRuntimeDefinitions.first,
-        ], windows: true);
+        final rawScript = decodeEncodedPowerShell(
+          buildAgentBatchProbeCommand([
+            agentCliRuntimeDefinitions.first,
+          ], windows: true),
+        );
+        expect(rawScript, contains(powerShellProfilePathPreamble));
+        final script = rawScript.replaceFirst(
+          powerShellProfilePathPreamble,
+          r"$ErrorActionPreference='SilentlyContinue'; "
+          r"$ProgressPreference='SilentlyContinue'; "
+          '\$env:Path=${powerShellSingleQuote(root.path)} + \';\' + '
+          r"$env:SystemRoot + '\System32;' + $env:SystemRoot + '\System32\WindowsPowerShell\v1.0';",
+        );
+        final command = buildCompactWindowsPowerShellCommand(script);
+        final batch = File('${root.path}\\probe.cmd');
+        await batch.writeAsString('@echo off\r\n$command\r\n');
         final env = Map<String, String>.from(Platform.environment)
-          ..removeWhere((key, _) => key.toLowerCase().startsWith('npm_config_'))
+          ..removeWhere((key, _) {
+            final lower = key.toLowerCase();
+            return lower.startsWith('npm_config_') ||
+                lower == 'userprofile' ||
+                lower == 'appdata' ||
+                lower == 'programdata';
+          })
           ..['USERPROFILE'] = root.path
           ..['APPDATA'] = '${root.path}\\appdata'
+          ..['ProgramData'] = '${root.path}\\programdata'
           ..['NPM_CONFIG_PREFIX'] = prefixDir.path;
 
-        final result = await Process.run('cmd.exe', [
-          '/d',
-          '/c',
-          command,
-        ], environment: env).timeout(const Duration(seconds: 30));
+        Future<String> runProbe(String shell) async {
+          final result = await Process.run(shell, [
+            if (shell == 'cmd.exe') ...[
+              '/d',
+              '/c',
+              batch.path,
+            ] else ...[
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              command,
+            ],
+          ], environment: env).timeout(const Duration(seconds: 60));
+          expect(result.exitCode, 0, reason: '$shell: ${result.stderr}');
+          return result.stdout as String;
+        }
 
-        expect(result.exitCode, 0, reason: '${result.stderr}');
+        final baseline = await runProbe('cmd.exe');
         expect(
-          result.stdout as String,
-          contains('__monkeyssh_agent_npm_custom__=1'),
-          reason: '${result.stdout}\n${result.stderr}',
+          baseline,
+          contains('__monkeyssh_agent_npm_custom__=0'),
+          reason: baseline,
         );
+
+        npmrc.writeAsStringSync('registry=https://private.corp.example/npm/\n');
+        for (final shell in ['cmd.exe', 'powershell.exe']) {
+          final stdout = await runProbe(shell);
+          expect(
+            stdout,
+            contains('__monkeyssh_agent_npm_custom__=1'),
+            reason: '$shell: $stdout',
+          );
+        }
       },
       skip: !Platform.isWindows,
       tags: ['windows-ci'],
