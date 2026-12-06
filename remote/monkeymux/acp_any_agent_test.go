@@ -60,6 +60,9 @@ type anyTestAgent struct {
 	answer string
 	// usage is the body of a usage update the agent sends with a session.
 	usage string
+	// onPrompt, when set, handles session/prompt requests instead of the
+	// default reply loop.
+	onPrompt func(id json.RawMessage, session string, text string, update func(string, string), write func(string, ...any))
 
 	mu sync.Mutex
 	// refuse makes the agent refuse that many prompts.
@@ -68,6 +71,7 @@ type anyTestAgent struct {
 	prompts  []string
 	steers   []string
 	steerRaw []string
+	cancels  []string
 	initRaw  []string
 	// opened lists the sessions the agent was asked for: the method and,
 	// for a stored one, its id.
@@ -215,6 +219,7 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				}
 				a.mu.Lock()
 				a.prompts = append(a.prompts, strings.Join(texts, "\n<block>\n"))
+				onPrompt := a.onPrompt
 				answer := cmp.Or(a.answer, fmt.Sprintf("%s answer %d", a.id, len(a.prompts)))
 				refused := a.refuse > 0
 				if refused {
@@ -225,6 +230,14 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				blockInput := a.blockInputAfterPrompt
 				a.mu.Unlock()
 				id, session := message.ID, session
+				if onPrompt != nil {
+					text := strings.Join(texts, "\n<block>\n")
+					go onPrompt(id, session, text, update, write)
+					if blockInput != nil {
+						<-blockInput
+					}
+					continue
+				}
 				if refused {
 					write(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Overloaded"}}`, id)
 					continue
@@ -288,6 +301,10 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 					}
 					writeMu.Unlock()
 				}()
+			case "session/cancel":
+				a.mu.Lock()
+				a.cancels = append(a.cancels, message.Params.SessionID)
+				a.mu.Unlock()
 			case "":
 				replies <- string(message.Result)
 			}
@@ -1293,7 +1310,7 @@ func TestAnyAgentSteeringDeclinesUnsupportedAndLegacyBackends(t *testing.T) {
 		name      string
 		initExtra string
 	}{
-		{"unsupported", `,"agentInfo":{"name":"Copilot","version":"1.0.121"}`},
+		{"unsupported", `,"agentInfo":{"name":"Pi","version":"1.0.0"}`},
 		{"legacy codex", `,"agentInfo":{"name":"@agentclientprotocol/codex-acp","version":"2.3.9"},"_meta":{"steering":{"supported":true}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1334,6 +1351,115 @@ func TestAnyAgentSteeringDeclinesUnsupportedAndLegacyBackends(t *testing.T) {
 			rig.answer("p1")
 		})
 	}
+}
+
+func TestAnyAgentSteeringUsesConcurrentPromptForCopilot(t *testing.T) {
+	t.Run("waits for steered prompt after prior prompt cancels immediately", func(t *testing.T) {
+		dir := t.TempDir()
+		type heldPrompt struct {
+			id      json.RawMessage
+			session string
+			text    string
+			update  func(string, string)
+			write   func(string, ...any)
+		}
+		received := make(chan heldPrompt, 4)
+		copilot := &anyTestAgent{
+			id:        "copilot",
+			setup:     anyTestAlphaSetup,
+			initExtra: `,"agentInfo":{"name":"Copilot","version":"1.0.121"}`,
+			onPrompt: func(id json.RawMessage, session, text string, update func(string, string), write func(string, ...any)) {
+				received <- heldPrompt{id: id, session: session, text: text, update: update, write: write}
+			},
+		}
+		rig := newAnyTestRig(t, dir, copilot)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"start subagent"}]}}`, createdResult.SessionID)
+		p1 := <-received
+
+		rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"steer without cancel"}]}}`, createdResult.SessionID)
+		p2 := <-received
+		steerAnswer := rig.answer("st1")
+		anyTestContains(t, string(steerAnswer.Result), `"outcome":"injected"`)
+
+		copilot.mu.Lock()
+		gotSteers := len(copilot.steers)
+		gotCancels := len(copilot.cancels)
+		copilot.mu.Unlock()
+		if gotSteers != 0 || gotCancels != 0 {
+			t.Fatalf("copilot received steers=%d cancels=%d, want 0/0", gotSteers, gotCancels)
+		}
+		if p2.text != "steer without cancel" {
+			t.Fatalf("second prompt = %q, want %q", p2.text, "steer without cancel")
+		}
+
+		// Copilot resolves p1 as cancelled immediately while p2 and subagents keep running.
+		p1.write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}`, p1.id)
+		select {
+		case frame := <-rig.frames:
+			if string(frame.ID) == `"p1"` {
+				t.Fatalf("router settled p1 prematurely while steered prompt was still running: %s", frame.Result)
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		p2.update(p2.session, `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"steered ok"}}`)
+		p2.write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, p2.id)
+		finalAnswer := rig.answer("p1")
+		anyTestContains(t, string(finalAnswer.Result), `"stopReason":"end_turn"`)
+	})
+
+	t.Run("out of order completion and double steer return latest steer result", func(t *testing.T) {
+		dir := t.TempDir()
+		type heldPrompt struct {
+			id    json.RawMessage
+			text  string
+			write func(string, ...any)
+		}
+		received := make(chan heldPrompt, 4)
+		copilot := &anyTestAgent{
+			id:        "copilot",
+			setup:     anyTestAlphaSetup,
+			initExtra: `,"agentInfo":{"name":"Copilot","version":"1.0.121"}`,
+			onPrompt: func(id json.RawMessage, _ string, text string, _ func(string, string), write func(string, ...any)) {
+				received <- heldPrompt{id: id, text: text, write: write}
+			},
+		}
+		rig := newAnyTestRig(t, dir, copilot)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, createdResult.SessionID)
+		p1 := <-received
+
+		rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"second"}]}}`, createdResult.SessionID)
+		p2 := <-received
+		anyTestContains(t, string(rig.answer("st1").Result), `"outcome":"injected"`)
+
+		rig.send(`{"jsonrpc":"2.0","id":"st2","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"third"}]}}`, createdResult.SessionID)
+		p3 := <-received
+		anyTestContains(t, string(rig.answer("st2").Result), `"outcome":"injected"`)
+
+		// Latest steer finishes first with end_turn; older prompts resolve later with cancelled.
+		p3.write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, p3.id)
+		p2.write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}`, p2.id)
+		p1.write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}`, p1.id)
+
+		finalAnswer := rig.answer("p1")
+		anyTestContains(t, string(finalAnswer.Result), `"stopReason":"end_turn"`)
+	})
 }
 
 func TestAnyAgentSteeringHonorsCancelAndTimeout(t *testing.T) {

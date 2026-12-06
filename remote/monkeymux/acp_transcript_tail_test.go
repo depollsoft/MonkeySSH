@@ -635,6 +635,28 @@ func TestAcpTranscriptV2ConcurrentSteerPreservesPromptEchoAndDropsCancelledUnins
 	)
 }
 
+func TestAcpTranscriptV1ConcurrentSteerPreservesPromptEcho(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.mu.Lock()
+	bridge.initializeResult = json.RawMessage(`{"protocolVersion":1,"agentInfo":{"name":"Copilot","version":"1.0.121"}}`)
+	bridge.mu.Unlock()
+
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	transcriptTestPrompt(t, bridge, "session/prompt", 2, "steer")
+	// Delayed echoes for both prompts suppress without duplicating either entry.
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "steer"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "steered reply"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}`)
+
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "original"},
+		transcriptTestUpdate{"user_message_chunk", "steer"},
+		transcriptTestUpdate{"agent_message_chunk", "steered reply"},
+	)
+}
+
 func TestAcpTranscriptFollowsAnEchoStreamedInPieces(t *testing.T) {
 	bridge := newTestAcpBridge()
 	transcriptTestPrompt(t, bridge, "session/prompt", 1, "hello world")

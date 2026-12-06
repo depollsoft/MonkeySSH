@@ -258,7 +258,7 @@ func (p *acpBridgePushSignals) observeProviderResponseLocked(id string, busy fun
 	if prompt.settled {
 		return
 	}
-	if busy != nil && busy(sessionID) {
+	if (busy != nil && busy(sessionID)) || p.promptInFlightLocked(sessionID) {
 		if p.heldTurns == nil {
 			p.heldTurns = map[string]struct{}{}
 		}

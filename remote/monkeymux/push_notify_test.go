@@ -948,6 +948,61 @@ func TestAcpBridgeCountsPushSignals(t *testing.T) {
 	}
 }
 
+func TestAcpBridgeConcurrentV1PromptsCountSingleCompletion(t *testing.T) {
+	t.Parallel()
+	bridge := newTestAcpBridge()
+
+	// Concurrent steer where prompt 1 resolves first (cancelled) while prompt 2 is still running.
+	p1 := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":"s1"}}`))
+	p2 := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"p2","method":"session/prompt","params":{"sessionId":"s1"}}`))
+	if _, ok := bridge.trackClientRequest(p1); !ok {
+		t.Fatal("p1 not tracked")
+	}
+	if _, ok := bridge.trackClientRequest(p2); !ok {
+		t.Fatal("p2 not tracked")
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"p1","result":{"stopReason":"cancelled"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 0 {
+		t.Fatalf("completed turns after superseded p1 = %d, want 0", info.CompletedTurns)
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"p2","result":{"stopReason":"end_turn"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 1 {
+		t.Fatalf("completed turns after p2 = %d, want 1", info.CompletedTurns)
+	}
+
+	// Out-of-order completion where prompt 4 resolves before superseded prompt 3.
+	p3 := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"p3","method":"session/prompt","params":{"sessionId":"s1"}}`))
+	p4 := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"p4","method":"session/prompt","params":{"sessionId":"s1"}}`))
+	if _, ok := bridge.trackClientRequest(p3); !ok {
+		t.Fatal("p3 not tracked")
+	}
+	if _, ok := bridge.trackClientRequest(p4); !ok {
+		t.Fatal("p4 not tracked")
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"p4","result":{"stopReason":"end_turn"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 1 {
+		t.Fatalf("completed turns after early p4 = %d, want 1", info.CompletedTurns)
+	}
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"p3","result":{"stopReason":"cancelled"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 2 {
+		t.Fatalf("completed turns after late p3 = %d, want 2", info.CompletedTurns)
+	}
+
+	// Untracking a failed concurrent write settles a turn held waiting on it.
+	p5 := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"p5","method":"session/prompt","params":{"sessionId":"s1"}}`))
+	p6 := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"p6","method":"session/prompt","params":{"sessionId":"s1"}}`))
+	_, _ = bridge.trackClientRequest(p5)
+	p6ID, _ := bridge.trackClientRequest(p6)
+	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"p5","result":{"stopReason":"end_turn"}}`), "", nil)
+	if info := bridge.snapshot(); info.CompletedTurns != 2 {
+		t.Fatalf("completed turns while p6 tracked = %d, want 2", info.CompletedTurns)
+	}
+	bridge.untrackClientRequest(p6ID)
+	if info := bridge.snapshot(); info.CompletedTurns != 3 {
+		t.Fatalf("completed turns after untracking failed p6 = %d, want 3", info.CompletedTurns)
+	}
+}
+
 func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 	const bridgeID = "0123456789abcdef0123456789abcdef"
 	h := newPushTestHarness(t)

@@ -597,9 +597,10 @@ final class AcpSessionState {
 
   /// Whether a queued message can steer the active turn.
   ///
-  /// Agents advertising `_session/steering` or speaking ACP v2 accept steering
-  /// natively; other initialized agents interrupt the active turn with
-  /// `session/cancel` and send the steered message next.
+  /// Agents advertising `_session/steering`, speaking ACP v2, or Copilot CLI
+  /// accept steering without `session/cancel`; other initialized agents
+  /// interrupt the active turn with `session/cancel` and send the steered
+  /// message next.
   bool get canSteerQueuedPrompt =>
       attached &&
       status == AcpConnectionStatus.ready &&

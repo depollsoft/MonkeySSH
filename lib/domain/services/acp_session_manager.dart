@@ -4720,6 +4720,7 @@ class _QueuedAcpPrompt {
   final String localMessageId;
   String idempotencyKey;
   int encodedBytes;
+  bool superseded = false;
   final Completer<AcpPromptResult> completer = Completer<AcpPromptResult>();
 }
 
@@ -9080,6 +9081,16 @@ class _SessionController {
         sessionId: sessionId,
       );
     }
+    if (isAcpCopilotProvider(
+      providerId: _key.providerId,
+      agentInfo: steerAttachment.initialization?.agentInfo,
+    )) {
+      return _steerViaConcurrentV1Prompt(
+        queued,
+        steerAttachment: steerAttachment,
+        sessionId: sessionId,
+      );
+    }
     return _interruptAndSteerQueuedPrompt(
       queued,
       steerAttachment: steerAttachment,
@@ -9684,6 +9695,331 @@ class _SessionController {
     }
   }
 
+  Future<AcpSteeringOutcome?> _steerViaConcurrentV1Prompt(
+    _QueuedAcpPrompt queued, {
+    required _BridgeAttachment steerAttachment,
+    required String sessionId,
+  }) async {
+    if (!_promptActive && !_detachedTurnInFlight) {
+      return AcpSteeringOutcome.declined;
+    }
+    final messageId = queued.localMessageId;
+    _applyReceivedSessionUpdates();
+    _timelineBuilder.expectSteerEcho(messageId, queued.content);
+    _update((s) => s.copyWith(steeringMessageId: messageId));
+    final sentCompleter = Completer<void>();
+    var sent = false;
+    final promptFuture = steerAttachment.client.prompt(
+      sessionId: sessionId,
+      content: queued.content,
+      onSent: () {
+        sent = true;
+        if (!sentCompleter.isCompleted) {
+          sentCompleter.complete();
+        }
+      },
+    );
+    unawaited(
+      promptFuture.then<void>(
+        (_) {
+          if (!sentCompleter.isCompleted) {
+            sentCompleter.complete();
+          }
+        },
+        onError: (Object _, StackTrace _) {
+          if (!sentCompleter.isCompleted) {
+            sentCompleter.complete();
+          }
+        },
+      ),
+    );
+    await sentCompleter.future;
+
+    if (!sent) {
+      _timelineBuilder.forgetSteerEcho(messageId);
+      AcpTimeline? timeline;
+      if (!_promptQueue.contains(queued)) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.completeError(
+            isHeldElsewhere
+                ? const AcpInputHeldElsewhereException(
+                    delivery: AcpInputDelivery.notSent,
+                  )
+                : const AcpPromptNotSentException(),
+          );
+        }
+        timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+      } else {
+        timeline = _timelineBuilder.restoreQueuedUserPrompt(
+          messageId,
+          queueOrder: [for (final item in _promptQueue) item.localMessageId],
+        );
+      }
+      if (!_disposed) {
+        _update(
+          (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+        );
+        unawaited(_drainPromptQueue());
+      }
+      return AcpSteeringOutcome.declined;
+    }
+
+    if (_promptQueue.remove(queued)) {
+      _queuedPromptBytes -= queued.encodedBytes;
+    }
+    final detached =
+        _disposed ||
+        !identical(attachment, steerAttachment) ||
+        _key.acpSessionId != sessionId ||
+        !_holdsAttachment ||
+        !_state.attached ||
+        _state.status != AcpConnectionStatus.ready;
+    if (detached) {
+      if (!_disposed) {
+        _applyReceivedSessionUpdates();
+        final timeline = _timelineBuilder.markLocalUserPromptSent(messageId);
+        _update(
+          (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+        );
+      }
+      if (!_disposed && isHeldElsewhere) {
+        _completeHeldElsewherePrompt(queued, steerAttachment);
+      } else {
+        unawaited(
+          promptFuture.then<void>(
+            (result) {
+              if (!queued.completer.isCompleted) {
+                queued.completer.complete(result);
+              }
+            },
+            onError: (Object error, StackTrace stackTrace) {
+              if (error is AcpRemoteException &&
+                  AcpCopilotEventBridge.isDeadSessionError(error)) {
+                steerAttachment.markTerminated();
+              }
+              if (!queued.completer.isCompleted) {
+                queued.completer.completeError(error, stackTrace);
+              }
+            },
+          ),
+        );
+      }
+      return null;
+    }
+
+    final previousActive = _activePrompt;
+    if (previousActive != null) {
+      previousActive.superseded = true;
+    }
+    if (_detachedTurnInFlight) {
+      _stopDetachedTurnMonitor(keepPendingSetupRefresh: true);
+    }
+    _applyReceivedSessionUpdates();
+    final outputAtDispatch = _rootOutputRevision;
+    final dispatchedTimeline = _timelineBuilder.markLocalUserPromptSent(
+      messageId,
+    );
+    _promptActive = true;
+    final drainDone = Completer<void>();
+    _promptDrainDone = drainDone;
+    _activePrompt = queued;
+    final turnToken = ++_activeTurnToken;
+    if (_backgroundWork.endAgentTurn()) {
+      _unpromptedTurnGeneration++;
+    }
+    _update(
+      (s) => s.copyWith(
+        clearSteeringMessageId: true,
+        backgroundWork: _effectiveBackgroundWork(),
+        promptStatus: s.promptStatus == AcpPromptStatus.cancelling
+            ? AcpPromptStatus.cancelling
+            : AcpPromptStatus.streaming,
+        activeTurnToken: turnToken,
+        clearLastStopReason: true,
+        clearError: true,
+        lastActivityAt: _clock(),
+        timeline: dispatchedTimeline,
+      ),
+    );
+    unawaited(
+      _finishAdoptedConcurrentV1Turn(
+        queued,
+        promptFuture,
+        promptAttachment: steerAttachment,
+        outputAtDispatch: outputAtDispatch,
+        drainDone: drainDone,
+      ),
+    );
+    return AcpSteeringOutcome.injected;
+  }
+
+  Future<void> _finishAdoptedConcurrentV1Turn(
+    _QueuedAcpPrompt queued,
+    Future<AcpPromptResult> promptFuture, {
+    required _BridgeAttachment promptAttachment,
+    required int outputAtDispatch,
+    required Completer<void> drainDone,
+  }) async {
+    try {
+      final result = await promptFuture;
+      if (queued.superseded || !identical(_promptDrainDone, drainDone)) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.complete(result);
+        }
+        return;
+      }
+      if (result.messageId case final remoteMessageId?
+          when remoteMessageId.isNotEmpty) {
+        _correlateUserPromptMessageId(
+          sessionId: _key.acpSessionId,
+          localMessageId: queued.localMessageId,
+          remoteMessageId: remoteMessageId,
+        );
+      }
+      await _refreshDetachedSetupIfPending(promptAttachment);
+      if (queued.superseded || !identical(_promptDrainDone, drainDone)) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.complete(result);
+        }
+        return;
+      }
+      if (_disposed ||
+          !identical(attachment, promptAttachment) ||
+          !_holdsAttachment ||
+          !_state.attached ||
+          _state.status == AcpConnectionStatus.detached) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.complete(result);
+        }
+        return;
+      }
+      final endedTimeline = _endPromptTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          timeline: endedTimeline,
+          promptStatus: AcpPromptStatus.idle,
+          lastStopReason: result.stopReason,
+          lastTurnUsage: result.usage,
+          clearLastTurnUsage: result.usage == null,
+          lastActivityAt: _clock(),
+        ),
+      );
+      if (!queued.completer.isCompleted) {
+        queued.completer.complete(result);
+      }
+    } on Object catch (error, stackTrace) {
+      if (error is AcpRemoteException &&
+          AcpCopilotEventBridge.isDeadSessionError(error)) {
+        promptAttachment.markTerminated();
+      }
+      if (queued.superseded || !identical(_promptDrainDone, drainDone)) {
+        if (!queued.completer.isCompleted) {
+          if (error is AcpRequestCancelledException) {
+            queued.completer.complete(
+              const AcpPromptResult(stopReason: AcpStopReason.cancelled),
+            );
+          } else {
+            queued.completer.completeError(error, stackTrace);
+          }
+        }
+        return;
+      }
+      final detached =
+          !identical(attachment, promptAttachment) ||
+          !_holdsAttachment ||
+          !_state.attached ||
+          _state.status == AcpConnectionStatus.detached;
+      if (detached && isHeldElsewhere) {
+        _completeHeldElsewherePrompt(queued, promptAttachment);
+        return;
+      }
+      if (_disposed || detached) {
+        if (!queued.completer.isCompleted) {
+          queued.completer.completeError(error, stackTrace);
+        }
+        return;
+      }
+      if (error is AcpRequestCancelledException) {
+        const result = AcpPromptResult(stopReason: AcpStopReason.cancelled);
+        await _refreshDetachedSetupIfPending(promptAttachment);
+        if (queued.superseded || !identical(_promptDrainDone, drainDone)) {
+          if (!queued.completer.isCompleted) {
+            queued.completer.complete(result);
+          }
+          return;
+        }
+        if (_disposed ||
+            !identical(attachment, promptAttachment) ||
+            !_holdsAttachment ||
+            !_state.attached ||
+            _state.status == AcpConnectionStatus.detached) {
+          if (!queued.completer.isCompleted) {
+            queued.completer.complete(result);
+          }
+          return;
+        }
+        final endedTimeline = _endPromptTurn();
+        _update(
+          (s) => s.copyWith(
+            backgroundWork: _effectiveBackgroundWork(),
+            timeline: endedTimeline,
+            promptStatus: AcpPromptStatus.idle,
+            lastStopReason: result.stopReason,
+            lastActivityAt: _clock(),
+          ),
+        );
+        if (!queued.completer.isCompleted) {
+          queued.completer.complete(result);
+        }
+        return;
+      }
+      _applyReceivedSessionUpdates();
+      final midTurn =
+          error is AcpRemoteException &&
+          _rootOutputRevision != outputAtDispatch;
+      final rolledBackTimeline = midTurn
+          ? _timelineBuilder.snapshot()
+          : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
+      final mapped = _mapClientError(error);
+      _backgroundWork.endAgentTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          status: mapped.kind.requiresAuthentication
+              ? AcpConnectionStatus.authenticationRequired
+              : s.status,
+          pendingAuthentication: mapped.kind.requiresAuthentication,
+          promptStatus: AcpPromptStatus.idle,
+          error: mapped,
+          timeline: rolledBackTimeline,
+        ),
+      );
+      if (!queued.completer.isCompleted) {
+        queued.completer.completeError(
+          midTurn ? AcpPromptFailedMidTurnException(error) : error,
+          stackTrace,
+        );
+      }
+    } finally {
+      final ownsTurn = identical(_promptDrainDone, drainDone);
+      if (ownsTurn) {
+        if (identical(_activePrompt, queued)) {
+          _activePrompt = null;
+        }
+        _promptActive = false;
+        _promptDrainDone = null;
+      }
+      if (!drainDone.isCompleted) {
+        drainDone.complete();
+      }
+      _scheduleRecentPersistence();
+      if (!_disposed && ownsTurn) {
+        unawaited(_drainPromptQueue());
+      }
+    }
+  }
+
   Future<AcpSteeringOutcome?> _interruptAndSteerQueuedPrompt(
     _QueuedAcpPrompt queued, {
     required _BridgeAttachment steerAttachment,
@@ -9947,6 +10283,12 @@ class _SessionController {
             }
             result = ackOrResult;
           }
+          if (queued.superseded || !identical(_promptDrainDone, drainDone)) {
+            if (!queued.completer.isCompleted) {
+              queued.completer.complete(result);
+            }
+            break;
+          }
           final endedTimeline = _endPromptTurn();
           _update(
             (s) => s.copyWith(
@@ -9969,6 +10311,18 @@ class _SessionController {
           if (error is AcpRemoteException &&
               AcpCopilotEventBridge.isDeadSessionError(error)) {
             promptAttachment.markTerminated();
+          }
+          if (queued.superseded || !identical(_promptDrainDone, drainDone)) {
+            if (!queued.completer.isCompleted) {
+              if (error is AcpRequestCancelledException) {
+                queued.completer.complete(
+                  const AcpPromptResult(stopReason: AcpStopReason.cancelled),
+                );
+              } else {
+                queued.completer.completeError(error, stackTrace);
+              }
+            }
+            break;
           }
           final detached =
               !identical(attachment, promptAttachment) ||
@@ -10056,9 +10410,9 @@ class _SessionController {
         }
       }
     } finally {
-      _activePrompt = null;
-      _promptActive = false;
       if (identical(_promptDrainDone, drainDone)) {
+        _activePrompt = null;
+        _promptActive = false;
         _promptDrainDone = null;
       }
       if (!drainDone.isCompleted) {

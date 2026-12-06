@@ -631,9 +631,9 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		messageIDStr = fmt.Sprintf("monkeymux-input-%s-%d", b.id, b.transcript.serial)
 		messageID, _ = json.Marshal(messageIDStr)
 	}
-	concurrentV2Steer := method == "session/prompt" &&
-		b.isAcpV2Locked() &&
+	concurrentSteer := method == "session/prompt" &&
 		b.push.hasActiveTurnExcludingLocked(prompt.SessionID, id)
+	concurrentV2Steer := concurrentSteer && b.isAcpV2Locked()
 	if method == "_session/steering" {
 		if b.transcript.steering == nil {
 			b.transcript.steering = make(map[string]struct{})
@@ -648,7 +648,7 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			concurrentV2Steer: concurrentV2Steer,
 		}
 	}
-	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering" || concurrentV2Steer, prompt.Prompt)
+	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering" || concurrentSteer, prompt.Prompt)
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
 	for _, block := range prompt.Prompt {
