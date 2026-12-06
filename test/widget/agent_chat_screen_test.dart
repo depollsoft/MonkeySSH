@@ -5164,9 +5164,14 @@ void main() {
       );
       await tester.enterText(field, 'change direction');
       await tester.pump();
-      await tester.longPress(findTooltip('Queue message'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      final gesture = await tester.startGesture(
+        tester.getCenter(findTooltip('Queue message')),
+      );
+      await gesture.moveBy(const Offset(0, -30));
+      await tester.pump();
+      await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+      await tester.pump();
+      await gesture.up();
       await tester.pumpAndSettle();
 
       expect(manager.sentPromptKeys, [session.key]);
@@ -5249,9 +5254,14 @@ void main() {
       await tester.tap(find.text('Choose file'));
       await tester.pumpAndSettle();
 
-      await tester.longPress(findTooltip('Queue message'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      final gesture = await tester.startGesture(
+        tester.getCenter(findTooltip('Queue message')),
+      );
+      await gesture.moveBy(const Offset(0, -30));
+      await tester.pump();
+      await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+      await tester.pump();
+      await gesture.up();
       await tester.pump();
       await started.future;
 
@@ -5374,9 +5384,14 @@ void main() {
       await tester.enterText(field, 'keep for handoff');
       await tester.pump();
 
-      await tester.longPress(findTooltip('Queue message'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      final gesture = await tester.startGesture(
+        tester.getCenter(findTooltip('Queue message')),
+      );
+      await gesture.moveBy(const Offset(0, -30));
+      await tester.pump();
+      await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+      await tester.pump();
+      await gesture.up();
       await tester.pump();
       await uploadStarted.future;
 
