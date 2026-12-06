@@ -97,6 +97,9 @@ final class _FakeInlineProcess implements AcpInlineTerminalProcess {
       utf8.decode(written.expand((chunk) => chunk).toList());
 }
 
+const _onePixelPngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
 AcpSessionKey _key() => AcpSessionKey.of(
   hostId: 1,
   providerId: 'copilot',
@@ -451,6 +454,241 @@ void main() {
       await processes[1].outputController.close();
       await tester.pump();
       expect(find.text('exit 0'), findsOneWidget);
+    });
+
+    group('once the command settles', () {
+      late List<_FakeInlineProcess> processes;
+      late AcpInlineTerminalSession session;
+
+      Future<void> pumpCard(
+        WidgetTester tester, {
+        ValueNotifier<double>? width,
+      }) async {
+        processes = <_FakeInlineProcess>[];
+        session = AcpInlineTerminalSession(
+          id: 'inline-fit',
+          command: 'ls',
+          fallbackStartDelay: Duration.zero,
+          start:
+              ({required command, required columns, required rows, cwd}) async {
+                final proc = _FakeInlineProcess();
+                processes.add(proc);
+                return proc;
+              },
+        );
+        addTearDown(session.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: ValueListenableBuilder<double>(
+                  valueListenable: width ?? ValueNotifier<double>(800),
+                  builder: (context, width, child) =>
+                      SizedBox(width: width, child: child),
+                  child: AcpInlineTerminalCard(
+                    entry: session.toTimelineEntry(),
+                    session: session,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      Future<void> finish(
+        WidgetTester tester,
+        _FakeInlineProcess process,
+      ) async {
+        process.exit.complete(0);
+        await process.outputController.close();
+        await tester.pump();
+        await tester.pumpAndSettle();
+      }
+
+      Finder viewport() =>
+          find.byKey(const ValueKey('acp-inline-terminal-viewport-inline-fit'));
+
+      Finder divider() => find.descendant(
+        of: find.byType(AcpInlineTerminalCard),
+        matching: find.byType(Divider),
+      );
+
+      double lineHeight(WidgetTester tester) => tester
+          .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+          .renderTerminal
+          .lineHeight;
+
+      testWidgets('shrinks to short output and disappears without output', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+
+        processes.single.emit('one\r\ntwo\r\n');
+        await tester.pump();
+        // Still running: the box keeps its full height.
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+
+        await finish(tester, processes.single);
+        expect(find.text('exit 0'), findsOneWidget);
+        expect(tester.getSize(viewport()).height, 2 * lineHeight(tester) + 12);
+        expect(findTooltip('Expand terminal'), findsNothing);
+        expect(divider(), findsOneWidget);
+
+        // Running again restores the full box while the command runs.
+        await tester.tap(findTooltip('Run again'));
+        await tester.pumpAndSettle();
+        expect(processes, hasLength(2));
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+        expect(findTooltip('Expand terminal'), findsOneWidget);
+
+        await finish(tester, processes.last);
+        expect(tester.getSize(viewport()).height, 0);
+        expect(divider(), findsNothing);
+        expect(findTooltip('Expand terminal'), findsNothing);
+        expect(findTooltip('Run again'), findsOneWidget);
+      });
+
+      testWidgets('keeps the full box when output fills it', (tester) async {
+        await pumpCard(tester);
+        processes.single.emit(
+          List<String>.generate(40, (i) => 'line $i').join('\r\n'),
+        );
+        await tester.pump();
+        await finish(tester, processes.single);
+
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+        expect(findTooltip('Expand terminal'), findsOneWidget);
+        expect(divider(), findsOneWidget);
+      });
+
+      testWidgets('counts inverse and underlined spaces as output', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        processes.single.emit('\x1b[7m   \x1b[0m\r\n\r\n\x1b[4m   \x1b[0m');
+        await tester.pump();
+        await finish(tester, processes.single);
+
+        expect(tester.getSize(viewport()).height, 3 * lineHeight(tester) + 12);
+      });
+
+      testWidgets('refits when a resize rewraps the output', (tester) async {
+        final width = ValueNotifier<double>(400);
+        addTearDown(width.dispose);
+        Future<void> resizeTo(double value) async {
+          width.value = value;
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          await tester.pumpAndSettle();
+        }
+
+        await pumpCard(tester, width: width);
+        processes.single.emit('x' * (session.terminal.viewWidth + 5));
+        await tester.pump();
+        await finish(tester, processes.single);
+        expect(tester.getSize(viewport()).height, 2 * lineHeight(tester) + 12);
+
+        await resizeTo(800);
+        expect(tester.getSize(viewport()).height, lineHeight(tester) + 12);
+
+        // Rewrapping onto two rows scrolls the first into scrollback, so the
+        // card goes back to the full box instead of clipping to one row.
+        await resizeTo(400);
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+        expect(findTooltip('Expand terminal'), findsOneWidget);
+      });
+
+      testWidgets('keeps the full box while an image is placed', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        await tester.runAsync(() async {
+          // Written straight to the terminal so the image decodes in real
+          // async rather than in the test's fake zone.
+          session.terminal.write(
+            '\x1b_Ga=T,f=100,c=4,r=2;$_onePixelPngBase64\x1b\\',
+          );
+          for (var waited = 0; waited < 2000; waited += 20) {
+            if (session.terminal.graphics.hasPlacements) break;
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        });
+        expect(session.terminal.graphics.hasPlacements, isTrue);
+        await finish(tester, processes.single);
+
+        expect(session.settledOutputRows, isNull);
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+      });
+
+      testWidgets('keeps the full box while an image is still decoding', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        // Outside runAsync the decode cannot finish, so the command exits with
+        // the image still pending.
+        processes.single.emit(
+          '\x1b_Ga=T,f=100,c=4,r=2;$_onePixelPngBase64\x1b\\',
+        );
+        await tester.pump();
+        await finish(tester, processes.single);
+
+        expect(session.terminal.graphics.hasPlacements, isFalse);
+        expect(session.settledOutputRows, isNull);
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+      });
+
+      testWidgets('keeps the terminal rows while Run again grows the box', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        final rows = session.terminal.viewHeight;
+        processes.single.emit('one\r\ntwo\r\n');
+        await tester.pump();
+        await finish(tester, processes.single);
+        expect(tester.getSize(viewport()).height, 2 * lineHeight(tester) + 12);
+
+        await tester.tap(findTooltip('Run again'));
+        for (var frame = 0; frame < 15; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(session.terminal.viewHeight, rows);
+        }
+        await tester.pumpAndSettle();
+        expect(session.terminal.viewHeight, rows);
+        expect(
+          processes.last.resizes.map((size) => size.$2),
+          everyElement(rows),
+        );
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+      });
     });
   });
 

@@ -32,6 +32,8 @@ const double kAcpInlineTerminalCompactHeight = 210;
 /// Expanded height of an inline miniature terminal viewport.
 const double kAcpInlineTerminalExpandedHeight = 360;
 
+const double _kInlineTerminalPadding = 6;
+
 /// Supplies live inline terminal sessions and keyboard/focus integration to
 /// [AcpInlineTerminalCard] instances inside an [AcpMessageThread].
 class AcpInlineTerminalScope extends InheritedWidget {
@@ -132,6 +134,8 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
   bool _reportedFocused = false;
   bool _copied = false;
   Timer? _copiedResetTimer;
+  (String, double, TargetPlatform, TextScaler)? _cellHeightKey;
+  double _cellHeight = 0;
 
   AcpInlineTerminalScope? _scope;
 
@@ -223,6 +227,28 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
     }
     _wasInteractive = interactive;
     setState(() {});
+  }
+
+  double _resolveCellHeight({
+    required String fontFamily,
+    required double fontSize,
+    required TargetPlatform platform,
+    required TextScaler textScaler,
+    required TerminalStyle textStyle,
+    required TerminalTheme theme,
+  }) {
+    final key = (fontFamily, fontSize, platform, textScaler);
+    if (key != _cellHeightKey) {
+      final painter = MonkeyTerminalPainter(
+        theme: theme,
+        textStyle: textStyle,
+        textScaler: textScaler,
+      );
+      _cellHeight = painter.cellSize.height;
+      painter.dispose();
+      _cellHeightKey = key;
+    }
+    return _cellHeight;
   }
 
   void _onFocusChanged() {
@@ -381,21 +407,51 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
         session.plainTextSnapshot().isEmpty;
 
     Widget? viewport;
+    // Once the command settles, a viewport its output does not fill shrinks
+    // to the output rows, or to nothing when there is no output.
+    double? settledHeight;
+    var hideExpandToggle = false;
     if (session != null && !showUnavailablePlaceholder) {
+      final xtermTheme = terminalTheme.toXtermTheme();
+      final textStyle = TerminalStyle.fromTextStyle(
+        resolveMonospaceTextStyle(
+          fontFamily,
+          platform: theme.platform,
+          fontSize: fontSize,
+        ),
+      );
+      final outputRows = session.settledOutputRows;
+      final terminalRows = session.terminal.viewHeight;
+      // While settled the view is laid out at exactly its current grid
+      // height, so it keeps its rows (no resize) and the grid starts at the
+      // top padding, where the clip below keeps the output rows.
+      double? gridHeight;
+      if (outputRows != null && outputRows < terminalRows) {
+        final cellHeight = _resolveCellHeight(
+          fontFamily: fontFamily,
+          fontSize: fontSize,
+          platform: theme.platform,
+          textScaler: MediaQuery.textScalerOf(context),
+          textStyle: textStyle,
+          theme: xtermTheme,
+        );
+        final fitted = outputRows == 0
+            ? 0.0
+            : outputRows * cellHeight + 2 * _kInlineTerminalPadding;
+        if (fitted < viewportHeight) {
+          settledHeight = fitted;
+          gridHeight = terminalRows * cellHeight + 2 * _kInlineTerminalPadding;
+          hideExpandToggle = fitted <= kAcpInlineTerminalCompactHeight;
+        }
+      }
       Widget terminalView = MonkeyTerminalView(
         session.terminal,
         key: ValueKey('acp-inline-terminal-view-${widget.entry.id}'),
         focusNode: _focusNode,
         cursorFocusNode: isMobile ? _focusNode : null,
-        theme: terminalTheme.toXtermTheme(),
-        textStyle: TerminalStyle.fromTextStyle(
-          resolveMonospaceTextStyle(
-            fontFamily,
-            platform: theme.platform,
-            fontSize: fontSize,
-          ),
-        ),
-        padding: const EdgeInsets.all(6),
+        theme: xtermTheme,
+        textStyle: textStyle,
+        padding: const EdgeInsets.all(_kInlineTerminalPadding),
         keyboardAppearance: keyboardAppearance,
         readOnly: !interactive,
         hardwareKeyboardOnly: isMobile,
@@ -427,15 +483,34 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
         );
       }
       viewport = AnimatedContainer(
+        key: ValueKey('acp-inline-terminal-viewport-${widget.entry.id}'),
         duration: reduceMotion
             ? Duration.zero
             : const Duration(milliseconds: 160),
         curve: Curves.easeOutCubic,
-        height: viewportHeight,
+        height: settledHeight ?? viewportHeight,
         color: terminalTheme.background,
-        child: terminalView,
+        // The view takes its target height at once and the animated box only
+        // clips it, so the terminal (and the remote PTY) never passes through
+        // the rows of an animation frame. When settled, the clip ends above
+        // the bottom padding so the row after the output (often holding the
+        // cursor) does not peek into it.
+        child: Padding(
+          padding: EdgeInsets.only(
+            bottom: gridHeight == null ? 0 : _kInlineTerminalPadding,
+          ),
+          child: ClipRect(
+            child: OverflowBox(
+              alignment: Alignment.topCenter,
+              minHeight: gridHeight ?? viewportHeight,
+              maxHeight: gridHeight ?? viewportHeight,
+              child: terminalView,
+            ),
+          ),
+        ),
       );
     }
+    final hasBody = settledHeight != 0;
 
     return DecoratedBox(
       key: ValueKey('acp-inline-terminal-card-${widget.entry.id}'),
@@ -543,7 +618,9 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                               : surfaces.mutedText,
                           onTap: () => unawaited(_copyOutput()),
                         ),
-                        if (session != null && !showUnavailablePlaceholder)
+                        if (session != null &&
+                            !showUnavailablePlaceholder &&
+                            !hideExpandToggle)
                           _HeaderActionButton(
                             tooltip: session.expandedHeight
                                 ? 'Compact terminal'
@@ -559,7 +636,7 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                   ),
                 ),
               ),
-              Divider(height: 1, color: surfaces.divider),
+              if (hasBody) Divider(height: 1, color: surfaces.divider),
               if (showUnavailablePlaceholder)
                 Padding(
                   padding: const EdgeInsets.symmetric(
