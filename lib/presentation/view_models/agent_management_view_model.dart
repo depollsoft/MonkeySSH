@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -45,12 +46,15 @@ class AgentManagementViewModel extends ChangeNotifier {
   final Map<String, TerminalTranscript> actionOutput =
       <String, TerminalTranscript>{};
   bool refreshing = false;
+  bool backgroundRefreshing = false;
   bool checkingUsage = false;
   final Set<String> checkingUsageIds = <String>{};
   bool _hasTrackedUsageIds = false;
   int usageGeneration = 0;
+  int _refreshGeneration = 0;
   Map<String, AgentUsage> usage = {};
   Timer? _usageClock;
+  StreamSubscription<List<AgentRuntimeInfo>>? _discoveryProgressSubscription;
   bool updatingAll = false;
   String? refreshError;
   final Set<String> queuedActions = <String>{};
@@ -60,17 +64,18 @@ class AgentManagementViewModel extends ChangeNotifier {
 
   bool get busy => updatingAll || runningActions.isNotEmpty;
 
+  /// Whether either a foreground or background version refresh is in flight.
+  bool get isRefreshing => refreshing || backgroundRefreshing;
+
   bool isCheckingUsage(String id) =>
       checkingUsage && (!_hasTrackedUsageIds || checkingUsageIds.contains(id));
 
   void initialize() {
-    // Open on the last probe of this connection when there is one, so the
-    // refresh below updates rows in place instead of replacing placeholders.
+    // Open on the last probe of this connection (or persisted host snapshot)
+    // when there is one, so the refresh below updates rows in place without
+    // locking actions or rebuilding from placeholders.
     final cached = service().cachedState(session());
-    if (cached != null &&
-        !cached.runtimes.every(
-          (runtime) => runtime.status == AgentRuntimeStatus.failed,
-        )) {
+    if (cached != null && _hasUsableRuntimes(cached.runtimes)) {
       runtimes = List.of(cached.runtimes);
       usage = Map.of(cached.usage);
     } else {
@@ -81,17 +86,123 @@ class AgentManagementViewModel extends ChangeNotifier {
             status: AgentRuntimeStatus.checking,
           ),
       ];
+      unawaited(_hydrateDiskCacheIfNeeded());
     }
+    _subscribeDiscoveryProgress();
     _usageClock = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted && usage.isNotEmpty) notifyListeners();
     });
     unawaited(refresh(automatic: true));
   }
 
+  bool _hasUsableRuntimes(List<AgentRuntimeInfo> list) =>
+      list.isNotEmpty &&
+      !list.every(
+        (runtime) =>
+            runtime.status == AgentRuntimeStatus.failed ||
+            runtime.status == AgentRuntimeStatus.checking,
+      );
+
+  Future<void> _hydrateDiskCacheIfNeeded() async {
+    try {
+      await service().ensureDiskCacheLoaded();
+    } on Object {
+      return;
+    }
+    if (!mounted) return;
+    if (_hasUsableRuntimes(runtimes)) return;
+    final cached = service().cachedState(session());
+    if (cached == null || !_hasUsableRuntimes(cached.runtimes)) return;
+    _change(() {
+      runtimes = List.of(cached.runtimes);
+      if (usage.isEmpty && cached.usage.isNotEmpty) {
+        usage = Map.of(cached.usage);
+      }
+      if (refreshing && !busy) {
+        refreshing = false;
+        backgroundRefreshing = true;
+      }
+    });
+  }
+
+  void _subscribeDiscoveryProgress() {
+    _discoveryProgressSubscription?.cancel();
+    Stream<List<AgentRuntimeInfo>>? stream;
+    try {
+      stream = service().watchDiscoveryProgress(session());
+    } on Object {
+      stream = null;
+    }
+    if (stream == null) return;
+    _discoveryProgressSubscription = stream.listen((partial) {
+      if (!mounted || !isRefreshing || busy) return;
+      final merged = _mergeProgressiveDiscovery(partial);
+      _change(() => runtimes = merged);
+    });
+  }
+
+  List<AgentRuntimeInfo> _mergeProgressiveDiscovery(
+    List<AgentRuntimeInfo> partial,
+  ) {
+    final known = {
+      for (final runtime in runtimes) runtime.definition.id: runtime,
+    };
+    return [
+      for (final fresh in partial)
+        if (fresh.status == AgentRuntimeStatus.checking)
+          known[fresh.definition.id] ?? fresh
+        else
+          switch (known[fresh.definition.id]) {
+            final previous?
+                when fresh.status == AgentRuntimeStatus.installed &&
+                    (previous.status == AgentRuntimeStatus.installed ||
+                        previous.status ==
+                            AgentRuntimeStatus.updateAvailable) &&
+                    previous.executablePath == fresh.executablePath &&
+                    (fresh.installedVersion == null ||
+                        fresh.installedVersion == previous.installedVersion) =>
+              previous,
+            _ => fresh,
+          },
+    ];
+  }
+
+  String _installedCliUsageSignature(List<AgentRuntimeInfo> list) {
+    final entries = <String>[
+      for (final runtime in list)
+        if (runtime.definition.kind == AgentRuntimeKind.cli &&
+            (runtime.status == AgentRuntimeStatus.installed ||
+                runtime.status == AgentRuntimeStatus.updateAvailable) &&
+            runtime.definition.usageId != null &&
+            runtime.executablePath != null)
+          jsonEncode([
+            runtime.definition.id,
+            runtime.executablePath,
+            if (runtime.installedVersion case final version?
+                when version.isNotEmpty)
+              version
+            else
+              null,
+          ]),
+    ]..sort();
+    return entries.join('\n');
+  }
+
+  bool _hasUncheckedCachedCliUsage(List<AgentRuntimeInfo> list) => list.any(
+    (runtime) =>
+        runtime.definition.kind == AgentRuntimeKind.cli &&
+        (runtime.status == AgentRuntimeStatus.installed ||
+            runtime.status == AgentRuntimeStatus.updateAvailable) &&
+        runtime.definition.usageId != null &&
+        runtime.executablePath != null &&
+        !usage.containsKey(runtime.definition.id),
+  );
+
   @override
   void dispose() {
     _disposed = true;
     _usageClock?.cancel();
+    unawaited(_discoveryProgressSubscription?.cancel());
     super.dispose();
   }
 
@@ -166,25 +277,39 @@ class AgentManagementViewModel extends ChangeNotifier {
     if (!await canManageAgents() || !mounted) return;
     if (refreshing || (busy && !afterAction)) return;
     final forceUsage = !afterAction && !automatic;
+    final isBackground = automatic && _hasUsableRuntimes(runtimes);
     if (forceUsage) {
       service().invalidateResolvedPath(session());
     }
+    final generation = ++_refreshGeneration;
     _change(() {
-      refreshing = true;
+      refreshing = !isBackground;
+      backgroundRefreshing = isBackground;
       refreshError = null;
     });
+    String? lastUsageSignature;
+    if (isBackground && _hasUncheckedCachedCliUsage(runtimes)) {
+      final prestarted = _installedCliUsageSignature(runtimes);
+      if (prestarted.isNotEmpty) {
+        lastUsageSignature = prestarted;
+        unawaited(_refreshUsage());
+      }
+    }
     try {
-      var usageStarted = false;
       final runtimes = await service().refreshAll(
         session(),
         onDiscovered: (discovered) {
-          if (!mounted) return;
-          _change(() => this.runtimes = _keepKnownVersions(discovered));
-          usageStarted = true;
-          unawaited(_refreshUsage(force: forceUsage));
+          if (!mounted || generation != _refreshGeneration) return;
+          final merged = _keepKnownVersions(discovered);
+          _change(() => this.runtimes = merged);
+          final signature = _installedCliUsageSignature(merged);
+          if (lastUsageSignature == null || signature != lastUsageSignature) {
+            lastUsageSignature = signature;
+            unawaited(_refreshUsage(force: forceUsage));
+          }
         },
       );
-      if (!mounted) return;
+      if (!mounted || generation != _refreshGeneration) return;
       // A check that failed outright says nothing about the agents. Keep the
       // rows already on screen and report the failure above them.
       final failure =
@@ -207,12 +332,21 @@ class AgentManagementViewModel extends ChangeNotifier {
       _change(() => this.runtimes = runtimes);
       onRuntimesRefreshed(runtimes);
       onProvidersRefreshed();
-      if (!usageStarted) unawaited(_refreshUsage(force: forceUsage));
+      final signature = _installedCliUsageSignature(runtimes);
+      if (lastUsageSignature == null || signature != lastUsageSignature) {
+        lastUsageSignature = signature;
+        unawaited(_refreshUsage(force: forceUsage));
+      }
     } on Object catch (error) {
-      if (!mounted) return;
+      if (!mounted || generation != _refreshGeneration) return;
       _change(() => refreshError = error.toString());
     } finally {
-      if (mounted) _change(() => refreshing = false);
+      if (mounted && generation == _refreshGeneration) {
+        _change(() {
+          refreshing = false;
+          backgroundRefreshing = false;
+        });
+      }
     }
   }
 
@@ -254,7 +388,9 @@ class AgentManagementViewModel extends ChangeNotifier {
     // before each command.
     final actionService = service();
     final actionSession = session();
+    _refreshGeneration++;
     _change(() {
+      backgroundRefreshing = false;
       updatingAll = true;
       completedUpdates = 0;
       totalUpdates = updates.length;
@@ -330,7 +466,9 @@ class AgentManagementViewModel extends ChangeNotifier {
     final update = runtime.status == AgentRuntimeStatus.updateAvailable;
     // The six rows the agent's row shows.
     final output = TerminalTranscript(rows: 6);
+    _refreshGeneration++;
     _change(() {
+      backgroundRefreshing = false;
       queuedActions.remove(id);
       runningActions.add(id);
       actionOutput[id] = output;
@@ -397,7 +535,9 @@ class AgentManagementViewModel extends ChangeNotifier {
     // an update may still be finishing in the background.
     service().releaseBackgroundUpdate(session(), runtime.definition);
     service().invalidateResolvedPath(session());
+    _refreshGeneration++;
     _change(() {
+      backgroundRefreshing = false;
       runningActions.add(id);
       recheckingActions.add(id);
       actionOutput.remove(id);

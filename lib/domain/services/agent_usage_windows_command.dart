@@ -5,8 +5,14 @@ import 'dart:convert';
 import 'windows_remote_powershell.dart';
 
 /// Launches the stdin-delivered quota probe in the same environment as versions.
-String buildWindowsAgentUsageCommand(Map<String, String> executables) {
+String buildWindowsAgentUsageCommand(
+  Map<String, String> executables, {
+  Map<String, String> versions = const {},
+}) {
   final input = base64.encode(utf8.encode(jsonEncode(executables)));
+  final versionEnv = versions.isEmpty
+      ? ''
+      : '\$env:MONKEYSSH_USAGE_VERSIONS=${powerShellSingleQuote(base64.encode(utf8.encode(jsonEncode(versions))))}; ';
   final missingNode = base64.encode(
     utf8.encode(
       [
@@ -34,6 +40,7 @@ String buildWindowsAgentUsageCommand(Map<String, String> executables) {
     '\$__flBytes=[Convert]::FromBase64String(\'$missingNode\'); '
     r'[Console]::OpenStandardOutput().Write($__flBytes,0,$__flBytes.Length); exit 1 }; '
     r'try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {}; '
+    '$versionEnv'
     '& \$__flNode -e ${powerShellSingleQuote(bootstrap)} $input 2>\$null',
   );
 }
