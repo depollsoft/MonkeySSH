@@ -15,4 +15,6 @@ archive as the base) so the patches carry over. 4.2.0 added
 `SSHTransportTestHooks` for upstream's own tests; the accessors for
 `_localCipherKey`, `_remoteCipherKey`, `_localIV`, `_remoteIV` and
 `_nonceForSequence` are left out here because the AES-GCM path in this copy
-uses `FastAesGcm` for nonce derivation and portable fallback.
+uses `FastAesGcm` for nonce derivation and portable fallback. Because
+`FastAesGcm` replaces PointyCastle AES-GCM, `default_cipher_types_io.dart`
+keeps AES-GCM ahead of ChaCha20-Poly1305 on all native platforms.

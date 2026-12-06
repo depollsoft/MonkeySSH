@@ -42,10 +42,9 @@ class SSHAlgorithms {
 
   /// Algorithm used for the encryption.
   ///
-  /// Unless given, the default depends on the platform, since the ciphers'
-  /// speed does: ChaCha20-Poly1305 first on the Dart VM, AES-GCM first on
-  /// Windows, where it runs on the system's CNG provider, and in a browser,
-  /// where ChaCha20-Poly1305 cannot run.
+  /// Unless given, defaults to [defaultCipherTypes], which prefers AES-GCM
+  /// first (backed by Windows CNG on Windows and `FastAesGcm` elsewhere on
+  /// Dart VM, and avoiding ChaCha20-Poly1305 on web).
   List<SSHCipherType> get cipher => _cipher ?? defaultCipherTypes();
 
   final List<SSHCipherType>? _cipher;

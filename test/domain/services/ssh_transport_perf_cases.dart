@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -21,6 +22,7 @@ import 'package:dartssh2/src/ssh_transport.dart'
 import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/utils/ssh_compression.dart';
+import 'package:dartssh2/src/utils/windows_aes_gcm.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart';
@@ -852,198 +854,263 @@ void registerDomainServicesSshTransportPerfTests() {
         },
       );
 
-      test('SSHTransport completes mlkem768x25519 hybrid KEX and AES-GCM packet round-trip', () async {
-        const serverVersion = 'SSH-2.0-OpenSSH_10.0';
-        final socket = _SilentSshSocket();
-        final received = <Uint8List>[];
-        final transport = SSHTransport(
-          socket,
-          algorithms: const SSHAlgorithms(
-            kex: [SSHKexType.mlkem768x25519],
-            cipher: [SSHCipherType.aes256gcm],
-          ),
-          disableHostkeyVerification: true,
-          onMessage: (payload) {
-            received.add(Uint8List.fromList(payload));
-            return true;
-          },
-        );
-        addTearDown(transport.close);
+      test(
+        'SSHTransport completes mlkem768x25519 hybrid KEX and AES-GCM packet round-trip',
+        tags: ['windows-ci'],
+        () async {
+          const defaults = SSHAlgorithms();
+          expect(defaults.kex.first, SSHKexType.mlkem768x25519);
+          expect(defaults.cipher.first, SSHCipherType.aes256gcm);
 
-        final hooks = transportTestHooks(transport)
-          ..remoteVersion = serverVersion;
-
-        final serverKexInit = SSH_Message_KexInit(
-          kexAlgorithms: [SSHKexType.mlkem768x25519.name],
-          serverHostKeyAlgorithms: [SSHHostkeyType.ed25519.name],
-          encryptionClientToServer: [SSHCipherType.aes256gcm.name],
-          encryptionServerToClient: [SSHCipherType.aes256gcm.name],
-          macClientToServer: [SSHMacType.hmacSha256.name],
-          macServerToClient: [SSHMacType.hmacSha256.name],
-          compressionClientToServer: const ['none'],
-          compressionServerToClient: const ['none'],
-          firstKexPacketFollows: false,
-        ).encode();
-        await hooks.handleMessageKexInit(serverKexInit);
-        await pumpEventQueue();
-
-        Uint8List cleartextPayload(Uint8List packet) {
-          final paddingLength = SSHPacket.readPaddingLength(packet);
-          return Uint8List.sublistView(
-            packet,
-            SSHPacket.headerLength,
-            packet.length - paddingLength,
-          );
-        }
-
-        final clientKexInit = cleartextPayload(socket.sentChunks[1]);
-        final clientInit = SSH_Message_KexECDH_Init.decode(
-          cleartextPayload(socket.sentChunks[2]),
-        ).ecdhPublicKey;
-        expect(clientInit, hasLength(MLKem768.encapsulationKeyLength + 32));
-
-        // Retry until top bit is set so string encoding differs from mpint.
-        late Uint8List serverReply;
-        late Uint8List secret;
-        do {
-          final encapsulation = MLKem768.encapsulate(
-            Uint8List.sublistView(
-              clientInit,
-              0,
-              MLKem768.encapsulationKeyLength,
+          const serverVersion = 'SSH-2.0-OpenSSH_10.0';
+          final socket = _SilentSshSocket();
+          final received = <Uint8List>[];
+          final transport = SSHTransport(
+            socket,
+            algorithms: const SSHAlgorithms(
+              kex: [SSHKexType.mlkem768x25519],
+              cipher: [SSHCipherType.aes256gcm],
             ),
+            disableHostkeyVerification: true,
+            onMessage: (payload) {
+              received.add(Uint8List.fromList(payload));
+              return true;
+            },
           );
-          final serverX25519 = SSHKexX25519();
-          serverReply = Uint8List.fromList([
-            ...encapsulation.ciphertext,
-            ...serverX25519.publicKey,
-          ]);
-          secret = SHA256Digest().process(
-            Uint8List.fromList([
-              ...encapsulation.sharedSecret,
-              ...serverX25519.computeSharedKey(
-                Uint8List.sublistView(
-                  clientInit,
-                  MLKem768.encapsulationKeyLength,
-                ),
+          addTearDown(transport.close);
+
+          final hooks = transportTestHooks(transport)
+            ..remoteVersion = serverVersion;
+
+          final serverKexInit = SSH_Message_KexInit(
+            kexAlgorithms: [SSHKexType.mlkem768x25519.name],
+            serverHostKeyAlgorithms: [SSHHostkeyType.ed25519.name],
+            encryptionClientToServer: [SSHCipherType.aes256gcm.name],
+            encryptionServerToClient: [SSHCipherType.aes256gcm.name],
+            macClientToServer: [SSHMacType.hmacSha256.name],
+            macServerToClient: [SSHMacType.hmacSha256.name],
+            compressionClientToServer: const ['none'],
+            compressionServerToClient: const ['none'],
+            firstKexPacketFollows: false,
+          ).encode();
+          await hooks.handleMessageKexInit(serverKexInit);
+          await pumpEventQueue();
+
+          Uint8List cleartextPayload(Uint8List packet) {
+            final paddingLength = SSHPacket.readPaddingLength(packet);
+            return Uint8List.sublistView(
+              packet,
+              SSHPacket.headerLength,
+              packet.length - paddingLength,
+            );
+          }
+
+          final clientKexInit = cleartextPayload(socket.sentChunks[1]);
+          final clientInit = SSH_Message_KexECDH_Init.decode(
+            cleartextPayload(socket.sentChunks[2]),
+          ).ecdhPublicKey;
+          expect(clientInit, hasLength(MLKem768.encapsulationKeyLength + 32));
+
+          // Retry until top bit is set so string encoding differs from mpint.
+          late Uint8List serverReply;
+          late Uint8List secret;
+          do {
+            final encapsulation = MLKem768.encapsulate(
+              Uint8List.sublistView(
+                clientInit,
+                0,
+                MLKem768.encapsulationKeyLength,
               ),
-            ]),
+            );
+            final serverX25519 = SSHKexX25519();
+            serverReply = Uint8List.fromList([
+              ...encapsulation.ciphertext,
+              ...serverX25519.publicKey,
+            ]);
+            secret = SHA256Digest().process(
+              Uint8List.fromList([
+                ...encapsulation.sharedSecret,
+                ...serverX25519.computeSharedKey(
+                  Uint8List.sublistView(
+                    clientInit,
+                    MLKem768.encapsulationKeyLength,
+                  ),
+                ),
+              ]),
+            );
+          } while (secret.first < 0x80);
+
+          final hostKey = Uint8List.fromList(List.filled(51, 7));
+          final encodedSecret = SSHKexUtils.encodeStringSecret(secret);
+          Uint8List computeHash(Uint8List encoded) =>
+              SSHKexUtils.computeExchangeHash(
+                digest: SHA256Digest(),
+                clientVersion: 'SSH-2.0-${transport.version}',
+                serverVersion: serverVersion,
+                clientKexInit: clientKexInit,
+                serverKexInit: serverKexInit,
+                hostKey: hostKey,
+                clientPublicKey: clientInit,
+                serverPublicKey: serverReply,
+                encodedSecret: encoded,
+              );
+
+          await hooks.handleMessageKexReply(
+            (SSHMessageWriter()
+                  ..writeUint8(SSH_Message_KexECDH_Reply.messageId)
+                  ..writeString(hostKey)
+                  ..writeString(serverReply)
+                  ..writeString(Uint8List(4)))
+                .takeBytes(),
           );
-        } while (secret.first < 0x80);
+          final expectedHash = computeHash(encodedSecret);
+          expect(transport.sessionId, equals(expectedHash));
 
-        final hostKey = Uint8List.fromList(List.filled(51, 7));
-        final encodedSecret = SSHKexUtils.encodeStringSecret(secret);
-        Uint8List computeHash(Uint8List encoded) =>
-            SSHKexUtils.computeExchangeHash(
-              digest: SHA256Digest(),
-              clientVersion: 'SSH-2.0-${transport.version}',
-              serverVersion: serverVersion,
-              clientKexInit: clientKexInit,
-              serverKexInit: serverKexInit,
-              hostKey: hostKey,
-              clientPublicKey: clientInit,
-              serverPublicKey: serverReply,
-              encodedSecret: encoded,
+          final asMpint = BigInt.parse(
+            secret.map((b) => b.toRadixString(16).padLeft(2, '0')).join(),
+            radix: 16,
+          );
+          expect(
+            transport.sessionId,
+            isNot(equals(computeHash(SSHKexUtils.encodeMpintSecret(asMpint)))),
+          );
+
+          await hooks.handleMessageNewKeys(SSH_Message_NewKeys().encode());
+          await pumpEventQueue();
+          expect(hooks.localCipherType, SSHCipherType.aes256gcm);
+          expect(hooks.remoteCipherType, SSHCipherType.aes256gcm);
+
+          Uint8List derive(SSHDeriveKeyType type, int size) =>
+              SSHKexUtils.deriveKey(
+                digest: SHA256Digest(),
+                encodedSecret: encodedSecret,
+                exchangeHash: expectedHash,
+                keyType: type,
+                sessionId: expectedHash,
+                keySize: size,
+              );
+
+          // Verify client outbound AES-256-GCM frame decrypts with derived keys.
+          final outboundPayload = Uint8List.fromList([90, 1, 2, 3, 4, 5]);
+          final sentBefore = socket.sentChunks.length;
+          transport.sendPacket(outboundPayload);
+          await pumpEventQueue();
+          expect(socket.sentChunks.length, sentBefore + 1);
+
+          final wireFrame = socket.sentChunks.last;
+          final wirePacketLen = ByteData.sublistView(
+            wireFrame,
+            0,
+            4,
+          ).getUint32(0);
+          final serverDecrypt = FastAesGcm(
+            derive(SSHDeriveKeyType.clientKey, SSHCipherType.aes256gcm.keySize),
+            derive(SSHDeriveKeyType.clientIV, SSHCipherType.aes256gcm.ivSize),
+          );
+          final decryptedOutbound = serverDecrypt.decrypt(
+            sequence: 0,
+            aad: wireFrame,
+            aadOffset: 0,
+            aadLength: 4,
+            ciphertextAndTag: wireFrame,
+            ciphertextOffset: 4,
+            ciphertextAndTagLength: wirePacketLen + 16,
+          );
+          final outPadding = decryptedOutbound[0];
+          expect(
+            Uint8List.sublistView(
+              decryptedOutbound,
+              1,
+              wirePacketLen - outPadding,
+            ),
+            equals(outboundPayload),
+          );
+
+          // Verify client inbound AES-256-GCM decrypts a server packet.
+          final inboundPayload = Uint8List.fromList([91, 9, 8, 7, 6]);
+          const inPaddingLen = 10; // 1 + 5 + 10 = 16 (aligned to 16)
+          final inPacketLen = 1 + inboundPayload.length + inPaddingLen;
+          final inboundFrame = Uint8List(4 + inPacketLen + 16);
+          ByteData.sublistView(inboundFrame, 0, 4).setUint32(0, inPacketLen);
+          inboundFrame[4] = inPaddingLen;
+          inboundFrame.setRange(5, 5 + inboundPayload.length, inboundPayload);
+
+          FastAesGcm(
+            derive(SSHDeriveKeyType.serverKey, SSHCipherType.aes256gcm.keySize),
+            derive(SSHDeriveKeyType.serverIV, SSHCipherType.aes256gcm.ivSize),
+          ).encryptInto(
+            sequence: 0,
+            aad: inboundFrame,
+            aadOffset: 0,
+            aadLength: 4,
+            plaintext: inboundFrame,
+            plaintextOffset: 4,
+            plaintextLength: inPacketLen,
+            output: inboundFrame,
+            outputOffset: 4,
+          );
+          hooks.buffer.add(inboundFrame);
+          await hooks.processPackets();
+          expect(received, [inboundPayload]);
+
+          // On Windows, assert CNG handles AES-256-GCM directly and rejects a
+          // modified tag so silent fallback cannot make Windows CI pass.
+          if (Platform.isWindows) {
+            final key = Uint8List.fromList(List.generate(32, (i) => i));
+            final iv = Uint8List.fromList(List.generate(12, (i) => i + 32));
+            final aad = Uint8List.fromList([0, 0, 0, 16]);
+            final plaintext = Uint8List.fromList(
+              List.generate(16, (i) => i + 64),
+            );
+            final fast = FastAesGcm(key, iv);
+            final nonce = fast.prepareNonce(0);
+            final expectedSealed = Uint8List(plaintext.length + 16);
+            fast.encryptInto(
+              sequence: 0,
+              aad: aad,
+              aadOffset: 0,
+              aadLength: aad.length,
+              plaintext: plaintext,
+              plaintextOffset: 0,
+              plaintextLength: plaintext.length,
+              output: expectedSealed,
+              outputOffset: 0,
             );
 
-        await hooks.handleMessageKexReply(
-          (SSHMessageWriter()
-                ..writeUint8(SSH_Message_KexECDH_Reply.messageId)
-                ..writeString(hostKey)
-                ..writeString(serverReply)
-                ..writeString(Uint8List(4)))
-              .takeBytes(),
-        );
-        final expectedHash = computeHash(encodedSecret);
-        expect(transport.sessionId, equals(expectedHash));
-
-        final asMpint = BigInt.parse(
-          secret.map((b) => b.toRadixString(16).padLeft(2, '0')).join(),
-          radix: 16,
-        );
-        expect(
-          transport.sessionId,
-          isNot(equals(computeHash(SSHKexUtils.encodeMpintSecret(asMpint)))),
-        );
-
-        await hooks.handleMessageNewKeys(SSH_Message_NewKeys().encode());
-        await pumpEventQueue();
-        expect(hooks.localCipherType, SSHCipherType.aes256gcm);
-        expect(hooks.remoteCipherType, SSHCipherType.aes256gcm);
-
-        Uint8List derive(SSHDeriveKeyType type, int size) =>
-            SSHKexUtils.deriveKey(
-              digest: SHA256Digest(),
-              encodedSecret: encodedSecret,
-              exchangeHash: expectedHash,
-              keyType: type,
-              sessionId: expectedHash,
-              keySize: size,
+            final cngSealed = tryWindowsAesGcm(
+              key: key,
+              nonce: nonce,
+              aad: aad,
+              input: plaintext,
+              forEncryption: true,
             );
+            expect(cngSealed, isNotNull);
+            expect(cngSealed, equals(expectedSealed));
 
-        // Verify client outbound AES-256-GCM frame decrypts with derived keys.
-        final outboundPayload = Uint8List.fromList([90, 1, 2, 3, 4, 5]);
-        final sentBefore = socket.sentChunks.length;
-        transport.sendPacket(outboundPayload);
-        await pumpEventQueue();
-        expect(socket.sentChunks.length, sentBefore + 1);
+            final cngOpened = tryWindowsAesGcm(
+              key: key,
+              nonce: nonce,
+              aad: aad,
+              input: cngSealed!,
+              forEncryption: false,
+            );
+            expect(cngOpened, equals(plaintext));
 
-        final wireFrame = socket.sentChunks.last;
-        final wirePacketLen = ByteData.sublistView(
-          wireFrame,
-          0,
-          4,
-        ).getUint32(0);
-        final serverDecrypt = FastAesGcm(
-          derive(SSHDeriveKeyType.clientKey, SSHCipherType.aes256gcm.keySize),
-          derive(SSHDeriveKeyType.clientIV, SSHCipherType.aes256gcm.ivSize),
-        );
-        final decryptedOutbound = serverDecrypt.decrypt(
-          sequence: 0,
-          aad: wireFrame,
-          aadOffset: 0,
-          aadLength: 4,
-          ciphertextAndTag: wireFrame,
-          ciphertextOffset: 4,
-          ciphertextAndTagLength: wirePacketLen + 16,
-        );
-        final outPadding = decryptedOutbound[0];
-        expect(
-          Uint8List.sublistView(
-            decryptedOutbound,
-            1,
-            wirePacketLen - outPadding,
-          ),
-          equals(outboundPayload),
-        );
-
-        // Verify client inbound AES-256-GCM decrypts a server packet.
-        final inboundPayload = Uint8List.fromList([91, 9, 8, 7, 6]);
-        const inPaddingLen = 10; // 1 + 5 + 10 = 16 (aligned to 16)
-        final inPacketLen = 1 + inboundPayload.length + inPaddingLen;
-        final inboundFrame = Uint8List(4 + inPacketLen + 16);
-        ByteData.sublistView(inboundFrame, 0, 4).setUint32(0, inPacketLen);
-        inboundFrame[4] = inPaddingLen;
-        inboundFrame.setRange(5, 5 + inboundPayload.length, inboundPayload);
-
-        FastAesGcm(
-          derive(SSHDeriveKeyType.serverKey, SSHCipherType.aes256gcm.keySize),
-          derive(SSHDeriveKeyType.serverIV, SSHCipherType.aes256gcm.ivSize),
-        ).encryptInto(
-          sequence: 0,
-          aad: inboundFrame,
-          aadOffset: 0,
-          aadLength: 4,
-          plaintext: inboundFrame,
-          plaintextOffset: 4,
-          plaintextLength: inPacketLen,
-          output: inboundFrame,
-          outputOffset: 4,
-        );
-        hooks.buffer.add(inboundFrame);
-        await hooks.processPackets();
-        expect(received, [inboundPayload]);
-      });
+            final tampered = Uint8List.fromList(cngSealed);
+            tampered[tampered.length - 1] ^= 0x01;
+            expect(
+              () => tryWindowsAesGcm(
+                key: key,
+                nonce: nonce,
+                aad: aad,
+                input: tampered,
+                forEncryption: false,
+              ),
+              throwsA(isA<InvalidCipherTextException>()),
+            );
+          }
+        },
+      );
     });
   });
 }
