@@ -490,18 +490,20 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
         curve: Curves.easeOutCubic,
         height: settledHeight ?? viewportHeight,
         color: terminalTheme.background,
-        // The clip ends above the bottom padding, so the row after the
-        // output (often holding the cursor) does not peek into it.
+        // The view takes its target height at once and the animated box only
+        // clips it, so the terminal (and the remote PTY) never passes through
+        // the rows of an animation frame. When settled, the clip ends above
+        // the bottom padding so the row after the output (often holding the
+        // cursor) does not peek into it.
         child: Padding(
           padding: EdgeInsets.only(
             bottom: gridHeight == null ? 0 : _kInlineTerminalPadding,
           ),
           child: ClipRect(
-            clipBehavior: gridHeight == null ? Clip.none : Clip.hardEdge,
             child: OverflowBox(
               alignment: Alignment.topCenter,
-              minHeight: gridHeight,
-              maxHeight: gridHeight,
+              minHeight: gridHeight ?? viewportHeight,
+              maxHeight: gridHeight ?? viewportHeight,
               child: terminalView,
             ),
           ),

@@ -642,6 +642,53 @@ void main() {
           kAcpInlineTerminalCompactHeight,
         );
       });
+
+      testWidgets('keeps the full box while an image is still decoding', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        // Outside runAsync the decode cannot finish, so the command exits with
+        // the image still pending.
+        processes.single.emit(
+          '\x1b_Ga=T,f=100,c=4,r=2;$_onePixelPngBase64\x1b\\',
+        );
+        await tester.pump();
+        await finish(tester, processes.single);
+
+        expect(session.terminal.graphics.hasPlacements, isFalse);
+        expect(session.settledOutputRows, isNull);
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+      });
+
+      testWidgets('keeps the terminal rows while Run again grows the box', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        final rows = session.terminal.viewHeight;
+        processes.single.emit('one\r\ntwo\r\n');
+        await tester.pump();
+        await finish(tester, processes.single);
+        expect(tester.getSize(viewport()).height, 2 * lineHeight(tester) + 12);
+
+        await tester.tap(findTooltip('Run again'));
+        for (var frame = 0; frame < 15; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(session.terminal.viewHeight, rows);
+        }
+        await tester.pumpAndSettle();
+        expect(session.terminal.viewHeight, rows);
+        expect(
+          processes.last.resizes.map((size) => size.$2),
+          everyElement(rows),
+        );
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+      });
     });
   });
 

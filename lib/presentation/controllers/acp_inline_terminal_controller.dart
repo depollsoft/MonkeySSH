@@ -426,9 +426,10 @@ class AcpInlineTerminalSession extends ChangeNotifier {
   ///
   /// Also `null` when the output may not start at the top row of the viewport
   /// (rows scrolled into scrollback, or the alternate screen is still active)
-  /// or holds placed images, which are not cells, so the card keeps its full
-  /// viewport. A row counts as empty when nothing in it paints: no text, no
-  /// background color or inverse video, and no line decoration.
+  /// or holds images, placed or still decoding, which are not cells, so the
+  /// card keeps its full viewport. A row counts as empty when nothing in it
+  /// paints: no text, no background color or inverse video, and no line
+  /// decoration.
   int? get settledOutputRows {
     if (isActive) return null;
     final buffer = terminal.buffer;
@@ -438,6 +439,14 @@ class AcpInlineTerminalSession extends ChangeNotifier {
       return null;
     }
     final lines = buffer.lines;
+    // An image still decoding has no placement yet, only an anchor in its row.
+    for (var row = 0; row < lines.length; row++) {
+      if (buffer.graphics
+          .physicalPlacementAnchorsInLine(lines[row])
+          .isNotEmpty) {
+        return null;
+      }
+    }
     final rows = lines.length < terminal.viewHeight
         ? lines.length
         : terminal.viewHeight;
