@@ -1357,14 +1357,81 @@ void main() {
         'agent',
       }),
       allOf(
+        contains('function __flIsGrok'),
         contains('agent-host'),
         contains(
           r'Get-Command -Name $__flName -All -CommandType Application,ExternalScript',
         ),
-        contains(r'if($__flShadowed){$__flSrc='),
+        contains(r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt"),
+        contains(r"if($__flPath -ne '' -and $__flShadowed){$__flSrc="),
       ),
     );
   });
+
+  test(
+    'Windows ACP executable probe fits within cmd.exe command-length limit',
+    () async {
+      final capturedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        capturedCommands.add(invocation.positionalArguments.single as String);
+        final channel = _TestChannel();
+        scheduleMicrotask(() async {
+          channel.addText(
+            'cursor-agent\u001fC:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd\u001foverride\n'
+            '$acpExecutableProbeCompleteMarker\n',
+          );
+          await channel.remoteClose();
+        });
+        return channel.session;
+      });
+      final session = _sshSession(client, connectionId: 1851, windows: true);
+
+      final result = await loadAcpRemoteExecutableProbeResult(session);
+
+      expect(capturedCommands, hasLength(1));
+      final command = capturedCommands.single;
+      // Windows OpenSSH runs exec commands via `cmd.exe /c`, which rejects
+      // command lines longer than 8,191 characters.
+      expect(command.length, lessThanOrEqualTo(8191));
+      final script = decodeEncodedPowerShell(command);
+      expect(script, contains("'cursor-agent'"));
+      expect(script, contains("'agent'"));
+      expect(script, contains('MUSE_CODE_EXECUTABLE'));
+      expect(script, contains('function __flIsGrok'));
+      expect(script, contains(acpExecutableProbeCompleteMarker));
+      expect(result.paths, {
+        'cursor-agent':
+            'C:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd',
+      });
+      expect(result.overrides, {'cursor-agent'});
+
+      // Also verify direct encoding with the full built-in executable list and
+      // Muse override stays well below the cmd.exe limit.
+      final allBuiltinExecutables = <String>{
+        for (final provider in acpBuiltinProviders) ...[
+          ...provider.executableProbe.candidateExecutableNames,
+          ...provider.executableProbe.requiredExecutableNames,
+          if (provider.adapterFallbackCommand case final fallback?)
+            fallback.executable,
+        ],
+        'npm',
+      };
+      final allOverrideVars = <String, String>{
+        for (final provider in acpBuiltinProviders)
+          ...provider.executableProbe.executableOverrideEnvironmentVariables,
+      };
+      final directCommand = buildCompactWindowsPowerShellCommand(
+        buildMonkeyMuxAcpWindowsExecutableProbeScript(
+          allBuiltinExecutables,
+          overrideVariables: allOverrideVars,
+        ),
+      );
+      expect(directCommand.length, lessThanOrEqualTo(8191));
+    },
+  );
 
   test('ACP executable probe continues past Grok aliases to find coexisting Cursor and marks shadowed hits', () async {
     if (Platform.isWindows) return;

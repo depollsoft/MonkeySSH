@@ -234,14 +234,21 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           ),
           {AgentLaunchTool.grokBuild},
         );
+        final windowsToolScript = buildWindowsAgentToolDetectionScript();
         expect(
-          buildWindowsAgentToolDetectionScript(),
+          windowsToolScript,
           allOf(
+            contains('function __flIsGrok'),
             contains('agent-host'),
             contains(
               r'Get-Command -Name $__flName -All -CommandType Application,ExternalScript',
             ),
+            contains(r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt"),
           ),
+        );
+        expect(
+          buildCompactWindowsPowerShellCommand(windowsToolScript).length,
+          lessThanOrEqualTo(8191),
         );
         expect(
           preferredInstalledAgentExecutable(

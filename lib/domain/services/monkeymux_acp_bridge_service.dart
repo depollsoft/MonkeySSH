@@ -447,13 +447,25 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
   final overrideMarker = powerShellSingleQuote(
     _acpExecutableProbeOverrideMarker,
   );
+  final hasCursorAlias = names.any(_cursorAliasNames.contains);
+  final grokHelper = hasCursorAlias
+      ? [
+          r'function __flIsGrok($p){',
+          r'$c=$p;try{$c=[IO.Path]::GetFullPath($p);',
+          r'for($h=0;$h -lt 16;$h++){$i=Get-Item -LiteralPath $c -Force;',
+          r"if($i.LinkType -ne 'SymbolicLink'){break};",
+          r'$t=@($i.Target)[0];if(-not $t){break};',
+          r'$c=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $c -Parent),$t))}}catch{};',
+          r"return (($p + '|' + $c) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)')};",
+        ].join()
+      : '';
   final defaultLookup = [
     r'$__flCmd=Get-Command -Name $__flName -CommandType Application,ExternalScript -ErrorAction SilentlyContinue|Select-Object -First 1;',
     r'if($__flCmd -eq $null){continue};',
     r'$__flPath=$__flCmd.Path;',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Source};',
   ].join();
-  final lookup = names.any(_cursorAliasNames.contains)
+  final lookup = hasCursorAlias
       ? [
           r"if($__flName -eq 'cursor-agent' -or $__flName -eq 'agent'){",
           r"$__flPath='';$__flShadowed=$false;",
@@ -462,16 +474,16 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
           r'$__flCand=$__flCmd.Path;',
           r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Source};',
           r'if([string]::IsNullOrWhiteSpace($__flCand)){continue};',
-          r'$__flCur=$__flCand;try{$__flCur=[IO.Path]::GetFullPath($__flCand);',
-          r'for($__flHop=0;$__flHop -lt 16;$__flHop++){$__flIt=Get-Item -LiteralPath $__flCur -Force;',
-          r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
-          r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
-          r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))}}catch{};',
-          r"if(($__flCand + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)'){",
-          r'$__flShadowed=$true;continue};',
+          r'if(__flIsGrok $__flCand){$__flShadowed=$true;continue};',
+          r"if($__flPath -ne ''){continue};",
+          r"if($__flCand -match '\.ps1$'){",
+          r"foreach($__flExt in @('.exe','.cmd','.bat')){",
+          r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt;",
+          r'if((Test-Path -LiteralPath $__flAlt -PathType Leaf) -and -not (__flIsGrok $__flAlt)){',
+          r'$__flCand=$__flAlt;break}}};',
           r'$__flPath=$__flCand;',
-          'if(\$__flShadowed){\$__flSrc=$overrideMarker};',
-          'break}',
+          r"if($__flShadowed -or $__flPath -notmatch '\.ps1$'){break}};",
+          'if(\$__flPath -ne \'\' -and \$__flShadowed){\$__flSrc=$overrideMarker}',
           '}else{',
           defaultLookup,
           '};',
@@ -489,18 +501,11 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
     ].join();
   }).toList();
   final overrideGrokGuard = overrides.keys.any(_cursorAliasNames.contains)
-      ? [
-          r"if($__flName -eq 'cursor-agent' -or $__flName -eq 'agent'){",
-          r'$__flCur=$__flPath;try{$__flCur=[IO.Path]::GetFullPath($__flPath);',
-          r'for($__flHop=0;$__flHop -lt 16;$__flHop++){$__flIt=Get-Item -LiteralPath $__flCur -Force;',
-          r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
-          r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
-          r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))}}catch{};',
-          r"if(($__flPath + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)'){continue}};",
-        ].join()
+      ? r"if(($__flName -eq 'cursor-agent' -or $__flName -eq 'agent') -and (__flIsGrok $__flPath)){continue};"
       : '';
   final body = [
     powerShellProfilePathPreamble,
+    if (grokHelper.isNotEmpty) grokHelper,
     '\$__flNames=@($quotedNames);',
     r'foreach($__flName in $__flNames){',
     r"$__flSrc='';",

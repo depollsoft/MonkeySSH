@@ -67,7 +67,7 @@ Future<AcpExecutableProbeResult> loadAcpRemoteExecutableProbeResult(
   final overrideVariables = _builtinAcpExecutableOverrideVariables();
   final startedAt = DateTime.now();
   final command = session.remoteIsWindows
-      ? buildWindowsPowerShellCommand(
+      ? buildCompactWindowsPowerShellCommand(
           buildMonkeyMuxAcpWindowsExecutableProbeScript(
             requested,
             overrideVariables: overrideVariables,

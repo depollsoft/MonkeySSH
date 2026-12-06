@@ -1352,8 +1352,10 @@ void registerAcpConnectionSupportTests() {
         decodeEncodedPowerShell(withDollar),
         r"& 'C:\My $Tools\muse.exe' login",
       );
-      // Never emit a `.ps1` shim path on Windows (fails in cmd.exe and under
-      // restricted PowerShell execution policies).
+      // Never emit a bare `.ps1` shim path on Windows (fails in cmd.exe and
+      // under restricted PowerShell execution policies); wrap in PowerShell
+      // with ExecutionPolicy Bypass so overridden/shadowed shims still invoke
+      // the detected target instead of a shadowing PATH alias.
       expect(
         formatAcpTerminalAuthCommand(
           AcpLaunchCommand(
@@ -1362,7 +1364,8 @@ void registerAcpConnectionSupportTests() {
           ),
           windows: true,
         ),
-        'muse login',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\Users\dev\AppData\Roaming\npm\muse.ps1' login"''',
       );
       expect(
         formatAcpTerminalAuthCommand(
@@ -1372,11 +1375,24 @@ void registerAcpConnectionSupportTests() {
           ),
           windows: true,
         ),
-        'cursor-agent login',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\My Tools\cursor-agent.PS1' login"''',
+      );
+      final ps1WithDollar = formatAcpTerminalAuthCommand(
+        AcpLaunchCommand(
+          executable: r'C:/My $Tools/cursor-agent.ps1',
+          arguments: const ['login'],
+        ),
+        windows: true,
+      );
+      expect(ps1WithDollar, contains('-ExecutionPolicy Bypass'));
+      expect(
+        decodeEncodedPowerShell(ps1WithDollar),
+        r"& 'C:\My $Tools\cursor-agent.ps1' login",
       );
     });
 
-    test('Windows terminal sign-in keeps bare names on PATH, avoids .ps1 overrides, and quotes .exe/.cmd overrides', () async {
+    test('Windows terminal sign-in keeps bare names on PATH and preserves safe absolute invocations for overrides and shadowed Cursor shims', () async {
       SshSession buildWindowsSession(int connectionId, String probeOutput) {
         final client = MockSshClient();
         when(() => client.remoteVersion)
@@ -1444,7 +1460,8 @@ void registerAcpConnectionSupportTests() {
         'muse login',
       );
 
-      // Windows `.ps1` explicit override still falls back cleanly to bare name.
+      // Windows `.ps1` explicit override preserves the target path via
+      // PowerShell with ExecutionPolicy Bypass instead of dropping to PATH.
       final ps1OverrideSession = buildWindowsSession(
         97,
         'muse\u001fC:/My Tools/muse.ps1\u001foverride',
@@ -1453,10 +1470,51 @@ void registerAcpConnectionSupportTests() {
         providerId: AcpBuiltinProviderIds.museCode,
         session: ps1OverrideSession,
       );
-      expect(musePs1Override?.argv, ['muse', 'login']);
+      expect(musePs1Override?.argv, ['C:/My Tools/muse.ps1', 'login']);
       expect(
         formatAcpTerminalAuthCommand(musePs1Override!, windows: true),
-        'muse login',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\My Tools\muse.ps1' login"''',
+      );
+
+      // Shadowed Windows Cursor resolved to its companion `.cmd` launcher keeps
+      // its absolute `.cmd` path so sign-in does not invoke Grok.
+      final shadowedCursorCmdSession = buildWindowsSession(
+        99,
+        'cursor-agent\u001fC:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd\u001foverride',
+      );
+      final shadowedCursorCmd = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.cursorAgent,
+        session: shadowedCursorCmdSession,
+      );
+      expect(shadowedCursorCmd?.argv, [
+        'C:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd',
+        'login',
+      ]);
+      expect(
+        formatAcpTerminalAuthCommand(shadowedCursorCmd!, windows: true),
+        r'C:\Users\dev\AppData\Local\cursor-agent\cursor-agent.cmd login',
+      );
+
+      // Shadowed Windows Cursor `.ps1`-only shim preserves its absolute path
+      // wrapped in PowerShell with ExecutionPolicy Bypass instead of dropping
+      // back to bare `agent` / `cursor-agent` (which would invoke Grok).
+      final shadowedCursorPs1Session = buildWindowsSession(
+        100,
+        'agent\u001fC:/Users/dev/AppData/Local/cursor-agent/agent.ps1\u001foverride',
+      );
+      final shadowedCursorPs1 = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.cursorAgent,
+        session: shadowedCursorPs1Session,
+      );
+      expect(shadowedCursorPs1?.argv, [
+        'C:/Users/dev/AppData/Local/cursor-agent/agent.ps1',
+        'login',
+      ]);
+      expect(
+        formatAcpTerminalAuthCommand(shadowedCursorPs1!, windows: true),
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\Users\dev\AppData\Local\cursor-agent\agent.ps1' login"''',
       );
 
       // Windows `.exe` / `.cmd` explicit override outside PATH keeps quoted path.

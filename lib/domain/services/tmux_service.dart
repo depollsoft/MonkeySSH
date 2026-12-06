@@ -490,7 +490,7 @@ class TmuxService implements RemoteMultiplexerService {
       final String output;
       if (monkeyMux != null && workspace != null) {
         final command = session.remoteIsWindows
-            ? buildWindowsPowerShellCommand(
+            ? buildCompactWindowsPowerShellCommand(
                 buildWindowsAgentToolDetectionScript(),
               )
             : _wrapCommand(session, buildAgentToolDetectionCommand());
@@ -2221,7 +2221,7 @@ class TmuxService implements RemoteMultiplexerService {
       _requireState(session.connectionId, state);
       final execSession = await _openExec(
         session,
-        buildWindowsPowerShellCommand(script),
+        buildCompactWindowsPowerShellCommand(script),
       );
       var finished = false;
       try {
@@ -4498,6 +4498,18 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
           .toList()
         ..sort();
   final quotedNames = names.map(powerShellSingleQuote).join(',');
+  final hasCursor = names.contains('cursor-agent');
+  final grokHelper = hasCursor
+      ? [
+          r'function __flIsGrok($p){',
+          r'$c=$p;try{$c=[IO.Path]::GetFullPath($p);',
+          r'for($h=0;$h -lt 16;$h++){$i=Get-Item -LiteralPath $c -Force;',
+          r"if($i.LinkType -ne 'SymbolicLink'){break};",
+          r'$t=@($i.Target)[0];if(-not $t){break};',
+          r'$c=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $c -Parent),$t))}}catch{};',
+          r"return (($p + '|' + $c) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)')};",
+        ].join()
+      : '';
   final defaultLookup = [
     r'$__flCmd=Get-Command -Name $__flName -CommandType Application,ExternalScript -ErrorAction SilentlyContinue|Select-Object -First 1;',
     r'if($__flCmd -eq $null){continue};',
@@ -4505,7 +4517,7 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Source};',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Name};',
   ].join();
-  final lookup = names.contains('cursor-agent')
+  final lookup = hasCursor
       ? [
           r"if($__flName -eq 'cursor-agent'){",
           r"$__flPath='';",
@@ -4515,12 +4527,12 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
           r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Source};',
           r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Name};',
           r'if([string]::IsNullOrWhiteSpace($__flCand)){continue};',
-          r'$__flCur=$__flCand;try{$__flCur=[IO.Path]::GetFullPath($__flCand);',
-          r'for($__flHop=0;$__flHop -lt 16;$__flHop++){$__flIt=Get-Item -LiteralPath $__flCur -Force;',
-          r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
-          r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
-          r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))}}catch{};',
-          r"if(($__flCand + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)'){continue};",
+          r'if(__flIsGrok $__flCand){continue};',
+          r"if($__flCand -match '\.ps1$'){",
+          r"foreach($__flExt in @('.exe','.cmd','.bat')){",
+          r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt;",
+          r'if((Test-Path -LiteralPath $__flAlt -PathType Leaf) -and -not (__flIsGrok $__flAlt)){',
+          r'$__flCand=$__flAlt;break}}};',
           r'$__flPath=$__flCand;break}',
           '}else{',
           defaultLookup,
@@ -4529,6 +4541,7 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
       : defaultLookup;
   final body = [
     powerShellProfilePathPreamble,
+    if (grokHelper.isNotEmpty) grokHelper,
     '\$__flNames=@($quotedNames);',
     r'foreach($__flName in $__flNames){',
     lookup,
