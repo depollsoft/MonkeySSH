@@ -869,6 +869,7 @@ class AgentManagementService {
       SshSession session,
       DateTime at,
       Map<String, String> paths,
+      Map<String, String?> versions,
       Map<String, AgentUsage> values,
       Map<String, Set<DateTime>> refreshedResets,
     })
@@ -1015,11 +1016,18 @@ class AgentManagementService {
     }
   }
 
+  static String? _normalizedUsageVersion(String? version) =>
+      version != null && version.isNotEmpty ? version : null;
+
   void _emitDiscoveryProgress(
     SshSession session,
     List<AgentRuntimeDefinition> definitions,
-    Map<String, AgentProbeSnapshot> streamedSnapshots,
-  ) {
+    Map<String, AgentProbeSnapshot> streamedSnapshots, {
+    required int expectedRevision,
+  }) {
+    if (_probeRevision(session) != expectedRevision) {
+      return;
+    }
     final listeners = _discoveryProgressListeners[session.connectionId];
     if (listeners == null || listeners.isEmpty) {
       return;
@@ -1047,20 +1055,29 @@ class AgentManagementService {
   cachedState(SshSession session) {
     _pruneRuntimeCache();
     final cached = _runtimeCache[session.connectionId];
-    if (cached == null) {
+    final hasUsableConnectionRows =
+        cached != null &&
+        cached.runtimes.isNotEmpty &&
+        cached.runtimes.any(
+          (runtime) =>
+              runtime.status != AgentRuntimeStatus.failed &&
+              runtime.status != AgentRuntimeStatus.checking,
+        );
+    if (!hasUsableConnectionRows) {
       final hostCached = _hostRuntimeCache[session.hostId];
-      if (hostCached == null) return null;
-      if (_now().difference(hostCached.checkedAt) >=
-          agentHostRuntimeSnapshotMaxAge) {
+      if (hostCached != null) {
+        if (_now().difference(hostCached.checkedAt) <
+            agentHostRuntimeSnapshotMaxAge) {
+          return (
+            runtimes: List.unmodifiable(
+              _holdBackgroundUpdates(session, hostCached.runtimes),
+            ),
+            usage: const {},
+          );
+        }
         _hostRuntimeCache.remove(session.hostId);
-        return null;
       }
-      return (
-        runtimes: List.unmodifiable(
-          _holdBackgroundUpdates(session, hostCached.runtimes),
-        ),
-        usage: const {},
-      );
+      if (cached == null) return null;
     }
     final snapshot = _usageCache[session.connectionId];
     final sameSession =
@@ -1084,7 +1101,9 @@ class AgentManagementService {
           for (final runtime in cached.runtimes)
             if (runtime.definition.usageId case final id?
                 when runtime.executablePath != null &&
-                    snapshot.paths[id] == runtime.executablePath)
+                    snapshot.paths[id] == runtime.executablePath &&
+                    snapshot.versions[id] ==
+                        _normalizedUsageVersion(runtime.installedVersion))
               if (snapshot.values[id] case final usage? when current(usage))
                 runtime.definition.id: usage,
       },
@@ -1293,6 +1312,7 @@ class AgentManagementService {
 
     void maybeStartLocalFetch(AgentRuntimeDefinition definition) {
       if (!_latestVersionCache.isEnabled) return;
+      if (_probeRevision(session) != revision) return;
       if (startedLocalFetches.containsKey(definition.id)) return;
       if (definition.latestVersionUrlPlatformSuffix &&
           (detectedPlatform == null || detectedPlatform!.isEmpty)) {
@@ -1365,7 +1385,12 @@ class AgentManagementService {
           final def = definitionById[id];
           if (def != null) maybeStartLocalFetch(def);
         }
-        _emitDiscoveryProgress(session, definitions, streamedSnapshots);
+        _emitDiscoveryProgress(
+          session,
+          definitions,
+          streamedSnapshots,
+          expectedRevision: revision,
+        );
       }
     }
 
@@ -1598,7 +1623,7 @@ class AgentManagementService {
       if (canCache &&
           _latestVersionCache.isEnabled &&
           snap?.executablePath != null &&
-          remote != null) {
+          remote?.detectionSource != null) {
         if (_ownershipCache.length >=
             _maxRuntimeCacheEntries * agentRuntimeDefinitions.length) {
           _ownershipCache.removeWhere(
@@ -1609,7 +1634,7 @@ class AgentManagementService {
           executablePath: snap!.executablePath!,
           versionOutput: snap.versionOutput,
           ownership: AgentMetadataSnapshot(
-            detectionSource: remote.detectionSource,
+            detectionSource: remote!.detectionSource,
             installedVersionOutput: remote.installedVersionOutput,
           ),
         );
@@ -2009,7 +2034,11 @@ class AgentManagementService {
       for (final runtime in snapshot)
         if (runtime.status == AgentRuntimeStatus.installed ||
             runtime.status == AgentRuntimeStatus.updateAvailable)
-          jsonEncode([runtime.definition.id, runtime.executablePath]),
+          jsonEncode([
+            runtime.definition.id,
+            runtime.executablePath,
+            _normalizedUsageVersion(runtime.installedVersion),
+          ]),
     ]..sort();
     // A forced read must not settle for an unforced one already in flight.
     final selection = jsonEncode([forceRefresh, ...selectedRows]);
@@ -2200,9 +2229,11 @@ class AgentManagementService {
     final pending = <String, String>{};
     final refreshedResets = <String, Set<DateTime>>{};
     for (final entry in selected.entries) {
-      final usage = cached?.paths[entry.key] == entry.value
-          ? cached?.values[entry.key]
-          : null;
+      final cachedMatches =
+          cached != null &&
+          cached.paths[entry.key] == entry.value &&
+          cached.versions[entry.key] == selectedVersions[entry.key];
+      final usage = cachedMatches ? cached.values[entry.key] : null;
       final checkedAt = usage?.checkedAt;
       final cooldown = _activeUsageCooldown(session, entry.key);
       if (cooldown != null) {
@@ -2462,6 +2493,10 @@ class AgentManagementService {
       // A ring reads one agent; the manager reads many. Preserve unrelated
       // snapshots and their reset markers instead of erasing their cooldowns.
       paths: {...?cached?.paths, ...selected},
+      versions: {
+        ...?cached?.versions,
+        for (final id in selected.keys) id: selectedVersions[id],
+      },
       values: {...?cached?.values, ...parsed},
       refreshedResets: {...?cached?.refreshedResets, ...refreshedResets},
     );
@@ -3433,7 +3468,7 @@ String _posixHostEnvironmentProbe() =>
 /// Emits `__monkeyssh_agent_platform__` and `__monkeyssh_agent_npm_custom__`
 /// on Windows without spawning `npm` or performing any network I/O.
 String _windowsHostEnvironmentProbe() =>
-    r'$__flArch=$env:PROCESSOR_ARCHITECTURE.ToLower(); '
+    r'$__flArch=("$env:PROCESSOR_ARCHITECTURE").ToLower(); '
     r'if($env:PROCESSOR_ARCHITEW6432){$__flArch=$env:PROCESSOR_ARCHITEW6432.ToLower()}; '
     r'$__flNpmCmd=Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1; '
     r'$__flNpmBinDir=if($__flNpmCmd){Split-Path -Parent $__flNpmCmd.Source}else{$null}; '
@@ -3453,7 +3488,7 @@ String _windowsHostEnvironmentProbe() =>
     r'''if($__flRcLine -match '^\s*(@[^:]+:)?registry\s*=\s*(.+)$'){$v=$Matches[2].Trim().Trim("'" + '"'); if($v -notmatch '^https?://registry\.npmjs\.org/?$'){$__flCustomNpmReg=$true; break}} '''
     r'''elseif($__flRcLine -match '^\s*(tag|proxy|https-proxy)\s*=\s*(.+)$'){$v=$Matches[2].Trim().Trim("'" + '"'); if($Matches[1] -ne 'tag' -or $v -ne 'latest'){$__flCustomNpmReg=$true; break}}} '''
     r'if($__flCustomNpmReg){break}}}}; '
-    '\$__flHdr=[Text.Encoding]::UTF8.GetBytes(${powerShellSingleQuote('${_platformMarker}windows_')}+\$__flArch+"`n"+${powerShellSingleQuote(_npmCustomMarker)}+(if(\$__flCustomNpmReg){"1"}else{"0"})+"`n"); '
+    '\$__flHdr=[Text.Encoding]::UTF8.GetBytes(${powerShellSingleQuote('${_platformMarker}windows_')}+\$__flArch+"`n"+${powerShellSingleQuote(_npmCustomMarker)}+\$(if(\$__flCustomNpmReg){"1"}else{"0"})+"`n"); '
     r'$__flHdrStream=[Console]::OpenStandardOutput(); $__flHdrStream.Write($__flHdr,0,$__flHdr.Length); $__flHdrStream.Flush(); ';
 
 /// Builds one remote command that probes every [definition].

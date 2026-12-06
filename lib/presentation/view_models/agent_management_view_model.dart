@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -174,7 +175,15 @@ class AgentManagementViewModel extends ChangeNotifier {
                 runtime.status == AgentRuntimeStatus.updateAvailable) &&
             runtime.definition.usageId != null &&
             runtime.executablePath != null)
-          '${runtime.definition.id}=${runtime.executablePath}',
+          jsonEncode([
+            runtime.definition.id,
+            runtime.executablePath,
+            if (runtime.installedVersion case final version?
+                when version.isNotEmpty)
+              version
+            else
+              null,
+          ]),
     ]..sort();
     return entries.join('\n');
   }
@@ -278,27 +287,24 @@ class AgentManagementViewModel extends ChangeNotifier {
       backgroundRefreshing = isBackground;
       refreshError = null;
     });
-    String? prestartedUsageSignature;
+    String? lastUsageSignature;
     if (isBackground && _hasUncheckedCachedCliUsage(runtimes)) {
-      prestartedUsageSignature = _installedCliUsageSignature(runtimes);
-      if (prestartedUsageSignature.isNotEmpty) {
+      final prestarted = _installedCliUsageSignature(runtimes);
+      if (prestarted.isNotEmpty) {
+        lastUsageSignature = prestarted;
         unawaited(_refreshUsage());
-      } else {
-        prestartedUsageSignature = null;
       }
     }
     try {
-      var usageStarted = false;
       final runtimes = await service().refreshAll(
         session(),
         onDiscovered: (discovered) {
           if (!mounted || generation != _refreshGeneration) return;
           final merged = _keepKnownVersions(discovered);
           _change(() => this.runtimes = merged);
-          usageStarted = true;
           final signature = _installedCliUsageSignature(merged);
-          if (prestartedUsageSignature == null ||
-              signature != prestartedUsageSignature) {
+          if (lastUsageSignature == null || signature != lastUsageSignature) {
+            lastUsageSignature = signature;
             unawaited(_refreshUsage(force: forceUsage));
           }
         },
@@ -326,12 +332,10 @@ class AgentManagementViewModel extends ChangeNotifier {
       _change(() => this.runtimes = runtimes);
       onRuntimesRefreshed(runtimes);
       onProvidersRefreshed();
-      if (!usageStarted) {
-        final signature = _installedCliUsageSignature(runtimes);
-        if (prestartedUsageSignature == null ||
-            signature != prestartedUsageSignature) {
-          unawaited(_refreshUsage(force: forceUsage));
-        }
+      final signature = _installedCliUsageSignature(runtimes);
+      if (lastUsageSignature == null || signature != lastUsageSignature) {
+        lastUsageSignature = signature;
+        unawaited(_refreshUsage(force: forceUsage));
       }
     } on Object catch (error) {
       if (!mounted || generation != _refreshGeneration) return;

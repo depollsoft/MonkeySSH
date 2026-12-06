@@ -845,5 +845,64 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         await pumpEventQueue();
       },
     );
+
+    test('re-runs usage when discovery finds a newer version at the same executable path', () async {
+      final opencodeDef = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:opencode',
+      );
+      final cachedV1 = [
+        AgentRuntimeInfo(
+          definition: opencodeDef,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '1.2.0',
+          executablePath: '/usr/local/bin/opencode',
+        ),
+      ];
+      final discoveredV2 = [
+        AgentRuntimeInfo(
+          definition: opencodeDef,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0.0',
+          executablePath: '/usr/local/bin/opencode',
+        ),
+      ];
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: cachedV1, usage: const {}));
+      final metadata = Completer<List<AgentRuntimeInfo>>();
+      final readVersions = <String?>[];
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).thenAnswer((invocation) async {
+        final passed =
+            invocation.positionalArguments[1] as List<AgentRuntimeInfo>;
+        readVersions.add(passed.single.installedVersion);
+        return {
+          opencodeDef.id: const AgentUsage(status: AgentUsageStatus.available),
+        };
+      });
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((invocation) async {
+        (invocation.namedArguments[#onDiscovered]
+            as void Function(List<AgentRuntimeInfo>))(discoveredV2);
+        return metadata.future;
+      });
+
+      model.initialize();
+      await pumpEventQueue();
+      metadata.complete(discoveredV2);
+      await pumpEventQueue();
+
+      expect(readVersions, ['1.2.0', '2.0.0']);
+    });
   });
 }
