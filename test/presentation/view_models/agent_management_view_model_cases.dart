@@ -846,6 +846,82 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       },
     );
 
+    test('merges persisted snapshot into unresolved slots when progress arrives before disk hydration', () async {
+      final threeRuntimes = [
+        for (final definition in agentCliRuntimeDefinitions.take(3))
+          AgentRuntimeInfo(
+            definition: definition,
+            status: AgentRuntimeStatus.updateAvailable,
+            installedVersion: '1.0',
+            latestVersion: '2.0',
+            managedByPackageManager: true,
+          ),
+      ];
+      final diskLoaded = Completer<void>();
+      final progressController = StreamController<List<AgentRuntimeInfo>>();
+      addTearDown(progressController.close);
+      final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
+      var hydrated = false;
+      when(() => service.cachedState(session)).thenAnswer(
+        (_) => hydrated ? (runtimes: threeRuntimes, usage: const {}) : null,
+      );
+      when(() => service.ensureDiskCacheLoaded()).thenAnswer((_) async {
+        await diskLoaded.future;
+        hydrated = true;
+      });
+      when(() => service.watchDiscoveryProgress(session))
+          .thenAnswer((_) => progressController.stream);
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pendingRefresh.future);
+
+      model.initialize();
+      await pumpEventQueue();
+      expect(model.refreshing, isTrue);
+      expect(model.backgroundRefreshing, isFalse);
+
+      // Fast installed and absent agents stream before disk hydration completes.
+      final discoveredFirst = AgentRuntimeInfo(
+        definition: threeRuntimes[0].definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0.0',
+        executablePath: '/usr/local/bin/claude',
+      );
+      final discoveredSecond = AgentRuntimeInfo(
+        definition: threeRuntimes[1].definition,
+        status: AgentRuntimeStatus.notInstalled,
+      );
+      progressController.add([
+        discoveredFirst,
+        discoveredSecond,
+        AgentRuntimeInfo(
+          definition: threeRuntimes[2].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ]);
+      await pumpEventQueue();
+      expect(model.runtimes[0], discoveredFirst);
+      expect(model.runtimes[1], discoveredSecond);
+      expect(model.runtimes[2].status, AgentRuntimeStatus.checking);
+      expect(model.refreshing, isTrue);
+
+      // Disk hydration fills the unresolved slot without clobbering the
+      // discovered rows, and unlocks controls by switching to background refresh.
+      diskLoaded.complete();
+      await pumpEventQueue();
+      expect(model.runtimes[0], discoveredFirst);
+      expect(model.runtimes[1], discoveredSecond);
+      expect(model.runtimes[2], threeRuntimes[2]);
+      expect(model.refreshing, isFalse);
+      expect(model.backgroundRefreshing, isTrue);
+
+      pendingRefresh.complete(threeRuntimes);
+      await pumpEventQueue();
+    });
+
     test('re-runs usage when discovery finds a newer version at the same executable path', () async {
       final opencodeDef = agentCliRuntimeDefinitions.singleWhere(
         (d) => d.id == 'cli:opencode',

@@ -109,16 +109,40 @@ class AgentManagementViewModel extends ChangeNotifier {
     } on Object {
       return;
     }
-    if (!mounted) return;
-    if (_hasUsableRuntimes(runtimes)) return;
+    if (!mounted || busy) return;
+    final initialRefreshStillPending =
+        _refreshGeneration == 0 || (_refreshGeneration == 1 && isRefreshing);
+    if (!initialRefreshStillPending) return;
+    final hasUnresolvedSlots = runtimes.any(
+      (runtime) => runtime.status == AgentRuntimeStatus.checking,
+    );
+    if (!hasUnresolvedSlots) return;
     final cached = service().cachedState(session());
     if (cached == null || !_hasUsableRuntimes(cached.runtimes)) return;
+    final hasDiscoveredRows = runtimes.any(
+      (runtime) => runtime.status != AgentRuntimeStatus.checking,
+    );
+    final List<AgentRuntimeInfo> merged;
+    if (!hasDiscoveredRows) {
+      merged = List.of(cached.runtimes);
+    } else {
+      final cachedById = {
+        for (final runtime in cached.runtimes) runtime.definition.id: runtime,
+      };
+      merged = [
+        for (final current in runtimes)
+          if (current.status == AgentRuntimeStatus.checking)
+            cachedById[current.definition.id] ?? current
+          else
+            current,
+      ];
+    }
     _change(() {
-      runtimes = List.of(cached.runtimes);
+      runtimes = merged;
       if (usage.isEmpty && cached.usage.isNotEmpty) {
         usage = Map.of(cached.usage);
       }
-      if (refreshing && !busy) {
+      if (refreshing && !busy && _hasUsableRuntimes(merged)) {
         refreshing = false;
         backgroundRefreshing = true;
       }

@@ -1008,7 +1008,7 @@ test('OpenCode 2 asks its own server for the active Console sign-in once', async
   assert.deepEqual(failed.notices, [{provider: 'OpenCode', status: 'unavailable'}]);
 });
 
-test('version hints skip serial --version probes for Antigravity and OpenCode', async () => {
+test('version hints optimize OpenCode and only reject old Antigravity builds early', async t => {
   const {antigravityCli, openCodeAccounts} = require('../../assets/scripts/agent_usage_probe.cjs');
   const openCodeCalls = [];
   const runOpenCode = async (executable, args) => {
@@ -1022,6 +1022,10 @@ test('version hints skip serial --version probes for Antigravity and OpenCode', 
   await assert.rejects(openCodeAccounts('/opt/opencode', runOpenCode, '2.1.0'), /unavailable/);
   assert.deepEqual(openCodeCalls, [['/opt/opencode', 'auth', 'export', '--standalone']]);
 
+  t.mock.method(require('node:child_process'), 'spawn', () => {
+    throw new Error('spawn must not be called when live --version rejects headless /usage');
+  });
+
   // Antigravity below 1.1.11 skips `--version` and returns null immediately.
   let agyVersionCalled = false;
   assert.equal(
@@ -1032,6 +1036,23 @@ test('version hints skip serial --version probes for Antigravity and OpenCode', 
     null,
   );
   assert.equal(agyVersionCalled, false);
+
+  // Normalized desktop-launcher hints (e.g. `1.107.0`) and stale positive hints
+  // must still validate raw live `--version` output and never spawn `-p /usage`.
+  for (const [hint, liveOutput] of [
+    ['1.107.0', '1.107.0\nabcdef1234567890\narm64'],
+    ['1.5.14', '1.1.10\n'],
+  ]) {
+    const versionCalls = [];
+    assert.equal(
+      await antigravityCli('/opt/agy', async (executable, args) => {
+        versionCalls.push([executable, ...args]);
+        return liveOutput;
+      }, Date.now() + 5000, 1000, undefined, hint),
+      null,
+    );
+    assert.deepEqual(versionCalls, [['/opt/agy', '--version']]);
+  }
 });
 
 // Isolated subprocess and loopback tests that do not mutate process-global

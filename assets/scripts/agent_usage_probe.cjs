@@ -461,14 +461,16 @@ function antigravitySupportsHeadlessUsage(versionText) {
 }
 async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000, env = AGENT_PROBES.antigravity.env, versionHint = null) {
   if (!executable) return null;
-  let version = versionHint ? parseAntigravityVersion(String(versionHint)) : null;
-  if (!version) {
-    const versionRemaining = deadline - Date.now();
-    if (versionRemaining <= 250) throw new Error('timeout');
-    let versionText = '';
-    try { versionText = await run(executable, ['--version'], String, Math.min(versionTimeoutMs, versionRemaining), env); } catch { return null; }
-    version = parseAntigravityVersion(versionText);
-  }
+  // A normalized or persisted version hint can only reject known-old builds
+  // early; always validate raw live `--version` output before invoking
+  // `-p /usage` so desktop launchers or downgraded binaries fail closed.
+  const hintedVersion = versionHint ? parseAntigravityVersion(String(versionHint)) : null;
+  if (hintedVersion && !antigravityVersionAtLeast(hintedVersion, 1, 1, 11)) return null;
+  const versionRemaining = deadline - Date.now();
+  if (versionRemaining <= 250) throw new Error('timeout');
+  let versionText = '';
+  try { versionText = await run(executable, ['--version'], String, Math.min(versionTimeoutMs, versionRemaining), env); } catch { return null; }
+  const version = parseAntigravityVersion(versionText);
   if (!antigravityVersionAtLeast(version, 1, 1, 11)) return null;
   const remaining = deadline - Date.now();
   if (remaining <= 250) throw new Error('timeout');
