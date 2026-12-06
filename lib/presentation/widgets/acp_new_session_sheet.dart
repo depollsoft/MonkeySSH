@@ -194,6 +194,7 @@ AcpSessionLaunchDefaults resolveAcpSessionLaunchDefaults({
           : acpProviderIdForAgentLaunchTool(preset.tool, providers)) ??
       lastSelectedProviderId ??
       recentProviderId ??
+      providers.firstWhereOrNull((provider) => !provider.isDeprecated)?.id ??
       providers.firstOrNull?.id;
 
   String? nonEmpty(String? value) {
@@ -1656,10 +1657,17 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   static const _primaryProviderCount = 4;
 
   Widget _buildProviderPicker(List<AcpProvider> providers) {
+    final selectable = [
+      for (final provider in providers)
+        if (!provider.isDeprecated || provider.id == _providerId) provider,
+    ];
+    final selectedProvider = selectable.firstWhereOrNull(
+      (provider) => provider.id == _providerId,
+    );
     final visible = <AcpProvider>[];
     final overflow = <AcpProvider>[];
-    for (var i = 0; i < providers.length; i++) {
-      final provider = providers[i];
+    for (var i = 0; i < selectable.length; i++) {
+      final provider = selectable[i];
       if (_showAllProviders ||
           i < _primaryProviderCount ||
           provider.id == _providerId ||
@@ -1698,8 +1706,19 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
               ),
           ],
         ),
+        if (selectedProvider?.deprecationNotice case final notice?)
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
+            child: Text(
+              notice,
+              key: const ValueKey('acp-provider-deprecation-notice'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         if (overflow.isNotEmpty ||
-            (_showAllProviders && providers.length > _primaryProviderCount))
+            (_showAllProviders && selectable.length > _primaryProviderCount))
           Padding(
             padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
             child: TextButton.icon(

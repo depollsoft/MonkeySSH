@@ -1801,6 +1801,29 @@ void main() {
           };
           expect(runtimes, hasLength(agentRuntimeDefinitions.length));
           for (final runtime in runtimes) {
+            if (runtime.definition.deprecated) {
+              expect(
+                runtime.status,
+                AgentRuntimeStatus.installed,
+                reason: runtime.definition.id,
+              );
+              expect(
+                runtime.installedVersion,
+                '1.0.0',
+                reason: runtime.definition.id,
+              );
+              expect(
+                runtime.latestVersion,
+                isNull,
+                reason: runtime.definition.id,
+              );
+              expect(
+                runtime.message,
+                runtime.definition.deprecationMessage,
+                reason: runtime.definition.id,
+              );
+              continue;
+            }
             expect(
               runtime.status,
               AgentRuntimeStatus.updateAvailable,
@@ -1873,10 +1896,9 @@ void main() {
       ..writeAsStringSync(r'''
 #!/bin/sh
 case "$*" in
-  *cursor.com/install*) echo 'DOWNLOAD_URL="https://downloads.cursor.com/lab/2026.09.08-6caf4ff/linux/arm64/agent-cli-package.tar.gz"';;
   *antigravity*/manifests/*) echo '{"version":"1.1.28","url":"https://example.test/1.1.28"}';;
   *api.github.com/repos/NousResearch/hermes-agent/releases/latest*) printf '{\n  "url": "https://api.github.com/x",\n  "tag_name": "v0.21.1",\n  "name": "Hermes Agent v0.21.1"\n}\n';;
-  *x.ai/cli/stable*) echo '1.0.24';;
+  *x.ai/cli/unified/latest*) echo '2.0.13';;
   *pi.dev/api/latest-version*) echo '{"ok":true,"version":"1.3.0","packageName":"@earendil-works/pi-coding-agent"}';;
   *registry.npmjs.org/*/latest*) echo '{"version":"1.2.0"}';;
   *) exit 1;;
@@ -1925,10 +1947,9 @@ esac
         );
       }
       for (final entry in {
-        'cli:cursor': '2026.09.08-6caf4ff',
         'cli:antigravity': '1.1.28',
         'cli:hermes': '0.21.1',
-        'cli:grok': '1.0.24',
+        'cli:grok': '2.0.13',
         'cli:pi': '1.3.0',
       }.entries) {
         expect(
@@ -1937,6 +1958,11 @@ esac
           reason: '$shell: ${entry.key}',
         );
       }
+      expect(
+        snapshots['cli:cursor']?.latestVersionOutput,
+        isNull,
+        reason: '$shell: deprecated cli:cursor skips latest-version checks',
+      );
     }
     // A custom npm registry prefers `npm view` over direct registry.npmjs.org.
     final customRegistry = await Process.run(
@@ -2556,7 +2582,6 @@ EOF
         ('cli:codex', '/opt/tools/codex', ['update']),
         ('cli:opencode', '/opt/tools/opencode', ['upgrade']),
         ('cli:antigravity', '/opt/tools/agy', ['update']),
-        ('cli:cursor', '/opt/tools/cursor-agent', ['update']),
         ('cli:pi', '/opt/tools/pi', ['update', '--self']),
         ('cli:hermes', '/opt/tools/hermes', ['update', '--yes']),
         ('cli:openclaw', '/opt/tools/openclaw', ['update', '--yes']),
@@ -2577,12 +2602,14 @@ EOF
         final quotedArguments = entry.$3
             .map((argument) => "'$argument'")
             .join(' ');
+        final installedVersion = entry.$1 == 'cli:grok' ? '2.0.13' : null;
         final posix = buildAgentInstallCommand(
           definition,
           windows: false,
           update: true,
           detectionSource: 'PATH',
           executablePath: entry.$2,
+          installedVersion: installedVersion,
         );
         expect(posix, endsWith("'${entry.$2}' $quotedArguments"));
 
@@ -2592,84 +2619,142 @@ EOF
           update: true,
           detectionSource: 'PATH',
           executablePath: entry.$2,
+          installedVersion: installedVersion,
         );
         final script = decodeEncodedPowerShell(windows!);
         expect(script, contains("& '${entry.$2}' $quotedArguments"));
         expect(script, isNot(contains('AGENT_CLI_CREDENTIAL_STORE')));
-        if (definition.tool != AgentLaunchTool.cursorAgent) {
-          expect(posix, isNot(contains('AGENT_CLI_CREDENTIAL_STORE')));
-        }
+        expect(posix, isNot(contains('AGENT_CLI_CREDENTIAL_STORE')));
       }
     });
 
-    test(
-      'Cursor updater needs no keychain and preserves its exit code',
-      () async {
-        final root = await Directory.systemTemp.createTemp('cursor-update-');
-        addTearDown(() => root.delete(recursive: true));
-        final launcher = File("${root.path}/custom install/it's cursor-agent");
-        launcher.parent.createSync();
-        launcher.writeAsStringSync(
-          r'''
-#!/bin/sh
-if [ "$AGENT_CLI_CREDENTIAL_STORE" != memory ]; then
-  printf '\033[33mError: Your macOS login keychain is locked.\033[0m\n' >&2
-  exit 1
-fi
-[ "$#" = 1 ] && [ "$1" = update ] || exit 2
-[ "$NO_COLOR" = 1 ] || exit 3
-echo 'Updater reached without keychain access'
-exit "${CURSOR_TEST_EXIT:-0}"
-'''
-              .trimLeft(),
-        );
-        await Process.run('chmod', ['+x', launcher.path]);
-        final definition = agentCliRuntimeDefinitions.firstWhere(
-          (d) => d.id == 'cli:cursor',
-        );
-        final command = buildAgentInstallCommand(
-          definition,
-          windows: false,
+    test('Grok Build migrates 1.x through the unified installer and updates 2.x natively', () {
+      final grok = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:grok',
+      );
+      expect(
+        parseAgentVersion(
+          'grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]',
+        ),
+        '2.0.13',
+      );
+
+      final posixLegacyUpgrade = buildAgentInstallCommand(
+        grok,
+        windows: false,
+        update: true,
+        detectionSource: 'PATH',
+        executablePath: '/Users/dev/.grok/bin/grok',
+        installedVersion: '1.0.104',
+      )!;
+      expect(
+        posixLegacyUpgrade,
+        contains('https://x.ai/cli/unified/install.sh'),
+      );
+      expect(posixLegacyUpgrade, isNot(endsWith("'update'")));
+
+      final windowsLegacyUpgrade = decodeEncodedPowerShell(
+        buildAgentInstallCommand(
+          grok,
+          windows: true,
           update: true,
           detectionSource: 'PATH',
-          executablePath: launcher.path,
-        )!;
-        final script =
-            '$command\n'
-            r'''
-result=$?
-[ "$AGENT_CLI_CREDENTIAL_STORE" = default ] || exit 4
-[ "$NO_COLOR" = original ] || exit 5
-exit "$result"
-''';
-        for (final shell in [
-          'bash',
-          if (File('/bin/zsh').existsSync()) '/bin/zsh',
-        ]) {
-          for (final exitCode in [0, 23]) {
-            final result = await Process.run(
-              shell,
-              ['-c', script],
-              environment: {
-                'HOME': root.path,
-                'PATH': '/usr/bin:/bin',
-                'SHELL': shell,
-                'AGENT_CLI_CREDENTIAL_STORE': 'default',
-                'NO_COLOR': 'original',
-                'CURSOR_TEST_EXIT': '$exitCode',
-              },
-              includeParentEnvironment: false,
-            );
-            expect(result.exitCode, exitCode, reason: '${result.stderr}');
-            expect(
-              result.stdout,
-              contains('Updater reached without keychain access'),
-            );
-          }
+          executablePath: r'C:\Users\dev\.grok\bin\grok.exe',
+          installedVersion: '1.0.104',
+        )!,
+      );
+      expect(
+        windowsLegacyUpgrade,
+        contains('https://x.ai/cli/unified/install.ps1'),
+      );
+
+      final posixUnifiedUpdate = buildAgentInstallCommand(
+        grok,
+        windows: false,
+        update: true,
+        detectionSource: 'PATH',
+        executablePath: '/Users/dev/.grok/bin/grok',
+        installedVersion: '2.0.13',
+      )!;
+      expect(
+        posixUnifiedUpdate,
+        endsWith("'/Users/dev/.grok/bin/grok' 'update'"),
+      );
+
+      final windowsMetadata = decodeEncodedPowerShell(
+        buildAgentMetadataProbeCommand([grok], windows: true),
+      );
+      expect(
+        windowsMetadata,
+        contains('https://x.ai/cli/unified/latest-windows'),
+      );
+    });
+
+    test('deprecated Cursor Agent refuses managed install/update and rejects Grok Build 2.0 aliases', () async {
+      final cursor = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:cursor',
+      );
+      expect(cursor.deprecated, isTrue);
+      expect(cursor.supportsManagedInstall, isFalse);
+      for (final windows in [false, true]) {
+        for (final update in [false, true]) {
+          expect(
+            buildAgentInstallCommand(
+              cursor,
+              windows: windows,
+              update: update,
+              executablePath: '/opt/tools/cursor-agent',
+            ),
+            isNull,
+          );
         }
-      },
-      skip: Platform.isWindows,
-    );
+      }
+
+      if (!Platform.isWindows) {
+        final root = await Directory.systemTemp.createTemp(
+          'cursor-grok-alias-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        final localBin = Directory('${root.path}/.local/bin')
+          ..createSync(recursive: true);
+        final grokBin = Directory('${root.path}/.grok/bin')
+          ..createSync(recursive: true);
+        final agentHost = File('${grokBin.path}/agent-host')
+          ..writeAsStringSync(
+            '#!/bin/sh\necho "grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]"\n',
+          );
+        await Process.run('chmod', ['+x', agentHost.path]);
+        Link('${grokBin.path}/grok').createSync(agentHost.path);
+        Link('${localBin.path}/cursor-agent').createSync(agentHost.path);
+        Link('${localBin.path}/agent').createSync(agentHost.path);
+
+        final grok = agentCliRuntimeDefinitions.singleWhere(
+          (d) => d.id == 'cli:grok',
+        );
+        final probeScript = buildAgentBatchProbeCommand([
+          cursor,
+          grok,
+        ], windows: false);
+        final result = await Process.run(
+          'bash',
+          ['-c', probeScript],
+          environment: {
+            'HOME': root.path,
+            'PATH': '${localBin.path}:${grokBin.path}:/usr/bin:/bin',
+            'SHELL': '/bin/bash',
+          },
+          includeParentEnvironment: false,
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
+        expect(snapshots['cli:cursor']?.executablePath, isNull);
+        expect(snapshots['cli:grok']?.executablePath, endsWith('/grok'));
+        expect(
+          parseAgentVersion(snapshots['cli:grok']?.versionOutput ?? ''),
+          '2.0.13',
+        );
+      }
+    });
 
     test('keeps Homebrew updates with the detected package manager', () {
       // Homebrew owns its copy's files, and `hermes update` refuses one, so
@@ -2906,7 +2991,7 @@ exit "$result"
             .thenAnswer((_) async => exec);
         when(() => discovery.invalidateSession(session)).thenReturn(null);
         final definition = agentCliRuntimeDefinitions.firstWhere(
-          (d) => d.id == 'cli:cursor',
+          (d) => d.id == 'cli:grok',
         );
         final result = await _unlockedManagementService(discovery)
             .installOrUpdate(
@@ -2916,7 +3001,8 @@ exit "$result"
               current: AgentRuntimeInfo(
                 definition: definition,
                 status: AgentRuntimeStatus.updateAvailable,
-                executablePath: '/opt/tools/cursor-agent',
+                installedVersion: '2.0.13',
+                executablePath: '/opt/tools/grok',
               ),
             );
         expect(result.succeeded, isFalse);

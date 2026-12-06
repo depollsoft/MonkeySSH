@@ -326,7 +326,7 @@ test('RPC rejects a closed process without a response', async t => {
   await assert.rejects(rpc('agent', [], 'account/get', false, false), /unavailable/);
 });
 
-const {grokUsage, cursorUsage, antigravityUsage, openclawUsage, codexOAuthUsage,
+const {grok, grokUsage, cursorUsage, antigravityUsage, openclawUsage, codexOAuthUsage,
   copilotOAuthUsage, openrouterUsage, nousUsage, multiProvider, configuredAccounts} = require('../../assets/scripts/agent_usage_probe.cjs');
 
 test('Grok prefers current credits and keeps on-demand and prepaid separate', () => {
@@ -346,6 +346,69 @@ test('Grok prefers current credits and keeps on-demand and prepaid separate', ()
   assert.equal(legacy.usedPercent, 20);
   assert.equal(legacy.used, 20);
   assert.equal(legacy.limit, 100);
+});
+
+test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non-reported statuses', async () => {
+  const weekly = grokUsage({
+    status: 'ok',
+    planUsage: {
+      period: 'weekly',
+      usedPercent: 37.5,
+      resetsAtMs: 1800000000000,
+      onDemand: {type: 'limited', usedCents: 1250, limitCents: 5000},
+    },
+  });
+  assert.deepEqual(weekly.windows, [
+    {label: 'Weekly limit', usedPercent: 37.5, resetsAt: '2027-01-15T08:00:00.000Z'},
+    {label: 'On-demand spending', used: 12.5, limit: 50, unit: 'USD',
+      resetsAt: '2027-01-15T08:00:00.000Z', usedPercent: 25},
+  ]);
+
+  const monthly = grokUsage({
+    status: 'ok',
+    plan: {period: 'monthly', usedPercent: 18, resetsAtMs: 1800000000000},
+    onDemand: {type: 'unlimited', usedCents: 300},
+  });
+  assert.deepEqual(monthly.windows, [
+    {label: 'Monthly limit', usedPercent: 18, resetsAt: '2027-01-15T08:00:00.000Z'},
+  ]);
+
+  for (const status of ['managedByTeam', 'apiKey', 'modelEndpoint', 'selfMetered', 'noBillingData']) {
+    assert.deepEqual(grokUsage({status}), {windows: [], status: 'notReported'});
+  }
+
+  // Prefers `grok --no-auto-update usage --json` when available.
+  let cliArgs = null;
+  const fromCli = await grok('/opt/grok/bin/grok', undefined, {
+    run: async (_exe, args) => {
+      cliArgs = args;
+      return {status: 'ok', period: 'weekly', usedPercent: 15, resetsAtMs: 1800000000000};
+    },
+    fetch: async () => { throw new Error('should not call legacy endpoint'); },
+  });
+  assert.deepEqual(cliArgs, ['--no-auto-update', 'usage', '--json']);
+  assert.equal(fromCli.windows[0].label, 'Weekly limit');
+  assert.equal(fromCli.windows[0].usedPercent, 15);
+
+  // Falls back to legacy ~/.grok/auth.json + billing proxy for Grok 1.x.
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-legacy-usage-'));
+  const prevHome = process.env.GROK_HOME;
+  try {
+    process.env.GROK_HOME = dir;
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+      'https://auth.x.ai::session': {key: 'token-1'},
+    }));
+    const fromLegacy = await grok('/opt/grok/bin/grok', undefined, {
+      run: async () => { throw new Error('unavailable'); },
+      fetch: async () => ({config: {creditUsagePercent: 64}}),
+    });
+    assert.equal(fromLegacy.windows[0].label, 'Included credits');
+    assert.equal(fromLegacy.windows[0].usedPercent, 64);
+  } finally {
+    prevHome == null ? delete process.env.GROK_HOME : process.env.GROK_HOME = prevHome;
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
 });
 
 test('Cursor reports a restriction without inventing a percentage', () => {

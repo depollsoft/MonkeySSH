@@ -107,10 +107,6 @@ while (true) {
 // Official release metadata is read as data. Never execute downloaded
 // installers.
 const _jsonVersionPattern = '"version"[[:space:]]*:[[:space:]]*"[^"]+"';
-const _cursorVersionLookup = (
-  url: 'https://cursor.com/install',
-  pattern: r'https://downloads\.cursor\.com/lab/[0-9][0-9A-Za-z.+-]*',
-);
 // Hermes's own installer and `hermes update` follow the latest release.
 // Since 0.21.6 its source no longer spells out the version.
 const _hermesVersionLookup = (
@@ -118,26 +114,49 @@ const _hermesVersionLookup = (
   pattern: '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"',
 );
 const _grokVersionLookup = (
-  url: 'https://x.ai/cli/stable',
+  url: 'https://x.ai/cli/unified/latest',
   pattern: r'^[0-9]+\.[0-9]+\.[0-9]+[-+0-9A-Za-z.]*',
 );
+const _grokWindowsVersionUrl = 'https://x.ai/cli/unified/latest-windows';
+const _grokUnifiedBinaryPathSubstrings = <String>[
+  '/.grok/',
+  r'\.grok\',
+  '/agent-host',
+  r'\agent-host',
+];
+final _grokUnifiedVersionOutputPattern = RegExp(
+  r'^grok\b',
+  caseSensitive: false,
+);
+const _cursorDeprecationMessage =
+    'Cursor CLI is now Grok Build. Install Grok Build or run '
+    '`cursor-agent update --channel grok` to migrate.';
 const _openCodeLegacyInstallation = (
   belowVersion: '2.0.0',
   message: 'OpenCode 2 uses a new package. Install it from https://opencode.ai/v2/docs, then re-check.',
 );
 
 ({String url, String pattern})? _fallbackVersionLookup(
-  AgentRuntimeDefinition definition,
-) =>
-    definition.officialVersionLookup ??
-    (definition.registry == AgentPackageRegistry.npm &&
-            definition.packageName != null
-        ? (
-            url:
-                'https://registry.npmjs.org/${Uri.encodeComponent(definition.packageName!)}/latest',
-            pattern: _jsonVersionPattern,
-          )
-        : null);
+  AgentRuntimeDefinition definition, {
+  required bool windows,
+}) {
+  if (definition.deprecated) return null;
+  final official = definition.officialVersionLookup;
+  if (official != null) {
+    final url = windows && definition.windowsOfficialVersionUrl != null
+        ? definition.windowsOfficialVersionUrl!
+        : official.url;
+    return (url: url, pattern: official.pattern);
+  }
+  return definition.registry == AgentPackageRegistry.npm &&
+          definition.packageName != null
+      ? (
+          url:
+              'https://registry.npmjs.org/${Uri.encodeComponent(definition.packageName!)}/latest',
+          pattern: _jsonVersionPattern,
+        )
+      : null;
+}
 
 // Cursor's version command can fail while the login keychain is locked. Its
 // official installer puts the release version in the launcher's symlink target.
@@ -240,11 +259,16 @@ AgentRuntimeDefinition _cliRuntime(
   String? posixVersionFallback,
   String? repairScript,
   ({String url, String pattern})? officialVersionLookup,
+  String? windowsOfficialVersionUrl,
   bool latestVersionUrlPlatformSuffix = false,
+  String? installerUpgradeBelowVersion,
   ({String belowVersion, String message})? legacyInstallation,
   ({String marker, String source})? installerLayout,
   ({String lastVersion, String installMethod})? retiredRegistry,
   Set<String> selfManagedInstallMethods = const <String>{},
+  String? deprecationMessage,
+  List<String> rejectedResolvedPathSubstrings = const <String>[],
+  RegExp? rejectedVersionOutputPattern,
 }) {
   final identity = agentDescriptorFor(tool).identity;
   return AgentRuntimeDefinition(
@@ -269,11 +293,17 @@ AgentRuntimeDefinition _cliRuntime(
     posixVersionFallback: posixVersionFallback,
     repairScript: repairScript,
     officialVersionLookup: officialVersionLookup,
+    windowsOfficialVersionUrl: windowsOfficialVersionUrl,
     latestVersionUrlPlatformSuffix: latestVersionUrlPlatformSuffix,
+    installerUpgradeBelowVersion: installerUpgradeBelowVersion,
     legacyInstallation: legacyInstallation,
     installerLayout: installerLayout,
     retiredRegistry: retiredRegistry,
     selfManagedInstallMethods: selfManagedInstallMethods,
+    deprecated: identity.isDeprecated,
+    deprecationMessage: deprecationMessage ?? identity.deprecationNotice,
+    rejectedResolvedPathSubstrings: rejectedResolvedPathSubstrings,
+    rejectedVersionOutputPattern: rejectedVersionOutputPattern,
   );
 }
 
@@ -294,6 +324,10 @@ AgentRuntimeDefinition _sharedAcpRuntime(AgentLaunchTool tool) {
     windowsInstallerUrl: cli.windowsInstallerUrl,
     installerEnvironment: cli.installerEnvironment,
     sharesCliInstallation: true,
+    deprecated: cli.deprecated,
+    deprecationMessage: cli.deprecationMessage,
+    rejectedResolvedPathSubstrings: cli.rejectedResolvedPathSubstrings,
+    rejectedVersionOutputPattern: cli.rejectedVersionOutputPattern,
   );
 }
 
@@ -360,19 +394,10 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         executableNames: agentDescriptorFor(AgentLaunchTool.cursorAgent)
             .identity
             .acpCandidateExecutableNames,
-        posixInstallerUrl: 'https://cursor.com/install',
-        windowsInstallerUrl: 'https://cursor.com/install?win32=true',
-        selfUpdateArguments: const ['update'],
-        officialVersionLookup: _cursorVersionLookup,
-        // Cursor checks the macOS keychain before dispatching even `update`.
-        // Updating needs no credentials. Use its in-memory store for this
-        // process only, avoiding keychain access without moving saved
-        // credentials to disk.
-        updateEnvironment: const {
-          'AGENT_CLI_CREDENTIAL_STORE': 'memory',
-          'NO_COLOR': '1',
-        },
         posixVersionFallback: _posixCursorVersionFallback,
+        deprecationMessage: _cursorDeprecationMessage,
+        rejectedResolvedPathSubstrings: _grokUnifiedBinaryPathSubstrings,
+        rejectedVersionOutputPattern: _grokUnifiedVersionOutputPattern,
       ),
       _cliRuntime(
         AgentLaunchTool.pi,
@@ -444,10 +469,16 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
       ),
       _cliRuntime(
         AgentLaunchTool.grokBuild,
-        posixInstallerUrl: 'https://x.ai/cli/install.sh',
-        windowsInstallerUrl: 'https://x.ai/cli/install.ps1',
+        posixInstallerUrl: 'https://x.ai/cli/unified/install.sh',
+        windowsInstallerUrl: 'https://x.ai/cli/unified/install.ps1',
         selfUpdateArguments: const ['update'],
         officialVersionLookup: _grokVersionLookup,
+        windowsOfficialVersionUrl: _grokWindowsVersionUrl,
+        // Legacy Grok CLI 1.x stays on the old `stable` channel when running
+        // `grok update`. Upgrading through the unified installer migrates 1.x
+        // installs to 2.x and writes `[cli.channels.unified]` in config.toml so
+        // later updates run `grok update` natively.
+        installerUpgradeBelowVersion: '2.0.0',
       ),
       _cliRuntime(
         AgentLaunchTool.museCode,
@@ -569,6 +600,7 @@ String? buildAgentInstallCommand(
   String? executablePath,
   String? installedVersion,
 }) {
+  if (definition.deprecated) return null;
   // A legacy installation's updater targets the old package (OpenCode V1 ->
   // opencode-ai). Keep it intact until the user installs the new package.
   final legacy = definition.legacyInstallation;
@@ -597,6 +629,29 @@ String? buildAgentInstallCommand(
     }
     return '${_profilePrefix}node -e ${shellEscapePosix(repairScript)} '
         '${shellEscapePosix(executablePath)}';
+  }
+  final installerUrl = windows
+      ? definition.windowsInstallerUrl
+      : definition.posixInstallerUrl;
+  final upgradeThroughInstaller =
+      update &&
+      !repair &&
+      installerUrl != null &&
+      definition.installerUpgradeBelowVersion != null &&
+      installedVersion != null &&
+      compareAgentVersions(
+            installedVersion,
+            definition.installerUpgradeBelowVersion!,
+          ) <
+          0;
+  if (upgradeThroughInstaller) {
+    return _buildOfficialAgentInstallerCommand(
+      installerUrl,
+      windows: windows,
+      environment: definition.installerEnvironment,
+      userPath: definition.installerPicksBinFromPath,
+      binaryName: definition.executableNames.first,
+    );
   }
   if (update &&
       definition.launcherOwnsUpdates &&
@@ -645,9 +700,6 @@ String? buildAgentInstallCommand(
         ? null
         : '$_profilePrefix brew upgrade ${shellEscapePosix(formula)}';
   }
-  final installerUrl = windows
-      ? definition.windowsInstallerUrl
-      : definition.posixInstallerUrl;
   // A repair finishes the package that is there; it never switches an
   // installation to the official installer.
   if (installerUrl != null && !(repair && definition.registry != null)) {
@@ -1144,7 +1196,13 @@ class AgentManagementService {
       return failure('The host did not run the check. Try again.');
     }
     final installedDefinitions = definitions
-        .where((definition) => snapshots[definition.id]?.executablePath != null)
+        .where((definition) {
+          final snapshot = snapshots[definition.id];
+          return !definition.deprecated &&
+              snapshot != null &&
+              snapshot.executablePath != null &&
+              !_isRejectedProbeSnapshot(definition, snapshot);
+        })
         .toList(growable: false);
     onDiscovered?.call(
       _holdBackgroundUpdates(session, [
@@ -1264,7 +1322,9 @@ class AgentManagementService {
         );
       }
       AgentMetadataSnapshot? metadata;
-      if (snapshot.executablePath != null) {
+      if (!definition.deprecated &&
+          snapshot.executablePath != null &&
+          !_isRejectedProbeSnapshot(definition, snapshot)) {
         try {
           final metadataOutput = await _run(
             session,
@@ -1299,13 +1359,18 @@ class AgentManagementService {
     AgentProbeSnapshot snapshot, {
     AgentMetadataSnapshot? metadata,
   }) {
-    final path = snapshot.executablePath;
-    var installed = parseAgentVersion(snapshot.versionOutput ?? '');
+    final rejected = _isRejectedProbeSnapshot(definition, snapshot);
+    final path = rejected ? null : snapshot.executablePath;
+    var installed = rejected
+        ? null
+        : parseAgentVersion(snapshot.versionOutput ?? '');
     if (path == null) {
       return AgentRuntimeInfo(
         definition: definition,
         status: AgentRuntimeStatus.notInstalled,
-        message: definition.supportsManagedInstall
+        message: definition.deprecated
+            ? definition.deprecationMessage
+            : definition.supportsManagedInstall
             ? null
             : 'Install this tool using its official installer.',
       );
@@ -1322,6 +1387,16 @@ class AgentManagementService {
     }
     var source = metadata?.detectionSource ?? _detectionSourceFromPath(path);
     installed ??= parseAgentVersion(metadata?.installedVersionOutput ?? '');
+    if (definition.deprecated) {
+      return AgentRuntimeInfo(
+        definition: definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: installed,
+        executablePath: path,
+        detectionSource: source,
+        message: definition.deprecationMessage,
+      );
+    }
     // The source names the running copy, not whatever a retired registry
     // still lists.
     final retiredSource = _retiredRegistrySource(
@@ -1462,13 +1537,16 @@ class AgentManagementService {
       final snapshot = parseAgentBatchProbeOutput(result.output)[definition.id];
       // A failed/incomplete probe is not proof that the CLI is absent.
       if (!result.succeeded || snapshot == null) return null;
-      final path = snapshot.executablePath;
+      final rejected = _isRejectedProbeSnapshot(definition, snapshot);
+      final path = rejected ? null : snapshot.executablePath;
       final installed = AgentRuntimeInfo(
         definition: definition,
         status: path == null
             ? AgentRuntimeStatus.notInstalled
             : AgentRuntimeStatus.installed,
-        installedVersion: parseAgentVersion(snapshot.versionOutput ?? ''),
+        installedVersion: rejected
+            ? null
+            : parseAgentVersion(snapshot.versionOutput ?? ''),
         executablePath: path,
       );
       runtime = (at: _now(), runtime: installed);
@@ -2954,7 +3032,7 @@ String buildAgentMetadataProbeCommand(
       if (layout != null) {
         body.write(_windowsInstallerLayoutSource(definition, layout));
       }
-      final official = _fallbackVersionLookup(definition);
+      final official = _fallbackVersionLookup(definition, windows: true);
       String? httpLookup;
       if (official != null) {
         final pattern = official.pattern.replaceAll('[[:space:]]', r'\s');
@@ -3141,7 +3219,7 @@ String buildAgentMetadataProbeCommand(
   // registry or no curl).
   for (final (index, definition) in definitions.indexed) {
     final package = definition.packageName;
-    final official = _fallbackVersionLookup(definition);
+    final official = _fallbackVersionLookup(definition, windows: false);
     String? curlSnippet;
     if (official != null) {
       final buf = StringBuffer();
@@ -3294,15 +3372,76 @@ String buildAgentMetadataProbeCommand(
   return command.toString();
 }
 
+bool _isRejectedProbeSnapshot(
+  AgentRuntimeDefinition definition,
+  AgentProbeSnapshot snapshot,
+) {
+  final path = snapshot.executablePath;
+  if (path != null && definition.rejectedResolvedPathSubstrings.isNotEmpty) {
+    final normalizedPath = path.toLowerCase();
+    for (final substring in definition.rejectedResolvedPathSubstrings) {
+      if (normalizedPath.contains(substring.toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  final versionPattern = definition.rejectedVersionOutputPattern;
+  final versionOutput = snapshot.versionOutput?.trim();
+  if (versionPattern != null &&
+      versionOutput != null &&
+      versionOutput.isNotEmpty &&
+      versionPattern.hasMatch(versionOutput)) {
+    return true;
+  }
+  return false;
+}
+
+String _windowsRejectedPathCheck(AgentRuntimeDefinition definition) {
+  if (definition.rejectedResolvedPathSubstrings.isEmpty) return '';
+  final needles = definition.rejectedResolvedPathSubstrings
+      .map(powerShellSingleQuote)
+      .join(',');
+  return r'$__flProbePath=$__flCommand.Source;'
+      r'try{$__flCur=[IO.Path]::GetFullPath($__flProbePath);'
+      r'for($__flHop=0;$__flHop -lt 16;$__flHop++){'
+      r'$__flIt=Get-Item -LiteralPath $__flCur -Force;'
+      r"if($__flIt.LinkType -ne 'SymbolicLink'){break};"
+      r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};'
+      r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))};'
+      r'$__flProbePath=$__flProbePath + "|" + $__flCur}catch{};'
+      r'$__flSkip=$false;'
+      'foreach(\$__flBad in @($needles)){'
+      r'if($__flProbePath.IndexOf($__flBad,[StringComparison]::OrdinalIgnoreCase) -ge 0){$__flSkip=$true;break}};'
+      r'if($__flSkip){continue};';
+}
+
+String _posixRejectedPathCheck(AgentRuntimeDefinition definition) {
+  if (definition.rejectedResolvedPathSubstrings.isEmpty) return '';
+  final posixPatterns = definition.rejectedResolvedPathSubstrings
+      .where((entry) => !entry.contains(r'\'))
+      .map((entry) => '*$entry*')
+      .toList(growable: false);
+  if (posixPatterns.isEmpty) return '';
+  final casePatterns = posixPatterns.join('|');
+  return r'__fl_real="$resolved"; __fl_hops=0; '
+      r'while [ -L "$__fl_real" ] && [ "$__fl_hops" -lt 16 ]; do '
+      r'__fl_link=$(readlink "$__fl_real" 2>/dev/null) || break; '
+      r'case "$__fl_link" in /*) __fl_real="$__fl_link";; *) __fl_real="${__fl_real%/*}/$__fl_link";; esac; '
+      r'__fl_hops=$((__fl_hops + 1)); done; '
+      'case "\$resolved:\$__fl_real" in $casePatterns) continue;; esac; ';
+}
+
 String _buildWindowsProbeBody(AgentRuntimeDefinition definition) {
   final quotedNames = definition.executableNames
       .map(powerShellSingleQuote)
       .join(',');
+  final rejectedCheck = _windowsRejectedPathCheck(definition);
   return [
     '\$__flNames=@($quotedNames);',
     r'foreach($__flName in $__flNames){',
     r'$__flCommand=Get-Command $__flName -ErrorAction SilentlyContinue | Select-Object -First 1;',
     r'if($null -eq $__flCommand){continue};',
+    if (rejectedCheck.isNotEmpty) rejectedCheck,
     '[void]\$__flOut.AppendLine(${powerShellSingleQuote(_pathMarker)} + \$__flCommand.Source);',
     if (definition.kind == AgentRuntimeKind.cli) ...[
       r'''$__flScript = '& ' + (ConvertTo-AgentLiteral $__flCommand.Source) + ' ' ''',
@@ -3373,9 +3512,11 @@ String _buildPosixProbeBody(
       ? 'version_output=\$(__fl_agent_version node -e ${shellEscapePosix(_agentPackageVersionScript)} "\$resolved" ${shellEscapePosix(definition.packageName!)} 2>/dev/null); '
             'printf ${shellEscapePosix('$_versionMarker%s\\n')} "\$version_output"; '
       : '';
+  final rejectedCheck = _posixRejectedPathCheck(definition);
   return 'for candidate in $candidates; do '
       r'resolved=$(command -v "$candidate" 2>/dev/null || true); '
       r'[ -z "$resolved" ] && continue; '
+      '$rejectedCheck'
       'printf ${shellEscapePosix('$_pathMarker%s\\n')} "\$resolved"; '
       '$versionProbe'
       'break; done';

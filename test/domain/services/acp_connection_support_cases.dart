@@ -393,13 +393,13 @@ void registerAcpConnectionSupportTests() {
           'npm install -g @agentclientprotocol/claude-agent-acp@latest',
         ),
         (
-          acpCursorAgentProvider,
-          'cli:cursor',
-          'cursor-agent',
-          'Install Cursor Agent?',
+          acpGrokBuildProvider,
+          'cli:grok',
+          'grok',
+          'Install Grok Build?',
           windows
-              ? 'https://cursor.com/install?win32=true'
-              : 'https://cursor.com/install',
+              ? 'https://x.ai/cli/unified/install.ps1'
+              : 'https://x.ai/cli/unified/install.sh',
         ),
       ]) {
         testWidgets('a missing provider installs what Agent Management '
@@ -487,6 +487,58 @@ void registerAcpConnectionSupportTests() {
         });
       }
     }
+
+    testWidgets(
+      'missing deprecated Cursor Agent shows deprecation notice and offers no install',
+      (tester) async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode('$acpExecutableProbeCompleteMarker\n'),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        final session = SshSession(
+          connectionId: 100,
+          hostId: 3,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: SizedBox())),
+        );
+        final launch = resolveAcpRemoteProviderLaunch(
+          context: tester.element(find.byType(Scaffold)),
+          session: session,
+          provider: acpCursorAgentProvider,
+          canUseTerminalCli: true,
+          requireAgentManagementAccess: () async => true,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Cursor Agent unavailable'), findsOne);
+        expect(find.textContaining('Grok Build'), findsOne);
+        expect(find.text('Install and start'), findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(await launch, isNull);
+      },
+    );
 
     testWidgets('a probe that did not finish offers no install', (
       tester,

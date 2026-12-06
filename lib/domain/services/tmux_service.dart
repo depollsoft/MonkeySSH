@@ -4444,9 +4444,21 @@ String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
           .toSet()
           .toList()
         ..sort();
+  final cursorGuard = binaries.contains('cursor-agent')
+      ? r'if [ "$c" = cursor-agent ]; then '
+            r'__fl_t="$p"; __fl_h=0; '
+            r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
+            r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
+            r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
+            r'__fl_h=$((__fl_h + 1)); done; '
+            r'case "$p:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) p=;; esac; '
+            'fi; '
+      : '';
   final inner =
       'for c in ${binaries.join(' ')}; do '
-      r'command -v "$c" 2>/dev/null; '
+      r'p=$(command -v "$c" 2>/dev/null || true); '
+      '$cursorGuard'
+      r'[ -n "$p" ] && printf "%s\n" "$p"; '
       'done';
   // Single-quote the inner snippet for the outer shell, then escape any
   // single quotes inside it. There are none today, but this keeps the
@@ -4477,6 +4489,17 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
           .toList()
         ..sort();
   final quotedNames = names.map(powerShellSingleQuote).join(',');
+  final cursorGuard = names.contains('cursor-agent')
+      ? [
+          r"if($__flName -eq 'cursor-agent'){",
+          r'$__flCur=$__flPath;try{$__flCur=[IO.Path]::GetFullPath($__flPath);',
+          r'for($__flHop=0;$__flHop -lt 16;$__flHop++){$__flIt=Get-Item -LiteralPath $__flCur -Force;',
+          r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
+          r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
+          r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))}}catch{};',
+          r"if(($__flPath + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|$|\.exe)'){continue}};",
+        ].join()
+      : '';
   final body = [
     powerShellProfilePathPreamble,
     '\$__flNames=@($quotedNames);',
@@ -4487,6 +4510,7 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Source};',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Name};',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){continue};',
+    if (cursorGuard.isNotEmpty) cursorGuard,
     r"$__flPath=$__flPath -replace '\\','/';",
     r'[void]$__flOut.Append($__flPath).Append("`n");',
     '}',
@@ -4505,8 +4529,13 @@ Set<AgentLaunchTool> parseInstalledAgentTools(String output) {
   for (final rawLine in output.split('\n')) {
     final line = rawLine.trim();
     if (!_looksLikeResolvedAgentToolPath(line)) continue;
-    final binary = line.replaceAll(r'\', '/').split('/').last;
+    final normalized = line.replaceAll(r'\', '/');
+    final binary = normalized.split('/').last;
     final tool = agentToolForBinaryName(binary);
+    if (tool == AgentLaunchTool.cursorAgent &&
+        normalized.toLowerCase().contains('/.grok/')) {
+      continue;
+    }
     if (tool != null) installed.add(tool);
   }
   return installed;

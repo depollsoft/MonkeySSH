@@ -374,7 +374,7 @@ void main() {
     semantics.dispose();
   });
 
-  for (final id in ['cli:antigravity', 'cli:cursor', 'cli:grok']) {
+  for (final id in ['cli:antigravity', 'cli:grok']) {
     testWidgets('$id offers Install and runs the managed action', (
       tester,
     ) async {
@@ -425,6 +425,63 @@ void main() {
       ).called(1);
     });
   }
+
+  testWidgets(
+    'deprecated Cursor Agent is hidden when absent and shown read-only with migration note when installed',
+    (tester) async {
+      final cursor = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:cursor',
+      );
+      final grok = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:grok',
+      );
+      runtimes = [
+        AgentRuntimeInfo(
+          definition: cursor,
+          status: AgentRuntimeStatus.notInstalled,
+          message: cursor.deprecationMessage,
+        ),
+        AgentRuntimeInfo(
+          definition: grok,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0.13',
+          executablePath: '/Users/dev/.grok/bin/grok',
+        ),
+      ];
+      await pumpScreen(tester);
+      expect(find.text('Grok Build'), findsOneWidget);
+      expect(find.text('Cursor Agent'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('agent-action-cli:cursor')),
+        findsNothing,
+      );
+
+      runtimes = [
+        AgentRuntimeInfo(
+          definition: cursor,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2026.12.04-3564be9',
+          executablePath: '/Users/dev/.local/bin/cursor-agent',
+          detectionSource: 'PATH',
+          message: cursor.deprecationMessage,
+        ),
+        AgentRuntimeInfo(
+          definition: grok,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0.13',
+          executablePath: '/Users/dev/.grok/bin/grok',
+        ),
+      ];
+      await tester.tap(find.byKey(const ValueKey('agent-management-refresh')));
+      await tester.pumpAndSettle();
+      expect(find.text('Cursor Agent'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('agent-action-cli:cursor')),
+        findsNothing,
+      );
+      expect(find.textContaining('Grok Build'), findsWidgets);
+    },
+  );
 
   testWidgets('free users cannot probe a directly opened manager', (
     tester,

@@ -196,6 +196,7 @@ var (
 	conversationFlagArgumentPattern = regexp.MustCompile(`(?:^|\s)--conversation(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	resumeSubcommandArgumentPattern = regexp.MustCompile(`(?:^|\s)resume\s+(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	museResumeArgumentPattern       = regexp.MustCompile(`(?:^|\s)resume\s+(?:"([^"-][^"]*)"|'([^'-][^']*)'|([^-\s]\S*))`)
+	grokUnifiedBinaryNamePattern    = regexp.MustCompile(`^agent-host(?:-[0-9].*)?$`)
 )
 
 // agentTools orders the registry for lookups that scan it.
@@ -524,7 +525,14 @@ func init() {
 		},
 		"grok": {
 			identity: agentIdentitySpec{
-				commandNames:   []string{"grok"},
+				commandNames:       []string{"grok"},
+				commandNamePattern: grokUnifiedBinaryNamePattern,
+				processArgSubstrings: []string{
+					"/.grok/downloads/agent-host-",
+					`\.grok\downloads\agent-host-`,
+					"/.grok/bin/agent-host",
+					`\.grok\bin\agent-host`,
+				},
 				titles:         []string{"grok", "grok build"},
 				titlePrefixes:  []string{"grok ", "grok build "},
 				acpProviderIDs: []string{"builtin:grok-build"},

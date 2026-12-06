@@ -460,6 +460,39 @@ void registerDomainModelsAgentCatalogTests() {
     });
 
     test(
+      'deprecates Cursor Agent in favor of Grok Build and maps agent-host',
+      () {
+        expect(AgentLaunchTool.cursorAgent.isDeprecated, isTrue);
+        expect(
+          AgentLaunchTool.cursorAgent.deprecatedReplacement,
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          AgentLaunchTool.cursorAgent.deprecationNotice,
+          contains('Grok Build'),
+        );
+        expect(
+          AgentLaunchTool.activeDisplayOrder,
+          isNot(contains(AgentLaunchTool.cursorAgent)),
+        );
+        expect(
+          AgentLaunchTool.uiDisplayOrder,
+          contains(AgentLaunchTool.cursorAgent),
+        );
+        expect(acpCursorAgentProvider.isDeprecated, isTrue);
+        expect(acpGrokBuildProvider.isDeprecated, isFalse);
+        final grokBinaryPattern = agentDescriptorFor(AgentLaunchTool.grokBuild)
+            .identity
+            .binaryNamePattern!;
+        expect(grokBinaryPattern.hasMatch('agent-host'), isTrue);
+        expect(
+          grokBinaryPattern.hasMatch('agent-host-2.0.13-linux-x86_64'),
+          isTrue,
+        );
+      },
+    );
+
+    test(
       'TelemetryService allowlists all 11 agent labels and any_agent',
       () async {
         final analytics = FakeTelemetryAnalyticsClient();

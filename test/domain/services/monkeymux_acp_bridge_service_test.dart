@@ -1338,6 +1338,26 @@ void main() {
       () => buildMonkeyMuxAcpExecutableProbeCommand(const {'npx; unsafe'}),
       throwsArgumentError,
     );
+    expect(
+      parseMonkeyMuxAcpExecutableProbeOutput(
+        'grok\u001f/Users/demo/.grok/bin/grok\n'
+        'agent\u001f/Users/demo/.grok/bin/agent\n'
+        'cursor-agent\u001fC:/Users/demo/.grok/bin/agent-host.exe\n',
+        const {'grok', 'agent', 'cursor-agent'},
+      ),
+      {'grok': '/Users/demo/.grok/bin/grok'},
+    );
+    expect(
+      buildMonkeyMuxAcpExecutableProbeCommand(const {'cursor-agent', 'agent'}),
+      contains('agent-host'),
+    );
+    expect(
+      buildMonkeyMuxAcpWindowsExecutableProbeScript(const {
+        'cursor-agent',
+        'agent',
+      }),
+      contains('agent-host'),
+    );
   });
 
   group('ACP support check', () {

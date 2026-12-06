@@ -347,6 +347,17 @@ bool acpExecutableProbeCompleted(String output) => output
     .split(RegExp(r'[\r\n]+'))
     .any((line) => line.trim() == acpExecutableProbeCompleteMarker);
 
+const _cursorAliasNames = {'cursor-agent', 'agent'};
+
+bool _isGrokUnifiedBinaryPath(String rawPath) {
+  final normalized = rawPath.replaceAll(r'\', '/').toLowerCase();
+  if (normalized.contains('/.grok/')) return true;
+  final name = normalized.split('/').last;
+  return name == 'agent-host' ||
+      name == 'agent-host.exe' ||
+      name.startsWith('agent-host-');
+}
+
 /// Builds a profile-aware POSIX probe for approved executable names.
 ///
 /// The user's interactive shell is required for npm/nvm/asdf/mise installs
@@ -370,10 +381,21 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
         'o=$_acpExecutableProbeOverrideMarker; '
         'fi; fi; fi; ';
   }).join();
+  final grokAliasGuard = names.any(_cursorAliasNames.contains)
+      ? r'if [ "$c" = cursor-agent ] || [ "$c" = agent ]; then '
+            r'__fl_t="$p"; __fl_h=0; '
+            r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
+            r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
+            r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
+            r'__fl_h=$((__fl_h + 1)); done; '
+            r'case "$p:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) p=;; esac; '
+            'fi; '
+      : '';
   final inner =
       'for c in ${names.join(' ')}; do '
       r'p=$(command -v "$c" 2>/dev/null || true); o=; '
       '$overrideChecks'
+      '$grokAliasGuard'
       r'case "$p" in /*) if [ -n "$o" ]; then printf "%s'
       '$_acpExecutableProbeSeparator'
       '%s'
@@ -417,6 +439,17 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
       '}',
     ].join();
   }).toList();
+  final grokAliasGuard = names.any(_cursorAliasNames.contains)
+      ? [
+          r"if($__flName -eq 'cursor-agent' -or $__flName -eq 'agent'){",
+          r'$__flCur=$__flPath;try{$__flCur=[IO.Path]::GetFullPath($__flPath);',
+          r'for($__flHop=0;$__flHop -lt 16;$__flHop++){$__flIt=Get-Item -LiteralPath $__flCur -Force;',
+          r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
+          r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
+          r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))}}catch{};',
+          r"if(($__flPath + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|$|\.exe)'){continue}};",
+        ].join()
+      : '';
   final body = [
     powerShellProfilePathPreamble,
     '\$__flNames=@($quotedNames);',
@@ -427,6 +460,7 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
     else
       '${overrideClauses.join('else')}else{$lookup}',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){continue};',
+    if (grokAliasGuard.isNotEmpty) grokAliasGuard,
     r"$__flPath=$__flPath -replace '\\','/';",
     '[void]\$__flOut.Append(\$__flName).Append($separator).Append(\$__flPath);',
     'if(\$__flSrc -ne \'\'){[void]\$__flOut.Append($separator).Append(\$__flSrc)};',
@@ -468,6 +502,10 @@ AcpExecutableProbeResult parseMonkeyMuxAcpExecutableProbeResult(
     final basename = normalizeCommandBasename(path.split('/').last);
     if (basename != fields.first.toLowerCase() &&
         !dependencyNames.contains(fields.first)) {
+      continue;
+    }
+    if (_cursorAliasNames.contains(fields.first) &&
+        _isGrokUnifiedBinaryPath(rawPath)) {
       continue;
     }
     resolved[fields.first] = rawPath;

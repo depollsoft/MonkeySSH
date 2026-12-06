@@ -146,8 +146,18 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 
 func TestGrokAndResumeArgumentRecognition(t *testing.T) {
 	t.Parallel()
-	if got := agentToolFromCommandName("grok"); got != "grok" {
-		t.Fatalf("agentToolFromCommandName(grok) = %q, want grok", got)
+	for _, binary := range []string{
+		"grok",
+		"agent-host",
+		"agent-host-2.0.13-macos-aarch64",
+		"agent-host-2.0.",
+	} {
+		if got := agentToolFromCommandName(binary); got != "grok" {
+			t.Fatalf("agentToolFromCommandName(%q) = %q, want grok", binary, got)
+		}
+	}
+	if got := agentToolFromProcessArgsSubstring("/users/dev/.grok/downloads/agent-host-2.0.13-macos-aarch64"); got != "grok" {
+		t.Fatalf("agentToolFromProcessArgsSubstring(agent-host) = %q, want grok", got)
 	}
 	for _, title := range []string{"grok", "Grok Build", "Grok Build - refactor"} {
 		if got := agentToolFromTerminalTitle(title); got != "grok" {

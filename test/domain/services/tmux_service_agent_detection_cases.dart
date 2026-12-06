@@ -220,6 +220,53 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         expect(agentToolForBinaryName('gemini.cmd'), isNull);
         expect(agentToolForBinaryName('gemini-cli'), isNull);
       });
+
+      test('recognizes Grok Build 2.0 agent-host binaries and ignores Grok cursor-agent aliases', () async {
+        expect(agentToolForBinaryName('agent-host'), AgentLaunchTool.grokBuild);
+        expect(
+          agentToolForBinaryName('agent-host-2.0.13-macos-aarch64'),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          parseInstalledAgentTools(
+            '/Users/dev/.grok/bin/grok\n'
+            '/Users/dev/.grok/bin/cursor-agent\n',
+          ),
+          {AgentLaunchTool.grokBuild},
+        );
+        expect(buildWindowsAgentToolDetectionScript(), contains('agent-host'));
+
+        if (!Platform.isWindows) {
+          final root = await Directory.systemTemp.createTemp(
+            'tmux-grok-alias-test-',
+          );
+          addTearDown(() => root.delete(recursive: true));
+          final localBin = Directory('${root.path}/.local/bin')
+            ..createSync(recursive: true);
+          final grokBin = Directory('${root.path}/.grok/bin')
+            ..createSync(recursive: true);
+          final agentHost = File('${grokBin.path}/agent-host')
+            ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+          await Process.run('chmod', ['+x', agentHost.path]);
+          Link('${localBin.path}/grok').createSync(agentHost.path);
+          Link('${localBin.path}/cursor-agent').createSync(agentHost.path);
+
+          final result = await Process.run(
+            'bash',
+            ['-c', buildAgentToolDetectionCommand()],
+            environment: {
+              'HOME': root.path,
+              'PATH': '${localBin.path}:/usr/bin:/bin',
+              'SHELL': '/bin/bash',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          final detected = parseInstalledAgentTools(result.stdout as String);
+          expect(detected, contains(AgentLaunchTool.grokBuild));
+          expect(detected, isNot(contains(AgentLaunchTool.cursorAgent)));
+        }
+      });
     });
 
     group('Copilot active session metadata', () {

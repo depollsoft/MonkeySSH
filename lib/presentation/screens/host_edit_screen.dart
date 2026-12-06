@@ -1210,6 +1210,12 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       generatedCommandError = error.message;
     }
 
+    final selectableTools = <AgentLaunchTool>[
+      ...AgentLaunchTool.activeDisplayOrder,
+      if (_selectedAgentLaunchTool.isDeprecated) _selectedAgentLaunchTool,
+    ];
+    String toolDropdownLabel(AgentLaunchTool tool) =>
+        tool.isDeprecated ? '${tool.label} (deprecated)' : tool.label;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1225,10 +1231,10 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               padding: const EdgeInsets.all(12),
               child: AgentToolIcon(tool: _selectedAgentLaunchTool),
             ),
-            helperText: 'Launch an agent directly, or pair it with MonkeyMux or tmux so MonkeySSH can show window navigation.',
+            helperText: _selectedAgentLaunchTool.deprecationNotice ?? 'Launch an agent directly, or pair it with MonkeyMux or tmux so MonkeySSH can show window navigation.',
             helperMaxLines: _hostFieldHelperMaxLines,
           ),
-          items: AgentLaunchTool.uiDisplayOrder
+          items: selectableTools
               .map(
                 (tool) => DropdownMenuItem<AgentLaunchTool>(
                   value: tool,
@@ -1237,14 +1243,14 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                     children: [
                       AgentToolIcon(tool: tool, size: 18),
                       const SizedBox(width: 10),
-                      Text(tool.label),
+                      Text(toolDropdownLabel(tool)),
                     ],
                   ),
                 ),
               )
               .toList(growable: false),
-          selectedItemBuilder: (context) => AgentLaunchTool.uiDisplayOrder
-              .map((tool) => Text(tool.label))
+          selectedItemBuilder: (context) => selectableTools
+              .map((tool) => Text(toolDropdownLabel(tool)))
               .toList(growable: false),
           onChanged: hasAgentPresetAccess
               ? (value) {
