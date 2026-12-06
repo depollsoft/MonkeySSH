@@ -283,7 +283,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
             preferredSize: const Size.fromHeight(2),
             child: SizedBox(
               height: 2,
-              child: _model.refreshing
+              child: _model.isRefreshing
                   ? const LinearProgressIndicator(
                       minHeight: 2,
                       semanticsLabel: 'Checking agent versions',
@@ -361,7 +361,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
                                 child: Text(
                                   initiallyChecking
                                       ? 'Checking installed agents…'
-                                      : _model.refreshing
+                                      : _model.isRefreshing
                                       ? 'Refreshing versions…'
                                       : nothingInstalled
                                       ? 'No agents on this host yet. Install one below.'
@@ -376,7 +376,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
                         ),
                       ),
                     ),
-                  if (_model.runtimes.isEmpty && !_model.refreshing)
+                  if (_model.runtimes.isEmpty && !_model.isRefreshing)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 32),
                       child: Text(
@@ -554,13 +554,16 @@ class _RuntimeSection extends StatelessWidget {
   Widget build(BuildContext context) {
     if (runtimes.isEmpty) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
-    final checking = runtimes.every(
-      (runtime) => runtime.status == AgentRuntimeStatus.checking,
-    );
+    final pending = [
+      for (final runtime in runtimes)
+        if (runtime.status == AgentRuntimeStatus.checking) runtime,
+    ];
+    final checking = pending.length == runtimes.length;
     final installed = runtimes.where(isAgentRuntimeInstalled).length;
     final visible = [
       for (final runtime in runtimes)
-        if (!(runtime.definition.deprecated && isAgentRuntimeAbsent(runtime)))
+        if (runtime.status != AgentRuntimeStatus.checking &&
+            !(runtime.definition.deprecated && isAgentRuntimeAbsent(runtime)))
           runtime,
     ];
     final shown = [
@@ -623,8 +626,16 @@ class _RuntimeSection extends StatelessWidget {
           if (index > 0) divider(),
           row(shown[index]),
         ],
-        if (absent.isNotEmpty) ...[
+        if (pending.isNotEmpty) ...[
           if (shown.isNotEmpty) divider(),
+          _GroupRow(
+            key: ValueKey('agent-checking-${kind.name}'),
+            icon: Icons.sync_rounded,
+            label: 'Checking ${count(pending.length)}…',
+          ),
+        ],
+        if (absent.isNotEmpty) ...[
+          if (shown.isNotEmpty || pending.isNotEmpty) divider(),
           _GroupRow(
             key: ValueKey('agent-absent-toggle-${kind.name}'),
             icon: Icons.download_rounded,

@@ -1976,4 +1976,94 @@ void main() {
     expect(rowTop(cliDefs[0].id), lessThan(rowTop(cliDefs[1].id)));
     expect(rowTop(cliDefs[1].id), lessThan(rowTop(cliDefs[2].id)));
   });
+
+  testWidgets(
+    'cached open keeps actions, Update all, and Refresh interactive during background refresh',
+    (tester) async {
+      final pending = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: runtimes, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pending.future);
+
+      await pumpScreen(tester, settle: false);
+      await pumpFrames(tester);
+
+      expect(find.text('Refreshing versions…'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(const ValueKey('agent-management-refresh')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('agent-update-all')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+
+      pending.complete(runtimes);
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'progressive discovery renders discovered rows alongside one compact checking row',
+    (tester) async {
+      final progress = StreamController<List<AgentRuntimeInfo>>();
+      addTearDown(progress.close);
+      final pending = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.watchDiscoveryProgress(session))
+          .thenAnswer((_) => progress.stream);
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pending.future);
+
+      await pumpScreen(tester, settle: false);
+      await pumpFrames(tester);
+      expect(find.byKey(const ValueKey('agent-checking-cli')), findsOneWidget);
+
+      progress.add([
+        AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions.first,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '1.2.3',
+          executablePath: '/usr/local/bin/claude',
+        ),
+        for (final def in agentRuntimeDefinitions.skip(1))
+          AgentRuntimeInfo(
+            definition: def,
+            status: AgentRuntimeStatus.checking,
+          ),
+      ]);
+      await pumpFrames(tester);
+
+      expect(
+        inRow('cli:claude', find.text('Installed v1.2.3')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('agent-checking-cli')), findsOneWidget);
+      expect(
+        find.text(
+          'Checking ${agentCliRuntimeDefinitions.length - 1} agent CLIs…',
+        ),
+        findsOneWidget,
+      );
+
+      pending.complete(runtimes);
+      await tester.pumpAndSettle();
+    },
+  );
 }

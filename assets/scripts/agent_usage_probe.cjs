@@ -494,8 +494,13 @@ function antigravityVersionAtLeast(version, minMajor, minMinor, minPatch) {
 function antigravitySupportsHeadlessUsage(versionText) {
   return antigravityVersionAtLeast(parseAntigravityVersion(versionText), 1, 1, 11);
 }
-async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000, env = AGENT_PROBES.antigravity.env) {
+async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000, env = AGENT_PROBES.antigravity.env, versionHint = null) {
   if (!executable) return null;
+  // A normalized or persisted version hint can only reject known-old builds
+  // early; always validate raw live `--version` output before invoking
+  // `-p /usage` so desktop launchers or downgraded binaries fail closed.
+  const hintedVersion = versionHint ? parseAntigravityVersion(String(versionHint)) : null;
+  if (hintedVersion && !antigravityVersionAtLeast(hintedVersion, 1, 1, 11)) return null;
   const versionRemaining = deadline - Date.now();
   if (versionRemaining <= 250) throw new Error('timeout');
   let versionText = '';
@@ -728,6 +733,7 @@ async function antigravity(executable = '', options = {}) {
     timeoutMs = 14000,
     versionTimeoutMs = 3000,
     env = AGENT_PROBES.antigravity.env,
+    versionHint = null,
   } = options;
   const deadline = Date.now() + timeoutMs;
 
@@ -735,7 +741,7 @@ async function antigravity(executable = '', options = {}) {
   let cliSupported = false;
   if (executable) {
     try {
-      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs, env);
+      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs, env, versionHint);
       if (cliResult != null) {
         cliSupported = true;
         if (cliResult.windows?.length || cliResult.status) return cliResult;
@@ -972,11 +978,18 @@ function configuredAccounts(id) {
 // them with `auth export`. --standalone uses a private server instead of
 // starting the background service. Only OpenCode 1, which has no export,
 // reads auth.json: a failed OpenCode 2 export must not report the stale file.
-async function openCodeAccounts(executable, run = runJson) {
+async function openCodeAccounts(executable, run = runJson, versionHint = null) {
   if (!executable) return null;
+  const hintedMajorMatch = /(\d+)\.\d+/.exec(String(versionHint || ''));
+  const hintedMajor = hintedMajorMatch ? Number(hintedMajorMatch[1]) : null;
+  if (hintedMajor != null && hintedMajor < 2) return null;
   let rows;
   try { rows = await run(executable, ['auth', 'export', '--standalone']); } catch {}
   if (!Array.isArray(rows)) {
+    if (hintedMajor != null) {
+      if (hintedMajor < 2) return null;
+      throw new Error('unavailable');
+    }
     let version = '';
     try { version = await run(executable, ['--version'], String); } catch {}
     if (Number(/(\d+)\.\d+/.exec(version)?.[1]) < 2) return null;
@@ -1033,15 +1046,15 @@ const AGENT_PROBES = {
       executable, ['app-server'], 'account/rateLimits/read', false, true, env)),
   },
   opencode: {
-    probe: async (executable, env) => {
+    probe: async (executable, env, versionHint) => {
       const run = (exe, args, parse, timeoutMs) => runJson(exe, args, parse, timeoutMs, env);
-      const exported = await openCodeAccounts(executable, run);
+      const exported = await openCodeAccounts(executable, run, versionHint);
       return multiProvider('opencode', exported ?? configuredAccounts('opencode'), openCodeReader(executable, exported != null, run));
     },
   },
   antigravity: {
     env: {AGY_CLI_DISABLE_AUTO_UPDATE: '1'},
-    probe: (executable, env) => antigravity(executable, {env}),
+    probe: (executable, env, versionHint) => antigravity(executable, {env, versionHint}),
   },
   cursor: {
     probe: () => cursor(),
@@ -1066,11 +1079,11 @@ const AGENT_PROBES = {
   },
 };
 
-async function probe(id, executable) {
+async function probe(id, executable, versionHint = null) {
   if (!Object.prototype.hasOwnProperty.call(AGENT_PROBES, id)) return {status: 'unsupported'};
   try {
     const entry = AGENT_PROBES[id];
-    const result = await entry.probe(executable, entry.env);
+    const result = await entry.probe(executable, entry.env, versionHint);
     return {...result, status: result.status || (result.windows.length ? 'available' : 'unavailable')};
   } catch (error) {
     return {status: statusOf(error), ...retryFields(error)};
@@ -1081,8 +1094,16 @@ module.exports = {AGENT_PROBES, ACCOUNT_READERS, providerNames, formatWindowDura
   antigravitySupportsHeadlessUsage, antigravityCli, extractAntigravityCsrf, parseAntigravityLsof, parseAntigravityProcNet, parseAntigravityWindowsListeners, openclawUsage, museUsage, openCodeLimitsUsage, openCodeReader, codexOAuthUsage, copilotOAuthUsage, openrouterUsage, nousUsage, configuredAccounts, openCodeAccounts, multiProvider, antigravity, rpc, probe};
 if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
   const input = JSON.parse(Buffer.from(process.argv[process.env.MONKEYSSH_USAGE_PROBE === '1' ? 1 : 2], 'base64').toString());
+  let versionHints = {};
+  if (process.env.MONKEYSSH_USAGE_VERSIONS) {
+    try {
+      const parsed = JSON.parse(Buffer.from(process.env.MONKEYSSH_USAGE_VERSIONS, 'base64').toString());
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) versionHints = parsed;
+    } catch {}
+  }
   Promise.all(Object.entries(input).map(async ([id, executable]) => {
-    const result = await probe(id, executable);
+    const versionHint = typeof versionHints[id] === 'string' ? versionHints[id] : null;
+    const result = await probe(id, executable, versionHint);
     process.stdout.write('__monkeyssh_usage__=' + JSON.stringify({id, ...result}) + '\n');
   })).catch(() => {});
 }

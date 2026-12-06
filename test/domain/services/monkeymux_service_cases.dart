@@ -2452,6 +2452,109 @@ void registerDomainServicesMonkeymuxServiceTests() {
         await service.clearCache(912);
       });
 
+      test('runStreamingClientCommand delivers command_chunk frames before completion', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 914)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+        final stdoutController = StreamController<Uint8List>();
+        final controlSession = _buildSilentControlSession(stdoutController);
+        final writes = <Map<String, Object?>>[];
+        final chunkReceived = Completer<void>();
+        final allowFinish = Completer<void>();
+        when(() => controlSession.write(any())).thenAnswer((invocation) {
+          final bytes = invocation.positionalArguments.single as Uint8List;
+          final request =
+              jsonDecode(utf8.decode(bytes).trim()) as Map<String, Object?>;
+          writes.add(request);
+          if (request['type'] == 'run_command') {
+            scheduleMicrotask(() async {
+              stdoutController.add(
+                Uint8List.fromList(
+                  utf8.encode(
+                    '${jsonEncode({'id': request['id'], 'type': 'command_chunk', 'status': 'ok', 'stream': 'stdout', 'data': 'first-chunk\n'})}\n',
+                  ),
+                ),
+              );
+              await allowFinish.future;
+              stdoutController.add(
+                Uint8List.fromList(
+                  utf8.encode(
+                    '${jsonEncode({'id': request['id'], 'type': 'command_chunk', 'status': 'ok', 'stream': 'stdout', 'data': 'second-chunk\n'})}\n'
+                    '${jsonEncode({'id': request['id'], 'type': 'command_output', 'status': 'ok', 'exitCode': 0})}\n',
+                  ),
+                ),
+              );
+            });
+          } else {
+            scheduleMicrotask(
+              () => stdoutController.add(
+                Uint8List.fromList(
+                  utf8.encode(
+                    '${jsonEncode({'id': request['id'], 'type': 'window_list', 'status': 'ok', 'windows': const <Object?>[]})}\n',
+                  ),
+                ),
+              ),
+            );
+          }
+        });
+        when(() => installer.ensureInstalled(session))
+            .thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          _,
+        ) async {
+          scheduleMicrotask(
+            () => stdoutController.add(
+              Uint8List.fromList(
+                utf8.encode(
+                  '${jsonEncode({
+                    'type': 'hello',
+                    'status': 'ok',
+                    'version': '0.1.292',
+                    'capabilities': [monkeyMuxRunCommandOptionsCapability, monkeyMuxRunCommandStreamCapability],
+                  })}\n',
+                ),
+              ),
+            ),
+          );
+          return controlSession;
+        });
+
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        expect(await service.supportsRunCommandStream(session, 'work'), isTrue);
+
+        final streamedChunks = <String>[];
+        final pending = service.runStreamingClientCommand(
+          session,
+          'work',
+          'probe-cmd',
+          stdoutOnly: true,
+          onStdoutChunk: (chunk) {
+            streamedChunks.add(chunk);
+            if (!chunkReceived.isCompleted) chunkReceived.complete();
+          },
+        );
+        await chunkReceived.future;
+        expect(streamedChunks, ['first-chunk\n']);
+        allowFinish.complete();
+        final result = await pending;
+        expect(result.succeeded, isTrue);
+        expect(result.output, 'first-chunk\nsecond-chunk\n');
+        expect(streamedChunks, ['first-chunk\n', 'second-chunk\n']);
+        final runWrite = writes.singleWhere(
+          (entry) => entry['type'] == 'run_command',
+        );
+        expect(runWrite['streamOutput'], isTrue);
+        expect(runWrite['stdoutOnly'], isTrue);
+
+        await stdoutController.close();
+        await service.clearCache(914);
+      });
+
       test('supportsWindowsRawRunCommand reflects hello capability', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
