@@ -5,6 +5,7 @@ import 'dart:ui' show PointerDeviceKind, SemanticsAction, Tristate;
 
 import 'package:flutter/gestures.dart'
     show kLongPressTimeout, kSecondaryMouseButton;
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -136,6 +137,9 @@ Future<void> _pump(
   AcpComposerAttachmentActions actions = const AcpComposerAttachmentActions(),
   ThemeData? theme,
   Size size = const Size(400, 800),
+  FakeViewPadding? padding,
+  FakeViewPadding? viewInsets,
+  TextScaler? textScaler,
   Widget? controls,
   AcpComposerFocusController? focusController,
   void Function(
@@ -151,9 +155,23 @@ Future<void> _pump(
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
+  if (padding != null) {
+    tester.view.padding = padding;
+    addTearDown(tester.view.resetPadding);
+  }
+  if (viewInsets != null) {
+    tester.view.viewInsets = viewInsets;
+    addTearDown(tester.view.resetViewInsets);
+  }
   await tester.pumpWidget(
     MaterialApp(
       theme: theme ?? ThemeData.dark(useMaterial3: true),
+      builder: textScaler == null
+          ? null
+          : (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(textScaler: textScaler),
+              child: child!,
+            ),
       home: Scaffold(
         body: Column(
           children: [
@@ -1086,87 +1104,595 @@ void registerWidgetAcpComposerTests() {
       expect(findTooltip('Stop active turn'), findsOneWidget);
     });
 
-    testWidgets('long press offers steering without sending until selected', (
+    Future<TestGesture> holdQueueMenu(WidgetTester tester) async {
+      final queue = findTooltip('Queue message');
+      final gesture = await tester.startGesture(tester.getCenter(queue));
+      await tester.pump(kLongPressTimeout + const Duration(milliseconds: 1));
+      await tester.pump();
+      return gesture;
+    }
+
+    Future<TestGesture> swipeUpQueueMenu(
+      WidgetTester tester, {
+      double dy = -30,
+    }) async {
+      final queue = findTooltip('Queue message');
+      final gesture = await tester.startGesture(tester.getCenter(queue));
+      await gesture.moveBy(Offset(0, dy));
+      await tester.pump();
+      return gesture;
+    }
+
+    Future<void> chooseSendOptionByHold(
+      WidgetTester tester,
+      String label, {
+      bool settle = true,
+    }) async {
+      final gesture = await holdQueueMenu(tester);
+      await gesture.moveTo(tester.getCenter(find.text(label)));
+      await tester.pump();
+      await gesture.up();
+      if (settle) {
+        await tester.pumpAndSettle();
+      } else {
+        await tester.pump();
+      }
+    }
+
+    testWidgets(
+      'long press offers queue and steer options without sending until selected',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final manager = QueuedAcpSessionManager();
+        final controller =
+            AcpComposerController(
+                manager: manager,
+                sessionKey: _key(),
+                initialSession: _session(
+                  promptStatus: AcpPromptStatus.streaming,
+                  supportsSteering: true,
+                ),
+              )
+              ..setText('change direction')
+              ..addPastedText('attached context');
+        addTearDown(controller.dispose);
+        final focus = AcpComposerFocusController();
+        final steered = <(AcpSessionKey, String, int?)>[];
+        await _pump(
+          tester,
+          controller,
+          focusController: focus,
+          onSteerQueuedPrompt: (key, id, {expectedTurnToken}) =>
+              steered.add((key, id, expectedTurnToken)),
+        );
+
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        expect(focus.hasFocus, isTrue);
+        final queue = findTooltip('Queue message');
+        expect(
+          find.byKey(const ValueKey('acp-primary-menu-indicator')),
+          findsOneWidget,
+        );
+        final node = tester.getSemantics(
+          find.bySemanticsLabel('Queue message'),
+        );
+        expect(
+          node.getSemanticsData().hasAction(SemanticsAction.longPress),
+          isTrue,
+        );
+
+        node.owner!.performAction(node.id, SemanticsAction.longPress);
+        await tester.pumpAndSettle();
+        expect(find.text('Queue message'), findsOneWidget);
+        expect(find.text('Steer now'), findsOneWidget);
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+        expect(find.text('Steer now'), findsNothing);
+        expect(manager.promptCount, 0);
+        expect(controller.text, 'change direction');
+
+        await tester.tap(
+          queue,
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Queue message'), findsOneWidget);
+        expect(find.text('Steer now'), findsOneWidget);
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        final gesture = await holdQueueMenu(tester);
+        final queueOption = find.text('Queue message');
+        final steerOption = find.text('Steer now');
+        expect(queueOption, findsOneWidget);
+        expect(steerOption, findsOneWidget);
+        expect(
+          tester.getBottomLeft(steerOption).dy,
+          lessThan(tester.getTopLeft(queue).dy),
+        );
+        expect(
+          tester.getCenter(queueOption).dy,
+          lessThan(tester.getCenter(steerOption).dy),
+          reason: 'Steer now sits nearest the button for a short upward swipe',
+        );
+        expect(manager.promptCount, 0);
+        expect(controller.text, 'change direction');
+        expect(focus.hasFocus, isTrue);
+
+        await gesture.moveTo(tester.getCenter(steerOption));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(find.text('Steer now'), findsNothing);
+        expect(manager.promptCount, 1);
+        expect(steered, [(_key(), manager.queued.keys.single, 0)]);
+        expect(
+          manager.lastPrompt!.whereType<AcpTextContent>().map(
+            (block) => block.text,
+          ),
+          ['change direction', 'attached context'],
+        );
+        expect(controller.text, isEmpty);
+        expect(focus.hasFocus, isTrue);
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'swiping up or holding from queue can choose either queue or steer',
+      (tester) async {
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            activeTurnToken: 5,
+            supportsSteering: true,
+          ),
+        )..setText('first');
+        addTearDown(controller.dispose);
+        final steered = <(AcpSessionKey, String, int?)>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (key, id, {expectedTurnToken}) =>
+              steered.add((key, id, expectedTurnToken)),
+        );
+
+        // Swipe up without holding opens immediately and selects Steer now.
+        var gesture = await swipeUpQueueMenu(tester);
+        expect(find.text('Queue message'), findsOneWidget);
+        expect(find.text('Steer now'), findsOneWidget);
+        await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 1);
+        expect(steered, [(_key(), manager.queued.keys.single, 5)]);
+
+        // Swipe up and slide further up to Queue message queues without steer.
+        controller.setText('second');
+        await tester.pump();
+        gesture = await swipeUpQueueMenu(tester);
+        await gesture.moveTo(tester.getCenter(find.text('Queue message')));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 2);
+        expect(steered, hasLength(1));
+
+        // Hold and slide to Queue message queues without steering.
+        controller.setText('third');
+        await tester.pump();
+        await chooseSendOptionByHold(tester, 'Queue message');
+        expect(manager.promptCount, 3);
+        expect(steered, hasLength(1));
+
+        // Right-click menu can also pick Queue message directly.
+        controller.setText('fourth');
+        await tester.pump();
+        await tester.tap(
+          findTooltip('Queue message'),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Queue message'));
+        await tester.pumpAndSettle();
+        expect(manager.promptCount, 4);
+        expect(steered, hasLength(1));
+      },
+    );
+
+    testWidgets(
+      'releasing in place, lifting off the menu, cancelling, or swiping down '
+      'sends nothing',
+      (tester) async {
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            supportsSteering: true,
+          ),
+        )..setText('keep me');
+        addTearDown(controller.dispose);
+        final steered = <String>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+        );
+
+        // Long press released in place closes without sending.
+        var gesture = await holdQueueMenu(tester);
+        expect(find.text('Steer now'), findsOneWidget);
+        await gesture.up();
+        await tester.pump();
+        expect(find.text('Steer now'), findsNothing);
+        expect(manager.promptCount, 0);
+        expect(steered, isEmpty);
+
+        // Long press cancelled while over Steer now sends nothing.
+        gesture = await holdQueueMenu(tester);
+        await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+        await tester.pump();
+        await gesture.cancel();
+        await tester.pump();
+        expect(find.text('Steer now'), findsNothing);
+        expect(manager.promptCount, 0);
+
+        // Swipe lifting above the menu without a prior move cancels.
+        final swipeOff = await tester.createGesture(pointer: 9);
+        await swipeOff.down(tester.getCenter(findTooltip('Queue message')));
+        await swipeOff.moveBy(const Offset(0, -30));
+        await tester.pump();
+        final steerCenter = tester.getCenter(find.text('Steer now'));
+        await swipeOff.moveTo(steerCenter);
+        await tester.pump();
+        await tester.sendEventToBinding(
+          PointerUpEvent(pointer: 9, position: Offset(steerCenter.dx, 4)),
+        );
+        await tester.pump();
+        expect(find.text('Steer now'), findsNothing);
+        expect(manager.promptCount, 0);
+
+        // Swiping down neither opens the menu nor sends.
+        final downSwipe = await tester.startGesture(
+          tester.getCenter(findTooltip('Queue message')),
+        );
+        await downSwipe.moveBy(const Offset(0, 30));
+        await tester.pump();
+        expect(find.text('Steer now'), findsNothing);
+        await downSwipe.up();
+        await tester.pump();
+        expect(manager.promptCount, 0);
+        expect(controller.text, 'keep me');
+      },
+    );
+
+    testWidgets(
+      'send options menu ticks haptics on open, row changes, and release',
+      (tester) async {
+        final haptics = <String>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'HapticFeedback.vibrate') {
+                haptics.add(call.arguments as String);
+              }
+              return null;
+            });
+        addTearDown(
+          () => TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            supportsSteering: true,
+          ),
+        )..setText('tick test');
+        addTearDown(controller.dispose);
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (_, _, {expectedTurnToken}) {},
+        );
+
+        final gesture = await holdQueueMenu(tester);
+        await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+        await tester.pump();
+        await gesture.moveTo(tester.getCenter(find.text('Queue message')));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(haptics, [
+          'HapticFeedbackType.mediumImpact',
+          'HapticFeedbackType.selectionClick',
+          'HapticFeedbackType.selectionClick',
+          'HapticFeedbackType.lightImpact',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'send options menu opens beside the button when it cannot fit above',
+      (tester) async {
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            supportsSteering: true,
+          ),
+        )..setText('landscape');
+        addTearDown(controller.dispose);
+        final steered = <String>[];
+        await _pump(
+          tester,
+          controller,
+          size: const Size(844, 120),
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+        );
+
+        final queueRect = tester.getRect(findTooltip('Queue message'));
+        var gesture = await holdQueueMenu(tester);
+        final menuRect = tester.getRect(
+          find.byKey(const ValueKey('acp-send-options-menu')),
+        );
+        expect(menuRect.overlaps(queueRect), isFalse);
+        expect(menuRect.top, greaterThanOrEqualTo(0));
+        expect(menuRect.bottom, lessThanOrEqualTo(120));
+
+        // Released in place, the finger was never over the menu.
+        await gesture.up();
+        await tester.pump();
+        expect(manager.promptCount, 0);
+        expect(find.text('Steer now'), findsNothing);
+
+        // Sliding sideways onto Steer now still chooses it.
+        gesture = await holdQueueMenu(tester);
+        await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(steered, [manager.queued.keys.single]);
+      },
+    );
+
+    testWidgets(
+      'send options menu fits narrower side space or declines without '
+      'overlapping the button',
+      (tester) async {
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            supportsSteering: true,
+          ),
+        )..setText('narrow');
+        addTearDown(controller.dispose);
+        final steered = <String>[];
+        await _pump(
+          tester,
+          controller,
+          size: const Size(240, 120),
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+        );
+
+        final queueRect = tester.getRect(findTooltip('Queue message'));
+        var gesture = await holdQueueMenu(tester);
+        final menuFinder = find.byKey(const ValueKey('acp-send-options-menu'));
+        expect(menuFinder, findsOneWidget);
+        final menuRect = tester.getRect(menuFinder);
+        expect(menuRect.overlaps(queueRect), isFalse);
+        expect(
+          menuRect.left,
+          greaterThanOrEqualTo(TerminalMenuStyles.screenMargin),
+        );
+        expect(
+          menuRect.right,
+          lessThanOrEqualTo(queueRect.left - TerminalMenuStyles.cascadeGap),
+        );
+        expect(
+          menuRect.top,
+          greaterThanOrEqualTo(TerminalMenuStyles.screenMargin),
+        );
+        expect(
+          menuRect.bottom,
+          lessThanOrEqualTo(120 - TerminalMenuStyles.screenMargin),
+        );
+
+        // Stationary hold-and-release cancels instead of firing Steer now.
+        await gesture.up();
+        await tester.pump();
+        expect(manager.promptCount, 0);
+        expect(steered, isEmpty);
+        expect(menuFinder, findsNothing);
+
+        // Sliding sideways onto Steer now still chooses it.
+        gesture = await holdQueueMenu(tester);
+        await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(steered, [manager.queued.keys.single]);
+
+        // When neither above nor either side can fit without overlapping, the
+        // menu declines to open and releasing in place does not send.
+        controller.setText('too cramped');
+        await _pump(
+          tester,
+          controller,
+          size: const Size(180, 100),
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+        );
+        gesture = await holdQueueMenu(tester);
+        expect(menuFinder, findsNothing);
+        await gesture.up();
+        await tester.pump();
+        expect(manager.promptCount, 1);
+        expect(steered, hasLength(1));
+
+        await tester.tap(
+          findTooltip('Queue message'),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pump();
+        expect(menuFinder, findsNothing);
+      },
+    );
+
+    testWidgets('send options menu respects safe-area and keyboard insets', (
       tester,
     ) async {
-      final semantics = tester.ensureSemantics();
       final manager = QueuedAcpSessionManager();
-      final controller =
-          AcpComposerController(
-              manager: manager,
-              sessionKey: _key(),
-              initialSession: _session(
-                promptStatus: AcpPromptStatus.streaming,
-                supportsSteering: true,
-              ),
-            )
-            ..setText('change direction')
-            ..addPastedText('attached context');
+      final controller = AcpComposerController(
+        manager: manager,
+        sessionKey: _key(),
+        initialSession: _session(
+          promptStatus: AcpPromptStatus.streaming,
+          supportsSteering: true,
+        ),
+      )..setText('insets');
       addTearDown(controller.dispose);
-      final focus = AcpComposerFocusController();
-      final steered = <(AcpSessionKey, String, int?)>[];
+      final steered = <String>[];
       await _pump(
         tester,
         controller,
-        focusController: focus,
-        onSteerQueuedPrompt: (key, id, {expectedTurnToken}) =>
-            steered.add((key, id, expectedTurnToken)),
+        size: const Size(400, 176),
+        padding: const FakeViewPadding(top: 47),
+        onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
       );
 
-      await tester.tap(find.byType(TextField));
-      await tester.pumpAndSettle();
-      expect(focus.hasFocus, isTrue);
-      final queue = findTooltip('Queue message');
-      final node = tester.getSemantics(find.bySemanticsLabel('Queue message'));
+      final queueRect = tester.getRect(findTooltip('Queue message'));
+      var gesture = await holdQueueMenu(tester);
+      final menuFinder = find.byKey(const ValueKey('acp-send-options-menu'));
+      expect(menuFinder, findsOneWidget);
+      var menuRect = tester.getRect(menuFinder);
+      expect(menuRect.overlaps(queueRect), isFalse);
       expect(
-        node.getSemanticsData().hasAction(SemanticsAction.longPress),
-        isTrue,
+        menuRect.top,
+        greaterThanOrEqualTo(47 + TerminalMenuStyles.screenMargin),
       );
-
-      node.owner!.performAction(node.id, SemanticsAction.longPress);
-      await tester.pumpAndSettle();
-      expect(find.widgetWithText(MenuItemButton, 'Steer now'), findsOneWidget);
-      await tester.tapAt(const Offset(10, 10));
-      await tester.pumpAndSettle();
-      expect(manager.promptCount, 0);
-      expect(controller.text, 'change direction');
-
-      await tester.tap(
-        queue,
-        kind: PointerDeviceKind.mouse,
-        buttons: kSecondaryMouseButton,
-      );
-      await tester.pumpAndSettle();
-      expect(find.widgetWithText(MenuItemButton, 'Steer now'), findsOneWidget);
-      await tester.tapAt(const Offset(10, 10));
-      await tester.pumpAndSettle();
-
-      await tester.longPress(queue);
-      await tester.pumpAndSettle();
-      final steer = find.widgetWithText(MenuItemButton, 'Steer now');
-      expect(steer, findsOneWidget);
       expect(
-        tester.getBottomLeft(steer).dy,
-        lessThan(tester.getTopLeft(queue).dy),
+        menuRect.bottom,
+        lessThanOrEqualTo(176 - TerminalMenuStyles.screenMargin),
       );
-      expect(manager.promptCount, 0);
-      expect(controller.text, 'change direction');
-      expect(focus.hasFocus, isTrue);
+      await gesture.up();
+      await tester.pump();
 
-      await tester.tap(steer);
-      await tester.pumpAndSettle();
-      expect(manager.promptCount, 1);
-      expect(steered, [(_key(), manager.queued.keys.single, 0)]);
-      expect(
-        manager.lastPrompt!.whereType<AcpTextContent>().map(
-          (block) => block.text,
-        ),
-        ['change direction', 'attached context'],
+      // With keyboard viewInsets at the bottom and a right safe inset, the
+      // menu stays above the keyboard and inside the right safe edge.
+      await _pump(
+        tester,
+        controller,
+        size: const Size(400, 476),
+        padding: const FakeViewPadding(top: 47, right: 84),
+        viewInsets: const FakeViewPadding(bottom: 300),
+        onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
       );
-      expect(controller.text, isEmpty);
-      expect(focus.hasFocus, isTrue);
-      semantics.dispose();
+      final insetQueueRect = tester.getRect(findTooltip('Queue message'));
+      gesture = await holdQueueMenu(tester);
+      expect(menuFinder, findsOneWidget);
+      menuRect = tester.getRect(menuFinder);
+      expect(menuRect.overlaps(insetQueueRect), isFalse);
+      expect(
+        menuRect.top,
+        greaterThanOrEqualTo(47 + TerminalMenuStyles.screenMargin),
+      );
+      expect(
+        menuRect.bottom,
+        lessThanOrEqualTo(476 - 300 - TerminalMenuStyles.screenMargin),
+      );
+      expect(
+        menuRect.right,
+        lessThanOrEqualTo(400 - 84 - TerminalMenuStyles.screenMargin),
+      );
+      await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(steered, [manager.queued.keys.single]);
     });
+
+    testWidgets(
+      'send options menu preserves accessibility text scaling and drag '
+      'hit-testing',
+      (tester) async {
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            supportsSteering: true,
+          ),
+        )..setText('large text');
+        addTearDown(controller.dispose);
+        final steered = <String>[];
+        await _pump(
+          tester,
+          controller,
+          textScaler: const TextScaler.linear(2),
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+        );
+
+        var gesture = await holdQueueMenu(tester);
+        final steerText = find.text('Steer now');
+        final queueText = find.text('Queue message');
+        expect(steerText, findsOneWidget);
+        expect(queueText, findsOneWidget);
+        expect(
+          MediaQuery.textScalerOf(tester.element(steerText)).scale(14),
+          28.0,
+        );
+        final queueRowRect = tester.getRect(
+          find.byKey(const ValueKey('acp-send-option-queue')),
+        );
+        final steerRowRect = tester.getRect(
+          find.byKey(const ValueKey('acp-send-option-steer')),
+        );
+        expect(queueRowRect.height, greaterThan(TerminalMenuStyles.itemHeight));
+        expect(steerRowRect.height, greaterThan(TerminalMenuStyles.itemHeight));
+
+        await gesture.moveTo(steerRowRect.center);
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(steered, [manager.queued.keys.single]);
+
+        controller.setText('large queue');
+        await tester.pump();
+        gesture = await holdQueueMenu(tester);
+        final updatedQueueRow = tester.getRect(
+          find.byKey(const ValueKey('acp-send-option-queue')),
+        );
+        await gesture.moveTo(updatedQueueRow.center);
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(manager.promptCount, 2);
+        expect(steered, hasLength(1));
+      },
+    );
 
     testWidgets('tapping queue still queues without steering', (tester) async {
       final manager = QueuedAcpSessionManager();
@@ -1227,10 +1753,7 @@ void registerWidgetAcpComposerTests() {
             steered.add((id, expectedTurnToken)),
       );
 
-      await tester.longPress(findTooltip('Queue message'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
-      await tester.pumpAndSettle();
+      await chooseSendOptionByHold(tester, 'Steer now');
       expect(find.text('Upload to the server?'), findsOneWidget);
       expect(manager.promptCount, 0);
 
@@ -1338,6 +1861,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('an open steer menu disables its action when the turn ends', (
       tester,
     ) async {
+      final semantics = tester.ensureSemantics();
       final session = _session(
         promptStatus: AcpPromptStatus.streaming,
         supportsSteering: true,
@@ -1349,24 +1873,74 @@ void registerWidgetAcpComposerTests() {
         initialSession: session,
       )..setText('follow up');
       addTearDown(controller.dispose);
+      final steered = <String>[];
       await _pump(
         tester,
         controller,
-        onSteerQueuedPrompt: (_, _, {expectedTurnToken}) {},
+        onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
       );
 
-      await tester.longPress(findTooltip('Queue message'));
+      // Drag mode: releasing over Steer now after the turn ends does nothing.
+      var gesture = await holdQueueMenu(tester);
+      final steerOption = find.byKey(const ValueKey('acp-send-option-steer'));
+      expect(steerOption, findsOneWidget);
+
+      controller.updateSession(
+        session.copyWith(promptStatus: AcpPromptStatus.idle),
+      );
+      await tester.pump();
+      await gesture.moveTo(tester.getCenter(steerOption));
+      await tester.pump();
+      await gesture.up();
       await tester.pumpAndSettle();
-      final option = find.widgetWithText(MenuItemButton, 'Steer now');
-      expect(option, findsOneWidget);
+      expect(manager.promptCount, 0);
+      expect(steered, isEmpty);
+      expect(controller.text, 'follow up');
+
+      // Drag mode: if a new turn starts before the interrupted press lifts,
+      // release still cancels instead of steering the new turn.
+      controller.updateSession(session.copyWith(activeTurnToken: 1));
+      await tester.pump();
+      gesture = await holdQueueMenu(tester);
+      controller.updateSession(
+        session.copyWith(promptStatus: AcpPromptStatus.idle),
+      );
+      await tester.pump();
+      controller.updateSession(session.copyWith(activeTurnToken: 2));
+      await tester.pump();
+      await gesture.moveTo(tester.getCenter(steerOption));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(manager.promptCount, 0);
+      expect(steered, isEmpty);
+      expect(controller.text, 'follow up');
+
+      // Sticky mode: Steer now disables live when the turn ends.
+      controller.updateSession(session);
+      await tester.pump();
+      await tester.tap(
+        findTooltip('Queue message'),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      expect(steerOption, findsOneWidget);
 
       controller.updateSession(
         session.copyWith(promptStatus: AcpPromptStatus.idle),
       );
       await tester.pumpAndSettle();
-      expect(tester.widget<MenuItemButton>(option).onPressed, isNull);
+      final steerData = tester
+          .getSemantics(find.bySemanticsLabel('Steer now'))
+          .getSemanticsData();
+      expect(steerData.flagsCollection.isEnabled, Tristate.isFalse);
+      await tester.tap(steerOption);
+      await tester.pumpAndSettle();
       expect(manager.promptCount, 0);
+      expect(steered, isEmpty);
       expect(controller.text, 'follow up');
+      semantics.dispose();
     });
 
     testWidgets(
@@ -1404,7 +1978,7 @@ void registerWidgetAcpComposerTests() {
 
         expect(manager.promptCount, 0);
         expect(controller.text, 'hold without sending');
-        expect(find.widgetWithText(MenuItemButton, 'Steer now'), findsNothing);
+        expect(find.text('Steer now'), findsNothing);
 
         // Releasing before the long-press timeout after eligibility drops
         // mid-hold must also keep the draft unsent.
@@ -1468,10 +2042,7 @@ void registerWidgetAcpComposerTests() {
           onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
         );
 
-        await tester.longPress(findTooltip('Queue message'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
-        await tester.pumpAndSettle();
+        await chooseSendOptionByHold(tester, 'Steer now');
         expect(find.text('Upload to the server?'), findsOneWidget);
 
         await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
@@ -1504,10 +2075,7 @@ void registerWidgetAcpComposerTests() {
           ),
         );
         await tester.pump();
-        await tester.longPress(findTooltip('Queue message'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
-        await tester.pumpAndSettle();
+        await chooseSendOptionByHold(tester, 'Steer now');
         expect(find.text('Upload to the server?'), findsOneWidget);
 
         controller.updateSession(
@@ -1571,10 +2139,7 @@ void registerWidgetAcpComposerTests() {
           onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
         );
 
-        await tester.longPress(findTooltip('Queue message'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
-        await tester.pumpAndSettle();
+        await chooseSendOptionByHold(tester, 'Steer now');
         await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
         await tester.pump();
         await started.future;
@@ -1648,10 +2213,7 @@ void registerWidgetAcpComposerTests() {
         onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
       );
 
-      await tester.longPress(findTooltip('Queue message'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
-      await tester.pumpAndSettle();
+      await chooseSendOptionByHold(tester, 'Steer now');
       await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
       await tester.pump();
       await started.future;
@@ -1689,10 +2251,7 @@ void registerWidgetAcpComposerTests() {
         ),
       );
       await tester.pump();
-      await tester.longPress(findTooltip('Queue message'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
-      await tester.pumpAndSettle();
+      await chooseSendOptionByHold(tester, 'Steer now');
       expect(find.text('Upload to the server?'), findsOneWidget);
 
       controller.rebindSession(thirdKey, session: sessionC);
@@ -1708,8 +2267,10 @@ void registerWidgetAcpComposerTests() {
     });
 
     testWidgets(
-      'keyboard context-menu keys open steer menu and restore focus on escape',
+      'keyboard context-menu keys navigate send options and restore focus on '
+      'escape',
       (tester) async {
+        final semantics = tester.ensureSemantics();
         final manager = QueuedAcpSessionManager();
         final controller = AcpComposerController(
           manager: manager,
@@ -1736,13 +2297,44 @@ void registerWidgetAcpComposerTests() {
         await tester.pumpAndSettle();
         expect(buttonFocus.hasFocus, isTrue);
 
-        // Context Menu key opens the menu and moves focus to Steer now.
+        // Context Menu key opens the menu with Steer now highlighted.
         await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu);
         await tester.pumpAndSettle();
-        final steerFinder = find.widgetWithText(MenuItemButton, 'Steer now');
+        final steerFinder = find.byKey(const ValueKey('acp-send-option-steer'));
+        final queueFinder = find.byKey(const ValueKey('acp-send-option-queue'));
         expect(steerFinder, findsOneWidget);
-        final steerButton = tester.widget<MenuItemButton>(steerFinder);
-        expect(steerButton.focusNode!.hasFocus, isTrue);
+        expect(queueFinder, findsOneWidget);
+        expect(buttonFocus.hasFocus, isFalse);
+        expect(
+          tester
+              .getSemantics(find.bySemanticsLabel('Steer now'))
+              .getSemanticsData()
+              .flagsCollection
+              .isSelected,
+          Tristate.isTrue,
+        );
+
+        // ArrowUp moves highlight to Queue message; ArrowDown moves back.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pump();
+        expect(
+          tester
+              .getSemantics(find.bySemanticsLabel('Steer now'))
+              .getSemanticsData()
+              .flagsCollection
+              .isSelected,
+          Tristate.isFalse,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        expect(
+          tester
+              .getSemantics(find.bySemanticsLabel('Steer now'))
+              .getSemanticsData()
+              .flagsCollection
+              .isSelected,
+          Tristate.isTrue,
+        );
 
         // Escape dismisses without queueing and restores focus to Queue.
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -1758,16 +2350,175 @@ void registerWidgetAcpComposerTests() {
         await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
         await tester.pumpAndSettle();
         expect(steerFinder, findsOneWidget);
-        expect(
-          tester.widget<MenuItemButton>(steerFinder).focusNode!.hasFocus,
-          isTrue,
-        );
 
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pumpAndSettle();
         expect(manager.promptCount, 1);
         expect(steered, [(_key(), manager.queued.keys.single, 4)]);
         expect(controller.text, isEmpty);
+
+        // Shift+F10 + ArrowUp + NumpadEnter invokes Queue message without
+        // steering.
+        controller.setText('queue by keyboard');
+        await tester.pump();
+        buttonFocus.requestFocus();
+        await tester.pumpAndSettle();
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.f10);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+        await tester.pumpAndSettle();
+        expect(steerFinder, findsNothing);
+        expect(manager.promptCount, 2);
+        expect(steered, hasLength(1));
+
+        // Context Menu + NumpadEnter invokes Steer now.
+        controller.setText('steer by numpad enter');
+        await tester.pump();
+        buttonFocus.requestFocus();
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu);
+        await tester.pumpAndSettle();
+        expect(steerFinder, findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+        await tester.pumpAndSettle();
+        expect(steerFinder, findsNothing);
+        expect(manager.promptCount, 3);
+        expect(steered, hasLength(2));
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'custom semantics actions dismiss an open sticky send options menu',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            activeTurnToken: 7,
+            supportsSteering: true,
+          ),
+        )..setText('steer via custom action');
+        addTearDown(controller.dispose);
+        final steered = <(AcpSessionKey, String, int?)>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (key, id, {expectedTurnToken}) =>
+              steered.add((key, id, expectedTurnToken)),
+        );
+
+        final menuFinder = find.byKey(const ValueKey('acp-send-options-menu'));
+        final barrierFinder = find.byKey(
+          const ValueKey('acp-send-options-barrier'),
+        );
+        final steerActionId = CustomSemanticsAction.getIdentifier(
+          const CustomSemanticsAction(label: 'Steer now'),
+        );
+        final queueActionId = CustomSemanticsAction.getIdentifier(
+          const CustomSemanticsAction(label: 'Queue message'),
+        );
+
+        var buttonNode = tester.getSemantics(
+          find.bySemanticsLabel('Queue message'),
+        );
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.longPress,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsOneWidget);
+        expect(barrierFinder, findsOneWidget);
+
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.customAction,
+          steerActionId,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsNothing);
+        expect(barrierFinder, findsNothing);
+        expect(manager.promptCount, 1);
+        expect(steered, [(_key(), manager.queued.keys.single, 7)]);
+        expect(controller.text, isEmpty);
+
+        // Repeat with the Queue message custom action while the picker is open.
+        controller.setText('queue via custom action');
+        await tester.pump();
+        buttonNode = tester.getSemantics(
+          find.bySemanticsLabel('Queue message'),
+        );
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.longPress,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsOneWidget);
+        expect(barrierFinder, findsOneWidget);
+
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.customAction,
+          queueActionId,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsNothing);
+        expect(barrierFinder, findsNothing);
+        expect(manager.promptCount, 2);
+        expect(steered, hasLength(1));
+        expect(controller.text, isEmpty);
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'escape dismisses a right-click send options menu without stealing '
+      'editor focus',
+      (tester) async {
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            supportsSteering: true,
+          ),
+        )..setText('ordinary draft');
+        addTearDown(controller.dispose);
+        final focus = AcpComposerFocusController();
+        await _pump(
+          tester,
+          controller,
+          focusController: focus,
+          onSteerQueuedPrompt: (_, _, {expectedTurnToken}) {},
+        );
+
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        expect(focus.hasFocus, isTrue);
+
+        await tester.tap(
+          findTooltip('Queue message'),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Steer now'), findsOneWidget);
+        expect(focus.hasFocus, isTrue);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.text('Steer now'), findsNothing);
+        expect(focus.hasFocus, isTrue);
+        expect(manager.promptCount, 0);
+        expect(controller.text, 'ordinary draft');
       },
     );
 

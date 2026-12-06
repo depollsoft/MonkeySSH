@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../app/theme.dart';
+import 'drag_menu_gesture.dart';
 import 'system_bottom_inset.dart';
 import 'system_vertical_bar.dart';
 import 'terminal_key_input.dart';
@@ -695,7 +696,7 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
     icon: Icons.paste_rounded,
     label: 'Paste',
     onTap: _pasteClipboard,
-    menuGesture: _KeyMenuGesture(
+    menuGesture: DragMenuGesture(
       onOpen: _showPasteOptions,
       onMove: _updatePasteOptionsHighlight,
       onRelease: _chooseHighlightedPasteOption,
@@ -1210,9 +1211,9 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
     symbolFontSize: 20,
   );
 
-  _KeyMenuGesture? _keyMenuGesture(_MenuKey key) => _keyMenus[key] == null
+  DragMenuGesture? _keyMenuGesture(_MenuKey key) => _keyMenus[key] == null
       ? null
-      : _KeyMenuGesture(
+      : DragMenuGesture(
           onOpen: (position) => _showKeyMenu(key, position),
           onMove: (position) => _updateKeyMenuHighlight(key, position),
           onRelease: (position) => _chooseKeyMenuItem(key, position),
@@ -2630,146 +2631,6 @@ class _KeyFace extends StatelessWidget {
   );
 }
 
-/// Callbacks for a key whose menu is chosen by sliding and releasing.
-class _KeyMenuGesture {
-  const _KeyMenuGesture({
-    required this.onOpen,
-    required this.onMove,
-    required this.onRelease,
-    required this.onCancel,
-  });
-
-  /// Opens the menu with the finger at a global position.
-  final ValueChanged<Offset> onOpen;
-
-  /// Tracks the finger while the menu is open.
-  final ValueChanged<Offset> onMove;
-
-  /// Chooses from the menu where the finger lifted.
-  final ValueChanged<Offset> onRelease;
-
-  /// Closes the menu without choosing.
-  final VoidCallback onCancel;
-}
-
-/// Opens a key's menu on press-and-hold, or as soon as the finger swipes up
-/// past the touch slop, then tracks the finger until it lifts.
-///
-/// Both recognizers share the key's gesture arena with its tap: moving the
-/// finger hands the pointer to the vertical drag, holding still hands it to
-/// the long press, and a quick lift is still a tap.
-class _KeyMenuGestureDetector extends StatefulWidget {
-  const _KeyMenuGestureDetector({
-    required this.gesture,
-    required this.child,
-    this.onOpened,
-  });
-
-  final _KeyMenuGesture gesture;
-  final Widget child;
-
-  /// Lets the key reset its own tap state once the gesture became a menu.
-  final VoidCallback? onOpened;
-
-  @override
-  State<_KeyMenuGestureDetector> createState() =>
-      _KeyMenuGestureDetectorState();
-}
-
-enum _KeyMenuOpenedBy { longPress, swipe }
-
-class _KeyMenuGestureDetectorState extends State<_KeyMenuGestureDetector> {
-  _KeyMenuOpenedBy? _openedBy;
-  Offset? _swipeOrigin;
-  Offset? _swipePosition;
-
-  void _open(_KeyMenuOpenedBy source, Offset globalPosition) {
-    _openedBy = source;
-    widget.onOpened?.call();
-    widget.gesture.onOpen(globalPosition);
-  }
-
-  void _release(_KeyMenuOpenedBy source, Offset globalPosition) {
-    if (_openedBy != source) {
-      return;
-    }
-    _openedBy = null;
-    widget.gesture.onRelease(globalPosition);
-  }
-
-  /// Each recognizer also reports a cancel when it loses the arena to the
-  /// other, so only the one that opened the menu may close it.
-  void _cancel(_KeyMenuOpenedBy source) {
-    if (_openedBy != source) {
-      return;
-    }
-    _openedBy = null;
-    widget.gesture.onCancel();
-  }
-
-  void _startSwipe(DragStartDetails details) {
-    final origin = _swipeOrigin ?? details.globalPosition;
-    final delta = details.globalPosition - origin;
-    // Only a mostly upward swipe opens the menu.
-    if (delta.dy >= 0 || -delta.dy < delta.dx.abs()) {
-      return;
-    }
-    _swipePosition = details.globalPosition;
-    _open(_KeyMenuOpenedBy.swipe, details.globalPosition);
-  }
-
-  void _updateSwipe(DragUpdateDetails details) {
-    if (_openedBy != _KeyMenuOpenedBy.swipe) {
-      return;
-    }
-    _swipePosition = details.globalPosition;
-    widget.gesture.onMove(details.globalPosition);
-  }
-
-  @override
-  Widget build(BuildContext context) => Listener(
-    // The listener sees raw pointer events before the recognizers do. An
-    // accepted drag reports a pointer cancel as a drag end, which would choose
-    // the row under the finger, and a drag end reports the last move position
-    // rather than where the finger lifted, so the lift point comes from here.
-    onPointerUp: (event) {
-      if (_openedBy == _KeyMenuOpenedBy.swipe) {
-        _swipePosition = event.position;
-      }
-    },
-    onPointerCancel: (_) {
-      if (_openedBy case final source?) {
-        _cancel(source);
-      }
-    },
-    child: GestureDetector(
-      onLongPressStart: (details) =>
-          _open(_KeyMenuOpenedBy.longPress, details.globalPosition),
-      onLongPressMoveUpdate: (details) {
-        if (_openedBy == _KeyMenuOpenedBy.longPress) {
-          widget.gesture.onMove(details.globalPosition);
-        }
-      },
-      onLongPressEnd: (details) =>
-          _release(_KeyMenuOpenedBy.longPress, details.globalPosition),
-      onLongPressCancel: () => _cancel(_KeyMenuOpenedBy.longPress),
-      onVerticalDragDown: (details) {
-        _swipeOrigin = details.globalPosition;
-        _swipePosition = null;
-      },
-      onVerticalDragStart: _startSwipe,
-      onVerticalDragUpdate: _updateSwipe,
-      onVerticalDragEnd: (_) {
-        if (_swipePosition case final position?) {
-          _release(_KeyMenuOpenedBy.swipe, position);
-        }
-      },
-      onVerticalDragCancel: () => _cancel(_KeyMenuOpenedBy.swipe),
-      child: widget.child,
-    ),
-  );
-}
-
 class _ToolbarButton extends StatefulWidget {
   const _ToolbarButton({
     required this.label,
@@ -2798,7 +2659,7 @@ class _ToolbarButton extends StatefulWidget {
 
   /// Opens a menu on press-and-hold or an upward swipe, and shows the menu
   /// indicator in the key's corner.
-  final _KeyMenuGesture? menuGesture;
+  final DragMenuGesture? menuGesture;
   final String? tooltip;
   final String? semanticsHint;
   final Map<CustomSemanticsAction, VoidCallback>? customSemanticsActions;
@@ -2929,7 +2790,7 @@ class _ToolbarButtonState extends State<_ToolbarButton> {
     );
 
     if (widget.menuGesture case final menuGesture?) {
-      button = _KeyMenuGestureDetector(gesture: menuGesture, child: button);
+      button = DragMenuGestureDetector(gesture: menuGesture, child: button);
     }
 
     if (widget.tooltip case final tooltip?) {
@@ -2969,7 +2830,7 @@ class _ModifierButton extends StatefulWidget {
 
   /// Opens a menu on press-and-hold or an upward swipe, and shows the menu
   /// indicator in the key's corner.
-  final _KeyMenuGesture? menuGesture;
+  final DragMenuGesture? menuGesture;
   final String? semanticsHint;
   final Map<CustomSemanticsAction, VoidCallback>? customSemanticsActions;
 
@@ -3059,7 +2920,7 @@ class _ModifierButtonState extends State<_ModifierButton> {
     );
 
     if (widget.menuGesture case final menuGesture?) {
-      button = _KeyMenuGestureDetector(
+      button = DragMenuGestureDetector(
         gesture: menuGesture,
         // A menu interrupts the tap sequence, so a tap right after choosing a
         // chord must not count as the second tap of a double-tap lock.

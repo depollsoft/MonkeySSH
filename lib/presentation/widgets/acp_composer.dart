@@ -25,6 +25,7 @@ import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import 'acp_turn_recovery_banner.dart';
+import 'drag_menu_gesture.dart';
 import 'keyboard_toolbar.dart' show KeyboardToolbarController;
 import 'terminal_menu_style.dart';
 
@@ -2159,20 +2160,89 @@ class _PrimaryActionButton extends StatefulWidget {
   State<_PrimaryActionButton> createState() => _PrimaryActionButtonState();
 }
 
+/// Options offered by holding or swiping up on the queue button.
+///
+/// Ordered top-to-bottom so [steer] sits nearest the button and a short upward
+/// swipe lands straight on it.
+enum _SendOption {
+  queue,
+  steer;
+
+  IconData get icon => switch (this) {
+    _SendOption.queue => Icons.schedule_send_rounded,
+    _SendOption.steer => Icons.turn_right_rounded,
+  };
+
+  String get label => switch (this) {
+    _SendOption.queue => 'Queue message',
+    _SendOption.steer => 'Steer now',
+  };
+
+  Key get itemKey => switch (this) {
+    _SendOption.queue => const ValueKey('acp-send-option-queue'),
+    _SendOption.steer => const ValueKey('acp-send-option-steer'),
+  };
+}
+
+enum _SendOptionsMenuMode { drag, sticky }
+
+class _SendOptionsMenuLayout {
+  const _SendOptionsMenuLayout({required this.rect, required this.rowHeights});
+
+  final Rect rect;
+  final Map<_SendOption, double> rowHeights;
+
+  double rowHeight(_SendOption option) =>
+      rowHeights[option] ?? TerminalMenuStyles.itemHeight;
+}
+
 class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
-  final MenuController _menuController = MenuController();
+  static const _menuMinWidth = 200.0;
+  static const _menuGap = TerminalMenuStyles.cascadeGap;
+  static const _menuScreenMargin = TerminalMenuStyles.screenMargin;
+  static const _menuBorderWidth = 1.0;
+  static const _menuItemVerticalPadding = 4.0;
+  static const _menuRowChromeWidth =
+      2 * _menuBorderWidth +
+      2 * TerminalMenuStyles.itemHorizontalPadding +
+      TerminalMenuStyles.iconSize +
+      TerminalMenuStyles.iconLabelGap;
+
+  final _buttonAnchorKey = GlobalKey();
+  final _overlayController = OverlayPortalController();
   late final FocusNode _buttonFocusNode = FocusNode(
     debugLabel: 'acp primary action button',
     onKeyEvent: _handleButtonKeyEvent,
   );
-  late final FocusNode _steerItemFocusNode = FocusNode(
-    debugLabel: 'acp steer menu item',
-    onKeyEvent: _handleMenuItemKeyEvent,
+  late final FocusNode _menuFocusNode = FocusNode(
+    debugLabel: 'acp send options menu',
+    onKeyEvent: _handleMenuKeyEvent,
   );
-  FocusScopeNode? _menuScope;
+  AcpComposerSelectorScope? _selectorScope;
+  _SendOptionsMenuMode? _menuMode;
+  _SendOption? _highlightedOption;
   bool _openedByKeyboard = false;
+  bool _escapeHandlerListening = false;
   int? _steerablePressPointer;
+  bool _steerablePressEnded = false;
   bool _steerableEligibilityLost = false;
+
+  bool _isOptionEnabled(_SendOption option) {
+    if (_menuMode == _SendOptionsMenuMode.drag && _steerableEligibilityLost) {
+      return false;
+    }
+    return switch (option) {
+      _SendOption.queue =>
+        widget.canSend && !widget.shellMode && !widget.editingQueued,
+      _SendOption.steer => widget.onSteer != null,
+    };
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _selectorScope = AcpComposerSelectorScope.maybeOf(context);
+  }
 
   @override
   void didUpdateWidget(covariant _PrimaryActionButton oldWidget) {
@@ -2182,13 +2252,42 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
         widget.onSteer == null) {
       _steerableEligibilityLost = true;
     }
+    if (_highlightedOption case final option? when !_isOptionEnabled(option)) {
+      _highlightedOption = null;
+    }
   }
 
   @override
   void dispose() {
+    _setEscapeHandlerListening(false);
+    if (_menuMode != null) {
+      _menuMode = null;
+      _selectorScope?.onSelectorClosed();
+    }
     _buttonFocusNode.dispose();
-    _steerItemFocusNode.dispose();
+    _menuFocusNode.dispose();
     super.dispose();
+  }
+
+  void _setEscapeHandlerListening(bool listen) {
+    if (listen == _escapeHandlerListening) return;
+    _escapeHandlerListening = listen;
+    if (listen) {
+      HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
+    } else {
+      HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+    }
+  }
+
+  bool _handleGlobalKeyEvent(KeyEvent event) {
+    if (!mounted || _menuMode == null) return false;
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape) {
+      return false;
+    }
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    _closeMenu(restoreFocus: true);
+    return true;
   }
 
   bool _isContextMenuKey(KeyEvent event) {
@@ -2206,54 +2305,391 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
 
   KeyEventResult _handleButtonKeyEvent(FocusNode node, KeyEvent event) {
     if (!_isContextMenuKey(event)) return KeyEventResult.ignored;
-    if (_menuController.isOpen) {
-      _menuController.close();
+    if (_menuMode != null) {
+      _closeMenu(restoreFocus: true);
       return KeyEventResult.handled;
     }
     if (widget.onSteer == null) return KeyEventResult.ignored;
-    _openMenu(fromKeyboard: true);
+    _openStickyMenu(fromKeyboard: true);
     return KeyEventResult.handled;
   }
 
-  KeyEventResult _handleMenuItemKeyEvent(FocusNode node, KeyEvent event) {
-    if (_isContextMenuKey(event) && _menuController.isOpen) {
-      _menuController.close();
+  KeyEventResult _handleMenuKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event.logicalKey == LogicalKeyboardKey.escape ||
+        _isContextMenuKey(event)) {
+      _closeMenu(restoreFocus: true);
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp ||
+        event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      final enabled = [
+        for (final option in _SendOption.values)
+          if (_isOptionEnabled(option)) option,
+      ];
+      if (enabled.isEmpty) return KeyEventResult.handled;
+      final current = _highlightedOption;
+      final next = switch (current) {
+        null =>
+          event.logicalKey == LogicalKeyboardKey.arrowUp
+              ? enabled.last
+              : enabled.first,
+        final current => () {
+          final index = enabled.indexOf(current);
+          if (index == -1) return enabled.first;
+          final delta = event.logicalKey == LogicalKeyboardKey.arrowDown
+              ? 1
+              : -1;
+          return enabled[(index + delta) % enabled.length];
+        }(),
+      };
+      setState(() => _highlightedOption = next);
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+        event.logicalKey == LogicalKeyboardKey.space) {
+      final option = _highlightedOption;
+      if (option != null && _isOptionEnabled(option)) {
+        _selectStickyOption(option);
+      }
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
   }
 
-  void _openMenu({required bool fromKeyboard}) {
-    if (_menuController.isOpen) {
-      _menuController.close();
+  Rect? _buttonGlobalRect() {
+    final renderObject = _buttonAnchorKey.currentContext?.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.hasSize) {
+      return null;
+    }
+    return renderObject.localToGlobal(Offset.zero) & renderObject.size;
+  }
+
+  Rect? _usableOverlayRect(RenderBox overlayBox) {
+    final overlayContext = Overlay.maybeOf(context)?.context;
+    final overlayMedia = overlayContext == null
+        ? null
+        : MediaQuery.maybeOf(overlayContext);
+    final localMedia = MediaQuery.maybeOf(context);
+    double edgeInset(double Function(EdgeInsets) select) {
+      var inset = 0.0;
+      if (overlayMedia != null) {
+        inset = math.max(
+          inset,
+          math.max(
+            select(overlayMedia.padding),
+            select(overlayMedia.viewInsets),
+          ),
+        );
+      }
+      if (localMedia != null) {
+        inset = math.max(
+          inset,
+          math.max(select(localMedia.padding), select(localMedia.viewInsets)),
+        );
+      }
+      return inset;
+    }
+
+    final overlaySize = overlayBox.size;
+    final left = _menuScreenMargin + edgeInset((insets) => insets.left);
+    final top = _menuScreenMargin + edgeInset((insets) => insets.top);
+    final right =
+        overlaySize.width -
+        _menuScreenMargin -
+        edgeInset((insets) => insets.right);
+    final bottom =
+        overlaySize.height -
+        _menuScreenMargin -
+        edgeInset((insets) => insets.bottom);
+    if (right <= left || bottom <= top) return null;
+    return Rect.fromLTRB(left, top, right, bottom);
+  }
+
+  ({double width, double height, Map<_SendOption, double> rowHeights})?
+  _measureMenu(double maxWidth) {
+    if (maxWidth <= _menuRowChromeWidth) return null;
+    final textStyle = DefaultTextStyle.of(context).style
+        .merge(TerminalMenuStyles.itemTextStyle(context, emphasized: true));
+    final textScaler = MediaQuery.textScalerOf(context);
+    final textDirection = Directionality.of(context);
+    final locale = Localizations.maybeLocaleOf(context);
+    final textHeightBehavior = DefaultTextHeightBehavior.maybeOf(context);
+
+    var maxNaturalLabelWidth = 0.0;
+    for (final option in _SendOption.values) {
+      final painter = TextPainter(
+        text: TextSpan(text: option.label, style: textStyle),
+        textDirection: textDirection,
+        textScaler: textScaler,
+        locale: locale,
+        textHeightBehavior: textHeightBehavior,
+      );
+      try {
+        painter.layout();
+        maxNaturalLabelWidth = math.max(
+          maxNaturalLabelWidth,
+          painter.width.ceilToDouble(),
+        );
+      } finally {
+        painter.dispose();
+      }
+    }
+
+    final preferredWidth = math.max(
+      _menuMinWidth,
+      maxNaturalLabelWidth + _menuRowChromeWidth + 1.0,
+    );
+    final width = math.min(preferredWidth, maxWidth);
+    final labelMaxWidth = width - _menuRowChromeWidth;
+    final baseFontSize = textStyle.fontSize ?? 14.0;
+    final minReadableLabelWidth = math.max<double>(
+      48,
+      textScaler.scale(baseFontSize) * 2,
+    );
+    if (labelMaxWidth < minReadableLabelWidth) return null;
+
+    final rowHeights = <_SendOption, double>{};
+    var totalHeight = 2 * _menuBorderWidth;
+    for (final option in _SendOption.values) {
+      final painter = TextPainter(
+        text: TextSpan(text: option.label, style: textStyle),
+        textDirection: textDirection,
+        textScaler: textScaler,
+        locale: locale,
+        textHeightBehavior: textHeightBehavior,
+      );
+      try {
+        painter.layout(maxWidth: math.max(0, labelMaxWidth - 1.0));
+        final rowHeight = math.max(
+          TerminalMenuStyles.itemHeight,
+          painter.height.ceilToDouble() + 2 * _menuItemVerticalPadding,
+        );
+        rowHeights[option] = rowHeight;
+        totalHeight += rowHeight;
+      } finally {
+        painter.dispose();
+      }
+    }
+    return (width: width, height: totalHeight, rowHeights: rowHeights);
+  }
+
+  /// Menu bounds and row heights in [overlayBox] coordinates: above the button
+  /// and aligned to its end edge when there is room within safe-area and
+  /// keyboard insets.
+  ///
+  /// Like the keyboard toolbar's Paste menu, this never opens over the button:
+  /// when usable space above is too short it fits beside the button within the
+  /// available side width, or returns `null` when it cannot fit without
+  /// overlapping.
+  _SendOptionsMenuLayout? _menuLayoutInOverlay(RenderBox overlayBox) {
+    final buttonRect = _buttonGlobalRect();
+    if (buttonRect == null) return null;
+    final usableRect = _usableOverlayRect(overlayBox);
+    if (usableRect == null) return null;
+
+    final topLeft = overlayBox.globalToLocal(buttonRect.topLeft);
+    final bottomRight = overlayBox.globalToLocal(buttonRect.bottomRight);
+    final targetRect = Rect.fromPoints(topLeft, bottomRight);
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+
+    final aboveBottom = math.min(targetRect.top - _menuGap, usableRect.bottom);
+    final aboveHeight = aboveBottom - usableRect.top;
+    final aboveMeasure = _measureMenu(usableRect.width);
+    if (aboveMeasure != null && aboveMeasure.height <= aboveHeight) {
+      final preferredLeft = isRtl
+          ? targetRect.left
+          : targetRect.right - aboveMeasure.width;
+      final maxLeft = usableRect.right - aboveMeasure.width;
+      return _SendOptionsMenuLayout(
+        rect: Rect.fromLTWH(
+          preferredLeft.clamp(usableRect.left, maxLeft),
+          aboveBottom - aboveMeasure.height,
+          aboveMeasure.width,
+          aboveMeasure.height,
+        ),
+        rowHeights: aboveMeasure.rowHeights,
+      );
+    }
+
+    final leftMaxRight = math.min(targetRect.left - _menuGap, usableRect.right);
+    final leftSpace = leftMaxRight - usableRect.left;
+    final rightMinLeft = math.max(targetRect.right + _menuGap, usableRect.left);
+    final rightSpace = usableRect.right - rightMinLeft;
+
+    _SendOptionsMenuLayout? trySide({
+      required double space,
+      required bool onLeft,
+    }) {
+      if (space <= 0) return null;
+      final measured = _measureMenu(space);
+      if (measured == null || measured.height > usableRect.height) {
+        return null;
+      }
+      final left = onLeft ? leftMaxRight - measured.width : rightMinLeft;
+      final maxTop = usableRect.bottom - measured.height;
+      final top = (targetRect.bottom - measured.height).clamp(
+        usableRect.top,
+        maxTop,
+      );
+      return _SendOptionsMenuLayout(
+        rect: Rect.fromLTWH(left, top, measured.width, measured.height),
+        rowHeights: measured.rowHeights,
+      );
+    }
+
+    final preferredOnLeft = !isRtl;
+    final preferredSpace = preferredOnLeft ? leftSpace : rightSpace;
+    final alternateSpace = preferredOnLeft ? rightSpace : leftSpace;
+    final preferredNatural = aboveMeasure?.width ?? _menuMinWidth;
+
+    if (preferredSpace >= preferredNatural) {
+      final layout = trySide(space: preferredSpace, onLeft: preferredOnLeft);
+      if (layout != null) return layout;
+    }
+    if (alternateSpace >= preferredNatural) {
+      final layout = trySide(space: alternateSpace, onLeft: !preferredOnLeft);
+      if (layout != null) return layout;
+    }
+    if (preferredSpace >= alternateSpace) {
+      return trySide(space: preferredSpace, onLeft: preferredOnLeft) ??
+          trySide(space: alternateSpace, onLeft: !preferredOnLeft);
+    }
+    return trySide(space: alternateSpace, onLeft: !preferredOnLeft) ??
+        trySide(space: preferredSpace, onLeft: preferredOnLeft);
+  }
+
+  _SendOption? _optionAtGlobalPosition(
+    Offset globalPosition, {
+    RenderBox? overlayBox,
+    _SendOptionsMenuLayout? layout,
+  }) {
+    final box =
+        overlayBox ?? Overlay.maybeOf(context)?.context.findRenderObject();
+    if (box is! RenderBox) return null;
+    final resolvedLayout = layout ?? _menuLayoutInOverlay(box);
+    if (resolvedLayout == null) return null;
+    final menuRect = resolvedLayout.rect;
+    final globalMenuRect = box.localToGlobal(menuRect.topLeft) & menuRect.size;
+    if (!globalMenuRect.contains(globalPosition)) return null;
+    final localDy = globalPosition.dy - globalMenuRect.top - _menuBorderWidth;
+    var cursor = 0.0;
+    var matched = _SendOption.values.last;
+    for (final option in _SendOption.values) {
+      final rowHeight = resolvedLayout.rowHeight(option);
+      if (localDy < cursor + rowHeight) {
+        matched = option;
+        break;
+      }
+      cursor += rowHeight;
+    }
+    return _isOptionEnabled(matched) ? matched : null;
+  }
+
+  void _openDragMenu(Offset globalPosition) {
+    if (_steerableEligibilityLost || widget.onSteer == null) {
       return;
     }
+    final overlayBox = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (overlayBox is! RenderBox) return;
+    final layout = _menuLayoutInOverlay(overlayBox);
+    if (layout == null) return;
+    Tooltip.dismissAllToolTips();
+    HapticFeedback.mediumImpact();
+    final wasOpen = _menuMode != null;
+    _openedByKeyboard = false;
+    _menuMode = _SendOptionsMenuMode.drag;
+    _highlightedOption = _optionAtGlobalPosition(
+      globalPosition,
+      overlayBox: overlayBox,
+      layout: layout,
+    );
+    _setEscapeHandlerListening(true);
+    if (!wasOpen) {
+      _selectorScope?.onSelectorOpened();
+    }
+    if (!_overlayController.isShowing) {
+      _overlayController.show();
+    }
+    setState(() {});
+  }
+
+  void _updateDragHighlight(Offset globalPosition) {
+    if (_menuMode != _SendOptionsMenuMode.drag) return;
+    final next = _optionAtGlobalPosition(globalPosition);
+    if (next == _highlightedOption) return;
+    if (next != null) {
+      HapticFeedback.selectionClick();
+    }
+    setState(() => _highlightedOption = next);
+  }
+
+  void _releaseDragMenu(Offset globalPosition) {
+    if (_menuMode != _SendOptionsMenuMode.drag) return;
+    if (_steerableEligibilityLost) {
+      _closeMenu();
+      return;
+    }
+    final chosen = _optionAtGlobalPosition(globalPosition);
+    _closeMenu();
+    if (chosen == null) return;
+    HapticFeedback.lightImpact();
+    _invokeOption(chosen);
+  }
+
+  void _cancelDragMenu() {
+    if (_menuMode != _SendOptionsMenuMode.drag) return;
+    _closeMenu();
+  }
+
+  void _openStickyMenu({required bool fromKeyboard}) {
+    if (_menuMode != null) {
+      _closeMenu(restoreFocus: fromKeyboard);
+      return;
+    }
+    if (widget.onSteer == null) return;
+    final overlayBox = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (overlayBox is! RenderBox || _menuLayoutInOverlay(overlayBox) == null) {
+      return;
+    }
+    Tooltip.dismissAllToolTips();
     _openedByKeyboard = fromKeyboard;
-    _menuScope = null;
-    _menuController.open();
+    _menuMode = _SendOptionsMenuMode.sticky;
+    _highlightedOption = fromKeyboard ? _SendOption.steer : null;
+    _setEscapeHandlerListening(true);
+    _selectorScope?.onSelectorOpened();
+    _overlayController.show();
+    setState(() {});
     if (!fromKeyboard) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_openedByKeyboard || !_menuController.isOpen) return;
-      if (_steerItemFocusNode.canRequestFocus) {
-        _steerItemFocusNode.requestFocus();
-        _menuScope = _steerItemFocusNode.enclosingScope;
+      if (!mounted ||
+          !_openedByKeyboard ||
+          _menuMode != _SendOptionsMenuMode.sticky) {
+        return;
+      }
+      if (_menuFocusNode.canRequestFocus) {
+        _menuFocusNode.requestFocus();
       }
     });
   }
 
-  void _openMenuFromPointerOrA11y() => _openMenu(fromKeyboard: false);
+  void _openStickyMenuFromPointerOrA11y() =>
+      _openStickyMenu(fromKeyboard: false);
 
-  void _handleMenuOpen() {
-    AcpComposerSelectorScope.maybeOf(context)?.onSelectorOpened();
-  }
-
-  void _handleMenuClose() {
-    final restoreFocus = _openedByKeyboard;
-    final menuScope = _menuScope;
+  void _closeMenu({bool restoreFocus = false}) {
+    if (_menuMode == null) return;
+    final shouldRestoreFocus = restoreFocus && _openedByKeyboard;
+    _menuMode = null;
+    _highlightedOption = null;
     _openedByKeyboard = false;
-    _menuScope = null;
-    AcpComposerSelectorScope.maybeOf(context)?.onSelectorClosed();
-    if (!restoreFocus || !_buttonFocusNode.canRequestFocus) {
+    _setEscapeHandlerListening(false);
+    if (_overlayController.isShowing) {
+      _overlayController.hide();
+    }
+    _selectorScope?.onSelectorClosed();
+    setState(() {});
+    if (!shouldRestoreFocus || !_buttonFocusNode.canRequestFocus) {
       return;
     }
     final isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? true;
@@ -2263,11 +2699,27 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
     final primary = FocusManager.instance.primaryFocus;
     final focusStillInMenuOrLost =
         primary == null ||
-        primary == _steerItemFocusNode ||
-        (menuScope != null && primary == menuScope) ||
+        primary == _menuFocusNode ||
         primary == _buttonFocusNode.enclosingScope;
     if (focusStillInMenuOrLost) {
       _buttonFocusNode.requestFocus();
+    }
+  }
+
+  void _selectStickyOption(_SendOption option) {
+    if (!_isOptionEnabled(option)) return;
+    _closeMenu();
+    _invokeOption(option);
+  }
+
+  void _invokeOption(_SendOption option) {
+    switch (option) {
+      case _SendOption.queue:
+        if (_isOptionEnabled(_SendOption.queue)) {
+          widget.onSend();
+        }
+      case _SendOption.steer:
+        widget.onSteer?.call();
     }
   }
 
@@ -2276,41 +2728,96 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
         event.kind == PointerDeviceKind.touch ||
         event.kind == PointerDeviceKind.stylus ||
         (event.buttons & kPrimaryButton) != 0;
-    if (!isPrimaryPress) return;
+    if (!isPrimaryPress ||
+        (_steerablePressPointer != null && !_steerablePressEnded)) {
+      return;
+    }
     if (widget.onSteer != null) {
       _steerablePressPointer = event.pointer;
+      _steerablePressEnded = false;
       _steerableEligibilityLost = false;
     } else {
       _steerablePressPointer = null;
+      _steerablePressEnded = false;
       _steerableEligibilityLost = false;
     }
   }
 
   void _handlePointerEnd(PointerEvent event) {
     if (event.pointer != _steerablePressPointer) return;
+    _steerablePressEnded = true;
     final pointer = event.pointer;
     scheduleMicrotask(() {
       if (!mounted || _steerablePressPointer != pointer) return;
       setState(() {
         _steerablePressPointer = null;
+        _steerablePressEnded = false;
         _steerableEligibilityLost = false;
       });
     });
   }
 
-  void _handleLongPress() {
-    if (_steerableEligibilityLost || widget.onSteer == null) return;
-    _openMenu(fromKeyboard: false);
-  }
-
   void _handleTap(VoidCallback action) {
     if (_steerableEligibilityLost) return;
+    _closeMenu();
     action();
+  }
+
+  Widget _buildOverlayMenu(BuildContext overlayContext) {
+    final mode = _menuMode;
+    if (mode == null) return const SizedBox.shrink();
+    final overlayBox = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (overlayBox is! RenderBox) return const SizedBox.shrink();
+    final layout = _menuLayoutInOverlay(overlayBox);
+    if (layout == null) return const SizedBox.shrink();
+    final isSticky = mode == _SendOptionsMenuMode.sticky;
+    final enabled = {
+      for (final option in _SendOption.values)
+        if (_isOptionEnabled(option)) option,
+    };
+    Widget menu = _SendOptionsMenu(
+      layout: layout,
+      highlightedOption: _highlightedOption,
+      enabled: enabled,
+      interactive: isSticky,
+      onOptionHovered: isSticky
+          ? (option) {
+              if (option == _highlightedOption) return;
+              setState(() => _highlightedOption = option);
+            }
+          : null,
+      onOptionSelected: isSticky ? _selectStickyOption : null,
+    );
+    if (isSticky) {
+      menu = TextFieldTapRegion(
+        child: Focus(focusNode: _menuFocusNode, child: menu),
+      );
+    } else {
+      menu = IgnorePointer(child: menu);
+    }
+    return Positioned.fill(
+      child: Stack(
+        children: [
+          if (isSticky)
+            Positioned.fill(
+              child: GestureDetector(
+                key: const ValueKey('acp-send-options-barrier'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _closeMenu,
+                onSecondaryTap: _closeMenu,
+              ),
+            ),
+          Positioned.fromRect(rect: layout.rect, child: menu),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final busy = widget.activity != AcpComposerActivity.idle;
     final queueing =
         busy && (widget.canSend || widget.shellMode || widget.editingQueued);
@@ -2353,83 +2860,131 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
         : 20.0;
     final action = enabled ? (stopping ? widget.onStop : widget.onSend) : null;
     final onPressed = action == null ? null : () => _handleTap(action);
-    final keepLongPressRecognizer =
-        widget.onSteer != null || _steerablePressPointer != null;
-    return MenuAnchor(
-      controller: _menuController,
-      childFocusNode: TerminalMenuStyles.anchorFocusNode,
-      animated: true,
-      onOpen: _handleMenuOpen,
-      onClose: _handleMenuClose,
-      alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
-      style: TerminalMenuStyles.overflowMenuStyle(
-        context,
-        minimumSize: const Size(170, 0),
-      ).copyWith(alignment: AlignmentDirectional.bottomEnd),
-      menuChildren: [
-        TextFieldTapRegion(
-          child: MenuItemButton(
-            focusNode: _steerItemFocusNode,
-            requestFocusOnHover: false,
-            style: TerminalMenuStyles.overflowItemButtonStyle(context),
-            leadingIcon: const Icon(Icons.turn_right_rounded),
-            onPressed: widget.onSteer,
-            child: const Text('Steer now'),
-          ),
-        ),
-      ],
-      builder: (context, _, _) => MergeSemantics(
+    final canOpenMenu = widget.onSteer != null;
+    final menuOpen = _menuMode != null;
+    final keepMenuGestureRecognizers =
+        canOpenMenu || _steerablePressPointer != null || menuOpen;
+    final composerSurface = resolveAcpFloatingSurfaceColor(scheme);
+    final indicatorBackground = menuOpen
+        ? scheme.primaryContainer
+        : Color.lerp(composerSurface, scheme.onSurface, isDark ? 0.16 : 0.08)!;
+    final indicatorForeground = menuOpen
+        ? scheme.onPrimaryContainer
+        : scheme.onSurface;
+    return OverlayPortal(
+      controller: _overlayController,
+      overlayChildBuilder: _buildOverlayMenu,
+      child: MergeSemantics(
         child: Semantics(
           label: label,
-          onLongPress: widget.onSteer == null
-              ? null
-              : _openMenuFromPointerOrA11y,
-          onLongPressHint: widget.onSteer == null ? null : 'Show send options',
-          child: Tooltip(
-            message: label,
-            excludeFromSemantics: true,
-            triggerMode: keepLongPressRecognizer
-                ? TooltipTriggerMode.manual
-                : TooltipTriggerMode.longPress,
-            child: Listener(
-              onPointerDown: _handlePointerDown,
-              onPointerUp: _handlePointerEnd,
-              onPointerCancel: _handlePointerEnd,
+          hint: canOpenMenu
+              ? 'Press and hold or swipe up for send options'
+              : null,
+          onLongPress: canOpenMenu ? _openStickyMenuFromPointerOrA11y : null,
+          onLongPressHint: canOpenMenu ? 'Show send options' : null,
+          customSemanticsActions: canOpenMenu
+              ? {
+                  const CustomSemanticsAction(label: 'Steer now'): () =>
+                      _selectStickyOption(_SendOption.steer),
+                  const CustomSemanticsAction(label: 'Queue message'): () =>
+                      _selectStickyOption(_SendOption.queue),
+                }
+              : null,
+          child: Listener(
+            onPointerDown: _handlePointerDown,
+            onPointerUp: _handlePointerEnd,
+            onPointerCancel: _handlePointerEnd,
+            child: DragMenuGestureDetector(
+              excludeFromSemantics: true,
+              gesture: keepMenuGestureRecognizers
+                  ? DragMenuGesture(
+                      onOpen: _openDragMenu,
+                      onMove: _updateDragHighlight,
+                      onRelease: _releaseDragMenu,
+                      onCancel: _cancelDragMenu,
+                    )
+                  : null,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 excludeFromSemantics: true,
                 onTap: onPressed,
-                onLongPress: keepLongPressRecognizer ? _handleLongPress : null,
-                onSecondaryTap: widget.onSteer == null
-                    ? null
-                    : _openMenuFromPointerOrA11y,
-                child: SizedBox.square(
-                  dimension: _composerControlTapDimension,
-                  child: Center(
-                    child: IconButton.filled(
-                      key: const ValueKey('acp-primary-button-visual'),
-                      focusNode: _buttonFocusNode,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(
-                        width: _composerControlVisualDimension,
-                        height: _composerControlVisualDimension,
-                      ),
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size.square(
-                          _composerControlVisualDimension,
+                onSecondaryTap: canOpenMenu
+                    ? _openStickyMenuFromPointerOrA11y
+                    : null,
+                child: TooltipVisibility(
+                  visible: !menuOpen,
+                  child: Tooltip(
+                    message: label,
+                    excludeFromSemantics: true,
+                    triggerMode: keepMenuGestureRecognizers
+                        ? TooltipTriggerMode.manual
+                        : TooltipTriggerMode.longPress,
+                    child: SizedBox.square(
+                      key: _buttonAnchorKey,
+                      dimension: _composerControlTapDimension,
+                      child: Center(
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            IconButton.filled(
+                              key: const ValueKey('acp-primary-button-visual'),
+                              focusNode: _buttonFocusNode,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints.tightFor(
+                                width: _composerControlVisualDimension,
+                                height: _composerControlVisualDimension,
+                              ),
+                              style: IconButton.styleFrom(
+                                minimumSize: const Size.square(
+                                  _composerControlVisualDimension,
+                                ),
+                                maximumSize: const Size.square(
+                                  _composerControlVisualDimension,
+                                ),
+                                padding: EdgeInsets.zero,
+                                backgroundColor: backgroundColor,
+                                foregroundColor: foregroundColor,
+                                disabledBackgroundColor:
+                                    scheme.surfaceContainerHighest,
+                                disabledForegroundColor: scheme.onSurfaceVariant
+                                    .withAlpha(110),
+                              ),
+                              onPressed: onPressed,
+                              icon: Icon(icon, size: iconSize),
+                            ),
+                            if (canOpenMenu)
+                              PositionedDirectional(
+                                top: -3,
+                                end: -3,
+                                child: IgnorePointer(
+                                  child: ExcludeSemantics(
+                                    child: DecoratedBox(
+                                      key: const ValueKey(
+                                        'acp-primary-menu-indicator',
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: indicatorBackground,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: composerSurface,
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                      child: SizedBox.square(
+                                        dimension: 16,
+                                        child: Icon(
+                                          Icons.keyboard_arrow_up_rounded,
+                                          size: 12,
+                                          color: indicatorForeground,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
-                        maximumSize: const Size.square(
-                          _composerControlVisualDimension,
-                        ),
-                        padding: EdgeInsets.zero,
-                        backgroundColor: backgroundColor,
-                        foregroundColor: foregroundColor,
-                        disabledBackgroundColor: scheme.surfaceContainerHighest,
-                        disabledForegroundColor: scheme.onSurfaceVariant
-                            .withAlpha(110),
                       ),
-                      onPressed: onPressed,
-                      icon: Icon(icon, size: iconSize),
                     ),
                   ),
                 ),
@@ -2438,6 +2993,165 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _SendOptionsMenu extends StatelessWidget {
+  const _SendOptionsMenu({
+    required this.layout,
+    required this.highlightedOption,
+    required this.enabled,
+    required this.interactive,
+    this.onOptionHovered,
+    this.onOptionSelected,
+  });
+
+  final _SendOptionsMenuLayout layout;
+  final _SendOption? highlightedOption;
+  final Set<_SendOption> enabled;
+  final bool interactive;
+  final ValueChanged<_SendOption?>? onOptionHovered;
+  final ValueChanged<_SendOption>? onOptionSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    Widget surface = AcpFloatingSurface(
+      surfaceKey: const ValueKey('acp-send-options-menu'),
+      child: Padding(
+        padding: const EdgeInsets.all(
+          _PrimaryActionButtonState._menuBorderWidth,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final option in _SendOption.values)
+              _SendOptionsMenuItem(
+                option: option,
+                height: layout.rowHeight(option),
+                enabled: enabled.contains(option),
+                highlighted: highlightedOption == option,
+                interactive: interactive,
+                onHovered: onOptionHovered,
+                onSelected: onOptionSelected,
+              ),
+          ],
+        ),
+      ),
+    );
+    if (isDark) {
+      // Lift the floating menu off the composer surface behind it on dark
+      // themes, where AcpFloatingSurface stays flat.
+      surface = DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.45),
+              blurRadius: 16,
+              offset: const Offset(0, 6),
+            ),
+          ],
+        ),
+        child: surface,
+      );
+    }
+    return surface;
+  }
+}
+
+class _SendOptionsMenuItem extends StatelessWidget {
+  const _SendOptionsMenuItem({
+    required this.option,
+    required this.height,
+    required this.enabled,
+    required this.highlighted,
+    required this.interactive,
+    this.onHovered,
+    this.onSelected,
+  });
+
+  final _SendOption option;
+  final double height;
+  final bool enabled;
+  final bool highlighted;
+  final bool interactive;
+  final ValueChanged<_SendOption?>? onHovered;
+  final ValueChanged<_SendOption>? onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isHighlighted = highlighted && enabled;
+    final backgroundColor = isHighlighted
+        ? scheme.primaryContainer
+        : Colors.transparent;
+    final iconColor = isHighlighted
+        ? scheme.onPrimaryContainer
+        : enabled
+        ? scheme.onSurfaceVariant
+        : scheme.onSurfaceVariant.withAlpha(96);
+    final textColor = isHighlighted
+        ? scheme.onPrimaryContainer
+        : enabled
+        ? scheme.onSurface
+        : scheme.onSurface.withAlpha(96);
+
+    Widget row = Container(
+      key: option.itemKey,
+      height: height,
+      color: backgroundColor,
+      padding: const EdgeInsets.symmetric(
+        horizontal: TerminalMenuStyles.itemHorizontalPadding,
+      ),
+      child: Row(
+        children: [
+          Icon(
+            option.icon,
+            size: TerminalMenuStyles.iconSize,
+            color: iconColor,
+          ),
+          const SizedBox(width: TerminalMenuStyles.iconLabelGap),
+          Expanded(
+            child: Text(
+              option.label,
+              style: TerminalMenuStyles.itemTextStyle(
+                context,
+                emphasized: isHighlighted,
+              ).copyWith(color: textColor),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (interactive) {
+      row = MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: enabled ? (_) => onHovered?.call(option) : null,
+        onExit: (_) {
+          if (highlighted) {
+            onHovered?.call(null);
+          }
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          onTap: enabled ? () => onSelected?.call(option) : null,
+          child: row,
+        ),
+      );
+    }
+
+    return Semantics(
+      button: interactive,
+      enabled: enabled,
+      selected: isHighlighted,
+      label: option.label,
+      onTap: interactive && enabled ? () => onSelected?.call(option) : null,
+      excludeSemantics: true,
+      child: row,
     );
   }
 }

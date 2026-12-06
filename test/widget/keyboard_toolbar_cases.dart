@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/presentation/widgets/drag_menu_gesture.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
@@ -2598,5 +2599,80 @@ void registerKeyboardToolbarTests() {
         });
       }
     });
+
+    testWidgets(
+      'DragMenuGestureDetector keeps the initiating pointer when a second '
+      'touch lands before the hold timeout',
+      (tester) async {
+        var openCount = 0;
+        var cancelCount = 0;
+        final releases = <Offset>[];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: DragMenuGestureDetector(
+                  gesture: DragMenuGesture(
+                    onOpen: (_) => openCount++,
+                    onMove: (_) {},
+                    onRelease: releases.add,
+                    onCancel: () => cancelCount++,
+                  ),
+                  child: const SizedBox(
+                    key: ValueKey('drag-menu-target'),
+                    width: 80,
+                    height: 80,
+                    child: ColoredBox(color: Colors.transparent),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final target = find.byKey(const ValueKey('drag-menu-target'));
+        final center = tester.getCenter(target);
+
+        // First touch starts the hold; a second touch lands before the timeout.
+        final first = await tester.startGesture(center);
+        await tester.pump(const Duration(milliseconds: 100));
+        final second = await tester.startGesture(center + const Offset(10, 0));
+        await tester.pump(kLongPressTimeout);
+        expect(openCount, 1);
+
+        // Cancelling the second touch must not close the first pointer's menu.
+        await second.cancel();
+        await tester.pump();
+        expect(cancelCount, 0);
+
+        // Cancelling the initiating pointer closes the menu.
+        await first.cancel();
+        await tester.pump();
+        expect(cancelCount, 1);
+        expect(releases, isEmpty);
+
+        // Repeating the sequence and releasing the initiating pointer still
+        // triggers onRelease after the second pointer cancels.
+        final nextFirst = await tester.startGesture(center);
+        await tester.pump(const Duration(milliseconds: 100));
+        final nextSecond = await tester.startGesture(
+          center + const Offset(10, 0),
+        );
+        await tester.pump(kLongPressTimeout);
+        expect(openCount, 2);
+
+        await nextSecond.cancel();
+        await tester.pump();
+        expect(cancelCount, 1);
+
+        final liftPoint = center + const Offset(0, -60);
+        await nextFirst.moveTo(liftPoint);
+        await nextFirst.up();
+        await tester.pump();
+        expect(cancelCount, 1);
+        expect(releases, [liftPoint]);
+      },
+    );
   });
 }
