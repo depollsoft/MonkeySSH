@@ -81,6 +81,16 @@ type anyBackendProcess struct {
 
 type anyBackendLauncher func(agent handoffAgent, cwd string) (*anyBackendProcess, error)
 
+type anyConcurrentSteerState struct {
+	inFlight   int
+	nextSeq    uint64
+	lastSeq    uint64
+	hasResult  bool
+	lastResult json.RawMessage
+	lastError  *anyRPCError
+	done       chan struct{}
+}
+
 // anyBackend is one agent taking part in a session.
 type anyBackend struct {
 	agent   handoffAgent
@@ -91,14 +101,19 @@ type anyBackend struct {
 	failure *anyRPCError
 
 	// The rest is guarded by the router's mutex.
-	sessionID    string
-	image, audio bool
-	embedded     bool
-	mcpHTTP      bool
-	mcpSSE       bool
-	steering     bool
-	models       []anyModel
-	currentModel string
+	sessionID             string
+	image, audio          bool
+	embedded              bool
+	mcpHTTP               bool
+	mcpSSE                bool
+	steering              bool
+	concurrentPromptSteer bool
+	concurrentSteer       *anyConcurrentSteerState
+	activePrompts         int
+	promptSent            <-chan struct{}
+	promptFailed          bool
+	models                []anyModel
+	currentModel          string
 	// modelOption is the id of the agent's own model option, or "" when it
 	// lists models the older way or not at all.
 	modelOption string
@@ -905,6 +920,8 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		initialized.AgentInfo.Name,
 		initialized.AgentInfo.Version,
 	)
+	backend.concurrentPromptSteer = !backend.steering &&
+		isAnyCopilotBackend(backend.agent.ID, initialized.AgentInfo.Name)
 
 	setup := map[string]json.RawMessage{}
 	for key, value := range session.setup {
@@ -1146,6 +1163,18 @@ func anySteeringAdvertised(meta json.RawMessage) bool {
 		Supported bool `json:"supported"`
 	}
 	return json.Unmarshal(wrapper.Steering, &object) == nil && object.Supported
+}
+
+func isAnyCopilotBackend(agentID, agentName string) bool {
+	if strings.EqualFold(strings.TrimSpace(agentID), "copilot") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(agentName)) {
+	case "copilot", "copilot-cli", "github-copilot", "github-copilot-cli",
+		"github copilot", "github copilot cli", "@github/copilot", "@github/copilot-cli":
+		return true
+	}
+	return false
 }
 
 // anyBackendSupportsSteering reports whether a backend accepts mid-turn
@@ -1963,15 +1992,23 @@ func (a *anyAgentRouter) enterTurn(session *anySession, backend *anyBackend) err
 
 func (a *anyAgentRouter) leaveTurn(session *anySession, backend *anyBackend) {
 	a.mu.Lock()
+	a.leaveTurnLocked(session, backend)
+	a.mu.Unlock()
+}
+
+func (a *anyAgentRouter) leaveTurnLocked(session *anySession, backend *anyBackend) {
 	backend.turns--
 	backend.lastUsed = time.Now()
 	if backend.turns == 0 {
+		backend.activePrompts = 0
+		backend.promptSent = nil
+		backend.promptFailed = false
+		backend.concurrentSteer = nil
 		if session.turn == backend {
 			session.turn = nil
 		}
 		session.turnDone.Broadcast()
 	}
-	a.mu.Unlock()
 }
 
 func (a *anyAgentRouter) beginSteer(id json.RawMessage) (context.Context, context.CancelFunc) {
@@ -2018,8 +2055,33 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		return
 	}
 	if !backend.steering {
+		if !backend.concurrentPromptSteer {
+			a.mu.Unlock()
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "unsupported"}, nil)
+			return
+		}
+		if backend.activePrompts == 0 || backend.promptFailed || backend.conn.closed() {
+			a.mu.Unlock()
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+			return
+		}
+		steerState := backend.concurrentSteer
+		if steerState == nil {
+			steerState = &anyConcurrentSteerState{done: make(chan struct{})}
+			backend.concurrentSteer = steerState
+		} else if steerState.inFlight == 0 {
+			steerState.done = make(chan struct{})
+		}
+		steerState.inFlight++
+		steerState.nextSeq++
+		seq := steerState.nextSeq
+		backend.activePrompts++
+		backend.turns++
+		waitSent := backend.promptSent
+		nativeSessionID := backend.sessionID
+		sent := anyUsableBlocks(blocks, backend)
 		a.mu.Unlock()
-		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "unsupported"}, nil)
+		a.finishConcurrentPromptSteer(ctx, frame, session, backend, steerState, seq, waitSent, nativeSessionID, blocks, sent)
 		return
 	}
 	nativeSessionID := backend.sessionID
@@ -2095,6 +2157,156 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		return
 	}
 	a.client.respond(frame.ID, result, nil)
+}
+
+func (a *anyAgentRouter) finishConcurrentPromptSteer(
+	ctx context.Context,
+	frame anyFrame,
+	session *anySession,
+	backend *anyBackend,
+	steerState *anyConcurrentSteerState,
+	seq uint64,
+	waitSent <-chan struct{},
+	nativeSessionID string,
+	blocks []json.RawMessage,
+	sent []json.RawMessage,
+) {
+	releaseSteerLocked := func() {
+		if backend.activePrompts > 0 {
+			backend.activePrompts--
+		}
+		steerState.inFlight--
+		if steerState.inFlight == 0 {
+			close(steerState.done)
+		}
+		a.leaveTurnLocked(session, backend)
+	}
+	if waitSent != nil {
+		select {
+		case <-waitSent:
+			a.mu.Lock()
+			if backend.promptFailed || backend.conn.closed() {
+				releaseSteerLocked()
+				a.mu.Unlock()
+				a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+				return
+			}
+			a.mu.Unlock()
+		case <-ctx.Done():
+			a.mu.Lock()
+			releaseSteerLocked()
+			a.mu.Unlock()
+			a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+			return
+		case <-backend.conn.done:
+			a.mu.Lock()
+			releaseSteerLocked()
+			a.mu.Unlock()
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+			return
+		}
+	}
+	promptParams := map[string]any{
+		"sessionId": nativeSessionID,
+		"prompt":    sent,
+	}
+	reply, sentAfterCancel, failure := backend.conn.sendCall(
+		ctx,
+		"session/prompt",
+		promptParams,
+		func() {
+			if backend.process != nil {
+				go backend.process.stop()
+			}
+		},
+	)
+	if failure != nil {
+		a.mu.Lock()
+		releaseSteerLocked()
+		a.mu.Unlock()
+		if ctx.Err() != nil {
+			a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+			return
+		}
+		if failure == errAnyAgentStopped {
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+			return
+		}
+		a.client.respond(frame.ID, nil, failure)
+		return
+	}
+
+	stamp := time.Now().UnixNano()
+	messageID := fmt.Sprintf("monkeymux-any-user-%d", stamp)
+	stored := make([][]byte, 0, len(blocks))
+	for _, block := range blocks {
+		stored = append(stored, anyUpdateFrame(session.id, "user_message_chunk", messageID, block))
+	}
+
+	// Answer the steering RPC and record the steered user message before
+	// allowing awaitConcurrentSteers to release the turn's prompt response.
+	if sentAfterCancel {
+		// Hold session.emit while answering -32800 and forwarding the late
+		// user_message_chunk updates so the cancellation precedes them.
+		session.emit.Lock()
+		a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+		for _, item := range stored {
+			_ = a.client.writeRaw(item)
+			a.store.appendUpdate(session.id, item)
+		}
+		a.mu.Lock()
+		for _, item := range stored {
+			session.items.add(item, session.id, backend)
+		}
+		a.mu.Unlock()
+		session.emit.Unlock()
+	} else {
+		a.publishBatch(session, stored, backend, false)
+		a.client.respond(frame.ID, map[string]any{"outcome": "injected"}, nil)
+	}
+
+	go func() {
+		res, fail := backend.conn.awaitReply(reply)
+		a.mu.Lock()
+		if seq >= steerState.lastSeq {
+			steerState.lastSeq = seq
+			steerState.hasResult = true
+			steerState.lastResult = res
+			steerState.lastError = fail
+		}
+		releaseSteerLocked()
+		a.mu.Unlock()
+	}()
+}
+
+func (a *anyAgentRouter) awaitConcurrentSteers(
+	backend *anyBackend,
+	result json.RawMessage,
+	failure *anyRPCError,
+) (json.RawMessage, *anyRPCError) {
+	a.mu.Lock()
+	if backend.activePrompts > 0 {
+		backend.activePrompts--
+	}
+	for {
+		steerState := backend.concurrentSteer
+		if steerState == nil || steerState.inFlight == 0 {
+			if steerState != nil && steerState.hasResult {
+				result = steerState.lastResult
+				failure = steerState.lastError
+			}
+			if backend.activePrompts == 0 {
+				backend.promptSent = nil
+				backend.concurrentSteer = nil
+			}
+			a.mu.Unlock()
+			return result, failure
+		}
+		done := steerState.done
+		a.mu.Unlock()
+		<-done
+		a.mu.Lock()
+	}
 }
 
 func anySteeringMeta(raw json.RawMessage) json.RawMessage {
@@ -2242,7 +2454,28 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	params["prompt"], _ = json.Marshal(sent)
 	params["sessionId"], _ = json.Marshal(backend.sessionID)
 
-	result, failure := backend.conn.call(context.Background(), "session/prompt", params)
+	sentCh := make(chan struct{})
+	a.mu.Lock()
+	backend.activePrompts++
+	backend.promptSent = sentCh
+	backend.promptFailed = false
+	a.mu.Unlock()
+	var result json.RawMessage
+	reply, _, failure := backend.conn.sendCall(context.Background(), "session/prompt", params, nil)
+	if failure != nil {
+		a.mu.Lock()
+		if backend.activePrompts > 0 {
+			backend.activePrompts--
+		}
+		backend.promptFailed = true
+		backend.promptSent = nil
+		a.mu.Unlock()
+		close(sentCh)
+	} else {
+		close(sentCh)
+		result, failure = backend.conn.awaitReply(reply)
+		result, failure = a.awaitConcurrentSteers(backend, result, failure)
+	}
 	a.mu.Lock()
 	if failure == nil || session.items.wroteSince(backend, sentAt) {
 		backend.joined = true

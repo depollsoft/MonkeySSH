@@ -152,6 +152,127 @@ var (
 	errAnyLateResponded = anyError(-32800, "The request was cancelled after sending.")
 )
 
+// sendCall registers a pending request and writes it, honoring ctx and
+// onBlockedWrite while sending. Once the frame is written it returns the
+// buffered reply channel so the caller can wait asynchronously. When ctx ends
+// only after the frame was written, sentAfterCancel is true alongside the reply
+// channel so the caller still tracks completion while reporting cancellation.
+func (c *anyConn) sendCall(
+	ctx context.Context,
+	method string,
+	params any,
+	onBlockedWrite func(),
+) (<-chan anyFrame, bool, *anyRPCError) {
+	if ctx.Err() != nil {
+		return nil, false, anyError(-32800, "The request was cancelled before it was sent.")
+	}
+	c.mu.Lock()
+	select {
+	case <-c.done:
+		c.mu.Unlock()
+		return nil, false, errAnyAgentStopped
+	default:
+	}
+	c.next++
+	id := fmt.Sprintf("monkeymux-any-%d", c.next)
+	reply := make(chan anyFrame, 1)
+	c.pending[id] = anyPending{reply: reply}
+	c.mu.Unlock()
+	forget := func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}
+	hasBufferedReply := func() bool {
+		return len(reply) > 0
+	}
+	payload := map[string]any{"id": id, "method": method, "params": params}
+	var writeState atomic.Int32
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- c.writeCtx(ctx, payload, &writeState)
+	}()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			if hasBufferedReply() {
+				return reply, false, nil
+			}
+			forget()
+			if ctx.Err() != nil {
+				return nil, false, anyError(-32800, "The request was cancelled before it was sent.")
+			}
+			return nil, false, errAnyAgentStopped
+		}
+		return reply, false, nil
+	case <-ctx.Done():
+		if hasBufferedReply() {
+			return reply, true, nil
+		}
+		if writeState.CompareAndSwap(anyWriteQueued, anyWriteCancelled) {
+			forget()
+			return nil, false, anyError(-32800, "The request was cancelled before it was sent.")
+		}
+		if writeState.Load() == anyWriteSent {
+			return reply, true, nil
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case err := <-writeDone:
+			timer.Stop()
+			if err == nil || hasBufferedReply() {
+				return reply, true, nil
+			}
+			forget()
+			return nil, false, errAnyAgentStopped
+		case <-c.done:
+			timer.Stop()
+			if hasBufferedReply() {
+				return reply, true, nil
+			}
+			forget()
+			return nil, false, errAnyAgentStopped
+		case <-timer.C:
+		}
+		if hasBufferedReply() || writeState.Load() == anyWriteSent {
+			return reply, true, nil
+		}
+		forget()
+		if onBlockedWrite != nil {
+			onBlockedWrite()
+		}
+		return nil, false, anyError(-32800, "The request was cancelled while sending.")
+	case <-c.done:
+		if hasBufferedReply() {
+			return reply, false, nil
+		}
+		forget()
+		return nil, false, errAnyAgentStopped
+	}
+}
+
+// awaitReply waits for a reply channel returned by sendCall, preferring a
+// buffered reply over stream EOF.
+func (c *anyConn) awaitReply(reply <-chan anyFrame) (json.RawMessage, *anyRPCError) {
+	select {
+	case answer := <-reply:
+		if answer.Error != nil {
+			return nil, answer.Error
+		}
+		return answer.Result, nil
+	case <-c.done:
+		select {
+		case answer := <-reply:
+			if answer.Error != nil {
+				return nil, answer.Error
+			}
+			return answer.Result, nil
+		default:
+			return nil, errAnyAgentStopped
+		}
+	}
+}
+
 // call sends a request and waits for its answer, the end of the stream or
 // ctx, whichever comes first.
 func (c *anyConn) call(ctx context.Context, method string, params any) (json.RawMessage, *anyRPCError) {

@@ -23,6 +23,7 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
+import 'package:monkeyssh/domain/services/acp_copilot_event_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -5841,7 +5842,12 @@ void registerDomainServicesAcpSessionManagerTests() {
       );
 
       test('non-native v1 agents interrupt the active turn and promote the steered prompt', () async {
-        final key = await startCopilot();
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
         final server = connector.servers[key.bridgeId]!..holdPrompts = true;
 
         final first = manager.prompt(key, const [AcpTextContent('first')]);
@@ -5901,7 +5907,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
         final started = await local.startNewSession(
           hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
+          providerId: AcpBuiltinProviderIds.antigravity,
           cwd: '/workspace/app',
         );
         final key = (started as AcpSessionLaunchStarted).key;
@@ -5935,6 +5941,303 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(server.promptInputs, [
           [const AcpTextContent('first').toJson()],
         ]);
+      });
+
+      test('Copilot CLI steers via concurrent session/prompt without cancelling running subagents', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+
+        final first = manager.prompt(key, const [
+          AcpTextContent('start subagent'),
+        ]);
+        await _pump();
+        // Simulate a Copilot background subagent running while prompt 1 waits.
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'method': kAcpCopilotSessionEventMethod,
+            'params': {
+              'sessionId': key.acpSessionId,
+              'type': 'subagent.started',
+              'agentId': 'sub-1',
+              'data': {
+                'toolCallId': 'call-sub-1',
+                'agentDisplayName': 'Background worker',
+              },
+            },
+          },
+        ]);
+        await _pump();
+        expect(
+          manager.state
+              .byKeyValue(key.value)!
+              .childStates['${kAcpCopilotTaskSessionPrefix}call-sub-1']
+              ?.status,
+          'running',
+        );
+
+        final queuedLater = manager.prompt(key, const [
+          AcpTextContent('queued later'),
+        ]);
+        String? steerId;
+        var steerDone = false;
+        final steered = manager
+            .prompt(key, const [
+              AcpTextContent('steer without cancel'),
+            ], onQueued: (id) => steerId = id)
+            .whenComplete(() => steerDone = true);
+        await _pump();
+
+        final outcome = await manager.steerQueuedPrompt(key, steerId!);
+        expect(outcome, AcpSteeringOutcome.injected);
+        expect(server.cancelledSessions, isEmpty);
+        expect(server.steeringRequests, isEmpty);
+        expect(server.heldPromptCount, 2);
+        expect(server.promptInputs, [
+          [const AcpTextContent('start subagent').toJson()],
+          [const AcpTextContent('steer without cancel').toJson()],
+        ]);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+        expect(
+          manager.state
+              .byKeyValue(key.value)!
+              .timeline
+              .queuedPrompts
+              .map((entry) => (entry.content.single as AcpTextContent).text)
+              .toList(),
+          ['queued later'],
+        );
+
+        // Copilot immediately resolves prompt 1 as cancelled while prompt 2
+        // and the subagent continue running.
+        server.completeNextPrompt(stopReason: 'cancelled');
+        expect((await first).stopReason, AcpStopReason.cancelled);
+        await _pump();
+
+        expect(steerDone, isFalse);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+        expect(manager.state.byKeyValue(key.value)!.lastStopReason, isNull);
+        expect(
+          manager.state
+              .byKeyValue(key.value)!
+              .childStates['${kAcpCopilotTaskSessionPrefix}call-sub-1']
+              ?.status,
+          'running',
+        );
+        // `queued later` must wait until the adopted steer prompt finishes.
+        expect(server.promptInputs, hasLength(2));
+
+        // Subagent completes cleanly, then prompt 2 completes with end_turn.
+        server
+          ..pushRawChunk([
+            {
+              'jsonrpc': '2.0',
+              'method': kAcpCopilotSessionEventMethod,
+              'params': {
+                'sessionId': key.acpSessionId,
+                'type': 'subagent.completed',
+                'agentId': 'sub-1',
+                'data': {'toolCallId': 'call-sub-1'},
+              },
+            },
+          ])
+          ..completeNextPrompt();
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        expect(
+          manager.state
+              .byKeyValue(key.value)!
+              .childStates['${kAcpCopilotTaskSessionPrefix}call-sub-1']
+              ?.status,
+          'idle',
+        );
+        expect(server.promptInputs, [
+          [const AcpTextContent('start subagent').toJson()],
+          [const AcpTextContent('steer without cancel').toJson()],
+          [const AcpTextContent('queued later').toJson()],
+        ]);
+        server.completeNextPrompt();
+        expect((await queuedLater).stopReason, AcpStopReason.endTurn);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+      });
+
+      test('Copilot concurrent steer tolerates out-of-order completion and double steering', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!..holdPrompts = true;
+
+        final p1 = manager.prompt(key, const [AcpTextContent('p1')]);
+        await _pump();
+        String? p2Id;
+        final p2 = manager.prompt(key, const [
+          AcpTextContent('p2'),
+        ], onQueued: (id) => p2Id = id);
+        String? p3Id;
+        final p3 = manager.prompt(key, const [
+          AcpTextContent('p3'),
+        ], onQueued: (id) => p3Id = id);
+        final p4 = manager.prompt(key, const [AcpTextContent('p4')]);
+        await _pump();
+
+        expect(
+          await manager.steerQueuedPrompt(key, p2Id!),
+          AcpSteeringOutcome.injected,
+        );
+        await _pump();
+        expect(
+          await manager.steerQueuedPrompt(key, p3Id!),
+          AcpSteeringOutcome.injected,
+        );
+        await _pump();
+        expect(server.cancelledSessions, isEmpty);
+        expect(server.heldPromptCount, 3);
+
+        final p1ReqId = server.takeNextHeldPromptId();
+        final p2ReqId = server.takeNextHeldPromptId();
+        final p3ReqId = server.takeNextHeldPromptId();
+
+        // Latest steer (p3) returns end_turn FIRST, causing p4 to dispatch;
+        // older superseded prompts (p2, p1) resolve cancelled afterwards and
+        // must not disturb p4 or overwrite state.
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': p3ReqId,
+            'result': {'stopReason': 'end_turn'},
+          },
+        ]);
+        expect((await p3).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        expect(server.promptInputs, hasLength(4));
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': p2ReqId,
+            'result': {'stopReason': 'cancelled'},
+          },
+          {
+            'jsonrpc': '2.0',
+            'id': p1ReqId,
+            'result': {'stopReason': 'cancelled'},
+          },
+        ]);
+        expect((await p2).stopReason, AcpStopReason.cancelled);
+        expect((await p1).stopReason, AcpStopReason.cancelled);
+        await _pump();
+
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+        expect(manager.state.byKeyValue(key.value)!.lastStopReason, isNull);
+
+        // Explicit cancel still stops the active turn cleanly.
+        await manager.cancelPrompt(key);
+        expect(server.cancelledSessions, [key.acpSessionId]);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.cancelling,
+        );
+        server.completeNextPrompt(stopReason: 'cancelled');
+        expect((await p4).stopReason, AcpStopReason.cancelled);
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+        expect(
+          manager.state.byKeyValue(key.value)!.lastStopReason,
+          AcpStopReason.cancelled,
+        );
+      });
+
+      test('Copilot concurrent steer adopts detached turn without sending session/cancel', () async {
+        final localConnector = _FakeConnector(
+          serverFactory: (_, _) => _FakeAcpServer()..holdPrompts = true,
+        );
+        final local = buildManagerWith(localConnector);
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final turn1 = local.prompt(key, const [AcpTextContent('detached 1')]);
+        final turn1Error = expectLater(
+          turn1,
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        await _pump();
+        localConnector.bridgeStatusInFlightTurnCount = 1;
+        await local.detachSession(key);
+        await turn1Error;
+
+        final reattached = await local.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/workspace/app',
+        );
+        expect(reattached, isA<AcpSessionLaunchStarted>());
+        final attachedServer = localConnector.servers[key.bridgeId]!;
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
+        String? steerId;
+        var steerDone = false;
+        final steered = local
+            .prompt(key, const [
+              AcpTextContent('steer detached copilot'),
+            ], onQueued: (id) => steerId = id)
+            .whenComplete(() => steerDone = true);
+        final nextPrompt = local.prompt(key, const [
+          AcpTextContent('after steer'),
+        ]);
+        await _pump();
+
+        expect(
+          await local.steerQueuedPrompt(key, steerId!),
+          AcpSteeringOutcome.injected,
+        );
+        await _pump();
+
+        expect(attachedServer.cancelledSessions, isEmpty);
+        expect(attachedServer.heldPromptCount, 1);
+        expect(steerDone, isFalse);
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
+        attachedServer.completeNextPrompt();
+        expect((await steered).stopReason, AcpStopReason.endTurn);
+        await _pump();
+
+        expect(attachedServer.promptInputs, [
+          [const AcpTextContent('steer detached copilot').toJson()],
+          [const AcpTextContent('after steer').toJson()],
+        ]);
+        attachedServer.completeNextPrompt();
+        expect((await nextPrompt).stopReason, AcpStopReason.endTurn);
       });
 
       for (final (label, reason, errorCode) in [
