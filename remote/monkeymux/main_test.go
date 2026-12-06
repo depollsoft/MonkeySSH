@@ -12621,6 +12621,9 @@ func TestControlRunCommandOptions(t *testing.T) {
 	if !slices.Contains(hello.Capabilities, runCommandOptionsCapability) {
 		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandOptionsCapability)
 	}
+	if !slices.Contains(hello.Capabilities, runCommandStreamCapability) {
+		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandStreamCapability)
+	}
 	if !slices.Contains(hello.Capabilities, runCommandWindowsRawCmdCapability) {
 		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandWindowsRawCmdCapability)
 	}
@@ -12657,6 +12660,86 @@ func TestControlRunCommandOptions(t *testing.T) {
 	})
 	if response := readResponse(); response.ID != "hard-timeout" || response.Status != "error" {
 		t.Fatalf("hard timeout response = %#v, want error", response)
+	}
+
+	gateFile := filepath.Join(t.TempDir(), "stream-gate")
+	writeRequest(controlMessage{
+		ID:           "stream-live",
+		Type:         "run_command",
+		Command:      fmt.Sprintf("printf 'first-line\\n'; printf 'err-noise\\n' >&2; while [ ! -f %s ]; do sleep 0.01; done; printf 'second-line\\n'", shellQuote(gateFile)),
+		StreamOutput: true,
+		StdoutOnly:   true,
+	})
+	var firstChunk controlResponse
+	for {
+		resp := readResponse()
+		if resp.ID != "stream-live" {
+			continue
+		}
+		if resp.Type != "command_chunk" {
+			t.Fatalf("expected command_chunk before gate opens, got %#v", resp)
+		}
+		firstChunk = resp
+		break
+	}
+	if firstChunk.Stream != "stdout" || !strings.Contains(firstChunk.Data, "first-line\n") {
+		t.Fatalf("first chunk = %#v, want stdout containing first-line", firstChunk)
+	}
+	if strings.Contains(firstChunk.Data, "err-noise") {
+		t.Fatalf("stdoutOnly chunk leaked stderr: %#v", firstChunk)
+	}
+	if err := os.WriteFile(gateFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var streamed strings.Builder
+	streamed.WriteString(firstChunk.Data)
+	for {
+		resp := readResponse()
+		if resp.ID != "stream-live" {
+			continue
+		}
+		if resp.Type == "command_chunk" {
+			if resp.Stream != "stdout" {
+				t.Fatalf("unexpected non-stdout chunk: %#v", resp)
+			}
+			streamed.WriteString(resp.Data)
+			continue
+		}
+		if resp.Type != "command_output" || resp.Status != "ok" || resp.TimedOut || resp.ExitCode != 0 {
+			t.Fatalf("final stream response = %#v, want ok command_output", resp)
+		}
+		break
+	}
+	if got := streamed.String(); got != "first-line\nsecond-line\n" {
+		t.Fatalf("streamed output = %q, want %q", got, "first-line\nsecond-line\n")
+	}
+
+	writeRequest(controlMessage{
+		ID:                "stream-timeout",
+		Type:              "run_command",
+		Command:           "printf 'before-timeout\\n'; sleep 5",
+		TimeoutMs:         150,
+		KeepPartialOutput: true,
+		StreamOutput:      true,
+		StdoutOnly:        true,
+	})
+	var partialStreamed strings.Builder
+	for {
+		resp := readResponse()
+		if resp.ID != "stream-timeout" {
+			continue
+		}
+		if resp.Type == "command_chunk" {
+			partialStreamed.WriteString(resp.Data)
+			continue
+		}
+		if resp.Type != "command_output" || resp.Status != "ok" || !resp.TimedOut {
+			t.Fatalf("stream timeout response = %#v, want ok + timedOut", resp)
+		}
+		break
+	}
+	if !strings.Contains(partialStreamed.String(), "before-timeout") {
+		t.Fatalf("partial streamed output = %q, want before-timeout", partialStreamed.String())
 	}
 
 	_ = clientConn.Close()
