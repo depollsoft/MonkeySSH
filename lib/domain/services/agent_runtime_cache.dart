@@ -10,8 +10,9 @@ import 'ssh_service.dart';
 
 /// Looks up the latest upstream release URL and version regex for [definition].
 typedef AgentVersionLookupResolver = ({String url, String pattern})? Function(
-  AgentRuntimeDefinition definition,
-);
+  AgentRuntimeDefinition definition, {
+  required bool windows,
+});
 
 /// Persisted runtime snapshot for one saved host and SSH endpoint.
 typedef AgentHostRuntimeSnapshot = ({
@@ -110,10 +111,11 @@ class AgentLatestVersionCache {
   /// absent or older than [maxAge] (defaults to [ttl]).
   String? lookup(
     AgentRuntimeDefinition definition, {
+    bool windows = false,
     String? platform,
     Duration? maxAge,
   }) {
-    final key = _cacheKey(definition, platform: platform);
+    final key = _cacheKey(definition, windows: windows, platform: platform);
     if (key == null) return null;
     final entry = _entries[key];
     if (entry == null) return null;
@@ -127,9 +129,10 @@ class AgentLatestVersionCache {
   void remember(
     AgentRuntimeDefinition definition,
     String versionOutput, {
+    bool windows = false,
     String? platform,
   }) {
-    final key = _cacheKey(definition, platform: platform);
+    final key = _cacheKey(definition, windows: windows, platform: platform);
     if (key == null || parseAgentVersion(versionOutput) == null) return;
     _entries[key] = (fetchedAt: _now(), versionOutput: versionOutput);
   }
@@ -147,6 +150,7 @@ class AgentLatestVersionCache {
   Future<Map<String, String>> resolve(
     List<AgentRuntimeDefinition> definitions, {
     required bool customNpmConfig,
+    bool windows = false,
     String? platform,
     Duration? maxAge,
   }) async {
@@ -159,22 +163,29 @@ class AgentLatestVersionCache {
       if (!_canFetchLocally(
         definition,
         customNpmConfig: customNpmConfig,
+        windows: windows,
         platform: platform,
       )) {
         continue;
       }
-      final cached = lookup(definition, platform: platform, maxAge: maxAge);
+      final cached = lookup(
+        definition,
+        windows: windows,
+        platform: platform,
+        maxAge: maxAge,
+      );
       if (cached != null) {
         results[definition.id] = cached;
         continue;
       }
-      final key = _cacheKey(definition, platform: platform);
+      final key = _cacheKey(definition, windows: windows, platform: platform);
       if (key == null) continue;
       futures.add(() async {
         final value = await _fetchOne(
           client,
           definition,
           key: key,
+          windows: windows,
           platform: platform,
         );
         if (value != null) {
@@ -192,8 +203,10 @@ class AgentLatestVersionCache {
   bool _canFetchLocally(
     AgentRuntimeDefinition definition, {
     required bool customNpmConfig,
+    bool windows = false,
     String? platform,
   }) {
+    if (definition.deprecated) return false;
     if (definition.latestVersionUrlPlatformSuffix &&
         (platform == null || platform.isEmpty)) {
       return false;
@@ -203,13 +216,20 @@ class AgentLatestVersionCache {
         definition.officialVersionLookup == null) {
       return false;
     }
-    return _lookupResolver(definition) != null;
+    return _lookupResolver(definition, windows: windows) != null;
   }
 
-  String? _cacheKey(AgentRuntimeDefinition definition, {String? platform}) {
+  String? _cacheKey(
+    AgentRuntimeDefinition definition, {
+    bool windows = false,
+    String? platform,
+  }) {
     if (definition.latestVersionUrlPlatformSuffix) {
       if (platform == null || platform.isEmpty) return null;
       return '${definition.id}|$platform';
+    }
+    if (windows && definition.windowsOfficialVersionUrl != null) {
+      return '${definition.id}|win';
     }
     return definition.id;
   }
@@ -218,11 +238,12 @@ class AgentLatestVersionCache {
     http.Client client,
     AgentRuntimeDefinition definition, {
     required String key,
+    bool windows = false,
     String? platform,
   }) {
     final existing = _inFlight[key];
     if (existing != null) return existing;
-    final lookup = _lookupResolver(definition);
+    final lookup = _lookupResolver(definition, windows: windows);
     if (lookup == null) return Future<String?>.value();
     final urlString = definition.latestVersionUrlPlatformSuffix
         ? '${lookup.url}$platform.json'
@@ -363,19 +384,44 @@ AgentHostRuntimeSnapshot? deserializeHostRuntimeSnapshot(
       );
       continue;
     }
+    final storedPath = stored['p'] as String?;
+    if (storedPath != null &&
+        definition.rejectedResolvedPathSubstrings.isNotEmpty) {
+      final normalizedPath = storedPath.replaceAll(r'\', '/').toLowerCase();
+      if (definition.rejectedResolvedPathSubstrings.any(
+        (substring) => normalizedPath.contains(substring.toLowerCase()),
+      )) {
+        runtimes.add(
+          AgentRuntimeInfo(
+            definition: definition,
+            status: AgentRuntimeStatus.checking,
+          ),
+        );
+        continue;
+      }
+    }
     if (status != AgentRuntimeStatus.failed) {
       hasUsableEntry = true;
     }
+    final normalizedStatus =
+        definition.deprecated && status == AgentRuntimeStatus.updateAvailable
+        ? AgentRuntimeStatus.installed
+        : status;
+    final storedMessage = stored['msg'] as String?;
     runtimes.add(
       AgentRuntimeInfo(
         definition: definition,
-        status: status,
+        status: normalizedStatus,
         installedVersion: stored['iv'] as String?,
-        latestVersion: stored['lv'] as String?,
-        executablePath: stored['p'] as String?,
+        latestVersion: definition.deprecated ? null : stored['lv'] as String?,
+        executablePath: storedPath,
         detectionSource: stored['src'] as String?,
-        managedByPackageManager: stored['m'] == true,
-        message: stored['msg'] as String?,
+        managedByPackageManager: !definition.deprecated && stored['m'] == true,
+        message:
+            definition.deprecated &&
+                normalizedStatus == AgentRuntimeStatus.installed
+            ? (storedMessage ?? definition.deprecationMessage)
+            : storedMessage,
       ),
     );
   }

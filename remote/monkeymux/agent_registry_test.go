@@ -146,8 +146,102 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 
 func TestGrokAndResumeArgumentRecognition(t *testing.T) {
 	t.Parallel()
-	if got := agentToolFromCommandName("grok"); got != "grok" {
-		t.Fatalf("agentToolFromCommandName(grok) = %q, want grok", got)
+	for _, binary := range []string{
+		"grok",
+		"agent-host",
+		"agent-host-2.0.13-macos-aarch64",
+		"agent-host-2.0.",
+		"/home/dev/.grok/bin/cursor-agent",
+		"/home/dev/.grok/bin/agent",
+		`C:\Users\dev\.grok\bin\cursor-agent.exe`,
+	} {
+		if got := agentToolFromCommandName(binary); got != "grok" {
+			t.Fatalf("agentToolFromCommandName(%q) = %q, want grok", binary, got)
+		}
+	}
+	if got := agentToolFromProcessArgsSubstring("/users/dev/.grok/downloads/agent-host-2.0.13-macos-aarch64"); got != "grok" {
+		t.Fatalf("agentToolFromProcessArgsSubstring(agent-host) = %q, want grok", got)
+	}
+	for _, tc := range []struct {
+		name string
+		comm string
+		args string
+		want string
+	}{
+		{
+			name: "agent-host comm with grok cursor-agent alias path",
+			comm: "agent-host",
+			args: "/home/dev/.grok/bin/cursor-agent --force",
+			want: "grok",
+		},
+		{
+			name: "truncated agent-host comm with bare cursor-agent args",
+			comm: "agent-host-2.0.",
+			args: "cursor-agent --force",
+			want: "grok",
+		},
+		{
+			name: "cursor-agent comm with grok bin cursor-agent path",
+			comm: "cursor-agent",
+			args: "/home/dev/.grok/bin/cursor-agent --force",
+			want: "grok",
+		},
+		{
+			name: "full grok alias path in comm and args",
+			comm: "/Users/dev/.grok/bin/cursor-agent",
+			args: "/Users/dev/.grok/bin/cursor-agent --force",
+			want: "grok",
+		},
+		{
+			name: "agent-host comm with grok agent alias path",
+			comm: "agent-host",
+			args: "/home/dev/.grok/bin/agent --force",
+			want: "grok",
+		},
+		{
+			name: "agent comm with grok bin agent path",
+			comm: "agent",
+			args: "/home/dev/.grok/bin/agent --force",
+			want: "grok",
+		},
+		{
+			name: "genuine legacy cursor-agent stays cursor-agent",
+			comm: "cursor-agent",
+			args: "/usr/local/bin/cursor-agent --force",
+			want: "cursor-agent",
+		},
+		{
+			name: "genuine legacy cursor-agent versioned agent stays cursor-agent",
+			comm: "agent",
+			args: "/Users/demo/.local/share/cursor-agent/versions/2026.04.01/agent --resume abc",
+			want: "cursor-agent",
+		},
+	} {
+		if got := commandNameFromProcessFields(tc.comm, tc.args); got != tc.want {
+			t.Errorf("%s: commandNameFromProcessFields(%q, %q) = %q, want %q", tc.name, tc.comm, tc.args, got, tc.want)
+		}
+	}
+	for _, cmd := range []string{
+		"/home/dev/.grok/bin/cursor-agent --force",
+		"cd /repo && /home/dev/.grok/bin/cursor-agent --force",
+		"'/Users/my user/.grok/bin/cursor-agent' --force",
+		"/home/dev/.grok/bin/agent --force",
+	} {
+		if got := agentToolFromCommandText(cmd); got != "grok" {
+			t.Errorf("agentToolFromCommandText(%q) = %q, want grok", cmd, got)
+		}
+		if got := monkeyMuxAgentLaunchCommand(cmd); got != cmd {
+			t.Errorf("monkeyMuxAgentLaunchCommand(%q) = %q, want unchanged", cmd, got)
+		}
+	}
+	if got := agentToolFromCommandName("echo /home/dev/.grok/bin/cursor-agent"); got != "" {
+		t.Errorf("agentToolFromCommandName(echo grok path) = %q, want empty", got)
+	}
+	if !commandLineRunsAgent([]string{"/home/dev/.grok/bin/cursor-agent", "--force"}, "grok") {
+		t.Errorf("commandLineRunsAgent(grok cursor-agent alias, grok) = false, want true")
+	}
+	if commandLineRunsAgent([]string{"/home/dev/.grok/bin/cursor-agent", "--force"}, "cursor-agent") {
+		t.Errorf("commandLineRunsAgent(grok cursor-agent alias, cursor-agent) = true, want false")
 	}
 	for _, title := range []string{"grok", "Grok Build", "Grok Build - refactor"} {
 		if got := agentToolFromTerminalTitle(title); got != "grok" {

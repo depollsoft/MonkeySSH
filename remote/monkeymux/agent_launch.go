@@ -402,7 +402,7 @@ func rewriteAgentLaunchCommand(command string) string {
 	if strings.ContainsAny(command[wordOffset:wordOffset+end], "~$`*?[]{}") {
 		return command
 	}
-	tool := agentToolFromCommandName(filepath.Base(word))
+	tool := agentToolFromExecutablePath(word)
 	if !agentLaunchToolSupported(tool) {
 		return command
 	}

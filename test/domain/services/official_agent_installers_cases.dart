@@ -44,6 +44,25 @@ void registerDomainServicesOfficialAgentInstallersTests() {
         ...agentCliRuntimeDefinitions,
         ...agentAcpRuntimeDefinitions,
       ]) {
+        if (definition.deprecated) {
+          expect(
+            definition.supportsManagedInstall,
+            isFalse,
+            reason: definition.id,
+          );
+          for (final windows in [false, true]) {
+            expect(
+              buildAgentInstallCommand(
+                definition,
+                windows: windows,
+                update: false,
+              ),
+              isNull,
+              reason: '${definition.id}: windows=$windows',
+            );
+          }
+          continue;
+        }
         expect(
           definition.supportsManagedInstall,
           isTrue,
@@ -73,13 +92,9 @@ void registerDomainServicesOfficialAgentInstallersTests() {
         'https://antigravity.google/cli',
         'https://antigravity.google/cli/install.ps1',
       ],
-      'cli:cursor': [
-        'https://cursor.com/install',
-        'https://cursor.com/install?win32=true',
-      ],
       'cli:grok': [
-        'https://x.ai/cli/install.sh',
-        'https://x.ai/cli/install.ps1',
+        'https://x.ai/cli/unified/install.sh',
+        'https://x.ai/cli/unified/install.ps1',
       ],
     };
     for (final entry in urls.entries) {
@@ -111,6 +126,7 @@ void registerDomainServicesOfficialAgentInstallersTests() {
               windows: true,
               update: true,
               executablePath: r'C:\tools\agent.exe',
+              installedVersion: entry.key == 'cli:grok' ? '2.0.13' : null,
             )!,
           );
           expect(update, contains(r"& 'C:\tools\agent.exe' 'update'"));

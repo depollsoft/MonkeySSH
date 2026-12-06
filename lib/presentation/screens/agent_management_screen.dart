@@ -560,18 +560,19 @@ class _RuntimeSection extends StatelessWidget {
     ];
     final checking = pending.length == runtimes.length;
     final installed = runtimes.where(isAgentRuntimeInstalled).length;
-    final shown = [
+    final visible = [
       for (final runtime in runtimes)
         if (runtime.status != AgentRuntimeStatus.checking &&
-            (showAbsentInline || !isAgentRuntimeAbsent(runtime)))
+            !(runtime.definition.deprecated && isAgentRuntimeAbsent(runtime)))
           runtime,
     ];
+    final shown = [
+      for (final runtime in visible)
+        if (showAbsentInline || !isAgentRuntimeAbsent(runtime)) runtime,
+    ];
     final absent = [
-      for (final runtime in runtimes)
-        if (runtime.status != AgentRuntimeStatus.checking &&
-            !showAbsentInline &&
-            isAgentRuntimeAbsent(runtime))
-          runtime,
+      for (final runtime in visible)
+        if (!showAbsentInline && isAgentRuntimeAbsent(runtime)) runtime,
     ];
     String count(int value) => '$value ${value == 1 ? singular : title}';
     Widget divider() => Divider(
@@ -1096,12 +1097,15 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                       label: 'Executable',
                       value: displayAgentExecutablePath(value),
                     ),
-                  if (runtime.hasUpdate && !runtime.managedByPackageManager)
+                  if (runtime.hasUpdate &&
+                      !runtime.managedByPackageManager &&
+                      !runtime.definition.deprecated)
                     const Text(
                       'Update this installation on the host, then re-check its version.',
                     ),
                   if (runtime.status == AgentRuntimeStatus.notInstalled &&
-                      !runtime.definition.supportsManagedInstall)
+                      !runtime.definition.supportsManagedInstall &&
+                      !runtime.definition.deprecated)
                     const Text(
                       'Install this agent on the host, then re-check its version.',
                     ),

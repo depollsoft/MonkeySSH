@@ -396,10 +396,20 @@ String buildAgentToolCommand(
   bool windows = false,
   String? executable,
 }) {
-  final usesWindowsPowerShellWrapper =
-      windows && tool.yoloEnvironment.isNotEmpty;
   final normalizedExecutable =
       executable == null || executable == tool.commandName ? null : executable;
+  final effectiveExecutable = normalizedExecutable == null
+      ? null
+      : windows
+      ? _normalizeWindowsExecutablePath(normalizedExecutable)
+      : normalizedExecutable;
+  final usesWindowsPowerShellWrapper =
+      windows &&
+      (tool.yoloEnvironment.isNotEmpty ||
+          (effectiveExecutable != null &&
+              !_plainWindowsExecutableTokenPattern.hasMatch(
+                effectiveExecutable,
+              )));
   final commandParts = <String>[
     if (!usesWindowsPowerShellWrapper)
       ..._buildAgentToolEnvironmentAssignments(
@@ -407,13 +417,13 @@ String buildAgentToolCommand(
         startInYoloMode: startInYoloMode,
       ),
     if (usesWindowsPowerShellWrapper)
-      '& ${powerShellSingleQuote(normalizedExecutable ?? tool.commandName)}'
-    else if (normalizedExecutable == null)
+      '& ${powerShellSingleQuote(effectiveExecutable ?? tool.commandName)}'
+    else if (effectiveExecutable == null)
       tool.commandName
     else if (windows)
-      _formatWindowsExecutableToken(normalizedExecutable)
+      _formatWindowsExecutableToken(effectiveExecutable)
     else
-      _quoteShellArgument(normalizedExecutable),
+      _quoteShellArgument(effectiveExecutable),
     ...buildAgentGlobalLaunchArguments(
       tool,
       startInYoloMode: startInYoloMode,
@@ -554,15 +564,25 @@ String buildAgentResumeCommand(
   String? executable,
 }) {
   final descriptor = agentDescriptorFor(tool);
+  final normalizedExecutable =
+      executable == null || executable == tool.commandName ? null : executable;
+  final effectiveExecutable = normalizedExecutable == null
+      ? null
+      : windows
+      ? _normalizeWindowsExecutablePath(normalizedExecutable)
+      : normalizedExecutable;
   final usesWindowsPowerShellWrapper =
-      windows && tool.yoloEnvironment.isNotEmpty;
+      windows &&
+      (tool.yoloEnvironment.isNotEmpty ||
+          (effectiveExecutable != null &&
+              !_plainWindowsExecutableTokenPattern.hasMatch(
+                effectiveExecutable,
+              )));
   final quoteArg = usesWindowsPowerShellWrapper
       ? powerShellSingleQuote
       : windows
       ? _quoteWindowsShellArgument
       : _quoteShellArgument;
-  final normalizedExecutable =
-      executable == null || executable == tool.commandName ? null : executable;
   final commandParts = <String>[
     if (!usesWindowsPowerShellWrapper)
       ..._buildAgentToolEnvironmentAssignments(
@@ -570,13 +590,13 @@ String buildAgentResumeCommand(
         startInYoloMode: startInYoloMode,
       ),
     if (usesWindowsPowerShellWrapper)
-      '& ${powerShellSingleQuote(normalizedExecutable ?? tool.commandName)}'
-    else if (normalizedExecutable == null)
+      '& ${powerShellSingleQuote(effectiveExecutable ?? tool.commandName)}'
+    else if (effectiveExecutable == null)
       tool.commandName
     else if (windows)
-      _formatWindowsExecutableToken(normalizedExecutable)
+      _formatWindowsExecutableToken(effectiveExecutable)
     else
-      _quoteShellArgument(normalizedExecutable),
+      _quoteShellArgument(effectiveExecutable),
     ...tool.launchArguments,
     if (startInYoloMode) ...tool.yoloArguments,
     ...descriptor.resume.buildArguments(sessionId, quoteArg: quoteArg),
@@ -676,6 +696,11 @@ String _quoteShellPath(String value) {
 }
 
 String _quoteShellArgument(String value) => shellEscapePosixArg(value);
+
+String _normalizeWindowsExecutablePath(String value) =>
+    RegExp('^[A-Za-z]:/').hasMatch(value) || value.startsWith('//')
+    ? value.replaceAll('/', r'\')
+    : value;
 
 String _formatWindowsExecutableToken(String value) =>
     _plainWindowsExecutableTokenPattern.hasMatch(value)

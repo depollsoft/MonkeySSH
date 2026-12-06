@@ -150,7 +150,7 @@ bool isAgentUsageRingWindow(
     return label == '5 hours' || label == 'Weekly';
   }
   return switch (strategy) {
-    NamedWindowRingStrategy(:final windowLabel) => label == windowLabel,
+    final NamedWindowRingStrategy named => named.matches(label),
     AllGroupSegmentsRingStrategy() || MultiProviderScopedRingStrategy() => true,
     AccountWindowsRingStrategy() || NoUsageRingsStrategy() => false,
   };

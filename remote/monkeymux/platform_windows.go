@@ -1151,6 +1151,9 @@ func windowsExecutableMatchesTool(imagePath, tool string) bool {
 	if tool == "" {
 		return false
 	}
+	if isGrokUnifiedBinaryPath(imagePath) {
+		return tool == "grok"
+	}
 	name := windowsExecutableCommandName(imagePath)
 	if name == "" || strings.ContainsAny(name, " \t\r\n") {
 		return false

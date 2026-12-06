@@ -251,7 +251,7 @@ void registerTmuxToolPickerSheetTests() {
       });
 
       testWidgets(
-        'falls back to all tools when no detection future is provided',
+        'falls back to active tools when no detection future is provided',
         (tester) async {
           await tester.pumpWidget(
             _wrap(
@@ -260,9 +260,47 @@ void registerTmuxToolPickerSheetTests() {
           );
           await tester.pump();
 
-          for (final tool in AgentLaunchTool.values) {
+          for (final tool in AgentLaunchTool.activeDisplayOrder) {
             expect(find.text(tool.label), findsOneWidget);
           }
+          expect(find.text(AgentLaunchTool.cursorAgent.label), findsNothing);
+        },
+      );
+
+      testWidgets(
+        'includes deprecated Cursor Agent when preferred or detected',
+        (tester) async {
+          await tester.pumpWidget(
+            _wrap(
+              TmuxToolPickerSheet(
+                preferredTool: AgentLaunchTool.cursorAgent,
+                onToolSelected: (_) {},
+                onEmptyWindow: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+
+          expect(find.text(AgentLaunchTool.cursorAgent.label), findsOneWidget);
+          expect(find.text('Deprecated · use Grok Build'), findsOneWidget);
+
+          await tester.pumpWidget(
+            _wrap(
+              TmuxToolPickerSheet(
+                installedToolsFuture: Future.value({
+                  AgentLaunchTool.cursorAgent,
+                  AgentLaunchTool.grokBuild,
+                }),
+                onToolSelected: (_) {},
+                onEmptyWindow: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+
+          expect(find.text(AgentLaunchTool.cursorAgent.label), findsOneWidget);
+          expect(find.text(AgentLaunchTool.grokBuild.label), findsOneWidget);
+          expect(find.text('Deprecated · use Grok Build'), findsOneWidget);
         },
       );
 

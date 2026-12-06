@@ -181,8 +181,7 @@ func buildForeignOwnershipSnapshot(tool, home string) *foreignOwnershipSnapshot 
 	}
 	roots := []int{}
 	for pid, info := range s.processes {
-		if agentToolFromCommandName(info.comm) == tool ||
-			agentToolFromCommandName(agentCommandNameFromProcessArgs(info.args)) == tool {
+		if agentToolFromCommandName(commandNameFromProcessFields(info.comm, info.args)) == tool {
 			roots = append(roots, pid)
 		}
 	}
