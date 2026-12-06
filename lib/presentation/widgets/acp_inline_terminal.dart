@@ -4,7 +4,6 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
@@ -137,10 +136,6 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
   Timer? _copiedResetTimer;
   (String, double, TargetPlatform, TextScaler)? _cellHeightKey;
   double _cellHeight = 0;
-  // Settled output rows and terminal rows the last build sized the viewport
-  // for, so terminal changes after exit (reflow, font size) refit it.
-  (int?, int)? _builtFit;
-  bool _fitRefreshScheduled = false;
 
   AcpInlineTerminalScope? _scope;
 
@@ -189,7 +184,6 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
     _focusNode.removeListener(_onFocusChanged);
     _detachFocusRegistration();
     _attachedSession?.removeListener(_onSessionChanged);
-    _attachedSession?.terminal.removeListener(_onTerminalChanged);
     _attachedSession = null;
     _inputController.dispose();
     _focusNode.dispose();
@@ -201,11 +195,9 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
     if (!identical(_attachedSession, nextSession)) {
       _detachFocusRegistration();
       _attachedSession?.removeListener(_onSessionChanged);
-      _attachedSession?.terminal.removeListener(_onTerminalChanged);
       _attachedSession = nextSession;
       _wasInteractive = nextSession?.isInteractive ?? false;
       nextSession?.addListener(_onSessionChanged);
-      nextSession?.terminal.addListener(_onTerminalChanged);
     }
     final nextFocusController = _focusController;
     if (!identical(_attachedFocusController, nextFocusController)) {
@@ -234,26 +226,6 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
       _focusNode.unfocus();
     }
     _wasInteractive = interactive;
-    setState(() {});
-  }
-
-  void _onTerminalChanged() {
-    if (!mounted || _fitRefreshScheduled) return;
-    final session = _attachedSession;
-    if (session == null || session.isActive) return;
-    final fit = (session.settledOutputRows, session.terminal.viewHeight);
-    if (fit == _builtFit) return;
-    // The terminal resizes during the view's layout, when setState is not
-    // allowed, so refit after the frame.
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      _fitRefreshScheduled = true;
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        _fitRefreshScheduled = false;
-        if (mounted) setState(() {});
-      });
-      return;
-    }
     setState(() {});
   }
 
@@ -450,7 +422,6 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
       );
       final outputRows = session.settledOutputRows;
       final terminalRows = session.terminal.viewHeight;
-      _builtFit = (outputRows, terminalRows);
       // While settled the view is laid out at exactly its current grid
       // height, so it keeps its rows (no resize) and the grid starts at the
       // top padding, where the clip below keeps the output rows.

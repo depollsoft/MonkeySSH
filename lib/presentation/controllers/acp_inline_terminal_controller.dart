@@ -336,7 +336,11 @@ class AcpInlineTerminalSession extends ChangeNotifier {
   int _parseBacklogChars = 0;
   int _parseBacklogOffset = 0;
   bool _outputPausedForBackpressure = false;
+  bool _settledResizeNotifyScheduled = false;
+  final _scratchCell = CellData.empty();
 
+  static const int _decorationFlags =
+      CellAttr.underline | CellAttr.strikethrough | CellAttr.overline;
   static const int _parseSliceMaxChars = 16 * 1024;
   static const int _parseFrameBudgetMicros = 4000;
   static const int _backpressureHighWaterChars = 128 * 1024;
@@ -421,13 +425,18 @@ class AcpInlineTerminalSession extends ChangeNotifier {
   /// settled, or `null` while it is starting or running.
   ///
   /// Also `null` when the output may not start at the top row of the viewport
-  /// (rows scrolled into scrollback, or the alternate screen is still active),
-  /// so the card keeps its full viewport. Rows that only hold spaces with the
-  /// default background count as empty.
+  /// (rows scrolled into scrollback, or the alternate screen is still active)
+  /// or holds placed images, which are not cells, so the card keeps its full
+  /// viewport. A row counts as empty when nothing in it paints: no text, no
+  /// background color or inverse video, and no line decoration.
   int? get settledOutputRows {
     if (isActive) return null;
     final buffer = terminal.buffer;
-    if (terminal.isUsingAltBuffer || buffer.scrollBack > 0) return null;
+    if (terminal.isUsingAltBuffer ||
+        buffer.scrollBack > 0 ||
+        buffer.graphics.hasPlacements) {
+      return null;
+    }
     final lines = buffer.lines;
     final rows = lines.length < terminal.viewHeight
         ? lines.length
@@ -438,11 +447,18 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     return 0;
   }
 
-  static bool _rowHasOutput(BufferLine line) {
+  bool _rowHasOutput(BufferLine line) {
     if (line.getText().trim().isNotEmpty) return true;
+    final cell = _scratchCell;
     for (var column = 0; column < line.length; column++) {
-      if ((line.getBackground(column) & CellColor.typeMask) !=
-          CellColor.normal) {
+      line.getCellData(column, cell);
+      if ((cell.background & CellColor.typeMask) != CellColor.normal ||
+          cell.flags & CellAttr.inverse != 0) {
+        return true;
+      }
+      // Underline, strikethrough and overline draw across written spaces.
+      if (cell.flags & _decorationFlags != 0 &&
+          cell.content & CellContent.codepointMask != 0) {
         return true;
       }
     }
@@ -499,6 +515,16 @@ class AcpInlineTerminalSession extends ChangeNotifier {
       return;
     }
     _process?.resize(_columns, _rows);
+    if (!isActive && !_settledResizeNotifyScheduled) {
+      // A resize can reflow settled output onto more or fewer rows. onResize
+      // runs during layout and before the buffers reflow, so tell listeners
+      // afterwards to refit the card.
+      _settledResizeNotifyScheduled = true;
+      scheduleMicrotask(() {
+        _settledResizeNotifyScheduled = false;
+        if (!_disposed && !isActive) notifyListeners();
+      });
+    }
   }
 
   void _sendText(String text) {

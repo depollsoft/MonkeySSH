@@ -97,6 +97,9 @@ final class _FakeInlineProcess implements AcpInlineTerminalProcess {
       utf8.decode(written.expand((chunk) => chunk).toList());
 }
 
+const _onePixelPngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
 AcpSessionKey _key() => AcpSessionKey.of(
   hostId: 1,
   providerId: 'copilot',
@@ -457,7 +460,10 @@ void main() {
       late List<_FakeInlineProcess> processes;
       late AcpInlineTerminalSession session;
 
-      Future<void> pumpCard(WidgetTester tester) async {
+      Future<void> pumpCard(
+        WidgetTester tester, {
+        ValueNotifier<double>? width,
+      }) async {
         processes = <_FakeInlineProcess>[];
         session = AcpInlineTerminalSession(
           id: 'inline-fit',
@@ -475,9 +481,17 @@ void main() {
           MaterialApp(
             theme: FluttyTheme.dark,
             home: Scaffold(
-              body: AcpInlineTerminalCard(
-                entry: session.toTimelineEntry(),
-                session: session,
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: ValueListenableBuilder<double>(
+                  valueListenable: width ?? ValueNotifier<double>(800),
+                  builder: (context, width, child) =>
+                      SizedBox(width: width, child: child),
+                  child: AcpInlineTerminalCard(
+                    entry: session.toTimelineEntry(),
+                    session: session,
+                  ),
+                ),
               ),
             ),
           ),
@@ -562,6 +576,71 @@ void main() {
         );
         expect(findTooltip('Expand terminal'), findsOneWidget);
         expect(divider(), findsOneWidget);
+      });
+
+      testWidgets('counts inverse and underlined spaces as output', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        processes.single.emit('\x1b[7m   \x1b[0m\r\n\r\n\x1b[4m   \x1b[0m');
+        await tester.pump();
+        await finish(tester, processes.single);
+
+        expect(tester.getSize(viewport()).height, 3 * lineHeight(tester) + 12);
+      });
+
+      testWidgets('refits when a resize rewraps the output', (tester) async {
+        final width = ValueNotifier<double>(400);
+        addTearDown(width.dispose);
+        Future<void> resizeTo(double value) async {
+          width.value = value;
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          await tester.pumpAndSettle();
+        }
+
+        await pumpCard(tester, width: width);
+        processes.single.emit('x' * (session.terminal.viewWidth + 5));
+        await tester.pump();
+        await finish(tester, processes.single);
+        expect(tester.getSize(viewport()).height, 2 * lineHeight(tester) + 12);
+
+        await resizeTo(800);
+        expect(tester.getSize(viewport()).height, lineHeight(tester) + 12);
+
+        // Rewrapping onto two rows scrolls the first into scrollback, so the
+        // card goes back to the full box instead of clipping to one row.
+        await resizeTo(400);
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
+        expect(findTooltip('Expand terminal'), findsOneWidget);
+      });
+
+      testWidgets('keeps the full box while an image is placed', (
+        tester,
+      ) async {
+        await pumpCard(tester);
+        await tester.runAsync(() async {
+          // Written straight to the terminal so the image decodes in real
+          // async rather than in the test's fake zone.
+          session.terminal.write(
+            '\x1b_Ga=T,f=100,c=4,r=2;$_onePixelPngBase64\x1b\\',
+          );
+          for (var waited = 0; waited < 2000; waited += 20) {
+            if (session.terminal.graphics.hasPlacements) break;
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        });
+        expect(session.terminal.graphics.hasPlacements, isTrue);
+        await finish(tester, processes.single);
+
+        expect(session.settledOutputRows, isNull);
+        expect(
+          tester.getSize(viewport()).height,
+          kAcpInlineTerminalCompactHeight,
+        );
       });
     });
   });
