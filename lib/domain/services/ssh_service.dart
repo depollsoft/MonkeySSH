@@ -4670,6 +4670,9 @@ class SshSession {
   final _portForwardChanges = StreamController<void>.broadcast(sync: true);
   final _closeStarted = Completer<void>();
   bool _isClosing = false;
+
+  /// Whether this session has started closing and should not be reused.
+  bool get isClosing => _isClosing;
   Timer? _automaticPortForwardTimer;
   SSHSession? _automaticPortForwardWatcherSession;
   // Cancelled in _stopAutomaticPortForwardWatcher().
@@ -7920,6 +7923,8 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Set<int> _automaticForwardHeldHostIds = {};
   Timer? _previewStateRefreshTimer;
   Future<void>? _resumeLivenessProbeFuture;
+  final Map<int, ({int hostId, Future<void> future})>
+  _resumeLivenessProbesByConnection = {};
   final _backgroundStatusSyncQueue = SerialTaskQueue();
 
   @override
@@ -9403,6 +9408,27 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     return probe;
   }
 
+  /// Waits for any in-flight resume liveness probe targeting [hostId] (or
+  /// [connectionId] when provided) so callers do not attach to a session that
+  /// is about to be disconnected as unresponsive.
+  Future<void> waitForResumeLivenessProbe({
+    required int hostId,
+    int? connectionId,
+  }) async {
+    final matching = <Future<void>>[
+      for (final entry in _resumeLivenessProbesByConnection.entries)
+        if ((connectionId != null && entry.key == connectionId) ||
+            entry.value.hostId == hostId)
+          entry.value.future,
+    ];
+    if (matching.isEmpty) {
+      return;
+    }
+    await Future.wait(
+      matching.map((future) => future.catchError((Object _) {})),
+    );
+  }
+
   Future<void> _probeActiveSessionsOnResume({required Duration timeout}) async {
     if (!ref.mounted) return;
     final targets = <SshSession>[];
@@ -9428,25 +9454,44 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     );
 
     await Future.wait(
-      targets.map((session) async {
-        final alive = await session.checkLiveness(timeout: timeout);
-        if (!alive &&
-            ref.mounted &&
-            state[session.connectionId] == SshConnectionState.connected &&
-            identical(_sshService.getSession(session.connectionId), session)) {
-          DiagnosticsLogService.instance.warning(
-            'ssh.active',
-            'resume_liveness_probe_failed',
-            fields: {
-              'connectionId': session.connectionId,
-              'hostId': session.hostId,
-            },
-          );
-          await handleUnexpectedDisconnect(
-            session.connectionId,
-            message: 'Connection became unresponsive. Reconnect to continue.',
-          );
-        }
+      targets.map((session) {
+        late final Future<void> sessionProbe;
+        sessionProbe =
+            () async {
+              final alive = await session.checkLiveness(timeout: timeout);
+              if (!alive &&
+                  ref.mounted &&
+                  state[session.connectionId] == SshConnectionState.connected &&
+                  identical(
+                    _sshService.getSession(session.connectionId),
+                    session,
+                  )) {
+                DiagnosticsLogService.instance.warning(
+                  'ssh.active',
+                  'resume_liveness_probe_failed',
+                  fields: {
+                    'connectionId': session.connectionId,
+                    'hostId': session.hostId,
+                  },
+                );
+                await handleUnexpectedDisconnect(
+                  session.connectionId,
+                  message:
+                      'Connection became unresponsive. Reconnect to continue.',
+                );
+              }
+            }().whenComplete(() {
+              final current =
+                  _resumeLivenessProbesByConnection[session.connectionId];
+              if (current != null && identical(current.future, sessionProbe)) {
+                _resumeLivenessProbesByConnection.remove(session.connectionId);
+              }
+            });
+        _resumeLivenessProbesByConnection[session.connectionId] = (
+          hostId: session.hostId,
+          future: sessionProbe,
+        );
+        return sessionProbe;
       }),
     );
   }
