@@ -728,5 +728,122 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       expect(providerRefreshes, providerRefreshesBefore);
       expect(failures, hasLength(1));
     });
+
+    test('cached open refreshes in the background without locking and lets user actions supersede it', () async {
+      final cachedUsage = {
+        runtimes.first.definition.id: const AgentUsage(
+          status: AgentUsageStatus.available,
+        ),
+      };
+      final backgroundRefresh = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: runtimes, usage: cachedUsage));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => backgroundRefresh.future);
+
+      model.initialize();
+      await pumpEventQueue();
+
+      expect(model.refreshing, isFalse);
+      expect(model.backgroundRefreshing, isTrue);
+      expect(model.isRefreshing, isTrue);
+
+      final target = runtimes.first;
+      final verified = AgentRuntimeInfo(
+        definition: target.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.0',
+        executablePath: target.executablePath,
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          target.definition,
+          update: true,
+          current: target,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'updated',
+          verifiedRuntime: verified,
+        ),
+      );
+
+      await model.runAction(target);
+      expect(model.runtimes.first.installedVersion, '1.1.0');
+      expect(model.backgroundRefreshing, isFalse);
+
+      // Stale background refresh completing later must not clobber the action.
+      backgroundRefresh.complete(runtimes);
+      await pumpEventQueue();
+      expect(model.runtimes.first.installedVersion, '1.1.0');
+    });
+
+    test(
+      'hydrates from disk cache and applies progressive discovery updates',
+      () async {
+        final diskLoaded = Completer<void>();
+        final progressController = StreamController<List<AgentRuntimeInfo>>();
+        addTearDown(progressController.close);
+        final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
+        var hydrated = false;
+        when(() => service.cachedState(session)).thenAnswer(
+          (_) => hydrated ? (runtimes: runtimes, usage: const {}) : null,
+        );
+        when(() => service.ensureDiskCacheLoaded()).thenAnswer((_) async {
+          await diskLoaded.future;
+          hydrated = true;
+        });
+        when(() => service.watchDiscoveryProgress(session))
+            .thenAnswer((_) => progressController.stream);
+        when(
+          () => service.refreshAll(
+            session,
+            onDiscovered: any(named: 'onDiscovered'),
+          ),
+        ).thenAnswer((_) => pendingRefresh.future);
+
+        model.initialize();
+        expect(
+          model.runtimes.every((r) => r.status == AgentRuntimeStatus.checking),
+          isTrue,
+        );
+
+        diskLoaded.complete();
+        await pumpEventQueue();
+        expect(model.runtimes, runtimes);
+        expect(model.refreshing, isFalse);
+        expect(model.backgroundRefreshing, isTrue);
+
+        final partial = [
+          AgentRuntimeInfo(
+            definition: runtimes.first.definition,
+            status: AgentRuntimeStatus.installed,
+            installedVersion: '2.0.0',
+            executablePath: '/usr/local/bin/claude',
+          ),
+          for (final rest in runtimes.skip(1))
+            AgentRuntimeInfo(
+              definition: rest.definition,
+              status: AgentRuntimeStatus.checking,
+            ),
+        ];
+        progressController.add(partial);
+        await pumpEventQueue();
+        expect(model.runtimes.first.installedVersion, '2.0.0');
+        // Unresolved checking slots preserve already-hydrated cached rows.
+        expect(model.runtimes[1], runtimes[1]);
+
+        pendingRefresh.complete(runtimes);
+        await pumpEventQueue();
+      },
+    );
   });
 }
