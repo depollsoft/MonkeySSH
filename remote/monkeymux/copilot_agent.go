@@ -42,7 +42,24 @@ func copilotPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if _, err := ctx.writeJSON(filepath.Join(plugin, "hooks", "hooks.json"), hooks); err != nil {
 		return nil, nil, err
 	}
-	return []string{"--plugin-dir", filepath.Join(directory, plugin)}, ctx.env, nil
+	prefix := []string{"--plugin-dir", filepath.Join(directory, plugin)}
+	if mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand(); ok {
+		mcpPath, err := ctx.writeHashedJSON("monkeymux-copilot-mcp", map[string]any{
+			"mcpServers": map[string]any{
+				orchestratorMcpServerName: map[string]any{
+					"type":    "local",
+					"command": mcpCmd,
+					"args":    mcpArgs,
+					"tools":   []string{"*"},
+				},
+			},
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		prefix = append(prefix, "--additional-mcp-config", "@"+mcpPath)
+	}
+	return prefix, ctx.env, nil
 }
 
 func copilotSessionExistsInStore(home, id string) bool {

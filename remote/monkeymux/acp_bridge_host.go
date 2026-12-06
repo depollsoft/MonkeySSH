@@ -487,6 +487,16 @@ func (b *acpBridge) hostPromptWhen(
 	text string,
 	beforeSend func() bool,
 ) (acpHostTurnResult, error) {
+	return b.hostPromptInternal(ctx, sessionID, text, beforeSend, nil)
+}
+
+func (b *acpBridge) hostPromptInternal(
+	ctx context.Context,
+	sessionID string,
+	text string,
+	beforeSend func() bool,
+	afterSend func(),
+) (acpHostTurnResult, error) {
 	if err := b.waitHostIdle(ctx, sessionID); err != nil {
 		return acpHostTurnResult{}, err
 	}
@@ -556,6 +566,9 @@ func (b *acpBridge) hostPromptWhen(
 	if err := b.forwardInput(data, parseAcpEnvelope(data)); err != nil {
 		b.hostForget(key)
 		return acpHostTurnResult{}, err
+	}
+	if afterSend != nil {
+		afterSend()
 	}
 	result, err := b.hostAwait(ctx, key, waiter)
 	if err != nil {

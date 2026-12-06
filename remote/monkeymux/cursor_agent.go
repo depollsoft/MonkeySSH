@@ -2,8 +2,10 @@ package main
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,7 +88,25 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	const plugin = "monkeymux-cursor-plugin"
+	plugin := "monkeymux-cursor-plugin"
+	mcpCmd, mcpArgs, hasMcp := ctx.orchestratorMcpCommand()
+	var mcpPayload []byte
+	if hasMcp {
+		mcpDoc := map[string]any{
+			"mcpServers": map[string]any{
+				orchestratorMcpServerName: map[string]any{
+					"command": mcpCmd,
+					"args":    mcpArgs,
+				},
+			},
+		}
+		mcpPayload, err = json.Marshal(mcpDoc)
+		if err != nil {
+			return nil, nil, err
+		}
+		digest := sha256.Sum256(mcpPayload)
+		plugin = fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8])
+	}
 	hooks := map[string]any{"version": 1, "hooks": map[string]any{"sessionStart": []any{map[string]any{
 		"command": ctx.hookCommand, "timeout": 5,
 	}}}}
@@ -95,6 +115,11 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	}
 	if _, err := ctx.writeJSON(filepath.Join(plugin, "hooks", "hooks.json"), hooks); err != nil {
 		return nil, nil, err
+	}
+	if hasMcp {
+		if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, ".mcp.json"), string(mcpPayload)+"\n"); err != nil {
+			return nil, nil, err
+		}
 	}
 	return []string{"--plugin-dir", filepath.Join(directory, plugin)}, ctx.env, nil
 }

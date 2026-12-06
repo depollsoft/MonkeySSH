@@ -188,10 +188,13 @@ type acpBridgeInfo struct {
 // pipe. Keeping it out of command-line arguments avoids exposing the approved
 // provider command or working directory in process listings.
 type acpLaunchConfig struct {
-	ProviderID string `json:"providerId,omitempty"`
-	Provider   string `json:"provider"`
-	Command    string `json:"command"`
-	Cwd        string `json:"cwd"`
+	ProviderID  string `json:"providerId,omitempty"`
+	Provider    string `json:"provider"`
+	Command     string `json:"command"`
+	Cwd         string `json:"cwd"`
+	MuxSession  string `json:"muxSession,omitempty"`
+	MuxSocket   string `json:"muxSocket,omitempty"`
+	MuxWindowID string `json:"muxWindowId,omitempty"`
 }
 
 type acpReplayEvent struct {
@@ -350,6 +353,12 @@ type acpBridge struct {
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
+	// muxSession, muxSocket, and muxWindowID link this bridge to the
+	// MonkeyMux workspace that owns it so session setups can inject the
+	// MonkeyMux orchestrator MCP server. Guarded by mu.
+	muxSession  string
+	muxSocket   string
+	muxWindowID string
 	stopOnce    sync.Once
 	done        chan struct{}
 }
@@ -417,10 +426,13 @@ func acpStartCommand(args []string) {
 		fatal(errors.New("unable to start ACP bridge"))
 	}
 	launch := acpLaunchConfig{
-		ProviderID: *providerID,
-		Provider:   *provider,
-		Command:    *command,
-		Cwd:        *cwd,
+		ProviderID:  *providerID,
+		Provider:    *provider,
+		Command:     *command,
+		Cwd:         *cwd,
+		MuxSession:  strings.TrimSpace(os.Getenv(orchestratorSessionEnvVar)),
+		MuxSocket:   strings.TrimSpace(os.Getenv(orchestratorSocketEnvVar)),
+		MuxWindowID: strings.TrimSpace(os.Getenv(orchestratorWindowIDEnvVar)),
 	}
 	buildCommand := func() (*exec.Cmd, io.WriteCloser, error) {
 		// #nosec G204 -- exe is os.Executable(), never provider or user input.
@@ -791,6 +803,9 @@ func acpServeCommand(args []string) {
 	}
 	if err != nil {
 		fatal(errors.New("unable to start ACP provider"))
+	}
+	if launch.MuxSession != "" || launch.MuxSocket != "" {
+		bridge.setOrchestratorContext(launch.MuxSession, launch.MuxSocket, launch.MuxWindowID)
 	}
 	if err := serveAcpBridge(bridge); err != nil {
 		fatal(errors.New("ACP bridge stopped unexpectedly"))
@@ -2578,6 +2593,12 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		}
 	case acpPushDeliveredCommand:
 		b.handlePushDeliveredCommand(conn, message)
+	case acpOrchestratorTranscriptCommand:
+		b.handleOrchestratorTranscriptCommand(conn, message)
+	case acpOrchestratorPromptCommand:
+		b.handleOrchestratorPromptCommand(conn, message)
+	case acpOrchestratorCancelCommand:
+		b.handleOrchestratorCancelCommand(conn, message)
 	case "stop":
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
@@ -2894,7 +2915,9 @@ func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) err
 	requestID, trackedRequest := b.trackClientRequest(envelope)
 	if isAcpSessionSetupMethod(envelope.method) {
 		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-			b.rewriteHandoffMcpServers(data, requestID),
+			b.injectOrchestratorMcpServer(
+				b.rewriteHandoffMcpServers(data, requestID),
+			),
 			envelope.method,
 			requestID,
 		)

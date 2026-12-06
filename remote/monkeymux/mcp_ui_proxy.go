@@ -1371,7 +1371,7 @@ func (b *acpBridge) wrapSingleMcpServer(raw json.RawMessage) (json.RawMessage, *
 		// Pass MCP-over-ACP servers through untouched (client-hosted over ACP).
 		return raw, nil, false
 	}
-	if isHandoffMcpServer(fields) {
+	if isHandoffMcpServer(fields) || isOrchestratorMcpServer(fields) {
 		// MonkeyMux's own server: it has no UI resources to proxy.
 		return raw, nil, false
 	}

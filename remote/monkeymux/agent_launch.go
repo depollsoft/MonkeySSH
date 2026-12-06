@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 type agentLaunchContext struct {
 	tool        string
+	executable  string
 	hookCommand string
 	env         []string
 	warnings    *[]string
@@ -55,6 +57,32 @@ func (ctx *agentLaunchContext) writeJSON(relative string, value any) (string, er
 		return "", err
 	}
 	return writeAgentLaunchFile(directory, relative, string(data)+"\n")
+}
+
+func (ctx *agentLaunchContext) writeHashedJSON(prefix string, value any) (string, error) {
+	directory, err := ctx.runtimeDir()
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	content := string(data) + "\n"
+	digest := sha256.Sum256([]byte(content))
+	name := fmt.Sprintf("%s-%x.json", prefix, digest[:8])
+	return writeAgentLaunchFile(directory, name, content)
+}
+
+func (ctx *agentLaunchContext) orchestratorMcpCommand() (string, []string, bool) {
+	if ctx.executable == "" {
+		return "", nil, false
+	}
+	args, ok := orchestratorMcpArgsFromEnv(ctx.env)
+	if !ok {
+		return "", nil, false
+	}
+	return ctx.executable, args, true
 }
 
 func resolveAgentExecutableFromOrder(searchOrder []string, fallbackName string) (string, string, error) {
@@ -96,9 +124,16 @@ func runAgentLaunchWrapper(args []string) {
 		}
 	}
 	if runtime.GOOS == "windows" {
-		command := exec.Command(executable, original...)
+		launchArgs := original
+		launchEnv := os.Environ()
+		if self, err := os.Executable(); err == nil {
+			if winArgs, winEnv, ok := prepareWindowsOrchestratorMcpLaunch(tool, original, launchEnv, self); ok {
+				launchArgs, launchEnv = winArgs, winEnv
+			}
+		}
+		command := exec.Command(executable, launchArgs...)
 		command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
-		command.Env = os.Environ()
+		command.Env = launchEnv
 		if err := command.Run(); err != nil {
 			if exitError, ok := err.(*exec.ExitError); ok {
 				os.Exit(exitError.ExitCode())
@@ -149,6 +184,7 @@ func prepareAgentLaunch(tool string, args, env []string, executable string) (pre
 	if spec.prepareLaunch != nil {
 		ctx := &agentLaunchContext{
 			tool:        tool,
+			executable:  executable,
 			hookCommand: hookCommand,
 			env:         launch.env,
 			warnings:    &launch.warnings,

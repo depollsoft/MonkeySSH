@@ -67,6 +67,9 @@ func codexPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 		"-c", codexIdentityHookTrustConfig(ctx.hookCommand),
 		"-c", codexNoDaemonAutoStartConfig,
 	}
+	if mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand(); ok {
+		prefix = append(prefix, "-c", codexOrchestratorMcpConfig(mcpCmd, mcpArgs))
+	}
 	return prefix, ctx.env, nil
 }
 
