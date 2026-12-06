@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -532,6 +533,12 @@ func init() {
 					`\.grok\downloads\agent-host-`,
 					"/.grok/bin/agent-host",
 					`\.grok\bin\agent-host`,
+					"/.grok/bin/cursor-agent",
+					`\.grok\bin\cursor-agent`,
+					"/.grok/bin/agent",
+					`\.grok\bin\agent`,
+					"/.grok/bin/grok",
+					`\.grok\bin\grok`,
 				},
 				titles:         []string{"grok", "grok build"},
 				titlePrefixes:  []string{"grok ", "grok build "},
@@ -575,9 +582,85 @@ func init() {
 	}
 }
 
+func firstProcessCommandToken(value string) string {
+	for _, line := range strings.Split(value, "\n") {
+		command := strings.TrimSpace(line)
+		if command == "" {
+			continue
+		}
+		if quote := command[0]; quote == '"' || quote == '\'' {
+			if end := strings.IndexByte(command[1:], quote); end >= 0 {
+				return command[1 : end+1]
+			}
+			return strings.Trim(command, `"'`)
+		}
+		return strings.Trim(strings.Fields(command)[0], `"'`)
+	}
+	return ""
+}
+
+func trimGrokExecutableSuffix(name string) string {
+	for _, suffix := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(name, suffix) {
+			return strings.TrimSuffix(name, suffix)
+		}
+	}
+	return name
+}
+
+// isGrokUnifiedBinaryPath reports whether a single executable path token points
+// to a Grok Build 2.0 binary or compatibility alias under ~/.grok/bin or
+// ~/.grok/downloads.
+func isGrokUnifiedBinaryPath(value string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(value), `"'`)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	normalized := strings.ToLower(strings.ReplaceAll(trimmed, `\`, "/"))
+	var base string
+	switch {
+	case strings.Contains(normalized, "/.grok/downloads/"):
+		base = normalized[strings.LastIndex(normalized, "/.grok/downloads/")+len("/.grok/downloads/"):]
+		if strings.Contains(base, "/") {
+			return false
+		}
+		return grokUnifiedBinaryNamePattern.MatchString(trimGrokExecutableSuffix(base))
+	case strings.HasPrefix(normalized, ".grok/downloads/"):
+		base = strings.TrimPrefix(normalized, ".grok/downloads/")
+		if strings.Contains(base, "/") {
+			return false
+		}
+		return grokUnifiedBinaryNamePattern.MatchString(trimGrokExecutableSuffix(base))
+	case strings.Contains(normalized, "/.grok/bin/"):
+		base = normalized[strings.LastIndex(normalized, "/.grok/bin/")+len("/.grok/bin/"):]
+	case strings.HasPrefix(normalized, ".grok/bin/"):
+		base = strings.TrimPrefix(normalized, ".grok/bin/")
+	default:
+		return false
+	}
+	if strings.Contains(base, "/") {
+		return false
+	}
+	base = trimGrokExecutableSuffix(base)
+	return base == "grok" ||
+		base == "agent" ||
+		base == "cursor-agent" ||
+		grokUnifiedBinaryNamePattern.MatchString(base)
+}
+
+func agentToolFromExecutablePath(path string) string {
+	if isGrokUnifiedBinaryPath(path) {
+		return "grok"
+	}
+	return agentToolFromCommandName(filepath.Base(path))
+}
+
 func agentToolFromCommandName(command string) string {
 	if tool := agentLaunchToolFromCommand(command); tool != "" {
 		return tool
+	}
+	if isGrokUnifiedBinaryPath(firstProcessCommandToken(command)) {
+		return "grok"
 	}
 	normalized := strings.ToLower(cleanProcessCommandName(command))
 	if tool, ok := agentToolByCommandName[normalized]; ok {

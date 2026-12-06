@@ -489,6 +489,36 @@ void registerDomainModelsAgentCatalogTests() {
           grokBinaryPattern.hasMatch('agent-host-2.0.13-linux-x86_64'),
           isTrue,
         );
+        expect(
+          agentLaunchToolForCommandName('/home/dev/.grok/bin/cursor-agent'),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandText(
+            '/home/dev/.grok/bin/cursor-agent --force',
+          ),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandName('/home/dev/.grok/bin/agent'),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandName(
+            r'C:\Users\My Name\.grok\bin\cursor-agent.exe',
+          ),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandName('/usr/local/bin/cursor-agent'),
+          AgentLaunchTool.cursorAgent,
+        );
+        expect(
+          agentLaunchToolForCommandName(
+            '/bin/echo /home/dev/.grok/bin/cursor-agent',
+          ),
+          isNull,
+        );
       },
     );
 

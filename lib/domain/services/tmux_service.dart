@@ -5450,13 +5450,19 @@ const _agentSessionMetadataAwkToolMatcher =
 const _agentSessionMetadataAwkExactBinaryMatcher =
     '    else if (is_agent_command(raw_command[pid], "NAMES")) tool = "LABEL"';
 
+const _agentSessionMetadataAwkGrokUnifiedMatcher =
+    '    else if (command[pid] ~ '
+    r'/(^|[\/@[:space:]])agent-host([\/._[:space:]-]|$)|\/\.grok\/(bin\/(grok|agent|cursor-agent)([[:space:].]|$)|bin\/agent-host([\/._[:space:]-]|$)|downloads\/agent-host-)/) '
+    'tool = "grok"';
+
 final String _agentSessionMetadataAwkToolMatchers = agentCatalog
     .where((descriptor) => descriptor.tool != AgentLaunchTool.codex)
     .map((descriptor) {
       final identity = descriptor.identity;
       final names = <String>[
         ...identity.candidateCommandNames,
-        if (identity.binaryNamePattern != null)
+        if (descriptor.tool == AgentLaunchTool.museCode &&
+            identity.binaryNamePattern != null)
           '${identity.commandName}-bin-[0-9]+',
       ];
       // Short command names (such as `pi`) must match the process executable
@@ -5464,9 +5470,13 @@ final String _agentSessionMetadataAwkToolMatchers = agentCatalog
       final template = names.any((name) => name.length <= 2)
           ? _agentSessionMetadataAwkExactBinaryMatcher
           : _agentSessionMetadataAwkToolMatcher;
-      return template
+      final matcher = template
           .replaceFirst('NAMES', names.join('|'))
           .replaceFirst('LABEL', identity.wireId);
+      if (descriptor.tool == AgentLaunchTool.cursorAgent) {
+        return '$_agentSessionMetadataAwkGrokUnifiedMatcher\n$matcher';
+      }
+      return matcher;
     })
     .join('\n');
 

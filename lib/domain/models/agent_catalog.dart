@@ -1249,11 +1249,68 @@ AgentDescriptor? agentDescriptorForLabel(String? label) {
   return _descriptorsByLabel[normalized];
 }
 
+final _grokExecutableSuffixPattern = RegExp(r'\.(?:exe|cmd|bat)$');
+final _leadingPathPrefixPattern = RegExp(r'^(?:[A-Za-z]:[\\/]|/|~/)');
+final _additionalCommandArgumentPattern = RegExp(
+  r'\s+(?:[A-Za-z]:[\\/]|/|~/|[.-])',
+);
+
+bool _matchesGrokUnifiedBinaryPath(String rawPath) {
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty || trimmed.contains('\n') || trimmed.contains('\r')) {
+    return false;
+  }
+  final normalized = trimmed.replaceAll(r'\', '/').toLowerCase();
+  String base;
+  if (normalized.contains('/.grok/downloads/')) {
+    base = normalized.split('/.grok/downloads/').last;
+    if (base.contains('/')) return false;
+    return _grokUnifiedBinaryPattern.hasMatch(
+      base.replaceFirst(_grokExecutableSuffixPattern, ''),
+    );
+  }
+  if (normalized.startsWith('.grok/downloads/')) {
+    base = normalized.substring('.grok/downloads/'.length);
+    if (base.contains('/')) return false;
+    return _grokUnifiedBinaryPattern.hasMatch(
+      base.replaceFirst(_grokExecutableSuffixPattern, ''),
+    );
+  }
+  if (normalized.contains('/.grok/bin/')) {
+    base = normalized.split('/.grok/bin/').last;
+  } else if (normalized.startsWith('.grok/bin/')) {
+    base = normalized.substring('.grok/bin/'.length);
+  } else {
+    return false;
+  }
+  if (base.contains('/')) return false;
+  final clean = base.replaceFirst(_grokExecutableSuffixPattern, '');
+  return clean == 'grok' ||
+      clean == 'agent' ||
+      clean == 'cursor-agent' ||
+      _grokUnifiedBinaryPattern.hasMatch(clean);
+}
+
+bool _isGrokUnifiedCommandPath(String? commandName) {
+  final trimmed = commandName?.trim();
+  if (trimmed == null || trimmed.isEmpty) return false;
+  final token = _readLeadingShellToken(trimmed);
+  if (token != null && _matchesGrokUnifiedBinaryPath(token)) {
+    return true;
+  }
+  return _leadingPathPrefixPattern.hasMatch(trimmed) &&
+      !_additionalCommandArgumentPattern.hasMatch(trimmed) &&
+      _matchesGrokUnifiedBinaryPath(trimmed);
+}
+
 /// Resolves an [AgentDescriptor] from a command or binary name.
 ///
 /// Accepts a bare executable (`claude`), a full path
 /// (`/opt/homebrew/bin/codex`), or a command token with trailing arguments.
 AgentDescriptor? agentDescriptorForCommandName(String? commandName) {
+  if (_isGrokUnifiedCommandPath(commandName)) {
+    return _grokBuildDescriptor;
+  }
   final normalized = normalizeCommandBasename(commandName);
   if (normalized == null) return null;
   final direct = _descriptorsByCommandName[normalized];

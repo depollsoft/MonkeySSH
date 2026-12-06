@@ -265,6 +265,42 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           final detected = parseInstalledAgentTools(result.stdout as String);
           expect(detected, contains(AgentLaunchTool.grokBuild));
           expect(detected, isNot(contains(AgentLaunchTool.cursorAgent)));
+
+          // Verify the tmux active-session awk matcher classifies Grok
+          // agent-host and .grok/bin/cursor-agent processes as grok rather than
+          // cursor-agent while keeping genuine cursor-agent intact.
+          final metadataCommand = buildAgentActiveSessionMetadataCommand(const {
+            100,
+          });
+          final awkStart = metadataCommand.indexOf('awk -v panes=');
+          final awkEnd = metadataCommand.indexOf("}')", awkStart) + 2;
+          final awkSnippet = metadataCommand.substring(awkStart, awkEnd);
+          final awkResult = await Process.run('sh', [
+            '-c',
+            '''
+sep=\$(printf "\\037")
+pane_pids="100"
+ps_output='100 1 zsh -zsh
+201 100 agent-host /home/dev/.grok/bin/cursor-agent --resume grok-1
+202 100 agent-host-2.0. cursor-agent --resume grok-2
+203 100 cursor-agent /home/dev/.grok/bin/cursor-agent --resume grok-3
+204 100 cursor-agent /usr/local/bin/cursor-agent --resume cursor-1'
+printf '%s\\n' "\$ps_output" | $awkSnippet
+''',
+          ]);
+          expect(awkResult.exitCode, 0, reason: '${awkResult.stderr}');
+          final rows = (awkResult.stdout as String)
+              .trim()
+              .split('\n')
+              .map((line) => line.split('\x1f'))
+              .toList();
+          final toolByPid = {for (final row in rows) row[1]: row[2]};
+          expect(toolByPid, {
+            '201': 'grok',
+            '202': 'grok',
+            '203': 'grok',
+            '204': 'cursor-agent',
+          });
         }
       });
     });

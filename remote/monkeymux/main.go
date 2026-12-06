@@ -3499,7 +3499,7 @@ func commandLineRunsAgent(argv []string, tool string) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	if agentToolFromCommandName(filepath.Base(argv[0])) == tool {
+	if agentToolFromExecutablePath(argv[0]) == tool {
 		return true
 	}
 	// A versioned interpreter, such as python3.12, is still that runtime.
@@ -3509,7 +3509,7 @@ func commandLineRunsAgent(argv []string, tool string) bool {
 	}
 	for _, arg := range argv[1:] {
 		if !strings.HasPrefix(arg, "-") {
-			return agentToolFromCommandName(filepath.Base(arg)) == tool
+			return agentToolFromExecutablePath(arg) == tool
 		}
 	}
 	return false
@@ -17575,8 +17575,24 @@ func commandNameForProcessGroup(pgrp int) string {
 }
 
 func commandNameFromProcessFields(command string, args string) string {
-	if agentCommand := agentCommandNameFromProcessArgs(args); agentCommand != "" {
-		return agentCommand
+	commTool := agentToolFromCommandName(command)
+	argsCommand := agentCommandNameFromProcessArgs(args)
+	if commTool != "" {
+		// Prefer a recognized agent executable in comm (for example Grok
+		// Build's agent-host invoked via a cursor-agent symlink) over a
+		// conflicting tool token in args. Keep argsCommand when both name the
+		// same tool so executable aliases (e.g. opencode2) survive, or when
+		// args resolves a cursor-agent symlink under ~/.grok/bin to grok.
+		if argsCommand != "" {
+			argsTool := agentToolFromCommandName(argsCommand)
+			if argsTool == commTool || (commTool == "cursor-agent" && argsTool == "grok") {
+				return argsCommand
+			}
+		}
+		return canonicalAgentCommandName(command)
+	}
+	if argsCommand != "" {
+		return argsCommand
 	}
 	if command := cleanProcessCommandName(command); command != "" {
 		return command
@@ -17612,9 +17628,8 @@ func agentCommandNameFromProcessArgs(args string) string {
 		if strings.HasPrefix(token, "@") {
 			continue
 		}
-		command := cleanProcessCommandName(token)
-		if agentToolFromCommandName(command) != "" {
-			return canonicalAgentCommandName(command)
+		if agentToolFromCommandName(token) != "" {
+			return canonicalAgentCommandName(token)
 		}
 	}
 
@@ -17795,6 +17810,9 @@ func commandNameFromShellCommand(command string) string {
 	token := leadingShellToken(normalized)
 	if token == "" {
 		return ""
+	}
+	if isGrokUnifiedBinaryPath(token) {
+		return "grok"
 	}
 	return cleanProcessCommandName(token)
 }
