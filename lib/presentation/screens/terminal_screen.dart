@@ -3977,7 +3977,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
         await _sessionsNotifier!.syncBackgroundStatus();
         final opened = await _openShell(existingSession);
-        if (opened || !mounted || _connectionCancelled) {
+        if (opened ||
+            !mounted ||
+            _connectionCancelled ||
+            _sessionEndedCleanly) {
           return;
         }
         // The reused session closed before opening completed (for example from
@@ -3985,8 +3988,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         // connection instead of leaving the screen disconnected.
         _unconfirmedNotificationReuseConnectionId = null;
         _rememberMonkeyMuxReconnectTarget(existingSession);
-        _pendingInitialNativeAcpSessionKey ??= _activeNativeAcpSessionKey;
-        _preserveInFlightNativeTargetForReconnect();
+        _preserveNativeTargetForReconnect(fallbackToActive: true);
+        _nativeAcpWindowRequestGeneration++;
+        _nativeAcpLaunchGeneration++;
+        _cancelNativeAcpWindowOpen(abandon: true);
         _connectionId = null;
         if (_sessionsNotifier!.getSession(existingSession.connectionId) !=
             null) {
@@ -3996,6 +4001,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
         }
         setState(() {
+          _clearTmuxState();
+          _nativeAcpLaunchState = null;
           _isConnecting = true;
           _error = null;
         });
@@ -4309,7 +4316,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required bool sharedClipboardLocalReadEnabled,
     required bool reusedTerminal,
   }) async {
-    bool stillOwnsSession() => mounted && identical(session, _activeSession());
+    bool stillOwnsSession() =>
+        mounted &&
+        identical(session, _activeSession()) &&
+        !session.isClosing &&
+        _shell != null;
+    if (!stillOwnsSession()) return false;
     await _applySharedClipboardSetting(
       enabled: sharedClipboardEnabled,
       allowLocalClipboardRead: sharedClipboardLocalReadEnabled,
@@ -7736,6 +7748,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
 
       final wasMonkeyMux = _activeMuxBackend == RemoteMuxBackend.monkeyMux;
+      final hadNativeLaunch = _nativeAcpLaunchState != null;
       DiagnosticsLogService.instance.info(
         'tmux.ui',
         'foreground_detached',
@@ -7749,12 +7762,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (wasMonkeyMux) {
           _nativeAcpWindowRequestGeneration++;
           _nativeAcpLaunchGeneration++;
-          _cancelNativeAcpWindowOpen();
+          _cancelNativeAcpWindowOpen(abandon: true);
           _nativeAcpLaunchState = null;
         }
       });
-      if (wasMonkeyMux && _activeNativeAcpSessionKey != null) {
-        _showTerminalViewport();
+      if (wasMonkeyMux) {
+        if (_activeNativeAcpSessionKey != null) {
+          _showTerminalViewport();
+        } else if (hadNativeLaunch) {
+          _resumeTerminalParsing(session);
+        }
       }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
@@ -8221,27 +8238,31 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mayPreserveExistingTmuxState) {
         final wasMonkeyMuxSession =
             session.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
+        final hadNativeLaunch = _nativeAcpLaunchState != null;
         // A run that only ever errored proves nothing either way, so hide the
         // unproven bar without tearing down a possibly-live attach.
         setState(() {
           if (hadDetectionFailure) {
-            _hideUnconfirmedTmuxBar();
+            _hideUnconfirmedTmuxBar(session: session);
           } else {
             _clearTmuxState();
             if (muxBackend == RemoteMuxBackend.monkeyMux &&
                 wasMonkeyMuxSession) {
               _nativeAcpWindowRequestGeneration++;
               _nativeAcpLaunchGeneration++;
-              _cancelNativeAcpWindowOpen();
+              _cancelNativeAcpWindowOpen(abandon: true);
               _nativeAcpLaunchState = null;
             }
           }
         });
         if (!hadDetectionFailure &&
             muxBackend == RemoteMuxBackend.monkeyMux &&
-            wasMonkeyMuxSession &&
-            _activeNativeAcpSessionKey != null) {
-          _showTerminalViewport();
+            wasMonkeyMuxSession) {
+          if (_activeNativeAcpSessionKey != null) {
+            _showTerminalViewport();
+          } else if (hadNativeLaunch) {
+            _resumeTerminalParsing(session);
+          }
         }
       }
       DiagnosticsLogService.instance.info(
@@ -8284,7 +8305,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mayPreserveExistingTmuxState) {
         // This path is always inconclusive: the probe threw rather than
         // reporting that nothing is attached.
-        setState(_hideUnconfirmedTmuxBar);
+        setState(() => _hideUnconfirmedTmuxBar(session: session));
       }
       return false;
     }
@@ -8297,7 +8318,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// must go because ownership is unproven, but a MonkeyMux attach may well be
   /// live, and [_clearTmuxState] would reset its viewport/host-resize state and
   /// forget the session name needed to re-detect it.
-  void _hideUnconfirmedTmuxBar() {
+  void _hideUnconfirmedTmuxBar({SshSession? session}) {
     _clearPublishedMuxWindowSnapshot();
     _stopTmuxForegroundVerification();
     _isTmuxActive = false;
@@ -8308,8 +8329,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_activeNativeAcpSessionKey == null && _nativeAcpLaunchState != null) {
       _nativeAcpWindowRequestGeneration++;
       _nativeAcpLaunchGeneration++;
-      _cancelNativeAcpWindowOpen();
+      _cancelNativeAcpWindowOpen(abandon: true);
       _nativeAcpLaunchState = null;
+      final activeSession = session ?? _observedSession ?? _activeSession();
+      if (activeSession != null) {
+        _resumeTerminalParsing(activeSession);
+      }
     }
   }
 
@@ -8329,6 +8354,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     if (!_tmuxOwnershipConfirmed) {
       setState(() => _tmuxOwnershipConfirmed = true);
+    }
+    if (_unconfirmedNotificationReuseConnectionId == session.connectionId) {
+      _unconfirmedNotificationReuseConnectionId = null;
     }
     _startTmuxForegroundVerification(session, sessionName);
   }
@@ -8450,6 +8478,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _syncActiveNativeAcpMuxWindow(session, windows);
       if (_pendingInitialNativeAcpSessionKey != null) {
         _pendingInitialNativeAcpSessionKey = null;
+        _clearPendingInitialMuxWindowTargets();
         final activeBridgeId = activeTmuxWindow(windows)?.nativeAcpBridgeId;
         if (activeBridgeId != null) {
           _autoOpenedNativeAcpBridgeId = activeBridgeId;
@@ -9015,8 +9044,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
           if (windows.isNotEmpty) {
             _monkeyMuxAttachEstablished = true;
-            if (_unconfirmedNotificationReuseConnectionId ==
-                session.connectionId) {
+            if (_tmuxOwnershipConfirmed &&
+                _unconfirmedNotificationReuseConnectionId ==
+                    session.connectionId) {
               _unconfirmedNotificationReuseConnectionId = null;
             }
           }
@@ -9096,6 +9126,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       _pendingInitialNativeAcpSessionKey = null;
+      _clearPendingInitialMuxWindowTargets();
       if (target.acpSessionId.isNotEmpty) {
         requestedSessionId = target.acpSessionId;
       }
@@ -9162,7 +9193,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (error is! Exception && !isExpectedSshOperationError(error)) {
           Error.throwWithStackTrace(error, stackTrace);
         }
-        if (mounted) {
+        if (mounted && identical(session, _activeSession())) {
           _showTmuxActionFailure(error, TmuxSwitchWindowAction(active.index));
         }
       }),
@@ -10333,7 +10364,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         );
         completer.complete();
       } on Object catch (error, stackTrace) {
-        if (_autoOpenedNativeAcpBridgeId == bridgeId &&
+        if (requestGeneration == _nativeAcpWindowRequestGeneration &&
+            _autoOpenedNativeAcpBridgeId == bridgeId &&
             _activeNativeAcpSessionKey?.bridgeId != bridgeId) {
           _autoOpenedNativeAcpBridgeId = null;
         }
@@ -10357,35 +10389,51 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return completer.future;
   }
 
-  void _preserveInFlightNativeTargetForReconnect() {
-    if (_activeNativeAcpSessionKey != null ||
-        _pendingInitialNativeAcpSessionKey != null ||
+  void _preserveNativeTargetForReconnect({bool fallbackToActive = false}) {
+    if (_pendingInitialNativeAcpSessionKey != null ||
         _pendingInitialNativeAcpBridgeId != null) {
       return;
     }
     final bridgeId = _openingNativeAcpBridgeId;
-    if (bridgeId == null) {
+    if (bridgeId != null) {
+      final providerId = _openingNativeAcpProviderId;
+      final sessionId = _openingNativeAcpSessionId;
+      if (providerId != null && sessionId != null && sessionId.isNotEmpty) {
+        _pendingInitialNativeAcpSessionKey = AcpSessionKey.of(
+          hostId: widget.hostId,
+          providerId: providerId,
+          bridgeId: bridgeId,
+          acpSessionId: sessionId,
+        );
+        return;
+      }
+      _pendingInitialNativeAcpBridgeId = bridgeId;
+      _pendingInitialNativeAcpSessionRef = _openingNativeAcpSessionRef;
       return;
     }
-    final providerId = _openingNativeAcpProviderId;
-    final sessionId = _openingNativeAcpSessionId;
-    if (providerId != null && sessionId != null && sessionId.isNotEmpty) {
-      _pendingInitialNativeAcpSessionKey = AcpSessionKey.of(
-        hostId: widget.hostId,
-        providerId: providerId,
-        bridgeId: bridgeId,
-        acpSessionId: sessionId,
-      );
+    if (!fallbackToActive) {
       return;
     }
-    _pendingInitialNativeAcpBridgeId = bridgeId;
-    _pendingInitialNativeAcpSessionRef = _openingNativeAcpSessionRef;
+    final activeNativeKey = _activeNativeAcpSessionKey;
+    if (activeNativeKey != null && activeNativeKey.hostId == widget.hostId) {
+      _pendingInitialNativeAcpSessionKey = activeNativeKey;
+    }
   }
 
-  void _cancelNativeAcpWindowOpen() {
+  void _cancelNativeAcpWindowOpen({bool abandon = false}) {
     final cancellation = _nativeAcpWindowCancellation;
     if (cancellation != null && !cancellation.isCompleted) {
       cancellation.complete();
+    }
+    if (abandon) {
+      _openingNativeAcpWindow = null;
+      _openingNativeAcpBridgeId = null;
+      _openingNativeAcpProviderId = null;
+      _openingNativeAcpSessionId = null;
+      _openingNativeAcpSessionRef = null;
+      _openingNativeAcpRequestGeneration = null;
+      _openingNativeAcpNavigationGeneration = null;
+      _nativeAcpWindowCancellation = null;
     }
   }
 
@@ -11015,7 +11063,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _replayActiveMonkeyMuxWindow(SshSession session) async {
     final sessionName = _tmuxSessionName;
-    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux ||
+    if (!_isTmuxActive ||
+        _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
         sessionName == null) {
       return;
     }
@@ -12121,6 +12170,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !suppressAutomaticReconnect) {
       _unconfirmedNotificationReuseConnectionId = null;
       if (_isConnecting) {
+        _connectionId = null;
         return;
       }
       if (!_retriedNotificationReconnect && mounted) {
@@ -12140,6 +12190,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
     _terminalFocusNode.unfocus();
+    _nativeComposerFocusController.dismissKeyboard();
     if (suppressAutomaticReconnect) {
       setState(() {
         _isConnecting = false;
@@ -12181,11 +12232,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   void _prepareTerminalForLostConnection(SshSession? session) {
-    _preserveInFlightNativeTargetForReconnect();
+    _preserveNativeTargetForReconnect();
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpNavigationGeneration++;
     _nativeAcpLaunchGeneration++;
-    _cancelNativeAcpWindowOpen();
+    _cancelNativeAcpWindowOpen(abandon: true);
     _nativeAcpLaunchState = null;
     _shell = null;
     unawaited(_releaseShellStreams());
@@ -12201,11 +12252,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _handleShellClosed() {
     final connectionId = _connectionId;
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
-    _preserveInFlightNativeTargetForReconnect();
+    _preserveNativeTargetForReconnect();
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpNavigationGeneration++;
     _nativeAcpLaunchGeneration++;
-    _cancelNativeAcpWindowOpen();
+    _cancelNativeAcpWindowOpen(abandon: true);
     _shell = null;
     unawaited(_releaseShellStreams());
     _syncTerminalWakeLock(SshConnectionState.disconnected);
@@ -12228,6 +12279,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _unconfirmedNotificationReuseConnectionId == connectionId &&
         !_retriedNotificationReconnect) {
       _unconfirmedNotificationReuseConnectionId = null;
+      if (_isConnecting) {
+        _connectionId = null;
+        _stopSharedClipboardSync();
+        _hideShellCompletionPopup();
+        _clearOwnedTerminalCallbacks(dropHeldInput: true);
+        _pathVerifier.disposeTerminalPathVerificationSftp();
+        _sessionController.clearObservedSession();
+        setState(() {
+          _clearTmuxState();
+          _nativeAcpLaunchState = null;
+          _detectedSensitiveKeyboardPrompt = false;
+        });
+        return;
+      }
       _retriedNotificationReconnect = true;
       DiagnosticsLogService.instance.info(
         'terminal',
@@ -12247,6 +12312,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       });
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
       _terminalFocusNode.unfocus();
+      _nativeComposerFocusController.dismissKeyboard();
     }
     // Clean up the session state regardless of background/foreground.
     if (connectionId != null) {
@@ -12353,17 +12419,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _unconfirmedNotificationReuseConnectionId = null;
-    final activeNativeKey = _activeNativeAcpSessionKey;
-    if (_pendingInitialNativeAcpSessionKey == null &&
-        activeNativeKey != null &&
-        activeNativeKey.hostId == widget.hostId) {
-      _pendingInitialNativeAcpSessionKey = activeNativeKey;
-    }
-    _preserveInFlightNativeTargetForReconnect();
+    _preserveNativeTargetForReconnect(fallbackToActive: true);
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpLaunchGeneration++;
-    _cancelNativeAcpWindowOpen();
+    _cancelNativeAcpWindowOpen(abandon: true);
     if (mounted) {
       setState(() {
         _clearTmuxState();
@@ -12457,7 +12517,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _cancelTerminalThemeRefreshTimers();
     // Invalidate any queued native window open so it cannot start later.
     _nativeAcpWindowRequestGeneration++;
-    _cancelNativeAcpWindowOpen();
+    _cancelNativeAcpWindowOpen(abandon: true);
     _sessionController.dispose();
     _stopSharedClipboardSync();
     _stopTmuxForegroundVerification();
@@ -14460,7 +14520,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) => Stack(
     fit: StackFit.expand,
     children: [
-      AbsorbPointer(child: child),
+      ExcludeFocus(child: AbsorbPointer(child: child)),
       Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
