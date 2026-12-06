@@ -2186,3 +2186,282 @@ func TestAnyAgentIgnoresRetiredBackendNotificationsAfterReplacement(t *testing.T
 	}
 	router.mu.Unlock()
 }
+
+func TestAnyAgentRetiredStartupDoesNotOverwriteReplacementModelCacheOrEmitConfig(t *testing.T) {
+	cases := []struct {
+		name      string
+		failV1New bool
+	}{
+		{name: "retired startup succeeds after replacement", failV1New: false},
+		{name: "retired startup fails after replacement", failV1New: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := newAnyStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+			alphaV2 := &anyTestAgent{
+				id:       "alpha",
+				setup:    `,"models":{"currentModelId":"fresh-model","availableModels":[{"modelId":"fresh-model","name":"Fresh Model"}]}`,
+				commands: []string{"fresh-cmd"},
+			}
+
+			v1NewEntered := make(chan struct{})
+			releaseV1New := make(chan struct{})
+			v1Stopped := make(chan struct{})
+			var releaseV1Once sync.Once
+			releaseV1 := func() { releaseV1Once.Do(func() { close(releaseV1New) }) }
+			var v1EnteredOnce sync.Once
+			var v1StoppedOnce sync.Once
+
+			launchAlphaV1 := func() *anyBackendProcess {
+				inRead, inWrite := io.Pipe()
+				outRead, outWrite := io.Pipe()
+				go func() {
+					defer func() { _ = outWrite.Close() }()
+					scanner := bufio.NewScanner(inRead)
+					scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+					for scanner.Scan() {
+						var message struct {
+							ID     json.RawMessage `json:"id"`
+							Method string          `json:"method"`
+						}
+						if json.Unmarshal(scanner.Bytes(), &message) != nil {
+							continue
+						}
+						switch message.Method {
+						case "initialize":
+							_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}`+"\n", message.ID)
+						case "session/new":
+							v1EnteredOnce.Do(func() { close(v1NewEntered) })
+							<-releaseV1New
+							if tc.failV1New {
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"stale startup failure"}}`+"\n", message.ID)
+							} else {
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"alpha-v1-own-1","models":{"currentModelId":"stale-model","availableModels":[{"modelId":"stale-model","name":"Stale Model"}]}}}`+"\n", message.ID)
+								_, _ = fmt.Fprintf(outWrite, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha-v1-own-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"stale-cmd"}]}}}`+"\n")
+							}
+						}
+					}
+				}()
+				return &anyBackendProcess{
+					stdin:  inWrite,
+					stdout: outRead,
+					stop: func() {
+						_ = inWrite.Close()
+						v1StoppedOnce.Do(func() { close(v1Stopped) })
+					},
+				}
+			}
+
+			inRead, inWrite := io.Pipe()
+			outRead, outWrite := io.Pipe()
+			router := newAnyAgentRouter(outWrite, store, func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
+				switch agent.Command {
+				case "beta":
+					return beta.launch(), nil
+				case "alpha-v1":
+					return launchAlphaV1(), nil
+				case "alpha-v2":
+					return alphaV2.launch(), nil
+				default:
+					return nil, fmt.Errorf("unexpected launch command %q", agent.Command)
+				}
+			})
+
+			serveDone := make(chan struct{})
+			go func() {
+				router.serve(inRead)
+				_ = outWrite.Close()
+				close(serveDone)
+			}()
+			frames := make(chan anyFrame, 128)
+			go func() {
+				reader := bufio.NewReader(outRead)
+				for {
+					line, readErr := reader.ReadBytes('\n')
+					var frame anyFrame
+					if json.Unmarshal(line, &frame) == nil {
+						frames <- frame
+					}
+					if readErr != nil {
+						close(frames)
+						return
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				releaseV1()
+				_ = inWrite.Close()
+				<-serveDone
+			})
+
+			send := func(format string, args ...any) {
+				t.Helper()
+				if _, err := fmt.Fprintf(inWrite, format+"\n", args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitFrame := func(desc string, match func(anyFrame) bool) anyFrame {
+				t.Helper()
+				timeout := time.After(5 * time.Second)
+				for {
+					select {
+					case frame, ok := <-frames:
+						if !ok {
+							t.Fatalf("router stopped while waiting for %s", desc)
+						}
+						if match(frame) {
+							return frame
+						}
+					case <-timeout:
+						t.Fatalf("timed out waiting for %s", desc)
+					}
+				}
+			}
+			waitSignal := func(desc string, ch <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for %s", desc)
+				}
+			}
+
+			// Configure beta + alpha-v1 and open a session. Beta starts first,
+			// then background probe launches alpha-v1 and pauses in session/new.
+			send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"beta","label":"Beta","providerId":"p","command":"beta"},{"id":"alpha","label":"Alpha","providerId":"p","command":"alpha-v1"}]}}`,
+				anyAgentMethodConfigure)
+			send(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":1}}`)
+			waitFrame("init answer", func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"init"` })
+
+			send(`{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}`)
+			created := waitFrame("session/new answer", func(f anyFrame) bool { return f.Method == "" && string(f.ID) == `"new"` })
+			var createdResult struct {
+				SessionID string `json:"sessionId"`
+			}
+			if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
+				t.Fatalf("bad session/new result: %s", created.Result)
+			}
+			sessionID := createdResult.SessionID
+
+			waitSignal("alpha-v1 session/new entry", v1NewEntered)
+
+			router.mu.Lock()
+			session := router.sessions[sessionID]
+			retiredBackend := session.backends["alpha"]
+			router.mu.Unlock()
+			if retiredBackend == nil || retiredBackend.agent.Command != "alpha-v1" {
+				t.Fatalf("expected alpha-v1 backend in session, got %+v", retiredBackend)
+			}
+
+			// Reconfigure alpha to alpha-v2 while alpha-v1 is mid-startup, then
+			// select alpha so alpha-v2 starts and commits fresh-model.
+			send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"beta","label":"Beta","providerId":"p","command":"beta"},{"id":"alpha","label":"Alpha","providerId":"p","command":"alpha-v2"}]}}`,
+				anyAgentMethodConfigure)
+			send(`{"jsonrpc":"2.0","id":"pick-alpha","method":"session/set_config_option","params":{"sessionId":%q,"configId":%q,"value":"alpha/"}}`,
+				sessionID, anyAgentModelOption)
+
+			var sawPickAnswer, sawFreshConfig, sawFreshCommands bool
+			timeout := time.After(5 * time.Second)
+			for !sawPickAnswer || !sawFreshConfig || !sawFreshCommands {
+				select {
+				case frame, ok := <-frames:
+					if !ok {
+						t.Fatal("router stopped before replacement alpha-v2 became ready")
+					}
+					if frame.Method == "" && string(frame.ID) == `"pick-alpha"` {
+						sawPickAnswer = true
+					}
+					if frame.Method == "session/update" {
+						params := string(frame.Params)
+						if strings.Contains(params, `"config_option_update"`) && strings.Contains(params, `"alpha/fresh-model"`) {
+							sawFreshConfig = true
+						}
+						if strings.Contains(params, `"available_commands_update"`) && strings.Contains(params, `"fresh-cmd"`) {
+							sawFreshCommands = true
+						}
+					}
+				case <-timeout:
+					t.Fatalf("timed out waiting for alpha-v2 startup (pick=%v config=%v commands=%v)",
+						sawPickAnswer, sawFreshConfig, sawFreshCommands)
+				}
+			}
+
+			router.mu.Lock()
+			replacementBackend := session.backends["alpha"]
+			router.mu.Unlock()
+			if replacementBackend == nil || replacementBackend == retiredBackend || replacementBackend.agent.Command != "alpha-v2" {
+				t.Fatalf("expected alpha-v2 replacement backend, got %+v", replacementBackend)
+			}
+			waitSignal("replacement ready", replacementBackend.ready)
+
+			syncEmit := func(syncID string) []anyFrame {
+				t.Helper()
+				session.emit.Lock()
+				router.client.respond(json.RawMessage(fmt.Sprintf("%q", syncID)), nil, nil)
+				session.emit.Unlock()
+				var collected []anyFrame
+				deadline := time.After(5 * time.Second)
+				for {
+					select {
+					case frame, ok := <-frames:
+						if !ok {
+							t.Fatalf("router stopped waiting for %s", syncID)
+						}
+						if frame.Method == "" && string(frame.ID) == fmt.Sprintf("%q", syncID) {
+							return collected
+						}
+						collected = append(collected, frame)
+					case <-deadline:
+						t.Fatalf("timed out waiting for %s", syncID)
+					}
+				}
+			}
+			_ = syncEmit("sync-before-v1")
+
+			// Release the retired alpha-v1 startup and verify it completes ready
+			// and stops its process without overwriting the cache or emitting config.
+			releaseV1()
+			waitSignal("retired backend ready", retiredBackend.ready)
+			waitSignal("retired backend process stop", v1Stopped)
+			waitSignal("retired backend conn done", retiredBackend.conn.done)
+
+			emittedAfterV1 := syncEmit("sync-after-v1")
+			if len(emittedAfterV1) != 0 {
+				t.Fatalf("retired startup emitted %d unexpected frame(s): %+v", len(emittedAfterV1), emittedAfterV1)
+			}
+			if retiredBackend.failure == nil {
+				t.Fatal("retired startup finished without failure; expected retirement error")
+			}
+
+			assertModels := func(source string, entry anyAgentModels) {
+				t.Helper()
+				if entry.Problem != "" {
+					t.Fatalf("%s model cache recorded problem %q", source, entry.Problem)
+				}
+				if entry.Current != "fresh-model" {
+					t.Fatalf("%s model cache Current = %q, want fresh-model", source, entry.Current)
+				}
+				if len(entry.Models) != 1 || entry.Models[0].ID != "fresh-model" {
+					t.Fatalf("%s model cache Models = %+v, want [fresh-model]", source, entry.Models)
+				}
+			}
+
+			router.mu.Lock()
+			if session.backends["alpha"] != replacementBackend {
+				router.mu.Unlock()
+				t.Fatalf("replacement backend was displaced: got %+v", session.backends["alpha"])
+			}
+			memEntry := router.models.Agents["alpha"]
+			router.mu.Unlock()
+			assertModels("in-memory", memEntry)
+			assertModels("persisted", store.loadModels().Agents["alpha"])
+		})
+	}
+}
