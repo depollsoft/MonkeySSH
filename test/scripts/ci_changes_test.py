@@ -676,7 +676,12 @@ class WorkflowContractsTest(unittest.TestCase):
             with self.subTest(job=name):
                 if name in warm:
                     continue
-                self.assertIn("github.event_name != 'push'", job['if'])
+                self.assertNotIn("github.event_name == 'push'", job['if'])
+                self.assertTrue(
+                    "github.event_name != 'push'" in job['if']
+                    or "github.event_name == 'pull_request'" in job['if'],
+                    job['if'],
+                )
         # Push-only cache-warming jobs must never run on PRs or merge_group.
         for name in ['cache-probe', 'warm-linux-flutter', 'warm-windows-pub', 'warm-windows-go']:
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
@@ -1268,14 +1273,24 @@ class WorkflowContractsTest(unittest.TestCase):
             'actions': 'read',
             'checks': 'read',
             'contents': 'read',
+        })
+        clear_job = ci_jobs['clear-ready-label']
+        self.assertNotIn('needs', clear_job)
+        self.assertEqual(clear_job['runs-on'], 'ubuntu-latest')
+        self.assertEqual(clear_job['permissions'], {
+            'actions': 'read',
+            'contents': 'read',
             'issues': 'write',
             'pull-requests': 'write',
         })
-        clear_step = next(s for s in gate['steps'] if s.get('name') == 'Clear ready-for-ci label')
+        self.assertIn("github.event_name == 'pull_request'", clear_job['if'])
+        self.assertIn("github.event.label.name == 'ready-for-ci'", clear_job['if'])
+        self.assertIn('head.repo.full_name == github.repository', clear_job['if'])
+        self.assertIn("github.run_attempt == '1'", clear_job['if'])
+        self.assertFalse(any(s.get('uses', '').startswith('actions/checkout@') for s in clear_job['steps']))
+        clear_step = next(s for s in clear_job['steps'] if s.get('name') == 'Clear ready-for-ci label')
+        self.assertEqual(clear_step['if'], 'always()')
         self.assertTrue(clear_step['continue-on-error'])
-        self.assertIn("github.event_name == 'pull_request'", clear_step['if'])
-        self.assertIn("github.event.label.name == 'ready-for-ci'", clear_step['if'])
-        self.assertIn('head.repo.full_name == github.repository', clear_step['if'])
 
         sec_jobs = self.workflows['security.yml']['jobs']
         self.assertEqual(
@@ -1475,6 +1490,39 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('latest validation state: active', res.stdout)
 
+        # A successful workflow with no matching CI check must fail closed
+        # rather than falling back to run.conclusion == 'success'.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, conclusion='success')]],
+            dc_pages=[[ck(10, 100, conclusion='success')]],
+            ci_pages=[],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: incomplete', res.stdout)
+
+        # A cancelled re-run whose older attempt had a green CI check must fail
+        # closed rather than returning the stale CI check's 'success'.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, conclusion='cancelled')]],
+            dc_pages=[[ck(10, 100, conclusion='success')]],
+            ci_pages=[[ck(15, 100, conclusion='success')]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: cancelled', res.stdout)
+
+        # A newer Detect Changes check (dc.id > ci.id) with only an older green
+        # CI check must fail closed rather than returning 'success'.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, conclusion='success')]],
+            dc_pages=[[ck(10, 100), ck(20, 100)]],
+            ci_pages=[[ck(15, 100, conclusion='success')]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: incomplete', res.stdout)
+
         # API error on any lookup fails closed.
         for fail_target in ['runs', 'dc', 'ci']:
             with self.subTest(fail_target=fail_target):
@@ -1494,16 +1542,53 @@ class WorkflowContractsTest(unittest.TestCase):
         res = run_gate('ready-for-ci', changes_result='success')
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-    def test_ci_gate_clear_label_handles_200_204_404_and_fails_on_500(self):
+    def test_clear_ready_label_guards_newer_events_and_handles_http_statuses(self):
         clear_script = next(
-            s['run'] for s in self.workflows['ci.yml']['jobs']['ci']['steps']
+            s['run'] for s in self.workflows['ci.yml']['jobs']['clear-ready-label']['steps']
             if s.get('name') == 'Clear ready-for-ci label'
         )
-        for http_code, should_pass in [('200', True), ('204', True), ('404', True), ('500', False)]:
-            with self.subTest(http_code=http_code), tempfile.TemporaryDirectory() as temp:
+
+        def run_clear(
+            http_code='200',
+            run_created_at='2026-12-05T23:00:51Z',
+            event_pages=None,
+            fail_on='',
+        ):
+            if event_pages is None:
+                event_pages = [[
+                    {'id': 1, 'event': 'labeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:49Z'},
+                    {'id': 2, 'event': 'labeled', 'label': {'name': 'bug'}, 'created_at': '2026-12-05T23:00:55Z'},
+                    {'id': 3, 'event': 'review_requested', 'label': None, 'created_at': '2026-12-05T23:00:56Z'},
+                ]]
+            with tempfile.TemporaryDirectory() as temp:
                 bin_dir = Path(temp)
+                called_marker = bin_dir / 'curl_called'
+                (bin_dir / 'events.json').write_text('\n'.join(json.dumps(page) for page in event_pages))
+                gh = bin_dir / 'gh'
+                gh.write_text(
+                    '#!/bin/sh\n'
+                    'case "$*" in\n'
+                    '  *"/actions/runs/"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "run" ] && exit 1\n'
+                    '    printf "%s\\n" "$FAKE_RUN_CREATED_AT"\n'
+                    '    ;;\n'
+                    '  *"/issues/123/events?"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "events" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/events.json"\n'
+                    '    ;;\n'
+                    '  *)\n'
+                    '    echo "unexpected gh args: $*" >&2\n'
+                    '    exit 2\n'
+                    '    ;;\n'
+                    'esac\n',
+                )
+                gh.chmod(0o755)
                 curl = bin_dir / 'curl'
-                curl.write_text('#!/bin/sh\nprintf "%s" "$FAKE_HTTP_CODE"\n')
+                curl.write_text(
+                    '#!/bin/sh\n'
+                    'touch "$FAKE_DIR/curl_called"\n'
+                    'printf "%s" "$FAKE_HTTP_CODE"\n',
+                )
                 curl.chmod(0o755)
                 res = subprocess.run(
                     ['bash', '-e', '-c', clear_script],
@@ -1515,14 +1600,48 @@ class WorkflowContractsTest(unittest.TestCase):
                         'GITHUB_API_URL': 'https://api.github.com',
                         'GITHUB_REPOSITORY': 'depollsoft/MonkeySSH',
                         'PR_NUMBER': '123',
+                        'CURRENT_RUN_ID': '500',
                         'GH_TOKEN': 'test-token',
+                        'FAKE_DIR': str(bin_dir),
                         'FAKE_HTTP_CODE': http_code,
+                        'FAKE_RUN_CREATED_AT': run_created_at,
+                        'FAKE_FAIL_ON': fail_on,
                     },
                 )
+                return res, called_marker.exists()
+
+        # Clears label cleanly on 200/204/404 and warns (exits non-zero) on 500,
+        # ignoring unrelated newer labels like 'bug'.
+        for http_code, should_pass in [('200', True), ('204', True), ('404', True), ('500', False)]:
+            with self.subTest(http_code=http_code):
+                res, called = run_clear(http_code=http_code)
+                self.assertTrue(called)
                 if should_pass:
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 else:
                     self.assertNotEqual(res.returncode, 0)
+
+        # Newer ready-for-ci labeled event on a later page postdates this run:
+        # skip deletion without invoking curl so the newer run's label stays intact.
+        res, called = run_clear(
+            event_pages=[
+                [{'id': 1, 'event': 'labeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:49Z'}],
+                [
+                    {'id': 2, 'event': 'unlabeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:53Z'},
+                    {'id': 3, 'event': 'labeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:55Z'},
+                ],
+            ],
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(called)
+        self.assertIn('Skipping label cleanup', res.stdout)
+
+        # Lookup failure leaves the label untouched instead of deleting blindly.
+        for fail_target in ['run', 'events']:
+            with self.subTest(fail_target=fail_target):
+                res, called = run_clear(fail_on=fail_target)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(called)
 
 
 class TestShardAndHelperScriptsTest(unittest.TestCase):

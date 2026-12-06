@@ -28,11 +28,11 @@ jobs at 5, and `preview-ios.yml` holds one of them for the same commit.
   - Add `ready-for-ci` (`gh pr edit <n> --add-label ready-for-ci`, or
     `gh pr create --label ready-for-ci` for a finished single-commit PR) only
     when the PR head is an actual merge candidate.
-  - Let the `ci` gate clear `ready-for-ci` automatically when the run finishes.
-    If you start pushing more fixes while a `ready-for-ci` run is still in
-    progress, remove the label first (`gh pr edit <n> --remove-label ready-for-ci`)
-    so you can re-add it cleanly once the new head is ready (re-adding also
-    cancels the superseded run).
+  - `ci.yml` consumes and clears `ready-for-ci` automatically as soon as the
+    run starts, so cancelling a build or pushing more fixes while CI is still
+    running does not leave the label stuck. Re-adding `ready-for-ci` on a new
+    commit cancels the superseded run. (If a run was cancelled while still
+    queued before any job started, remove and re-add `ready-for-ci`.)
   - Adding an unrelated label (such as `bug`) does not run heavy jobs and does
     not bypass the `CI` required check; the gate preserves a prior passing `CI`
     check on the same head SHA and fails otherwise.

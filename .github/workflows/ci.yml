@@ -31,10 +31,76 @@ jobs:
   #   * pull_request — opt-in via the `ready-for-ci` label (`types: [labeled]`)
   #     so intermediate agent/review pushes do not burn runners. Apple/Windows
   #     builds run only when that platform's own native sources moved
-  #     (`<platform>_native`). The `ci` gate clears `ready-for-ci` on completion.
+  #     (`<platform>_native`). `clear-ready-label` consumes `ready-for-ci` as
+  #     soon as a run starts so cancellations never leave the label stuck.
   #   * merge_group  — the gating run. Everything an affected change needs.
   #   * push (main)  — cache warming only; see the per-job `!= 'push'` guards.
   # ---------------------------------------------------------------------------
+  # Consume the one-shot `ready-for-ci` trigger label as soon as CI starts so
+  # cancelling a build or pushing follow-up fixes never leaves the label stuck
+  # on the PR. Runs checkout-free with no `needs:` so write permissions stay off
+  # PR-checkout jobs and cancelling downstream builds cannot skip cleanup.
+  clear-ready-label:
+    name: Clear ready-for-ci label
+    if: github.event_name == 'pull_request' && github.event.label.name == 'ready-for-ci' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Clear ready-for-ci label
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          # Guard against an older run clearing a newer ready-for-ci trigger's
+          # label (for example, if ready-for-ci was removed and re-added before
+          # this job executed). Skip deletion if a newer ready-for-ci labeled
+          # event postdates this workflow run, or if the lookup fails.
+          if ! run_created_at="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CURRENT_RUN_ID}" --jq '.created_at // ""' 2>/dev/null)" \
+            || [ -z "$run_created_at" ]; then
+            echo "::warning::Could not verify workflow run creation time; leaving 'ready-for-ci' untouched."
+            exit 1
+          fi
+          if ! events_pages="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/events?per_page=100" 2>/dev/null)"; then
+            echo "::warning::Could not inspect PR label history; leaving 'ready-for-ci' untouched."
+            exit 1
+          fi
+          newer_labeled_at="$(
+            printf '%s\n' "$events_pages" | jq -rs --arg run_created_at "$run_created_at" '
+              ([.[][]? | select(.event == "labeled" and .label?.name == "ready-for-ci")]
+                | sort_by(.id) | last | .created_at // "") as $latest
+              | if $latest != "" and $latest > $run_created_at then $latest else "" end
+            '
+          )"
+          if [ -n "$newer_labeled_at" ]; then
+            echo "Skipping label cleanup: a newer 'ready-for-ci' event (${newer_labeled_at}) postdates run ${CURRENT_RUN_ID} (${run_created_at})."
+            exit 0
+          fi
+          status="$(
+            curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              -X DELETE \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/ready-for-ci"
+          )"
+          case "$status" in
+            200|204|404)
+              echo "Cleared 'ready-for-ci' label (HTTP ${status})."
+              ;;
+            *)
+              echo "::warning::Failed to clear 'ready-for-ci' label (HTTP ${status})."
+              exit 1
+              ;;
+          esac
+
   changes:
     name: Detect Changes
     if: github.event_name != 'pull_request' || github.event.label.name == 'ready-for-ci'
@@ -1505,8 +1571,6 @@ jobs:
       actions: read
       checks: read
       contents: read
-      issues: write
-      pull-requests: write
     steps:
       - name: Evaluate results
         env:
@@ -1594,7 +1658,11 @@ jobs:
                           and $latest.ci.conclusion == "success"
                           and $latest.ci.id > $latest.dc.id
                         then "success"
-                        else ($latest.ci.conclusion // $latest.run.conclusion // $latest.dc.conclusion // "failed")
+                        else (
+                          [$latest.run.conclusion, $latest.ci.conclusion, $latest.dc.conclusion]
+                          | map(select(. != null and . != "success"))
+                          | first // "incomplete"
+                        )
                         end
                     end
                 '
@@ -1649,28 +1717,3 @@ jobs:
             echo "::error::One or more required CI jobs failed or were cancelled."
             exit 1
           fi
-
-      - name: Clear ready-for-ci label
-        if: always() && github.event_name == 'pull_request' && github.event.label.name == 'ready-for-ci' && github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          status="$(
-            curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
-              -X DELETE \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/ready-for-ci"
-          )"
-          case "$status" in
-            200|204|404)
-              echo "Cleared 'ready-for-ci' label (HTTP ${status})."
-              ;;
-            *)
-              echo "::warning::Failed to clear 'ready-for-ci' label (HTTP ${status})."
-              exit 1
-              ;;
-          esac
