@@ -185,6 +185,8 @@ class FastAesGcm {
   }
 
   /// Derives the 12-byte RFC 5647 nonce into [_nonceBuf] without allocating.
+  Uint8List prepareNonce(int sequence) => _prepareNonce(sequence);
+
   Uint8List _prepareNonce(int sequence) {
     for (var i = 0; i < 12; i++) {
       _nonceBuf[i] = _baseIv[i];
