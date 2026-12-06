@@ -145,7 +145,9 @@ class _DragMenuGestureDetectorState extends State<DragMenuGestureDetector> {
     return Listener(
       onPointerDown: active
           ? (event) {
-              if (_openedBy == null && _isPrimaryPointer(event)) {
+              if (_activePointer == null &&
+                  _openedBy == null &&
+                  _isPrimaryPointer(event)) {
                 _activePointer = event.pointer;
               }
             }

@@ -2224,6 +2224,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
   bool _openedByKeyboard = false;
   bool _escapeHandlerListening = false;
   int? _steerablePressPointer;
+  bool _steerablePressEnded = false;
   bool _steerableEligibilityLost = false;
 
   bool _isOptionEnabled(_SendOption option) {
@@ -2346,6 +2347,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
       return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter ||
         event.logicalKey == LogicalKeyboardKey.space) {
       final option = _highlightedOption;
       if (option != null && _isOptionEnabled(option)) {
@@ -2726,23 +2728,30 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
         event.kind == PointerDeviceKind.touch ||
         event.kind == PointerDeviceKind.stylus ||
         (event.buttons & kPrimaryButton) != 0;
-    if (!isPrimaryPress) return;
+    if (!isPrimaryPress ||
+        (_steerablePressPointer != null && !_steerablePressEnded)) {
+      return;
+    }
     if (widget.onSteer != null) {
       _steerablePressPointer = event.pointer;
+      _steerablePressEnded = false;
       _steerableEligibilityLost = false;
     } else {
       _steerablePressPointer = null;
+      _steerablePressEnded = false;
       _steerableEligibilityLost = false;
     }
   }
 
   void _handlePointerEnd(PointerEvent event) {
     if (event.pointer != _steerablePressPointer) return;
+    _steerablePressEnded = true;
     final pointer = event.pointer;
     scheduleMicrotask(() {
       if (!mounted || _steerablePressPointer != pointer) return;
       setState(() {
         _steerablePressPointer = null;
+        _steerablePressEnded = false;
         _steerableEligibilityLost = false;
       });
     });
@@ -2750,6 +2759,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
 
   void _handleTap(VoidCallback action) {
     if (_steerableEligibilityLost) return;
+    _closeMenu();
     action();
   }
 
@@ -2875,9 +2885,9 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
           customSemanticsActions: canOpenMenu
               ? {
                   const CustomSemanticsAction(label: 'Steer now'): () =>
-                      _invokeOption(_SendOption.steer),
+                      _selectStickyOption(_SendOption.steer),
                   const CustomSemanticsAction(label: 'Queue message'): () =>
-                      _invokeOption(_SendOption.queue),
+                      _selectStickyOption(_SendOption.queue),
                 }
               : null,
           child: Listener(

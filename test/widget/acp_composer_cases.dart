@@ -5,6 +5,7 @@ import 'dart:ui' show PointerDeviceKind, SemanticsAction, Tristate;
 
 import 'package:flutter/gestures.dart'
     show kLongPressTimeout, kSecondaryMouseButton;
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -2356,7 +2357,8 @@ void registerWidgetAcpComposerTests() {
         expect(steered, [(_key(), manager.queued.keys.single, 4)]);
         expect(controller.text, isEmpty);
 
-        // Shift+F10 + ArrowUp + Enter invokes Queue message without steering.
+        // Shift+F10 + ArrowUp + NumpadEnter invokes Queue message without
+        // steering.
         controller.setText('queue by keyboard');
         await tester.pump();
         buttonFocus.requestFocus();
@@ -2367,10 +2369,111 @@ void registerWidgetAcpComposerTests() {
         await tester.pumpAndSettle();
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
         await tester.pump();
-        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
         await tester.pumpAndSettle();
+        expect(steerFinder, findsNothing);
         expect(manager.promptCount, 2);
         expect(steered, hasLength(1));
+
+        // Context Menu + NumpadEnter invokes Steer now.
+        controller.setText('steer by numpad enter');
+        await tester.pump();
+        buttonFocus.requestFocus();
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu);
+        await tester.pumpAndSettle();
+        expect(steerFinder, findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+        await tester.pumpAndSettle();
+        expect(steerFinder, findsNothing);
+        expect(manager.promptCount, 3);
+        expect(steered, hasLength(2));
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'custom semantics actions dismiss an open sticky send options menu',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            activeTurnToken: 7,
+            supportsSteering: true,
+          ),
+        )..setText('steer via custom action');
+        addTearDown(controller.dispose);
+        final steered = <(AcpSessionKey, String, int?)>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (key, id, {expectedTurnToken}) =>
+              steered.add((key, id, expectedTurnToken)),
+        );
+
+        final menuFinder = find.byKey(const ValueKey('acp-send-options-menu'));
+        final barrierFinder = find.byKey(
+          const ValueKey('acp-send-options-barrier'),
+        );
+        final steerActionId = CustomSemanticsAction.getIdentifier(
+          const CustomSemanticsAction(label: 'Steer now'),
+        );
+        final queueActionId = CustomSemanticsAction.getIdentifier(
+          const CustomSemanticsAction(label: 'Queue message'),
+        );
+
+        var buttonNode = tester.getSemantics(
+          find.bySemanticsLabel('Queue message'),
+        );
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.longPress,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsOneWidget);
+        expect(barrierFinder, findsOneWidget);
+
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.customAction,
+          steerActionId,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsNothing);
+        expect(barrierFinder, findsNothing);
+        expect(manager.promptCount, 1);
+        expect(steered, [(_key(), manager.queued.keys.single, 7)]);
+        expect(controller.text, isEmpty);
+
+        // Repeat with the Queue message custom action while the picker is open.
+        controller.setText('queue via custom action');
+        await tester.pump();
+        buttonNode = tester.getSemantics(
+          find.bySemanticsLabel('Queue message'),
+        );
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.longPress,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsOneWidget);
+        expect(barrierFinder, findsOneWidget);
+
+        buttonNode.owner!.performAction(
+          buttonNode.id,
+          SemanticsAction.customAction,
+          queueActionId,
+        );
+        await tester.pumpAndSettle();
+        expect(menuFinder, findsNothing);
+        expect(barrierFinder, findsNothing);
+        expect(manager.promptCount, 2);
+        expect(steered, hasLength(1));
+        expect(controller.text, isEmpty);
         semantics.dispose();
       },
     );
