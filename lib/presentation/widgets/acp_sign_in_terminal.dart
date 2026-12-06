@@ -17,7 +17,9 @@ import 'package:xterm/xterm.dart' hide TerminalThemes;
 import '../../app/theme.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/terminal_themes.dart';
+import '../../domain/services/acp_auth_browser_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/ssh_service.dart';
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart';
@@ -136,16 +138,26 @@ final class _SshSignInProcess implements AcpSignInProcess {
 
 /// Shows the sign-in terminal for [launch] and resolves to `true` only when
 /// the login exited with status zero.
+///
+/// When [browserNonce] and [browserSession] are provided, remote `$BROWSER` /
+/// `open` / `xdg-open` invocations inside the sign-in PTY are intercepted and
+/// opened directly on this device with automatic SSH loopback forwarding.
 Future<bool> showAcpSignInTerminal(
   BuildContext context, {
   required AcpTerminalAuthLaunch launch,
   required AcpSignInProcessStarter start,
+  String? browserNonce,
+  AcpAuthBrowserSession? browserSession,
 }) async {
   final succeeded = await Navigator.of(context).push<bool>(
     MaterialPageRoute<bool>(
       fullscreenDialog: true,
-      builder: (context) =>
-          AcpSignInTerminalScreen(launch: launch, start: start),
+      builder: (context) => AcpSignInTerminalScreen(
+        launch: launch,
+        start: start,
+        browserNonce: browserNonce,
+        browserSession: browserSession,
+      ),
     ),
   );
   return succeeded ?? false;
@@ -154,12 +166,117 @@ Future<bool> showAcpSignInTerminal(
 /// Parses [link] as an http(s) address with a host, the only kind the
 /// sign-in terminal opens, or returns `null`.
 @visibleForTesting
-Uri? acpSignInWebLink(String link) {
-  final uri = Uri.tryParse(link.trim());
-  if (uri == null || !(uri.isScheme('http') || uri.isScheme('https'))) {
-    return null;
+Uri? acpSignInWebLink(String link) => parseSafeAcpAuthUri(link);
+
+/// Extracts and strips nonce-authenticated browser-open OSC frames emitted by
+/// the sign-in terminal's `$BROWSER`/`open`/`xdg-open` shim across arbitrary
+/// chunk boundaries.
+@visibleForTesting
+final class AcpSignInBrowserOscFilter {
+  /// Creates a filter accepting only frames tagged with [expectedNonce].
+  AcpSignInBrowserOscFilter(this.expectedNonce);
+
+  /// Expected per-session nonce. When `null` or empty, nothing is intercepted.
+  final String? expectedNonce;
+
+  static const _oscHeader = '\x1b]$acpSignInBrowserOscPrefix';
+  static const _maxPendingLength = acpAuthMaxUrlLength + 256;
+
+  var _pending = '';
+
+  /// Filters [chunk], invoking [onUrl] for each valid nonce-authenticated URL
+  /// and returning the remaining text safe to write to the terminal.
+  String process(String chunk, {required void Function(Uri uri) onUrl}) {
+    final nonce = expectedNonce;
+    if (nonce == null || nonce.isEmpty) return chunk;
+    final input = _pending.isEmpty ? chunk : '$_pending$chunk';
+    _pending = '';
+    if (!input.contains('\x1b')) return input;
+
+    final out = StringBuffer();
+    var cursor = 0;
+    while (cursor < input.length) {
+      final esc = input.indexOf('\x1b', cursor);
+      if (esc < 0) {
+        out.write(input.substring(cursor));
+        break;
+      }
+      if (esc > cursor) {
+        out.write(input.substring(cursor, esc));
+      }
+      final remaining = input.length - esc;
+      if (remaining < _oscHeader.length) {
+        final tail = input.substring(esc);
+        if (_oscHeader.startsWith(tail)) {
+          _pending = tail;
+          break;
+        }
+        out.writeCharCode(0x1b);
+        cursor = esc + 1;
+        continue;
+      }
+      if (!input.startsWith(_oscHeader, esc)) {
+        out.writeCharCode(0x1b);
+        cursor = esc + 1;
+        continue;
+      }
+
+      final payloadStart = esc + _oscHeader.length;
+      final bel = input.indexOf('\x07', payloadStart);
+      final st = input.indexOf('\x1b\\', payloadStart);
+      final int termStart;
+      final int termEnd;
+      if (bel >= 0 && (st < 0 || bel < st)) {
+        termStart = bel;
+        termEnd = bel + 1;
+      } else if (st >= 0) {
+        termStart = st;
+        termEnd = st + 2;
+      } else {
+        if (remaining <= _maxPendingLength) {
+          _pending = input.substring(esc);
+          break;
+        }
+        out.writeCharCode(0x1b);
+        cursor = esc + 1;
+        continue;
+      }
+
+      final payload = input.substring(payloadStart, termStart);
+      final sep = payload.indexOf(';');
+      if (sep > 0) {
+        final frameNonce = payload.substring(0, sep);
+        final rawUrl = payload.substring(sep + 1);
+        if (_constantTimeEquals(frameNonce, nonce)) {
+          final uri = parseSafeAcpAuthUri(rawUrl);
+          if (uri != null) {
+            onUrl(uri);
+          }
+          cursor = termEnd;
+          continue;
+        }
+      }
+      out.write(input.substring(esc, termEnd));
+      cursor = termEnd;
+    }
+    return out.toString();
   }
-  return uri.host.isEmpty ? null : uri;
+
+  /// Clears any buffered incomplete prefix and returns it.
+  String flush() {
+    final leftover = _pending;
+    _pending = '';
+    return leftover;
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
 }
 
 enum _SignInPhase { starting, running, failed, unavailable }
@@ -171,6 +288,8 @@ class AcpSignInTerminalScreen extends StatefulWidget {
   const AcpSignInTerminalScreen({
     required this.launch,
     required this.start,
+    this.browserNonce,
+    this.browserSession,
     super.key,
   });
 
@@ -179,6 +298,14 @@ class AcpSignInTerminalScreen extends StatefulWidget {
 
   /// Starts the interactive process.
   final AcpSignInProcessStarter start;
+
+  /// Optional per-session nonce authenticating browser-open OSC sequences from
+  /// the remote `$BROWSER`/`open`/`xdg-open` shim.
+  final String? browserNonce;
+
+  /// Optional browser sign-in session providing device browser launches and
+  /// automatic SSH loopback forwarding for OAuth callbacks.
+  final AcpAuthBrowserSession? browserSession;
 
   @override
   State<AcpSignInTerminalScreen> createState() =>
@@ -206,10 +333,13 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   String? _link;
   var _linkScanCarry = '';
   var _closed = false;
+  late AcpSignInBrowserOscFilter _browserOscFilter;
+  final Set<String> _autoOpenedUrls = <String>{};
 
   @override
   void initState() {
     super.initState();
+    _browserOscFilter = AcpSignInBrowserOscFilter(widget.browserNonce);
     _terminal
       ..onOutput = _sendText
       ..onResize = (columns, rows, _, _) => _process?.resize(columns, rows);
@@ -220,6 +350,10 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   void dispose() {
     _closed = true;
     _stopProcess();
+    final browserSession = widget.browserSession;
+    if (browserSession != null) {
+      unawaited(browserSession.close());
+    }
     _terminalFocus.dispose();
     _toolbar.dispose();
     super.dispose();
@@ -238,6 +372,8 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     if (_closed) return;
     final attempt = ++_attempt;
     _stopProcess();
+    _browserOscFilter = AcpSignInBrowserOscFilter(widget.browserNonce);
+    _autoOpenedUrls.clear();
     setState(() {
       _phase = _SignInPhase.starting;
       _exitStatus = null;
@@ -267,11 +403,13 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
         .startChunkedConversion(_TerminalWriterSink(_onDecodedOutput));
     _outputSubscription = process.output.listen(
       (bytes) => _decodeSink?.addSlice(bytes, 0, bytes.length, false),
+      onDone: _flushOutputBuffers,
     );
     setState(() => _phase = _SignInPhase.running);
     DiagnosticsLogService.instance.info('acp.auth', 'terminal_started');
     final status = await process.exitStatus;
     if (_closed || attempt != _attempt || !mounted) return;
+    _flushOutputBuffers();
     DiagnosticsLogService.instance.info(
       'acp.auth',
       'terminal_exited',
@@ -289,10 +427,42 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     });
   }
 
+  void _flushOutputBuffers() {
+    if (_closed) return;
+    final trailing = _browserOscFilter.flush();
+    if (trailing.isEmpty) return;
+    _terminal.write(trailing);
+    _scanForLink(trailing);
+  }
+
   void _onDecodedOutput(String text) {
     if (_closed) return;
-    _terminal.write(text);
-    _scanForLink(text);
+    final visible = _browserOscFilter.process(
+      text,
+      onUrl: _onInterceptedBrowserUrl,
+    );
+    if (visible.isEmpty) return;
+    _terminal.write(visible);
+    _scanForLink(visible);
+  }
+
+  void _onInterceptedBrowserUrl(Uri uri) {
+    if (_closed) return;
+    final urlText = uri.toString();
+    if (urlText != _link && mounted) {
+      setState(() => _link = urlText);
+    }
+    if (!_autoOpenedUrls.add(urlText)) return;
+    _openBrowserUri(uri);
+  }
+
+  void _openBrowserUri(Uri uri) {
+    final browserSession = widget.browserSession;
+    if (browserSession != null) {
+      unawaited(browserSession.openUrl(uri));
+      return;
+    }
+    unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
   }
 
   /// Remembers the most recent http(s) link the login printed, so a device
@@ -332,7 +502,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   void _openLink(String link) {
     final uri = acpSignInWebLink(link);
     if (uri == null) return;
-    unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
+    _openBrowserUri(uri);
   }
 
   void _copyLink(String link) {

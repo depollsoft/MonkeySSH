@@ -63,6 +63,7 @@ import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/mux_session_end_holds.dart';
@@ -104,6 +105,7 @@ import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interfac
 import 'package:xterm/xterm.dart';
 
 import '../../helpers/fake_wakelock_plus_platform.dart';
+import '../../helpers/mocks.dart' show MockSSHSession;
 import '../../helpers/terminal_screen_mux_fixture.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
@@ -25982,7 +25984,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
             if (keychainLocked) {
               expect(find.text('Unlock keychain'), findsOneWidget);
-              expect(find.text('Copy sign-in'), findsNothing);
+              expect(find.text('Sign in'), findsNothing);
               await tester.tap(find.text('Unlock keychain'));
               await _settle(tester);
               verify(
@@ -25997,20 +25999,35 @@ void registerTerminalScreenTests({required int partIndex}) {
               ).called(1);
               expect(copiedText, isNull);
             } else {
-              expect(find.text('Copy sign-in'), findsOneWidget);
-              expect(find.text('Unlock keychain'), findsNothing);
-              await tester.tap(find.text('Copy sign-in'));
-              await _settle(tester);
-              expect(copiedText, 'cursor-agent login');
-              verifyNever(
-                () => monkeyMuxService.createWindow(
-                  session,
-                  'work',
-                  command: any(named: 'command'),
-                  name: any(named: 'name'),
-                  workingDirectory: any(named: 'workingDirectory'),
-                  extraFlags: any(named: 'extraFlags'),
+              final ptyCommands = <String>[];
+              when(
+                () => sshClient.execute(
+                  any(),
+                  pty: any(named: 'pty', that: isNotNull),
                 ),
+              ).thenAnswer((invocation) async {
+                ptyCommands.add(
+                  invocation.positionalArguments.single as String,
+                );
+                final exec = MockSSHSession();
+                when(() => exec.stdout)
+                    .thenAnswer((_) => const Stream<Uint8List>.empty());
+                when(() => exec.stderr)
+                    .thenAnswer((_) => const Stream<Uint8List>.empty());
+                when(() => exec.done).thenAnswer((_) async {});
+                when(() => exec.exitCode).thenReturn(1);
+                when(exec.close).thenReturn(null);
+                return exec;
+              });
+              expect(find.text('Sign in'), findsOneWidget);
+              expect(find.text('Unlock keychain'), findsNothing);
+              await tester.tap(find.text('Sign in'));
+              await _settle(tester);
+              expect(copiedText, isNull);
+              expect(ptyCommands, hasLength(1));
+              expect(
+                decodeMonkeyMuxLoginShellSafeCommand(ptyCommands.single).last,
+                contains("exec 'cursor-agent' 'login'"),
               );
             }
           },

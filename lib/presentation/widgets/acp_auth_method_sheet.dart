@@ -8,6 +8,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,10 +22,13 @@ import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
+import '../../domain/services/acp_auth_browser_service.dart';
 import '../../domain/services/acp_json_rpc_connection.dart';
 import '../../domain/services/acp_provider_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
+import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
+import 'acp_connection_support.dart';
 import 'acp_sign_in_terminal.dart';
 import 'cursor_block.dart';
 
@@ -103,19 +107,32 @@ AcpAuthenticationChooser acpAuthenticationChooser(
   }
 };
 
-/// Runs [launch] in the in-app sign-in terminal on its host's active SSH
-/// connection, resolving to `true` only after a zero exit status.
+String _generateSignInBrowserNonce() {
+  final random = Random.secure();
+  final buffer = StringBuffer();
+  for (var i = 0; i < 16; i++) {
+    buffer.write(random.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return buffer.toString();
+}
+
+/// Runs [launch] in the in-app sign-in terminal on [session] (or the host's
+/// active SSH connection when [session] is omitted), resolving to `true` only
+/// after a zero exit status.
 Future<bool> runAcpTerminalSignIn(
   BuildContext context,
   WidgetRef ref,
-  AcpTerminalAuthLaunch requested,
-) async {
+  AcpTerminalAuthLaunch requested, {
+  SshSession? session,
+}) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   var launch = requested;
-  final session = ref
-      .read(sshServiceProvider)
-      .getSessionsForHost(launch.hostId)
-      .firstOrNull;
+  final activeSession =
+      session ??
+      ref
+          .read(sshServiceProvider)
+          .getSessionsForHost(launch.hostId)
+          .firstOrNull;
   if (isAcpCustomProviderId(launch.providerId)) {
     // A custom agent signs in with the command approved now, never the one
     // captured when its session started.
@@ -124,7 +141,7 @@ Future<bool> runAcpTerminalSignIn(
       current = await currentAcpTerminalSignInLaunch(
         ref.read(acpCustomProviderLookupProvider),
         launch,
-        isWindows: session?.remoteIsWindows ?? false,
+        isWindows: activeSession?.remoteIsWindows ?? false,
       );
     } on AcpCustomProviderException catch (error) {
       if (context.mounted) {
@@ -146,17 +163,19 @@ Future<bool> runAcpTerminalSignIn(
     }
     launch = current;
   }
-  if (session == null) {
+  if (activeSession == null) {
     messenger?.showSnackBar(
       const SnackBar(content: Text('Reconnect to this host to sign in.')),
     );
     return false;
   }
+  final browserNonce = _generateSignInBrowserNonce();
   final String command;
   try {
     command = buildAcpTerminalAuthCommand(
       launch,
-      isWindows: session.remoteIsWindows,
+      isWindows: activeSession.remoteIsWindows,
+      browserNonce: browserNonce,
     );
   } on MonkeyMuxAcpBridgeException {
     messenger?.showSnackBar(
@@ -167,12 +186,70 @@ Future<bool> runAcpTerminalSignIn(
     return false;
   }
   if (!context.mounted) return false;
+  final browserSession = AcpAuthBrowserSession(sshSession: activeSession);
   return showAcpSignInTerminal(
     context,
     launch: launch,
-    start: ({required columns, required rows}) =>
-        startAcpSignInOverSsh(session, command, columns: columns, rows: rows),
+    browserNonce: browserNonce,
+    browserSession: browserSession,
+    start: ({required columns, required rows}) => startAcpSignInOverSsh(
+      activeSession,
+      command,
+      columns: columns,
+      rows: rows,
+    ),
   );
+}
+
+/// Resolves [providerId]'s own terminal recovery command (sign-in or Mac
+/// keychain unlock) and runs it directly inside [AcpSignInTerminalScreen].
+///
+/// Returns `true` when the command ran and exited with status zero, `false`
+/// when it was cancelled or failed, or `null` when [providerId] declares no
+/// recovery command for [errorKind] (callers can fall back to opening the
+/// host's regular terminal).
+Future<bool?> runAcpProviderTerminalSignIn(
+  BuildContext context,
+  WidgetRef ref, {
+  required int hostId,
+  required String providerId,
+  required String providerLabel,
+  String workingDirectory = '~',
+  AcpSessionErrorKind? errorKind,
+  SshSession? session,
+}) async {
+  final activeSession =
+      session ??
+      ref.read(sshServiceProvider).getSessionsForHost(hostId).firstOrNull;
+  final command = await resolveAcpTerminalAuthCommand(
+    providerId: providerId,
+    session: activeSession,
+    monkeyMux: ref.read(monkeyMuxServiceProvider),
+    errorKind: errorKind,
+  );
+  if (command == null) return null;
+  if (!context.mounted) return false;
+  final isKeychainUnlock = errorKind == AcpSessionErrorKind.keychainLocked;
+  final launch = AcpTerminalAuthLaunch(
+    hostId: hostId,
+    providerId: providerId,
+    providerLabel: providerLabel,
+    method: AcpAuthMethod(
+      id: isKeychainUnlock ? 'keychain-unlock' : 'provider-terminal-sign-in',
+      name: isKeychainUnlock ? 'Unlock Mac keychain' : 'Terminal sign-in',
+      type: AcpAuthMethod.terminalType,
+      description: isKeychainUnlock
+          ? 'Enter your Mac login password to unlock credentials for '
+                '$providerLabel.'
+          : null,
+    ),
+    argv: command.argv,
+    environment: const <String, String>{},
+    workingDirectory: workingDirectory.trim().isEmpty
+        ? '~'
+        : workingDirectory.trim(),
+  );
+  return runAcpTerminalSignIn(context, ref, launch, session: activeSession);
 }
 
 /// The sign-in method chooser surface.
@@ -200,6 +277,7 @@ class AcpAuthMethodSheet extends StatefulWidget {
 
 class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   AcpAuthMethod? _authenticating;
+  AcpAuthBrowserLaunch? _browserLaunch;
   AcpSessionError? _error;
   var _generation = 0;
   AcpRequestCancellation? _pendingSignIn;
@@ -221,12 +299,17 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     final generation = ++_generation;
     setState(() {
       _authenticating = method;
+      _browserLaunch = null;
       _error = null;
     });
     final cancellation = _pendingSignIn = AcpRequestCancellation();
     final error = await widget.request.authenticate(
       method,
       cancellation: cancellation,
+      onBrowserLaunch: (launch) {
+        if (!mounted || generation != _generation) return;
+        setState(() => _browserLaunch = launch);
+      },
     );
     if (identical(_pendingSignIn, cancellation)) _pendingSignIn = null;
     if (!mounted || generation != _generation) return;
@@ -237,6 +320,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     }
     setState(() {
       _authenticating = null;
+      _browserLaunch = null;
       _error = error;
     });
   }
@@ -384,7 +468,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
           onPressed: () =>
               Navigator.of(context).pop(const AcpAuthProviderCommandChosen()),
           icon: const Icon(Icons.terminal),
-          label: const Text('Copy command & open terminal'),
+          label: const Text('Sign in in terminal'),
         ),
         const SizedBox(height: FluttyTheme.spacingSm),
       ],
@@ -395,19 +479,41 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     ];
   }
 
+  Future<void> _reopenBrowserLaunch(AcpAuthBrowserLaunch browser) async {
+    final opened = await browser.reopen();
+    if (!opened && mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('Could not open sign-in page.')),
+      );
+    }
+  }
+
+  Future<void> _copyText(String text, String confirmation) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    await HapticFeedback.selectionClick();
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+        ?.showSnackBar(SnackBar(content: Text(confirmation)));
+  }
+
   List<Widget> _buildProgress(BuildContext context, AcpAuthMethod method) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final description = method.description?.trim();
+    final browser = _browserLaunch;
     return [
       Semantics(
         liveRegion: true,
-        label:
-            'Waiting for ${widget.request.providerLabel} to finish signing in',
+        label: browser != null
+            ? 'Finish signing in to ${widget.request.providerLabel} in the '
+                  'browser on this device'
+            : 'Waiting for ${widget.request.providerLabel} to finish signing in',
         child: Row(
           children: [
             Text(
-              'waiting for the agent',
+              browser != null
+                  ? 'finish sign-in in browser'
+                  : 'waiting for the agent',
               style: FluttyTheme.monoStyle.copyWith(
                 color: scheme.onSurface,
                 fontSize: 12,
@@ -434,22 +540,115 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
         ),
       ],
       const SizedBox(height: FluttyTheme.spacingMd),
-      Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.info_outline, size: 16, color: scheme.onSurfaceVariant),
-          const SizedBox(width: FluttyTheme.spacingSm),
-          Expanded(
-            child: Text(
-              'The agent runs this on the remote host. A browser it opens '
-              'appears there, not on this device.',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
+      if (browser != null)
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  browser.launched
+                      ? 'Finish signing in in the browser on this device.'
+                      : 'Open the sign-in page on this device to continue.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurface,
+                  ),
+                ),
+                if (browser.loopbackForwarded) ...[
+                  const SizedBox(height: FluttyTheme.spacingXs),
+                  Text(
+                    'Local sign-in callback is forwarded over SSH. Keep '
+                    'MonkeySSH open until sign-in finishes.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                if (browser.userCode case final code?) ...[
+                  const SizedBox(height: FluttyTheme.spacingSm),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: scheme.surface,
+                      borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+                      border: Border.all(color: scheme.outlineVariant),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: FluttyTheme.spacingSm,
+                        vertical: FluttyTheme.spacingXs,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              code,
+                              style: FluttyTheme.monoStyle.copyWith(
+                                color: scheme.onSurface,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.2,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: () =>
+                                unawaited(_copyText(code, 'Code copied')),
+                            tooltip: 'Copy sign-in code',
+                            icon: const Icon(Icons.copy_rounded, size: 18),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: FluttyTheme.spacingSm),
+                Wrap(
+                  spacing: FluttyTheme.spacingSm,
+                  runSpacing: FluttyTheme.spacingXs,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () => unawaited(_reopenBrowserLaunch(browser)),
+                      icon: const Icon(Icons.open_in_new, size: 18),
+                      label: const Text('Open sign-in page'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => unawaited(
+                        _copyText(browser.uri.toString(), 'Link copied'),
+                      ),
+                      icon: const Icon(Icons.copy_rounded, size: 18),
+                      label: const Text('Copy link'),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
-        ],
-      ),
+        )
+      else
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.info_outline, size: 16, color: scheme.onSurfaceVariant),
+            const SizedBox(width: FluttyTheme.spacingSm),
+            Expanded(
+              child: Text(
+                'Sign-in links the agent opens are redirected to the browser '
+                'on this device.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        ),
       const SizedBox(height: FluttyTheme.spacingLg),
       OutlinedButton(onPressed: _cancel, child: const Text('Cancel sign-in')),
     ];
@@ -524,7 +723,7 @@ class _AuthMethodTile extends StatelessWidget {
                       Text(
                         terminal
                             ? 'Opens sign-in terminal on this device'
-                            : 'Runs on remote host (browser opens there)',
+                            : 'Signs in through the agent (opens browser here)',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: FluttyTheme.monoStyle.copyWith(

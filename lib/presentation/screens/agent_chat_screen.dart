@@ -674,17 +674,34 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       if (widget.embedded) widget.onSessionRekeyed?.call(failedKey, next);
     }
 
+    var providerCommandRequested = false;
     try {
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
-        launch: (replace) => manager.retrySetup(
-          failedKey,
-          replace: replace,
-          chooseAuthentication: acpAuthenticationChooser(context),
-          onSessionPublished: follow,
-        ),
+        launch: (replace) {
+          providerCommandRequested = false;
+          return manager.retrySetup(
+            failedKey,
+            replace: replace,
+            chooseAuthentication: acpAuthenticationChooser(
+              context,
+              offerProviderCommand: _hasProviderSignInCommand,
+              onProviderCommand: () => providerCommandRequested = true,
+            ),
+            onSessionPublished: follow,
+          );
+        },
       );
+      if (mounted &&
+          providerCommandRequested &&
+          result is AcpSessionLaunchFailed) {
+        await _openTerminalForAuth(
+          errorKind: result.error.kind,
+          retrySetup: true,
+        );
+        return;
+      }
       // A new start that fails after its chat opened is shown by that chat;
       // when it is not on screen, a notice says so, as for any launch.
       if ((result, restarted) case (
@@ -781,10 +798,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             if (canOpenTerminal) ...[
               const SizedBox(height: FluttyTheme.spacingLg),
               OutlinedButton.icon(
-                onPressed: () =>
-                    _openTerminalForAuth(errorKind: failure.error.kind),
+                onPressed: () => unawaited(
+                  _openTerminalForAuth(
+                    errorKind: failure.error.kind,
+                    retrySetup: true,
+                  ),
+                ),
                 icon: const Icon(Icons.terminal),
-                label: const Text('Open Terminal'),
+                label: Text(_terminalAuthButtonLabel(failure.error.kind)),
               ),
             ],
             const SizedBox(height: FluttyTheme.spacingSm),
@@ -1174,7 +1195,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             _connectError = error;
           });
           if (_providerSignInRequested) {
-            await _openTerminalForAuth(errorKind: error.kind);
+            await _openTerminalForAuth(errorKind: error.kind, reconnect: true);
           }
         case AcpSessionLaunchBlocked() || null:
           setState(() => _connecting = false);
@@ -3658,9 +3679,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             const SizedBox(height: FluttyTheme.spacingLg),
             if (canOpenTerminal)
               OutlinedButton.icon(
-                onPressed: () => _openTerminalForAuth(errorKind: error.kind),
+                onPressed: () => unawaited(
+                  _openTerminalForAuth(errorKind: error.kind, reconnect: true),
+                ),
                 icon: const Icon(Icons.terminal),
-                label: const Text('Open Terminal'),
+                label: Text(_terminalAuthButtonLabel(error.kind)),
               ),
             const SizedBox(height: FluttyTheme.spacingSm),
             TextButton.icon(
@@ -3701,6 +3724,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   bool get _hasProviderSignInCommand =>
       acpTerminalAuthCommandFor(widget.providerId) != null;
 
+  String _terminalAuthButtonLabel(AcpSessionErrorKind? errorKind) {
+    final hasCommand =
+        acpTerminalAuthCommandFor(widget.providerId, errorKind: errorKind) !=
+        null;
+    if (!hasCommand) return 'Open Terminal';
+    return errorKind == AcpSessionErrorKind.keychainLocked
+        ? 'Unlock keychain'
+        : 'Sign in in terminal';
+  }
+
   /// Offers the agent's advertised sign-in methods for this session.
   ///
   /// A live connection authenticates in place; a session that is no longer
@@ -3712,7 +3745,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
     final methods = displayableAcpAuthMethods(session.authMethods);
     if (methods.isEmpty) {
-      await _openTerminalForAuth(errorKind: session.error?.kind);
+      await _openTerminalForAuth(
+        errorKind: session.error?.kind,
+        restartLiveSession: true,
+      );
       return;
     }
     final manager = ref.read(acpSessionManagerProvider);
@@ -3729,14 +3765,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             providerId: key.providerId,
             providerLabel: session.providerLabel,
             methods: methods,
-            authenticate: (method, {cancellation}) => manager
-                .authenticateSession(key, method, cancellation: cancellation),
+            authenticate: (method, {cancellation, onBrowserLaunch}) =>
+                manager.authenticateSession(
+                  key,
+                  method,
+                  cancellation: cancellation,
+                  onBrowserLaunch: onBrowserLaunch,
+                ),
           ),
         );
     if (!mounted) return;
     if (providerCommand) {
       await _openTerminalForAuth(
         errorKind: AcpSessionErrorKind.authenticationRequired,
+        restartLiveSession: true,
       );
       return;
     }
@@ -3755,28 +3797,32 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           _showSnack('Sign-in didn’t finish.');
           return;
         }
-        // The running agent may still hold its old credentials: restart it
-        // on a fresh bridge and resume this conversation there.
-        setState(() => _connecting = true);
-        final restarted = await manager.restartAfterSignIn(key);
-        if (!mounted) return;
-        setState(() => _connecting = false);
-        switch (restarted) {
-          case AcpSessionLaunchStarted(key: final next):
-            if (next != _key) {
-              setState(
-                () => _moveTo(next, manager.state.byKeyValue(next.value)),
-              );
-              if (widget.embedded) widget.onSessionChanged?.call(next);
-            }
-            _showSnack('Signed in to ${session.providerLabel}.');
-          case AcpSessionLaunchFailed(:final error):
-            _showSnack(error.message);
-          case AcpSessionLaunchBlocked():
-            _showSnack('Signed in. Reopen this chat to continue.');
-        }
+        await _restartLiveSessionAfterSignIn(session.providerLabel);
       case null:
         break;
+    }
+  }
+
+  Future<void> _restartLiveSessionAfterSignIn(String providerLabel) async {
+    final manager = ref.read(acpSessionManagerProvider);
+    final key = _key;
+    // The running agent may still hold its old credentials: restart it on a
+    // fresh bridge and resume this conversation there.
+    setState(() => _connecting = true);
+    final restarted = await manager.restartAfterSignIn(key);
+    if (!mounted) return;
+    setState(() => _connecting = false);
+    switch (restarted) {
+      case AcpSessionLaunchStarted(key: final next):
+        if (next != _key) {
+          setState(() => _moveTo(next, manager.state.byKeyValue(next.value)));
+          if (widget.embedded) widget.onSessionChanged?.call(next);
+        }
+        _showSnack('Signed in to $providerLabel.');
+      case AcpSessionLaunchFailed(:final error):
+        _showSnack(error.message);
+      case AcpSessionLaunchBlocked():
+        _showSnack('Signed in. Reopen this chat to continue.');
     }
   }
 
@@ -3814,19 +3860,52 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     );
   }
 
-  Future<void> _openTerminalForAuth({AcpSessionErrorKind? errorKind}) async {
-    await copyAcpTerminalAuthCommand(
+  Future<void> _openTerminalForAuth({
+    AcpSessionErrorKind? errorKind,
+    bool restartLiveSession = false,
+    bool retrySetup = false,
+    bool reconnect = false,
+  }) async {
+    final providerLabel =
+        _lastSession?.providerLabel ??
+        acpBuiltinProviderForId(widget.providerId)?.label ??
+        'this agent';
+    final signedIn = await runAcpProviderTerminalSignIn(
       context,
       ref,
-      providerId: widget.providerId,
       hostId: widget.hostId,
+      providerId: widget.providerId,
+      providerLabel: providerLabel,
+      workingDirectory: _lastSession?.cwd ?? '~',
       errorKind: errorKind,
     );
     if (!mounted) return;
-    if (widget.embedded) {
-      widget.onExitEmbedded?.call();
-    } else {
-      unawaited(context.push<void>('/terminal/${widget.hostId}'));
+    if (signedIn == null) {
+      if (widget.embedded) {
+        widget.onExitEmbedded?.call();
+      } else {
+        unawaited(context.push<void>('/terminal/${widget.hostId}'));
+      }
+      return;
+    }
+    if (!signedIn) {
+      _showSnack(
+        errorKind == AcpSessionErrorKind.keychainLocked
+            ? 'Keychain unlock didn’t finish.'
+            : 'Sign-in didn’t finish.',
+      );
+      return;
+    }
+    if (restartLiveSession) {
+      await _restartLiveSessionAfterSignIn(providerLabel);
+      return;
+    }
+    await ref.read(acpSessionManagerProvider).stopUnusedBridge(_key);
+    if (!mounted) return;
+    if (retrySetup) {
+      await _retrySetup();
+    } else if (reconnect) {
+      await _ensureConnected();
     }
   }
 

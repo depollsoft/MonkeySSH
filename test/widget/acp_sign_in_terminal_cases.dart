@@ -10,6 +10,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/services/acp_auth_browser_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 
 import '../helpers/mocks.dart';
@@ -234,5 +236,81 @@ void registerWidgetAcpSignInTerminalTests() {
       await tester.pump(const Duration(milliseconds: 400));
       expect(result, isFalse);
     });
+
+    test('AcpSignInBrowserOscFilter extracts split frames and rejects wrong nonces', () {
+      const nonce = 'fedcba9876543210fedcba9876543210';
+      final filter = AcpSignInBrowserOscFilter(nonce);
+      final urls = <Uri>[];
+
+      const fullFrame =
+          'before \x1b]$acpSignInBrowserOscPrefix$nonce;https://accounts.x.ai/oauth2/device?user_code=OK-1\x07 after';
+      final visible = StringBuffer();
+      for (var i = 0; i < fullFrame.length; i += 7) {
+        final end = (i + 7).clamp(0, fullFrame.length);
+        visible.write(
+          filter.process(fullFrame.substring(i, end), onUrl: urls.add),
+        );
+      }
+      visible.write(filter.flush());
+
+      expect(visible.toString(), 'before  after');
+      expect(urls, [
+        Uri.parse('https://accounts.x.ai/oauth2/device?user_code=OK-1'),
+      ]);
+
+      // Wrong nonce or unsafe scheme must never trigger onUrl.
+      urls.clear();
+      filter.process(
+        '\x1b]${acpSignInBrowserOscPrefix}wrongnonce000000;https://evil.example/x\x07'
+        '\x1b]$acpSignInBrowserOscPrefix$nonce;javascript:alert(1)\x1b\\',
+        onUrl: urls.add,
+      );
+      expect(urls, isEmpty);
+    });
+
+    testWidgets(
+      'intercepted browser-open OSC auto-opens on device via browserSession',
+      (tester) async {
+        const nonce = '0123456789abcdef0123456789abcdef';
+        final launched = <Uri>[];
+        final browserSession = AcpAuthBrowserSession(
+          urlLauncher: (uri, {required mode}) async {
+            launched.add(uri);
+            return true;
+          },
+          platform: TargetPlatform.iOS,
+        );
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              browserNonce: nonce,
+              browserSession: browserSession,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        process.emit(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;'
+          'https://accounts.x.ai/oauth2/device?user_code=AUTO-1\x07',
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(launched, [
+          Uri.parse('https://accounts.x.ai/oauth2/device?user_code=AUTO-1'),
+        ]);
+        expect(
+          find.text('https://accounts.x.ai/oauth2/device?user_code=AUTO-1'),
+          findsOneWidget,
+        );
+        process.exit.complete(0);
+        await tester.pump();
+      },
+    );
   });
 }
