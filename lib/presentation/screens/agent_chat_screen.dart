@@ -292,6 +292,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.onScrollChanged,
     this.chatActions,
     this.hostsActivityInBottomBar = false,
+    this.suppressStatusBanner = false,
     super.key,
   });
 
@@ -370,6 +371,10 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// Whether the containing bottom mux handle bar renders the compact
   /// ongoing-activity chip so this view omits its stacked activity card.
   final bool hostsActivityInBottomBar;
+
+  /// Whether the enclosing terminal shell is already showing a connection
+  /// issue overlay and this chat should hide its own duplicate status banner.
+  final bool suppressStatusBanner;
 
   @override
   ConsumerState<AgentChatScreen> createState() => _AgentChatScreenState();
@@ -2478,7 +2483,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                               )
                             else if (widget.chatActions != null)
                               _clearHostedActivityChip(),
-                            if (hasTerminalDisconnect &&
+                            if (!widget.suppressStatusBanner &&
+                                hasTerminalDisconnect &&
                                 composerVisible &&
                                 constraints.maxHeight >= 260)
                               Padding(
@@ -2787,6 +2793,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     required double gutter,
     required bool hasVisiblePendingCard,
   }) {
+    if (widget.suppressStatusBanner) return null;
     // A read-only chat explains itself beside the composer instead.
     if (session.remoteWriter != null) return null;
     if (session.status != AcpConnectionStatus.ready) {

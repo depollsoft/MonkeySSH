@@ -805,14 +805,26 @@ String buildAgentChatLocation({
 ///
 /// The native session is selected inside its owning terminal, preserving the
 /// window and connection controls.
-String buildAcpNotificationLocation(AcpNotificationPayload payload) => Uri(
-  path: '/terminal/${payload.hostId}',
-  queryParameters: <String, String>{
-    acpAgentChatProviderQueryKey: payload.providerId,
-    acpAgentChatBridgeQueryKey: payload.bridgeId,
-    acpAgentChatSessionQueryKey: payload.acpSessionId,
-  },
-).toString();
+String buildAcpNotificationLocation(AcpNotificationPayload payload) {
+  final sessionName = payload.tmuxSessionName?.trim();
+  final windowId = payload.tmuxWindowId?.trim();
+  return Uri(
+    path: '/terminal/${payload.hostId}',
+    queryParameters: <String, String>{
+      if (sessionName != null && sessionName.isNotEmpty) ...<String, String>{
+        'tmuxSession': sessionName,
+        if (windowId != null &&
+            isValidTmuxWindowId(windowId)) ...<String, String>{
+          'tmuxWindow': '0',
+          'tmuxWindowId': windowId,
+        },
+      },
+      acpAgentChatProviderQueryKey: payload.providerId,
+      acpAgentChatBridgeQueryKey: payload.bridgeId,
+      acpAgentChatSessionQueryKey: payload.acpSessionId,
+    },
+  ).toString();
+}
 
 /// Service for showing local notifications inside the app.
 class LocalNotificationService {

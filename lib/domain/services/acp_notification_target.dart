@@ -58,7 +58,9 @@ Future<int?> _resolveNativeAcpConnection({
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
 }) async {
   final candidates =
-      sessions.where((session) => session.hostId == hostId).toList()
+      sessions
+          .where((session) => session.hostId == hostId && !session.isClosing)
+          .toList()
         ..sort((a, b) {
           final aFocused = matchesFocus(a);
           final bFocused = matchesFocus(b);
