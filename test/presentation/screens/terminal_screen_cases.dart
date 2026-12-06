@@ -14467,6 +14467,206 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
+      testWidgets(
+        'MonkeyMux detach exits active native chat after bounded false attach '
+        'probes even while workspace lists it',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const bridgeId = 'cccc7777dddd6666eeee5555ffff4444';
+          final key = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: bridgeId,
+            acpSessionId: 'bounded-detach-session',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [fakeAcpSession(key: key, title: 'Active native chat')],
+          );
+          addTearDown(acpManager.dispose);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          const windows = [
+            TmuxWindow(
+              index: 0,
+              id: '@1',
+              name: 'Copilot',
+              isActive: true,
+              nativeAcpBridgeId: bridgeId,
+              nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+              currentPath: '/work/MonkeySSH',
+            ),
+          ];
+          var attached = true;
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => attached);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {});
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+          );
+          await _settle(tester);
+
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+
+          // Client detaches from MonkeyMux while the server workspace still
+          // lists the native window.
+          attached = false;
+          for (var i = 0; i < 3; i++) {
+            await tester.pump(const Duration(seconds: 5));
+            await tester.pump();
+          }
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+
+          // The 4th consecutive false probe exceeds the grace window and exits
+          // both the bar and the native chat cleanly.
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pump();
+
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsNothing);
+          expect(find.byType(AgentChatScreen), findsNothing);
+        },
+      );
+
+      testWidgets(
+        'failed direct native window open clears auto-open guard so the next '
+        'window update retries',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final windowEvents =
+              StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(windowEvents.close);
+          const bridgeId = 'dddd6666eeee5555ffff4444aaaa3333';
+          final key = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: bridgeId,
+            acpSessionId: 'retry-after-failed-open-session',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [fakeAcpSession(key: key, title: 'Retryable chat')],
+          );
+          addTearDown(acpManager.dispose);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          const shellWindow = TmuxWindow(
+            index: 0,
+            id: '@0',
+            name: 'shell',
+            isActive: true,
+          );
+          const nativeWindow = TmuxWindow(
+            index: 1,
+            id: '@1',
+            name: 'Copilot',
+            isActive: false,
+            nativeAcpBridgeId: bridgeId,
+            nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+            currentPath: '/work/MonkeySSH',
+          );
+          var selectAttempts = 0;
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => const [shellWindow, nativeWindow]);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => windowEvents.stream);
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {
+            selectAttempts++;
+            if (selectAttempts == 1) {
+              throw Exception('transient select-window failure');
+            }
+          });
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+          );
+          await _settle(tester);
+
+          final activeNativeWindows = [
+            shellWindow.copyWith(isActive: false),
+            nativeWindow.copyWith(isActive: true),
+          ];
+          windowEvents.add(TmuxWindowListEvent(activeNativeWindows));
+          await _settle(tester);
+
+          expect(selectAttempts, 1);
+          expect(find.byType(AgentChatScreen), findsNothing);
+
+          // A subsequent window update for the same bridge must retry opening
+          // instead of skipping it as already auto-opened.
+          windowEvents.add(
+            TmuxWindowListEvent([
+              shellWindow.copyWith(isActive: false),
+              const TmuxWindow(
+                index: 1,
+                id: '@1',
+                name: 'Copilot 2',
+                isActive: true,
+                nativeAcpBridgeId: bridgeId,
+                nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+                currentPath: '/work/MonkeySSH',
+              ),
+            ]),
+          );
+          await _settle(tester);
+
+          expect(selectAttempts, 2);
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+        },
+      );
+
       // A native chat over a shell window hides the terminal, which drops
       // output instead of parsing it, including the replay of a window created
       // from the chat. Returning must not leave the screen from before it.

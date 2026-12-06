@@ -7654,21 +7654,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _hasActiveNativeWindowForHost(int hostId) =>
       _activeNativeAcpSessionKey?.hostId == hostId;
 
-  bool _monkeyMuxWindowsContainActiveNativeSession(
-    SshSession session,
-    Iterable<TmuxWindow> windows,
-  ) {
-    final activeNativeKey = _activeNativeAcpSessionKey;
-    if (activeNativeKey == null || activeNativeKey.hostId != session.hostId) {
-      return false;
-    }
-    return windows.any(
-      (window) =>
-          window.nativeAcpBridgeId == activeNativeKey.bridgeId &&
-          window.nativeAcpProviderId == activeNativeKey.providerId,
-    );
-  }
-
   Future<void> _verifyTmuxForegroundSession(
     SshSession session,
     String sessionName,
@@ -7722,33 +7707,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (foregroundMatches) {
         _monkeyMuxForegroundFalseProbeCount = 0;
+        if (!_tmuxOwnershipConfirmed ||
+            _unconfirmedNotificationReuseConnectionId == session.connectionId) {
+          _latchConfirmedTmuxOwnership(session, sessionName);
+        }
         DiagnosticsLogService.instance.debug(
           'tmux.ui',
           'foreground_verified',
           fields: {'connectionId': session.connectionId},
         );
         return;
-      }
-
-      if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
-          _hasActiveNativeWindowForHost(session.hostId)) {
-        final windows = await mux.listWindows(session, sessionName);
-        if (!mounted ||
-            generation != _tmuxForegroundVerificationGeneration ||
-            _connectionId != session.connectionId ||
-            !_isTmuxActive ||
-            _tmuxSessionName != sessionName) {
-          return;
-        }
-        if (_monkeyMuxWindowsContainActiveNativeSession(session, windows)) {
-          _monkeyMuxForegroundFalseProbeCount = 0;
-          DiagnosticsLogService.instance.debug(
-            'tmux.ui',
-            'foreground_verified_by_native_window',
-            fields: {'connectionId': session.connectionId},
-          );
-          return;
-        }
       }
 
       _monkeyMuxForegroundFalseProbeCount += 1;
@@ -7990,7 +7958,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
         var active = false;
         final String? foregroundSessionName;
-        List<TmuxWindow>? prefetchedWindows;
         try {
           if (muxBackend == RemoteMuxBackend.monkeyMux &&
               candidateSessionName != null) {
@@ -7998,19 +7965,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               session,
               candidateSessionName,
             );
-            if (!active && _hasActiveNativeWindowForHost(session.hostId)) {
-              final windows = await mux.listWindows(
-                session,
-                candidateSessionName,
-              );
-              if (_monkeyMuxWindowsContainActiveNativeSession(
-                session,
-                windows,
-              )) {
-                active = true;
-                prefetchedWindows = windows;
-              }
-            }
             foregroundSessionName = active ? candidateSessionName : null;
           } else {
             foregroundSessionName = await mux.foregroundSessionNameOrThrow(
@@ -8076,29 +8030,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         confirmedOwnedSessionName = sessionName;
 
         final List<TmuxWindow> windows;
-        if (prefetchedWindows != null) {
-          windows = prefetchedWindows;
-        } else {
-          try {
-            windows = await mux.listWindows(
-              session,
-              sessionName,
-              extraFlags: muxBackend == RemoteMuxBackend.tmux
-                  ? host?.tmuxExtraFlags
-                  : null,
-            );
-          } on Object catch (error) {
-            hadDetectionFailure = true;
-            DiagnosticsLogService.instance.warning(
-              'tmux.ui',
-              'detection_windows_failed',
-              fields: {
-                'connectionId': session.connectionId,
-                'errorType': error.runtimeType,
-              },
-            );
-            continue;
-          }
+        try {
+          windows = await mux.listWindows(
+            session,
+            sessionName,
+            extraFlags: muxBackend == RemoteMuxBackend.tmux
+                ? host?.tmuxExtraFlags
+                : null,
+          );
+        } on Object catch (error) {
+          hadDetectionFailure = true;
+          DiagnosticsLogService.instance.warning(
+            'tmux.ui',
+            'detection_windows_failed',
+            fields: {
+              'connectionId': session.connectionId,
+              'errorType': error.runtimeType,
+            },
+          );
+          continue;
         }
         if (!isCurrentDetection()) {
           return false;
@@ -10406,7 +10356,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         );
         completer.complete();
       } on Object catch (error, stackTrace) {
-        if (requestGeneration == _nativeAcpWindowRequestGeneration &&
+        if (requestedGeneration == _nativeAcpWindowRequestGeneration &&
             _autoOpenedNativeAcpBridgeId == bridgeId &&
             _activeNativeAcpSessionKey?.bridgeId != bridgeId) {
           _autoOpenedNativeAcpBridgeId = null;
