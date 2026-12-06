@@ -1265,6 +1265,7 @@ class WorkflowContractsTest(unittest.TestCase):
         )
         gate = ci_jobs['ci']
         self.assertEqual(gate['permissions'], {
+            'actions': 'read',
             'checks': 'read',
             'contents': 'read',
             'issues': 'write',
@@ -1288,6 +1289,8 @@ class WorkflowContractsTest(unittest.TestCase):
 
     def test_ci_gate_unrelated_label_preserves_prior_status_and_blocks_missing(self):
         gate_script = self.workflows['ci.yml']['jobs']['ci']['steps'][0]['run']
+        self.assertIn('check_name=Detect%20Changes&filter=all', gate_script)
+        self.assertIn('check_name=CI&filter=all', gate_script)
         base_env = {
             'GITHUB_REPOSITORY': 'depollsoft/MonkeySSH',
             'PR_HEAD_SHA': 'a' * 40,
@@ -1313,18 +1316,67 @@ class WorkflowContractsTest(unittest.TestCase):
             'LINUX_RESULT': 'skipped',
         }
 
-        def run_gate(event_label, pages_json, gh_exit=0, event_name='pull_request', changes_result='skipped'):
+        def ck(check_id, run_id, status='completed', conclusion='success', app='github-actions'):
+            url = (
+                f'https://github.com/depollsoft/MonkeySSH/actions/runs/{run_id}/job/{check_id}'
+                if app == 'github-actions' else f'https://example.com/{check_id}'
+            )
+            return {
+                'id': check_id,
+                'app': {'slug': app},
+                'status': status,
+                'conclusion': conclusion,
+                'details_url': url,
+            }
+
+        def wf_run(run_id, status='completed', conclusion='success', event='pull_request'):
+            return {'id': run_id, 'status': status, 'conclusion': conclusion, 'event': event}
+
+        def run_gate(
+            event_label,
+            runs_pages=None,
+            dc_pages=None,
+            ci_pages=None,
+            fail_on='',
+            event_name='pull_request',
+            changes_result='skipped',
+        ):
+            def encode(pages, key):
+                if pages is None:
+                    return json.dumps({key: []})
+                if isinstance(pages, str):
+                    return pages
+                return '\n'.join(json.dumps({key: page}) for page in pages)
+
             with tempfile.TemporaryDirectory() as temp:
                 bin_dir = Path(temp)
+                (bin_dir / 'runs.json').write_text(encode(runs_pages, 'workflow_runs'))
+                (bin_dir / 'dc.json').write_text(encode(dc_pages, 'check_runs'))
+                (bin_dir / 'ci.json').write_text(encode(ci_pages, 'check_runs'))
                 gh = bin_dir / 'gh'
                 gh.write_text(
                     '#!/bin/sh\n'
-                    'cat "$FAKE_GH_BODY"\n'
-                    'exit "$FAKE_GH_EXIT"\n',
+                    'endpoint="$3"\n'
+                    'case "$endpoint" in\n'
+                    '  *"/actions/workflows/ci.yml/runs?"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "runs" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/runs.json"\n'
+                    '    ;;\n'
+                    '  *"check_name=Detect%20Changes&filter=all"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "dc" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/dc.json"\n'
+                    '    ;;\n'
+                    '  *"check_name=CI&filter=all"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "ci" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/ci.json"\n'
+                    '    ;;\n'
+                    '  *)\n'
+                    '    echo "unexpected endpoint: $endpoint" >&2\n'
+                    '    exit 2\n'
+                    '    ;;\n'
+                    'esac\n',
                 )
                 gh.chmod(0o755)
-                body = bin_dir / 'pages.json'
-                body.write_text(pages_json)
                 env = {
                     **os.environ,
                     **base_env,
@@ -1332,8 +1384,8 @@ class WorkflowContractsTest(unittest.TestCase):
                     'EVENT_NAME': event_name,
                     'EVENT_LABEL': event_label,
                     'CHANGES_RESULT': changes_result,
-                    'FAKE_GH_BODY': str(body),
-                    'FAKE_GH_EXIT': str(gh_exit),
+                    'FAKE_DIR': str(bin_dir),
+                    'FAKE_FAIL_ON': fail_on,
                 }
                 return subprocess.run(
                     ['bash', '-e', '-c', gate_script],
@@ -1342,50 +1394,104 @@ class WorkflowContractsTest(unittest.TestCase):
                     env=env,
                 )
 
-        # No prior CI check run: unrelated label must fail closed, not bypass.
-        res = run_gate('bug', json.dumps({'check_runs': []}))
+        # No prior validation run: unrelated label must fail closed, not bypass.
+        res = run_gate('bug')
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("ready-for-ci", res.stdout)
+        self.assertIn('ready-for-ci', res.stdout)
+        self.assertIn('latest validation state: missing', res.stdout)
 
-        # Prior CI check run failed (and current run's own check is ignored).
-        pages = json.dumps({'check_runs': [
-            {'id': 10, 'app': {'slug': 'github-actions'}, 'status': 'completed',
-             'conclusion': 'success', 'details_url': 'https://github.com/x/y/actions/runs/100/job/10'},
-            {'id': 20, 'app': {'slug': 'github-actions'}, 'status': 'completed',
-             'conclusion': 'failure', 'details_url': 'https://github.com/x/y/actions/runs/200/job/20'},
-            {'id': 30, 'app': {'slug': 'third-party-app'}, 'status': 'completed',
-             'conclusion': 'success', 'details_url': 'https://example.com/30'},
-            {'id': 40, 'app': {'slug': 'github-actions'}, 'status': 'completed',
-             'conclusion': 'success', 'details_url': 'https://github.com/x/y/actions/runs/999/job/40'},
-        ]})
-        res = run_gate('bug', pages)
-        self.assertNotEqual(res.returncode, 0)
-
-        # Prior completed GitHub Actions CI run succeeded across paginated output.
-        paginated = (
-            json.dumps({'check_runs': [
-                {'id': 10, 'app': {'slug': 'github-actions'}, 'status': 'completed',
-                 'conclusion': 'failure', 'details_url': 'https://github.com/x/y/actions/runs/100/job/10'},
-            ]}) + '\n' +
-            json.dumps({'check_runs': [
-                {'id': 25, 'app': {'slug': 'github-actions'}, 'status': 'completed',
-                 'conclusion': 'success', 'details_url': 'https://github.com/x/y/actions/runs/250/job/25'},
-                {'id': 26, 'app': {'slug': 'github-actions'}, 'status': 'in_progress',
-                 'conclusion': None, 'details_url': 'https://github.com/x/y/actions/runs/260/job/26'},
-            ]})
+        # Prior validation A passed, then active validation B is still running:
+        # unrelated label must fail closed rather than copying A's stale success.
+        res = run_gate(
+            'bug',
+            runs_pages=[[wf_run(100), wf_run(200, status='in_progress', conclusion=None)]],
+            dc_pages=[[ck(10, 100), ck(20, 200)]],
+            ci_pages=[[ck(15, 100)]],
         )
-        res = run_gate('enhancement', paginated)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: active', res.stdout)
+
+        # Prior validation A passed, unrelated-label run C copied A with a higher
+        # CI check ID, and newer validation B failed: C (skipped Detect Changes)
+        # must be ignored so B's failure is not masked.
+        res = run_gate(
+            'bug',
+            runs_pages=[[wf_run(100), wf_run(200, conclusion='failure'), wf_run(300), wf_run(999)]],
+            dc_pages=[[
+                ck(10, 100),
+                ck(20, 200),
+                ck(30, 300, conclusion='skipped'),
+                ck(90, 999, conclusion='skipped'),
+            ]],
+            ci_pages=[[
+                ck(15, 100),
+                ck(25, 200, conclusion='failure'),
+                ck(35, 300, conclusion='success'),
+                ck(40, 400, conclusion='success', app='third-party-app'),
+                ck(95, 999, conclusion='success'),
+            ]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: failure', res.stdout)
+
+        # Prior validation succeeded across paginated output (even after an
+        # earlier cancelled validation run and alongside unrelated-label runs).
+        res = run_gate(
+            'enhancement',
+            runs_pages=[
+                [wf_run(100, conclusion='cancelled'), wf_run(150)],
+                [wf_run(250), wf_run(260, conclusion='failure'), wf_run(999)],
+            ],
+            dc_pages=[
+                [ck(10, 100, conclusion='cancelled'), ck(15, 150, conclusion='skipped')],
+                [ck(20, 250), ck(26, 260, conclusion='skipped'), ck(90, 999, conclusion='skipped')],
+            ],
+            ci_pages=[
+                [ck(11, 100, conclusion='cancelled'), ck(16, 150)],
+                [ck(25, 250), ck(27, 260, conclusion='failure'), ck(95, 999)],
+            ],
+        )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn('Preserving prior passing CI check', res.stdout)
 
-        # API error fails closed even if stdout contains stale data.
-        res = run_gate('enhancement', paginated, gh_exit=1)
+        # Re-running failed jobs on an earlier failed validation run A produces a
+        # higher CI check ID than B's failure and preserves green once completed.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100), wf_run(200, conclusion='failure')]],
+            dc_pages=[[ck(10, 100), ck(20, 200)]],
+            ci_pages=[[ck(15, 100, conclusion='failure'), ck(25, 200, conclusion='failure'), ck(35, 100)]],
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # While a re-run of A is still in_progress, fail closed even if an earlier
+        # attempt succeeded.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, status='in_progress', conclusion=None)]],
+            dc_pages=[[ck(10, 100)]],
+            ci_pages=[[ck(15, 100)]],
+        )
         self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: active', res.stdout)
+
+        # API error on any lookup fails closed.
+        for fail_target in ['runs', 'dc', 'ci']:
+            with self.subTest(fail_target=fail_target):
+                res = run_gate(
+                    'enhancement',
+                    runs_pages=[[wf_run(100)]],
+                    dc_pages=[[ck(10, 100)]],
+                    ci_pages=[[ck(15, 100)]],
+                    fail_on=fail_target,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('latest validation state: api_error', res.stdout)
 
         # Defense in depth: ready-for-ci PR run requires changes == success.
-        res = run_gate('ready-for-ci', '', changes_result='skipped')
+        res = run_gate('ready-for-ci', changes_result='skipped')
         self.assertNotEqual(res.returncode, 0)
-        res = run_gate('ready-for-ci', '', changes_result='success')
+        res = run_gate('ready-for-ci', changes_result='success')
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_ci_gate_clear_label_handles_200_204_404_and_fails_on_500(self):

@@ -1502,6 +1502,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
+      actions: read
       checks: read
       contents: read
       issues: write
@@ -1535,26 +1536,77 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$EVENT_LABEL" != "ready-for-ci" ]; then
             # Unrelated label event (for example bug or dependencies): heavy
-            # jobs were skipped. Preserve the latest completed CI check on this
-            # exact commit so adding a label neither bypasses a missing/failing
-            # check nor clobbers an already-passing CI run.
-            prior_conclusion=""
-            if pages="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${PR_HEAD_SHA}/check-runs?check_name=CI&per_page=100" 2>/dev/null)"; then
-              prior_conclusion="$(
-                printf '%s\n' "$pages" | jq -rs --arg run_path "/runs/${CURRENT_RUN_ID}/" '
-                  [.[].check_runs[]?
-                    | select(.app.slug == "github-actions"
-                      and .status == "completed"
-                      and ((.details_url // "") | contains($run_path) | not))]
-                  | sort_by(.id) | last | .conclusion // ""
+            # jobs were skipped. Inspect all pull_request CI workflow runs and
+            # full check-run history (filter=all) on this exact commit so we
+            # consider only real validation runs (Detect Changes not skipped),
+            # fail closed while any validation run is active, and never let a
+            # prior unrelated-label run mask a newer validation result.
+            prior_state="missing"
+            if runs_pages="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${PR_HEAD_SHA}&event=pull_request&per_page=100" 2>/dev/null)" \
+              && dc_pages="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${PR_HEAD_SHA}/check-runs?check_name=Detect%20Changes&filter=all&per_page=100" 2>/dev/null)" \
+              && ci_pages="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${PR_HEAD_SHA}/check-runs?check_name=CI&filter=all&per_page=100" 2>/dev/null)"; then
+              prior_state="$(
+                jq -nr \
+                  --arg current_run_id "${CURRENT_RUN_ID}" \
+                  --slurpfile runs <(printf '%s\n' "$runs_pages") \
+                  --slurpfile dc <(printf '%s\n' "$dc_pages") \
+                  --slurpfile ci <(printf '%s\n' "$ci_pages") '
+                  def extract_run_id:
+                    ((.details_url // "") | [capture("/actions/runs/(?<id>[0-9]+)/").id] | first // null);
+
+                  def gh_checks($pages):
+                    [$pages[].check_runs[]?
+                      | select(.app.slug == "github-actions")
+                      | . + {run_id: extract_run_id}
+                      | select(.run_id != null and .run_id != $current_run_id)];
+
+                  (gh_checks($dc)) as $all_dc
+                  | (gh_checks($ci)) as $all_ci
+                  | [$runs[].workflow_runs[]?
+                      | (.id | tostring) as $rid
+                      | select($rid != $current_run_id)
+                      | {
+                          run: .,
+                          dc: ([$all_dc[] | select(.run_id == $rid)] | sort_by(.id) | last),
+                          ci: ([$all_ci[] | select(.run_id == $rid)] | sort_by(.id) | last)
+                        }
+                      | select(
+                          if .run.status != "completed" then
+                            (.dc == null or .dc.conclusion != "skipped")
+                          else
+                            (.dc != null and .dc.conclusion != "skipped")
+                          end
+                        )] as $validations
+                  | if ($validations | length) == 0 then
+                      "missing"
+                    elif any($validations[];
+                      .run.status != "completed"
+                      or (.dc != null and .dc.status != "completed")
+                      or (.ci != null and .ci.status != "completed")
+                    ) then
+                      "active"
+                    else
+                      ($validations | max_by([(.ci.id // 0), .dc.id] | max)) as $latest
+                      | if $latest.run.conclusion == "success"
+                          and $latest.dc.conclusion == "success"
+                          and $latest.ci != null
+                          and $latest.ci.status == "completed"
+                          and $latest.ci.conclusion == "success"
+                          and $latest.ci.id > $latest.dc.id
+                        then "success"
+                        else ($latest.ci.conclusion // $latest.run.conclusion // $latest.dc.conclusion // "failed")
+                        end
+                    end
                 '
               )"
+            else
+              prior_state="api_error"
             fi
-            if [ "$prior_conclusion" = "success" ]; then
+            if [ "$prior_state" = "success" ]; then
               echo "✅ Preserving prior passing CI check on ${PR_HEAD_SHA} (ignored label '${EVENT_LABEL}')."
               exit 0
             fi
-            echo "::notice::CI runs on pull requests when the 'ready-for-ci' label is added (ignored label '${EVENT_LABEL}')."
+            echo "::notice::CI runs on pull requests when the 'ready-for-ci' label is added (ignored label '${EVENT_LABEL}'; latest validation state: ${prior_state})."
             exit 1
           fi
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$CHANGES_RESULT" != "success" ]; then

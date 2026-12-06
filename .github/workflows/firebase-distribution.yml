@@ -110,6 +110,23 @@ jobs:
                   !/-android-(?:arm|arm64|x64|ia32)$/.test(artifact.name),
                 ) ?? aabArtifacts[0];
               if (!aab) {
+                const jobs = await github.paginate(
+                  github.rest.actions.listJobsForWorkflowRunAttempt,
+                  {
+                    owner,
+                    repo,
+                    run_id: workflowRun.id,
+                    attempt_number: workflowRun.run_attempt ?? 1,
+                    per_page: 100,
+                  },
+                );
+                if (jobs.length > 0 && jobs.every((job) => job.conclusion === 'skipped')) {
+                  core.notice(
+                    `Skipping ${sourceWorkflow} run ${workflowRun.id}; all preview jobs were skipped.`,
+                  );
+                  core.setOutput('should-distribute', 'false');
+                  return;
+                }
                 core.setFailed(`Preview run ${workflowRun.id} is missing Android artifacts.`);
                 return;
               }
