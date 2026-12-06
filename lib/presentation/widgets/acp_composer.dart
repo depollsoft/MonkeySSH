@@ -2164,15 +2164,49 @@ class _PrimaryActionButton extends StatefulWidget {
 ///
 /// Ordered top-to-bottom so [steer] sits nearest the button and a short upward
 /// swipe lands straight on it.
-enum _SendOption { queue, steer }
+enum _SendOption {
+  queue,
+  steer;
+
+  IconData get icon => switch (this) {
+    _SendOption.queue => Icons.schedule_send_rounded,
+    _SendOption.steer => Icons.turn_right_rounded,
+  };
+
+  String get label => switch (this) {
+    _SendOption.queue => 'Queue message',
+    _SendOption.steer => 'Steer now',
+  };
+
+  Key get itemKey => switch (this) {
+    _SendOption.queue => const ValueKey('acp-send-option-queue'),
+    _SendOption.steer => const ValueKey('acp-send-option-steer'),
+  };
+}
 
 enum _SendOptionsMenuMode { drag, sticky }
 
+class _SendOptionsMenuLayout {
+  const _SendOptionsMenuLayout({required this.rect, required this.rowHeights});
+
+  final Rect rect;
+  final Map<_SendOption, double> rowHeights;
+
+  double rowHeight(_SendOption option) =>
+      rowHeights[option] ?? TerminalMenuStyles.itemHeight;
+}
+
 class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
-  static const _menuWidth = 200.0;
+  static const _menuMinWidth = 200.0;
   static const _menuGap = TerminalMenuStyles.cascadeGap;
   static const _menuScreenMargin = TerminalMenuStyles.screenMargin;
   static const _menuBorderWidth = 1.0;
+  static const _menuItemVerticalPadding = 4.0;
+  static const _menuRowChromeWidth =
+      2 * _menuBorderWidth +
+      2 * TerminalMenuStyles.itemHorizontalPadding +
+      TerminalMenuStyles.iconSize +
+      TerminalMenuStyles.iconLabelGap;
 
   final _buttonAnchorKey = GlobalKey();
   final _overlayController = OverlayPortalController();
@@ -2188,18 +2222,20 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
   _SendOptionsMenuMode? _menuMode;
   _SendOption? _highlightedOption;
   bool _openedByKeyboard = false;
+  bool _escapeHandlerListening = false;
   int? _steerablePressPointer;
   bool _steerableEligibilityLost = false;
 
-  double get _menuHeight =>
-      _SendOption.values.length * TerminalMenuStyles.itemHeight +
-      2 * _menuBorderWidth;
-
-  bool _isOptionEnabled(_SendOption option) => switch (option) {
-    _SendOption.queue =>
-      widget.canSend && !widget.shellMode && !widget.editingQueued,
-    _SendOption.steer => widget.onSteer != null,
-  };
+  bool _isOptionEnabled(_SendOption option) {
+    if (_menuMode == _SendOptionsMenuMode.drag && _steerableEligibilityLost) {
+      return false;
+    }
+    return switch (option) {
+      _SendOption.queue =>
+        widget.canSend && !widget.shellMode && !widget.editingQueued,
+      _SendOption.steer => widget.onSteer != null,
+    };
+  }
 
   @override
   void didChangeDependencies() {
@@ -2222,6 +2258,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
 
   @override
   void dispose() {
+    _setEscapeHandlerListening(false);
     if (_menuMode != null) {
       _menuMode = null;
       _selectorScope?.onSelectorClosed();
@@ -2229,6 +2266,27 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
     _buttonFocusNode.dispose();
     _menuFocusNode.dispose();
     super.dispose();
+  }
+
+  void _setEscapeHandlerListening(bool listen) {
+    if (listen == _escapeHandlerListening) return;
+    _escapeHandlerListening = listen;
+    if (listen) {
+      HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
+    } else {
+      HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+    }
+  }
+
+  bool _handleGlobalKeyEvent(KeyEvent event) {
+    if (!mounted || _menuMode == null) return false;
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape) {
+      return false;
+    }
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    _closeMenu(restoreFocus: true);
+    return true;
   }
 
   bool _isContextMenuKey(KeyEvent event) {
@@ -2306,80 +2364,246 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
     return renderObject.localToGlobal(Offset.zero) & renderObject.size;
   }
 
-  /// Menu bounds in [overlayBox] coordinates: above the button and aligned to
-  /// its end edge when there is room.
+  Rect? _usableOverlayRect(RenderBox overlayBox) {
+    final overlayContext = Overlay.maybeOf(context)?.context;
+    final overlayMedia = overlayContext == null
+        ? null
+        : MediaQuery.maybeOf(overlayContext);
+    final localMedia = MediaQuery.maybeOf(context);
+    double edgeInset(double Function(EdgeInsets) select) {
+      var inset = 0.0;
+      if (overlayMedia != null) {
+        inset = math.max(
+          inset,
+          math.max(
+            select(overlayMedia.padding),
+            select(overlayMedia.viewInsets),
+          ),
+        );
+      }
+      if (localMedia != null) {
+        inset = math.max(
+          inset,
+          math.max(select(localMedia.padding), select(localMedia.viewInsets)),
+        );
+      }
+      return inset;
+    }
+
+    final overlaySize = overlayBox.size;
+    final left = _menuScreenMargin + edgeInset((insets) => insets.left);
+    final top = _menuScreenMargin + edgeInset((insets) => insets.top);
+    final right =
+        overlaySize.width -
+        _menuScreenMargin -
+        edgeInset((insets) => insets.right);
+    final bottom =
+        overlaySize.height -
+        _menuScreenMargin -
+        edgeInset((insets) => insets.bottom);
+    if (right <= left || bottom <= top) return null;
+    return Rect.fromLTRB(left, top, right, bottom);
+  }
+
+  ({double width, double height, Map<_SendOption, double> rowHeights})?
+  _measureMenu(double maxWidth) {
+    if (maxWidth <= _menuRowChromeWidth) return null;
+    final textStyle = DefaultTextStyle.of(context).style
+        .merge(TerminalMenuStyles.itemTextStyle(context, emphasized: true));
+    final textScaler = MediaQuery.textScalerOf(context);
+    final textDirection = Directionality.of(context);
+    final locale = Localizations.maybeLocaleOf(context);
+    final textHeightBehavior = DefaultTextHeightBehavior.maybeOf(context);
+
+    var maxNaturalLabelWidth = 0.0;
+    for (final option in _SendOption.values) {
+      final painter = TextPainter(
+        text: TextSpan(text: option.label, style: textStyle),
+        textDirection: textDirection,
+        textScaler: textScaler,
+        locale: locale,
+        textHeightBehavior: textHeightBehavior,
+      );
+      try {
+        painter.layout();
+        maxNaturalLabelWidth = math.max(
+          maxNaturalLabelWidth,
+          painter.width.ceilToDouble(),
+        );
+      } finally {
+        painter.dispose();
+      }
+    }
+
+    final preferredWidth = math.max(
+      _menuMinWidth,
+      maxNaturalLabelWidth + _menuRowChromeWidth + 1.0,
+    );
+    final width = math.min(preferredWidth, maxWidth);
+    final labelMaxWidth = width - _menuRowChromeWidth;
+    final baseFontSize = textStyle.fontSize ?? 14.0;
+    final minReadableLabelWidth = math.max<double>(
+      48,
+      textScaler.scale(baseFontSize) * 2,
+    );
+    if (labelMaxWidth < minReadableLabelWidth) return null;
+
+    final rowHeights = <_SendOption, double>{};
+    var totalHeight = 2 * _menuBorderWidth;
+    for (final option in _SendOption.values) {
+      final painter = TextPainter(
+        text: TextSpan(text: option.label, style: textStyle),
+        textDirection: textDirection,
+        textScaler: textScaler,
+        locale: locale,
+        textHeightBehavior: textHeightBehavior,
+      );
+      try {
+        painter.layout(maxWidth: math.max(0, labelMaxWidth - 1.0));
+        final rowHeight = math.max(
+          TerminalMenuStyles.itemHeight,
+          painter.height.ceilToDouble() + 2 * _menuItemVerticalPadding,
+        );
+        rowHeights[option] = rowHeight;
+        totalHeight += rowHeight;
+      } finally {
+        painter.dispose();
+      }
+    }
+    return (width: width, height: totalHeight, rowHeights: rowHeights);
+  }
+
+  /// Menu bounds and row heights in [overlayBox] coordinates: above the button
+  /// and aligned to its end edge when there is room within safe-area and
+  /// keyboard insets.
   ///
   /// Like the keyboard toolbar's Paste menu, this never opens over the button:
-  /// on a short viewport with the keyboard up it sits beside the button instead
-  /// of clamping down over it, so releasing in place never triggers an option.
-  Rect? _menuRectInOverlay(RenderBox overlayBox) {
+  /// when usable space above is too short it fits beside the button within the
+  /// available side width, or returns `null` when it cannot fit without
+  /// overlapping.
+  _SendOptionsMenuLayout? _menuLayoutInOverlay(RenderBox overlayBox) {
     final buttonRect = _buttonGlobalRect();
     if (buttonRect == null) return null;
-    final overlaySize = overlayBox.size;
+    final usableRect = _usableOverlayRect(overlayBox);
+    if (usableRect == null) return null;
+
     final topLeft = overlayBox.globalToLocal(buttonRect.topLeft);
     final bottomRight = overlayBox.globalToLocal(buttonRect.bottomRight);
     final targetRect = Rect.fromPoints(topLeft, bottomRight);
-    const margin = _menuScreenMargin;
-    final width = math.min(
-      _menuWidth,
-      math.max<double>(0, overlaySize.width - 2 * margin),
-    );
-    final height = _menuHeight;
-    final maxLeft = math.max(margin, overlaySize.width - width - margin);
     final isRtl = Directionality.of(context) == TextDirection.rtl;
-    final top = targetRect.top - _menuGap - height;
-    if (top >= margin) {
-      final preferredLeft = isRtl ? targetRect.left : targetRect.right - width;
-      return Rect.fromLTWH(
-        preferredLeft.clamp(margin, maxLeft),
-        top,
-        width,
-        height,
+
+    final aboveBottom = math.min(targetRect.top - _menuGap, usableRect.bottom);
+    final aboveHeight = aboveBottom - usableRect.top;
+    final aboveMeasure = _measureMenu(usableRect.width);
+    if (aboveMeasure != null && aboveMeasure.height <= aboveHeight) {
+      final preferredLeft = isRtl
+          ? targetRect.left
+          : targetRect.right - aboveMeasure.width;
+      final maxLeft = usableRect.right - aboveMeasure.width;
+      return _SendOptionsMenuLayout(
+        rect: Rect.fromLTWH(
+          preferredLeft.clamp(usableRect.left, maxLeft),
+          aboveBottom - aboveMeasure.height,
+          aboveMeasure.width,
+          aboveMeasure.height,
+        ),
+        rowHeights: aboveMeasure.rowHeights,
       );
     }
-    final leftBeside = targetRect.left - _menuGap - width;
-    final rightBeside = targetRect.right + _menuGap;
-    final preferredBeside = isRtl
-        ? (rightBeside + width <= overlaySize.width - margin
-              ? rightBeside
-              : leftBeside)
-        : (leftBeside >= margin ? leftBeside : rightBeside);
-    final maxTop = math.max(margin, overlaySize.height - height - margin);
-    return Rect.fromLTWH(
-      preferredBeside.clamp(margin, maxLeft),
-      (targetRect.bottom - height).clamp(margin, maxTop),
-      width,
-      height,
-    );
+
+    final leftMaxRight = math.min(targetRect.left - _menuGap, usableRect.right);
+    final leftSpace = leftMaxRight - usableRect.left;
+    final rightMinLeft = math.max(targetRect.right + _menuGap, usableRect.left);
+    final rightSpace = usableRect.right - rightMinLeft;
+
+    _SendOptionsMenuLayout? trySide({
+      required double space,
+      required bool onLeft,
+    }) {
+      if (space <= 0) return null;
+      final measured = _measureMenu(space);
+      if (measured == null || measured.height > usableRect.height) {
+        return null;
+      }
+      final left = onLeft ? leftMaxRight - measured.width : rightMinLeft;
+      final maxTop = usableRect.bottom - measured.height;
+      final top = (targetRect.bottom - measured.height).clamp(
+        usableRect.top,
+        maxTop,
+      );
+      return _SendOptionsMenuLayout(
+        rect: Rect.fromLTWH(left, top, measured.width, measured.height),
+        rowHeights: measured.rowHeights,
+      );
+    }
+
+    final preferredOnLeft = !isRtl;
+    final preferredSpace = preferredOnLeft ? leftSpace : rightSpace;
+    final alternateSpace = preferredOnLeft ? rightSpace : leftSpace;
+    final preferredNatural = aboveMeasure?.width ?? _menuMinWidth;
+
+    if (preferredSpace >= preferredNatural) {
+      final layout = trySide(space: preferredSpace, onLeft: preferredOnLeft);
+      if (layout != null) return layout;
+    }
+    if (alternateSpace >= preferredNatural) {
+      final layout = trySide(space: alternateSpace, onLeft: !preferredOnLeft);
+      if (layout != null) return layout;
+    }
+    if (preferredSpace >= alternateSpace) {
+      return trySide(space: preferredSpace, onLeft: preferredOnLeft) ??
+          trySide(space: alternateSpace, onLeft: !preferredOnLeft);
+    }
+    return trySide(space: alternateSpace, onLeft: !preferredOnLeft) ??
+        trySide(space: preferredSpace, onLeft: preferredOnLeft);
   }
 
-  _SendOption? _optionAtGlobalPosition(Offset globalPosition) {
-    final overlayBox = Overlay.of(context).context.findRenderObject();
-    if (overlayBox is! RenderBox) return null;
-    final menuRect = _menuRectInOverlay(overlayBox);
-    if (menuRect == null) return null;
-    final globalMenuRect =
-        overlayBox.localToGlobal(menuRect.topLeft) & menuRect.size;
+  _SendOption? _optionAtGlobalPosition(
+    Offset globalPosition, {
+    RenderBox? overlayBox,
+    _SendOptionsMenuLayout? layout,
+  }) {
+    final box =
+        overlayBox ?? Overlay.maybeOf(context)?.context.findRenderObject();
+    if (box is! RenderBox) return null;
+    final resolvedLayout = layout ?? _menuLayoutInOverlay(box);
+    if (resolvedLayout == null) return null;
+    final menuRect = resolvedLayout.rect;
+    final globalMenuRect = box.localToGlobal(menuRect.topLeft) & menuRect.size;
     if (!globalMenuRect.contains(globalPosition)) return null;
     final localDy = globalPosition.dy - globalMenuRect.top - _menuBorderWidth;
-    final index = (localDy ~/ TerminalMenuStyles.itemHeight).clamp(
-      0,
-      _SendOption.values.length - 1,
-    );
-    final option = _SendOption.values[index];
-    return _isOptionEnabled(option) ? option : null;
+    var cursor = 0.0;
+    var matched = _SendOption.values.last;
+    for (final option in _SendOption.values) {
+      final rowHeight = resolvedLayout.rowHeight(option);
+      if (localDy < cursor + rowHeight) {
+        matched = option;
+        break;
+      }
+      cursor += rowHeight;
+    }
+    return _isOptionEnabled(matched) ? matched : null;
   }
 
   void _openDragMenu(Offset globalPosition) {
     if (_steerableEligibilityLost || widget.onSteer == null) {
       return;
     }
+    final overlayBox = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (overlayBox is! RenderBox) return;
+    final layout = _menuLayoutInOverlay(overlayBox);
+    if (layout == null) return;
     Tooltip.dismissAllToolTips();
     HapticFeedback.mediumImpact();
     final wasOpen = _menuMode != null;
     _openedByKeyboard = false;
     _menuMode = _SendOptionsMenuMode.drag;
-    _highlightedOption = _optionAtGlobalPosition(globalPosition);
+    _highlightedOption = _optionAtGlobalPosition(
+      globalPosition,
+      overlayBox: overlayBox,
+      layout: layout,
+    );
+    _setEscapeHandlerListening(true);
     if (!wasOpen) {
       _selectorScope?.onSelectorOpened();
     }
@@ -2401,6 +2625,10 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
 
   void _releaseDragMenu(Offset globalPosition) {
     if (_menuMode != _SendOptionsMenuMode.drag) return;
+    if (_steerableEligibilityLost) {
+      _closeMenu();
+      return;
+    }
     final chosen = _optionAtGlobalPosition(globalPosition);
     _closeMenu();
     if (chosen == null) return;
@@ -2419,10 +2647,15 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
       return;
     }
     if (widget.onSteer == null) return;
+    final overlayBox = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (overlayBox is! RenderBox || _menuLayoutInOverlay(overlayBox) == null) {
+      return;
+    }
     Tooltip.dismissAllToolTips();
     _openedByKeyboard = fromKeyboard;
     _menuMode = _SendOptionsMenuMode.sticky;
     _highlightedOption = fromKeyboard ? _SendOption.steer : null;
+    _setEscapeHandlerListening(true);
     _selectorScope?.onSelectorOpened();
     _overlayController.show();
     setState(() {});
@@ -2448,6 +2681,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
     _menuMode = null;
     _highlightedOption = null;
     _openedByKeyboard = false;
+    _setEscapeHandlerListening(false);
     if (_overlayController.isShowing) {
       _overlayController.hide();
     }
@@ -2522,16 +2756,17 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
   Widget _buildOverlayMenu(BuildContext overlayContext) {
     final mode = _menuMode;
     if (mode == null) return const SizedBox.shrink();
-    final overlayBox = Overlay.of(context).context.findRenderObject();
+    final overlayBox = Overlay.maybeOf(context)?.context.findRenderObject();
     if (overlayBox is! RenderBox) return const SizedBox.shrink();
-    final menuRect = _menuRectInOverlay(overlayBox);
-    if (menuRect == null) return const SizedBox.shrink();
+    final layout = _menuLayoutInOverlay(overlayBox);
+    if (layout == null) return const SizedBox.shrink();
     final isSticky = mode == _SendOptionsMenuMode.sticky;
     final enabled = {
       for (final option in _SendOption.values)
         if (_isOptionEnabled(option)) option,
     };
     Widget menu = _SendOptionsMenu(
+      layout: layout,
       highlightedOption: _highlightedOption,
       enabled: enabled,
       interactive: isSticky,
@@ -2562,7 +2797,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
                 onSecondaryTap: _closeMenu,
               ),
             ),
-          Positioned.fromRect(rect: menuRect, child: menu),
+          Positioned.fromRect(rect: layout.rect, child: menu),
         ],
       ),
     );
@@ -2754,6 +2989,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
 
 class _SendOptionsMenu extends StatelessWidget {
   const _SendOptionsMenu({
+    required this.layout,
     required this.highlightedOption,
     required this.enabled,
     required this.interactive,
@@ -2761,27 +2997,29 @@ class _SendOptionsMenu extends StatelessWidget {
     this.onOptionSelected,
   });
 
+  final _SendOptionsMenuLayout layout;
   final _SendOption? highlightedOption;
   final Set<_SendOption> enabled;
   final bool interactive;
   final ValueChanged<_SendOption?>? onOptionHovered;
   final ValueChanged<_SendOption>? onOptionSelected;
 
-  static const _maxTextScale = 1.35;
-
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     Widget surface = AcpFloatingSurface(
       surfaceKey: const ValueKey('acp-send-options-menu'),
-      child: MediaQuery.withClampedTextScaling(
-        maxScaleFactor: _maxTextScale,
+      child: Padding(
+        padding: const EdgeInsets.all(
+          _PrimaryActionButtonState._menuBorderWidth,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             for (final option in _SendOption.values)
               _SendOptionsMenuItem(
                 option: option,
+                height: layout.rowHeight(option),
                 enabled: enabled.contains(option),
                 highlighted: highlightedOption == option,
                 interactive: interactive,
@@ -2816,6 +3054,7 @@ class _SendOptionsMenu extends StatelessWidget {
 class _SendOptionsMenuItem extends StatelessWidget {
   const _SendOptionsMenuItem({
     required this.option,
+    required this.height,
     required this.enabled,
     required this.highlighted,
     required this.interactive,
@@ -2824,26 +3063,12 @@ class _SendOptionsMenuItem extends StatelessWidget {
   });
 
   final _SendOption option;
+  final double height;
   final bool enabled;
   final bool highlighted;
   final bool interactive;
   final ValueChanged<_SendOption?>? onHovered;
   final ValueChanged<_SendOption>? onSelected;
-
-  IconData get _icon => switch (option) {
-    _SendOption.queue => Icons.schedule_send_rounded,
-    _SendOption.steer => Icons.turn_right_rounded,
-  };
-
-  String get _label => switch (option) {
-    _SendOption.queue => 'Queue message',
-    _SendOption.steer => 'Steer now',
-  };
-
-  Key get _key => switch (option) {
-    _SendOption.queue => const ValueKey('acp-send-option-queue'),
-    _SendOption.steer => const ValueKey('acp-send-option-steer'),
-  };
 
   @override
   Widget build(BuildContext context) {
@@ -2864,21 +3089,23 @@ class _SendOptionsMenuItem extends StatelessWidget {
         : scheme.onSurface.withAlpha(96);
 
     Widget row = Container(
-      key: _key,
-      height: TerminalMenuStyles.itemHeight,
+      key: option.itemKey,
+      height: height,
       color: backgroundColor,
       padding: const EdgeInsets.symmetric(
         horizontal: TerminalMenuStyles.itemHorizontalPadding,
       ),
       child: Row(
         children: [
-          Icon(_icon, size: TerminalMenuStyles.iconSize, color: iconColor),
+          Icon(
+            option.icon,
+            size: TerminalMenuStyles.iconSize,
+            color: iconColor,
+          ),
           const SizedBox(width: TerminalMenuStyles.iconLabelGap),
           Expanded(
             child: Text(
-              _label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+              option.label,
               style: TerminalMenuStyles.itemTextStyle(
                 context,
                 emphasized: isHighlighted,
@@ -2911,7 +3138,7 @@ class _SendOptionsMenuItem extends StatelessWidget {
       button: interactive,
       enabled: enabled,
       selected: isHighlighted,
-      label: _label,
+      label: option.label,
       onTap: interactive && enabled ? () => onSelected?.call(option) : null,
       excludeSemantics: true,
       child: row,
