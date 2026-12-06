@@ -261,6 +261,8 @@ final class _PendingResponse {
     required this.timer,
     this.cancellation,
     this.onWriteStarted,
+    this.onResult,
+    this.onError,
     this.loadingSessionId,
   });
 
@@ -270,6 +272,8 @@ final class _PendingResponse {
   final Timer? timer;
   final AcpRequestCancellation? cancellation;
   final void Function()? onWriteStarted;
+  final void Function(Object? result)? onResult;
+  final void Function(Object error)? onError;
 
   /// Whether the request's frame started reaching the peer. A request that
   /// expires while still queued is never written, so the peer needs no
@@ -382,6 +386,10 @@ final class AcpJsonRpcConnection {
   /// partway through writing it. A request that fails without it never left
   /// this side: the connection or transport was already closed, the frame
   /// was too large, or it closed while the write was queued.
+  ///
+  /// [onResult] and [onError], when provided, run synchronously as soon as a
+  /// JSON-RPC response frame for this request is decoded, before later frames
+  /// in the same transport read are dispatched.
   Future<Object?> request(
     String method, {
     Object? params,
@@ -390,6 +398,8 @@ final class AcpJsonRpcConnection {
     bool noTimeout = false,
     AcpRequestCancellation? cancellation,
     void Function()? onWriteStarted,
+    void Function(Object? result)? onResult,
+    void Function(Object error)? onError,
   }) {
     _ensureOpen();
     final requestId = id ?? _requestIdFactory();
@@ -431,6 +441,8 @@ final class AcpJsonRpcConnection {
       timer: timer,
       cancellation: cancellation,
       onWriteStarted: onWriteStarted,
+      onResult: onResult,
+      onError: onError,
     );
     _pending[requestId] = pending;
     cancellation?._bind(pending, () => cancelRequest(requestId));
@@ -637,34 +649,66 @@ final class AcpJsonRpcConnection {
         const protocolError = AcpProtocolException(
           'JSON-RPC error response has an invalid code',
         );
-        pending.completer.completeError(protocolError);
+        _invokePendingErrorCallback(pending, protocolError);
+        if (!pending.completer.isCompleted) {
+          pending.completer.completeError(protocolError);
+        }
         _protocolFailure(protocolError);
         return;
       }
       final errorMessage = AcpJson.string(error, 'message') ?? 'Remote error';
-      pending.completer.completeError(
-        code == acpRequestCancelledErrorCode
-            ? AcpRequestCancelledException(
-                message: errorMessage,
-                data: error['data'],
-              )
-            : AcpRemoteException(
-                code: code,
-                message: errorMessage,
-                data: error['data'],
-              ),
-      );
+      final rpcError = code == acpRequestCancelledErrorCode
+          ? AcpRequestCancelledException(
+              message: errorMessage,
+              data: error['data'],
+            )
+          : AcpRemoteException(
+              code: code,
+              message: errorMessage,
+              data: error['data'],
+            );
+      _invokePendingErrorCallback(pending, rpcError);
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(rpcError);
+      }
       return;
     }
     if (!message.containsKey('result')) {
-      pending.completer.completeError(
-        const AcpProtocolException(
-          'JSON-RPC response has neither result nor error',
-        ),
+      const protocolError = AcpProtocolException(
+        'JSON-RPC response has neither result nor error',
       );
+      _invokePendingErrorCallback(pending, protocolError);
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(protocolError);
+      }
       return;
     }
-    pending.completer.complete(message['result']);
+    final result = message['result'];
+    if (pending.onResult case final onResult?) {
+      try {
+        onResult(result);
+      } on Object catch (error, stackTrace) {
+        if (!pending.completer.isCompleted) {
+          pending.completer.completeError(error, stackTrace);
+        }
+        return;
+      }
+    }
+    if (!pending.completer.isCompleted) {
+      pending.completer.complete(result);
+    }
+  }
+
+  void _invokePendingErrorCallback(_PendingResponse pending, Object error) {
+    if (pending.onError case final onError?) {
+      try {
+        onError(error);
+      } on Object catch (callbackError, stackTrace) {
+        if (!pending.completer.isCompleted) {
+          pending.completer.completeError(callbackError, stackTrace);
+        }
+      }
+    }
   }
 
   bool _removePending(_PendingResponse pending) {

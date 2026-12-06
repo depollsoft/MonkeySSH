@@ -613,6 +613,132 @@ void registerDomainServicesAcpJsonRpcConnectionTests() {
         },
       );
 
+      test('completes the request with callback error when onResult throws and keeps processing later frames', () async {
+        final transport = _MemoryTransport();
+        final connection = AcpJsonRpcConnection(transport: transport);
+        addTearDown(connection.close);
+        final failing = connection.request(
+          'first',
+          id: 1,
+          noTimeout: true,
+          onResult: (_) => throw StateError('callback failed'),
+        );
+        final succeeding = connection.request('second', id: 2, noTimeout: true);
+        final notificationFuture = connection.notifications.first;
+        final failureExpectation = expectLater(
+          failing,
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              'callback failed',
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        // Deliver the throwing response, a notification, and the second
+        // response in a single transport read chunk.
+        transport.add(
+          utf8.encode(
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 1,
+              'result': {'ok': true},
+            })}\n'
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'method': 'session/update',
+              'params': {'sessionId': 's-1'},
+            })}\n'
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 2,
+              'result': {'second': true},
+            })}\n',
+          ),
+        );
+
+        await failureExpectation;
+        expect((await notificationFuture).method, 'session/update');
+        expect(await succeeding, {'second': true});
+        expect(connection.isClosed, isFalse);
+      });
+
+      test('invokes onError synchronously in wire order before later frames and isolates callback throws', () async {
+        final transport = _MemoryTransport();
+        final connection = AcpJsonRpcConnection(transport: transport);
+        addTearDown(connection.close);
+        final events = <String>[];
+
+        final cancelled = connection.request(
+          'first',
+          id: 1,
+          noTimeout: true,
+          onError: (error) => events.add('error:${error.runtimeType}'),
+        );
+        final accepted = connection.request(
+          'second',
+          id: 2,
+          noTimeout: true,
+          onResult: (_) => events.add('result:2'),
+        );
+        final throwingErrorCallback = connection.request(
+          'third',
+          id: 3,
+          noTimeout: true,
+          onError: (_) => throw StateError('onError failed'),
+        );
+        final fourth = connection.request('fourth', id: 4, noTimeout: true);
+        final cancelledExpectation = expectLater(
+          cancelled,
+          throwsA(isA<AcpRequestCancelledException>()),
+        );
+        final callbackErrorExpectation = expectLater(
+          throwingErrorCallback,
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              'onError failed',
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        transport.add(
+          utf8.encode(
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 1,
+              'error': {'code': -32800, 'message': 'Cancelled'},
+            })}\n'
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 2,
+              'result': {'ok': true},
+            })}\n'
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 3,
+              'error': {'code': -32603, 'message': 'Remote error'},
+            })}\n'
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 4,
+              'result': {'fourth': true},
+            })}\n',
+          ),
+        );
+
+        await cancelledExpectation;
+        await callbackErrorExpectation;
+        expect(await accepted, {'ok': true});
+        expect(await fourth, {'fourth': true});
+        expect(events, ['error:AcpRequestCancelledException', 'result:2']);
+        expect(connection.isClosed, isFalse);
+      });
+
       test(
         'rejects an error response without an integer code as protocol data',
         () async {

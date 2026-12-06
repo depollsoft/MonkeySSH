@@ -1340,13 +1340,15 @@ final class _PromptEcho {
       bytes = other.bytes,
       index = other.index,
       textOffset = other.textOffset,
-      remoteId = other.remoteId;
+      remoteId = other.remoteId,
+      remoteIdAuthoritative = other.remoteIdAuthoritative;
 
   final List<AcpContentBlock> blocks;
   final int bytes;
   int index = 0;
   int textOffset = 0;
   String? remoteId;
+  bool remoteIdAuthoritative = false;
 
   bool get complete => index == blocks.length;
 
@@ -1379,6 +1381,106 @@ final class _PromptEcho {
     textOffset = 0;
     index++;
   }
+}
+
+/// Snapshot of a pending local prompt's live echo progress.
+@immutable
+final class AcpPendingPromptEcho {
+  /// Creates a snapshot of a pending local prompt's live echo progress.
+  const AcpPendingPromptEcho({
+    required this.localMessageId,
+    required this.index,
+    required this.textOffset,
+    this.remoteMessageId,
+    this.remoteMessageIdAuthoritative = false,
+    this.fromAmbiguousOther = false,
+  });
+
+  /// Local message identifier awaiting echo completion.
+  final String localMessageId;
+
+  /// Index of the next content block awaiting echo matching.
+  final int index;
+
+  /// Character offset within the current text block already matched.
+  final int textOffset;
+
+  /// Remote message identifier already observed for this echo, if any.
+  final String? remoteMessageId;
+
+  /// Whether [remoteMessageId] was confirmed by a prompt acknowledgement.
+  final bool remoteMessageIdAuthoritative;
+
+  /// Whether [index], [textOffset], and [remoteMessageId] came from an
+  /// ambiguous chunk match shared with a prompt of different content.
+  final bool fromAmbiguousOther;
+}
+
+final class _EchoedRemoteUserMessage {
+  _EchoedRemoteUserMessage({
+    required this.localMessageId,
+    List<AcpContentBlock>? originalLocalContent,
+    this.authoritative = false,
+    List<AcpContentBlock>? editedContent,
+  }) : _originalLocalContent = authoritative || originalLocalContent == null
+           ? null
+           : List<AcpContentBlock>.unmodifiable(originalLocalContent),
+       _editedContent = authoritative || editedContent == null
+           ? null
+           : List<AcpContentBlock>.unmodifiable(editedContent) {
+    _retainedBytes =
+        _approximateBlocksBytes(_originalLocalContent) +
+        _approximateBlocksBytes(_editedContent);
+  }
+
+  String localMessageId;
+  bool authoritative;
+  List<AcpContentBlock>? _originalLocalContent;
+  List<AcpContentBlock>? _editedContent;
+  int _retainedBytes = 0;
+
+  List<AcpContentBlock>? get originalLocalContent => _originalLocalContent;
+  List<AcpContentBlock>? get editedContent => _editedContent;
+  int get retainedBytes => _retainedBytes;
+
+  void setEditedContent(List<AcpContentBlock>? blocks) {
+    if (authoritative || blocks == null) {
+      _editedContent = null;
+    } else {
+      _editedContent = List<AcpContentBlock>.unmodifiable(blocks);
+    }
+    _retainedBytes =
+        _approximateBlocksBytes(_originalLocalContent) +
+        _approximateBlocksBytes(_editedContent);
+  }
+
+  void markAuthoritative() {
+    authoritative = true;
+    releasePayloads();
+  }
+
+  void releasePayloads() {
+    _originalLocalContent = null;
+    _editedContent = null;
+    _retainedBytes = 0;
+  }
+
+  static int _approximateBlocksBytes(List<AcpContentBlock>? blocks) {
+    if (blocks == null) return 0;
+    return blocks.fold<int>(
+      0,
+      (total, block) => total + approximateContentBlockBytes(block),
+    );
+  }
+}
+
+final class _DisplacedRemoteUserEcho {
+  _DisplacedRemoteUserEcho({required this.binding, this.partialEcho});
+
+  final _EchoedRemoteUserMessage binding;
+  final _PromptEcho? partialEcho;
+
+  int get retainedBytes => binding.retainedBytes + (partialEcho?.bytes ?? 0);
 }
 
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
@@ -1425,6 +1527,13 @@ class AcpTimelineBuilder {
   // Several local prompts may share the chunks received so far. Their
   // speculative positions share the original content until one wins.
   final _ambiguousEchoes = <String, _PromptEcho>{};
+  // Remote user_message IDs already bound to local prompts when their first
+  // echo arrived (including before the prompt ACK correlates them).
+  final _echoedRemoteUserMessages = <String, _EchoedRemoteUserMessage>{};
+  final _authoritativeRemoteIdsByLocal = <String, String>{};
+  final _displacedEchoes = <String, _DisplacedRemoteUserEcho>{};
+  static const _kMaxEchoedRemoteUserMessageIds = 512;
+  static const _kMaxDisplacedEchoes = 64;
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
   final _cursors = AcpSessionCursorTracker();
@@ -1511,6 +1620,527 @@ class AcpTimelineBuilder {
   void expectSteerEcho(String messageId, List<AcpContentBlock> content) =>
       _rememberPromptEcho(messageId, content);
 
+  /// Returns pending live echoes whose full content matches [content],
+  /// preserving any partial chunk progress and observed remote message ID.
+  List<AcpPendingPromptEcho> pendingPromptEchoesMatching(
+    List<AcpContentBlock> content,
+  ) {
+    if (_promptEchoes.isEmpty || content.isEmpty) return const [];
+    const equality = DeepCollectionEquality();
+    final matchingIds = <String>{};
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.blocks.length != content.length) continue;
+      var same = true;
+      for (var i = 0; i < content.length; i++) {
+        if (!equality.equals(value.blocks[i].toJson(), content[i].toJson())) {
+          same = false;
+          break;
+        }
+      }
+      if (same) matchingIds.add(key);
+    }
+    if (matchingIds.isEmpty) return const [];
+    final ambiguousHasOther = _ambiguousEchoes.keys.any(
+      (id) => !matchingIds.contains(id),
+    );
+    var usedAmbiguousProgress = false;
+    final matches = <AcpPendingPromptEcho>[];
+    for (final id in matchingIds) {
+      final ambiguous = !usedAmbiguousProgress ? _ambiguousEchoes[id] : null;
+      if (ambiguous != null) {
+        usedAmbiguousProgress = true;
+      }
+      final active = ambiguous ?? _promptEchoes[id]!;
+      matches.add(
+        AcpPendingPromptEcho(
+          localMessageId: id,
+          index: active.index,
+          textOffset: active.textOffset,
+          remoteMessageId: active.remoteId,
+          remoteMessageIdAuthoritative: active.remoteIdAuthoritative,
+          fromAmbiguousOther: ambiguous != null && ambiguousHasOther,
+        ),
+      );
+    }
+    return matches;
+  }
+
+  /// Returns the local user message identifier bound to [remoteMessageId]
+  /// when a live echo already matched it, or `null` otherwise.
+  String? localUserMessageIdForEchoedRemoteId(String remoteMessageId) =>
+      _echoedRemoteUserMessages[remoteMessageId]?.localMessageId;
+
+  /// Approximate bytes currently retained by speculative and displaced user
+  /// echo reconciliation caches (authoritative bindings release payloads).
+  @visibleForTesting
+  int get debugRetainedEchoCacheBytes => _retainedEchoCacheBytes();
+
+  /// Associates a local prompt with its acknowledged [remoteMessageId] so
+  /// pending echoes disambiguate immediately and any speculative prior
+  /// bindings (including pre-acknowledgement edits) are reconciled.
+  ///
+  /// Returns a fresh [AcpTimeline] snapshot when reconciliation updated visible
+  /// timeline entries or queued prompts, or `null` otherwise.
+  AcpTimeline? correlatePromptRemoteMessageId(
+    String localMessageId,
+    String remoteMessageId,
+  ) {
+    if (remoteMessageId.isEmpty || remoteMessageId == localMessageId) {
+      return null;
+    }
+    _rememberAuthoritativeLocalRemoteId(localMessageId, remoteMessageId);
+    var timelineChanged = false;
+
+    final displacedMatch = _displacedEchoes.remove(remoteMessageId);
+    final bindingForR =
+        displacedMatch?.binding ?? _echoedRemoteUserMessages[remoteMessageId];
+    String? displacedRemoteId;
+    _EchoedRemoteUserMessage? bindingForL;
+    for (final MapEntry(:key, :value) in _echoedRemoteUserMessages.entries) {
+      if (value.localMessageId == localMessageId && key != remoteMessageId) {
+        if (!value.authoritative) {
+          displacedRemoteId = key;
+          bindingForL = value;
+        }
+        break;
+      }
+    }
+
+    final stolenFromLocalId =
+        (displacedMatch == null &&
+            bindingForR != null &&
+            bindingForR.localMessageId != localMessageId &&
+            !bindingForR.authoritative)
+        ? bindingForR.localMessageId
+        : null;
+    final claimingR = displacedMatch != null || stolenFromLocalId != null;
+
+    if (displacedMatch == null &&
+        bindingForR != null &&
+        bindingForR.localMessageId == localMessageId) {
+      bindingForR.markAuthoritative();
+    }
+
+    if (claimingR || displacedRemoteId != null) {
+      var stolenPartial = displacedMatch?.partialEcho;
+      if (stolenFromLocalId != null) {
+        final existing = _promptEchoes[stolenFromLocalId];
+        if (existing != null && existing.remoteId == remoteMessageId) {
+          stolenPartial = _promptEchoes.remove(stolenFromLocalId);
+        }
+        _echoedRemoteUserMessages.remove(remoteMessageId);
+      }
+
+      _PromptEcho? displacedPartial;
+      if (displacedRemoteId != null) {
+        final existing = _promptEchoes[localMessageId];
+        if (existing != null && existing.remoteId == displacedRemoteId) {
+          displacedPartial = _promptEchoes.remove(localMessageId);
+        }
+        _echoedRemoteUserMessages.remove(displacedRemoteId);
+        if (_pendingLocalUserMessageId == localMessageId &&
+            _suppressedUserEchoMessageId == displacedRemoteId) {
+          _suppressingUserEcho = false;
+          _suppressedUserEchoMessageId = null;
+        }
+      }
+
+      _PromptEcho? localUnusedPending;
+      if (claimingR && bindingForR != null) {
+        final prevPending = _promptEchoes.remove(localMessageId);
+        if (prevPending != null &&
+            prevPending.remoteId != null &&
+            prevPending.remoteId != remoteMessageId &&
+            prevPending.remoteId != displacedRemoteId &&
+            !prevPending.remoteIdAuthoritative) {
+          localUnusedPending = prevPending;
+        }
+        _ambiguousEchoes.remove(localMessageId);
+        if (_ambiguousEchoes.length == 1 &&
+            _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
+          _commitEcho(_ambiguousEchoes.entries.single);
+          timelineChanged = true;
+        }
+        timelineChanged |= _attachEchoToLocal(
+          localMessageId: localMessageId,
+          remoteMessageId: remoteMessageId,
+          binding: bindingForR,
+          partialEcho: stolenPartial,
+          authoritative: true,
+        );
+      } else if (displacedRemoteId != null && bindingForL != null) {
+        final displacedOriginal = bindingForL.originalLocalContent;
+        if (displacedOriginal != null) {
+          if (bindingForL.editedContent != null) {
+            timelineChanged |= _setLocalUserEntryContent(
+              localMessageId,
+              displacedOriginal,
+            );
+          }
+          if (_hasLocalUserPrompt(localMessageId)) {
+            _promptEchoes[localMessageId] = _PromptEcho(displacedOriginal)
+              ..remoteId = remoteMessageId
+              ..remoteIdAuthoritative = true;
+          }
+        }
+      }
+
+      if (stolenFromLocalId != null && bindingForR != null) {
+        final stolenOriginal = bindingForR.originalLocalContent;
+        final displacedOriginal = bindingForL?.originalLocalContent;
+        if (displacedRemoteId != null &&
+            bindingForL != null &&
+            displacedOriginal != null &&
+            stolenOriginal != null &&
+            _canLocalAdoptRemote(
+              stolenFromLocalId,
+              displacedRemoteId,
+              displacedOriginal,
+              expectedContent: stolenOriginal,
+            )) {
+          timelineChanged |= _attachEchoToLocal(
+            localMessageId: stolenFromLocalId,
+            remoteMessageId: displacedRemoteId,
+            binding: bindingForL,
+            partialEcho: displacedPartial,
+            authoritative:
+                _authoritativeRemoteIdsByLocal[stolenFromLocalId] ==
+                displacedRemoteId,
+          );
+          displacedRemoteId = null;
+          bindingForL = null;
+          displacedPartial = null;
+        } else {
+          if (bindingForR.editedContent != null && stolenOriginal != null) {
+            timelineChanged |= _setLocalUserEntryContent(
+              stolenFromLocalId,
+              stolenOriginal,
+            );
+          }
+          if (_pendingLocalUserMessageId == stolenFromLocalId &&
+              _suppressedUserEchoMessageId == remoteMessageId) {
+            _suppressingUserEcho = false;
+            _suppressedUserEchoMessageId = null;
+          }
+          if (_hasLocalUserPrompt(stolenFromLocalId) &&
+              stolenOriginal != null) {
+            final stolenAuthId =
+                _authoritativeRemoteIdsByLocal[stolenFromLocalId];
+            if (localUnusedPending != null &&
+                _contentBlocksEqual(
+                  localUnusedPending.blocks,
+                  stolenOriginal,
+                ) &&
+                (stolenAuthId == null ||
+                    localUnusedPending.remoteId == stolenAuthId)) {
+              _promptEchoes[stolenFromLocalId] = localUnusedPending;
+            } else {
+              _promptEchoes[stolenFromLocalId] = _PromptEcho(stolenOriginal)
+                ..remoteId = stolenAuthId
+                ..remoteIdAuthoritative = stolenAuthId != null;
+            }
+          }
+        }
+      }
+
+      if (displacedRemoteId != null && bindingForL != null) {
+        final displacedOriginal =
+            bindingForL.originalLocalContent ?? displacedPartial?.blocks;
+        if (displacedOriginal != null) {
+          final recipient = _findPendingEchoRecipient(
+            displacedRemoteId,
+            displacedOriginal,
+            excludingLocalId: localMessageId,
+          );
+          if (recipient != null) {
+            _promptEchoes.remove(recipient);
+            _ambiguousEchoes.remove(recipient);
+            if (_ambiguousEchoes.length == 1 &&
+                _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
+              _commitEcho(_ambiguousEchoes.entries.single);
+              timelineChanged = true;
+            }
+            timelineChanged |= _attachEchoToLocal(
+              localMessageId: recipient,
+              remoteMessageId: displacedRemoteId,
+              binding: bindingForL,
+              partialEcho: displacedPartial,
+              authoritative:
+                  _authoritativeRemoteIdsByLocal[recipient] ==
+                  displacedRemoteId,
+            );
+          } else {
+            _rememberDisplacedEcho(
+              displacedRemoteId,
+              bindingForL,
+              displacedPartial,
+            );
+          }
+        }
+      }
+    }
+
+    final pending = _promptEchoes[localMessageId];
+    if (pending != null) {
+      if (pending.remoteId == null ||
+          pending.remoteId == localMessageId ||
+          pending.remoteId == remoteMessageId) {
+        pending
+          ..remoteId = remoteMessageId
+          ..remoteIdAuthoritative = true;
+      } else if (!pending.remoteIdAuthoritative) {
+        _promptEchoes[localMessageId] = _PromptEcho(pending.blocks)
+          ..remoteId = remoteMessageId
+          ..remoteIdAuthoritative = true;
+      }
+    }
+    if (_ambiguousEchoes.isNotEmpty) {
+      final ambiguous = _ambiguousEchoes[localMessageId];
+      if (ambiguous == null) {
+        if (_ambiguousEchoes.values.any(
+          (echo) => echo.remoteId == remoteMessageId,
+        )) {
+          _ambiguousEchoes.clear();
+        }
+      } else if (ambiguous.remoteId == remoteMessageId) {
+        ambiguous.remoteIdAuthoritative = true;
+        _commitEcho(MapEntry(localMessageId, ambiguous));
+        timelineChanged = true;
+      } else if (ambiguous.remoteId != null) {
+        _ambiguousEchoes.remove(localMessageId);
+        if (_ambiguousEchoes.length == 1) {
+          _commitEcho(_ambiguousEchoes.entries.single);
+          timelineChanged = true;
+        }
+      }
+    }
+    if (timelineChanged) {
+      _enforceLimits();
+      return snapshot();
+    }
+    return null;
+  }
+
+  static bool _contentBlocksEqual(
+    List<AcpContentBlock> a,
+    List<AcpContentBlock> b,
+  ) {
+    if (a.length != b.length) return false;
+    const equality = DeepCollectionEquality();
+    for (var i = 0; i < a.length; i++) {
+      if (!equality.equals(a[i].toJson(), b[i].toJson())) return false;
+    }
+    return true;
+  }
+
+  int _findLocalUserEntryIndex(String localMessageId) {
+    for (var i = _entries.length - 1; i >= 0; i--) {
+      final entry = _entries[i];
+      if (entry is AcpMessageEntry &&
+          entry.role == AcpMessageRole.user &&
+          entry.messageId == localMessageId &&
+          entry.parentToolCallId == null) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  bool _hasLocalUserPrompt(String localMessageId) =>
+      _queuedPrompts.containsKey(localMessageId) ||
+      _findLocalUserEntryIndex(localMessageId) >= 0;
+
+  bool _setLocalUserEntryContent(
+    String localMessageId,
+    List<AcpContentBlock> content,
+  ) {
+    final index = _findLocalUserEntryIndex(localMessageId);
+    if (index < 0) return false;
+    final entry = _entries[index] as AcpMessageEntry;
+    final bounded = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: entry.role,
+        order: entry.order,
+        messageId: entry.messageId,
+        parentToolCallId: entry.parentToolCallId,
+        queued: entry.queued,
+        startedAt: entry.startedAt,
+        content: content,
+      ),
+    );
+    if (bounded.droppedSize == entry.droppedSize &&
+        _contentBlocksEqual(bounded.content, entry.content)) {
+      return false;
+    }
+    _replaceEntry(index, bounded);
+    return true;
+  }
+
+  bool _canLocalAdoptRemote(
+    String localMessageId,
+    String remoteMessageId,
+    List<AcpContentBlock> remoteOriginalContent, {
+    required List<AcpContentBlock> expectedContent,
+  }) {
+    if (!_hasLocalUserPrompt(localMessageId)) return false;
+    final authRemote = _authoritativeRemoteIdsByLocal[localMessageId];
+    if (authRemote != null && authRemote != remoteMessageId) return false;
+    return _contentBlocksEqual(remoteOriginalContent, expectedContent);
+  }
+
+  String? _findPendingEchoRecipient(
+    String remoteMessageId,
+    List<AcpContentBlock> remoteOriginalContent, {
+    required String excludingLocalId,
+  }) {
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (key == excludingLocalId) continue;
+      if (value.index > 0 || value.textOffset > 0) continue;
+      if (value.remoteId != null && value.remoteId != remoteMessageId) {
+        continue;
+      }
+      final authRemote = _authoritativeRemoteIdsByLocal[key];
+      if (authRemote != null && authRemote != remoteMessageId) continue;
+      if (_contentBlocksEqual(value.blocks, remoteOriginalContent)) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  bool _attachEchoToLocal({
+    required String localMessageId,
+    required String remoteMessageId,
+    required _EchoedRemoteUserMessage binding,
+    required _PromptEcho? partialEcho,
+    required bool authoritative,
+  }) {
+    var changed = _promoteQueuedPromptIfPresent(localMessageId);
+    final desiredContent = partialEcho == null
+        ? (binding.editedContent ?? binding.originalLocalContent)
+        : (binding.originalLocalContent ?? partialEcho.blocks);
+    if (desiredContent != null) {
+      changed |= _setLocalUserEntryContent(localMessageId, desiredContent);
+    }
+    if (partialEcho != null) {
+      partialEcho
+        ..remoteId = remoteMessageId
+        ..remoteIdAuthoritative = authoritative;
+      _promptEchoes[localMessageId] = partialEcho;
+    }
+    _rememberEchoedRemoteUserMessage(
+      remoteMessageId,
+      localMessageId,
+      originalLocalContent: binding.originalLocalContent,
+      authoritative: authoritative,
+      editedContent: partialEcho == null ? binding.editedContent : null,
+    );
+    if (localMessageId == _pendingLocalUserMessageId) {
+      if (partialEcho == null) {
+        _clearPendingUserEcho();
+      } else {
+        _suppressingUserEcho = true;
+        _suppressedUserEchoMessageId = remoteMessageId;
+      }
+    }
+    return changed;
+  }
+
+  void _rememberAuthoritativeLocalRemoteId(
+    String localMessageId,
+    String remoteMessageId,
+  ) {
+    _authoritativeRemoteIdsByLocal.remove(localMessageId);
+    while (_authoritativeRemoteIdsByLocal.length >=
+        _kMaxEchoedRemoteUserMessageIds) {
+      _authoritativeRemoteIdsByLocal.remove(
+        _authoritativeRemoteIdsByLocal.keys.first,
+      );
+    }
+    _authoritativeRemoteIdsByLocal[localMessageId] = remoteMessageId;
+  }
+
+  void _rememberDisplacedEcho(
+    String remoteMessageId,
+    _EchoedRemoteUserMessage binding,
+    _PromptEcho? partialEcho,
+  ) {
+    _displacedEchoes.remove(remoteMessageId);
+    if (binding.originalLocalContent == null && partialEcho == null) return;
+    while (_displacedEchoes.length >= _kMaxDisplacedEchoes) {
+      _displacedEchoes.remove(_displacedEchoes.keys.first);
+    }
+    _displacedEchoes[remoteMessageId] = _DisplacedRemoteUserEcho(
+      binding: _EchoedRemoteUserMessage(
+        localMessageId: '',
+        originalLocalContent: binding.originalLocalContent,
+        editedContent: binding.editedContent,
+      ),
+      partialEcho: partialEcho,
+    );
+    _enforceEchoCacheBudget();
+  }
+
+  void _rememberEchoedRemoteUserMessage(
+    String remoteMessageId,
+    String localMessageId, {
+    List<AcpContentBlock>? originalLocalContent,
+    bool authoritative = false,
+    List<AcpContentBlock>? editedContent,
+  }) {
+    if (remoteMessageId.isEmpty || remoteMessageId == localMessageId) return;
+    _displacedEchoes.remove(remoteMessageId);
+    _echoedRemoteUserMessages.remove(remoteMessageId);
+    while (_echoedRemoteUserMessages.length >=
+        _kMaxEchoedRemoteUserMessageIds) {
+      _echoedRemoteUserMessages.remove(_echoedRemoteUserMessages.keys.first);
+    }
+    _echoedRemoteUserMessages[remoteMessageId] = _EchoedRemoteUserMessage(
+      localMessageId: localMessageId,
+      originalLocalContent: originalLocalContent,
+      authoritative: authoritative,
+      editedContent: editedContent,
+    );
+    if (!authoritative) {
+      _enforceEchoCacheBudget();
+    }
+  }
+
+  int _retainedEchoCacheBytes() {
+    var total = 0;
+    for (final binding in _echoedRemoteUserMessages.values) {
+      total += binding.retainedBytes;
+    }
+    for (final displaced in _displacedEchoes.values) {
+      total += displaced.retainedBytes;
+    }
+    return total;
+  }
+
+  void _enforceEchoCacheBudget() {
+    var total = _retainedEchoCacheBytes();
+    if (total <= _limits.maxTotalBytes) return;
+    while (_displacedEchoes.isNotEmpty && total > _limits.maxTotalBytes) {
+      final oldestKey = _displacedEchoes.keys.first;
+      total -= _displacedEchoes.remove(oldestKey)!.retainedBytes;
+    }
+    if (total <= _limits.maxTotalBytes) return;
+    for (final binding in _echoedRemoteUserMessages.values) {
+      if (total <= _limits.maxTotalBytes) break;
+      final bytes = binding.retainedBytes;
+      if (bytes == 0) continue;
+      binding.releasePayloads();
+      total -= bytes;
+    }
+  }
+
+  void _forgetEchoedRemoteUserMessageIds(String localMessageId) {
+    _echoedRemoteUserMessages.removeWhere(
+      (_, binding) => binding.localMessageId == localMessageId,
+    );
+    _authoritativeRemoteIdsByLocal.remove(localMessageId);
+  }
+
   void _rememberPromptEcho(String messageId, List<AcpContentBlock> content) {
     final echo = _PromptEcho(content);
     var bytes = _promptEchoes.values.fold(
@@ -1522,34 +2152,105 @@ class AcpTimelineBuilder {
     while (_promptEchoes.isNotEmpty && bytes > _limits.maxTotalBytes) {
       final oldest = _promptEchoes.keys.first;
       bytes -= _promptEchoes[oldest]!.bytes;
-      forgetSteerEcho(oldest);
+      _promptEchoes.remove(oldest);
+      _ambiguousEchoes.remove(oldest);
     }
     _promptEchoes[messageId] = echo;
   }
 
   /// Stops matching echoes once the provider declines a steer.
   void forgetSteerEcho(String messageId) {
+    _forgetSteerEcho(messageId, enforceLimits: true);
+  }
+
+  void _forgetSteerEcho(String messageId, {required bool enforceLimits}) {
     _promptEchoes.remove(messageId);
-    _ambiguousEchoes.remove(messageId);
+    if (_ambiguousEchoes.remove(messageId) != null &&
+        _ambiguousEchoes.length == 1 &&
+        _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
+      _commitEcho(_ambiguousEchoes.entries.single);
+      if (enforceLimits) {
+        _enforceLimits();
+      }
+    }
   }
 
   /// Places a waiting prompt after the output received before its delivery.
   AcpTimeline markLocalUserPromptSent(String messageId) {
-    final queued = _queuedPrompts.remove(messageId);
-    if (queued != null) {
-      final sent = AcpMessageEntry(
-        role: queued.role,
-        order: _nextOrder++,
-        messageId: messageId,
-        droppedSize: queued.droppedSize,
-        startedAt: queued.startedAt,
-        content: queued.content,
-      );
-      _entries.add(sent);
-      _totalBytes += approximateTimelineEntryBytes(sent);
-      _openMessages.remove(null);
+    if (_promoteQueuedPromptIfPresent(messageId)) {
       _enforceLimits();
     }
+    return snapshot();
+  }
+
+  bool _promoteQueuedPromptIfPresent(String messageId) {
+    final queued = _queuedPrompts.remove(messageId);
+    if (queued == null) return false;
+    final sent = AcpMessageEntry(
+      role: queued.role,
+      order: _nextOrder++,
+      messageId: messageId,
+      droppedSize: queued.droppedSize,
+      startedAt: queued.startedAt,
+      content: queued.content,
+    );
+    _entries.add(sent);
+    _totalBytes += approximateTimelineEntryBytes(sent);
+    _openMessages.remove(null);
+    return true;
+  }
+
+  /// Restores a local prompt back into the waiting queue if a live echo
+  /// promoted it into the timeline before steering was declined.
+  ///
+  /// Returns `null` when [messageId] is still queued or not in the timeline.
+  AcpTimeline? restoreQueuedUserPrompt(
+    String messageId, {
+    required List<String> queueOrder,
+  }) {
+    if (_queuedPrompts.containsKey(messageId)) return null;
+    final index = _entries.indexWhere(
+      (entry) =>
+          entry is AcpMessageEntry &&
+          entry.role == AcpMessageRole.user &&
+          entry.messageId == messageId,
+    );
+    if (index < 0) return null;
+    final entry = _entries.removeAt(index) as AcpMessageEntry;
+    _totalBytes -= approximateTimelineEntryBytes(entry);
+    _forgetEchoedRemoteUserMessageIds(messageId);
+    _rebuildIndexes();
+    final restored = AcpMessageEntry(
+      role: entry.role,
+      order: -1,
+      messageId: messageId,
+      queued: true,
+      droppedSize: entry.droppedSize,
+      startedAt: entry.startedAt,
+      content: entry.content,
+    );
+    final existing = Map<String, AcpMessageEntry>.of(_queuedPrompts)
+      ..[messageId] = restored;
+    _queuedPrompts.clear();
+    for (final id in queueOrder) {
+      final item = existing.remove(id);
+      if (item != null) _queuedPrompts[id] = item;
+    }
+    _queuedPrompts.addAll(existing);
+    return snapshot();
+  }
+
+  /// Moves a queued local prompt to the front of the queue so it dispatches
+  /// next. Returns `null` when [messageId] is not queued or is already first.
+  AcpTimeline? promoteQueuedUserPrompt(String messageId) {
+    final target = _queuedPrompts[messageId];
+    if (target == null || _queuedPrompts.keys.first == messageId) return null;
+    final rest = Map<String, AcpMessageEntry>.of(_queuedPrompts)
+      ..remove(messageId);
+    _queuedPrompts
+      ..clear()
+      ..[messageId] = target
+      ..addAll(rest);
     return snapshot();
   }
 
@@ -1589,6 +2290,7 @@ class AcpTimelineBuilder {
       _rebuildIndexes();
     }
     forgetSteerEcho(messageId);
+    _forgetEchoedRemoteUserMessageIds(messageId);
     if (_pendingLocalUserMessageId == messageId) {
       _clearPendingUserEcho();
     }
@@ -1907,7 +2609,7 @@ class AcpTimelineBuilder {
         _shouldSuppressUserEcho(messageId)) {
       return;
     }
-    if (child == null && role != AcpMessageRole.user) {
+    if (!isSubagentTurn && role != AcpMessageRole.user) {
       _clearPendingUserEcho();
     }
 
@@ -2150,7 +2852,6 @@ class AcpTimelineBuilder {
   }) {
     final role = _roleFor(update.kind);
     if (role == null || update.messageId.isEmpty) return;
-    final messageId = update.messageId;
     final parentToolCallId = child == null
         ? acpMetaParentToolCallId(update.meta)
         : acpChildGroup(child);
@@ -2158,14 +2859,39 @@ class AcpTimelineBuilder {
     if (!isSubagentTurn && role != AcpMessageRole.user) {
       _clearPendingUserEcho();
     }
-    if (!isSubagentTurn &&
+    final correlatedBinding = (!isSubagentTurn && role == AcpMessageRole.user)
+        ? _echoedRemoteUserMessages[update.messageId]
+        : null;
+    if (correlatedBinding == null &&
+        !isSubagentTurn &&
         role == AcpMessageRole.user &&
-        _pendingLocalUserMessageId != null &&
-        update.hasContent &&
-        _matchesLocalPromptContent(update.content)) {
-      _clearPendingUserEcho();
+        _displacedEchoes.containsKey(update.messageId)) {
+      if (update.hasContent) {
+        final displaced = _displacedEchoes[update.messageId]!;
+        final original = displaced.binding.originalLocalContent;
+        if (original != null) {
+          displaced.binding.setEditedContent(
+            _contentBlocksEqual(update.content, original)
+                ? null
+                : update.content,
+          );
+          _enforceEchoCacheBudget();
+        }
+      }
       return;
     }
+    final correlatedMessageId = correlatedBinding?.localMessageId;
+    if (correlatedMessageId == null &&
+        !isSubagentTurn &&
+        role == AcpMessageRole.user &&
+        update.hasContent &&
+        _consumePromptEchoUpsert(
+          update.content,
+          remoteMessageId: update.messageId,
+        )) {
+      return;
+    }
+    final messageId = correlatedMessageId ?? update.messageId;
 
     for (var i = _entries.length - 1; i >= 0; i--) {
       final entry = _entries[i];
@@ -2188,6 +2914,26 @@ class AcpTimelineBuilder {
             content: update.content,
           ),
         );
+        if (correlatedBinding != null &&
+            !correlatedBinding.authoritative &&
+            correlatedBinding.originalLocalContent != null) {
+          correlatedBinding.setEditedContent(
+            _contentBlocksEqual(
+                  update.content,
+                  correlatedBinding.originalLocalContent!,
+                )
+                ? null
+                : update.content,
+          );
+          _enforceEchoCacheBudget();
+        }
+        if (correlatedMessageId != null &&
+            _promptEchoes[correlatedMessageId]?.remoteId == update.messageId) {
+          _promptEchoes.remove(correlatedMessageId);
+          if (correlatedMessageId == _pendingLocalUserMessageId) {
+            _clearPendingUserEcho();
+          }
+        }
         _openMessages[child] = (
           index: i,
           order: entry.order,
@@ -2216,18 +2962,131 @@ class AcpTimelineBuilder {
     );
   }
 
-  bool _matchesLocalPromptContent(List<AcpContentBlock> incoming) {
-    final pendingId = _pendingLocalUserMessageId;
-    if (pendingId == null) return false;
-    final echo = _promptEchoes[pendingId];
-    if (echo == null || echo.blocks.length != incoming.length) return false;
+  bool _consumePromptEchoUpsert(
+    List<AcpContentBlock> incoming, {
+    required String remoteMessageId,
+  }) {
+    if (_promptEchoes.isEmpty) return false;
     const equality = DeepCollectionEquality();
-    for (var i = 0; i < incoming.length; i++) {
-      if (!equality.equals(echo.blocks[i].toJson(), incoming[i].toJson())) {
-        return false;
+    bool blocksMatch(_PromptEcho value) {
+      if (value.blocks.length != incoming.length) return false;
+      for (var i = 0; i < incoming.length; i++) {
+        if (!equality.equals(value.blocks[i].toJson(), incoming[i].toJson())) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (remoteMessageId.startsWith(_localUserMessageIdPrefix)) {
+      final correlated = _promptEchoes[remoteMessageId];
+      if (correlated == null || !blocksMatch(correlated)) return false;
+      _finishConsumedPromptEchoUpsert(
+        remoteMessageId,
+        remoteMessageId,
+        remoteIdForAmbiguous: correlated.remoteId,
+      );
+      return true;
+    }
+
+    if (remoteMessageId.isNotEmpty) {
+      for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+        if (value.remoteId != remoteMessageId) continue;
+        if (!blocksMatch(value)) return false;
+        _finishConsumedPromptEchoUpsert(key, remoteMessageId);
+        return true;
+      }
+
+      for (final MapEntry(:key, :value) in _ambiguousEchoes.entries) {
+        if (value.remoteId != remoteMessageId) continue;
+        final pending = _promptEchoes[key];
+        if (pending == null || !blocksMatch(pending)) continue;
+        _finishConsumedPromptEchoUpsert(
+          key,
+          remoteMessageId,
+          clearsAmbiguousStream: true,
+        );
+        return true;
       }
     }
+
+    final eligible = <String>[];
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.remoteId != null &&
+          remoteMessageId.isNotEmpty &&
+          value.remoteId != remoteMessageId) {
+        continue;
+      }
+      if (!blocksMatch(value)) continue;
+      eligible.add(key);
+    }
+    if (eligible.isEmpty) return false;
+
+    String? chosen;
+    if (_ambiguousEchoes.isNotEmpty &&
+        remoteMessageId.isNotEmpty &&
+        _ambiguousEchoes.values.any(
+          (echo) => echo.remoteId != null && echo.remoteId != remoteMessageId,
+        )) {
+      for (final id in eligible) {
+        if (!_ambiguousEchoes.containsKey(id)) {
+          chosen = id;
+          break;
+        }
+      }
+      if (chosen == null) {
+        final firstAmbiguous = _ambiguousEchoes.keys.first;
+        for (final id in eligible) {
+          if (id != firstAmbiguous) {
+            chosen = id;
+            break;
+          }
+        }
+        if (chosen == null && _ambiguousEchoes.length > 1) {
+          chosen = eligible.first;
+        }
+        if (chosen == null) return false;
+      }
+    }
+    chosen ??= eligible.first;
+    _finishConsumedPromptEchoUpsert(chosen, remoteMessageId);
     return true;
+  }
+
+  void _finishConsumedPromptEchoUpsert(
+    String localMessageId,
+    String remoteMessageId, {
+    String? remoteIdForAmbiguous,
+    bool clearsAmbiguousStream = false,
+  }) {
+    final removedEcho = _promptEchoes.remove(localMessageId);
+    if (clearsAmbiguousStream) {
+      _ambiguousEchoes.clear();
+    } else if (_ambiguousEchoes.containsKey(localMessageId)) {
+      final removed = _ambiguousEchoes.remove(localMessageId)!;
+      final effectiveRemoteId =
+          remoteIdForAmbiguous ??
+          (remoteMessageId.isNotEmpty ? remoteMessageId : null);
+      if (effectiveRemoteId != null && removed.remoteId == effectiveRemoteId) {
+        _ambiguousEchoes.clear();
+      } else if (_ambiguousEchoes.length == 1) {
+        _commitEcho(_ambiguousEchoes.entries.single);
+      }
+    }
+    if (localMessageId == _pendingLocalUserMessageId) {
+      _clearPendingUserEcho();
+    }
+    _promoteQueuedPromptIfPresent(localMessageId);
+    if (removedEcho != null) {
+      _rememberEchoedRemoteUserMessage(
+        remoteMessageId,
+        localMessageId,
+        originalLocalContent: removedEcho.blocks,
+        authoritative:
+            removedEcho.remoteIdAuthoritative ||
+            _authoritativeRemoteIdsByLocal[localMessageId] == remoteMessageId,
+      );
+    }
   }
 
   void _applyToolCall(
@@ -2237,7 +3096,9 @@ class AcpTimelineBuilder {
   }) {
     final id = acpScopedToolId(child, update.toolCallId);
     if (update.toolCallId.isEmpty) return;
-    if (child == null) _clearPendingUserEcho();
+    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
+      _clearPendingUserEcho();
+    }
     final existingIndex = _toolCallIndex[id];
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
@@ -2279,7 +3140,9 @@ class AcpTimelineBuilder {
   }) {
     if (update.toolCallId.isEmpty) return;
     final id = acpScopedToolId(child, update.toolCallId);
-    if (child == null) _clearPendingUserEcho();
+    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
+      _clearPendingUserEcho();
+    }
     final existingIndex = _toolCallIndex[id];
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
@@ -2846,14 +3709,17 @@ class AcpTimelineBuilder {
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
-      if (dropped is AcpMessageEntry) {
-        if (dropped.messageId case final id?) forgetSteerEcho(id);
-      } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
-        _markChildEvicted(dropped.id);
-      }
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
       droppedThisCall = true;
+      if (dropped is AcpMessageEntry) {
+        if (dropped.messageId case final id?) {
+          _forgetSteerEcho(id, enforceLimits: false);
+          _forgetEchoedRemoteUserMessageIds(id);
+        }
+      } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
+        _markChildEvicted(dropped.id);
+      }
     }
     if (droppedThisCall) {
       _rebuildIndexes();
@@ -2942,10 +3808,41 @@ class AcpTimelineBuilder {
     Map<String, _PromptEcho> candidates,
     AcpContentBlock chunk,
     String? remoteId,
-  ) => {
-    for (final MapEntry(:key, :value) in candidates.entries)
-      key: ?value.advance(chunk, remoteId),
-  };
+  ) {
+    if (remoteId != null && remoteId.isNotEmpty) {
+      if (remoteId.startsWith(_localUserMessageIdPrefix)) {
+        final correlated = candidates[remoteId];
+        if (correlated == null) return const {};
+        final advanced = correlated.advance(
+          chunk,
+          correlated.remoteId == null ? remoteId : null,
+        );
+        return advanced == null ? const {} : {remoteId: advanced};
+      }
+      final boundLocalId = _echoedRemoteUserMessages[remoteId]?.localMessageId;
+      if (boundLocalId != null) {
+        final bound = candidates[boundLocalId];
+        if (bound == null) return const {};
+        final advanced = bound.advance(chunk, remoteId);
+        return advanced == null ? const {} : {boundLocalId: advanced};
+      }
+      var hasOwner = false;
+      final owned = <String, _PromptEcho>{};
+      for (final MapEntry(:key, :value) in candidates.entries) {
+        if (value.remoteId != remoteId) continue;
+        hasOwner = true;
+        final advanced = value.advance(chunk, remoteId);
+        if (advanced != null) {
+          owned[key] = advanced;
+        }
+      }
+      if (hasOwner) return owned;
+    }
+    return {
+      for (final MapEntry(:key, :value) in candidates.entries)
+        key: ?value.advance(chunk, remoteId),
+    };
+  }
 
   void _recordEchoMatches(Map<String, _PromptEcho> matches) {
     if (matches.length == 1 || matches.values.every((echo) => echo.complete)) {
@@ -2963,6 +3860,23 @@ class AcpTimelineBuilder {
       _promptEchoes.remove(match.key);
     } else {
       _promptEchoes[match.key] = match.value;
+    }
+    _promoteQueuedPromptIfPresent(match.key);
+    if (match.value.remoteId case final remoteId? when remoteId.isNotEmpty) {
+      final existing = _echoedRemoteUserMessages[remoteId];
+      _rememberEchoedRemoteUserMessage(
+        remoteId,
+        match.key,
+        originalLocalContent: match.value.blocks,
+        authoritative:
+            (existing?.localMessageId == match.key &&
+                existing!.authoritative) ||
+            match.value.remoteIdAuthoritative ||
+            _authoritativeRemoteIdsByLocal[match.key] == remoteId,
+        editedContent: existing?.localMessageId == match.key
+            ? existing!.editedContent
+            : null,
+      );
     }
     if (match.key == _pendingLocalUserMessageId) {
       _shouldSuppressUserEcho(match.value.remoteId);
@@ -2986,7 +3900,9 @@ class AcpTimelineBuilder {
   }
 
   void _clearPendingUserEcho() {
-    if (!_ambiguousEchoes.containsKey(_pendingLocalUserMessageId)) {
+    final pending = _promptEchoes[_pendingLocalUserMessageId];
+    if (!_ambiguousEchoes.containsKey(_pendingLocalUserMessageId) &&
+        (pending == null || (pending.index == 0 && pending.textOffset == 0))) {
       _promptEchoes.remove(_pendingLocalUserMessageId);
     }
     _pendingLocalUserMessageId = null;

@@ -340,7 +340,7 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 	switch frame.Method {
 	case "initialize":
 		a.mu.Lock()
-		a.initialize = frame.Params
+		a.initialize = anyBackendInitializeParams(frame.Params)
 		a.mu.Unlock()
 		a.client.respond(frame.ID, map[string]any{
 			"protocolVersion": 1,
@@ -834,11 +834,8 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	ctx, cancel := context.WithTimeout(context.Background(), anyAgentStartWait)
 	defer cancel()
 	a.mu.Lock()
-	initialize := a.initialize
+	initialize := anyBackendInitializeParams(a.initialize)
 	a.mu.Unlock()
-	if len(initialize) == 0 {
-		initialize = json.RawMessage(`{"protocolVersion":1,"clientCapabilities":{}}`)
-	}
 	result, failure := backend.conn.call(ctx, "initialize", initialize)
 	if failure != nil {
 		fail(anyError(-32000, "%s could not be started: %s", label, failure.Message))
@@ -1021,6 +1018,34 @@ func (a *anyAgentRouter) openStored(
 func anySupports(raw json.RawMessage) bool {
 	value := strings.TrimSpace(string(raw))
 	return value != "" && value != "null" && value != "false"
+}
+
+// anyBackendInitializeParams rewrites a client's initialize params to ACP v1
+// before forwarding them to backends, because the any-agent router itself
+// speaks ACP v1 (agentInfo/agentCapabilities, blocking session/prompt, and
+// _session/steering). Without this, dual-stack v2 clients cause v2-capable
+// backends like claude-agent-acp and codex-acp to negotiate v2 and omit v1
+// fields and _meta.steering.
+func anyBackendInitializeParams(raw json.RawMessage) json.RawMessage {
+	const fallback = `{"protocolVersion":1,"clientCapabilities":{}}`
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return json.RawMessage(fallback)
+	}
+	var params map[string]json.RawMessage
+	if json.Unmarshal(raw, &params) != nil || params == nil {
+		return json.RawMessage(fallback)
+	}
+	params["protocolVersion"] = json.RawMessage(`1`)
+	delete(params, "info")
+	delete(params, "capabilities")
+	if _, ok := params["clientCapabilities"]; !ok {
+		params["clientCapabilities"] = json.RawMessage(`{}`)
+	}
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		return json.RawMessage(fallback)
+	}
+	return encoded
 }
 
 func anySteeringAdvertised(meta json.RawMessage) bool {

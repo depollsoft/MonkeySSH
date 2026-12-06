@@ -1278,6 +1278,35 @@ void registerWidgetAcpComposerTests() {
         ),
       );
       await tester.pump();
+      expect(canOpenOptions(), isTrue);
+      controller.updateSession(
+        session.copyWith(
+          initialization: const AcpInitializeResult(
+            protocolVersion: 2,
+            isV2: true,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(canOpenOptions(), isTrue);
+      controller.updateSession(
+        session.copyWith(promptStatus: AcpPromptStatus.cancelling),
+      );
+      await tester.pump();
+      expect(canOpenOptions(), isFalse);
+      final now = DateTime(2026);
+      controller.updateSession(
+        AcpSessionState(
+          key: _key(),
+          providerLabel: 'Copilot',
+          cwd: '/home',
+          status: AcpConnectionStatus.ready,
+          createdAt: now,
+          lastActivityAt: now,
+          promptStatus: AcpPromptStatus.streaming,
+        ),
+      );
+      await tester.pump();
       expect(canOpenOptions(), isFalse);
       controller.updateSession(session);
       await tester.pump();
