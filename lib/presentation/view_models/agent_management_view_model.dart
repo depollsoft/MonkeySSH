@@ -103,6 +103,16 @@ class AgentManagementViewModel extends ChangeNotifier {
             runtime.status == AgentRuntimeStatus.checking,
       );
 
+  bool _hasCheckingRuntimes(List<AgentRuntimeInfo> list) =>
+      list.any((runtime) => runtime.status == AgentRuntimeStatus.checking);
+
+  void _resumePendingDiscoveryIfNeeded() {
+    if (!mounted || busy || isRefreshing || !_hasCheckingRuntimes(runtimes)) {
+      return;
+    }
+    unawaited(refresh(automatic: true));
+  }
+
   Future<void> _hydrateDiskCacheIfNeeded() async {
     try {
       await service().ensureDiskCacheLoaded();
@@ -347,10 +357,27 @@ class AgentManagementViewModel extends ChangeNotifier {
                 runtime.status != AgentRuntimeStatus.checking,
           );
       if (failure) {
-        _change(
-          () => refreshError =
-              runtimes.first.message ?? 'Could not check this host.',
-        );
+        final failedById = {
+          for (final runtime in runtimes) runtime.definition.id: runtime,
+        };
+        final message = runtimes.first.message ?? 'Could not check this host.';
+        _change(() {
+          refreshError = message;
+          if (_hasCheckingRuntimes(this.runtimes)) {
+            this.runtimes = [
+              for (final entry in this.runtimes)
+                if (entry.status == AgentRuntimeStatus.checking)
+                  failedById[entry.definition.id] ??
+                      AgentRuntimeInfo(
+                        definition: entry.definition,
+                        status: AgentRuntimeStatus.failed,
+                        message: message,
+                      )
+                else
+                  entry,
+            ];
+          }
+        });
         return;
       }
       _change(() => this.runtimes = runtimes);
@@ -363,7 +390,23 @@ class AgentManagementViewModel extends ChangeNotifier {
       }
     } on Object catch (error) {
       if (!mounted || generation != _refreshGeneration) return;
-      _change(() => refreshError = error.toString());
+      final message = error.toString();
+      _change(() {
+        refreshError = message;
+        if (_hasCheckingRuntimes(runtimes)) {
+          runtimes = [
+            for (final entry in runtimes)
+              if (entry.status == AgentRuntimeStatus.checking)
+                AgentRuntimeInfo(
+                  definition: entry.definition,
+                  status: AgentRuntimeStatus.failed,
+                  message: message,
+                )
+              else
+                entry,
+          ];
+        }
+      });
     } finally {
       if (mounted && generation == _refreshGeneration) {
         _change(() {
@@ -446,12 +489,14 @@ class AgentManagementViewModel extends ChangeNotifier {
       }
     } finally {
       if (mounted) {
+        var refreshedAfterAction = false;
         try {
           if (allVerified) {
             onRuntimesRefreshed(runtimes);
             onProvidersRefreshed();
             unawaited(_refreshUsage());
           } else {
+            refreshedAfterAction = true;
             await refresh(afterAction: true);
           }
         } finally {
@@ -461,6 +506,9 @@ class AgentManagementViewModel extends ChangeNotifier {
               queuedActions.clear();
             });
           }
+        }
+        if (!refreshedAfterAction) {
+          _resumePendingDiscoveryIfNeeded();
         }
       }
     }
@@ -532,12 +580,14 @@ class AgentManagementViewModel extends ChangeNotifier {
             ];
           });
         }
+        var refreshedAfterAction = false;
         if (refreshAfterAction) {
           if (updatedInPlace) {
             onRuntimesRefreshed(runtimes);
             onProvidersRefreshed();
             unawaited(_refreshUsage());
           } else {
+            refreshedAfterAction = true;
             await refresh(afterAction: true);
           }
         }
@@ -546,6 +596,9 @@ class AgentManagementViewModel extends ChangeNotifier {
             runningActions.remove(id);
             actionOutput.remove(id);
           });
+          if (refreshAfterAction && !refreshedAfterAction) {
+            _resumePendingDiscoveryIfNeeded();
+          }
         }
       }
     }
@@ -605,6 +658,7 @@ class AgentManagementViewModel extends ChangeNotifier {
           runningActions.remove(id);
           recheckingActions.remove(id);
         });
+        _resumePendingDiscoveryIfNeeded();
       }
     }
   }

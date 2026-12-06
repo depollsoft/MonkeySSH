@@ -980,5 +980,213 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
 
       expect(readVersions, ['1.2.0', '2.0.0']);
     });
+
+    test('resumes background discovery when runAction verifies in place while checking rows remain', () async {
+      final partialCached = [
+        runtimes.first,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ];
+      final firstRefresh = Completer<List<AgentRuntimeInfo>>();
+      final resumedRefresh = Completer<List<AgentRuntimeInfo>>();
+      var refreshCalls = 0;
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: partialCached, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) {
+        refreshCalls++;
+        return refreshCalls == 1 ? firstRefresh.future : resumedRefresh.future;
+      });
+
+      model.initialize();
+      await pumpEventQueue();
+      expect(refreshCalls, 1);
+      expect(model.backgroundRefreshing, isTrue);
+
+      final verified = AgentRuntimeInfo(
+        definition: runtimes.first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.0',
+        executablePath: runtimes.first.executablePath,
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          runtimes.first.definition,
+          update: true,
+          current: runtimes.first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'updated',
+          verifiedRuntime: verified,
+        ),
+      );
+
+      await model.runAction(runtimes.first);
+      await pumpEventQueue();
+
+      expect(model.runtimes.first, verified);
+      expect(refreshCalls, 2);
+      expect(model.busy, isFalse);
+      expect(model.refreshing, isFalse);
+      expect(model.backgroundRefreshing, isTrue);
+
+      // Stale first refresh completing must be ignored.
+      firstRefresh.complete(runtimes);
+      await pumpEventQueue();
+      expect(model.runtimes.first, verified);
+      expect(model.runtimes[1].status, AgentRuntimeStatus.checking);
+
+      // Resumed refresh resolves the remaining checking row.
+      final resolved = [
+        verified,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.notInstalled,
+        ),
+      ];
+      resumedRefresh.complete(resolved);
+      await pumpEventQueue();
+
+      expect(model.runtimes, resolved);
+      expect(model.backgroundRefreshing, isFalse);
+    });
+
+    test('resumes background discovery when updateAll or recheck finishes with checking rows remaining', () async {
+      final partialCached = [
+        runtimes.first,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ];
+      final firstRefresh = Completer<List<AgentRuntimeInfo>>();
+      final afterUpdateAll = Completer<List<AgentRuntimeInfo>>();
+      final afterRecheck = Completer<List<AgentRuntimeInfo>>();
+      var refreshCalls = 0;
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: partialCached, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) {
+        refreshCalls++;
+        return switch (refreshCalls) {
+          1 => firstRefresh.future,
+          2 => afterUpdateAll.future,
+          _ => afterRecheck.future,
+        };
+      });
+
+      model.initialize();
+      await pumpEventQueue();
+      expect(refreshCalls, 1);
+
+      final verified = AgentRuntimeInfo(
+        definition: runtimes.first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.0',
+        executablePath: runtimes.first.executablePath,
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          runtimes.first.definition,
+          update: true,
+          current: runtimes.first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'updated',
+          verifiedRuntime: verified,
+        ),
+      );
+
+      await model.updateAll();
+      await pumpEventQueue();
+      expect(refreshCalls, 2);
+      expect(model.backgroundRefreshing, isTrue);
+
+      // Supersede the resumed refresh with recheck before it completes.
+      final rechecked = AgentRuntimeInfo(
+        definition: runtimes.first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.1',
+        executablePath: runtimes.first.executablePath,
+        managedByPackageManager: true,
+      );
+      when(() => service.inspect(session, runtimes.first.definition))
+          .thenAnswer((_) async => rechecked);
+
+      await model.recheck(verified);
+      await pumpEventQueue();
+      expect(refreshCalls, 3);
+      expect(model.backgroundRefreshing, isTrue);
+      expect(model.runtimes.first, rechecked);
+
+      final resolved = [
+        rechecked,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.notInstalled,
+        ),
+      ];
+      afterRecheck.complete(resolved);
+      await pumpEventQueue();
+
+      expect(model.runtimes, resolved);
+      expect(model.backgroundRefreshing, isFalse);
+    });
+
+    test('failed refresh converts unresolved checking rows to failed while preserving known rows', () async {
+      final partialCached = [
+        runtimes.first,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ];
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: partialCached, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer(
+        (_) async => [
+          for (final runtime in partialCached)
+            AgentRuntimeInfo(
+              definition: runtime.definition,
+              status: AgentRuntimeStatus.failed,
+              message: 'Host offline.',
+            ),
+        ],
+      );
+
+      model.initialize();
+      await pumpEventQueue();
+
+      expect(model.refreshError, 'Host offline.');
+      expect(model.runtimes.first, runtimes.first);
+      expect(model.runtimes[1].status, AgentRuntimeStatus.failed);
+      expect(model.runtimes[1].message, 'Host offline.');
+      expect(model.isRefreshing, isFalse);
+    });
   });
 }
