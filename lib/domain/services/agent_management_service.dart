@@ -811,6 +811,8 @@ class AgentManagementService {
   final _runningInstallations = Expando<Set<String>>();
   final _bypassLatestCacheOnce = Expando<bool>();
   Future<void>? _diskHydrationFuture;
+  Future<void> _persistHostSnapshotsFuture = Future<void>.value();
+  int _persistHostSnapshotsGeneration = 0;
 
   // Matches MonkeyMux's server-side runCommandTimeout (20s). Short probes fit
   // on the workspace control channel directly without opening an SSH session;
@@ -979,9 +981,39 @@ class AgentManagementService {
           _hostRuntimeCache[entry.key] = entry.value;
         }
       }
+      _trimHostRuntimeCache();
     } on Object {
       // Corrupt or unavailable disk cache falls back to live probing.
     }
+  }
+
+  void _trimHostRuntimeCache({int maxEntries = agentMaxPersistedHosts}) {
+    while (_hostRuntimeCache.length > maxEntries) {
+      int? oldestKey;
+      DateTime? oldestTime;
+      for (final entry in _hostRuntimeCache.entries) {
+        if (oldestTime == null || entry.value.checkedAt.isBefore(oldestTime)) {
+          oldestKey = entry.key;
+          oldestTime = entry.value.checkedAt;
+        }
+      }
+      if (oldestKey == null) break;
+      _hostRuntimeCache.remove(oldestKey);
+    }
+  }
+
+  void _schedulePersistHostSnapshots() {
+    final settings = _settings;
+    if (settings == null) return;
+    final generation = ++_persistHostSnapshotsGeneration;
+    _persistHostSnapshotsFuture = _persistHostSnapshotsFuture
+        .then((_) async {
+          await ensureDiskCacheLoaded();
+          if (generation != _persistHostSnapshotsGeneration) return;
+          final payload = serializeAllHostRuntimeSnapshots(_hostRuntimeCache);
+          await settings.setJson(SettingKeys.agentRuntimeSnapshots, payload);
+        })
+        .catchError((Object _) {});
   }
 
   void _rememberHostSnapshot(
@@ -998,22 +1030,12 @@ class AgentManagementService {
       return;
     }
     _hostRuntimeCache.remove(hostId);
-    if (_hostRuntimeCache.length >= agentMaxPersistedHosts) {
-      _hostRuntimeCache.remove(_hostRuntimeCache.keys.first);
-    }
+    _trimHostRuntimeCache(maxEntries: agentMaxPersistedHosts - 1);
     _hostRuntimeCache[hostId] = (
       checkedAt: checkedAt,
       runtimes: List.unmodifiable(runtimes),
     );
-    final settings = _settings;
-    if (settings != null) {
-      final payload = serializeAllHostRuntimeSnapshots(_hostRuntimeCache);
-      unawaited(
-        settings
-            .setJson(SettingKeys.agentRuntimeSnapshots, payload)
-            .catchError((Object _) {}),
-      );
-    }
+    _schedulePersistHostSnapshots();
   }
 
   static String? _normalizedUsageVersion(String? version) =>
@@ -3323,12 +3345,13 @@ String _posixPathPrefix(String? resolvedPath) =>
     : _profilePrefix;
 
 String? _extractResolvedPath(String output) =>
-    _extractMarkerValue(output, _envPathMarker);
+    _extractMarkerValue(output, _envPathMarker, trim: false);
 
-String? _extractMarkerValue(String output, String marker) {
+String? _extractMarkerValue(String output, String marker, {bool trim = true}) {
   for (final rawLine in const LineSplitter().convert(output)) {
     if (!rawLine.startsWith(marker)) continue;
-    final value = rawLine.substring(marker.length).trim();
+    final rawValue = rawLine.substring(marker.length);
+    final value = trim ? rawValue.trim() : rawValue;
     if (value.isNotEmpty &&
         !value.contains('\x00') &&
         !value.contains('\r') &&
@@ -3442,10 +3465,12 @@ String _posixHostEnvironmentProbe() =>
     r'[ -n "$__fl_npm_prefix" ] && break; done; fi; '
     r'if [ -n "$__fl_npm_prefix" ]; then '
     r'case "$__fl_npm_prefix" in '
+    r'"~") __fl_npm_prefix="$HOME";; '
     r'"~/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\~/}";; '
     r'''"\${HOME}/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\$\{HOME\}/}";; '''
     r'''"\$HOME/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\$HOME/}";; '''
-    'esac; fi; '
+    'esac; '
+    r'case "$__fl_npm_prefix" in *\$*) __fl_custom_npm_reg=1;; esac; fi; '
     r'[ -n "$__fl_npm_override" ] && __fl_custom_npm_reg=1; '
     r'[ -n "${NPM_CONFIG_TAG:-}${npm_config_tag:-}${NPM_CONFIG_PROXY:-}${npm_config_proxy:-}${NPM_CONFIG_HTTPS_PROXY:-}${npm_config_https_proxy:-}" ] && __fl_custom_npm_reg=1; '
     r'case "${NPM_CONFIG_REGISTRY:-${npm_config_registry:-}}" in '
@@ -3465,29 +3490,58 @@ String _posixHostEnvironmentProbe() =>
     'done; fi; '
     'printf ${shellEscapePosix('$_npmCustomMarker%s\\n')} "\${__fl_custom_npm_reg:-0}"; ';
 
+/// Discovers npm configuration paths and effective prefix on Windows without
+/// spawning `npm`, appending `<prefix>\etc\npmrc` to `$__flNpmRcFiles` when
+/// resolved or marking `$__flNpmPrefixUnresolved` when it cannot be evaluated.
+String _windowsNpmConfigDiscoveryPreamble() =>
+    r'$__flNpmCmd = Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1; '
+    r'$__flNpmBinDir = if ($__flNpmCmd) { Split-Path -Parent $__flNpmCmd.Source } else { $null }; '
+    r'$__flNpmOverride = [bool]($env:NPM_CONFIG_USERCONFIG -or $env:npm_config_userconfig -or $env:NPM_CONFIG_GLOBALCONFIG -or $env:npm_config_globalconfig); '
+    r'$__flNpmPrefix = $null; $__flNpmPrefixUnresolved = $false; '
+    r'$__flNpmRcFiles = @(); '
+    r'if ($env:USERPROFILE) { $__flNpmRcFiles += (Join-Path $env:USERPROFILE ".npmrc") }; '
+    r'if ($env:APPDATA) { $__flNpmRcFiles += (Join-Path $env:APPDATA "npm\etc\npmrc") }; '
+    r'if ($__flNpmBinDir) { $__flNpmRcFiles += (Join-Path $__flNpmBinDir "etc\npmrc"); $__flNpmRcFiles += (Join-Path $__flNpmBinDir "npmrc") }; '
+    r'if ($env:ProgramData) { $__flNpmRcFiles += (Join-Path $env:ProgramData "npm\npmrc") }; '
+    r'if (!$__flNpmOverride) { '
+    r'$__flNpmPrefix = if ($env:NPM_CONFIG_PREFIX) { $env:NPM_CONFIG_PREFIX } elseif ($env:npm_config_prefix) { $env:npm_config_prefix } else { $null }; '
+    r'if (!$__flNpmPrefix) { '
+    r'foreach ($__flRc in $__flNpmRcFiles) { '
+    r'if ($__flRc -and (Test-Path -LiteralPath $__flRc -PathType Leaf -ErrorAction SilentlyContinue)) { '
+    r'foreach ($__flRcLine in (Get-Content -LiteralPath $__flRc -ErrorAction SilentlyContinue)) { '
+    r'''if ($__flRcLine -match '^\s*prefix\s*=\s*(.+)$') { $__flNpmPrefix = $Matches[1].Trim().Trim("'" + '"'); break } } '''
+    r'if ($__flNpmPrefix) { break } } } }; '
+    r'if ($__flNpmPrefix) { '
+    r'if ($env:USERPROFILE -and $__flNpmPrefix -eq "~") { $__flNpmPrefix = $env:USERPROFILE } '
+    r'''elseif ($env:USERPROFILE -and $__flNpmPrefix -match '^~[/\\](.*)$') { $__flNpmPrefix = Join-Path $env:USERPROFILE $Matches[1] }; '''
+    r'''if ($__flNpmPrefix -match '[\$%]' -or $__flNpmPrefix -match '^~($|[/\\])') { $__flNpmPrefixUnresolved = $true } '''
+    'else { '
+    r'''try { $__flPrefixRc = Join-Path $__flNpmPrefix 'etc\npmrc'; if ($__flNpmRcFiles -notcontains $__flPrefixRc) { $__flNpmRcFiles += $__flPrefixRc } } catch { $__flNpmPrefixUnresolved = $true } } } }; ''';
+
+/// Sets `$__flCustomNpmReg = $true` when environment variables, unresolved
+/// prefix configuration, or any discovered npmrc file selects a non-default
+/// registry, tag, or proxy.
+String _windowsCustomNpmRegistryCheck() =>
+    r'if ($__flNpmOverride -or $__flNpmPrefixUnresolved -or $env:NPM_CONFIG_TAG -or $env:npm_config_tag -or $env:NPM_CONFIG_PROXY -or $env:npm_config_proxy -or $env:NPM_CONFIG_HTTPS_PROXY -or $env:npm_config_https_proxy) { $__flCustomNpmReg = $true }; '
+    r'$__flRegEnv = if ($env:NPM_CONFIG_REGISTRY) { $env:NPM_CONFIG_REGISTRY } elseif ($env:npm_config_registry) { $env:npm_config_registry } else { "" }; '
+    r'''if ($__flRegEnv -and ($__flRegEnv -notmatch '^https?://registry\.npmjs\.org/?$')) { $__flCustomNpmReg = $true }; '''
+    r'''if (!$__flCustomNpmReg -and @(Get-ChildItem Env: | Where-Object { $_.Name -match '^npm_config_@.*registry$' }).Count -gt 0) { $__flCustomNpmReg = $true }; '''
+    r'if (!$__flCustomNpmReg) { '
+    r'foreach ($__flRc in $__flNpmRcFiles) { '
+    r'if ($__flRc -and (Test-Path -LiteralPath $__flRc -PathType Leaf -ErrorAction SilentlyContinue)) { '
+    r'foreach ($__flRcLine in (Get-Content -LiteralPath $__flRc -ErrorAction SilentlyContinue)) { '
+    r'''if ($__flRcLine -match '^\s*(@[^:]+:)?registry\s*=\s*(.+)$') { $v = $Matches[2].Trim().Trim("'" + '"'); if ($v -notmatch '^https?://registry\.npmjs\.org/?$') { $__flCustomNpmReg = $true; break } } '''
+    r'''elseif ($__flRcLine -match '^\s*(tag|proxy|https-proxy)\s*=\s*(.+)$') { $v = $Matches[2].Trim().Trim("'" + '"'); if ($Matches[1] -ne 'tag' -or $v -ne 'latest') { $__flCustomNpmReg = $true; break } } } '''
+    r'if ($__flCustomNpmReg) { break } } } }; ';
+
 /// Emits `__monkeyssh_agent_platform__` and `__monkeyssh_agent_npm_custom__`
 /// on Windows without spawning `npm` or performing any network I/O.
 String _windowsHostEnvironmentProbe() =>
     r'$__flArch=("$env:PROCESSOR_ARCHITECTURE").ToLower(); '
     r'if($env:PROCESSOR_ARCHITEW6432){$__flArch=$env:PROCESSOR_ARCHITEW6432.ToLower()}; '
-    r'$__flNpmCmd=Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1; '
-    r'$__flNpmBinDir=if($__flNpmCmd){Split-Path -Parent $__flNpmCmd.Source}else{$null}; '
-    r'$__flNpmOverride=[bool]($env:NPM_CONFIG_USERCONFIG -or $env:npm_config_userconfig -or $env:NPM_CONFIG_GLOBALCONFIG -or $env:npm_config_globalconfig); '
-    r'$__flNpmRcFiles=@(); '
-    r'if($env:USERPROFILE){$__flNpmRcFiles+=(Join-Path $env:USERPROFILE ".npmrc")}; '
-    r'if($env:APPDATA){$__flNpmRcFiles+=(Join-Path $env:APPDATA "npm\etc\npmrc")}; '
-    r'if($__flNpmBinDir){$__flNpmRcFiles+=(Join-Path $__flNpmBinDir "etc\npmrc"); $__flNpmRcFiles+=(Join-Path $__flNpmBinDir "npmrc")}; '
-    r'if($env:ProgramData){$__flNpmRcFiles+=(Join-Path $env:ProgramData "npm\npmrc")}; '
     r'$__flCustomNpmReg=$false; '
-    r'if($__flNpmOverride -or $env:NPM_CONFIG_TAG -or $env:npm_config_tag -or $env:NPM_CONFIG_PROXY -or $env:npm_config_proxy -or $env:NPM_CONFIG_HTTPS_PROXY -or $env:npm_config_https_proxy){$__flCustomNpmReg=$true}; '
-    r'$__flRegEnv=if($env:NPM_CONFIG_REGISTRY){$env:NPM_CONFIG_REGISTRY}elseif($env:npm_config_registry){$env:npm_config_registry}else{""}; '
-    r'if($__flRegEnv -and ($__flRegEnv -notmatch "^https?://registry\.npmjs\.org/?$")){$__flCustomNpmReg=$true}; '
-    r'if(!$__flCustomNpmReg -and @(Get-ChildItem Env: | Where-Object {$_.Name -match "^npm_config_@.*registry$"}).Count -gt 0){$__flCustomNpmReg=$true}; '
-    r'if(!$__flCustomNpmReg){foreach($__flRc in $__flNpmRcFiles){if($__flRc -and (Test-Path -LiteralPath $__flRc -PathType Leaf)){'
-    r'foreach($__flRcLine in (Get-Content -LiteralPath $__flRc -ErrorAction SilentlyContinue)){'
-    r'''if($__flRcLine -match '^\s*(@[^:]+:)?registry\s*=\s*(.+)$'){$v=$Matches[2].Trim().Trim("'" + '"'); if($v -notmatch '^https?://registry\.npmjs\.org/?$'){$__flCustomNpmReg=$true; break}} '''
-    r'''elseif($__flRcLine -match '^\s*(tag|proxy|https-proxy)\s*=\s*(.+)$'){$v=$Matches[2].Trim().Trim("'" + '"'); if($Matches[1] -ne 'tag' -or $v -ne 'latest'){$__flCustomNpmReg=$true; break}}} '''
-    r'if($__flCustomNpmReg){break}}}}; '
+    '${_windowsNpmConfigDiscoveryPreamble()}'
+    '${_windowsCustomNpmRegistryCheck()}'
     '\$__flHdr=[Text.Encoding]::UTF8.GetBytes(${powerShellSingleQuote('${_platformMarker}windows_')}+\$__flArch+"`n"+${powerShellSingleQuote(_npmCustomMarker)}+\$(if(\$__flCustomNpmReg){"1"}else{"0"})+"`n"); '
     r'$__flHdrStream=[Console]::OpenStandardOutput(); $__flHdrStream.Write($__flHdr,0,$__flHdr.Length); $__flHdrStream.Flush(); ';
 
@@ -3625,59 +3679,31 @@ String buildAgentMetadataProbeCommand(
             'try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}; ',
           );
     if (hasNpm || hasNpmLatest) {
-      // Collect effective npmrc files and detect config overrides once so both
-      // global package lookup and registry selection honor npm configuration.
-      body.write(
-        r'$__flNpmCmd = Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1; '
-        r'$__flNpmBinDir = if ($__flNpmCmd) { Split-Path -Parent $__flNpmCmd.Source } else { $null }; '
-        r'$__flNpmOverride = [bool]($env:NPM_CONFIG_USERCONFIG -or $env:npm_config_userconfig -or $env:NPM_CONFIG_GLOBALCONFIG -or $env:npm_config_globalconfig); '
-        r'$__flNpmRcFiles = @(); '
-        r'if ($env:USERPROFILE) { $__flNpmRcFiles += (Join-Path $env:USERPROFILE ".npmrc") }; '
-        r'if ($env:APPDATA) { $__flNpmRcFiles += (Join-Path $env:APPDATA "npm\etc\npmrc") }; '
-        r'if ($__flNpmBinDir) { $__flNpmRcFiles += (Join-Path $__flNpmBinDir "etc\npmrc"); $__flNpmRcFiles += (Join-Path $__flNpmBinDir "npmrc") }; '
-        r'if ($env:ProgramData) { $__flNpmRcFiles += (Join-Path $env:ProgramData "npm\npmrc") }; ',
-      );
+      // Collect effective npmrc files (including `<prefix>\etc\npmrc`) and
+      // detect config overrides once so both global package lookup and
+      // registry selection honor npm configuration.
+      body.write(_windowsNpmConfigDiscoveryPreamble());
     }
     if (hasNpm) {
       // Locate npm's global node_modules directly (<5ms) before falling back
       // to `npm list -g --depth=0` (~1.5-3s).
       body.write(
         r'if (!$__flNpmOverride) { '
-        r'$__flNpmPrefix = if ($env:NPM_CONFIG_PREFIX) { $env:NPM_CONFIG_PREFIX } elseif ($env:npm_config_prefix) { $env:npm_config_prefix } else { $null }; '
-        r'if (!$__flNpmPrefix) { '
-        r'foreach ($__flRc in $__flNpmRcFiles) { '
-        r'if ($__flRc -and (Test-Path -LiteralPath $__flRc -PathType Leaf)) { '
-        r'foreach ($__flRcLine in (Get-Content -LiteralPath $__flRc -ErrorAction SilentlyContinue)) { '
-        r'''if ($__flRcLine -match '^\s*prefix\s*=\s*(.+)$') { $__flNpmPrefix = $Matches[1].Trim().Trim("'" + '"'); break } } '''
-        r'if ($__flNpmPrefix) { break } } } }; '
         r'if ($__flNpmPrefix) { '
-        r'if ($env:USERPROFILE -and $__flNpmPrefix -match "^~[/\\](.*)$") { $__flNpmPrefix = Join-Path $env:USERPROFILE $Matches[1] }; '
-        r'if ($__flNpmPrefix -notmatch "[\$%]") { '
+        r'if (!$__flNpmPrefixUnresolved) { '
         r'$__flPrefNm = Join-Path $__flNpmPrefix "node_modules"; '
-        r'if (Test-Path -LiteralPath $__flPrefNm -PathType Container) { $__flNpmDirs = @($__flPrefNm) } } } '
+        r'if (Test-Path -LiteralPath $__flPrefNm -PathType Container -ErrorAction SilentlyContinue) { $__flNpmDirs = @($__flPrefNm) } } } '
         'else { '
         r'if ($__flNpmBinDir) { '
         r'$__flAppNpm = if ($env:APPDATA) { Join-Path $env:APPDATA "npm\node_modules" } else { $null }; '
         r'$__flDirNpm = Join-Path $__flNpmBinDir "node_modules"; '
-        r'if ($__flAppNpm -and (Test-Path -LiteralPath $__flAppNpm -PathType Container)) { $__flNpmDirs += $__flAppNpm }; '
-        r'if ((Test-Path -LiteralPath (Join-Path $__flDirNpm "npm") -PathType Container) -and ($__flNpmDirs -notcontains $__flDirNpm)) { $__flNpmDirs += $__flDirNpm } } } }; '
+        r'if ($__flAppNpm -and (Test-Path -LiteralPath $__flAppNpm -PathType Container -ErrorAction SilentlyContinue)) { $__flNpmDirs += $__flAppNpm }; '
+        r'if ((Test-Path -LiteralPath (Join-Path $__flDirNpm "npm") -PathType Container -ErrorAction SilentlyContinue) -and ($__flNpmDirs -notcontains $__flDirNpm)) { $__flNpmDirs += $__flDirNpm } } } }; '
         r'''if ($__flNpmDirs.Count -eq 0) { $__flNpmGlobal = Invoke-AgentProbe '& npm list -g --depth=0 2>$null' }; ''',
       );
     }
     if (hasNpmLatest) {
-      body.write(
-        r'if ($__flNpmOverride -or $env:NPM_CONFIG_TAG -or $env:npm_config_tag -or $env:NPM_CONFIG_PROXY -or $env:npm_config_proxy -or $env:NPM_CONFIG_HTTPS_PROXY -or $env:npm_config_https_proxy) { $__flCustomNpmReg = $true }; '
-        r'$__flRegEnv = if ($env:NPM_CONFIG_REGISTRY) { $env:NPM_CONFIG_REGISTRY } elseif ($env:npm_config_registry) { $env:npm_config_registry } else { "" }; '
-        r'if ($__flRegEnv -and ($__flRegEnv -notmatch "^https?://registry\.npmjs\.org/?$")) { $__flCustomNpmReg = $true }; '
-        r'if (!$__flCustomNpmReg -and @(Get-ChildItem Env: | Where-Object { $_.Name -match "^npm_config_@.*registry$" }).Count -gt 0) { $__flCustomNpmReg = $true }; '
-        r'if (!$__flCustomNpmReg) { '
-        r'foreach ($__flRc in $__flNpmRcFiles) { '
-        r'if ($__flRc -and (Test-Path -LiteralPath $__flRc -PathType Leaf)) { '
-        r'foreach ($__flRcLine in (Get-Content -LiteralPath $__flRc -ErrorAction SilentlyContinue)) { '
-        r'''if ($__flRcLine -match '^\s*(@[^:]+:)?registry\s*=\s*(.+)$') { $v = $Matches[2].Trim().Trim("'" + '"'); if ($v -notmatch '^https?://registry\.npmjs\.org/?$') { $__flCustomNpmReg = $true; break } } '''
-        r'''elseif ($__flRcLine -match '^\s*(tag|proxy|https-proxy)\s*=\s*(.+)$') { $v = $Matches[2].Trim().Trim("'" + '"'); if ($Matches[1] -ne 'tag' -or $v -ne 'latest') { $__flCustomNpmReg = $true; break } } } '''
-        r'if ($__flCustomNpmReg) { break } } } }; ',
-      );
+      body.write(_windowsCustomNpmRegistryCheck());
     }
     if (hasPipx) {
       body.write(
@@ -3840,11 +3866,12 @@ String buildAgentMetadataProbeCommand(
       r'if [ -n "$__fl_npm_prefix" ]; then '
       // Escape tilde in parameter removal so bash/dash/zsh strip literal `~/`.
       r'case "$__fl_npm_prefix" in '
+      r'"~") __fl_npm_prefix="$HOME";; '
       r'"~/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\~/}";; '
       r'''"\${HOME}/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\$\{HOME\}/}";; '''
       r'''"\$HOME/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\$HOME/}";; '''
       'esac; '
-      r'case "$__fl_npm_prefix" in *\$*) ;; *) '
+      r'case "$__fl_npm_prefix" in *\$*) __fl_custom_npm_reg=1;; *) '
       r'[ -d "$__fl_npm_prefix/lib/node_modules" ] && __fl_npm_dirs="$__fl_npm_prefix/lib/node_modules";; '
       'esac; '
       'elif [ -n "\$__fl_npm_p" ] && [ -d "\$__fl_npm_p/lib/node_modules/npm" ]; then '
