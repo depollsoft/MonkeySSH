@@ -1,14 +1,24 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/agent_runtime_info.dart';
 import '../models/agent_version.dart';
+import 'ssh_service.dart';
 
 /// Looks up the latest upstream release URL and version regex for [definition].
 typedef AgentVersionLookupResolver = ({String url, String pattern})? Function(
   AgentRuntimeDefinition definition,
 );
+
+/// Persisted runtime snapshot for one saved host and SSH endpoint.
+typedef AgentHostRuntimeSnapshot = ({
+  DateTime checkedAt,
+  String endpointFingerprint,
+  List<AgentRuntimeInfo> runtimes,
+});
 
 /// Max age of a persisted per-host runtime snapshot on disk.
 const agentHostRuntimeSnapshotMaxAge = Duration(days: 7);
@@ -19,8 +29,45 @@ const agentUpstreamLatestVersionTtl = Duration(minutes: 15);
 /// Maximum number of hosts retained in the persistent snapshot map.
 const agentMaxPersistedHosts = 32;
 
-const _snapshotSchemaVersion = 1;
+const _snapshotSchemaVersion = 2;
 const _upstreamFetchTimeout = Duration(seconds: 4);
+
+/// Builds a privacy-preserving fingerprint binding a persisted agent runtime
+/// snapshot to [hostId], the full SSH jump-host chain (`username`, normalized
+/// `hostname`, `port`), and the remote OS family ([remoteIsWindows]).
+///
+/// Editing a saved host preserves its ID; comparing this fingerprint prevents
+/// cached executable paths and package ownership from a previous server or
+/// account from being reused on the edited endpoint.
+String buildAgentHostEndpointFingerprint({
+  required int hostId,
+  required SshConnectionConfig config,
+  bool remoteIsWindows = false,
+}) {
+  final reversedHops = <List<Object>>[];
+  for (
+    SshConnectionConfig? current = config;
+    current != null;
+    current = current.jumpHost
+  ) {
+    reversedHops.add([
+      current.username,
+      current.hostname.trim().toLowerCase(),
+      current.port,
+    ]);
+  }
+  return sha256
+      .convert(
+        utf8.encode(
+          jsonEncode(<String, Object>{
+            'hostId': hostId,
+            'hops': reversedHops.reversed.toList(growable: false),
+            'win': remoteIsWindows,
+          }),
+        ),
+      )
+      .toString();
+}
 
 /// Global TTL cache and parallel HTTP fetcher for public upstream agent release
 /// versions.
@@ -222,13 +269,16 @@ class AgentLatestVersionCache {
 
 /// Serializes one host's runtime probe snapshot to a compact JSON object.
 ///
-/// Returns null if [runtimes] is empty or every runtime is failed/checking so
-/// broken probes are never persisted over good data.
+/// Returns null if [endpointFingerprint] is empty, [runtimes] is empty, or
+/// every runtime is failed/checking so broken or unbound probes are never
+/// persisted over good data.
 Map<String, Object?>? serializeHostRuntimeSnapshot(
   List<AgentRuntimeInfo> runtimes,
-  DateTime checkedAt,
-) {
-  if (runtimes.isEmpty ||
+  DateTime checkedAt, {
+  required String endpointFingerprint,
+}) {
+  if (endpointFingerprint.isEmpty ||
+      runtimes.isEmpty ||
       runtimes.every(
         (runtime) =>
             runtime.status == AgentRuntimeStatus.failed ||
@@ -239,6 +289,7 @@ Map<String, Object?>? serializeHostRuntimeSnapshot(
   return <String, Object?>{
     'v': _snapshotSchemaVersion,
     'at': checkedAt.millisecondsSinceEpoch,
+    'fp': endpointFingerprint,
     'r': [
       for (final runtime in runtimes)
         if (runtime.status != AgentRuntimeStatus.checking)
@@ -259,10 +310,9 @@ Map<String, Object?>? serializeHostRuntimeSnapshot(
 
 /// Deserializes a single host's runtime snapshot against [definitions].
 ///
-/// Returns null when the snapshot is malformed, expired beyond [maxAge], or
-/// contains only failed entries.
-({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})?
-deserializeHostRuntimeSnapshot(
+/// Returns null when the snapshot is malformed, missing an endpoint
+/// fingerprint, expired beyond [maxAge], or contains only failed entries.
+AgentHostRuntimeSnapshot? deserializeHostRuntimeSnapshot(
   Object? raw,
   List<AgentRuntimeDefinition> definitions, {
   required DateTime now,
@@ -271,8 +321,14 @@ deserializeHostRuntimeSnapshot(
   if (raw is! Map<String, Object?>) return null;
   if (raw['v'] != _snapshotSchemaVersion) return null;
   final checkedAtMs = raw['at'];
+  final endpointFingerprint = raw['fp'];
   final entries = raw['r'];
-  if (checkedAtMs is! int || entries is! List<Object?>) return null;
+  if (checkedAtMs is! int ||
+      endpointFingerprint is! String ||
+      endpointFingerprint.isEmpty ||
+      entries is! List<Object?>) {
+    return null;
+  }
   final checkedAt = DateTime.fromMillisecondsSinceEpoch(checkedAtMs);
   if (now.difference(checkedAt) >= maxAge) return null;
 
@@ -324,21 +380,23 @@ deserializeHostRuntimeSnapshot(
     );
   }
   if (!hasUsableEntry) return null;
-  return (checkedAt: checkedAt, runtimes: List.unmodifiable(runtimes));
+  return (
+    checkedAt: checkedAt,
+    endpointFingerprint: endpointFingerprint,
+    runtimes: List.unmodifiable(runtimes),
+  );
 }
 
 /// Decodes the persisted host-ID map stored under
 /// `SettingKeys.agentRuntimeSnapshots`.
-Map<int, ({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})>
-deserializeAllHostRuntimeSnapshots(
+Map<int, AgentHostRuntimeSnapshot> deserializeAllHostRuntimeSnapshots(
   Map<String, dynamic>? stored,
   List<AgentRuntimeDefinition> definitions, {
   required DateTime now,
   Duration maxAge = agentHostRuntimeSnapshotMaxAge,
 }) {
   if (stored == null || stored.isEmpty) return const {};
-  final result =
-      <int, ({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})>{};
+  final result = <int, AgentHostRuntimeSnapshot>{};
   for (final entry in stored.entries) {
     final hostId = int.tryParse(entry.key);
     if (hostId == null) continue;
@@ -358,7 +416,7 @@ deserializeAllHostRuntimeSnapshots(
 /// Encodes at most [agentMaxPersistedHosts] most-recent host snapshots for
 /// storage in `SettingsService`.
 Map<String, Object?> serializeAllHostRuntimeSnapshots(
-  Map<int, ({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})> snapshots,
+  Map<int, AgentHostRuntimeSnapshot> snapshots,
 ) {
   final ordered = snapshots.entries.toList()
     ..sort((a, b) => b.value.checkedAt.compareTo(a.value.checkedAt));
@@ -367,6 +425,7 @@ Map<String, Object?> serializeAllHostRuntimeSnapshots(
     final serialized = serializeHostRuntimeSnapshot(
       entry.value.runtimes,
       entry.value.checkedAt,
+      endpointFingerprint: entry.value.endpointFingerprint,
     );
     if (serialized != null) {
       encoded['${entry.key}'] = serialized;

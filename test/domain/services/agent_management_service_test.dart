@@ -69,14 +69,19 @@ SshSession _remoteSession(
   MockSshClient client, {
   int connectionId = 77,
   int hostId = 3,
+  String hostname = 'agent.example.com',
+  int port = 22,
+  String username = 'dev',
+  SshConnectionConfig? jumpHost,
 }) => SshSession(
   connectionId: connectionId,
   hostId: hostId,
   client: client,
-  config: const SshConnectionConfig(
-    hostname: 'agent.example.com',
-    port: 22,
-    username: 'dev',
+  config: SshConnectionConfig(
+    hostname: hostname,
+    port: port,
+    username: username,
+    jumpHost: jumpHost,
   ),
 );
 
@@ -6299,21 +6304,28 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final claudeDef = agentCliRuntimeDefinitions.singleWhere(
         (d) => d.id == 'cli:claude',
       );
-      final seeded =
-          <int, ({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})>{
-            for (var hostId = 1; hostId <= agentMaxPersistedHosts; hostId++)
-              hostId: (
-                checkedAt: base.add(Duration(minutes: hostId)),
-                runtimes: [
-                  AgentRuntimeInfo(
-                    definition: claudeDef,
-                    status: AgentRuntimeStatus.installed,
-                    installedVersion: '2.0.$hostId',
-                    executablePath: '/usr/local/bin/claude',
-                  ),
-                ],
+      final seeded = <int, AgentHostRuntimeSnapshot>{
+        for (var hostId = 1; hostId <= agentMaxPersistedHosts; hostId++)
+          hostId: (
+            checkedAt: base.add(Duration(minutes: hostId)),
+            endpointFingerprint: buildAgentHostEndpointFingerprint(
+              hostId: hostId,
+              config: const SshConnectionConfig(
+                hostname: 'agent.example.com',
+                port: 22,
+                username: 'dev',
               ),
-          };
+            ),
+            runtimes: [
+              AgentRuntimeInfo(
+                definition: claudeDef,
+                status: AgentRuntimeStatus.installed,
+                installedVersion: '2.0.$hostId',
+                executablePath: '/usr/local/bin/claude',
+              ),
+            ],
+          ),
+      };
       await settings.setJson(
         SettingKeys.agentRuntimeSnapshots,
         serializeAllHostRuntimeSnapshots(seeded),
@@ -6400,6 +6412,14 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final hydratedPayload = serializeAllHostRuntimeSnapshots({
         10: (
           checkedAt: base,
+          endpointFingerprint: buildAgentHostEndpointFingerprint(
+            hostId: 10,
+            config: const SshConnectionConfig(
+              hostname: 'agent.example.com',
+              port: 22,
+              username: 'dev',
+            ),
+          ),
           runtimes: [
             AgentRuntimeInfo(
               definition: claudeDef,
@@ -6566,5 +6586,235 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       skip: !Platform.isWindows,
       tags: ['windows-ci'],
     );
+
+    test('rejects cached host snapshots when SSH endpoint identity changes on the same hostId', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final settings = SettingsService(db);
+      final posixClient = MockSshClient();
+      when(() => posixClient.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      when(() => posixClient.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.first as String;
+            if (command.contains('__monkeyssh_agent_path__')) {
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:claude\n'
+                '__monkeyssh_agent_path__=/opt/old-host/claude\n'
+                '__monkeyssh_agent_version__=2.1.0\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            return _execOutput(
+              '__monkeyssh_agent_runtime__=cli:claude\n'
+              '__monkeyssh_agent_source__=npm global\n'
+              '__monkeyssh_agent_latest__=2.2.0\n'
+              '__monkeyssh_agent_runtime_end__\n',
+            );
+          });
+
+      final service1 = AgentManagementService(
+        _MockDiscovery(),
+        settings: settings,
+        canManageAgents: () async => true,
+      );
+      await service1.ensureDiskCacheLoaded();
+      await service1.refreshAll(
+        _remoteSession(posixClient, connectionId: 960, hostId: 88),
+      );
+      await pumpEventQueue();
+
+      // Reload in a fresh service to exercise both disk hydration and in-memory checks.
+      final service2 = AgentManagementService(
+        _MockDiscovery(),
+        settings: settings,
+        canManageAgents: () async => true,
+      );
+      await service2.ensureDiskCacheLoaded();
+
+      // Same endpoint with different hostname casing still hits cache.
+      expect(
+        service2.cachedState(
+          _remoteSession(
+            posixClient,
+            connectionId: 961,
+            hostId: 88,
+            hostname: 'AGENT.EXAMPLE.COM',
+          ),
+        ),
+        isNotNull,
+      );
+
+      // Changing hostname, port, username (including case), jump host, or
+      // remote OS family on the same hostId must reject the cached snapshot.
+      expect(
+        service2.cachedState(
+          _remoteSession(
+            posixClient,
+            connectionId: 962,
+            hostId: 88,
+            hostname: 'other.example.com',
+          ),
+        ),
+        isNull,
+      );
+      expect(
+        service2.cachedState(
+          _remoteSession(
+            posixClient,
+            connectionId: 963,
+            hostId: 88,
+            port: 2222,
+          ),
+        ),
+        isNull,
+      );
+      expect(
+        service2.cachedState(
+          _remoteSession(
+            posixClient,
+            connectionId: 964,
+            hostId: 88,
+            username: 'ops',
+          ),
+        ),
+        isNull,
+      );
+      expect(
+        service2.cachedState(
+          _remoteSession(
+            posixClient,
+            connectionId: 965,
+            hostId: 88,
+            username: 'Dev',
+          ),
+        ),
+        isNull,
+      );
+      expect(
+        service2.cachedState(
+          _remoteSession(
+            posixClient,
+            connectionId: 966,
+            hostId: 88,
+            jumpHost: const SshConnectionConfig(
+              hostname: 'bastion.example.com',
+              port: 22,
+              username: 'jump',
+            ),
+          ),
+        ),
+        isNull,
+      );
+
+      final windowsClient = MockSshClient();
+      when(() => windowsClient.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      expect(
+        service2.cachedState(
+          _remoteSession(windowsClient, connectionId: 967, hostId: 88),
+        ),
+        isNull,
+      );
+
+      // Legacy v1 snapshots without an endpoint fingerprint are rejected.
+      expect(
+        deserializeHostRuntimeSnapshot(
+          <String, Object?>{
+            'v': 1,
+            'at': DateTime(2026, 12, 6, 12).millisecondsSinceEpoch,
+            'r': [
+              <String, Object?>{
+                'id': 'cli:claude',
+                's': AgentRuntimeStatus.installed.name,
+                'iv': '2.1.0',
+                'p': '/opt/old-host/claude',
+              },
+            ],
+          },
+          agentRuntimeDefinitions,
+          now: DateTime(2026, 12, 6, 12, 5),
+        ),
+        isNull,
+      );
+    });
+
+    test('action verification does not merge into a stale host snapshot from a different endpoint', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final settings = SettingsService(db);
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.first as String;
+            if (command.contains('__monkeyssh_agent_path__')) {
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:claude\n'
+                '__monkeyssh_agent_path__=/opt/old-host/claude\n'
+                '__monkeyssh_agent_version__=2.1.0\n'
+                '__monkeyssh_agent_runtime_end__\n'
+                '__monkeyssh_agent_runtime__=cli:codex\n'
+                '__monkeyssh_agent_path__=/opt/old-host/codex\n'
+                '__monkeyssh_agent_version__=0.40.0\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            if (command.contains('__monkeyssh_agent_source__') ||
+                command.contains('__monkeyssh_agent_latest__')) {
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:claude\n'
+                '__monkeyssh_agent_source__=npm global\n'
+                '__monkeyssh_agent_latest__=2.1.0\n'
+                '__monkeyssh_agent_runtime_end__\n'
+                '__monkeyssh_agent_runtime__=cli:codex\n'
+                '__monkeyssh_agent_source__=npm global\n'
+                '__monkeyssh_agent_latest__=0.40.0\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            return _execOutput('ok\n');
+          });
+
+      final service = AgentManagementService(
+        _MockDiscovery(),
+        settings: settings,
+        canManageAgents: () async => true,
+      );
+      await service.ensureDiskCacheLoaded();
+
+      // Populate hostId 89 for the old endpoint.
+      await service.refreshAll(
+        _remoteSession(
+          client,
+          connectionId: 968,
+          hostId: 89,
+          hostname: 'old.example.com',
+        ),
+      );
+      await pumpEventQueue();
+
+      // Reconnect to an edited endpoint for hostId 89 and run install directly
+      // without a prior full probe on the new connection.
+      final editedSession = _remoteSession(
+        client,
+        connectionId: 969,
+        hostId: 89,
+        hostname: 'new.example.com',
+      );
+      final claudeDef = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:claude',
+      );
+      final actionResult = await service.installOrUpdate(
+        editedSession,
+        claudeDef,
+        update: false,
+      );
+      await pumpEventQueue();
+      expect(actionResult.verifiedRuntime, isNotNull);
+
+      // The new endpoint must still have no cached snapshot rather than
+      // inheriting codex's path/ownership from old.example.com.
+      expect(service.cachedState(editedSession), isNull);
+    });
   });
 }

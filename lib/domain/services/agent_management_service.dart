@@ -828,8 +828,7 @@ class AgentManagementService {
   final AgentSessionDiscoveryService _discovery;
   final Map<int, ({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})>
   _runtimeCache = {};
-  final Map<int, ({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})>
-  _hostRuntimeCache = {};
+  final Map<int, AgentHostRuntimeSnapshot> _hostRuntimeCache = {};
   final Map<
     (int, String),
     ({
@@ -964,6 +963,13 @@ class AgentManagementService {
         };
       }, isBroadcast: true);
 
+  static String _endpointFingerprint(SshSession session) =>
+      buildAgentHostEndpointFingerprint(
+        hostId: session.hostId,
+        config: session.config,
+        remoteIsWindows: session.remoteIsWindows,
+      );
+
   Future<void> _hydrateDiskSnapshots() async {
     final settings = _settings;
     if (settings == null) return;
@@ -975,9 +981,7 @@ class AgentManagementService {
         now: _now(),
       );
       for (final entry in loaded.entries) {
-        final existing = _hostRuntimeCache[entry.key];
-        if (existing == null ||
-            entry.value.checkedAt.isAfter(existing.checkedAt)) {
+        if (!_hostRuntimeCache.containsKey(entry.key)) {
           _hostRuntimeCache[entry.key] = entry.value;
         }
       }
@@ -1017,7 +1021,7 @@ class AgentManagementService {
   }
 
   void _rememberHostSnapshot(
-    int hostId,
+    SshSession session,
     List<AgentRuntimeInfo> runtimes, {
     required DateTime checkedAt,
   }) {
@@ -1029,10 +1033,12 @@ class AgentManagementService {
         )) {
       return;
     }
+    final hostId = session.hostId;
     _hostRuntimeCache.remove(hostId);
     _trimHostRuntimeCache(maxEntries: agentMaxPersistedHosts - 1);
     _hostRuntimeCache[hostId] = (
       checkedAt: checkedAt,
+      endpointFingerprint: _endpointFingerprint(session),
       runtimes: List.unmodifiable(runtimes),
     );
     _schedulePersistHostSnapshots();
@@ -1071,8 +1077,8 @@ class AgentManagementService {
 
   /// The last full probe of [session] and any quotas read for it, while both
   /// are fresh enough to show. Falls back to the last persisted snapshot for
-  /// `session.hostId` across reconnects and restarts (with empty quotas so
-  /// quota snapshots remain session-bound).
+  /// `session.hostId` and the matching SSH endpoint across reconnects and
+  /// restarts (with empty quotas so quota snapshots remain session-bound).
   ({List<AgentRuntimeInfo> runtimes, Map<String, AgentUsage> usage})?
   cachedState(SshSession session) {
     _pruneRuntimeCache();
@@ -1088,8 +1094,11 @@ class AgentManagementService {
     if (!hasUsableConnectionRows) {
       final hostCached = _hostRuntimeCache[session.hostId];
       if (hostCached != null) {
-        if (_now().difference(hostCached.checkedAt) <
+        if (_now().difference(hostCached.checkedAt) >=
             agentHostRuntimeSnapshotMaxAge) {
+          _hostRuntimeCache.remove(session.hostId);
+        } else if (hostCached.endpointFingerprint ==
+            _endpointFingerprint(session)) {
           return (
             runtimes: List.unmodifiable(
               _holdBackgroundUpdates(session, hostCached.runtimes),
@@ -1097,7 +1106,6 @@ class AgentManagementService {
             usage: const {},
           );
         }
-        _hostRuntimeCache.remove(session.hostId);
       }
       if (cached == null) return null;
     }
@@ -1708,7 +1716,7 @@ class AgentManagementService {
       checkedAt: checkedAt,
       runtimes: runtimes,
     );
-    _rememberHostSnapshot(session.hostId, runtimes, checkedAt: checkedAt);
+    _rememberHostSnapshot(session, runtimes, checkedAt: checkedAt);
     return runtimes;
   }
 
@@ -2876,12 +2884,10 @@ class AgentManagementService {
           checkedAt: cached.checkedAt,
           runtimes: updated,
         );
-        _rememberHostSnapshot(
-          session.hostId,
-          updated,
-          checkedAt: cached.checkedAt,
-        );
-      } else if (_hostRuntimeCache[session.hostId] case final hostCached?) {
+        _rememberHostSnapshot(session, updated, checkedAt: cached.checkedAt);
+      } else if (_hostRuntimeCache[session.hostId] case final hostCached?
+          when hostCached.endpointFingerprint ==
+              _endpointFingerprint(session)) {
         final updated = [
           for (final entry in hostCached.runtimes)
             if (entry.definition.id == definition.id)
@@ -2889,7 +2895,7 @@ class AgentManagementService {
             else
               entry,
         ];
-        _rememberHostSnapshot(session.hostId, updated, checkedAt: _now());
+        _rememberHostSnapshot(session, updated, checkedAt: _now());
       }
     } else {
       _runtimeCache.remove(session.connectionId);
