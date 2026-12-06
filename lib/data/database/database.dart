@@ -140,6 +140,15 @@ class Hosts extends Table {
   /// device while MonkeySSH is closed.
   BoolColumn get pushWhenClosed =>
       boolean().withDefault(const Constant(true))();
+
+  /// Whether native agent chats on this host may delegate tasks to other host
+  /// agents and start "Any agent" chats.
+  BoolColumn get agentHandoff => boolean().withDefault(const Constant(false))();
+
+  /// Whether MonkeyMux on this host exposes workspace orchestrator MCP tools
+  /// to agents running in its sessions.
+  BoolColumn get agentOrchestrator =>
+      boolean().withDefault(const Constant(false))();
 }
 
 /// SSH Keys table - stores SSH key pairs.
@@ -364,7 +373,7 @@ class AppDatabase extends _$AppDatabase {
   final AppleDatabaseFilePolicyApplier _appleDatabaseFilePolicyApplier;
 
   @override
-  int get schemaVersion => 11;
+  int get schemaVersion => 12;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -461,6 +470,15 @@ class AppDatabase extends _$AppDatabase {
         }
         await _moveDisabledPushHostsToHosts();
       }
+      if (from < 12) {
+        final hostColumnNames = await _readColumnNames('hosts');
+        for (final column in [hosts.agentHandoff, hosts.agentOrchestrator]) {
+          if (!hostColumnNames.contains(column.$name)) {
+            await m.addColumn(hosts, column);
+          }
+        }
+        await _moveGlobalAgentHandoffToHosts();
+      }
     },
     beforeOpen: (details) async {
       final databaseFileFuture = _databaseFileFuture;
@@ -555,6 +573,21 @@ class AppDatabase extends _$AppDatabase {
           [id],
         );
       }
+    }
+    await customStatement('DELETE FROM settings WHERE key = ?', [key]);
+  }
+
+  /// Moves the former app-wide `acp_agent_handoff` setting onto every saved
+  /// host's `agent_handoff` column and deletes the legacy global key.
+  Future<void> _moveGlobalAgentHandoffToHosts() async {
+    const key = 'acp_agent_handoff';
+    final rows = await customSelect(
+      'SELECT value FROM settings WHERE key = ?',
+      variables: [Variable.withString(key)],
+    ).get();
+    if (rows.isEmpty) return;
+    if (rows.single.read<String>('value') == 'true') {
+      await customStatement('UPDATE hosts SET agent_handoff = 1');
     }
     await customStatement('DELETE FROM settings WHERE key = ?', [key]);
   }

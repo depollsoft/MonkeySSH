@@ -726,6 +726,10 @@ type controlMessage struct {
 	IncludeScrollback *bool  `json:"includeScrollback,omitempty"`
 	ScreenOnly        bool   `json:"screenOnly,omitempty"`
 	WindowToken       string `json:"windowToken,omitempty"`
+	// Orchestrator marks requests sent by `monkeymux mcp`; OrchestratorMcp
+	// explicitly turns workspace orchestrator MCP on or off.
+	Orchestrator    bool  `json:"orchestrator,omitempty"`
+	OrchestratorMcp *bool `json:"orchestratorMcp,omitempty"`
 }
 
 type controlResponse struct {
@@ -929,6 +933,9 @@ type muxServer struct {
 	// keyboardModesUsed records that a window switched the terminal's
 	// keyboard encoding, so replays restore each window's own encoding.
 	keyboardModesUsed bool
+	// orchestratorMcpEnabled controls whether this session exposes MonkeyMux
+	// orchestrator MCP tools to windows and ACP bridges. Guarded by mu.
+	orchestratorMcpEnabled bool
 	// pendingResizeSyntheticRedraw preserves, across a viewport-transition
 	// deferral, whether a deferred forced redraw needs the synthetic one-cell
 	// resize dance (e.g. a theme change, whose SIGWINCH at an unchanged size
@@ -1032,6 +1039,7 @@ type muxWindow struct {
 	nativeAgentTitle          nativeAgentSessionTitle
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
+	acpBridge                 *acpBridge
 	foregroundPid             int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
@@ -1614,10 +1622,15 @@ func attachCommand(args []string) {
 	heightFlag := fs.Int("height", 0, "terminal rows when stdout has no PTY")
 	noPrefix := fs.Bool("no-prefix", false, "disable Ctrl-B window commands")
 	quiet := fs.Bool("quiet", false, "suppress attach and detach messages")
+	orchestratorMcpFlag := fs.String("orchestrator-mcp", "", "workspace orchestrator MCP mode: on or off")
 	target := fs.String("t", "", "target session")
 	_ = fs.Parse(args)
 	if fs.NArg() > 1 || (*target != "" && fs.NArg() != 0) {
 		usageAndExit()
+	}
+	orchestratorMcpOverride, err := parseOrchestratorMcpFlag(*orchestratorMcpFlag)
+	if err != nil {
+		fatal(err)
 	}
 	policy, err := normalizeServerUpdatePolicy(*updatePolicy)
 	if err != nil {
@@ -1663,13 +1676,14 @@ func attachCommand(args []string) {
 	if err := ensureServer(
 		session,
 		createWindowOptions{
-			cwd:            *cwd,
-			name:           *name,
-			command:        *command,
-			themeHint:      themeHint,
-			capabilityHint: capabilityHint,
-			cellWidth:      cellWidth,
-			cellHeight:     cellHeight,
+			cwd:             *cwd,
+			name:            *name,
+			command:         *command,
+			themeHint:       themeHint,
+			capabilityHint:  capabilityHint,
+			cellWidth:       cellWidth,
+			cellHeight:      cellHeight,
+			orchestratorMcp: orchestratorMcpOverride,
 		},
 		policy,
 		*restoreYolo,
@@ -1701,19 +1715,20 @@ func attachCommand(args []string) {
 	cellWidth, cellHeight = terminalCellPixelSize()
 	cellToken := newCellSizeToken()
 	hello := controlMessage{
-		Role:           "attach",
-		Session:        session,
-		ClientID:       resolvedClientID,
-		Width:          width,
-		Height:         height,
-		CellWidth:      cellWidth,
-		CellHeight:     cellHeight,
-		CellToken:      cellToken,
-		Data:           string(themeHint),
-		CapabilityHint: string(capabilityHint),
-		NoPrefix:       *noPrefix,
-		ClipViewport:   *clipViewport,
-		AttachToken:    attachToken,
+		Role:            "attach",
+		Session:         session,
+		ClientID:        resolvedClientID,
+		Width:           width,
+		Height:          height,
+		CellWidth:       cellWidth,
+		CellHeight:      cellHeight,
+		CellToken:       cellToken,
+		Data:            string(themeHint),
+		CapabilityHint:  string(capabilityHint),
+		NoPrefix:        *noPrefix,
+		ClipViewport:    *clipViewport,
+		AttachToken:     attachToken,
+		OrchestratorMcp: orchestratorMcpOverride,
 	}
 	if !*quiet {
 		fmt.Fprintf(
@@ -2195,9 +2210,14 @@ func serveCommand(args []string) {
 	cellHeight := fs.Int("cell-height", 0, "initial terminal cell pixel height")
 	themeHintBase64 := fs.String("theme-hint-base64", "", "base64-encoded terminal theme reports")
 	capabilityHintBase64 := fs.String("capability-hint-base64", "", "base64-encoded terminal capability reports")
+	orchestratorMcpFlag := fs.String("orchestrator-mcp", "", "workspace orchestrator MCP mode: on or off")
 	_ = fs.Parse(args)
 	if strings.TrimSpace(*session) == "" {
 		usageAndExit()
+	}
+	orchestratorMcpOverride, err := parseOrchestratorMcpFlag(*orchestratorMcpFlag)
+	if err != nil {
+		fatal(err)
 	}
 	themeHint, err := decodeHintBase64(*themeHintBase64, themeHintLimitBytes, "theme")
 	if err != nil {
@@ -2220,15 +2240,16 @@ func serveCommand(args []string) {
 		fatal(err)
 	}
 	if err := serveSession(*session, createWindowOptions{
-		cwd:            *cwd,
-		name:           *name,
-		command:        *command,
-		args:           initialArgs,
-		env:            initialEnv,
-		themeHint:      themeHint,
-		capabilityHint: capabilityHint,
-		cellWidth:      *cellWidth,
-		cellHeight:     *cellHeight,
+		cwd:             *cwd,
+		name:            *name,
+		command:         *command,
+		args:            initialArgs,
+		env:             initialEnv,
+		themeHint:       themeHint,
+		capabilityHint:  capabilityHint,
+		cellWidth:       *cellWidth,
+		cellHeight:      *cellHeight,
+		orchestratorMcp: orchestratorMcpOverride,
 	}, restore, *width, *height); err != nil {
 		fatal(err)
 	}
@@ -2538,6 +2559,13 @@ func ensureServer(
 			serveArgs,
 			"--capability-hint-base64",
 			base64.StdEncoding.EncodeToString(initialWindow.capabilityHint),
+		)
+	}
+	if initialWindow.orchestratorMcp != nil {
+		serveArgs = append(
+			serveArgs,
+			"--orchestrator-mcp",
+			orchestratorMcpFlagValue(*initialWindow.orchestratorMcp),
 		)
 	}
 	daemonEnv := withoutEnvironmentKeys(
@@ -4886,6 +4914,9 @@ func serveSession(
 	_ = os.Chmod(socket, 0o600)
 
 	server := newMuxServerWithSize(session, width, height)
+	if initialWindow.orchestratorMcp != nil {
+		server.setOrchestratorMcpEnabled(*initialWindow.orchestratorMcp)
+	}
 	if validCellPixelSize(initialWindow.cellWidth, initialWindow.cellHeight) {
 		server.cellWidthPx = initialWindow.cellWidth
 		server.cellHeightPx = initialWindow.cellHeight
@@ -4931,13 +4962,35 @@ func newMuxServerWithSize(session string, width int, height int) *muxServer {
 		height = defaultRows
 	}
 	return &muxServer{
-		session:         session,
-		width:           width,
-		height:          height,
-		publishedWidth:  width,
-		publishedHeight: height,
-		attachClients:   map[net.Conn]*attachClient{},
-		controls:        map[*controlClient]struct{}{},
+		session:                session,
+		width:                  width,
+		height:                 height,
+		publishedWidth:         width,
+		publishedHeight:        height,
+		orchestratorMcpEnabled: orchestratorMcpEnabled(osEnvironSlice()),
+		attachClients:          map[net.Conn]*attachClient{},
+		controls:               map[*controlClient]struct{}{},
+	}
+}
+
+func (s *muxServer) isOrchestratorMcpEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.orchestratorMcpEnabled
+}
+
+func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) {
+	s.mu.Lock()
+	s.orchestratorMcpEnabled = enabled
+	bridges := make([]*acpBridge, 0, len(s.windows))
+	for _, window := range s.windows {
+		if window != nil && window.acpBridge != nil {
+			bridges = append(bridges, window.acpBridge)
+		}
+	}
+	s.mu.Unlock()
+	for _, bridge := range bridges {
+		bridge.setOrchestratorMcpEnabled(enabled)
 	}
 }
 
@@ -5459,6 +5512,8 @@ type createWindowOptions struct {
 	cellHeight                int
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
+	acpBridge                 *acpBridge
+	orchestratorMcp           *bool
 	cursorVisible             bool
 	cursorVisibilityKnown     bool
 	privateModes              map[string]bool
@@ -5602,6 +5657,7 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	sessionName := s.session
 	serverSocketPath := s.socketPath
+	serverOrchestratorEnabled := s.orchestratorMcpEnabled
 	s.pendingWindowStarts.Add(1)
 	s.pendingWindowStartCount++
 	cols, rows := s.publishedWidth, s.publishedHeight
@@ -5614,9 +5670,26 @@ func (s *muxServer) createWindowWithStarter(
 		orchestratorWindowIDEnvVar,
 		orchestratorWindowTokenEnvVar,
 	)
+	explicitOrchestratorEnv := false
 	for _, entry := range options.env {
 		if key, value, ok := strings.Cut(entry, "="); ok && key != "" {
+			if key == orchestratorMcpEnableEnvVar {
+				explicitOrchestratorEnv = true
+			}
 			env = withAgentLaunchEnvironment(env, key, value)
+		}
+	}
+	if options.orchestratorMcp != nil {
+		if *options.orchestratorMcp {
+			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "1")
+		} else {
+			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "0")
+		}
+	} else if !explicitOrchestratorEnv {
+		if serverOrchestratorEnabled {
+			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "1")
+		} else {
+			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "0")
 		}
 	}
 	if sessionName != "" {
@@ -5691,6 +5764,7 @@ func (s *muxServer) createWindowWithStarter(
 		agentSessionIdentityExact: options.agentSessionIdentityExact,
 		nativeAcpBridgeID:         options.nativeAcpBridgeID,
 		nativeAcpProviderID:       options.nativeAcpProviderID,
+		acpBridge:                 options.acpBridge,
 		foregroundPid:             proc.Pid(),
 		foregroundCommand:         filepath.Base(cmd.Path),
 		foregroundCommandPid:      proc.Pid(),
@@ -8852,6 +8926,9 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 }
 
 func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello controlMessage) {
+	if hello.OrchestratorMcp != nil {
+		s.setOrchestratorMcpEnabled(*hello.OrchestratorMcp)
+	}
 	var foregroundProcessGroup int
 	var redrawWindow *muxWindow
 	var activeWindowID string
@@ -9127,9 +9204,32 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 }
 
 func (s *muxServer) handleControlRequest(client *controlClient, request controlMessage) {
+	if request.Orchestrator && !s.isOrchestratorMcpEnabled() {
+		client.sendError(request, errors.New(orchestratorMcpDisabledErrMsg))
+		return
+	}
 	switch request.Type {
 	case "ping":
 		client.send(controlResponse{ID: request.ID, Type: "pong", Status: "ok"})
+	case "set_orchestrator_mcp":
+		if request.OrchestratorMcp == nil {
+			client.sendError(request, errors.New("missing orchestratorMcp flag"))
+			return
+		}
+		s.setOrchestratorMcpEnabled(*request.OrchestratorMcp)
+		client.send(controlResponse{
+			ID:      request.ID,
+			Type:    "orchestrator_mcp_updated",
+			Status:  "ok",
+			Session: s.session,
+		})
+	case "orchestrator_status":
+		client.send(controlResponse{
+			ID:      request.ID,
+			Type:    "orchestrator_status",
+			Status:  "ok",
+			Session: s.session,
+		})
 	case "list_windows":
 		respond := func() {
 			callerID := ""
@@ -9163,12 +9263,13 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		}
 		options := createWindowOptions{
-			name:       request.Name,
-			cwd:        request.Cwd,
-			command:    request.Command,
-			args:       request.Args,
-			env:        request.Env,
-			background: request.Background,
+			name:            request.Name,
+			cwd:             request.Cwd,
+			command:         request.Command,
+			args:            request.Args,
+			env:             request.Env,
+			background:      request.Background,
+			orchestratorMcp: request.OrchestratorMcp,
 		}
 		if len(request.Args) == 0 {
 			options.launchCommand = strings.TrimSpace(request.Command)
@@ -9825,13 +9926,25 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	go func() {
 		defer c.untrackCommand(commandKey)
 		defer cancel()
+		s.mu.Lock()
+		muxSession := s.session
+		muxSocket := s.socketPath
+		orchestratorEnabled := s.orchestratorMcpEnabled
+		s.mu.Unlock()
+		if request.OrchestratorMcp != nil {
+			orchestratorEnabled = *request.OrchestratorMcp
+		}
 		bridge, err := startAcpBridgeInProcess(
 			ctx,
 			request.ProviderID,
 			request.Provider,
 			request.Command,
 			request.Cwd,
-			offerAgentHandoff,
+			func(bridge *acpBridge) {
+				offerAgentHandoff(bridge)
+				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				bridge.setOrchestratorMcpEnabled(orchestratorEnabled)
+			},
 		)
 		if err != nil {
 			c.sendError(request, err)
@@ -9850,17 +9963,19 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			args:                windowArgs,
 			nativeAcpBridgeID:   bridgeID,
 			nativeAcpProviderID: request.ProviderID,
+			acpBridge:           bridge,
 		})
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)
 			c.sendError(request, errors.New("unable to create native agent window"))
 			return
 		}
-		s.mu.Lock()
-		muxSession := s.session
-		muxSocket := s.socketPath
-		s.mu.Unlock()
 		bridge.setOrchestratorContext(muxSession, muxSocket, window.id)
+		if request.OrchestratorMcp == nil {
+			// Sync once more in case set_orchestrator_mcp arrived while the
+			// bridge was starting before window registration.
+			bridge.setOrchestratorMcpEnabled(s.isOrchestratorMcpEnabled())
+		}
 		frame, err := json.Marshal(acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
 			Type:     "started",

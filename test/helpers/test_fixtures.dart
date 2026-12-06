@@ -180,6 +180,8 @@ Host testHost({
   bool notifyWindowAlerts = true,
   bool notifyShellNotifications = true,
   bool pushWhenClosed = true,
+  bool agentHandoff = false,
+  bool agentOrchestrator = false,
 }) {
   final timestamp = createdAt ?? DateTime(2026);
   return Host(
@@ -218,5 +220,7 @@ Host testHost({
     notifyWindowAlerts: notifyWindowAlerts,
     notifyShellNotifications: notifyShellNotifications,
     pushWhenClosed: pushWhenClosed,
+    agentHandoff: agentHandoff,
+    agentOrchestrator: agentOrchestrator,
   );
 }

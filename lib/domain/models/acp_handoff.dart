@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'acp_json.dart';
@@ -126,8 +128,8 @@ final class AcpHandoffConfig {
 /// Says how a host's agents are started, for the bridges that hand tasks to
 /// them. The session manager asks it for every session that offers handoff.
 abstract interface class AcpHandoffHost {
-  /// Whether a session set up now gets the handoff tools.
-  bool get offersHandoff;
+  /// Whether a session set up now on [hostId] gets the handoff tools.
+  FutureOr<bool> offersHandoffForHost(int hostId);
 
   /// The configuration for a chat on [hostId] that approves permission
   /// requests on its own exactly when [autoApprove] is set. Must not throw.

@@ -12,7 +12,7 @@ import '../acp_mcp_servers_screen.dart';
 import 'settings_components.dart';
 
 /// Agents category body: default agent window mode, update indicators,
-/// handoff, custom ACP agents, and MCP servers.
+/// custom ACP agents, and MCP servers.
 class AgentsSettingsBody extends ConsumerWidget {
   /// Creates an [AgentsSettingsBody].
   const AgentsSettingsBody({super.key});
@@ -98,15 +98,6 @@ class AgentsSettingsBody extends ConsumerWidget {
                     .setEnabled(enabled: value);
               },
             ),
-            SettingsSwitchRow(
-              provider: acpAgentHandoffNotifierProvider,
-              icon: Icons.swap_horiz,
-              title: 'Agent handoff',
-              badge: const SettingsValuePill(label: 'beta'),
-              subtitle: 'Let agents delegate to other host agents and start “Any agent” chats',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
-            ),
           ],
         ),
         const SettingsSectionHeader(title: 'extensions'),
@@ -115,6 +106,16 @@ class AgentsSettingsBody extends ConsumerWidget {
             AcpCustomProvidersSettingsTile(),
             AcpMcpServersSettingsTile(),
           ],
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 16, 4, 0),
+          child: Text(
+            'Agent handoff and workspace orchestration run on the remote '
+            'host and are configured per host when editing a host.',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: settingsSecondaryColor(context),
+            ),
+          ),
         ),
       ],
     );

@@ -124,6 +124,8 @@ Host _host({int? keyId, String? password = 'secret'}) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 /// Registers tests from host_setup_checklist_test.dart.

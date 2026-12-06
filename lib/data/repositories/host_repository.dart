@@ -2,6 +2,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/services/auth_service.dart';
@@ -132,6 +133,48 @@ class HostRepository {
                 : _notificationPrefsFromRow(row),
           )
           .distinct();
+
+  /// Reads a single host's agent feature flags without decrypting secrets, or
+  /// `null` when no saved host has [hostId].
+  Future<HostAgentFeatures?> getAgentFeatures(int hostId) async {
+    final row = await _agentFeaturesQuery(hostId).getSingleOrNull();
+    return row == null ? null : _agentFeaturesFromRow(row);
+  }
+
+  /// Watches a single host's agent feature flags without decrypting secrets.
+  /// Emits default (disabled) flags when [hostId] does not exist.
+  Stream<HostAgentFeatures> watchAgentFeatures(int hostId) =>
+      _agentFeaturesQuery(hostId)
+          .watchSingleOrNull()
+          .map(
+            (row) => row == null
+                ? const HostAgentFeatures()
+                : _agentFeaturesFromRow(row),
+          )
+          .distinct();
+
+  /// Reads all hosts' agent feature flags keyed by host ID without decrypting
+  /// secrets.
+  Future<Map<int, HostAgentFeatures>> getAllAgentFeatures() async {
+    final rows = await _allAgentFeaturesQuery().get();
+    return {
+      for (final row in rows)
+        row.read(_db.hosts.id)!: _agentFeaturesFromRow(row),
+    };
+  }
+
+  /// Watches all hosts' agent feature flags keyed by host ID without
+  /// decrypting secrets.
+  Stream<Map<int, HostAgentFeatures>> watchAllAgentFeatures() =>
+      _allAgentFeaturesQuery()
+          .watch()
+          .map(
+            (rows) => {
+              for (final row in rows)
+                row.read(_db.hosts.id)!: _agentFeaturesFromRow(row),
+            },
+          )
+          .distinct(mapEquals);
 
   /// Get a host by ID.
   Future<Host?> getById(int id) async {
@@ -501,6 +544,23 @@ class HostRepository {
             row.read(_db.hosts.notifyShellNotifications) ?? true,
         pushWhenClosed: row.read(_db.hosts.pushWhenClosed) ?? true,
       );
+
+  JoinedSelectStatement<$HostsTable, Host> _agentFeaturesQuery(int hostId) =>
+      _db.selectOnly(_db.hosts)
+        ..addColumns([_db.hosts.agentHandoff, _db.hosts.agentOrchestrator])
+        ..where(_db.hosts.id.equals(hostId));
+
+  JoinedSelectStatement<$HostsTable, Host> _allAgentFeaturesQuery() =>
+      _db.selectOnly(_db.hosts)..addColumns([
+        _db.hosts.id,
+        _db.hosts.agentHandoff,
+        _db.hosts.agentOrchestrator,
+      ]);
+
+  HostAgentFeatures _agentFeaturesFromRow(TypedResult row) => HostAgentFeatures(
+    agentHandoff: row.read(_db.hosts.agentHandoff) ?? false,
+    agentOrchestrator: row.read(_db.hosts.agentOrchestrator) ?? false,
+  );
 
   Future<int> _nextSortOrder() async {
     final expression = _db.hosts.sortOrder.max();

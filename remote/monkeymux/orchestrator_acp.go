@@ -73,6 +73,23 @@ func (b *acpBridge) setOrchestratorContext(session, socket, windowID string) {
 	b.mu.Unlock()
 }
 
+func (b *acpBridge) setOrchestratorMcpEnabled(enabled bool) {
+	v := enabled
+	b.mu.Lock()
+	b.orchestratorMcp = &v
+	b.mu.Unlock()
+}
+
+func (b *acpBridge) isOrchestratorMcpEnabled() bool {
+	b.mu.Lock()
+	override := b.orchestratorMcp
+	b.mu.Unlock()
+	if override != nil {
+		return *override
+	}
+	return orchestratorMcpEnabled(osEnvironSlice())
+}
+
 func (b *acpBridge) orchestratorContext() (session, socket, windowID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -84,7 +101,7 @@ func (b *acpBridge) orchestratorContext() (session, socket, windowID string) {
 // bridges stay excluded so hidden subagents do not manipulate workspace windows
 // unexpectedly.
 func (b *acpBridge) offersOrchestratorMcp() bool {
-	if !orchestratorMcpEnabled(osEnvironSlice()) {
+	if !b.isOrchestratorMcpEnabled() {
 		return false
 	}
 	b.mu.Lock()
@@ -158,6 +175,14 @@ func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMes
 }
 
 func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message acpWireMessage) {
+	if !b.isOrchestratorMcpEnabled() {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   orchestratorMcpDisabledErrMsg,
+		})
+		return
+	}
 	var req acpOrchestratorTranscriptRequest
 	if len(message.Data) > 0 {
 		_ = json.Unmarshal(message.Data, &req)
@@ -431,6 +456,14 @@ func extractAcpEntryText(entry *acpTranscriptEntry) string {
 }
 
 func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWireMessage) {
+	if !b.isOrchestratorMcpEnabled() {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   orchestratorMcpDisabledErrMsg,
+		})
+		return
+	}
 	var req acpOrchestratorPromptRequest
 	if len(message.Data) == 0 || json.Unmarshal(message.Data, &req) != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -593,6 +626,14 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 }
 
 func (b *acpBridge) handleOrchestratorCancelCommand(conn net.Conn, message acpWireMessage) {
+	if !b.isOrchestratorMcpEnabled() {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   orchestratorMcpDisabledErrMsg,
+		})
+		return
+	}
 	var req acpOrchestratorCancelRequest
 	if len(message.Data) > 0 {
 		_ = json.Unmarshal(message.Data, &req)

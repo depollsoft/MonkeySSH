@@ -186,10 +186,6 @@ abstract final class SettingKeys {
   /// approvals (JSON array). Environment variables are stored by name only.
   static const acpCustomProviders = 'acp_custom_providers';
 
-  /// Whether native chat agents get tools to hand tasks to the other agents
-  /// on their host.
-  static const acpAgentHandoff = 'acp_agent_handoff';
-
   /// Enable shared clipboard between device and remote session.
   ///
   /// The remote host can update the local clipboard through OSC 52 and remote
@@ -955,12 +951,6 @@ final terminalNotificationsNotifierProvider =
 final agentUpdateNotificationsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.agentUpdateNotifications,
   defaultValue: true,
-);
-
-/// Provider for agent handoff in native chats with write capability.
-final acpAgentHandoffNotifierProvider = _booleanSettingsProvider(
-  SettingKeys.acpAgentHandoff,
-  defaultValue: false,
 );
 
 /// Provider for terminal wake lock with write capability.

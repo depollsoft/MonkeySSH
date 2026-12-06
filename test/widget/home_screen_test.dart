@@ -356,6 +356,8 @@ Host _buildHost({
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 Snippet _buildSnippet({

@@ -57,6 +57,30 @@ const monkeyMuxRunCommandOptionsCapability = 'run-command-options-v1';
 const monkeyMuxRunCommandWindowsRawCmdCapability =
     'run-command-windows-raw-cmd-v1';
 
+/// Capability advertised by MonkeyMux servers that support workspace
+/// orchestrator MCP tools and live `set_orchestrator_mcp` control updates.
+const monkeyMuxOrchestratorMcpCapability = 'orchestrator-mcp-v1';
+
+/// Minimum MonkeyMux helper version that accepts `--orchestrator-mcp on|off`.
+const _monkeyMuxMinOrchestratorMcpVersion = (0, 1, 292);
+
+/// Whether a MonkeyMux helper reporting [version] supports the
+/// `--orchestrator-mcp` CLI flag.
+bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
+  final trimmed = version?.trim();
+  if (trimmed == null || trimmed.isEmpty) return false;
+  final parts = trimmed.split('.');
+  if (parts.length < 3) return false;
+  final major = int.tryParse(parts[0]);
+  final minor = int.tryParse(parts[1]);
+  final patch = int.tryParse(parts[2].split(RegExp('[^0-9]')).first);
+  if (major == null || minor == null || patch == null) return false;
+  final (minMajor, minMinor, minPatch) = _monkeyMuxMinOrchestratorMcpVersion;
+  if (major != minMajor) return major > minMajor;
+  if (minor != minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
+
 /// Maximum per-command timeout accepted by MonkeyMux `run_command`.
 const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
 
@@ -230,6 +254,10 @@ class MonkeyMuxServerStatus {
   bool get supportsWindowsRawRunCommand =>
       capabilities.contains(monkeyMuxRunCommandWindowsRawCmdCapability);
 
+  /// Whether this server supports MonkeyMux workspace orchestrator MCP control.
+  bool get supportsOrchestratorMcp =>
+      capabilities.contains(monkeyMuxOrchestratorMcpCapability);
+
   /// Whether this server differs from the app-bundled helper version.
   bool needsUpdate(String bundledVersion) {
     final runningVersion = version?.trim();
@@ -253,6 +281,7 @@ String buildMonkeyMuxAttachCommand({
   int? terminalRows,
   MonkeyMuxServerUpdatePolicy? serverUpdatePolicy,
   bool startInYoloMode = false,
+  bool? orchestratorMcp,
   bool clipViewport = false,
   bool existingOnly = false,
   bool windows = false,
@@ -277,6 +306,10 @@ String buildMonkeyMuxAttachCommand({
       serverUpdatePolicy.cliValue,
     ],
     if (startInYoloMode) '--restore-yolo',
+    if (orchestratorMcp != null) ...[
+      '--orchestrator-mcp',
+      if (orchestratorMcp) 'on' else 'off',
+    ],
     if (themeHint != null && themeHint.isNotEmpty) ...[
       '--theme-hint-base64',
       base64Encode(utf8.encode(themeHint)),
@@ -1497,6 +1530,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     required String provider,
     required String command,
     required String cwd,
+    bool? orchestratorMcp,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -1514,6 +1548,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         'provider': provider,
         'command': command,
         'cwd': cwd,
+        'orchestratorMcp': ?orchestratorMcp,
       },
       priority: priority,
       useWorkspaceChannel: true,
@@ -1524,6 +1559,32 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       // one is a success, not an unknown status.
       exitCode: response.exitCode ?? 0,
     );
+  }
+
+  /// Updates whether [sessionName] exposes MonkeyMux workspace orchestrator
+  /// MCP tools to agents on this host.
+  ///
+  /// Silently no-ops on App Review demo sessions or older MonkeyMux helpers
+  /// that do not advertise [monkeyMuxOrchestratorMcpCapability].
+  Future<void> setOrchestratorMcp(
+    SshSession session,
+    String sessionName, {
+    required bool enabled,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) return;
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final status = _states[key]?.serverStatus;
+    if (status != null && !status.supportsOrchestratorMcp) return;
+    try {
+      await _runControlCommand(session, sessionName, {
+        'type': 'set_orchestrator_mcp',
+        'orchestratorMcp': enabled,
+      }, priority: priority);
+    } on _MonkeyMuxControlCommandException catch (error) {
+      if (error.message.startsWith('unsupported command')) return;
+      rethrow;
+    }
   }
 
   /// Sends a push notification control operation (`push_register`,

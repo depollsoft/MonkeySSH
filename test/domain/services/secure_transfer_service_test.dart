@@ -406,6 +406,184 @@ void main() {
         expect(await legacyKeyKept(), isFalse);
       });
 
+      test('round-trips per-host agent handoff and orchestrator across host '
+          'and full migration transfers', () async {
+        final alphaId = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'alpha',
+                hostname: 'alpha.example.com',
+                username: 'demo',
+                agentHandoff: const Value(true),
+                agentOrchestrator: const Value(true),
+              ),
+            );
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'beta',
+                hostname: 'beta.example.com',
+                username: 'demo',
+                agentHandoff: const Value(false),
+                agentOrchestrator: const Value(true),
+              ),
+            );
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'gamma',
+                hostname: 'gamma.example.com',
+                username: 'demo',
+                agentHandoff: const Value(true),
+                agentOrchestrator: const Value(false),
+              ),
+            );
+
+        // Single-host encrypted transfer round-trip.
+        final alpha = (await hostRepository.getById(alphaId))!;
+        final singleEncoded = await transferService.createHostPayload(
+          host: alpha,
+          transferPassphrase: 'agent-features-pass',
+        );
+        final singlePayload = await transferService.decryptPayload(
+          encodedPayload: singleEncoded,
+          transferPassphrase: 'agent-features-pass',
+        );
+        final singleImported = await transferService.importHostPayload(
+          singlePayload,
+        );
+        expect(singleImported.agentHandoff, isTrue);
+        expect(singleImported.agentOrchestrator, isTrue);
+        await hostRepository.delete(singleImported.id);
+
+        // Duplicate host preserves both per-host flags.
+        final dupId = await hostRepository.duplicate(alpha);
+        final dup = (await hostRepository.getById(dupId))!;
+        expect(dup.agentHandoff, isTrue);
+        expect(dup.agentOrchestrator, isTrue);
+        await hostRepository.delete(dupId);
+
+        // Full encrypted migration round-trip (replace and merge).
+        final fullEncoded = await transferService.createFullMigrationPayload(
+          transferPassphrase: 'agent-features-full',
+        );
+        final fullPayload = await transferService.decryptPayload(
+          encodedPayload: fullEncoded,
+          transferPassphrase: 'agent-features-full',
+        );
+
+        Future<Map<String, (bool, bool)>> flagsByLabel() async => {
+          for (final row in await db.select(db.hosts).get())
+            row.label: (row.agentHandoff, row.agentOrchestrator),
+        };
+
+        await transferService.importFullMigrationPayload(
+          payload: fullPayload,
+          mode: MigrationImportMode.replace,
+        );
+        expect(await flagsByLabel(), {
+          'alpha': (true, true),
+          'beta': (false, true),
+          'gamma': (true, false),
+        });
+
+        await db.delete(db.hosts).go();
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'existing',
+                hostname: 'existing.example.com',
+                username: 'demo',
+              ),
+            );
+        await transferService.importFullMigrationPayload(
+          payload: fullPayload,
+          mode: MigrationImportMode.merge,
+        );
+        expect(await flagsByLabel(), {
+          'existing': (false, false),
+          'alpha': (true, true),
+          'beta': (false, true),
+          'gamma': (true, false),
+        });
+      });
+
+      test('an older backup with global acp_agent_handoff migrates it onto '
+          'imported hosts and drops the legacy setting', () async {
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'legacy-a',
+                hostname: 'a.example.com',
+                username: 'demo',
+              ),
+            );
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'legacy-b',
+                hostname: 'b.example.com',
+                username: 'demo',
+              ),
+            );
+        final data = await transferService.createMigrationData();
+        for (final item in data['hosts']! as List) {
+          (item as Map)
+            ..remove('agentHandoff')
+            ..remove('agentOrchestrator');
+        }
+        (data['settings']! as Map)['acp_agent_handoff'] = 'true';
+
+        Future<Map<String, (bool, bool)>> flagsByLabel() async => {
+          for (final row in await db.select(db.hosts).get())
+            row.label: (row.agentHandoff, row.agentOrchestrator),
+        };
+        Future<bool> legacyKeyKept() async =>
+            (await (db.select(
+                  db.settings,
+                )..where((row) => row.key.equals('acp_agent_handoff'))).get())
+                .isNotEmpty;
+
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.replace,
+        );
+        expect(await flagsByLabel(), {
+          'legacy-a': (true, false),
+          'legacy-b': (true, false),
+        });
+        expect(await legacyKeyKept(), isFalse);
+
+        // Merge leaves pre-existing local hosts untouched while upgrading
+        // imported legacy hosts.
+        await db.delete(db.hosts).go();
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'local-only',
+                hostname: 'local.example.com',
+                username: 'demo',
+              ),
+            );
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.merge,
+        );
+        expect(await flagsByLabel(), {
+          'local-only': (false, false),
+          'legacy-a': (true, false),
+          'legacy-b': (true, false),
+        });
+        expect(await legacyKeyKept(), isFalse);
+      });
+
       test('the MonkeyMux offer list stays on this device', () async {
         await db
             .into(db.settings)

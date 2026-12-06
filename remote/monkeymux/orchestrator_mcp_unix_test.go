@@ -595,3 +595,131 @@ func runFakeOrchestratorAcpProvider() {
 		}
 	}
 }
+
+func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
+	server, socket := startOrchestratorTestServer(t, "toggle-orch")
+
+	// Disable orchestrator MCP on the session and verify windows + client calls
+	// reflect the disabled state immediately.
+	sendControl := func(req controlMessage) controlResponse {
+		conn, err := net.DialTimeout("unix", socket, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial control: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		enc := json.NewEncoder(conn)
+		if err := enc.Encode(controlMessage{Role: "control"}); err != nil {
+			t.Fatalf("encode role: %v", err)
+		}
+		req.ID = "ctl-1"
+		if err := enc.Encode(req); err != nil {
+			t.Fatalf("encode req: %v", err)
+		}
+		var resp controlResponse
+		if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+			t.Fatalf("decode resp: %v", err)
+		}
+		return resp
+	}
+
+	waitForOutput := func(windowID, needle string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			_, content, err := server.readWindowContent(windowID, 50, true)
+			if err == nil && content != nil && strings.Contains(strings.Join(content.Lines, "\n"), needle) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_, content, _ := server.readWindowContent(windowID, 50, true)
+		var lines []string
+		if content != nil {
+			lines = content.Lines
+		}
+		t.Fatalf("timed out waiting for %q in window %s; got %q", needle, windowID, strings.Join(lines, "\n"))
+	}
+
+	disabled := false
+	enabled := true
+	resp := sendControl(controlMessage{
+		Type:            "set_orchestrator_mcp",
+		OrchestratorMcp: &disabled,
+	})
+	if resp.Status != "ok" {
+		t.Fatalf("set_orchestrator_mcp(false) failed: %+v", resp)
+	}
+
+	// Create a window while disabled: it must receive MONKEYMUX_ORCHESTRATOR_MCP=0.
+	win, err := server.createWindow(createWindowOptions{
+		name:    "envcheck-off",
+		command: "printf 'ORCH=%s\\n' \"$MONKEYMUX_ORCHESTRATOR_MCP\"; sleep 30",
+	})
+	if err != nil {
+		t.Fatalf("createWindow while disabled: %v", err)
+	}
+	waitForOutput(win.id, "ORCH=0")
+
+	// Already-running orchestrator MCP client must be rejected while disabled.
+	client := newOrchestratorClient(socket, "toggle-orch", win.id, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	listWhileOff := client.callTool(ctx, "list_windows", json.RawMessage(`{}`))
+	if !listWhileOff.IsError || !strings.Contains(listWhileOff.Text, orchestratorMcpDisabledErrMsg) {
+		t.Fatalf("expected disabled error for list_windows, got %+v", listWhileOff)
+	}
+	sessionsWhileOff := client.callTool(ctx, "list_sessions", json.RawMessage(`{}`))
+	if !sessionsWhileOff.IsError || !strings.Contains(sessionsWhileOff.Text, orchestratorMcpDisabledErrMsg) {
+		t.Fatalf("expected disabled error for list_sessions, got %+v", sessionsWhileOff)
+	}
+
+	// Re-enable live via control channel: client calls succeed and new windows
+	// receive MONKEYMUX_ORCHESTRATOR_MCP=1.
+	resp = sendControl(controlMessage{
+		Type:            "set_orchestrator_mcp",
+		OrchestratorMcp: &enabled,
+	})
+	if resp.Status != "ok" {
+		t.Fatalf("set_orchestrator_mcp(true) failed: %+v", resp)
+	}
+	listWhileOn := client.callTool(ctx, "list_windows", json.RawMessage(`{}`))
+	if listWhileOn.IsError {
+		t.Fatalf("expected list_windows to succeed after re-enabling, got %s", listWhileOn.Text)
+	}
+	winOn, err := server.createWindow(createWindowOptions{
+		name:    "envcheck-on",
+		command: "printf 'ORCH=%s\\n' \"$MONKEYMUX_ORCHESTRATOR_MCP\"; sleep 30",
+	})
+	if err != nil {
+		t.Fatalf("createWindow while enabled: %v", err)
+	}
+	waitForOutput(winOn.id, "ORCH=1")
+
+	// Verify an ACP bridge attached to this server tracks live toggles too.
+	bridge := &acpBridge{
+		id:        "toggle-bridge-1",
+		state:     "running",
+		sessionID: "sess-1",
+		now:       time.Now,
+	}
+	bridge.setOrchestratorContext("toggle-orch", socket, winOn.id)
+	bridge.setOrchestratorMcpEnabled(true)
+	server.mu.Lock()
+	winOn.acpBridge = bridge
+	server.mu.Unlock()
+	if !bridge.offersOrchestratorMcp() {
+		t.Fatal("expected ACP bridge to offer orchestrator MCP when enabled")
+	}
+
+	resp = sendControl(controlMessage{
+		Type:            "set_orchestrator_mcp",
+		OrchestratorMcp: &disabled,
+	})
+	if resp.Status != "ok" {
+		t.Fatalf("second set_orchestrator_mcp(false) failed: %+v", resp)
+	}
+	if bridge.offersOrchestratorMcp() {
+		t.Fatal("expected live set_orchestrator_mcp(false) to disable hosted ACP bridge")
+	}
+}

@@ -78,7 +78,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       service = AcpHandoffService(
         manager: manager,
         agents: agents,
-        isEnabled: () => enabled,
+        isEnabledForHost: (_) => enabled,
         diagnostics: const NoopDiagnosticsLogger(),
         clock: () => now,
       );
@@ -425,5 +425,46 @@ void registerDomainServicesAcpHandoffServiceTests() {
       await _pump();
       expect(stateOf(key).pendingPermissions, isEmpty);
     });
+
+    test(
+      'handoff is scoped per host and settingChanged targets one host',
+      () async {
+        final enabledHosts = <int>{1};
+        service.dispose();
+        service = AcpHandoffService(
+          manager: manager,
+          agents: agents,
+          isEnabledForHost: enabledHosts.contains,
+          diagnostics: const NoopDiagnosticsLogger(),
+          clock: () => now,
+        );
+
+        final host1Result = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        final host2Result = await manager.startNewSession(
+          hostId: 2,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        await _pump();
+        final key1 = (host1Result as AcpSessionLaunchStarted).key;
+        final key2 = (host2Result as AcpSessionLaunchStarted).key;
+
+        expect(handoffServer(wireOf(key1)), isNotNull);
+        expect(configs(wireOf(key1)).last['enabled'], isTrue);
+        expect(handoffServer(wireOf(key2)), isNull);
+        expect(configs(wireOf(key2)).last['enabled'], isFalse);
+
+        final host2ConfigsBefore = configs(wireOf(key2)).length;
+        enabledHosts.remove(1);
+        service.settingChanged(hostId: 1);
+        await _pump();
+        expect(configs(wireOf(key1)).last['enabled'], isFalse);
+        expect(configs(wireOf(key2)).length, host2ConfigsBefore);
+      },
+    );
   });
 }

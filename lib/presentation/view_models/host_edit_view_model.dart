@@ -8,6 +8,7 @@ import '../../domain/commands/save_host_command.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_worktree.dart';
 import '../../domain/models/auto_connect_command.dart';
+import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/remote_multiplexer.dart';
@@ -153,6 +154,7 @@ typedef HostEditDraft = ({
   bool startClisInYoloMode,
   bool autoForwardPorts,
   HostNotificationPrefs notificationPrefs,
+  HostAgentFeatures agentFeatures,
 });
 
 /// The kind of session a host opens with the startup choices in the form,
@@ -628,6 +630,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
       portProxyName: portProxyName,
       isFavorite: draft.isFavorite,
       notificationPrefs: draft.notificationPrefs,
+      agentFeatures: draft.agentFeatures,
     );
   }
 

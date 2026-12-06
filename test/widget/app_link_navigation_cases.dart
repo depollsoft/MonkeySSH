@@ -178,6 +178,8 @@ Host _host(int id) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 /// Registers tests from app_link_navigation_test.dart.

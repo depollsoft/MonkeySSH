@@ -31,6 +31,7 @@ const (
 	orchestratorWindowIDEnvVar    = "MONKEYMUX_WINDOW_ID"
 	orchestratorWindowTokenEnvVar = "MONKEYMUX_WINDOW_TOKEN"
 	orchestratorMcpEnableEnvVar   = "MONKEYMUX_ORCHESTRATOR_MCP"
+	orchestratorMcpDisabledErrMsg = "MonkeyMux workspace orchestrator is disabled for this session"
 
 	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
 	orchestratorMaxReadLines    = 1000
@@ -280,6 +281,30 @@ func orchestratorMcpEnabled(env []string) bool {
 	default:
 		return true
 	}
+}
+
+func parseOrchestratorMcpFlag(raw string) (*bool, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return nil, nil
+	}
+	switch trimmed {
+	case "on", "1", "true", "yes":
+		v := true
+		return &v, nil
+	case "off", "0", "false", "no":
+		v := false
+		return &v, nil
+	default:
+		return nil, fmt.Errorf("invalid --orchestrator-mcp value %q (expected on or off)", raw)
+	}
+}
+
+func orchestratorMcpFlagValue(enabled bool) string {
+	if enabled {
+		return "on"
+	}
+	return "off"
 }
 
 func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken string) []string {

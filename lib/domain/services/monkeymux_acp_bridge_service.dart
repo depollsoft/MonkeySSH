@@ -750,6 +750,7 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    bool? orchestratorMcp,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
     _validateLaunch(providerId, providerLabel, cwd);
@@ -787,6 +788,7 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
+        orchestratorMcp: orchestratorMcp,
       );
       _requireType(message, 'started');
       final bridgeId = _readBridgeId(message['bridgeId']);
@@ -828,6 +830,7 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required String providerCommand,
     required String cwd,
+    bool? orchestratorMcp,
   }) async {
     final arguments = [
       'acp',
@@ -858,6 +861,7 @@ final class MonkeyMuxAcpBridgeService {
         provider: providerLabel,
         command: providerCommand,
         cwd: cwd,
+        orchestratorMcp: orchestratorMcp,
       );
       if ((result.exitCode ?? 0) != 0 || result.output.trim().isEmpty) {
         throw const MonkeyMuxAcpBridgeException(

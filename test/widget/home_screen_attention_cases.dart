@@ -126,6 +126,8 @@ Host _host(int id, String label) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>

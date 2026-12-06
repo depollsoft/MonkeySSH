@@ -575,3 +575,25 @@ func TestInitialEnvFileRoundTripAndCleanup(t *testing.T) {
 		t.Fatalf("withoutEnvironmentKeys = %v", filtered)
 	}
 }
+
+func TestParseOrchestratorMcpFlag(t *testing.T) {
+	t.Parallel()
+	if got, err := parseOrchestratorMcpFlag(""); err != nil || got != nil {
+		t.Fatalf("empty flag = (%v, %v), want (nil, nil)", got, err)
+	}
+	for _, on := range []string{"on", "ON", "true", "1", "yes"} {
+		got, err := parseOrchestratorMcpFlag(on)
+		if err != nil || got == nil || !*got {
+			t.Fatalf("parseOrchestratorMcpFlag(%q) = (%v, %v), want (true, nil)", on, got, err)
+		}
+	}
+	for _, off := range []string{"off", "OFF", "false", "0", "no"} {
+		got, err := parseOrchestratorMcpFlag(off)
+		if err != nil || got == nil || *got {
+			t.Fatalf("parseOrchestratorMcpFlag(%q) = (%v, %v), want (false, nil)", off, got, err)
+		}
+	}
+	if _, err := parseOrchestratorMcpFlag("maybe"); err == nil {
+		t.Fatal("expected error for invalid --orchestrator-mcp value")
+	}
+}

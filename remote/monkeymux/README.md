@@ -331,9 +331,13 @@ wrapped terminal agent launches:
   `MONKEYMUX_WINDOW_TOKEN` from the environment, accepts explicit `--socket`,
   `--session`, and `--window` flags, and falls back to the sole running session
   when only one exists.
-- **Opt-out.** Set `MONKEYMUX_ORCHESTRATOR_MCP=0` in the environment (or pass
-  `orchestrator_mcp: false` to `create_window` / `create_session`) to disable
-  automatic injection.
+- **Opt-in / per-host control.** MonkeySSH configures this per host (off by
+  default) via `monkeymux attach --orchestrator-mcp on|off` and live
+  `set_orchestrator_mcp` control updates. Turning it off on a running session
+  immediately blocks orchestrator tool calls from already-running `monkeymux
+  mcp` processes as well as new windows and native ACP bridges. Standalone CLI
+  users can also set `MONKEYMUX_ORCHESTRATOR_MCP=0` in the environment or pass
+  `orchestrator_mcp: false` to `create_window` / `create_session`.
 
 Tools exposed by `monkeymux mcp`:
 

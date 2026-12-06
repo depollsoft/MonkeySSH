@@ -33,13 +33,13 @@ class AcpHandoffService implements AcpHandoffHost {
   AcpHandoffService({
     required AcpSessionManager manager,
     required AcpHandoffAgents agents,
-    required bool Function() isEnabled,
+    required FutureOr<bool> Function(int hostId) isEnabledForHost,
     DiagnosticsLogger? diagnostics,
     this.cacheFor = const Duration(minutes: 2),
     DateTime Function() clock = DateTime.now,
   }) : _manager = manager,
        _agents = agents,
-       _isEnabled = isEnabled,
+       _isEnabledForHost = isEnabledForHost,
        _clock = clock,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance {
     manager.handoffHost = this;
@@ -51,19 +51,21 @@ class AcpHandoffService implements AcpHandoffHost {
 
   final AcpSessionManager _manager;
   final AcpHandoffAgents _agents;
-  final bool Function() _isEnabled;
+  final FutureOr<bool> Function(int hostId) _isEnabledForHost;
   final DateTime Function() _clock;
   final DiagnosticsLogger _diagnostics;
   final _cache = <(int, bool), _CachedAgents>{};
   var _disposed = false;
 
   @override
-  bool get offersHandoff => !_disposed && _isEnabled();
+  FutureOr<bool> offersHandoffForHost(int hostId) =>
+      _disposed ? false : _isEnabledForHost(hostId);
 
-  /// Applies a change of the handoff setting to the chats that are open.
-  void settingChanged() {
+  /// Applies a change of the handoff setting to the chats that are open on
+  /// [hostId], or every open chat when [hostId] is null.
+  void settingChanged({int? hostId}) {
     if (_disposed) return;
-    _manager.refreshHandoffConfig();
+    _manager.refreshHandoffConfig(hostId: hostId);
   }
 
   /// Stops offering handoff to new chats.

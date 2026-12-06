@@ -6503,6 +6503,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           terminalCapabilityReports: buildTerminalCapabilityHintReports(),
           serverUpdatePolicy: prepared.updatePolicy,
           startInYoloMode: _startClisInYoloMode,
+          orchestratorMcp:
+              monkeyMuxVersionSupportsOrchestratorMcp(
+                prepared.installation.version,
+              )
+              ? host.agentOrchestrator
+              : null,
           windows: prepared.installation.isWindows,
         ),
         backend: RemoteMuxBackend.monkeyMux,
@@ -7339,6 +7345,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         terminalCapabilityReports: buildTerminalCapabilityHintReports(),
         serverUpdatePolicy: updatePolicy,
         startInYoloMode: _startClisInYoloMode,
+        orchestratorMcp:
+            monkeyMuxVersionSupportsOrchestratorMcp(installation.version)
+            ? host.agentOrchestrator
+            : null,
         windows: installation.isWindows,
       );
     } on Object catch (error) {

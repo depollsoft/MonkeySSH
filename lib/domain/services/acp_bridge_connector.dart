@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
+import '../models/host_agent_features.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
@@ -217,15 +218,18 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
     required MonkeyMuxAcpBridgeService bridgeService,
     required Future<SshSession> Function(int hostId) sessionResolver,
     MonkeyMuxService? monkeyMux,
+    Future<HostAgentFeatures> Function(int hostId)? agentFeaturesReader,
     this.defaultRequestTimeout = const Duration(seconds: 60),
     this.capabilityLimits = const AcpClientCapabilityLimits(),
   }) : _bridgeService = bridgeService,
        _monkeyMux = monkeyMux,
-       _sessionResolver = sessionResolver;
+       _sessionResolver = sessionResolver,
+       _agentFeaturesReader = agentFeaturesReader;
 
   final MonkeyMuxAcpBridgeService _bridgeService;
   final MonkeyMuxService? _monkeyMux;
   final Future<SshSession> Function(int hostId) _sessionResolver;
+  final Future<HostAgentFeatures> Function(int hostId)? _agentFeaturesReader;
 
   /// Default per-request timeout applied to the ACP JSON-RPC connection.
   final Duration defaultRequestTimeout;
@@ -259,12 +263,16 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
             ...launchArgv.skip(1),
           ]
         : launchArgv;
+    final agentFeatures = _agentFeaturesReader == null
+        ? null
+        : await _agentFeaturesReader(hostId);
     return _bridgeService.start(
       session: session,
       providerId: providerId,
       providerLabel: providerLabel,
       launchArgv: command,
       cwd: cwd,
+      orchestratorMcp: agentFeatures?.agentOrchestrator,
       confirmInstall: confirmInstall,
     );
   }

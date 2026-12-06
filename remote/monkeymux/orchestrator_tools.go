@@ -92,7 +92,7 @@ func (c *orchestratorClient) callTool(
 	case "kill_session":
 		return c.toolKillSession(ctx, rawArgs)
 	case "list_available_agents":
-		return c.toolListAvailableAgents()
+		return c.toolListAvailableAgents(ctx)
 	case "list_windows":
 		return c.toolListWindows(ctx, rawArgs)
 	case "create_window":
@@ -167,11 +167,32 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 	return "", "", fmt.Errorf("multiple MonkeyMux sessions are running (%s); pass the `session` parameter", strings.Join(names, ", "))
 }
 
+func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Context) error {
+	if c.defaultSocket == "" && c.defaultSession == "" {
+		return nil
+	}
+	_, socket, err := c.resolveTargetSession("")
+	if err != nil || socket == "" {
+		return nil
+	}
+	if _, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
+		Type: "orchestrator_status",
+	}); err != nil && strings.Contains(err.Error(), orchestratorMcpDisabledErrMsg) {
+		return err
+	}
+	return nil
+}
+
 func (c *orchestratorClient) controlRoundTrip(
 	ctx context.Context,
 	requestedSession string,
 	request controlMessage,
 ) (controlResponse, error) {
+	if trimmed := strings.TrimSpace(requestedSession); trimmed != "" && trimmed != c.defaultSession {
+		if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+			return controlResponse{}, err
+		}
+	}
 	sessionName, socket, err := c.resolveTargetSession(requestedSession)
 	if err != nil {
 		return controlResponse{}, err
@@ -205,6 +226,7 @@ func (c *orchestratorClient) controlRoundTripSocket(
 
 	reqID := fmt.Sprintf("orch-%d", c.nextReqID.Add(1))
 	request.ID = reqID
+	request.Orchestrator = true
 	encoder := json.NewEncoder(conn)
 	if err := encoder.Encode(controlMessage{Role: "control"}); err != nil {
 		return controlResponse{}, err
@@ -813,12 +835,15 @@ func resolveOrchestratorCwd(rawCwd, fallbackCwd string) (string, error) {
 
 // --- Tool implementations ---
 
-func (c *orchestratorClient) toolListSessions(_ context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
+func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
 		IncludeAgents bool `json:"include_agents"`
 	}
 	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
+	}
+	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+		return orchestratorErrorOutcome("%v", err)
 	}
 	sessions, err := orchestratorListSessions()
 	if err != nil {
@@ -887,6 +912,9 @@ func (c *orchestratorClient) toolCreateSession(ctx context.Context, rawArgs json
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
+	}
+	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+		return orchestratorErrorOutcome("%v", err)
 	}
 	session := strings.TrimSpace(args.Session)
 	if err := validateSessionName(session); err != nil {
@@ -978,6 +1006,9 @@ func (c *orchestratorClient) toolKillSession(ctx context.Context, rawArgs json.R
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
+	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
 	session := strings.TrimSpace(args.Session)
 	if err := validateSessionName(session); err != nil {
 		return orchestratorErrorOutcome("%v", err)
@@ -1013,7 +1044,10 @@ func waitForSocketExit(socket string, timeout time.Duration) bool {
 	return false
 }
 
-func (c *orchestratorClient) toolListAvailableAgents() orchestratorToolOutcome {
+func (c *orchestratorClient) toolListAvailableAgents(ctx context.Context) orchestratorToolOutcome {
+	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
 	return orchestratorJSONOutcome(map[string]any{
 		"agents": listAvailableOrchestratorAgents(),
 	})

@@ -267,6 +267,36 @@ void registerDomainServicesMonkeymuxServiceTests() {
         expect(command, r'C:\mm\monkeymux.exe attach --quiet work');
       });
 
+      test('emits --orchestrator-mcp only when explicitly set', () {
+        expect(
+          buildMonkeyMuxAttachCommand(
+            executablePath: '/usr/local/bin/monkeymux',
+            sessionName: 'work',
+            orchestratorMcp: false,
+          ),
+          contains('--orchestrator-mcp off'),
+        );
+        expect(
+          buildMonkeyMuxAttachCommand(
+            executablePath: '/usr/local/bin/monkeymux',
+            sessionName: 'work',
+            orchestratorMcp: true,
+          ),
+          contains('--orchestrator-mcp on'),
+        );
+        expect(
+          buildMonkeyMuxAttachCommand(
+            executablePath: '/usr/local/bin/monkeymux',
+            sessionName: 'work',
+          ),
+          isNot(contains('--orchestrator-mcp')),
+        );
+        expect(monkeyMuxVersionSupportsOrchestratorMcp(null), isFalse);
+        expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.291'), isFalse);
+        expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.292'), isTrue);
+        expect(monkeyMuxVersionSupportsOrchestratorMcp('0.2.0'), isTrue);
+      });
+
       test('uses a unique app client id for each SSH session', () {
         SshSession createSession() => SshSession(
           connectionId: 42,

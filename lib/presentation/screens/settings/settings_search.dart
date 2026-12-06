@@ -224,13 +224,6 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['pro', 'updates', 'cli', 'version'],
     ),
     const SettingsSearchEntry(
-      title: 'Agent handoff',
-      subtitle: 'Delegate tasks across host agents and Any agent chats',
-      category: SettingsCategory.agents,
-      icon: Icons.swap_horiz,
-      keywords: ['acp', 'any', 'delegate', 'experimental', 'beta'],
-    ),
-    const SettingsSearchEntry(
       title: 'Custom agents',
       subtitle: 'Add ACP agents launched by an approved command',
       category: SettingsCategory.agents,

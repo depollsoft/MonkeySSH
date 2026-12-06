@@ -37,6 +37,7 @@ import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
@@ -1157,6 +1158,8 @@ Host _buildHost({
   RemoteMuxBackend? remoteMuxBackend,
   bool autoConnectRequiresConfirmation = false,
   bool autoForwardPorts = false,
+  bool agentHandoff = false,
+  bool agentOrchestrator = false,
 }) => Host(
   id: id,
   label: 'Terminal test host',
@@ -1180,6 +1183,8 @@ Host _buildHost({
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: agentHandoff,
+  agentOrchestrator: agentOrchestrator,
 );
 
 const _proMonetizationState = MonetizationState(
@@ -1928,6 +1933,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           .thenAnswer((_) async => true);
 
       when(() => hostRepository.getById(host.id)).thenAnswer((_) async => host);
+      when(() => hostRepository.getAgentFeatures(any()))
+          .thenAnswer((_) async => const HostAgentFeatures());
+      when(() => hostRepository.watchAgentFeatures(any()))
+          .thenAnswer((_) => Stream.value(const HostAgentFeatures()));
+      when(() => hostRepository.watchAllAgentFeatures())
+          .thenAnswer((_) => Stream.value(const <int, HostAgentFeatures>{}));
       _stubTrueColorLoginShell(sshClient, shellChannel);
       when(() => shellChannel.stdout)
           .thenAnswer((_) => shellStdoutController.stream);
@@ -15895,12 +15906,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                       closingKey.bridgeId,
                     );
                     if (launchBeforeClose) {
-                      final container = ProviderScope.containerOf(
-                        tester.element(find.byType(TerminalScreen)),
-                      );
-                      await container
-                          .read(acpAgentHandoffNotifierProvider.notifier)
-                          .setEnabled(enabled: true);
+                      when(() => hostRepository.getAgentFeatures(host.id))
+                          .thenAnswer(
+                            (_) async =>
+                                const HostAgentFeatures(agentHandoff: true),
+                          );
+                      when(() => hostRepository.watchAgentFeatures(host.id))
+                          .thenAnswer(
+                            (_) => Stream.value(
+                              const HostAgentFeatures(agentHandoff: true),
+                            ),
+                          );
                       await tester.drag(
                         find.byKey(
                           boundWindow
@@ -16269,12 +16285,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                         );
                         await _settle(tester);
                       } else if (navigationDuringLaunchResult) {
-                        final container = ProviderScope.containerOf(
-                          tester.element(find.byType(TerminalScreen)),
-                        );
-                        await container
-                            .read(acpAgentHandoffNotifierProvider.notifier)
-                            .setEnabled(enabled: true);
+                        when(() => hostRepository.getAgentFeatures(host.id))
+                            .thenAnswer(
+                              (_) async =>
+                                  const HostAgentFeatures(agentHandoff: true),
+                            );
+                        when(() => hostRepository.watchAgentFeatures(host.id))
+                            .thenAnswer(
+                              (_) => Stream.value(
+                                const HostAgentFeatures(agentHandoff: true),
+                              ),
+                            );
                         for (final key in [
                           LogicalKeyboardKey.controlLeft,
                           LogicalKeyboardKey.metaLeft,

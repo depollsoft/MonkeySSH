@@ -47,6 +47,8 @@ Host _buildHost({required int id, required String tmuxSessionName}) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 const _proMonetizationState = MonetizationState(

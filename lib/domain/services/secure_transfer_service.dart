@@ -265,6 +265,10 @@ class SecureTransferService {
   static const _legacyPushDisabledHostsKey =
       'push_notifications_disabled_hosts';
 
+  /// Where payloads from before per-host agent settings kept the app-wide
+  /// handoff toggle. It now lives on each host row (`agentHandoff`).
+  static const _legacyAgentHandoffSettingKey = 'acp_agent_handoff';
+
   /// Creates an encrypted host transfer payload.
   Future<String> createHostPayload({
     required Host host,
@@ -585,8 +589,12 @@ class SecureTransferService {
           }
           // A payload from a build without key tokens carries no flag: its
           // `{key:...}` text was literal and must stay literal.
-          final payloadHasKeyTokens = _settingsFromData(data)
-              .containsKey(snippetKeyTokensEscapedSetting);
+          final importedSettings = _settingsFromData(data);
+          final payloadHasKeyTokens = importedSettings.containsKey(
+            snippetKeyTokensEscapedSetting,
+          );
+          final legacyAgentHandoffEnabled =
+              importedSettings[_legacyAgentHandoffSettingKey] == 'true';
 
           final groupMapping = await _importGroups(
             _listFromData(data, 'groups'),
@@ -611,9 +619,10 @@ class SecureTransferService {
             groupMapping: groupMapping,
             keyMapping: keyMapping,
             snippetMapping: snippetMapping,
+            legacyAgentHandoffDefault: legacyAgentHandoffEnabled,
           );
           await _applyLegacyPushOptOuts(
-            _settingsFromData(data),
+            importedSettings,
             hostMapping: hostMapping,
           );
           await _importPortForwards(
@@ -625,7 +634,7 @@ class SecureTransferService {
             mode: mode,
           );
           await _importSettings(
-            _settingsFromData(data),
+            importedSettings,
             clearExisting: mode == MigrationImportMode.replace,
             hostMapping: hostMapping,
           );
@@ -824,6 +833,7 @@ class SecureTransferService {
     int? groupId,
     int? snippetId,
     Value<int> sortOrder = const Value.absent(),
+    bool legacyAgentHandoffDefault = false,
   }) => HostsCompanion.insert(
     label: _requiredString(item, 'label'),
     hostname: _requiredString(item, 'hostname'),
@@ -863,6 +873,10 @@ class SecureTransferService {
       (item['notifyShellNotifications'] as bool?) ?? true,
     ),
     pushWhenClosed: Value((item['pushWhenClosed'] as bool?) ?? true),
+    agentHandoff: Value(
+      (item['agentHandoff'] as bool?) ?? legacyAgentHandoffDefault,
+    ),
+    agentOrchestrator: Value((item['agentOrchestrator'] as bool?) ?? false),
     sortOrder: sortOrder,
   );
 
@@ -871,6 +885,7 @@ class SecureTransferService {
     required Map<int, int> groupMapping,
     required Map<int, int> keyMapping,
     required Map<int, int> snippetMapping,
+    bool legacyAgentHandoffDefault = false,
   }) async {
     final idMapping = <int, int>{};
     final jumpMapping = <int, int?>{};
@@ -927,6 +942,7 @@ class SecureTransferService {
           autoConnectCommand: autoConnectCommand,
           requiresAutoConnectReview: requiresAutoConnectReview,
           sortOrder: Value(_optionalInt(item['sortOrder']) ?? 0),
+          legacyAgentHandoffDefault: legacyAgentHandoffDefault,
         ),
       );
 
@@ -1314,7 +1330,8 @@ class SecureTransferService {
     final preparedSettings = <String, String>{};
     for (final entry in settings.entries) {
       if (_isDeviceLocalSetting(entry.key) ||
-          entry.key == _legacyPushDisabledHostsKey) {
+          entry.key == _legacyPushDisabledHostsKey ||
+          entry.key == _legacyAgentHandoffSettingKey) {
         continue;
       }
       if (!_hostScopedSettingsKeys.contains(entry.key)) {

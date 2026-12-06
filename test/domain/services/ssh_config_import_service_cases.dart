@@ -341,6 +341,8 @@ Host secret-alias
             notifyWindowAlerts: true,
             notifyShellNotifications: true,
             pushWhenClosed: true,
+            agentHandoff: false,
+            agentOrchestrator: false,
           );
       final plan = _plan('''
 Host nouser

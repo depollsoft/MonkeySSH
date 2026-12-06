@@ -36,6 +36,8 @@ void registerTerminalAutoConnectTests() {
           notifyWindowAlerts: true,
           notifyShellNotifications: true,
           pushWhenClosed: true,
+          agentHandoff: false,
+          agentOrchestrator: false,
         );
         if (preset == 'unsupported') {
           await settingsService.setJson(SettingKeys.agentLaunchPresets, {

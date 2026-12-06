@@ -13,6 +13,7 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
@@ -22,6 +23,7 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_error_policy.dart';
@@ -802,6 +804,10 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   final nativeAcpProviderIds = remoteMuxBackend == RemoteMuxBackend.monkeyMux
       ? builtinNativeAcpProvidersByTool()
       : const <AgentLaunchTool, String>{};
+  final hostAgentFeatures = remoteMuxBackend == RemoteMuxBackend.monkeyMux
+      ? await ref.read(hostAgentFeaturesReaderProvider)(session.hostId)
+      : const HostAgentFeatures();
+  if (!context.mounted) return null;
   final action = await (useTerminalOnlyContextMenu && anchorContext != null
       ? showTmuxNewWindowContextMenu(
           context: context,
@@ -823,7 +829,7 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
           // offered with it.
           offerAnyAgent:
               remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
-              ref.read(acpAgentHandoffNotifierProvider),
+              hostAgentFeatures.agentHandoff,
           windows: session.remoteIsWindows,
         ));
   if (action is TmuxNewWindowAction && action.agentTool != null) {

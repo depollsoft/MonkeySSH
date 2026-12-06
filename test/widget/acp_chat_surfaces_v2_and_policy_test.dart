@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
@@ -17,9 +18,11 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -43,11 +46,10 @@ class _MockSshService extends Mock implements SshService {}
 class _MockLaunchPreferences extends Mock
     implements HostCliLaunchPreferencesService {}
 
-class _HandoffEnabledNotifier extends BooleanSettingsNotifier {
-  _HandoffEnabledNotifier() : super('acp_agent_handoff', defaultValue: true);
-
+class _StubHostRepository extends Fake implements HostRepository {
   @override
-  bool build() => true;
+  Stream<HostAgentFeatures> watchAgentFeatures(int hostId) =>
+      Stream.value(const HostAgentFeatures());
 }
 
 class _FixedHandoffAgents implements AcpHandoffAgents {
@@ -115,6 +117,7 @@ Widget _wrapChat(
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),
+      hostRepositoryProvider.overrideWithValue(_StubHostRepository()),
       ...extraOverrides,
     ],
     child: MaterialApp(
@@ -342,14 +345,15 @@ void main() {
             embedded: true,
             onSessionChanged: (_) {},
             extraOverrides: [
-              acpAgentHandoffNotifierProvider.overrideWith(
-                _HandoffEnabledNotifier.new,
+              hostAgentFeaturesProvider.overrideWith(
+                (_, _) =>
+                    Stream.value(const HostAgentFeatures(agentHandoff: true)),
               ),
               acpHandoffServiceProvider.overrideWithValue(
                 AcpHandoffService(
                   manager: emptyManager,
                   agents: const _FixedHandoffAgents(handoffAgents),
-                  isEnabled: () => true,
+                  isEnabledForHost: (_) => true,
                 ),
               ),
             ],
@@ -385,14 +389,15 @@ void main() {
             embedded: true,
             onSessionChanged: (_) {},
             extraOverrides: [
-              acpAgentHandoffNotifierProvider.overrideWith(
-                _HandoffEnabledNotifier.new,
+              hostAgentFeaturesProvider.overrideWith(
+                (_, _) =>
+                    Stream.value(const HostAgentFeatures(agentHandoff: true)),
               ),
               acpHandoffServiceProvider.overrideWithValue(
                 AcpHandoffService(
                   manager: activeManager,
                   agents: const _FixedHandoffAgents(handoffAgents),
-                  isEnabled: () => true,
+                  isEnabledForHost: (_) => true,
                 ),
               ),
             ],

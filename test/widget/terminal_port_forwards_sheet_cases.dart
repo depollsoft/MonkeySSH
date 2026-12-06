@@ -194,6 +194,8 @@ Host _host({bool autoForwardPorts = false}) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 Widget _buildSheetHost({

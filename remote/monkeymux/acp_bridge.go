@@ -355,12 +355,14 @@ type acpBridge struct {
 	handoffBusy map[string]bool
 	// muxSession, muxSocket, and muxWindowID link this bridge to the
 	// MonkeyMux workspace that owns it so session setups can inject the
-	// MonkeyMux orchestrator MCP server. Guarded by mu.
-	muxSession  string
-	muxSocket   string
-	muxWindowID string
-	stopOnce    sync.Once
-	done        chan struct{}
+	// MonkeyMux orchestrator MCP server. orchestratorMcp overrides the process
+	// environment when set by the hosting server. Guarded by mu.
+	muxSession      string
+	muxSocket       string
+	muxWindowID     string
+	orchestratorMcp *bool
+	stopOnce        sync.Once
+	done            chan struct{}
 }
 
 func (b *acpBridge) maxPendingReplayBytes() int {

@@ -14,6 +14,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/auto_connect_command.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -38,6 +39,7 @@ HostEditDraft _draft({
   String agentTmuxExtraFlags = '',
   String portProxyName = '',
   bool autoForwardPorts = false,
+  HostAgentFeatures agentFeatures = const HostAgentFeatures(),
   RemoteMuxBackend selectedAgentMuxBackend = RemoteMuxBackend.monkeyMux,
   int? snippetId,
   String agentWorkingDirectory = '',
@@ -79,6 +81,7 @@ HostEditDraft _draft({
   startClisInYoloMode: false,
   autoForwardPorts: autoForwardPorts,
   notificationPrefs: const HostNotificationPrefs(),
+  agentFeatures: agentFeatures,
 );
 
 /// Registers tests from host_edit_view_model_test.dart.

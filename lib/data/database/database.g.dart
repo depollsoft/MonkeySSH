@@ -2427,6 +2427,36 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
     ),
     defaultValue: const Constant(true),
   );
+  static const VerificationMeta _agentHandoffMeta = const VerificationMeta(
+    'agentHandoff',
+  );
+  @override
+  late final GeneratedColumn<bool> agentHandoff = GeneratedColumn<bool>(
+    'agent_handoff',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("agent_handoff" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _agentOrchestratorMeta = const VerificationMeta(
+    'agentOrchestrator',
+  );
+  @override
+  late final GeneratedColumn<bool> agentOrchestrator = GeneratedColumn<bool>(
+    'agent_orchestrator',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("agent_orchestrator" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -2464,6 +2494,8 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
     notifyWindowAlerts,
     notifyShellNotifications,
     pushWhenClosed,
+    agentHandoff,
+    agentOrchestrator,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2750,6 +2782,24 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         ),
       );
     }
+    if (data.containsKey('agent_handoff')) {
+      context.handle(
+        _agentHandoffMeta,
+        agentHandoff.isAcceptableOrUnknown(
+          data['agent_handoff']!,
+          _agentHandoffMeta,
+        ),
+      );
+    }
+    if (data.containsKey('agent_orchestrator')) {
+      context.handle(
+        _agentOrchestratorMeta,
+        agentOrchestrator.isAcceptableOrUnknown(
+          data['agent_orchestrator']!,
+          _agentOrchestratorMeta,
+        ),
+      );
+    }
     return context;
   }
 
@@ -2899,6 +2949,14 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         DriftSqlType.bool,
         data['${effectivePrefix}push_when_closed'],
       )!,
+      agentHandoff: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}agent_handoff'],
+      )!,
+      agentOrchestrator: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}agent_orchestrator'],
+      )!,
     );
   }
 
@@ -3028,6 +3086,14 @@ class Host extends DataClass implements Insertable<Host> {
   /// Whether this host's MonkeyMux session may push notifications to this
   /// device while MonkeySSH is closed.
   final bool pushWhenClosed;
+
+  /// Whether native agent chats on this host may delegate tasks to other host
+  /// agents and start "Any agent" chats.
+  final bool agentHandoff;
+
+  /// Whether MonkeyMux on this host exposes workspace orchestrator MCP tools
+  /// to agents running in its sessions.
+  final bool agentOrchestrator;
   const Host({
     required this.id,
     required this.label,
@@ -3064,6 +3130,8 @@ class Host extends DataClass implements Insertable<Host> {
     required this.notifyWindowAlerts,
     required this.notifyShellNotifications,
     required this.pushWhenClosed,
+    required this.agentHandoff,
+    required this.agentOrchestrator,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -3145,6 +3213,8 @@ class Host extends DataClass implements Insertable<Host> {
       notifyShellNotifications,
     );
     map['push_when_closed'] = Variable<bool>(pushWhenClosed);
+    map['agent_handoff'] = Variable<bool>(agentHandoff);
+    map['agent_orchestrator'] = Variable<bool>(agentOrchestrator);
     return map;
   }
 
@@ -3221,6 +3291,8 @@ class Host extends DataClass implements Insertable<Host> {
       notifyWindowAlerts: Value(notifyWindowAlerts),
       notifyShellNotifications: Value(notifyShellNotifications),
       pushWhenClosed: Value(pushWhenClosed),
+      agentHandoff: Value(agentHandoff),
+      agentOrchestrator: Value(agentOrchestrator),
     );
   }
 
@@ -3287,6 +3359,8 @@ class Host extends DataClass implements Insertable<Host> {
         json['notifyShellNotifications'],
       ),
       pushWhenClosed: serializer.fromJson<bool>(json['pushWhenClosed']),
+      agentHandoff: serializer.fromJson<bool>(json['agentHandoff']),
+      agentOrchestrator: serializer.fromJson<bool>(json['agentOrchestrator']),
     );
   }
   @override
@@ -3332,6 +3406,8 @@ class Host extends DataClass implements Insertable<Host> {
         notifyShellNotifications,
       ),
       'pushWhenClosed': serializer.toJson<bool>(pushWhenClosed),
+      'agentHandoff': serializer.toJson<bool>(agentHandoff),
+      'agentOrchestrator': serializer.toJson<bool>(agentOrchestrator),
     };
   }
 
@@ -3371,6 +3447,8 @@ class Host extends DataClass implements Insertable<Host> {
     bool? notifyWindowAlerts,
     bool? notifyShellNotifications,
     bool? pushWhenClosed,
+    bool? agentHandoff,
+    bool? agentOrchestrator,
   }) => Host(
     id: id ?? this.id,
     label: label ?? this.label,
@@ -3433,6 +3511,8 @@ class Host extends DataClass implements Insertable<Host> {
     notifyShellNotifications:
         notifyShellNotifications ?? this.notifyShellNotifications,
     pushWhenClosed: pushWhenClosed ?? this.pushWhenClosed,
+    agentHandoff: agentHandoff ?? this.agentHandoff,
+    agentOrchestrator: agentOrchestrator ?? this.agentOrchestrator,
   );
   Host copyWithCompanion(HostsCompanion data) {
     return Host(
@@ -3514,6 +3594,12 @@ class Host extends DataClass implements Insertable<Host> {
       pushWhenClosed: data.pushWhenClosed.present
           ? data.pushWhenClosed.value
           : this.pushWhenClosed,
+      agentHandoff: data.agentHandoff.present
+          ? data.agentHandoff.value
+          : this.agentHandoff,
+      agentOrchestrator: data.agentOrchestrator.present
+          ? data.agentOrchestrator.value
+          : this.agentOrchestrator,
     );
   }
 
@@ -3556,7 +3642,9 @@ class Host extends DataClass implements Insertable<Host> {
           ..write('notifyAgentFinished: $notifyAgentFinished, ')
           ..write('notifyWindowAlerts: $notifyWindowAlerts, ')
           ..write('notifyShellNotifications: $notifyShellNotifications, ')
-          ..write('pushWhenClosed: $pushWhenClosed')
+          ..write('pushWhenClosed: $pushWhenClosed, ')
+          ..write('agentHandoff: $agentHandoff, ')
+          ..write('agentOrchestrator: $agentOrchestrator')
           ..write(')'))
         .toString();
   }
@@ -3598,6 +3686,8 @@ class Host extends DataClass implements Insertable<Host> {
     notifyWindowAlerts,
     notifyShellNotifications,
     pushWhenClosed,
+    agentHandoff,
+    agentOrchestrator,
   ]);
   @override
   bool operator ==(Object other) =>
@@ -3638,7 +3728,9 @@ class Host extends DataClass implements Insertable<Host> {
           other.notifyAgentFinished == this.notifyAgentFinished &&
           other.notifyWindowAlerts == this.notifyWindowAlerts &&
           other.notifyShellNotifications == this.notifyShellNotifications &&
-          other.pushWhenClosed == this.pushWhenClosed);
+          other.pushWhenClosed == this.pushWhenClosed &&
+          other.agentHandoff == this.agentHandoff &&
+          other.agentOrchestrator == this.agentOrchestrator);
 }
 
 class HostsCompanion extends UpdateCompanion<Host> {
@@ -3677,6 +3769,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
   final Value<bool> notifyWindowAlerts;
   final Value<bool> notifyShellNotifications;
   final Value<bool> pushWhenClosed;
+  final Value<bool> agentHandoff;
+  final Value<bool> agentOrchestrator;
   const HostsCompanion({
     this.id = const Value.absent(),
     this.label = const Value.absent(),
@@ -3713,6 +3807,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.notifyWindowAlerts = const Value.absent(),
     this.notifyShellNotifications = const Value.absent(),
     this.pushWhenClosed = const Value.absent(),
+    this.agentHandoff = const Value.absent(),
+    this.agentOrchestrator = const Value.absent(),
   });
   HostsCompanion.insert({
     this.id = const Value.absent(),
@@ -3750,6 +3846,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.notifyWindowAlerts = const Value.absent(),
     this.notifyShellNotifications = const Value.absent(),
     this.pushWhenClosed = const Value.absent(),
+    this.agentHandoff = const Value.absent(),
+    this.agentOrchestrator = const Value.absent(),
   }) : label = Value(label),
        hostname = Value(hostname),
        username = Value(username);
@@ -3789,6 +3887,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Expression<bool>? notifyWindowAlerts,
     Expression<bool>? notifyShellNotifications,
     Expression<bool>? pushWhenClosed,
+    Expression<bool>? agentHandoff,
+    Expression<bool>? agentOrchestrator,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -3838,6 +3938,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
       if (notifyShellNotifications != null)
         'notify_shell_notifications': notifyShellNotifications,
       if (pushWhenClosed != null) 'push_when_closed': pushWhenClosed,
+      if (agentHandoff != null) 'agent_handoff': agentHandoff,
+      if (agentOrchestrator != null) 'agent_orchestrator': agentOrchestrator,
     });
   }
 
@@ -3877,6 +3979,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Value<bool>? notifyWindowAlerts,
     Value<bool>? notifyShellNotifications,
     Value<bool>? pushWhenClosed,
+    Value<bool>? agentHandoff,
+    Value<bool>? agentOrchestrator,
   }) {
     return HostsCompanion(
       id: id ?? this.id,
@@ -3917,6 +4021,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
       notifyShellNotifications:
           notifyShellNotifications ?? this.notifyShellNotifications,
       pushWhenClosed: pushWhenClosed ?? this.pushWhenClosed,
+      agentHandoff: agentHandoff ?? this.agentHandoff,
+      agentOrchestrator: agentOrchestrator ?? this.agentOrchestrator,
     );
   }
 
@@ -4044,6 +4150,12 @@ class HostsCompanion extends UpdateCompanion<Host> {
     if (pushWhenClosed.present) {
       map['push_when_closed'] = Variable<bool>(pushWhenClosed.value);
     }
+    if (agentHandoff.present) {
+      map['agent_handoff'] = Variable<bool>(agentHandoff.value);
+    }
+    if (agentOrchestrator.present) {
+      map['agent_orchestrator'] = Variable<bool>(agentOrchestrator.value);
+    }
     return map;
   }
 
@@ -4086,7 +4198,9 @@ class HostsCompanion extends UpdateCompanion<Host> {
           ..write('notifyAgentFinished: $notifyAgentFinished, ')
           ..write('notifyWindowAlerts: $notifyWindowAlerts, ')
           ..write('notifyShellNotifications: $notifyShellNotifications, ')
-          ..write('pushWhenClosed: $pushWhenClosed')
+          ..write('pushWhenClosed: $pushWhenClosed, ')
+          ..write('agentHandoff: $agentHandoff, ')
+          ..write('agentOrchestrator: $agentOrchestrator')
           ..write(')'))
         .toString();
   }
@@ -7205,6 +7319,8 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   Value<bool> notifyWindowAlerts,
   Value<bool> notifyShellNotifications,
   Value<bool> pushWhenClosed,
+  Value<bool> agentHandoff,
+  Value<bool> agentOrchestrator,
 });
 typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<int> id,
@@ -7242,6 +7358,8 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<bool> notifyWindowAlerts,
   Value<bool> notifyShellNotifications,
   Value<bool> pushWhenClosed,
+  Value<bool> agentHandoff,
+  Value<bool> agentOrchestrator,
 });
 
 final class $$HostsTableReferences
@@ -7497,6 +7615,16 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<bool> get pushWhenClosed => $composableBuilder(
     column: $table.pushWhenClosed,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get agentHandoff => $composableBuilder(
+    column: $table.agentHandoff,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get agentOrchestrator => $composableBuilder(
+    column: $table.agentOrchestrator,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -7783,6 +7911,16 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<bool> get agentHandoff => $composableBuilder(
+    column: $table.agentHandoff,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get agentOrchestrator => $composableBuilder(
+    column: $table.agentOrchestrator,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   $$SshKeysTableOrderingComposer get keyId {
     final $$SshKeysTableOrderingComposer composer = $composerBuilder(
       composer: this,
@@ -8017,6 +8155,16 @@ class $$HostsTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<bool> get agentHandoff => $composableBuilder(
+    column: $table.agentHandoff,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<bool> get agentOrchestrator => $composableBuilder(
+    column: $table.agentOrchestrator,
+    builder: (column) => column,
+  );
+
   $$SshKeysTableAnnotationComposer get keyId {
     final $$SshKeysTableAnnotationComposer composer = $composerBuilder(
       composer: this,
@@ -8205,6 +8353,8 @@ class $$HostsTableTableManager
                 Value<bool> notifyWindowAlerts = const Value.absent(),
                 Value<bool> notifyShellNotifications = const Value.absent(),
                 Value<bool> pushWhenClosed = const Value.absent(),
+                Value<bool> agentHandoff = const Value.absent(),
+                Value<bool> agentOrchestrator = const Value.absent(),
               }) => HostsCompanion(
                 id: id,
                 label: label,
@@ -8242,6 +8392,8 @@ class $$HostsTableTableManager
                 notifyWindowAlerts: notifyWindowAlerts,
                 notifyShellNotifications: notifyShellNotifications,
                 pushWhenClosed: pushWhenClosed,
+                agentHandoff: agentHandoff,
+                agentOrchestrator: agentOrchestrator,
               ),
           createCompanionCallback:
               ({
@@ -8281,6 +8433,8 @@ class $$HostsTableTableManager
                 Value<bool> notifyWindowAlerts = const Value.absent(),
                 Value<bool> notifyShellNotifications = const Value.absent(),
                 Value<bool> pushWhenClosed = const Value.absent(),
+                Value<bool> agentHandoff = const Value.absent(),
+                Value<bool> agentOrchestrator = const Value.absent(),
               }) => HostsCompanion.insert(
                 id: id,
                 label: label,
@@ -8318,6 +8472,8 @@ class $$HostsTableTableManager
                 notifyWindowAlerts: notifyWindowAlerts,
                 notifyShellNotifications: notifyShellNotifications,
                 pushWhenClosed: pushWhenClosed,
+                agentHandoff: agentHandoff,
+                agentOrchestrator: agentOrchestrator,
               ),
           withReferenceMapper: (p0) => p0
               .map(
