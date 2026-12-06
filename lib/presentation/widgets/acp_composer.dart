@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' show lerpDouble;
+import 'dart:ui' show PointerDeviceKind, lerpDouble;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +11,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
+import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/diagnostics_log_service.dart';
@@ -17,9 +19,11 @@ import '../controllers/acp_composer_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import 'acp_attachment_strip.dart';
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import 'acp_turn_recovery_banner.dart';
 import 'keyboard_toolbar.dart' show KeyboardToolbarController;
 import 'terminal_menu_style.dart';
@@ -291,6 +295,8 @@ class AcpComposer extends StatefulWidget {
     this.controls,
     this.useBottomSafeArea = true,
     this.collapsesWhenUnfocused,
+    this.onSteerQueuedPrompt,
+    this.onSteerFallbackToQueue,
   });
 
   /// The controller holding composer state and behaviour.
@@ -314,6 +320,23 @@ class AcpComposer extends StatefulWidget {
   /// the full composer compete for a short screen. A desktop keeps the full
   /// composer, so a click into the transcript does not move it.
   final bool? collapsesWhenUnfocused;
+
+  /// Offers a newly queued draft to the active turn.
+  ///
+  /// When [expectedTurnToken] is provided, steering is attempted only while
+  /// the session is still running that turn.
+  final void Function(
+    AcpSessionKey key,
+    String localMessageId, {
+    int? expectedTurnToken,
+  })?
+  onSteerQueuedPrompt;
+
+  /// Notifies the host screen when a draft submitted with Steer now remained
+  /// in the same session after the target turn changed, so the screen can
+  /// surface a queue-order notice if the message is still waiting.
+  final void Function(AcpSessionKey key, String localMessageId)?
+  onSteerFallbackToQueue;
 
   @override
   State<AcpComposer> createState() => _AcpComposerState();
@@ -620,7 +643,11 @@ class _AcpComposerState extends State<AcpComposer>
       return;
     }
     final caret = selection.isValid ? selection.baseOffset : next.length;
-    _controller.setText(next, caret: caret);
+    _controller.setText(
+      next,
+      caret: caret,
+      selectionCollapsed: !selection.isValid || selection.isCollapsed,
+    );
   }
 
   /// The offset of a single `\n` the user just typed into [previous], if that
@@ -694,8 +721,11 @@ class _AcpComposerState extends State<AcpComposer>
   }
 
   void _syncFieldFromController() {
+    final needsCollapse =
+        _controller.isSelectionCollapsed && !_text.selection.isCollapsed;
     if (_controller.text != _text.text ||
-        _controller.caret != _text.selection.baseOffset) {
+        _controller.caret != _text.selection.baseOffset ||
+        needsCollapse) {
       _syncing = true;
       _text.value = TextEditingValue(
         text: _controller.text,
@@ -733,6 +763,11 @@ class _AcpComposerState extends State<AcpComposer>
     if (sendShortcut && _controller.canSend) {
       unawaited(_controller.send());
       return KeyEventResult.handled;
+    }
+    final isComposing =
+        _text.value.composing.isValid && !_text.value.composing.isCollapsed;
+    if (isComposing) {
+      return KeyEventResult.ignored;
     }
     final slashKey = switch (event.logicalKey) {
       LogicalKeyboardKey.arrowDown => _SlashKey.next,
@@ -940,16 +975,53 @@ class _AcpComposerState extends State<AcpComposer>
     _focusNode.requestFocus();
   }
 
-  Future<void> _handlePrimaryAction() async {
+  Future<void> _handlePrimaryAction({AcpSteeringTarget? steerTarget}) async {
     if (!_controller.canSend) return;
-    await _controller.send();
-    if (!mounted) return;
+    if (steerTarget != null &&
+        !_controller.matchesSteeringSession(steerTarget)) {
+      return;
+    }
+    final expectedSessionKey = steerTarget?.sessionKey;
+    void Function(AcpSessionKey key, String localMessageId)? onQueued;
+    if (steerTarget != null && widget.onSteerQueuedPrompt != null) {
+      final callback = widget.onSteerQueuedPrompt!;
+      final fallback = widget.onSteerFallbackToQueue;
+      onQueued = (key, id) {
+        if (_controller.matchesSteeringTarget(steerTarget)) {
+          callback(key, id, expectedTurnToken: steerTarget.turnToken);
+        } else if (_controller.matchesSteeringSession(steerTarget)) {
+          fallback?.call(key, id);
+        }
+      };
+    }
+    await _controller.send(
+      expectedSessionKey: expectedSessionKey,
+      onQueued: onQueued,
+    );
+    if (!mounted || _controller.sendingPaused) return;
+    if (steerTarget != null &&
+        !_controller.matchesSteeringSession(steerTarget)) {
+      return;
+    }
     final error = _controller.error;
     if (error != null &&
         error.isUploadRecoverable &&
         _controller.attachments.isNotEmpty) {
-      await _confirmRemoteUpload();
+      await _confirmRemoteUpload(steerTarget: steerTarget, onQueued: onQueued);
     }
+  }
+
+  Future<void> _handleSteeringAction() async {
+    final target = _controller.captureSteeringTarget();
+    if (target == null || widget.onSteerQueuedPrompt == null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('Cannot steer this turn. Your message is still here.'),
+        ),
+      );
+      return;
+    }
+    await _handlePrimaryAction(steerTarget: target);
   }
 
   Future<void> _stopActiveTurn() => _controller.cancel();
@@ -1009,7 +1081,10 @@ class _AcpComposerState extends State<AcpComposer>
     );
   }
 
-  Future<void> _confirmRemoteUpload() async {
+  Future<void> _confirmRemoteUpload({
+    AcpSteeringTarget? steerTarget,
+    void Function(AcpSessionKey key, String localMessageId)? onQueued,
+  }) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1030,11 +1105,21 @@ class _AcpComposerState extends State<AcpComposer>
         ],
       ),
     );
-    if (confirmed != true || !mounted) {
+    if (confirmed != true || !mounted || _controller.sendingPaused) {
+      return;
+    }
+    if (steerTarget != null &&
+        !_controller.matchesSteeringSession(steerTarget)) {
+      if (_controller.error?.isUploadRecoverable ?? false) {
+        _controller.clearError();
+      }
       return;
     }
     _controller.enableRemoteUploadFallback();
-    await _controller.send();
+    await _controller.send(
+      expectedSessionKey: steerTarget?.sessionKey,
+      onQueued: onQueued,
+    );
   }
 
   @override
@@ -1052,16 +1137,15 @@ class _AcpComposerState extends State<AcpComposer>
         final queueing =
             busy && (_controller.canSend || shellMode || editingQueued);
         final isDark = theme.brightness == Brightness.dark;
-        final composerSurface = shellMode
-            ? Color.lerp(
-                scheme.surfaceContainerHigh,
-                scheme.tertiary,
-                isDark ? 0.06 : 0.08,
-              )!
-            : scheme.surfaceContainerHigh;
+        final composerSurface = resolveAcpFloatingSurfaceColor(
+          scheme,
+          tint: shellMode ? scheme.tertiary : null,
+          tintOpacity: shellMode ? (isDark ? 0.06 : 0.08) : 0,
+        );
+        final restingBorderColor = resolveAcpFloatingBorderColor(scheme);
         final unfocusedBorderColor = shellMode
-            ? Color.lerp(scheme.outlineVariant, scheme.tertiary, 0.45)!
-            : scheme.outlineVariant;
+            ? Color.lerp(restingBorderColor, scheme.tertiary, 0.45)!
+            : restingBorderColor;
         final focusedBorderColor = shellMode ? scheme.tertiary : scheme.primary;
         final expansion = _expansionCurve.value;
         final folded = 1 - expansion;
@@ -1183,20 +1267,16 @@ class _AcpComposerState extends State<AcpComposer>
                     onSelectorOpened: _onSelectorOpened,
                     onSelectorClosed: _onSelectorClosed,
                     child: TextFieldTapRegion(
-                      child: DecoratedBox(
-                        key: const ValueKey('acp-composer-surface'),
-                        decoration: BoxDecoration(
-                          color: composerSurface,
-                          borderRadius: BorderRadius.circular(radius),
-                          border: Border.all(
-                            color: Color.lerp(
-                              unfocusedBorderColor,
-                              focusedBorderColor,
-                              emphasis,
-                            )!,
-                            width: borderWidth,
-                          ),
+                      child: AcpFloatingSurface(
+                        surfaceKey: const ValueKey('acp-composer-surface'),
+                        borderRadius: BorderRadius.circular(radius),
+                        color: composerSurface,
+                        borderColor: Color.lerp(
+                          unfocusedBorderColor,
+                          focusedBorderColor,
+                          emphasis,
                         ),
+                        borderWidth: borderWidth,
                         // The add and send buttons hold one place, bottom-anchored,
                         // in both states: folded, the field shares their row;
                         // opening lifts it above them while the toolbar row opens
@@ -1253,12 +1333,15 @@ class _AcpComposerState extends State<AcpComposer>
                                         // Folded, the line sits between the buttons.
                                         padding: EdgeInsetsDirectional.only(
                                           start:
-                                              (6 +
+                                              (_composerToolbarInset +
                                                   _composerControlTapDimension -
                                                   10) *
                                               folded,
                                           end:
-                                              (6 + trailingWidth - 10) * folded,
+                                              (_composerToolbarInset +
+                                                  trailingWidth -
+                                                  10) *
+                                              folded,
                                         ),
                                         child: _ComposerReveal(
                                           fraction: unroll,
@@ -1304,13 +1387,15 @@ class _AcpComposerState extends State<AcpComposer>
                               // before send instead of stopping mid-letter. Always
                               // built, so the toolbar after it keeps its element.
                               PositionedDirectional(
-                                end: 6 + trailingWidth + 4,
+                                end: _composerToolbarInset + trailingWidth + 4,
                                 bottom: 0,
                                 width: 24,
                                 height: foldedHeight,
                                 child: IgnorePointer(
                                   child: Opacity(
-                                    opacity: folded,
+                                    opacity: _controller.text.isNotEmpty
+                                        ? folded
+                                        : 0,
                                     child: DecoratedBox(
                                       decoration: BoxDecoration(
                                         gradient: LinearGradient(
@@ -1451,6 +1536,12 @@ class _AcpComposerState extends State<AcpComposer>
                                         editingQueued: editingQueued,
                                         onSend: _handlePrimaryAction,
                                         onStop: _stopActiveTurn,
+                                        onSteer:
+                                            _controller.canSteerDraft &&
+                                                widget.onSteerQueuedPrompt !=
+                                                    null
+                                            ? _handleSteeringAction
+                                            : null,
                                       ),
                                     ],
                                   ),
@@ -1474,7 +1565,9 @@ class _AcpComposerState extends State<AcpComposer>
 
 const _composerControlTapDimension = 44.0;
 const _composerControlVisualDimension = 38.0;
-const _composerToolbarInset = 6.0;
+// Matches the 4 px bottom toolbar inset so the 38 px circular buttons sit
+// concentric with the 55 px folded capsule ends (8.5 px margin all around).
+const _composerToolbarInset = 4.0;
 
 enum _AcpAddAction { photos, files, audio, remoteFiles }
 
@@ -1959,61 +2052,81 @@ class _EditingQueuedPromptBanner extends StatelessWidget {
     final scheme = theme.colorScheme;
     final accent = legibleColor(
       scheme.primary,
-      background: scheme.surfaceContainerHighest,
+      background: resolveAcpFloatingSurfaceColor(scheme),
     );
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Container(
-        key: const ValueKey('acp-editing-queued-banner'),
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        padding: const EdgeInsetsDirectional.only(
-          start: FluttyTheme.spacingMd,
-          end: FluttyTheme.spacingXs,
-        ),
-        child: Row(
-          children: [
-            ExcludeSemantics(
-              child: Icon(Icons.edit_outlined, size: 18, color: accent),
-            ),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: FluttyTheme.spacingSm,
-                ),
-                child: Text(
-                  'Editing queued message',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurface,
-                    fontWeight: FontWeight.w600,
+      child: AcpFloatingSurface(
+        surfaceKey: const ValueKey('acp-editing-queued-banner'),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: AcpCardMetrics.inset,
+          ),
+          child: Row(
+            children: [
+              ExcludeSemantics(
+                child: AcpCardLeading(
+                  child: Icon(
+                    Icons.edit_outlined,
+                    size: AcpCardMetrics.leadingExtent,
+                    color: accent,
                   ),
                 ),
               ),
-            ),
-            IconButton(
-              key: const ValueKey('acp-editing-queued-cancel'),
-              tooltip: 'Cancel edit',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-              icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
-              onPressed: onCancel,
-            ),
-          ],
+              const SizedBox(width: AcpCardMetrics.leadingGap),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: FluttyTheme.spacingSm,
+                  ),
+                  child: Text(
+                    'Editing queued message',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const ValueKey('acp-editing-queued-cancel'),
+                tooltip: 'Cancel edit',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      44 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        44 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
+                icon: Icon(
+                  Icons.close,
+                  size: AcpCardMetrics.disclosureSize,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: onCancel,
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _PrimaryActionButton extends StatelessWidget {
+class _PrimaryActionButton extends StatefulWidget {
   const _PrimaryActionButton({
     required this.activity,
     required this.canSend,
@@ -2023,6 +2136,7 @@ class _PrimaryActionButton extends StatelessWidget {
     required this.editingQueued,
     required this.onSend,
     required this.onStop,
+    required this.onSteer,
   });
 
   final AcpComposerActivity activity;
@@ -2039,75 +2153,288 @@ class _PrimaryActionButton extends StatelessWidget {
   final bool editingQueued;
   final VoidCallback onSend;
   final VoidCallback onStop;
+  final VoidCallback? onSteer;
+
+  @override
+  State<_PrimaryActionButton> createState() => _PrimaryActionButtonState();
+}
+
+class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
+  final MenuController _menuController = MenuController();
+  late final FocusNode _buttonFocusNode = FocusNode(
+    debugLabel: 'acp primary action button',
+    onKeyEvent: _handleButtonKeyEvent,
+  );
+  late final FocusNode _steerItemFocusNode = FocusNode(
+    debugLabel: 'acp steer menu item',
+    onKeyEvent: _handleMenuItemKeyEvent,
+  );
+  FocusScopeNode? _menuScope;
+  bool _openedByKeyboard = false;
+  int? _steerablePressPointer;
+  bool _steerableEligibilityLost = false;
+
+  @override
+  void didUpdateWidget(covariant _PrimaryActionButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_steerablePressPointer != null &&
+        oldWidget.onSteer != null &&
+        widget.onSteer == null) {
+      _steerableEligibilityLost = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _buttonFocusNode.dispose();
+    _steerItemFocusNode.dispose();
+    super.dispose();
+  }
+
+  bool _isContextMenuKey(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey == LogicalKeyboardKey.contextMenu) {
+      return true;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    return event.logicalKey == LogicalKeyboardKey.f10 &&
+        keyboard.isShiftPressed &&
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed;
+  }
+
+  KeyEventResult _handleButtonKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isContextMenuKey(event)) return KeyEventResult.ignored;
+    if (_menuController.isOpen) {
+      _menuController.close();
+      return KeyEventResult.handled;
+    }
+    if (widget.onSteer == null) return KeyEventResult.ignored;
+    _openMenu(fromKeyboard: true);
+    return KeyEventResult.handled;
+  }
+
+  KeyEventResult _handleMenuItemKeyEvent(FocusNode node, KeyEvent event) {
+    if (_isContextMenuKey(event) && _menuController.isOpen) {
+      _menuController.close();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _openMenu({required bool fromKeyboard}) {
+    if (_menuController.isOpen) {
+      _menuController.close();
+      return;
+    }
+    _openedByKeyboard = fromKeyboard;
+    _menuScope = null;
+    _menuController.open();
+    if (!fromKeyboard) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_openedByKeyboard || !_menuController.isOpen) return;
+      if (_steerItemFocusNode.canRequestFocus) {
+        _steerItemFocusNode.requestFocus();
+        _menuScope = _steerItemFocusNode.enclosingScope;
+      }
+    });
+  }
+
+  void _openMenuFromPointerOrA11y() => _openMenu(fromKeyboard: false);
+
+  void _handleMenuOpen() {
+    AcpComposerSelectorScope.maybeOf(context)?.onSelectorOpened();
+  }
+
+  void _handleMenuClose() {
+    final restoreFocus = _openedByKeyboard;
+    final menuScope = _menuScope;
+    _openedByKeyboard = false;
+    _menuScope = null;
+    AcpComposerSelectorScope.maybeOf(context)?.onSelectorClosed();
+    if (!restoreFocus || !_buttonFocusNode.canRequestFocus) {
+      return;
+    }
+    final isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? true;
+    if (!isCurrentRoute) {
+      return;
+    }
+    final primary = FocusManager.instance.primaryFocus;
+    final focusStillInMenuOrLost =
+        primary == null ||
+        primary == _steerItemFocusNode ||
+        (menuScope != null && primary == menuScope) ||
+        primary == _buttonFocusNode.enclosingScope;
+    if (focusStillInMenuOrLost) {
+      _buttonFocusNode.requestFocus();
+    }
+  }
+
+  void _handlePointerDown(PointerDownEvent event) {
+    final isPrimaryPress =
+        event.kind == PointerDeviceKind.touch ||
+        event.kind == PointerDeviceKind.stylus ||
+        (event.buttons & kPrimaryButton) != 0;
+    if (!isPrimaryPress) return;
+    if (widget.onSteer != null) {
+      _steerablePressPointer = event.pointer;
+      _steerableEligibilityLost = false;
+    } else {
+      _steerablePressPointer = null;
+      _steerableEligibilityLost = false;
+    }
+  }
+
+  void _handlePointerEnd(PointerEvent event) {
+    if (event.pointer != _steerablePressPointer) return;
+    final pointer = event.pointer;
+    scheduleMicrotask(() {
+      if (!mounted || _steerablePressPointer != pointer) return;
+      setState(() {
+        _steerablePressPointer = null;
+        _steerableEligibilityLost = false;
+      });
+    });
+  }
+
+  void _handleLongPress() {
+    if (_steerableEligibilityLost || widget.onSteer == null) return;
+    _openMenu(fromKeyboard: false);
+  }
+
+  void _handleTap(VoidCallback action) {
+    if (_steerableEligibilityLost) return;
+    action();
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final busy = activity != AcpComposerActivity.idle;
-    final queueing = busy && (canSend || shellMode || editingQueued);
+    final busy = widget.activity != AcpComposerActivity.idle;
+    final queueing =
+        busy && (widget.canSend || widget.shellMode || widget.editingQueued);
     final stopping = busy && !queueing;
-    final enabled = stopping ? canCancel : canSend;
-    final label = editingQueued
+    final enabled = stopping ? widget.canCancel : widget.canSend;
+    final label = widget.editingQueued
         ? 'Save edit'
-        : shellMode
+        : widget.shellMode
         ? 'Run command'
         : stopping
         ? 'Stop active turn'
-        : (queueing || queuesUntilReady ? 'Queue message' : 'Send');
-    final backgroundColor = editingQueued
+        : (queueing || widget.queuesUntilReady ? 'Queue message' : 'Send');
+    final backgroundColor = widget.editingQueued
         ? scheme.primary
-        : shellMode
+        : widget.shellMode
         ? scheme.tertiary
         : (stopping ? scheme.surfaceContainerHighest : scheme.primary);
-    final foregroundColor = editingQueued
+    final foregroundColor = widget.editingQueued
         ? scheme.onPrimary
-        : shellMode
+        : widget.shellMode
         ? scheme.onTertiary
         : (stopping ? scheme.error : scheme.onPrimary);
-    final icon = editingQueued
+    final icon = widget.editingQueued
         ? Icons.check_rounded
-        : shellMode
+        : widget.shellMode
         ? Icons.play_arrow_rounded
         : stopping
         ? Icons.stop_rounded
-        : (queueing || queuesUntilReady)
+        : (queueing || widget.queuesUntilReady)
         ? Icons.schedule_send_rounded
         : Icons.arrow_upward_rounded;
-    final iconSize = editingQueued
+    final iconSize = widget.editingQueued
         ? 20.0
-        : shellMode
+        : widget.shellMode
         ? 21.0
         : stopping
         ? 18.0
-        : (queueing || queuesUntilReady)
+        : (queueing || widget.queuesUntilReady)
         ? 18.0
         : 20.0;
-    return Semantics(
-      button: true,
-      enabled: enabled,
-      label: label,
-      child: SizedBox.square(
-        dimension: _composerControlTapDimension,
-        child: Center(
-          child: IconButton.filled(
-            key: const ValueKey('acp-primary-button-visual'),
-            tooltip: label,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(
-              width: _composerControlVisualDimension,
-              height: _composerControlVisualDimension,
+    final action = enabled ? (stopping ? widget.onStop : widget.onSend) : null;
+    final onPressed = action == null ? null : () => _handleTap(action);
+    final keepLongPressRecognizer =
+        widget.onSteer != null || _steerablePressPointer != null;
+    return MenuAnchor(
+      controller: _menuController,
+      childFocusNode: TerminalMenuStyles.anchorFocusNode,
+      animated: true,
+      onOpen: _handleMenuOpen,
+      onClose: _handleMenuClose,
+      alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
+      style: TerminalMenuStyles.overflowMenuStyle(
+        context,
+        minWidth: 170,
+      ).copyWith(alignment: AlignmentDirectional.bottomEnd),
+      menuChildren: [
+        TextFieldTapRegion(
+          child: MenuItemButton(
+            focusNode: _steerItemFocusNode,
+            requestFocusOnHover: false,
+            style: TerminalMenuStyles.overflowItemButtonStyle(context),
+            leadingIcon: const Icon(Icons.turn_right_rounded),
+            onPressed: widget.onSteer,
+            child: const Text('Steer now'),
+          ),
+        ),
+      ],
+      builder: (context, _, _) => MergeSemantics(
+        child: Semantics(
+          label: label,
+          onLongPress: widget.onSteer == null
+              ? null
+              : _openMenuFromPointerOrA11y,
+          onLongPressHint: widget.onSteer == null ? null : 'Show send options',
+          child: Tooltip(
+            message: label,
+            excludeFromSemantics: true,
+            triggerMode: keepLongPressRecognizer
+                ? TooltipTriggerMode.manual
+                : TooltipTriggerMode.longPress,
+            child: Listener(
+              onPointerDown: _handlePointerDown,
+              onPointerUp: _handlePointerEnd,
+              onPointerCancel: _handlePointerEnd,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                excludeFromSemantics: true,
+                onTap: onPressed,
+                onLongPress: keepLongPressRecognizer ? _handleLongPress : null,
+                onSecondaryTap: widget.onSteer == null
+                    ? null
+                    : _openMenuFromPointerOrA11y,
+                child: SizedBox.square(
+                  dimension: _composerControlTapDimension,
+                  child: Center(
+                    child: IconButton.filled(
+                      key: const ValueKey('acp-primary-button-visual'),
+                      focusNode: _buttonFocusNode,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(
+                        width: _composerControlVisualDimension,
+                        height: _composerControlVisualDimension,
+                      ),
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size.square(
+                          _composerControlVisualDimension,
+                        ),
+                        maximumSize: const Size.square(
+                          _composerControlVisualDimension,
+                        ),
+                        padding: EdgeInsets.zero,
+                        backgroundColor: backgroundColor,
+                        foregroundColor: foregroundColor,
+                        disabledBackgroundColor: scheme.surfaceContainerHighest,
+                        disabledForegroundColor: scheme.onSurfaceVariant
+                            .withAlpha(110),
+                      ),
+                      onPressed: onPressed,
+                      icon: Icon(icon, size: iconSize),
+                    ),
+                  ),
+                ),
+              ),
             ),
-            style: IconButton.styleFrom(
-              minimumSize: const Size.square(_composerControlVisualDimension),
-              maximumSize: const Size.square(_composerControlVisualDimension),
-              padding: EdgeInsets.zero,
-              backgroundColor: backgroundColor,
-              foregroundColor: foregroundColor,
-              disabledBackgroundColor: scheme.surfaceContainerHighest,
-              disabledForegroundColor: scheme.onSurfaceVariant.withAlpha(110),
-            ),
-            onPressed: enabled ? (stopping ? onStop : onSend) : null,
-            icon: Icon(icon, size: iconSize),
           ),
         ),
       ),
@@ -2156,62 +2483,80 @@ class _ErrorBanner extends StatelessWidget {
     return Semantics(
       liveRegion: true,
       container: true,
-      child: Container(
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: scheme.errorContainer,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.error.withAlpha(90)),
-        ),
+      child: AcpFloatingSurface(
+        color: scheme.errorContainer,
+        borderColor: scheme.error.withAlpha(90),
         // Same frame and dismiss target as the restored-draft note, so the
         // composer's two notes read as one system.
-        padding: const EdgeInsetsDirectional.only(
-          start: FluttyTheme.spacingMd,
-          top: FluttyTheme.spacingXs,
-          bottom: FluttyTheme.spacingXs,
-        ),
-        child: AcpNoticeLayout(
-          icon: Icon(
-            Icons.error_outline,
-            size: 18,
-            color: scheme.onErrorContainer,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: AcpCardMetrics.inset,
+            top: FluttyTheme.spacingXs,
+            bottom: FluttyTheme.spacingXs,
           ),
-          message: Padding(
-            padding: const EdgeInsets.symmetric(
-              vertical: FluttyTheme.spacingXs,
+          child: AcpNoticeLayout(
+            icon: Icon(
+              Icons.error_outline,
+              size: AcpCardMetrics.leadingExtent,
+              color: scheme.onErrorContainer,
             ),
-            child: Text(
-              error.message,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onErrorContainer,
+            message: Padding(
+              padding: const EdgeInsets.symmetric(
+                vertical: FluttyTheme.spacingXs,
+              ),
+              child: Text(
+                error.message,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onErrorContainer,
+                ),
               ),
             ),
+            actionLabels: [
+              if (onRetry != null) 'Retry',
+              if (onUpload != null) 'Upload',
+            ],
+            actions: [
+              if (onRetry != null)
+                TextButton(
+                  key: const ValueKey('acp-error-retry'),
+                  style: action,
+                  onPressed: onRetry,
+                  child: const Text('Retry'),
+                ),
+              if (onUpload != null)
+                TextButton(
+                  style: action,
+                  onPressed: onUpload,
+                  child: const Text('Upload'),
+                ),
+              IconButton(
+                tooltip: 'Dismiss error',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      48 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        48 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
+                icon: Icon(
+                  Icons.close,
+                  size: AcpCardMetrics.disclosureSize,
+                  color: scheme.onErrorContainer,
+                ),
+                onPressed: onDismiss,
+              ),
+            ],
           ),
-          actionLabels: [
-            if (onRetry != null) 'Retry',
-            if (onUpload != null) 'Upload',
-          ],
-          actions: [
-            if (onRetry != null)
-              TextButton(
-                key: const ValueKey('acp-error-retry'),
-                style: action,
-                onPressed: onRetry,
-                child: const Text('Retry'),
-              ),
-            if (onUpload != null)
-              TextButton(
-                style: action,
-                onPressed: onUpload,
-                child: const Text('Upload'),
-              ),
-            IconButton(
-              tooltip: 'Dismiss error',
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              icon: Icon(Icons.close, size: 18, color: scheme.onErrorContainer),
-              onPressed: onDismiss,
-            ),
-          ],
         ),
       ),
     );

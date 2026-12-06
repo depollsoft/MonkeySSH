@@ -717,6 +717,51 @@ void registerDomainModelsAcpTimelineTests() {
         },
       );
 
+      test(
+        'preserves generic provider subagent, parent, and tool metadata',
+        () {
+          final timeline = _run(AcpTimelineBuilder(), [
+            const AcpToolCallUpdate(
+              toolCallId: 'sub-launch',
+              isInitial: true,
+              title: 'Delegate',
+              meta: <String, Object?>{
+                'customAgent': <String, Object?>{
+                  'subagent': true,
+                  'toolName': 'DelegateTask',
+                  'description': 'Run review worker',
+                  'toolResponse': <String, Object?>{
+                    'backgroundTaskId': 'bg-42',
+                    'status': 'async_launched',
+                  },
+                },
+              },
+            ),
+            const AcpContentChunkUpdate(
+              kind: 'agent_message_chunk',
+              messageId: 'custom-child-msg',
+              content: AcpTextContent('worker reply'),
+              meta: <String, Object?>{
+                'customAgent': <String, Object?>{
+                  'parentToolCallId': 'sub-launch',
+                },
+              },
+            ),
+          ]);
+
+          final launch = timeline.entries[0] as AcpToolCallEntry;
+          final message = timeline.entries[1] as AcpMessageEntry;
+          expect(launch.isSubagent, isTrue);
+          expect(launch.meta['customAgent'], isA<Map<String, Object?>>());
+          final providerMeta =
+              launch.meta['customAgent']! as Map<String, Object?>;
+          expect(providerMeta['toolName'], 'DelegateTask');
+          expect(providerMeta['description'], 'Run review worker');
+          expect(providerMeta['toolResponse'], isA<Map<String, Object?>>());
+          expect(message.parentToolCallId, 'sub-launch');
+        },
+      );
+
       test('ignores empty tool-call ids', () {
         final timeline = _run(AcpTimelineBuilder(), [
           const AcpToolCallUpdate(toolCallId: '', isInitial: true),
@@ -1709,6 +1754,1061 @@ void registerDomainModelsAcpTimelineTests() {
         expect(fitEntry.streamedTerminalId, 'term-ok');
         expect(fitEntry.streamedTerminalCwd, '/workspace/app');
         expect(fitEntry.streamedTerminalSignal, 'SIGTERM');
+      });
+    });
+
+    group('ACP v2 updates and plan file support', () {
+      test('handles plan_update type file with uri cleanly', () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'plan_update',
+              'plan': {
+                'type': 'file',
+                'planId': 'plan-file-1',
+                'uri': 'file:///workspace/docs/plan.md',
+              },
+            }),
+          );
+        final record = builder.snapshot().entries.single as AcpActivityRecord;
+        expect(record.kind, 'plan');
+        expect(record.id, 'plan-file-1');
+        expect(record.fields['type'], 'file');
+        expect(record.fields['uri'], 'file:///workspace/docs/plan.md');
+        expect(record.fields['path'], '/workspace/docs/plan.md');
+        expect(
+          (record.body.content.single as AcpTextContent).text,
+          'Plan file: file:///workspace/docs/plan.md',
+        );
+      });
+
+      test('applies v2 whole-message upserts keyed by (role, messageId) with 3-state semantics', () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_thought',
+              'messageId': 'shared-id',
+              'content': [
+                {'type': 'text', 'text': 'Reasoning'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message',
+              'messageId': 'shared-id',
+              'content': [
+                {'type': 'text', 'text': 'Draft'},
+              ],
+            }),
+          )
+          // Omitted content leaves existing content unchanged.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message',
+              'messageId': 'shared-id',
+            }),
+          );
+        var entries = builder.snapshot().entries.cast<AcpMessageEntry>();
+        expect(entries, hasLength(2));
+        expect(entries.first.role, AcpMessageRole.thought);
+        expect((entries.last.content.single as AcpTextContent).text, 'Draft');
+
+        // Concrete list replaces content in place.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message',
+            'messageId': 'shared-id',
+            'content': [
+              {'type': 'text', 'text': 'Final answer'},
+            ],
+          }),
+        );
+        entries = builder.snapshot().entries.cast<AcpMessageEntry>();
+        expect(
+          (entries.last.content.single as AcpTextContent).text,
+          'Final answer',
+        );
+
+        // Explicit null clears content while keeping order.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message',
+            'messageId': 'shared-id',
+            'content': null,
+          }),
+        );
+        entries = builder.snapshot().entries.cast<AcpMessageEntry>();
+        expect(entries, hasLength(2));
+        expect(entries.last.content, isEmpty);
+      });
+
+      test('applies v2 tool_call_content_chunk and terminal_update/terminal_output_chunk with split UTF-8', () {
+        final builder = AcpTimelineBuilder();
+        // Emoji "😀" is 4 UTF-8 bytes: [0xF0, 0x9F, 0x98, 0x80].
+        final emojiBytes = utf8.encode('Hi 😀\n');
+        final firstHalf = base64Encode(emojiBytes.sublist(0, 5));
+        final secondHalf = base64Encode(emojiBytes.sublist(5));
+
+        // Terminal updates arrive before the tool call references it.
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'terminal_update',
+              'terminalId': 'term_1',
+              'command': 'cargo test',
+              'cwd': '/workspace',
+              'size': {'cols': 120, 'rows': 40},
+              'capabilities': {'cancel': <String, Object?>{}},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'terminal_output_chunk',
+              'terminalId': 'term_1',
+              'data': firstHalf,
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'terminal_output_chunk',
+              'terminalId': 'term_1',
+              'data': secondHalf,
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'call_1',
+              'title': 'Run tests',
+              'kind': 'execute',
+              'status': 'in_progress',
+              'capabilities': {'cancel': <String, Object?>{}},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'tool_call_content_chunk',
+              'toolCallId': 'call_1',
+              'content': {'type': 'terminal', 'terminalId': 'term_1'},
+            }),
+          );
+
+        var timeline = builder.snapshot();
+        var tool = timeline.entries.single as AcpToolCallEntry;
+        expect(tool.canCancel, isTrue);
+        expect(tool.content.single, isA<AcpToolTerminal>());
+        expect(tool.streamedTerminalId, 'term_1');
+        expect(tool.streamedTerminalCwd, '/workspace');
+        expect(tool.streamedTerminalOutput, 'Hi 😀\n');
+        expect(timeline.terminals['term_1']?.command, 'cargo test');
+        expect(timeline.terminals['term_1']?.canCancel, isTrue);
+
+        // Full snapshot replacement + exitStatus updates both terminal & tool.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'terminal_update',
+            'terminalId': 'term_1',
+            'output': {'data': base64Encode(utf8.encode('done\n'))},
+            'exitStatus': {'exitCode': 0},
+            'capabilities': {'cancel': null},
+          }),
+        );
+        timeline = builder.snapshot();
+        tool = timeline.entries.single as AcpToolCallEntry;
+        expect(tool.streamedTerminalOutput, 'done\n');
+        expect(tool.streamedTerminalExitCode, 0);
+        expect(timeline.terminals['term_1']?.canCancel, isFalse);
+        expect(timeline.terminals['term_1']?.exitStatus?.exitCode, 0);
+      });
+
+      test('appendToolContent preserves restricted image classification after history budget trims the image', () {
+        final largeImageData = base64Encode(List<int>.filled(4096, 65));
+        final builder =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(
+                maxEntryBytes: 512,
+                maxRetainedImageBytes: 256,
+                maxTotalBytes: 2048,
+              ),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'tool-restricted-img',
+                isInitial: true,
+                title: 'Inspect',
+                rawOutput: const {'note': 'sensitive'},
+                content: [
+                  AcpToolContentBlock(
+                    content: AcpImageContent(
+                      data: largeImageData,
+                      mimeType: 'image/png',
+                      annotations: const AcpAnnotations(
+                        audience: ['assistant'],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+
+        final afterInitial =
+            builder.snapshot().entries.single as AcpToolCallEntry;
+        // Budget trimmed the oversized image, while keeping restricted status.
+        expect(afterInitial.content, isEmpty);
+        expect(afterInitial.imageResults, AcpToolImageResults.restricted);
+
+        // Appending a subsequent text chunk must NOT downgrade restricted -> none.
+        builder.apply(
+          const AcpToolCallContentChunkUpdate(
+            toolCallId: 'tool-restricted-img',
+            content: AcpToolContentBlock(content: AcpTextContent('done')),
+          ),
+        );
+        final afterAppend =
+            builder.snapshot().entries.single as AcpToolCallEntry;
+        expect(afterAppend.imageResults, AcpToolImageResults.restricted);
+        expect(afterAppend.content, hasLength(1));
+
+        // Direct appendToolContent transitions: single + visible image -> multiple,
+        // none + restricted image -> restricted.
+        final singleTrimmed = AcpToolCallEntry(
+          toolCallId: 't2',
+          order: 0,
+          imageResults: AcpToolImageResults.single,
+        );
+        final withText = singleTrimmed.appendToolContent(
+          const AcpToolContentBlock(content: AcpTextContent('caption')),
+        );
+        expect(withText.imageResults, AcpToolImageResults.single);
+        final withSecondImage = withText.appendToolContent(
+          const AcpToolContentBlock(
+            content: AcpImageContent(data: 'AA==', mimeType: 'image/png'),
+          ),
+        );
+        expect(withSecondImage.imageResults, AcpToolImageResults.multiple);
+        final withRestricted = withSecondImage.appendToolContent(
+          const AcpToolContentBlock(
+            content: AcpImageContent(
+              data: 'AA==',
+              mimeType: 'image/png',
+              annotations: AcpAnnotations(audience: ['assistant']),
+            ),
+          ),
+        );
+        expect(withRestricted.imageResults, AcpToolImageResults.restricted);
+      });
+
+      test('promotes a queued prompt to the front and deduplicates v2 user_message steer echoes', () {
+        final builder = AcpTimelineBuilder()
+          ..appendLocalUserPrompt(const [AcpTextContent('first')]);
+        final u2 = builder.appendLocalUserPrompt(const [
+          AcpTextContent('second'),
+        ], queued: true);
+        final u3 = builder.appendLocalUserPrompt(const [
+          AcpTextContent('third'),
+        ], queued: true);
+
+        expect(builder.promoteQueuedUserPrompt(u2), isNull);
+        expect(builder.promoteQueuedUserPrompt('missing'), isNull);
+
+        final promoted = builder.promoteQueuedUserPrompt(u3);
+        expect(promoted, isNotNull);
+        expect(promoted!.queuedPrompts.map((entry) => entry.messageId), [
+          u3,
+          u2,
+        ]);
+
+        // Concurrent v2 steer registers an echo expectation while Turn 1's
+        // pending echo may still be open. When a live user_message echo
+        // arrives before the acknowledgement, the queued prompt moves into the
+        // timeline at the echo's position (above any subsequent reply), binds
+        // its remote messageId so pre-ACK content: null and replacement
+        // upserts update it in place without duplicating, and a later
+        // markLocalUserPromptSent is a no-op.
+        builder
+          ..expectSteerEcho(u3, const [AcpTextContent('third')])
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': [
+                {'type': 'text', 'text': 'third'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message',
+              'messageId': 'srv-a3',
+              'content': [
+                {'type': 'text', 'text': 'reply to third'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': null,
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-u3',
+              'content': [
+                {'type': 'text', 'text': 'third (edited)'},
+              ],
+            }),
+          )
+          ..markLocalUserPromptSent(u3);
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts.map((entry) => entry.messageId), [u2]);
+        final messages = snapshot.entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.content.isEmpty
+                    ? ''
+                    : (entry.content.single as AcpTextContent).text,
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.user, 'first'),
+          (AcpMessageRole.user, 'third (edited)'),
+          (AcpMessageRole.agent, 'reply to third'),
+        ]);
+
+        // Restoring a promoted prompt puts it back in queue order cleanly.
+        final restored = builder.restoreQueuedUserPrompt(
+          u3,
+          queueOrder: [u3, u2],
+        );
+        expect(restored, isNotNull);
+        expect(restored!.queuedPrompts.map((entry) => entry.messageId), [
+          u3,
+          u2,
+        ]);
+        expect(
+          restored.entries
+              .whereType<AcpMessageEntry>()
+              .where((entry) => entry.role == AcpMessageRole.user)
+              .map((entry) => (entry.content.single as AcpTextContent).text),
+          ['first'],
+        );
+      });
+
+      test('disambiguates identical prompts when partial chunk arrives after steering starts', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('hello world')])
+          ..apply(_chunk('user_message_chunk', 'hello ', messageId: 'srv-1'));
+
+        // Partial chunk is still ambiguous; steered prompt stays queued.
+        expect(builder.snapshot().queuedPrompts.map((e) => e.messageId), [
+          steered,
+        ]);
+
+        // A full echo for srv-2 must bind to the steered prompt and preserve
+        // original's pending srv-1 chunk progress rather than overwriting
+        // original on a pre-ACK edit for srv-2.
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'hello world'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'edited steer'},
+              ],
+            }),
+          )
+          ..apply(_chunk('user_message_chunk', 'world', messageId: 'srv-1'))
+          ..markLocalUserPromptSent(steered);
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts, isEmpty);
+        expect(
+          snapshot.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'hello world'), (steered, 'edited steer')],
+        );
+      });
+
+      test('uses prompt ACK correlation to disambiguate pending chunk and full echoes', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('hello world'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('hello world')])
+          ..apply(_chunk('user_message_chunk', 'hello ', messageId: 'srv-1'))
+          // Reversed identity: original's ACK proves srv-2 belongs to original,
+          // so the in-flight srv-1 partial chunk commits to steered.
+          ..correlatePromptRemoteMessageId(original, 'srv-2')
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'hello world'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'edited original'},
+              ],
+            }),
+          )
+          ..apply(_chunk('user_message_chunk', 'world', messageId: 'srv-1'))
+          ..markLocalUserPromptSent(steered);
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts, isEmpty);
+        expect(
+          snapshot.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'edited original'), (steered, 'hello world')],
+        );
+      });
+
+      test('promotes queued prompt on chunked steer echo above reply without duplicating on upsert or ACK', () {
+        final builder = AcpTimelineBuilder();
+        final first = builder.appendLocalUserPrompt(const [
+          AcpTextContent('first'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('follow up'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('follow up')])
+          ..apply(_chunk('user_message_chunk', 'follow ', messageId: 'srv-2'))
+          ..apply(_chunk('user_message_chunk', 'up', messageId: 'srv-2'));
+
+        // Chunked echo must already promote the queued prompt before the reply
+        // or ACK arrives.
+        expect(builder.snapshot().queuedPrompts, isEmpty);
+
+        builder
+          ..apply(
+            _chunk(
+              'agent_message_chunk',
+              'reply before ack',
+              messageId: 'srv-a2',
+            ),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'follow up (edited)'},
+              ],
+            }),
+          )
+          ..markLocalUserPromptSent(steered);
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.queuedPrompts, isEmpty);
+        expect(
+          snapshot.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.role,
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [
+            (AcpMessageRole.user, first, 'first'),
+            (AcpMessageRole.user, steered, 'follow up (edited)'),
+            (AcpMessageRole.agent, 'srv-a2', 'reply before ack'),
+          ],
+        );
+      });
+
+      test('reconciles reversed pre-ACK full echoes and edits when original ACKs first', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
+          // Steer's full echo (srv-2) arrives first and speculatively binds to
+          // original, then a pre-ACK edit on srv-2 overwrites original, then
+          // original's full echo (srv-1) arrives and speculatively binds to
+          // steered.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited pre-ack)'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          );
+
+        final repaired = builder.correlatePromptRemoteMessageId(
+          original,
+          'srv-1',
+        );
+        expect(repaired, isNotNull);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), original);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-2'), steered);
+        expect(
+          repaired!.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+
+        // Steer ACK confirms the already-repaired binding without changing
+        // visible entries; subsequent edits target the right prompts.
+        expect(
+          builder.correlatePromptRemoteMessageId(steered, 'srv-2'),
+          isNull,
+        );
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'original (edited post-ack)'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited post-ack)'},
+              ],
+            }),
+          );
+
+        expect(
+          builder
+              .snapshot()
+              .entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [
+            (original, 'original (edited post-ack)'),
+            (steered, 'steered (edited post-ack)'),
+          ],
+        );
+      });
+
+      test('reconciles reversed pre-ACK full echoes and edits when steer ACKs first', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited pre-ack)'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          );
+
+        final repaired = builder.correlatePromptRemoteMessageId(
+          steered,
+          'srv-2',
+        );
+        expect(repaired, isNotNull);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), original);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-2'), steered);
+        expect(
+          repaired!.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+      });
+
+      test('reconciles single reversed pre-ACK full echo and edit before original echoes', () {
+        final builder = AcpTimelineBuilder();
+        final original = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ]);
+        final steered = builder.appendLocalUserPrompt(const [
+          AcpTextContent('same prompt'),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'same prompt'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-2',
+              'content': [
+                {'type': 'text', 'text': 'steered (edited pre-ack)'},
+              ],
+            }),
+          );
+
+        // Original ACKs as srv-1 before srv-1 has echoed: original is restored,
+        // steered adopts srv-2 and its edit, and srv-1's later echo is
+        // suppressed cleanly instead of duplicating original.
+        final repaired = builder.correlatePromptRemoteMessageId(
+          original,
+          'srv-1',
+        );
+        expect(repaired, isNotNull);
+        expect(repaired!.queuedPrompts, isEmpty);
+        expect(
+          repaired.entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-1',
+            'content': [
+              {'type': 'text', 'text': 'same prompt'},
+            ],
+          }),
+        );
+        expect(
+          builder
+              .snapshot()
+              .entries
+              .whereType<AcpMessageEntry>()
+              .map(
+                (entry) => (
+                  entry.messageId,
+                  entry.content
+                      .whereType<AcpTextContent>()
+                      .map((b) => b.text)
+                      .join(),
+                ),
+              )
+              .toList(),
+          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
+        );
+      });
+
+      test('releases echo reconciliation payloads once authoritative while preserving deduplication and edits', () {
+        final builder = AcpTimelineBuilder();
+        final largePrompt = 'x' * 4096;
+        final localId = builder.appendLocalUserPrompt([
+          AcpTextContent(largePrompt),
+        ]);
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': largePrompt},
+              ],
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-1',
+              'content': [
+                {'type': 'text', 'text': '$largePrompt (edited pre-ack)'},
+              ],
+            }),
+          );
+        expect(builder.debugRetainedEchoCacheBytes, greaterThan(4096));
+
+        builder.correlatePromptRemoteMessageId(localId, 'srv-1');
+        expect(builder.debugRetainedEchoCacheBytes, 0);
+        expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), localId);
+
+        // Post-ACK edits still target the correlated local entry without
+        // retaining reconciliation payloads.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message',
+            'messageId': 'srv-1',
+            'content': [
+              {'type': 'text', 'text': 'post-ack edit'},
+            ],
+          }),
+        );
+        expect(builder.debugRetainedEchoCacheBytes, 0);
+        final messages = builder
+            .snapshot()
+            .entries
+            .whereType<AcpMessageEntry>()
+            .toList();
+        expect(messages, hasLength(1));
+        expect(messages.single.messageId, localId);
+        expect(
+          messages.single.content
+              .whereType<AcpTextContent>()
+              .map((b) => b.text)
+              .join(),
+          'post-ack edit',
+        );
+      });
+
+      test('bounds speculative and displaced echo reconciliation cache bytes to maxTotalBytes', () {
+        const limits = AcpTimelineLimits(
+          maxEntryBytes: 256,
+          maxTotalBytes: 2048,
+        );
+        final builder = AcpTimelineBuilder(limits: limits);
+        final ids = <String>[];
+        for (var i = 0; i < 8; i++) {
+          final text = 'prompt-$i-${'a' * 600}';
+          final localId = builder.appendLocalUserPrompt([AcpTextContent(text)]);
+          ids.add(localId);
+          builder
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'user_message',
+                'messageId': 'srv-$i',
+                'content': [
+                  {'type': 'text', 'text': text},
+                ],
+              }),
+            )
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'user_message',
+                'messageId': 'srv-$i',
+                'content': [
+                  {'type': 'text', 'text': 'edited-$i-${'b' * 600}'},
+                ],
+              }),
+            );
+          expect(
+            builder.debugRetainedEchoCacheBytes,
+            lessThanOrEqualTo(limits.maxTotalBytes),
+          );
+        }
+        // ID deduplication mappings survive even after older reconciliation
+        // payloads are shed to stay within the budget.
+        for (var i = 0; i < ids.length; i++) {
+          expect(builder.localUserMessageIdForEchoedRemoteId('srv-$i'), ids[i]);
+        }
+
+        // Displacing a large speculative echo into `_displacedEchoes` also
+        // stays bounded by `maxTotalBytes`.
+        final displacedBuilder = AcpTimelineBuilder(limits: limits);
+        final first = displacedBuilder.appendLocalUserPrompt([
+          AcpTextContent('d' * 600),
+        ]);
+        displacedBuilder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-wrong',
+              'content': [
+                {'type': 'text', 'text': 'd' * 600},
+              ],
+            }),
+          )
+          ..correlatePromptRemoteMessageId(first, 'srv-real')
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message',
+              'messageId': 'srv-wrong',
+              'content': [
+                {'type': 'text', 'text': 'e' * 3000},
+              ],
+            }),
+          );
+        expect(
+          displacedBuilder.debugRetainedEchoCacheBytes,
+          lessThanOrEqualTo(limits.maxTotalBytes),
+        );
+      });
+
+      test('preserves recent replies fitting the byte budget when evicting an identical prompt with a partial ambiguous echo', () {
+        final promptText = 'repeat-${'p' * 260}';
+        final reply1Text = 'reply-1-${'r' * 160}';
+        final reply2Text = 'reply-2-${'s' * 160}';
+        final reply3Text = 'reply-3-${'t' * 110}';
+
+        final promptBytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.user,
+            order: 0,
+            messageId: 'local-user-1',
+            content: [AcpTextContent(promptText)],
+          ),
+        );
+        final reply1Bytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 1,
+            messageId: 'reply-1',
+            content: [AcpTextContent(reply1Text)],
+          ),
+        );
+        final reply2Bytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 2,
+            messageId: 'reply-2',
+            content: [AcpTextContent(reply2Text)],
+          ),
+        );
+        final reply3Bytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 3,
+            messageId: 'reply-3',
+            content: [AcpTextContent(reply3Text)],
+          ),
+        );
+
+        // Budget fits both identical prompts in `_promptEchoes`, fits
+        // (original + reply1 + reply2), and fits (reply2 + reply3 + steer),
+        // but NOT (original + reply1 + reply2 + reply3) and NOT
+        // (original + reply3 + steer) if original's bytes were not subtracted
+        // before recursive limit enforcement.
+        final maxTotalBytes = promptBytes + reply1Bytes + reply2Bytes + 16;
+        expect(promptBytes * 2, lessThanOrEqualTo(maxTotalBytes));
+        expect(
+          promptBytes + reply1Bytes + reply2Bytes + reply3Bytes,
+          greaterThan(maxTotalBytes),
+        );
+        expect(
+          reply2Bytes + reply3Bytes + promptBytes,
+          lessThanOrEqualTo(maxTotalBytes),
+        );
+        expect(reply3Bytes + promptBytes * 2, greaterThan(maxTotalBytes));
+
+        final builder = AcpTimelineBuilder(
+          limits: AcpTimelineLimits(
+            maxEntryBytes: 1024,
+            maxTotalBytes: maxTotalBytes,
+          ),
+        );
+        final originalId = builder.appendLocalUserPrompt([
+          AcpTextContent(promptText),
+        ]);
+        final steeredId = builder.appendLocalUserPrompt([
+          AcpTextContent(promptText),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steeredId, [AcpTextContent(promptText)])
+          // Partial chunk matches both original and steered prompts, leaving
+          // both in `_ambiguousEchoes`.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'srv-partial',
+              'content': {'type': 'text', 'text': 'repeat-'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'reply-1',
+              'content': {'type': 'text', 'text': reply1Text},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'reply-2',
+              'content': {'type': 'text', 'text': reply2Text},
+            }),
+          );
+        expect(builder.snapshot().queuedPrompts.map((e) => e.messageId), [
+          steeredId,
+        ]);
+
+        // Appending reply-3 exceeds the byte budget, evicting originalId and
+        // committing steeredId from `_ambiguousEchoes`. With originalId's
+        // bytes subtracted before echo cleanup, only reply-1 is evicted and
+        // both reply-2 and reply-3 survive alongside steeredId.
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'reply-3',
+              'content': {'type': 'text', 'text': reply3Text},
+            }),
+          )
+          // Finishing the partial echo suppresses cleanly without duplicating.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'srv-partial',
+              'content': {'type': 'text', 'text': 'p' * 260},
+            }),
+          );
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.overflowed, isTrue);
+        expect(snapshot.queuedPrompts, isEmpty);
+        final messages = snapshot.entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.messageId,
+                entry.content
+                    .whereType<AcpTextContent>()
+                    .map((b) => b.text)
+                    .join(),
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.agent, 'reply-2', reply2Text),
+          (AcpMessageRole.agent, 'reply-3', reply3Text),
+          (AcpMessageRole.user, steeredId, promptText),
+        ]);
+        expect(originalId, isNot(steeredId));
+        final retainedBytes = snapshot.entries.fold<int>(
+          0,
+          (sum, entry) => sum + approximateTimelineEntryBytes(entry),
+        );
+        expect(retainedBytes, lessThanOrEqualTo(maxTotalBytes));
       });
     });
   });

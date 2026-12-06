@@ -7,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../controllers/acp_turn_recovery.dart';
+import 'acp_floating_surface.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// A compact notice above the composer with an Edit action.
 ///
@@ -61,50 +63,70 @@ class AcpTurnRecoveryBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Container(
-        key: const ValueKey('acp-turn-recovery-banner'),
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        padding: const EdgeInsets.fromLTRB(
-          FluttyTheme.spacingMd,
-          FluttyTheme.spacingXs,
-          FluttyTheme.spacingXs,
-          FluttyTheme.spacingXs,
-        ),
-        child: AcpNoticeLayout(
-          icon: Icon(icon, size: 18, color: iconColor),
-          message: Text(
-            message,
-            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface),
+      child: AcpFloatingSurface(
+        surfaceKey: const ValueKey('acp-turn-recovery-banner'),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: AcpCardMetrics.inset,
+            top: FluttyTheme.spacingXs,
+            bottom: FluttyTheme.spacingXs,
           ),
-          actionLabels: [editLabel],
-          actions: [
-            TextButton(
-              key: const ValueKey('acp-turn-recovery-edit'),
-              // The accent on this raised surface falls short of AA in the
-              // dark theme; weight carries the emphasis instead.
-              style: TextButton.styleFrom(
-                minimumSize: const Size(44, 44),
-                foregroundColor: scheme.onSurface,
-                textStyle: theme.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
+          child: AcpNoticeLayout(
+            icon: Icon(
+              icon,
+              size: AcpCardMetrics.leadingExtent,
+              color: iconColor,
+            ),
+            message: Text(
+              message,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurface,
               ),
-              onPressed: onEdit,
-              child: Text(editLabel),
             ),
-            IconButton(
-              tooltip: 'Dismiss',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-              icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
-              onPressed: onDismiss,
-            ),
-          ],
+            actionLabels: [editLabel],
+            actions: [
+              TextButton(
+                key: const ValueKey('acp-turn-recovery-edit'),
+                // The accent on this raised surface falls short of AA in the
+                // dark theme; weight carries the emphasis instead.
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  foregroundColor: scheme.onSurface,
+                  textStyle: theme.textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                onPressed: onEdit,
+                child: Text(editLabel),
+              ),
+              IconButton(
+                tooltip: 'Dismiss',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      44 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        44 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
+                icon: Icon(
+                  Icons.close,
+                  size: AcpCardMetrics.disclosureSize,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: onDismiss,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -156,8 +178,8 @@ class AcpNoticeLayout extends StatelessWidget {
       if (!stacked) {
         return Row(
           children: [
-            icon,
-            const SizedBox(width: FluttyTheme.spacingSm),
+            AcpCardLeading(child: icon),
+            const SizedBox(width: AcpCardMetrics.leadingGap),
             Expanded(child: message),
             ...actions,
           ],
@@ -168,16 +190,19 @@ class AcpNoticeLayout extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.only(
+            padding: const EdgeInsetsDirectional.only(
               top: FluttyTheme.spacingSm,
-              right: FluttyTheme.spacingSm,
+              end: AcpCardMetrics.inset,
             ),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 // Centred on the first line of the message.
-                SizedBox(height: _firstLineHeight(context), child: icon),
-                const SizedBox(width: FluttyTheme.spacingSm),
+                SizedBox(
+                  height: _firstLineHeight(context),
+                  child: AcpCardLeading(child: icon),
+                ),
+                const SizedBox(width: AcpCardMetrics.leadingGap),
                 Expanded(child: message),
               ],
             ),
@@ -195,11 +220,14 @@ class AcpNoticeLayout extends StatelessWidget {
   double _firstLineHeight(BuildContext context) {
     final style = Theme.of(context).textTheme.bodySmall;
     final size = MediaQuery.textScalerOf(context).scale(style?.fontSize ?? 12);
-    return math.max(18, size * (style?.height ?? 1.3));
+    return math.max(
+      AcpCardMetrics.leadingExtent,
+      size * (style?.height ?? 1.3),
+    );
   }
 
   /// Icon and the gap after it.
-  static const double _leadingWidth = 18 + FluttyTheme.spacingSm;
+  static const double _leadingWidth = AcpCardMetrics.textIndent;
 
   /// The actions' width in a row: each label with a text button's padding,
   /// then the 44 pt dismiss button.

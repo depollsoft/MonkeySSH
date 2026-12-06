@@ -14,6 +14,12 @@ const date = x => {
   const d = new Date(typeof x === 'number' ? x * 1000 : x);
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
 };
+function formatWindowDuration(minutes, fallback) {
+  const m = number(minutes);
+  if (m === 10080) return 'Weekly';
+  if (m === 300) return '5 hours';
+  return m > 0 ? `${m} minutes` : fallback;
+}
 function codexUsage(data) {
   const buckets = data.rateLimitsByLimitId || (data.rateLimits ? {codex: data.rateLimits} : {});
   const windows = [];
@@ -21,9 +27,10 @@ function codexUsage(data) {
     for (const key of ['primary', 'secondary']) {
       const w = bucket?.[key];
       if (number(w?.usedPercent) == null) continue;
-      const minutes = number(w.windowDurationMins);
-      const label = minutes === 10080 ? 'Weekly' : minutes === 300 ? '5 hours' :
-        minutes > 0 ? `${minutes} minutes` : key === 'primary' ? 'Primary limit' : 'Secondary limit';
+      const label = formatWindowDuration(
+        w.windowDurationMins,
+        key === 'primary' ? 'Primary limit' : 'Secondary limit',
+      );
       windows.push({label: id === 'codex' ? label : `${String(id).slice(0, 60)} · ${label}`,
         usedPercent: w.usedPercent, resetsAt: date(w.resetsAt)});
     }
@@ -80,7 +87,7 @@ function stop(child) {
     try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
   }
 }
-function spawnAgent(executable, args, stdio = ['pipe', 'pipe', 'ignore']) {
+function spawnAgent(executable, args, stdio = ['pipe', 'pipe', 'ignore'], extraEnv = undefined) {
   // Use a neutral directory so no project configuration is loaded.
   // PowerShell detection may resolve npm .ps1 launchers before their .cmd siblings.
   // Neither script type can be launched directly with CreateProcess.
@@ -95,13 +102,11 @@ function spawnAgent(executable, args, stdio = ['pipe', 'pipe', 'ignore']) {
   }
   return cp.spawn(executable, args, {cwd: os.tmpdir(),
     detached: process.platform !== 'win32', windowsHide: true,
-    stdio, env: {...process.env, NO_COLOR: '1',
-      OTEL_SDK_DISABLED: 'true', COPILOT_TELEMETRY_ENABLED: 'false',
-      MUSE_NO_AUTO_UPDATE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: '1'}});
+    stdio, env: {...process.env, NO_COLOR: '1', OTEL_SDK_DISABLED: 'true', ...extraEnv}});
 }
-function rpc(executable, args, method, framed, initialize) {
+function rpc(executable, args, method, framed, initialize, env) {
   return new Promise((resolve, reject) => {
-    const child = spawnAgent(executable, args);
+    const child = spawnAgent(executable, args, undefined, env);
     let buffer = Buffer.alloc(0), done = false;
     const finish = (error, result) => {
       if (done) return;
@@ -229,9 +234,9 @@ function requestJson(url, {token, headers = {}, body, local = false, timeoutMs} 
   requestCache.set(key, promise);
   return promise;
 }
-function runJson(executable, args, parse = JSON.parse, timeoutMs = 12000) {
+function runJson(executable, args, parse = JSON.parse, timeoutMs = 12000, env) {
   return new Promise((resolve, reject) => {
-    const child = spawnAgent(executable, args);
+    const child = spawnAgent(executable, args, undefined, env);
     let output = '', done = false;
     const finish = error => {
       if (done) return;
@@ -249,14 +254,42 @@ function runJson(executable, args, parse = JSON.parse, timeoutMs = 12000) {
     });
   });
 }
-function keychain(service, account) {
+function execFileText(exe, args, {timeout = 2000, maxBuffer = 65536} = {}) {
+  return new Promise((resolve, reject) => {
+    const child = cp.spawn(exe, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    let output = '', done = false;
+    const finish = (error, result) => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      if (error) { stop(child); reject(error); } else resolve(result);
+    };
+    const timer = setTimeout(() => finish(new Error('timeout')), Math.max(100, timeout));
+    child.on('error', error => finish(error));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (Buffer.byteLength(output) > maxBuffer) finish(new Error('maxBuffer'));
+    });
+    child.on('close', code => {
+      if (code === 0) finish(null, output);
+      else {
+        const error = new Error(`exit ${code}`);
+        error.code = code;
+        finish(error);
+      }
+    });
+  });
+}
+async function keychain(service, account) {
   if (process.platform !== 'darwin') return null;
   try {
-    return cp.execFileSync('security', ['find-generic-password', '-s', service,
-      ...(account ? ['-a', account] : []), '-w'],
-      {timeout: 2000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 65536}).trim();
+    return (await execFileText('security', ['find-generic-password', '-s', service,
+      ...(account ? ['-a', account] : []), '-w'], {timeout: 2000, maxBuffer: 65536})).trim();
   } catch (error) {
-    if (error.status === 44) return null; // Keychain item not found.
+    if (error.code === 44 || error.status === 44) return null; // Keychain item not found.
     throw new Error('unavailable'); // Locked or inaccessible keychain.
   }
 }
@@ -265,12 +298,12 @@ function keychain(service, account) {
 // Whichever it refreshed last holds the live token; the other can hold an
 // expired one. So read both and use the token that expires last. A store that
 // cannot be read matters only when the other has no token.
-function claudeOAuth({readKeychain = keychain, platform = process.platform} = {}) {
+async function claudeOAuth({readKeychain = keychain, platform = process.platform} = {}) {
   const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-  const stores = [() => readJson(path.join(dir, '.credentials.json'))];
+  const stores = [async () => readJson(path.join(dir, '.credentials.json'))];
   if (platform === 'darwin' && !process.env.CLAUDE_CONFIG_DIR) {
-    stores.push(() => {
-      const value = readKeychain('Claude Code-credentials');
+    stores.push(async () => {
+      const value = await readKeychain('Claude Code-credentials');
       if (!value) return {};
       try { return parseCredentials(value); } catch { throw new Error('unavailable'); }
     });
@@ -279,7 +312,7 @@ function claudeOAuth({readKeychain = keychain, platform = process.platform} = {}
   let failure;
   for (const read of stores) {
     try {
-      const oauth = read().claudeAiOauth;
+      const oauth = (await read()).claudeAiOauth;
       if (typeof oauth?.accessToken === 'string' && oauth.accessToken) signIns.push(oauth);
     } catch (error) { failure ??= error; }
   }
@@ -291,12 +324,22 @@ function claudeOAuth({readKeychain = keychain, platform = process.platform} = {}
   return signIns.reduce((best, oauth) => expiry(oauth) > expiry(best) ? oauth : best);
 }
 
-async function claude(fetch = requestJson, options = {}) {
-  const token = process.env.CLAUDE_CODE_OAUTH_TOKEN || claudeOAuth(options)?.accessToken;
-  if (!token) throw new Error('signInRequired');
+async function fetchAnthropicOAuthUsage(token, fetch = requestJson) {
   return claudeUsage(await fetch('https://api.anthropic.com/api/oauth/usage', {
     token, headers: {'anthropic-beta': 'oauth-2025-04-20'},
   }));
+}
+
+async function fetchChatGPTPlanUsage(token, account, fetch = requestJson) {
+  return codexOAuthUsage(await fetch('https://chatgpt.com/backend-api/wham/usage', {
+    token, headers: account ? {'ChatGPT-Account-Id': account} : {},
+  }));
+}
+
+async function claude(fetch = requestJson, options = {}) {
+  const token = process.env.CLAUDE_CODE_OAUTH_TOKEN || (await claudeOAuth(options))?.accessToken;
+  if (!token) throw new Error('signInRequired');
+  return fetchAnthropicOAuthUsage(token, fetch);
 }
 
 // Provider-specific account readers. Authentication is read only; never refreshed.
@@ -358,7 +401,7 @@ async function cursor(fetch = requestJson) {
       process.platform === 'win32' ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Cursor') :
         path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'cursor');
     const credentials = readJson(path.join(dir, 'auth.json'));
-    token = keychain('cursor-access-token', 'cursor-user') || credentials.accessToken;
+    token = (await keychain('cursor-access-token', 'cursor-user')) || credentials.accessToken;
     if (!token) throw new Error(credentials.apiKey || process.env.CURSOR_API_KEY ? 'notReported' : 'signInRequired');
   }
   return cursorUsage(await fetch('https://api2.cursor.sh/aiserver.v1.DashboardService/GetUsageLimitPolicyStatus', {
@@ -416,12 +459,12 @@ function antigravityVersionAtLeast(version, minMajor, minMinor, minPatch) {
 function antigravitySupportsHeadlessUsage(versionText) {
   return antigravityVersionAtLeast(parseAntigravityVersion(versionText), 1, 1, 11);
 }
-async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000) {
+async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000, env = AGENT_PROBES.antigravity.env) {
   if (!executable) return null;
   const versionRemaining = deadline - Date.now();
   if (versionRemaining <= 250) throw new Error('timeout');
   let versionText = '';
-  try { versionText = await run(executable, ['--version'], String, Math.min(versionTimeoutMs, versionRemaining)); } catch { return null; }
+  try { versionText = await run(executable, ['--version'], String, Math.min(versionTimeoutMs, versionRemaining), env); } catch { return null; }
   const version = parseAntigravityVersion(versionText);
   if (!antigravityVersionAtLeast(version, 1, 1, 11)) return null;
   const remaining = deadline - Date.now();
@@ -433,7 +476,7 @@ async function antigravityCli(executable, run = runJson, deadline = Date.now() +
     args.push('--print-timeout', `${Math.max(1, Math.floor(remaining / 1000))}s`);
   }
   return new Promise((resolve, reject) => {
-    const child = spawnAgent(executable, args, ['pipe', 'pipe', 'pipe']);
+    const child = spawnAgent(executable, args, ['pipe', 'pipe', 'pipe'], env);
     let stdout = '', stderr = '', done = false;
     const finish = (error, result) => {
       if (done) return;
@@ -549,40 +592,47 @@ function parseAntigravityWindowsListeners(rows) {
   }
   return [...seen.values()];
 }
-function antigravityPorts(deadline = Date.now() + 4000) {
+async function antigravityPorts(deadline = Date.now() + 4000) {
   const scanDeadline = Math.min(deadline, Date.now() + 4000);
   const command = (exe, args) => {
     const remaining = scanDeadline - Date.now();
     if (remaining <= 100) throw new Error('unavailable');
-    return cp.execFileSync(exe, args, {
-      encoding: 'utf8', timeout: Math.min(2000, remaining), maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    return execFileText(exe, args, {
+      timeout: Math.min(2000, remaining), maxBuffer: 1024 * 1024,
     });
   };
   if (process.platform === 'win32') {
     const script = "$procs = @{}; Get-CimInstance Win32_Process -Filter \"Name='agy.exe' OR Name='antigravity.exe' OR Name='antigravity-cli.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { $procs[[int]$_.ProcessId] = [string]$_.CommandLine }; if ($procs.Count -eq 0) { '[]'; exit 0 }; @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $procs.ContainsKey([int]$_.OwningProcess) } | ForEach-Object { @{ OwningProcess = [int]$_.OwningProcess; LocalAddress = $_.LocalAddress; LocalPort = $_.LocalPort; CommandLine = $procs[[int]$_.OwningProcess] } }) | ConvertTo-Json -Compress";
-    try { return parseAntigravityWindowsListeners(JSON.parse(command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]))); } catch { return []; }
+    try { return parseAntigravityWindowsListeners(JSON.parse(await command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]))); } catch { return []; }
   }
   const listeners = new Map();
   let processes;
-  try { processes = command('ps', ['-axo', 'pid=,comm=']).split('\n'); } catch { return []; }
+  try { processes = (await command('ps', ['-axo', 'pid=,comm='])).split('\n'); } catch { return []; }
   for (const line of processes) {
     if (Date.now() > scanDeadline) throw new Error('unavailable');
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
     if (!match || !['agy', 'antigravity', 'antigravity-cli'].includes(path.basename(match[2].trim()))) continue;
     const pid = match[1];
     let csrf = null;
-    try { csrf = extractAntigravityCsrf(command('ps', ['-p', pid, '-o', 'args='])); } catch {}
+    try { csrf = extractAntigravityCsrf(await command('ps', ['-p', pid, '-o', 'args='])); } catch {}
     try {
       if (process.platform === 'darwin') {
-        const output = command('lsof', ['-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-n', '-P', '-Fnt']);
+        const output = await command('lsof', ['-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-n', '-P', '-Fnt']);
         for (const item of parseAntigravityLsof(output, csrf, pid)) listeners.set(`${item.host}:${item.port}`, item);
       } else {
         const fds = path.join('/proc', pid, 'fd');
-        const sockets = new Set(fs.readdirSync(fds).flatMap(fd => {
-          try { const m = /^socket:\[(\d+)\]$/.exec(fs.readlinkSync(path.join(fds, fd))); return m ? [m[1]] : []; } catch { return []; }
-        }));
+        const entries = await fs.promises.readdir(fds);
+        const sockets = new Set();
+        for (const fd of entries) {
+          if (Date.now() > scanDeadline) throw new Error('unavailable');
+          try {
+            const m = /^socket:\[(\d+)\]$/.exec(await fs.promises.readlink(path.join(fds, fd)));
+            if (m) sockets.add(m[1]);
+          } catch {}
+        }
         for (const [version, ipv6] of [['tcp', false], ['tcp6', true]]) {
-          const content = fs.readFileSync(path.join('/proc', pid, 'net', version), 'utf8');
+          if (Date.now() > scanDeadline) throw new Error('unavailable');
+          const content = await fs.promises.readFile(path.join('/proc', pid, 'net', version), 'utf8');
           for (const item of parseAntigravityProcNet(content, ipv6, sockets, csrf, pid)) listeners.set(`${item.host}:${item.port}`, item);
         }
       }
@@ -642,6 +692,7 @@ async function antigravity(executable = '', options = {}) {
     cli = antigravityCli,
     timeoutMs = 14000,
     versionTimeoutMs = 3000,
+    env = AGENT_PROBES.antigravity.env,
   } = options;
   const deadline = Date.now() + timeoutMs;
 
@@ -649,7 +700,7 @@ async function antigravity(executable = '', options = {}) {
   let cliSupported = false;
   if (executable) {
     try {
-      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs);
+      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs, env);
       if (cliResult != null) {
         cliSupported = true;
         if (cliResult.windows?.length || cliResult.status) return cliResult;
@@ -664,7 +715,7 @@ async function antigravity(executable = '', options = {}) {
   // Skip local fallback if a modern CLI already timed out or exhausted the shared deadline.
   let running = [];
   if (!(cliSupported && cliError?.message === 'timeout') && deadline - Date.now() > 500) {
-    running = typeof ports === 'function' ? ports(deadline) : ports;
+    running = typeof ports === 'function' ? await ports(deadline) : ports;
     if (running.length) {
       const localResult = await antigravityLocal(running, request, deadline);
       if (localResult.windows.length) return localResult;
@@ -703,12 +754,18 @@ function museUsage(data) {
   const usage = data?.usage && typeof data.usage === 'object' ? data.usage : data;
   const windows = [];
   const current = usage?.window;
+  const hasWeekly = number(usage?.weekly?.usedPercent) != null;
   if (number(current?.usedPercent) != null) {
-    const minutes = number(current.windowDurationMins);
-    windows.push({label: minutes === 300 ? '5 hours' : minutes > 0 ? `${minutes} minutes` : 'Current window',
-      usedPercent: current.usedPercent, resetsAt: milliseconds(current.resetsAtMs)});
+    const durationLabel = formatWindowDuration(current.windowDurationMins, 'Current window');
+    windows.push({
+      // Keep Muse's rolling window distinct from its separate weekly bucket so
+      // a 10,080-minute current window never collides on `'Weekly'` and hides
+      // the weekly ring.
+      label: hasWeekly && durationLabel === 'Weekly' ? 'Current window' : durationLabel,
+      usedPercent: current.usedPercent, resetsAt: milliseconds(current.resetsAtMs),
+    });
   }
-  if (number(usage?.weekly?.usedPercent) != null) {
+  if (hasWeekly) {
     windows.push({label: 'Weekly', usedPercent: usage.weekly.usedPercent, resetsAt: milliseconds(usage.weekly.resetsAtMs)});
   }
   return windows.length ? {windows} : {windows: [], status: 'notReported'};
@@ -792,20 +849,16 @@ async function chatGPTPlanUsage(token, accounts, fetch) {
   let codexCli = {};
   try { codexCli = readJson(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json')); } catch {}
   const codex = [...accounts.filter(([id]) => id === 'openai' || id === 'openai-codex').map(([, c]) => c), codexCli]
-    .map(chatGPTAccount).find(a => a &&typeof me?.id === 'string' && a.users.includes(me.id));
+    .map(chatGPTAccount).find(a => a && typeof me?.id === 'string' && a.users.includes(me.id));
   if (!codex) return {windows: [], status: 'notReported'};
-  return codexOAuthUsage(await fetch('https://chatgpt.com/backend-api/wham/usage', {
-    token: codex.token, headers: {'ChatGPT-Account-Id': codex.account},
-  }));
+  return fetchChatGPTPlanUsage(codex.token, codex.account, fetch);
 }
 async function providerUsage(id, credential, fetch = requestJson, accounts = []) {
   const c = credential.tokens || credential;
   const token = c.access || c.access_token || c.accessToken;
   const oauth = credential.type === 'oauth' || credential.auth_type === 'oauth' || Boolean(token);
   if (oauth && token) {
-    if (id === 'anthropic') return claudeUsage(await fetch('https://api.anthropic.com/api/oauth/usage', {
-      token, headers: {'anthropic-beta': 'oauth-2025-04-20'},
-    }));
+    if (id === 'anthropic') return fetchAnthropicOAuthUsage(token, fetch);
     if (id === 'openai' || id === 'openai-codex') {
       const claims = jwtClaims(token);
       // scope is a space-separated string or, in OpenCode 2's tokens, an array.
@@ -813,9 +866,7 @@ async function providerUsage(id, credential, fetch = requestJson, accounts = [])
         return chatGPTPlanUsage(token, accounts, fetch);
       }
       const account = c.accountId || c.account_id || claims['https://api.openai.com/auth']?.chatgpt_account_id;
-      return codexOAuthUsage(await fetch('https://chatgpt.com/backend-api/wham/usage', {
-        token, headers: account ? {'ChatGPT-Account-Id': account} : {},
-      }));
+      return fetchChatGPTPlanUsage(token, account, fetch);
     }
     if (id === 'github-copilot' || id === 'copilot') {
       const githubToken = [c.refresh, c.refresh_token, token].find(x => typeof x === 'string' && /^(ghu_|gho_|ghp_|github_pat_)/.test(x));
@@ -844,18 +895,26 @@ function hermesHome(env = process.env, platform = process.platform, home = os.ho
   return path.win32.join(local || path.win32.join(home, 'AppData', 'Local'), 'hermes');
 }
 
-function configuredAccounts(id) {
-  let data;
-  if (id === 'opencode') {
+function filterAuthEntries(data) {
+  return Object.entries(data).filter(([, c]) => c && typeof c === 'object' && ['oauth', 'api', 'api_key', 'wellknown'].includes(c.type));
+}
+
+const ACCOUNT_READERS = {
+  opencode() {
+    let data;
     // Match OpenCode's Auth.all override and XDG data directory on every OS.
     if (process.env.OPENCODE_AUTH_CONTENT) {
       try { data = parseCredentials(process.env.OPENCODE_AUTH_CONTENT); } catch {}
     }
     data ||= readJson(path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'opencode', 'auth.json'));
-  }
-  else if (id === 'pi') data = readJson(path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent'), 'auth.json'));
-  else {
-    data = readJson(path.join(hermesHome(), 'auth.json'));
+    return filterAuthEntries(data);
+  },
+  pi() {
+    const data = readJson(path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent'), 'auth.json'));
+    return filterAuthEntries(data);
+  },
+  hermes() {
+    const data = readJson(path.join(hermesHome(), 'auth.json'));
     const entries = [];
     for (const [provider, state] of Object.entries(data.providers || {})) if (state && typeof state === 'object') entries.push([provider, state]);
     for (const [provider, pool] of Object.entries(data.credential_pool || {})) {
@@ -868,8 +927,11 @@ function configuredAccounts(id) {
       const key = JSON.stringify([provider, token.access || token.access_token || token.key || token.api_key]);
       if (seen.has(key)) return false; seen.add(key); return true;
     });
-  }
-  return Object.entries(data).filter(([, c]) => c && typeof c === 'object' && ['oauth', 'api', 'api_key', 'wellknown'].includes(c.type));
+  },
+};
+
+function configuredAccounts(id) {
+  return Object.prototype.hasOwnProperty.call(ACCOUNT_READERS, id) ? ACCOUNT_READERS[id]() : [];
 }
 // OpenCode 2 moved saved accounts from auth.json into its database and prints
 // them with `auth export`. --standalone uses a private server instead of
@@ -921,31 +983,66 @@ async function multiProvider(id, accounts = configuredAccounts(id), reader = pro
     ...(retry > 0 ? {retryAfterSeconds: retry} : {})};
 }
 
+const AGENT_PROBES = {
+  claude: {
+    probe: () => claude(),
+  },
+  copilot: {
+    env: {COPILOT_TELEMETRY_ENABLED: 'false'},
+    probe: async (executable, env) => copilotUsage(await rpc(
+      executable, ['--headless', '--stdio', '--no-auto-update', '--log-level', 'none'],
+      'account.getQuota', true, false, env)),
+  },
+  codex: {
+    probe: async (executable, env) => codexUsage(await rpc(
+      executable, ['app-server'], 'account/rateLimits/read', false, true, env)),
+  },
+  opencode: {
+    probe: async (executable, env) => {
+      const run = (exe, args, parse, timeoutMs) => runJson(exe, args, parse, timeoutMs, env);
+      const exported = await openCodeAccounts(executable, run);
+      return multiProvider('opencode', exported ?? configuredAccounts('opencode'), openCodeReader(executable, exported != null, run));
+    },
+  },
+  antigravity: {
+    env: {AGY_CLI_DISABLE_AUTO_UPDATE: '1'},
+    probe: (executable, env) => antigravity(executable, {env}),
+  },
+  cursor: {
+    probe: () => cursor(),
+  },
+  pi: {
+    probe: () => multiProvider('pi'),
+  },
+  hermes: {
+    probe: () => multiProvider('hermes'),
+  },
+  openclaw: {
+    probe: async (executable, env) => openclawUsage(await runJson(
+      executable, ['status', '--usage', '--json'], JSON.parse, 12000, env)),
+  },
+  grok: {
+    probe: () => grok(),
+  },
+  muse: {
+    env: {MUSE_NO_AUTO_UPDATE: '1'},
+    probe: async (executable, env) => museUsage(await runJson(
+      executable, ['usage', '--json'], JSON.parse, 12000, env)),
+  },
+};
+
 async function probe(id, executable) {
+  if (!Object.prototype.hasOwnProperty.call(AGENT_PROBES, id)) return {status: 'unsupported'};
   try {
-    let result;
-    if (id === 'claude') result = await claude();
-    else if (id === 'codex') result = codexUsage(await rpc(executable,
-      ['app-server'], 'account/rateLimits/read', false, true));
-    else if (id === 'copilot') result = copilotUsage(await rpc(executable,
-      ['--headless', '--stdio', '--no-auto-update', '--log-level', 'none'], 'account.getQuota', true, false));
-    else if (id === 'muse') result = museUsage(await runJson(executable, ['usage', '--json']));
-    else if (id === 'grok') result = await grok();
-    else if (id === 'cursor') result = await cursor();
-    else if (id === 'antigravity') result = await antigravity(executable);
-    else if (id === 'openclaw') result = openclawUsage(await runJson(executable, ['status', '--usage', '--json']));
-    else if (id === 'opencode') {
-      const exported = await openCodeAccounts(executable);
-      result = await multiProvider(id, exported ?? configuredAccounts(id), openCodeReader(executable, exported != null));
-    }
-    else if (['pi', 'hermes'].includes(id)) result = await multiProvider(id);
-    else return {status: 'unsupported'};
+    const entry = AGENT_PROBES[id];
+    const result = await entry.probe(executable, entry.env);
     return {...result, status: result.status || (result.windows.length ? 'available' : 'unavailable')};
   } catch (error) {
     return {status: statusOf(error), ...retryFields(error)};
   }
 }
-module.exports = {hermesHome, requestJson, retryAfterSeconds, claude, cursor, providerUsage, codexUsage, copilotUsage, claudeUsage, grokUsage, cursorUsage, antigravityUsage,
+module.exports = {AGENT_PROBES, ACCOUNT_READERS, providerNames, formatWindowDuration, fetchAnthropicOAuthUsage, fetchChatGPTPlanUsage,
+  hermesHome, requestJson, retryAfterSeconds, claude, cursor, providerUsage, codexUsage, copilotUsage, claudeUsage, grokUsage, cursorUsage, antigravityUsage,
   antigravitySupportsHeadlessUsage, antigravityCli, extractAntigravityCsrf, parseAntigravityLsof, parseAntigravityProcNet, parseAntigravityWindowsListeners, openclawUsage, museUsage, openCodeLimitsUsage, openCodeReader, codexOAuthUsage, copilotOAuthUsage, openrouterUsage, nousUsage, configuredAccounts, openCodeAccounts, multiProvider, antigravity, rpc, probe};
 if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
   const input = JSON.parse(Buffer.from(process.argv[process.env.MONKEYSSH_USAGE_PROBE === '1' ? 1 : 2], 'base64').toString());

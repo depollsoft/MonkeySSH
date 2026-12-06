@@ -61,6 +61,9 @@ import 'acp_session_workspace_section.dart';
 import 'agent_tool_icon.dart';
 import 'premium_access.dart';
 
+export '../../domain/models/acp_provider.dart'
+    show acpProviderIdForAgentLaunchTool;
+
 /// Opens the staged new-session sheet, returning the launched session key when
 /// a session starts (so the caller can open its chat), or `null` otherwise.
 Future<AcpNativeLaunch?> showAcpNewSessionSheet(
@@ -122,19 +125,6 @@ final class AcpSessionLaunchDefaults {
   /// Initially selected remote working directory.
   final String cwd;
 }
-
-/// Maps a saved terminal-agent tool to an available ACP provider.
-String? acpProviderIdForAgentLaunchTool(
-  AgentLaunchTool tool,
-  List<AcpProvider> providers,
-) => providers
-    .firstWhereOrNull(
-      (provider) =>
-          agentLaunchToolForBuiltinAcpProviderId(provider.id) == tool ||
-          agentLaunchToolForCommandName(provider.launchCommand.executable) ==
-              tool,
-    )
-    ?.id;
 
 /// Resolves launch defaults from explicit inputs, active/recent sessions, and
 /// the host's saved agent/MonkeyMux configuration.
@@ -204,9 +194,7 @@ AcpSessionLaunchDefaults resolveAcpSessionLaunchDefaults({
           : acpProviderIdForAgentLaunchTool(preset.tool, providers)) ??
       lastSelectedProviderId ??
       recentProviderId ??
-      (availableProviderIds.contains(AcpBuiltinProviderIds.copilotCli)
-          ? AcpBuiltinProviderIds.copilotCli
-          : providers.firstOrNull?.id);
+      providers.firstOrNull?.id;
 
   String? nonEmpty(String? value) {
     final trimmed = value?.trim();
@@ -282,6 +270,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   _lastResolvedLaunch;
   late final Future<List<AcpRecentSessionRef>> _recents;
   late final AcpSessionWorkspaceController _workspace;
+  (int, String)? _lastSyncedModeTarget;
+  int _savedModeSyncGeneration = 0;
+  bool _lastSupportsSystemPromptOverride = false;
+  bool _savedModeSyncScheduled = false;
 
   /// Settings each agent would start a new session with, read at most once
   /// per host and provider while the sheet is open.
@@ -368,6 +360,90 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     });
   }
 
+  String get _instructionsTargetCwd {
+    final selected =
+        _selectedAgentSession?.cwd ??
+        _selectedRecent?.cwd ??
+        (_providerStartsInHome ? '~' : _cwd.text.trim());
+    return selected.isEmpty ? '~' : selected;
+  }
+
+  void _scheduleSavedSystemPromptModeSync({
+    required bool supportsSystemPromptOverride,
+  }) {
+    final hostId = _hostId;
+    if (!supportsSystemPromptOverride || hostId == null || _startsInWorktree) {
+      _lastSyncedModeTarget = null;
+      _savedModeSyncGeneration++;
+      return;
+    }
+    final target = (hostId, _instructionsTargetCwd);
+    if (_lastSyncedModeTarget == target) return;
+    if (_savedModeSyncScheduled) return;
+    _savedModeSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _savedModeSyncScheduled = false;
+      if (!mounted) return;
+      _syncSavedSystemPromptMode(
+        supportsSystemPromptOverride: _lastSupportsSystemPromptOverride,
+      );
+    });
+  }
+
+  void _syncSavedSystemPromptMode({
+    required bool supportsSystemPromptOverride,
+  }) {
+    final hostId = _hostId;
+    if (!supportsSystemPromptOverride || hostId == null || _startsInWorktree) {
+      _lastSyncedModeTarget = null;
+      _savedModeSyncGeneration++;
+      return;
+    }
+    final target = (hostId, _instructionsTargetCwd);
+    if (_lastSyncedModeTarget == target) return;
+    _lastSyncedModeTarget = target;
+    final generation = ++_savedModeSyncGeneration;
+    final revision = _workspace.instructionsRevision;
+    final manager = ref.read(acpSessionManagerProvider);
+    final isLocalAbsolute = manager.canPeekWorkspaceInstructionsLocally(
+      target.$1,
+      target.$2,
+    );
+    if (!isLocalAbsolute) {
+      _workspace.markSavedSystemPromptModeUnknown(expectedRevision: revision);
+    }
+    unawaited(() async {
+      AcpWorkspaceInstructions? saved;
+      var resolved = false;
+      if (isLocalAbsolute) {
+        saved = await manager.peekSavedWorkspaceInstructionsEntry(
+          target.$1,
+          target.$2,
+        );
+        resolved = true;
+      } else {
+        try {
+          saved = await manager.loadWorkspaceInstructionsEntry(
+            target.$1,
+            target.$2,
+          );
+          resolved = true;
+        } on Object {
+          resolved = false;
+        }
+      }
+      if (!mounted || generation != _savedModeSyncGeneration) return;
+      if (resolved) {
+        _workspace.applySavedSystemPromptMode(
+          saved?.mode,
+          expectedRevision: revision,
+        );
+      } else {
+        _workspace.markSavedSystemPromptModeUnknown(expectedRevision: revision);
+      }
+    }());
+  }
+
   /// The workspace for a new session, with the settings picked here.
   AcpSessionWorkspaceOptions _newSessionWorkspace(
     int hostId,
@@ -380,6 +456,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     if (picks.isEmpty) return options;
     return AcpSessionWorkspaceOptions(
       instructions: options.instructions,
+      systemPromptMode: options.systemPromptMode,
       mcpServerIds: options.mcpServerIds,
       additionalDirectories: options.additionalDirectories,
       initialConfigOptions: picks,
@@ -603,6 +680,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     _workspace
       ..clearRecent()
       ..resetInstructions();
+    _lastSyncedModeTarget = null;
     final host = hosts.where((candidate) => candidate.id == hostId).firstOrNull;
     if (host == null) {
       setState(() => _loadingDefaults = false);
@@ -654,7 +732,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) =>
       confirmAcpMonkeyMuxInstall(context, request);
 
-  Future<void> _openTerminalForAuth(String providerId) async {
+  Future<void> _openTerminalForAuth(
+    String providerId, {
+    AcpSessionErrorKind? errorKind,
+  }) async {
     final hostId = _hostId;
     if (hostId == null) {
       return;
@@ -664,6 +745,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       ref,
       providerId: providerId,
       hostId: hostId,
+      errorKind: errorKind,
     );
     if (!mounted) return;
     final router = GoRouter.of(context);
@@ -826,6 +908,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         // Re-send the roots the agent reported for this session alongside
         // the ones chosen here.
         workspace: _withListedDirectories(_workspace.options, agentSession),
+        unarchiveFirst: agentSession.archived ?? false,
         onSessionPublished: onSessionPublished,
       );
     }
@@ -882,6 +965,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     AcpSessionInfo session,
   ) => AcpSessionWorkspaceOptions(
     instructions: options.instructions,
+    systemPromptMode: options.systemPromptMode,
     mcpServerIds: options.mcpServerIds,
     additionalDirectories: <String>{
       ...options.additionalDirectories,
@@ -1017,7 +1101,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           }
           setState(() {
             _busy = false;
-            _error = error.kind == AcpSessionErrorKind.authenticationRequired
+            _error = error.kind.requiresAuthentication
                 ? 'Sign-in didn’t finish. Start the session to try again.'
                 : error.message;
           });
@@ -1048,34 +1132,39 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<void> _handleFailure(AcpSessionError error) async {
     final providerId = _providerId;
     switch (error.kind) {
+      case AcpSessionErrorKind.keychainLocked:
+        if (providerId != null) {
+          await _showAuthRequired(providerId, keychainLocked: true);
+        }
       case AcpSessionErrorKind.authenticationRequired:
         if (providerId != null && _providerCommandRequested) {
-          await _openTerminalForAuth(providerId);
+          await _openTerminalForAuth(providerId, errorKind: error.kind);
         } else if (_authChooserShown) {
           // The agent's own methods were offered; don't stack a second prompt.
           setState(
             () => _error = 'Sign in to the agent to start this session.',
           );
         } else if (providerId != null) {
-          await _showAuthRequired(providerId);
+          await _showAuthRequired(providerId, keychainLocked: false);
         }
       default:
         setState(() => _error = error.message);
     }
   }
 
-  Future<void> _showAuthRequired(String providerId) async {
-    final unlocksCursorKeychain =
-        providerId == AcpBuiltinProviderIds.cursorAgent;
+  Future<void> _showAuthRequired(
+    String providerId, {
+    required bool keychainLocked,
+  }) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(
-          unlocksCursorKeychain ? 'Unlock Mac keychain' : 'Sign in required',
+          keychainLocked ? 'Unlock Mac keychain' : 'Sign in required',
         ),
         content: Text(
-          unlocksCursorKeychain
-              ? 'Cursor Agent credentials are in the locked Mac login '
+          keychainLocked
+              ? 'This agent’s credentials are in the locked Mac login '
                     'keychain. Open a terminal and enter the Mac password '
                     'there, then start the session again. MonkeySSH never '
                     'reads or stores the password.'
@@ -1096,7 +1185,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       ),
     );
     if ((confirmed ?? false) && mounted) {
-      await _openTerminalForAuth(providerId);
+      await _openTerminalForAuth(
+        providerId,
+        errorKind: keychainLocked
+            ? AcpSessionErrorKind.keychainLocked
+            : AcpSessionErrorKind.authenticationRequired,
+      );
     }
   }
 
@@ -1134,6 +1228,26 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.whereType<AcpCustomProviderDefinition>()
         .firstWhereOrNull((provider) => provider.id == _providerId);
     final sessionOptions = _selectedSessionOptions();
+    final supportsSystemPromptOverride =
+        _hostId != null &&
+        _providerId != null &&
+        ref.watch(
+          acpSessionManagerStateProvider.select((stateAsync) {
+            final sessions = stateAsync.asData?.value.sessions;
+            if (sessions == null) return false;
+            return sessions.any(
+              (session) =>
+                  session.key.hostId == _hostId &&
+                  session.key.providerId == _providerId &&
+                  session.isLive &&
+                  session.capabilities.session.systemPromptOverride,
+            );
+          }),
+        );
+    _lastSupportsSystemPromptOverride = supportsSystemPromptOverride;
+    _scheduleSavedSystemPromptModeSync(
+      supportsSystemPromptOverride: supportsSystemPromptOverride,
+    );
 
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     return PopScope(
@@ -1276,22 +1390,17 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     _buildPresetOptions(context, disabled: controlsDisabled),
                     AcpSessionWorkspaceSection(
                       controller: _workspace,
-                      loadInstructions: _hostId == null || _startsInWorktree
+                      supportsSystemPromptOverride:
+                          supportsSystemPromptOverride,
+                      loadInstructionsEntry:
+                          _hostId == null || _startsInWorktree
                           ? null
-                          : () {
-                              final selected =
-                                  _selectedAgentSession?.cwd ??
-                                  _selectedRecent?.cwd ??
-                                  (_providerStartsInHome
-                                      ? '~'
-                                      : _cwd.text.trim());
-                              return ref
-                                  .read(acpSessionManagerProvider)
-                                  .loadWorkspaceInstructions(
-                                    _hostId!,
-                                    selected.isEmpty ? '~' : selected,
-                                  );
-                            },
+                          : () => ref
+                                .read(acpSessionManagerProvider)
+                                .loadWorkspaceInstructionsEntry(
+                                  _hostId!,
+                                  _instructionsTargetCwd,
+                                ),
                       enabled: !controlsDisabled,
                     ),
                     if (sessionOptions != null)
@@ -1318,6 +1427,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                             if (session != null) _selectedRecent = null;
                           });
                           _workspace.resetInstructions();
+                          _lastSyncedModeTarget = null;
                           if (session != null) _workspace.clearRecent();
                         },
                         loadSessions: () =>
@@ -1432,6 +1542,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           onChanged: (_) {
             _cwdEdited = true;
             _workspace.resetInstructions();
+            _lastSyncedModeTarget = null;
+            _syncSavedSystemPromptMode(
+              supportsSystemPromptOverride: _lastSupportsSystemPromptOverride,
+            );
           },
           decoration: const InputDecoration(hintText: '~'),
         ),
@@ -1501,6 +1615,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                 : (value) {
                     setState(() => _useWorktree = value);
                     _workspace.resetInstructions();
+                    _lastSyncedModeTarget = null;
                   },
           ),
         if (prompt.isNotEmpty)
@@ -1578,6 +1693,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                         _workspace
                           ..clearRecent()
                           ..resetInstructions();
+                        _lastSyncedModeTarget = null;
                       },
               ),
           ],
@@ -1680,6 +1796,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                 } else {
                   _workspace.applyRecent(recent.workspace);
                 }
+                _lastSyncedModeTarget = null;
               },
               child: Column(
                 children: [

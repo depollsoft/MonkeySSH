@@ -10,6 +10,12 @@ import '../models/acp_updates.dart';
 import '../models/mcp_ui.dart';
 import 'acp_json_rpc_connection.dart';
 
+export '../models/acp_updates.dart' show AcpExtensionNotification;
+
+/// JSON-RPC error code returned by an ACP agent when the requested
+/// `protocolVersion` is unsupported (`-32022`).
+const int acpUnsupportedProtocolVersionErrorCode = -32022;
+
 /// A requested operation is not advertised by the initialized ACP agent.
 final class AcpUnsupportedCapabilityException implements Exception {
   /// Creates an unsupported-capability error.
@@ -22,7 +28,7 @@ final class AcpUnsupportedCapabilityException implements Exception {
   String toString() => 'ACP capability is not available: $capability';
 }
 
-/// High-level typed ACP v1 client.
+/// High-level typed ACP v1/v2 dual-stack client.
 final class AcpClient {
   /// Creates a client over an active JSON-RPC connection.
   AcpClient(this.connection) {
@@ -60,6 +66,8 @@ final class AcpClient {
   final _backgroundWorkSnapshots =
       StreamController<AcpBackgroundWorkSnapshot>.broadcast(sync: true);
   AcpBackgroundWorkSnapshot? _latestBackgroundWorkSnapshot;
+  final _extensionNotifications =
+      StreamController<AcpExtensionNotification>.broadcast(sync: true);
   // Exactly one capability router answers provider-to-client requests. Keep a
   // small, bridge-bounded pre-listener queue because pending replay can arrive
   // as soon as the transport attaches, before that router has rebound. The
@@ -117,6 +125,14 @@ final class AcpClient {
   /// Most recent successful initialization result.
   AcpInitializeResult? get initialization => _initialization;
 
+  /// Whether the initialized agent negotiated ACP v2 wire format
+  /// (`response['info'] is Map`).
+  bool get isV2 => _initialization?.isV2 ?? false;
+
+  /// Negotiated ACP protocol major version (defaults to `1` before
+  /// initialization).
+  int get negotiatedProtocolVersion => _initialization?.protocolVersion ?? 1;
+
   /// Typed `session/update` notifications.
   Stream<AcpSessionNotification> get updates => _updates.stream;
 
@@ -156,6 +172,15 @@ final class AcpClient {
   AcpBackgroundWorkSnapshot? get latestBackgroundWorkSnapshot =>
       _latestBackgroundWorkSnapshot;
 
+  /// Unknown or provider-extension JSON-RPC notifications (for example
+  /// `github.com/copilot/sessionEvent`, `_session/retrying`, or `mcp/message`).
+  Stream<AcpExtensionNotification> get extensionNotifications =>
+      _extensionNotifications.stream;
+
+  /// Sends an outbound client->agent MCP-over-ACP `mcp/message` notification.
+  Future<void> sendMcpNotification(AcpJsonMap params) =>
+      connection.notify('mcp/message', params: params);
+
   /// Tells the bridge how agents are started for a handoff. [config] is an
   /// [AcpHandoffConfig] in its wire form.
   Future<void> configureHandoff(AcpJsonMap config) =>
@@ -181,38 +206,85 @@ final class AcpClient {
   );
 
   /// The params of the `initialize` request [initialize] sends.
+  ///
+  /// When [dualStack] is true or [protocolVersion] >= 2, emits a hybrid
+  /// payload carrying both v2 (`info`, `capabilities`) and v1 (`clientInfo`,
+  /// `clientCapabilities`) fields.
   static AcpJsonMap initializeParams({
     int protocolVersion = 1,
+    bool dualStack = false,
     AcpClientCapabilities capabilities = defaultCapabilities,
     AcpImplementation clientInfo = defaultClientInfo,
     AcpJsonMap meta = const <String, Object?>{},
-  }) => <String, Object?>{
-    'protocolVersion': protocolVersion,
-    'clientCapabilities': capabilities.toJson(),
-    'clientInfo': clientInfo.toJson(),
-    if (meta.isNotEmpty) '_meta': meta,
-  };
+  }) {
+    final includeV2 = dualStack || protocolVersion >= 2;
+    return <String, Object?>{
+      'protocolVersion': protocolVersion,
+      if (includeV2) 'info': clientInfo.toJson(),
+      if (includeV2) 'capabilities': capabilities.toV2Json(),
+      'clientCapabilities': capabilities.toJson(),
+      'clientInfo': clientInfo.toJson(),
+      if (meta.isNotEmpty) '_meta': meta,
+    };
+  }
 
-  /// Initializes the ACP connection.
+  /// Initializes the ACP connection with dual-stack v2/v1 negotiation.
+  ///
+  /// By default sends a hybrid `initialize` request with
+  /// [preferredProtocolVersion] (`2`) and both v2 (`info`/`capabilities`) and
+  /// v1 (`clientInfo`/`clientCapabilities`) fields. If a strict v1-only agent
+  /// rejects with `-32022` (unsupported protocol version), automatically
+  /// retries once with `protocolVersion: 1`. Pass [protocolVersion]: `1` (or
+  /// [dualStack]: `false`) to force pure v1 initialization.
   Future<AcpInitializeResult> initialize({
-    int protocolVersion = 1,
+    int? protocolVersion,
+    int preferredProtocolVersion = 2,
+    bool dualStack = true,
     AcpClientCapabilities capabilities = defaultCapabilities,
     AcpImplementation clientInfo = defaultClientInfo,
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
   }) async {
-    final result = await connection.request(
-      'initialize',
-      params: initializeParams(
-        protocolVersion: protocolVersion,
-        capabilities: capabilities,
-        clientInfo: clientInfo,
-        meta: meta,
-      ),
-      timeout: timeout,
-    );
+    var requestedVersion =
+        protocolVersion ?? (dualStack ? preferredProtocolVersion : 1);
+    final useDualStack = dualStack && requestedVersion >= 2;
+    Object? result;
+    try {
+      result = await connection.request(
+        'initialize',
+        params: initializeParams(
+          protocolVersion: requestedVersion,
+          dualStack: useDualStack,
+          capabilities: capabilities,
+          clientInfo: clientInfo,
+          meta: meta,
+        ),
+        timeout: timeout,
+      );
+    } on AcpRemoteException catch (error) {
+      if (error.code == acpUnsupportedProtocolVersionErrorCode &&
+          useDualStack &&
+          requestedVersion > 1) {
+        requestedVersion = 1;
+        result = await connection.request(
+          'initialize',
+          params: initializeParams(
+            capabilities: capabilities,
+            clientInfo: clientInfo,
+            meta: meta,
+          ),
+          timeout: timeout,
+        );
+      } else {
+        rethrow;
+      }
+    }
     final parsed = AcpInitializeResult.fromJson(_requireObject(result));
-    if (parsed.protocolVersion != protocolVersion) {
+    final versionValid = requestedVersion >= 2
+        ? parsed.protocolVersion >= 1 &&
+              parsed.protocolVersion <= requestedVersion
+        : parsed.protocolVersion == requestedVersion;
+    if (!versionValid) {
       throw AcpProtocolException(
         'Unsupported ACP protocol version ${parsed.protocolVersion}',
       );
@@ -231,7 +303,8 @@ final class AcpClient {
     _initialization ??= result;
   }
 
-  /// Authenticates using an advertised method.
+  /// Authenticates using an advertised method (`auth/login` in v2,
+  /// `authenticate` in v1).
   ///
   /// [cancellation] abandons the request and sends `$/cancel_request`, so an
   /// agent-run login flow the user gave up on can stop.
@@ -242,7 +315,7 @@ final class AcpClient {
     AcpRequestCancellation? cancellation,
   }) async {
     await connection.request(
-      'authenticate',
+      isV2 ? 'auth/login' : 'authenticate',
       params: <String, Object?>{
         'methodId': methodId,
         if (meta.isNotEmpty) '_meta': meta,
@@ -252,14 +325,15 @@ final class AcpClient {
     );
   }
 
-  /// Ends the agent's authenticated state when `auth.logout` is advertised.
+  /// Ends the agent's authenticated state (`auth/logout` in v2, `logout` in v1)
+  /// when supported.
   Future<void> logout({Duration? timeout}) async {
     _requireCapability(
       'logout',
       _initialization?.agentCapabilities.auth.logout ?? false,
     );
     await connection.request(
-      'logout',
+      isV2 ? 'auth/logout' : 'logout',
       params: const <String, Object?>{},
       timeout: timeout,
     );
@@ -341,14 +415,24 @@ final class AcpClient {
     );
   }
 
-  AcpJsonMap? _appendInstructions(String? instructions) {
+  AcpJsonMap? _encodeSystemPrompt(
+    String? instructions, {
+    AcpSystemPromptMode mode = AcpSystemPromptMode.append,
+  }) {
     if (instructions == null || instructions.trim().isEmpty) return null;
     _requireCapability(
       'systemPrompt',
       _initialization?.agentCapabilities.session.systemPrompt ?? true,
     );
+    if (mode == AcpSystemPromptMode.override) {
+      _requireCapability(
+        'systemPrompt.mode.override',
+        _initialization?.agentCapabilities.session.systemPromptOverride ??
+            false,
+      );
+    }
     return {
-      'mode': 'append',
+      'mode': mode.wireValue,
       'content': [
         {'type': 'text', 'text': instructions},
       ],
@@ -366,35 +450,81 @@ final class AcpClient {
         if (value is String || value is bool)
           {
             'configId': key,
-            if (value is bool) 'type': 'boolean',
+            if (value is bool) 'type': 'boolean' else if (isV2) 'type': 'id',
             'value': value,
           },
     ];
   }
 
+  List<AcpJsonMap> _encodeMcpServers(List<AcpJsonMap> mcpServers) {
+    if (!isV2) return mcpServers;
+    final encoded = <AcpJsonMap>[];
+    for (final entry in mcpServers) {
+      final type = AcpJson.string(entry, 'type');
+      if (type == 'sse') continue;
+      if (type == null) {
+        encoded.add(<String, Object?>{'type': 'stdio', ...entry});
+      } else {
+        encoded.add(entry);
+      }
+    }
+    return encoded;
+  }
+
+  static AcpJsonMap _mergeMeta(AcpJsonMap base, AcpJsonMap extra) {
+    if (extra.isEmpty) return base;
+    if (base.isEmpty) return extra;
+    final merged = <String, Object?>{...base};
+    for (final MapEntry(:key, :value) in extra.entries) {
+      final existing = merged[key];
+      if (existing is Map && value is Map) {
+        merged[key] = _mergeMeta(
+          AcpJson.object(existing) ?? const <String, Object?>{},
+          AcpJson.object(value) ?? const <String, Object?>{},
+        );
+      } else {
+        merged[key] = value;
+      }
+    }
+    return merged;
+  }
+
   /// Creates a new ACP session.
+  ///
+  /// [extraMeta] is merged into `_meta` alongside [meta] (for example
+  /// Antigravity `_meta.antigravity.systemPrompt.append`).
   Future<AcpSessionSetupResult> newSession({
     required String cwd,
     String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
+    AcpJsonMap extraMeta = const <String, Object?>{},
     Duration? timeout,
-  }) => _sessionSetupRequest('session/new', <String, Object?>{
-    'cwd': cwd,
-    'mcpServers': mcpServers,
-    'systemPrompt': ?_appendInstructions(instructions),
-    'configOptions': ?_initialConfigOptions(initialConfigOptions),
-    if (additionalDirectories.isNotEmpty)
-      'additionalDirectories': additionalDirectories,
-    if (meta.isNotEmpty) '_meta': meta,
-  }, timeout);
+  }) {
+    final encodedServers = _encodeMcpServers(mcpServers);
+    final mergedMeta = _mergeMeta(meta, extraMeta);
+    return _sessionSetupRequest('session/new', <String, Object?>{
+      'cwd': cwd,
+      if (!isV2 || encodedServers.isNotEmpty) 'mcpServers': encodedServers,
+      'systemPrompt': ?_encodeSystemPrompt(
+        instructions,
+        mode: systemPromptMode,
+      ),
+      'configOptions': ?_initialConfigOptions(initialConfigOptions),
+      if (additionalDirectories.isNotEmpty)
+        'additionalDirectories': additionalDirectories,
+      if (mergedMeta.isNotEmpty) '_meta': mergedMeta,
+    }, timeout);
+  }
 
   /// Lists one page of known sessions.
   Future<AcpSessionListResult> listSessions({
     String? cwd,
     String? cursor,
+    AcpSessionArchiveFilter? archived,
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
   }) async {
@@ -402,11 +532,18 @@ final class AcpClient {
       'session/list',
       _initialization?.agentCapabilities.session.list ?? true,
     );
+    if (archived != null) {
+      _requireCapability(
+        'session/archive',
+        _initialization?.agentCapabilities.session.archive ?? false,
+      );
+    }
     final result = await connection.request(
       'session/list',
       params: <String, Object?>{
         'cwd': ?cwd,
         'cursor': ?cursor,
+        if (archived != null) 'archived': archived.wireValue,
         if (meta.isNotEmpty) '_meta': meta,
       },
       timeout: timeout,
@@ -415,10 +552,14 @@ final class AcpClient {
   }
 
   /// Loads a stored ACP session and requests history replay.
+  ///
+  /// In ACP v2, calls `session/resume` with `replayFrom: {'type': 'start'}`;
+  /// in ACP v1, calls `session/load`.
   Future<AcpSessionSetupResult> loadSession({
     required String sessionId,
     required String cwd,
     String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
@@ -429,13 +570,18 @@ final class AcpClient {
       'session/load',
       _initialization?.agentCapabilities.loadSession ?? true,
     );
+    final encodedServers = _encodeMcpServers(mcpServers);
     return _sessionSetupRequest(
-      'session/load',
+      isV2 ? 'session/resume' : 'session/load',
       <String, Object?>{
         'sessionId': sessionId,
         'cwd': cwd,
-        'mcpServers': mcpServers,
-        'systemPrompt': ?_appendInstructions(instructions),
+        if (!isV2 || encodedServers.isNotEmpty) 'mcpServers': encodedServers,
+        if (isV2) 'replayFrom': const <String, Object?>{'type': 'start'},
+        'systemPrompt': ?_encodeSystemPrompt(
+          instructions,
+          mode: systemPromptMode,
+        ),
         'configOptions': ?_initialConfigOptions(initialConfigOptions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
@@ -446,11 +592,14 @@ final class AcpClient {
     );
   }
 
-  /// Resumes a stored ACP session without requiring history replay.
+  /// Resumes a stored ACP session without requiring history replay (unless
+  /// [replayFrom] is supplied in ACP v2).
   Future<AcpSessionSetupResult> resumeSession({
     required String sessionId,
     required String cwd,
+    AcpJsonMap? replayFrom,
     String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
@@ -461,13 +610,18 @@ final class AcpClient {
       'session/resume',
       _initialization?.agentCapabilities.session.resume ?? true,
     );
+    final encodedServers = _encodeMcpServers(mcpServers);
     return _sessionSetupRequest(
       'session/resume',
       <String, Object?>{
         'sessionId': sessionId,
         'cwd': cwd,
-        'mcpServers': mcpServers,
-        'systemPrompt': ?_appendInstructions(instructions),
+        if (!isV2 || encodedServers.isNotEmpty) 'mcpServers': encodedServers,
+        'replayFrom': ?replayFrom,
+        'systemPrompt': ?_encodeSystemPrompt(
+          instructions,
+          mode: systemPromptMode,
+        ),
         'configOptions': ?_initialConfigOptions(initialConfigOptions),
         if (additionalDirectories.isNotEmpty)
           'additionalDirectories': additionalDirectories,
@@ -478,7 +632,7 @@ final class AcpClient {
     );
   }
 
-  /// Forks a session using the unstable ACP v1 extension.
+  /// Forks a session using the unstable ACP v1/v2 extension.
   ///
   /// [cursorId] forks at an agent-reported cursor instead of the end of the
   /// session; send only one whose latest `cursor_update` granted `fork`.
@@ -486,6 +640,8 @@ final class AcpClient {
     required String sessionId,
     required String cwd,
     String? cursorId,
+    String? instructions,
+    AcpSystemPromptMode systemPromptMode = AcpSystemPromptMode.append,
     Map<String, Object> initialConfigOptions = const <String, Object>{},
     List<String> additionalDirectories = const <String>[],
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
@@ -496,12 +652,17 @@ final class AcpClient {
       'session/fork',
       _initialization?.agentCapabilities.session.fork ?? true,
     );
+    final encodedServers = _encodeMcpServers(mcpServers);
     return _sessionSetupRequest('session/fork', <String, Object?>{
       'sessionId': sessionId,
       'cwd': cwd,
       'cursorId': ?cursorId,
+      'systemPrompt': ?_encodeSystemPrompt(
+        instructions,
+        mode: systemPromptMode,
+      ),
       'configOptions': ?_initialConfigOptions(initialConfigOptions),
-      if (mcpServers.isNotEmpty) 'mcpServers': mcpServers,
+      if (encodedServers.isNotEmpty) 'mcpServers': encodedServers,
       if (additionalDirectories.isNotEmpty)
         'additionalDirectories': additionalDirectories,
       if (meta.isNotEmpty) '_meta': meta,
@@ -530,6 +691,51 @@ final class AcpClient {
     await connection.request(
       'session/delete',
       params: <String, Object?>{'sessionId': sessionId},
+      timeout: timeout,
+    );
+  }
+
+  /// Archives a stored or active session (unstable `session/archive`).
+  ///
+  /// If the session is active, the agent cancels ongoing work and frees
+  /// resources as if `session/close` were called. Unknown sessions return
+  /// JSON-RPC `-32002`.
+  Future<void> archiveSession(
+    String sessionId, {
+    AcpJsonMap meta = const <String, Object?>{},
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'session/archive',
+      _initialization?.agentCapabilities.session.archive ?? false,
+    );
+    await connection.request(
+      'session/archive',
+      params: <String, Object?>{
+        'sessionId': sessionId,
+        if (meta.isNotEmpty) '_meta': meta,
+      },
+      timeout: timeout,
+    );
+  }
+
+  /// Restores an archived session to unarchived status (unstable
+  /// `session/unarchive`). Never loads or resumes the session.
+  Future<void> unarchiveSession(
+    String sessionId, {
+    AcpJsonMap meta = const <String, Object?>{},
+    Duration? timeout,
+  }) async {
+    _requireCapability(
+      'session/unarchive',
+      _initialization?.agentCapabilities.session.archive ?? false,
+    );
+    await connection.request(
+      'session/unarchive',
+      params: <String, Object?>{
+        'sessionId': sessionId,
+        if (meta.isNotEmpty) '_meta': meta,
+      },
       timeout: timeout,
     );
   }
@@ -608,32 +814,63 @@ final class AcpClient {
   /// Sends a prompt turn. [onSent] runs once the transport has taken the
   /// request, or failed partway through writing it; a failure before it
   /// means the agent never saw the prompt.
+  ///
+  /// [onResponseReceived] and [onErrorReceived], when provided, run
+  /// synchronously when the JSON-RPC response frame is decoded, in wire order
+  /// relative to subsequent `session/update` notifications and responses in the
+  /// same transport read.
+  ///
+  /// In ACP v2, returns an immediate asynchronous insertion acknowledgement
+  /// (`isAsyncAck == true`, optional `messageId`), while turn completion
+  /// arrives on `session/update` (`state_update` with `state: "idle"`).
   Future<AcpPromptResult> prompt({
     required String sessionId,
     required List<AcpContentBlock> content,
+    String? idempotencyKey,
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
     void Function()? onSent,
+    void Function(AcpPromptResult result)? onResponseReceived,
+    void Function(Object error)? onErrorReceived,
   }) async {
     final result = await connection.request(
       'session/prompt',
       params: <String, Object?>{
         'sessionId': sessionId,
         'prompt': content.map((block) => block.toJson()).toList(),
+        if (isV2 && idempotencyKey != null && idempotencyKey.isNotEmpty)
+          'idempotencyKey': idempotencyKey,
         if (meta.isNotEmpty) '_meta': meta,
       },
       timeout: timeout,
-      // A prompt response completes only after the streamed turn settles.
+      // A prompt response completes only after the streamed turn settles in v1.
       // Provider/transport shutdown and explicit cancel already terminate it,
       // so the generic short control-request deadline is a false timeout here.
       noTimeout: timeout == null,
       onWriteStarted: onSent,
+      onResult: onResponseReceived == null && onErrorReceived == null
+          ? null
+          : (rawResult) {
+              final object = AcpJson.object(rawResult);
+              if (object != null) {
+                onResponseReceived?.call(
+                  AcpPromptResult.fromJson(object, isV2: isV2),
+                );
+              } else {
+                onErrorReceived?.call(
+                  const AcpProtocolException(
+                    'ACP response result must be an object',
+                  ),
+                );
+              }
+            },
+      onError: onErrorReceived,
     );
-    return AcpPromptResult.fromJson(_requireObject(result));
+    return AcpPromptResult.fromJson(_requireObject(result), isV2: isV2);
   }
 
   /// Offers input to the running turn, leaving idle fallback to the local queue.
-  Future<AcpSteeringOutcome> steer({
+  Future<AcpSteeringResult> steer({
     required String sessionId,
     required List<AcpContentBlock> content,
     required void Function() onSent,
@@ -653,9 +890,14 @@ final class AcpClient {
       },
       onWriteStarted: onSent,
     );
-    return switch (_requireObject(result)['outcome']) {
-      'injected' => AcpSteeringOutcome.injected,
-      'promptRequired' || 'failed' => AcpSteeringOutcome.declined,
+    final object = _requireObject(result);
+    final reason = AcpJson.string(object, 'reason');
+    return switch (object['outcome']) {
+      'injected' => const AcpSteeringResult(AcpSteeringOutcome.injected),
+      'promptRequired' || 'failed' => AcpSteeringResult(
+        AcpSteeringOutcome.declined,
+        unsupported: reason == 'unsupported',
+      ),
       _ => throw const AcpProtocolException('Unknown steering outcome.'),
     };
   }
@@ -666,7 +908,48 @@ final class AcpClient {
     params: <String, Object?>{'sessionId': sessionId},
   );
 
+  /// Cancels one running tool call that advertised `capabilities.cancel`
+  /// (ACP v2 `tool_call/cancel`).
+  Future<void> cancelToolCall({
+    required String sessionId,
+    required String toolCallId,
+    AcpJsonMap meta = const <String, Object?>{},
+    Duration? timeout,
+  }) async {
+    await connection.request(
+      'tool_call/cancel',
+      params: <String, Object?>{
+        'sessionId': sessionId,
+        'toolCallId': toolCallId,
+        if (meta.isNotEmpty) '_meta': meta,
+      },
+      timeout: timeout,
+    );
+  }
+
+  /// Cancels one running display terminal that advertised `capabilities.cancel`
+  /// (ACP v2 `terminal/cancel`).
+  Future<void> cancelTerminal({
+    required String sessionId,
+    required String terminalId,
+    AcpJsonMap meta = const <String, Object?>{},
+    Duration? timeout,
+  }) async {
+    await connection.request(
+      'terminal/cancel',
+      params: <String, Object?>{
+        'sessionId': sessionId,
+        'terminalId': terminalId,
+        if (meta.isNotEmpty) '_meta': meta,
+      },
+      timeout: timeout,
+    );
+  }
+
   /// Sets a generic session configuration option.
+  ///
+  /// In ACP v2, sends `type: "id"` for select values and `type: "boolean"` for
+  /// booleans; in ACP v1, omits `type` for select values.
   Future<List<AcpSessionConfigOption>> setConfigOption({
     required String sessionId,
     required String configId,
@@ -681,7 +964,7 @@ final class AcpClient {
       params: <String, Object?>{
         'sessionId': sessionId,
         'configId': configId,
-        if (value is bool) 'type': 'boolean',
+        if (value is bool) 'type': 'boolean' else if (isV2) 'type': 'id',
         'value': value,
       },
       timeout: timeout,
@@ -804,6 +1087,7 @@ final class AcpClient {
     await _hostPrompts.close();
     await _backgroundWorkSnapshots.close();
     await _authStatusUpdates.close();
+    await _extensionNotifications.close();
   }
 
   Future<AcpSessionSetupResult> _sessionSetupRequest(
@@ -876,6 +1160,14 @@ final class AcpClient {
       case 'session/update':
         break;
       default:
+        _extensionNotifications.add(
+          AcpExtensionNotification(
+            method: notification.method,
+            params: notification.params,
+            raw: notification.raw,
+            isReplay: notification.isReplay,
+          ),
+        );
         return;
     }
     final params = AcpJson.object(notification.params);

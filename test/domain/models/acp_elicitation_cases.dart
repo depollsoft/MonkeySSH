@@ -169,6 +169,23 @@ void registerDomainModelsAcpElicitationTests() {
                 },
                 // Help too long to show is dropped, not refused.
                 {'const': 'pg', 'description': 'x' * 1001},
+                {
+                  'const': 'sqlite',
+                  'title': 'SQLite',
+                  'preview': 'SESSION_STORE=sqlite',
+                },
+                {
+                  'const': 'mem',
+                  'title': 'Memory',
+                  '_meta': {'preview': 'SESSION_STORE=memory'},
+                },
+                {
+                  'const': 'custom',
+                  'title': 'Custom',
+                  '_meta': {
+                    'customAgent': {'preview': 'SESSION_STORE=custom'},
+                  },
+                },
               ],
             },
             'store_note': {
@@ -180,10 +197,14 @@ void registerDomainModelsAcpElicitationTests() {
           }),
         ) as AcpFormElicitation;
         final [store, note] = request.schema.fields;
-        final [redis, pg] = (store as AcpStringElicitationField).options!;
+        final [redis, pg, sqlite, mem, custom] =
+            (store as AcpStringElicitationField).options!;
         expect(redis.description, 'Already deployed.');
         expect(redis.preview, 'SESSION_STORE=redis');
         expect((pg.title, pg.description, pg.preview), ('pg', null, null));
+        expect(sqlite.preview, 'SESSION_STORE=sqlite');
+        expect(mem.preview, 'SESSION_STORE=memory');
+        expect(custom.preview, 'SESSION_STORE=custom');
         expect(store.companionOf, isNull);
         expect((note as AcpStringElicitationField).companionOf, 'store');
       });

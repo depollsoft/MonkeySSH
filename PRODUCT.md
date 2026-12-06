@@ -1,8 +1,10 @@
 # Product
 
-## Register
+<!-- impeccable:product-schema 1 -->
 
-product
+## Platform
+
+adaptive
 
 ## Users
 
@@ -30,6 +32,32 @@ host-key verification, encrypted transfers, opt-in telemetry that starts off).
 One connected native chat is free; the Pro tier covers parallel chats, launch
 presets, Agent Management, and multi-device workflows.
 
+## Positioning
+
+The SSH workspace for agentic coding. Coding agents run on the user's own
+servers and open on the phone as native chat windows: MonkeySSH speaks the
+Agent Client Protocol to them over SSH through a persistent MonkeyMux bridge,
+so a conversation keeps running while the phone sleeps or the connection
+drops. The same agent is a full terminal window one tap away, and a MonkeyMux
+session can be shared with a desktop terminal. SSH, SFTP, clipboard,
+port-forwarding and agent conversation traffic goes directly between the
+device and the servers the user configures.
+
+## Operating Context
+
+- Store releases target iPhone, iPad and Android. The repository carries
+  desktop and web targets, but the release pipeline and store metadata cover
+  only the mobile apps.
+- Beyond the phone, the app supports iPhone Duo, iPad and a hardware keyboard.
+- Every session runs against a host the user reaches over SSH, usually with a
+  persistent MonkeyMux or tmux workspace on it.
+- Each supported agent (Claude Code, Copilot CLI, Codex, OpenCode,
+  Antigravity, Cursor Agent, Pi, Hermes, OpenClaw, Grok Build, Muse Code)
+  opens as a native chat or as a terminal window.
+- Work continues while the app is closed. The user comes back through a
+  notification that an agent finished a turn or needs them, or by
+  reconnecting.
+
 ## Brand Personality
 
 Precise, fast, trustworthy. Terminal-native and unmistakably a serious pro tool
@@ -55,7 +83,19 @@ reward for looking closely; it never gets in the way of the work.
 - Enterprise-corporate navy-and-gold — stiff, "B2B dashboard" formality.
 - A toy terminal — it must read as a credible, professional SSH client.
 
-## Design Principles
+## Evidence on Hand
+
+- Store listing copy, in git: `ios/fastlane/metadata-*` and
+  `android/fastlane/metadata-*`.
+- Store screenshots and demo videos, captured from the real app against a live
+  MonkeyMux workspace with real agent panes. They are published to the
+  `store-assets` GitHub Release and are not committed.
+- Feature overview in `README.md`; privacy policy in `docs/privacy-policy.md`.
+- App icon in `assets/icons/`.
+- There are no testimonials, customer names, press quotes, usage numbers or
+  benchmarks. Do not invent them.
+
+## Product Principles
 
 - **One-handed by default.** Primary actions are reachable and operable with a
   thumb on a phone in the field. Reach, target size, and bottom-anchored

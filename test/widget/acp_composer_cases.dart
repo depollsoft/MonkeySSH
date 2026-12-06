@@ -1,5 +1,10 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+import 'dart:ui' show PointerDeviceKind, SemanticsAction, Tristate;
+
+import 'package:flutter/gestures.dart'
+    show kLongPressTimeout, kSecondaryMouseButton;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -17,6 +22,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
@@ -26,6 +32,40 @@ import '../support/fake_acp_session_manager.dart';
 class _FakeConnector extends Fake implements AcpBridgeConnector {}
 
 class _FakeRecent extends Fake implements AcpRecentSessionsService {}
+
+class _UploadStub implements AcpAttachmentUploader {
+  _UploadStub({this.gate, this.started});
+
+  final Completer<void>? gate;
+  final Completer<void>? started;
+
+  @override
+  Future<AcpUploadedAttachment> upload({
+    required String originalName,
+    required String mimeType,
+    required Stream<List<int>> stream,
+    required int? totalBytes,
+    required int maxBytes,
+    required int attachmentIndex,
+    required int attachmentCount,
+    required AcpAttachmentCancellationToken cancellationToken,
+    void Function(AcpAttachmentUploadProgress progress)? onProgress,
+  }) async {
+    await stream.drain<void>();
+    if (started case final completer? when !completer.isCompleted) {
+      completer.complete();
+    }
+    if (gate case final blocker?) {
+      await blocker.future;
+    }
+    return AcpUploadedAttachment(
+      remotePath: '/uploads/$originalName',
+      displayName: originalName,
+      sizeBytes: totalBytes ?? 0,
+      mimeType: mimeType,
+    );
+  }
+}
 
 class _RecordingManager extends AcpSessionManager {
   _RecordingManager()
@@ -64,23 +104,28 @@ AcpSessionKey _key() => AcpSessionKey.of(
 );
 
 AcpSessionState _session({
+  AcpSessionKey? key,
   AcpPromptStatus promptStatus = AcpPromptStatus.idle,
+  int activeTurnToken = 0,
   List<AcpAvailableCommand> commands = const <AcpAvailableCommand>[],
   AcpPromptCapabilities promptCapabilities = const AcpPromptCapabilities(),
+  bool supportsSteering = false,
 }) {
   final now = DateTime(2026);
   return AcpSessionState(
-    key: _key(),
+    key: key ?? _key(),
     providerLabel: 'Copilot',
     cwd: '/home',
     status: AcpConnectionStatus.ready,
     createdAt: now,
     lastActivityAt: now,
     promptStatus: promptStatus,
+    activeTurnToken: activeTurnToken,
     availableCommands: commands,
     initialization: AcpInitializeResult(
       protocolVersion: 1,
       agentCapabilities: AcpAgentCapabilities(prompt: promptCapabilities),
+      meta: supportsSteering ? const {'steering': true} : const {},
     ),
   );
 }
@@ -93,6 +138,14 @@ Future<void> _pump(
   Size size = const Size(400, 800),
   Widget? controls,
   AcpComposerFocusController? focusController,
+  void Function(
+    AcpSessionKey key,
+    String localMessageId, {
+    int? expectedTurnToken,
+  })?
+  onSteerQueuedPrompt,
+  void Function(AcpSessionKey key, String localMessageId)?
+  onSteerFallbackToQueue,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
@@ -110,6 +163,8 @@ Future<void> _pump(
               attachmentActions: actions,
               focusController: focusController,
               controls: controls,
+              onSteerQueuedPrompt: onSteerQueuedPrompt,
+              onSteerFallbackToQueue: onSteerFallbackToQueue,
             ),
           ],
         ),
@@ -542,6 +597,149 @@ void registerWidgetAcpComposerTests() {
       expect(controller.text, '/debug \t');
     });
 
+    testWidgets(
+      'mid-prompt slash picker completes at the caret without clobbering text',
+      (tester) async {
+        final controller = _makeController(
+          _RecordingManager(),
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(
+                name: 'deploy',
+                description: 'Deploy the build',
+              ),
+              AcpAvailableCommand(
+                name: 'review',
+                description: 'Review changes',
+              ),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        await _pump(tester, controller);
+
+        final fieldFinder = find.byType(TextField);
+        await tester.tap(fieldFinder);
+        await tester.enterText(fieldFinder, 'Please /dep');
+        await tester.pump();
+        expect(find.text('/deploy'), findsOneWidget);
+
+        await tester.tap(find.text('/deploy'));
+        await tester.pump();
+        expect(controller.text, 'Please /deploy ');
+        expect(controller.caret, 'Please /deploy '.length);
+        expect(find.text('Deploy the build'), findsNothing);
+
+        // Moving the caret back onto an earlier slash token reopens the picker
+        // and replaces only that token.
+        tester
+            .widget<TextField>(fieldFinder)
+            .controller!
+            .value = const TextEditingValue(
+          text: 'Use /rev then /deploy',
+          selection: TextSelection.collapsed(offset: 8),
+        );
+        await tester.pump();
+        expect(find.text('/review'), findsOneWidget);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        expect(controller.text, 'Use /review then /deploy');
+        expect(controller.caret, 'Use /review '.length);
+      },
+    );
+
+    testWidgets(
+      'hardware enter yields to active IME composition before accepting slash '
+      'autocomplete',
+      (tester) async {
+        final controller = _makeController(
+          _RecordingManager(),
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(
+                name: 'deploy',
+                description: 'Deploy the build',
+              ),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        await _pump(tester, controller);
+
+        final fieldFinder = find.byType(TextField);
+        await tester.tap(fieldFinder);
+        await tester.pump();
+
+        final textController = tester.widget<TextField>(fieldFinder).controller!
+          ..value = const TextEditingValue(
+            text: 'Use /de',
+            selection: TextSelection.collapsed(offset: 7),
+            composing: TextRange(start: 4, end: 7),
+          );
+        await tester.pump();
+        expect(controller.isSlashActive, isTrue);
+
+        // Enter while composing must not swallow the key to accept `/deploy`.
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(controller.text, 'Use /de');
+
+        // Once composition commits, hardware Enter accepts the command.
+        textController.value = const TextEditingValue(
+          text: 'Use /de',
+          selection: TextSelection.collapsed(offset: 7),
+        );
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(controller.text, 'Use /deploy ');
+      },
+    );
+
+    testWidgets(
+      'toolbar end collapses a backward selection when reopening the slash '
+      'picker',
+      (tester) async {
+        final controller = _makeController(
+          _RecordingManager(),
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(
+                name: 'deploy',
+                description: 'Deploy the build',
+              ),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        final focus = AcpComposerFocusController();
+        await _pump(tester, controller, focusController: focus);
+
+        final fieldFinder = find.byType(TextField);
+        await tester.tap(fieldFinder);
+        await tester.pump();
+
+        final textController = tester.widget<TextField>(fieldFinder).controller!
+          ..value = const TextEditingValue(
+            text: 'Use /dep',
+            selection: TextSelection(baseOffset: 8, extentOffset: 5),
+          );
+        await tester.pump();
+        expect(controller.isSlashActive, isFalse);
+        expect(textController.selection.isCollapsed, isFalse);
+
+        focus.sendSpecialKey(TerminalKey.end);
+        await tester.pump();
+        expect(
+          textController.selection,
+          const TextSelection.collapsed(offset: 8),
+        );
+        expect(controller.isSlashActive, isTrue);
+        expect(find.text('/deploy'), findsOneWidget);
+      },
+    );
+
     testWidgets('large system paste becomes a removable text chip', (
       tester,
     ) async {
@@ -888,6 +1086,755 @@ void registerWidgetAcpComposerTests() {
       expect(findTooltip('Stop active turn'), findsOneWidget);
     });
 
+    testWidgets('long press offers steering without sending until selected', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      final manager = QueuedAcpSessionManager();
+      final controller =
+          AcpComposerController(
+              manager: manager,
+              sessionKey: _key(),
+              initialSession: _session(
+                promptStatus: AcpPromptStatus.streaming,
+                supportsSteering: true,
+              ),
+            )
+            ..setText('change direction')
+            ..addPastedText('attached context');
+      addTearDown(controller.dispose);
+      final focus = AcpComposerFocusController();
+      final steered = <(AcpSessionKey, String, int?)>[];
+      await _pump(
+        tester,
+        controller,
+        focusController: focus,
+        onSteerQueuedPrompt: (key, id, {expectedTurnToken}) =>
+            steered.add((key, id, expectedTurnToken)),
+      );
+
+      await tester.tap(find.byType(TextField));
+      await tester.pumpAndSettle();
+      expect(focus.hasFocus, isTrue);
+      final queue = findTooltip('Queue message');
+      final node = tester.getSemantics(find.bySemanticsLabel('Queue message'));
+      expect(
+        node.getSemanticsData().hasAction(SemanticsAction.longPress),
+        isTrue,
+      );
+
+      node.owner!.performAction(node.id, SemanticsAction.longPress);
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(MenuItemButton, 'Steer now'), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      expect(manager.promptCount, 0);
+      expect(controller.text, 'change direction');
+
+      await tester.tap(
+        queue,
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(MenuItemButton, 'Steer now'), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      await tester.longPress(queue);
+      await tester.pumpAndSettle();
+      final steer = find.widgetWithText(MenuItemButton, 'Steer now');
+      expect(steer, findsOneWidget);
+      expect(
+        tester.getBottomLeft(steer).dy,
+        lessThan(tester.getTopLeft(queue).dy),
+      );
+      expect(manager.promptCount, 0);
+      expect(controller.text, 'change direction');
+      expect(focus.hasFocus, isTrue);
+
+      await tester.tap(steer);
+      await tester.pumpAndSettle();
+      expect(manager.promptCount, 1);
+      expect(steered, [(_key(), manager.queued.keys.single, 0)]);
+      expect(
+        manager.lastPrompt!.whereType<AcpTextContent>().map(
+          (block) => block.text,
+        ),
+        ['change direction', 'attached context'],
+      );
+      expect(controller.text, isEmpty);
+      expect(focus.hasFocus, isTrue);
+      semantics.dispose();
+    });
+
+    testWidgets('tapping queue still queues without steering', (tester) async {
+      final manager = QueuedAcpSessionManager();
+      final controller = AcpComposerController(
+        manager: manager,
+        sessionKey: _key(),
+        initialSession: _session(
+          promptStatus: AcpPromptStatus.streaming,
+          supportsSteering: true,
+        ),
+      )..setText('follow up');
+      addTearDown(controller.dispose);
+      final steered = <String>[];
+      await _pump(
+        tester,
+        controller,
+        onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+      );
+
+      await tester.tap(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      expect(manager.promptCount, 1);
+      expect(manager.queued, hasLength(1));
+      expect(steered, isEmpty);
+    });
+
+    testWidgets('confirmed attachment upload keeps the steering choice', (
+      tester,
+    ) async {
+      final manager = QueuedAcpSessionManager();
+      final controller =
+          AcpComposerController(
+            manager: manager,
+            sessionKey: _key(),
+            initialSession: _session(
+              promptStatus: AcpPromptStatus.streaming,
+              activeTurnToken: 3,
+              promptCapabilities: const AcpPromptCapabilities(image: true),
+              supportsSteering: true,
+            ),
+            preparationService: const AcpAttachmentPreparationService(
+              limits: AcpAttachmentLimits(maxImageBytes: 2),
+            ),
+            uploaderBuilder: _UploadStub.new,
+          )..addAttachment(
+            AcpAttachmentCandidate.memory(
+              name: 'large.png',
+              bytes: Uint8List.fromList(const [1, 2, 3]),
+              mimeType: 'image/png',
+            ),
+          );
+      addTearDown(controller.dispose);
+      final steered = <(String, int?)>[];
+      await _pump(
+        tester,
+        controller,
+        onSteerQueuedPrompt: (_, id, {expectedTurnToken}) =>
+            steered.add((id, expectedTurnToken)),
+      );
+
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pumpAndSettle();
+      expect(find.text('Upload to the server?'), findsOneWidget);
+      expect(manager.promptCount, 0);
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+      await tester.pumpAndSettle();
+      expect(manager.promptCount, 1);
+      expect(manager.lastPrompt!.single, isA<AcpResourceLinkContent>());
+      expect(steered, [(manager.queued.keys.single, 3)]);
+    });
+
+    testWidgets('steering availability follows the session and draft', (
+      tester,
+    ) async {
+      final session = _session(
+        promptStatus: AcpPromptStatus.streaming,
+        supportsSteering: true,
+      );
+      final controller = AcpComposerController(
+        manager: QueuedAcpSessionManager(),
+        sessionKey: _key(),
+        initialSession: session,
+      )..setText('follow up');
+      addTearDown(controller.dispose);
+      final semantics = tester.ensureSemantics();
+      await _pump(
+        tester,
+        controller,
+        onSteerQueuedPrompt: (_, _, {expectedTurnToken}) {},
+      );
+
+      bool canOpenOptions() => tester
+          .getSemantics(find.bySemanticsLabel('Queue message'))
+          .getSemanticsData()
+          .hasAction(SemanticsAction.longPress);
+      expect(canOpenOptions(), isTrue);
+      controller.updateSession(session.copyWith(steeringMessageId: 'other'));
+      await tester.pump();
+      expect(canOpenOptions(), isFalse);
+      controller.updateSession(session.copyWith(attached: false));
+      await tester.pump();
+      expect(canOpenOptions(), isFalse);
+      controller.updateSession(
+        session.copyWith(
+          initialization: const AcpInitializeResult(protocolVersion: 1),
+        ),
+      );
+      await tester.pump();
+      expect(canOpenOptions(), isTrue);
+      controller.updateSession(
+        session.copyWith(
+          initialization: const AcpInitializeResult(
+            protocolVersion: 2,
+            isV2: true,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(canOpenOptions(), isTrue);
+      controller.updateSession(
+        session.copyWith(promptStatus: AcpPromptStatus.cancelling),
+      );
+      await tester.pump();
+      expect(canOpenOptions(), isFalse);
+      final now = DateTime(2026);
+      controller.updateSession(
+        AcpSessionState(
+          key: _key(),
+          providerLabel: 'Copilot',
+          cwd: '/home',
+          status: AcpConnectionStatus.ready,
+          createdAt: now,
+          lastActivityAt: now,
+          promptStatus: AcpPromptStatus.streaming,
+        ),
+      );
+      await tester.pump();
+      expect(canOpenOptions(), isFalse);
+      controller.updateSession(session);
+      await tester.pump();
+      expect(canOpenOptions(), isTrue);
+
+      controller
+        ..setClientCommands(const [
+          AcpAvailableCommand(name: 'resume', description: 'Resume'),
+        ], (_) {})
+        ..setText('/resume');
+      await tester.pump();
+      expect(canOpenOptions(), isFalse);
+      controller.setText('/agent-command');
+      await tester.pump();
+      expect(canOpenOptions(), isTrue);
+
+      controller
+        ..setShellCommandHandler((_) => true)
+        ..setText('!pwd');
+      await tester.pump();
+      final shell = tester.getSemantics(find.bySemanticsLabel('Run command'));
+      expect(
+        shell.getSemanticsData().hasAction(SemanticsAction.longPress),
+        isFalse,
+      );
+      semantics.dispose();
+    });
+
+    testWidgets('an open steer menu disables its action when the turn ends', (
+      tester,
+    ) async {
+      final session = _session(
+        promptStatus: AcpPromptStatus.streaming,
+        supportsSteering: true,
+      );
+      final manager = QueuedAcpSessionManager();
+      final controller = AcpComposerController(
+        manager: manager,
+        sessionKey: _key(),
+        initialSession: session,
+      )..setText('follow up');
+      addTearDown(controller.dispose);
+      await _pump(
+        tester,
+        controller,
+        onSteerQueuedPrompt: (_, _, {expectedTurnToken}) {},
+      );
+
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      final option = find.widgetWithText(MenuItemButton, 'Steer now');
+      expect(option, findsOneWidget);
+
+      controller.updateSession(
+        session.copyWith(promptStatus: AcpPromptStatus.idle),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<MenuItemButton>(option).onPressed, isNull);
+      expect(manager.promptCount, 0);
+      expect(controller.text, 'follow up');
+    });
+
+    testWidgets(
+      'holding queue when the turn ends before timeout does not send',
+      (tester) async {
+        final session = _session(
+          promptStatus: AcpPromptStatus.streaming,
+          supportsSteering: true,
+        );
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: session,
+        )..setText('hold without sending');
+        addTearDown(controller.dispose);
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (_, _, {expectedTurnToken}) {},
+        );
+
+        final queue = findTooltip('Queue message');
+        final holdPastTimeout = await tester.startGesture(
+          tester.getCenter(queue),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        controller.updateSession(
+          session.copyWith(promptStatus: AcpPromptStatus.idle),
+        );
+        await tester.pump();
+        await tester.pump(kLongPressTimeout);
+        await holdPastTimeout.up();
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 0);
+        expect(controller.text, 'hold without sending');
+        expect(find.widgetWithText(MenuItemButton, 'Steer now'), findsNothing);
+
+        // Releasing before the long-press timeout after eligibility drops
+        // mid-hold must also keep the draft unsent.
+        controller.updateSession(session);
+        await tester.pump();
+        final shortHold = await tester.startGesture(tester.getCenter(queue));
+        await tester.pump(const Duration(milliseconds: 100));
+        controller.updateSession(
+          session.copyWith(promptStatus: AcpPromptStatus.idle),
+        );
+        await tester.pump();
+        await shortHold.up();
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 0);
+        expect(controller.text, 'hold without sending');
+
+        // A subsequent intentional tap on Send still submits normally.
+        await tester.tap(findTooltip('Send'));
+        await tester.pumpAndSettle();
+        expect(manager.promptCount, 1);
+      },
+    );
+
+    testWidgets(
+      'slow steer leaves the message queued when another turn starts',
+      (tester) async {
+        // Turn changes during a gated upload after confirmation.
+        final started = Completer<void>();
+        final gate = Completer<void>();
+        final sessionA = _session(
+          promptStatus: AcpPromptStatus.streaming,
+          activeTurnToken: 1,
+          promptCapabilities: const AcpPromptCapabilities(image: true),
+          supportsSteering: true,
+        );
+        final manager = QueuedAcpSessionManager();
+        final controller =
+            AcpComposerController(
+              manager: manager,
+              sessionKey: _key(),
+              initialSession: sessionA,
+              preparationService: const AcpAttachmentPreparationService(
+                limits: AcpAttachmentLimits(maxImageBytes: 2),
+              ),
+              uploaderBuilder: () => _UploadStub(gate: gate, started: started),
+            )..addAttachment(
+              AcpAttachmentCandidate.memory(
+                name: 'large.png',
+                bytes: Uint8List.fromList(const [1, 2, 3]),
+                mimeType: 'image/png',
+              ),
+            );
+        addTearDown(controller.dispose);
+        final steered = <String>[];
+        final fallbacks = <(AcpSessionKey, String)>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+          onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
+        );
+
+        await tester.longPress(findTooltip('Queue message'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+        await tester.pumpAndSettle();
+        expect(find.text('Upload to the server?'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        await started.future;
+
+        // Turn A finishes and queued prompt B becomes the active turn.
+        controller.updateSession(
+          sessionA.copyWith(
+            promptStatus: AcpPromptStatus.streaming,
+            activeTurnToken: 2,
+          ),
+        );
+        await tester.pump();
+        gate.complete();
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 1);
+        expect(manager.queued, hasLength(1));
+        expect(steered, isEmpty);
+        expect(fallbacks, [(sessionA.key, manager.queued.keys.single)]);
+        expect(controller.attachments, isEmpty);
+
+        // Turn changes while the upload confirmation dialog is open.
+        controller.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'second.png',
+            bytes: Uint8List.fromList(const [1, 2, 3]),
+            mimeType: 'image/png',
+          ),
+        );
+        await tester.pump();
+        await tester.longPress(findTooltip('Queue message'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+        await tester.pumpAndSettle();
+        expect(find.text('Upload to the server?'), findsOneWidget);
+
+        controller.updateSession(
+          sessionA.copyWith(
+            promptStatus: AcpPromptStatus.streaming,
+            activeTurnToken: 3,
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pumpAndSettle();
+
+        final queuedIds = manager.queued.keys.toList();
+        expect(manager.promptCount, 2);
+        expect(steered, isEmpty);
+        expect(fallbacks, [
+          (sessionA.key, queuedIds[0]),
+          (sessionA.key, queuedIds[1]),
+        ]);
+      },
+    );
+
+    testWidgets(
+      'slow steer preserves the draft when sending pauses during upload',
+      (tester) async {
+        final started = Completer<void>();
+        final gate = Completer<void>();
+        final sessionA = _session(
+          promptStatus: AcpPromptStatus.streaming,
+          activeTurnToken: 1,
+          promptCapabilities: const AcpPromptCapabilities(image: true),
+          supportsSteering: true,
+        );
+        final manager = QueuedAcpSessionManager();
+        final controller =
+            AcpComposerController(
+                manager: manager,
+                sessionKey: _key(),
+                initialSession: sessionA,
+                preparationService: const AcpAttachmentPreparationService(
+                  limits: AcpAttachmentLimits(maxImageBytes: 2),
+                ),
+                uploaderBuilder: () =>
+                    _UploadStub(gate: gate, started: started),
+              )
+              ..setText('keep across handoff')
+              ..addAttachment(
+                AcpAttachmentCandidate.memory(
+                  name: 'large.png',
+                  bytes: Uint8List.fromList(const [1, 2, 3]),
+                  mimeType: 'image/png',
+                ),
+              );
+        addTearDown(controller.dispose);
+        final steered = <String>[];
+        final fallbacks = <(AcpSessionKey, String)>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+          onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
+        );
+
+        await tester.longPress(findTooltip('Queue message'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        await started.future;
+
+        // Turn ends and agent handoff pauses sending before the upload settles.
+        controller
+          ..updateSession(sessionA.copyWith(promptStatus: AcpPromptStatus.idle))
+          ..sendingPaused = true;
+        await tester.pump();
+        gate.complete();
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 0);
+        expect(steered, isEmpty);
+        expect(fallbacks, isEmpty);
+        expect(controller.text, 'keep across handoff');
+        expect(controller.attachments, hasLength(1));
+        expect(controller.error, isNull);
+      },
+    );
+
+    testWidgets('slow steer preserves the draft when the session rebinds', (
+      tester,
+    ) async {
+      // Session rebinds during a gated upload.
+      final started = Completer<void>();
+      final gate = Completer<void>();
+      final sessionA = _session(
+        promptStatus: AcpPromptStatus.streaming,
+        activeTurnToken: 1,
+        promptCapabilities: const AcpPromptCapabilities(image: true),
+        supportsSteering: true,
+      );
+      final replacementKey = AcpSessionKey.of(
+        hostId: 1,
+        providerId: 'copilot',
+        bridgeId: 'bridge-2',
+        acpSessionId: 'session-2',
+      );
+      final sessionB = _session(
+        key: replacementKey,
+        promptStatus: AcpPromptStatus.streaming,
+        activeTurnToken: 1,
+        promptCapabilities: const AcpPromptCapabilities(image: true),
+        supportsSteering: true,
+      );
+      final manager = QueuedAcpSessionManager();
+      final controller =
+          AcpComposerController(
+              manager: manager,
+              sessionKey: _key(),
+              initialSession: sessionA,
+              preparationService: const AcpAttachmentPreparationService(
+                limits: AcpAttachmentLimits(maxImageBytes: 2),
+              ),
+              uploaderBuilder: () => _UploadStub(gate: gate, started: started),
+            )
+            ..setText('for session 1')
+            ..addAttachment(
+              AcpAttachmentCandidate.memory(
+                name: 'large.png',
+                bytes: Uint8List.fromList(const [1, 2, 3]),
+                mimeType: 'image/png',
+              ),
+            );
+      addTearDown(controller.dispose);
+      final steered = <String>[];
+      await _pump(
+        tester,
+        controller,
+        onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+      );
+
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+      await tester.pump();
+      await started.future;
+
+      controller.rebindSession(replacementKey, session: sessionB);
+      await tester.pump();
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(manager.promptCount, 0);
+      expect(steered, isEmpty);
+      expect(controller.text, 'for session 1');
+      expect(controller.attachments, hasLength(1));
+      expect(controller.error, isNull);
+
+      // Session rebinds while the upload confirmation dialog is open.
+      final thirdKey = AcpSessionKey.of(
+        hostId: 1,
+        providerId: 'copilot',
+        bridgeId: 'bridge-3',
+        acpSessionId: 'session-3',
+      );
+      final sessionC = _session(
+        key: thirdKey,
+        promptStatus: AcpPromptStatus.streaming,
+        activeTurnToken: 1,
+        promptCapabilities: const AcpPromptCapabilities(image: true),
+        supportsSteering: true,
+      );
+      controller.addAttachment(
+        AcpAttachmentCandidate.memory(
+          name: 'second.png',
+          bytes: Uint8List.fromList(const [1, 2, 3]),
+          mimeType: 'image/png',
+        ),
+      );
+      await tester.pump();
+      await tester.longPress(findTooltip('Queue message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Steer now'));
+      await tester.pumpAndSettle();
+      expect(find.text('Upload to the server?'), findsOneWidget);
+
+      controller.rebindSession(thirdKey, session: sessionC);
+      await tester.pump();
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+      await tester.pumpAndSettle();
+
+      expect(manager.promptCount, 0);
+      expect(steered, isEmpty);
+      expect(controller.text, 'for session 1');
+      expect(controller.attachments, hasLength(2));
+      expect(controller.error, isNull);
+    });
+
+    testWidgets(
+      'keyboard context-menu keys open steer menu and restore focus on escape',
+      (tester) async {
+        final manager = QueuedAcpSessionManager();
+        final controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            activeTurnToken: 4,
+            supportsSteering: true,
+          ),
+        )..setText('steer by keyboard');
+        addTearDown(controller.dispose);
+        final steered = <(AcpSessionKey, String, int?)>[];
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (key, id, {expectedTurnToken}) =>
+              steered.add((key, id, expectedTurnToken)),
+        );
+
+        final primaryButton = tester.widget<IconButton>(
+          find.byKey(const ValueKey('acp-primary-button-visual')),
+        );
+        final buttonFocus = primaryButton.focusNode!..requestFocus();
+        await tester.pumpAndSettle();
+        expect(buttonFocus.hasFocus, isTrue);
+
+        // Context Menu key opens the menu and moves focus to Steer now.
+        await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu);
+        await tester.pumpAndSettle();
+        final steerFinder = find.widgetWithText(MenuItemButton, 'Steer now');
+        expect(steerFinder, findsOneWidget);
+        final steerButton = tester.widget<MenuItemButton>(steerFinder);
+        expect(steerButton.focusNode!.hasFocus, isTrue);
+
+        // Escape dismisses without queueing and restores focus to Queue.
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(steerFinder, findsNothing);
+        expect(buttonFocus.hasFocus, isTrue);
+        expect(manager.promptCount, 0);
+        expect(controller.text, 'steer by keyboard');
+
+        // Shift+F10 opens the menu and Enter invokes Steer now.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.f10);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        expect(steerFinder, findsOneWidget);
+        expect(
+          tester.widget<MenuItemButton>(steerFinder).focusNode!.hasFocus,
+          isTrue,
+        );
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(manager.promptCount, 1);
+        expect(steered, [(_key(), manager.queued.keys.single, 4)]);
+        expect(controller.text, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'primary button exposes native focus semantics alongside activation actions',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final session = _session(
+          promptStatus: AcpPromptStatus.streaming,
+          supportsSteering: true,
+        );
+        final controller = AcpComposerController(
+          manager: QueuedAcpSessionManager(),
+          sessionKey: _key(),
+          initialSession: session,
+        )..setText('focusable');
+        addTearDown(controller.dispose);
+        await _pump(
+          tester,
+          controller,
+          onSteerQueuedPrompt: (_, _, {expectedTurnToken}) {},
+        );
+
+        final buttonFocus = tester
+            .widget<IconButton>(
+              find.byKey(const ValueKey('acp-primary-button-visual')),
+            )
+            .focusNode!;
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .getSemantics(find.bySemanticsLabel('Queue message'))
+              .getSemanticsData()
+              .flagsCollection
+              .isFocused,
+          Tristate.isFalse,
+        );
+        while (!buttonFocus.hasFocus) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pump();
+        }
+
+        final queueData = tester
+            .getSemantics(find.bySemanticsLabel('Queue message'))
+            .getSemanticsData();
+        expect(queueData.flagsCollection.isButton, isTrue);
+        expect(queueData.flagsCollection.isFocused, Tristate.isTrue);
+        expect(queueData.hasAction(SemanticsAction.focus), isTrue);
+        expect(queueData.hasAction(SemanticsAction.tap), isTrue);
+        expect(queueData.hasAction(SemanticsAction.longPress), isTrue);
+
+        // Non-steerable Send also reports focus state and tap without longPress.
+        controller.updateSession(_session());
+        await tester.pump();
+        final sendData = tester
+            .getSemantics(find.bySemanticsLabel('Send'))
+            .getSemanticsData();
+        expect(sendData.flagsCollection.isButton, isTrue);
+        expect(sendData.flagsCollection.isFocused, Tristate.isTrue);
+        expect(sendData.hasAction(SemanticsAction.focus), isTrue);
+        expect(sendData.hasAction(SemanticsAction.tap), isTrue);
+        expect(sendData.hasAction(SemanticsAction.longPress), isFalse);
+        semantics.dispose();
+      },
+    );
+
     testWidgets('shows editing queued message banner and saves in-place', (
       tester,
     ) async {
@@ -1048,7 +1995,10 @@ void registerWidgetAcpComposerTests() {
       BoxDecoration decoration() =>
           tester.widget<DecoratedBox>(surface).decoration as BoxDecoration;
 
-      expect(decoration().border?.top.color, scheme.outlineVariant);
+      expect(
+        decoration().border?.top.color,
+        resolveAcpFloatingBorderColor(scheme),
+      );
       await tester.tap(find.byType(TextField));
       await tester.pumpAndSettle();
       expect(decoration().border?.top.color, scheme.primary);

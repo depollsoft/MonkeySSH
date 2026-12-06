@@ -208,6 +208,15 @@ func TestLaunchedWindowRestartsFromItsLaunchCommand(t *testing.T) {
 				LaunchCommand: "grok --yolo", RestoreCommand: "grok --yolo --resume",
 			},
 			command: "grok --yolo --resume || grok --yolo",
+			tool:    "grok",
+		},
+		{
+			name: "unknown tui",
+			state: restoreWindowState{
+				Name: "unknown-tui", CurrentCommand: "unknown-tui",
+				LaunchCommand: "unknown-tui --mode fast", RestoreCommand: "unknown-tui --mode fast --resume",
+			},
+			command: "unknown-tui --mode fast --resume || unknown-tui --mode fast",
 		},
 		{
 			name: "hermes without a command line",

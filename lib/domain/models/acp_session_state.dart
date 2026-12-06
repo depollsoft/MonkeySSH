@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 
 import 'acp_background_work.dart';
 import 'acp_elicitation.dart';
+import 'acp_permission_policy.dart';
 import 'acp_protocol.dart';
 import 'acp_session_keys.dart';
 import 'acp_timeline.dart';
@@ -88,6 +89,9 @@ enum AcpSessionErrorKind {
   /// The provider requires authentication that has not been completed.
   authenticationRequired,
 
+  /// The provider cannot read credentials because the host keychain is locked.
+  keychainLocked,
+
   /// A requested ACP capability is not advertised by the agent.
   unsupportedCapability,
 
@@ -122,7 +126,12 @@ enum AcpSessionErrorKind {
   cancelled,
 
   /// An otherwise uncategorized failure.
-  unknown,
+  unknown;
+
+  /// Whether this error blocks session setup or prompts until the user signs
+  /// in or unlocks credentials on the host.
+  bool get requiresAuthentication =>
+      this == authenticationRequired || this == keychainLocked;
 }
 
 /// A safe, content-free error surfaced for an ACP session.
@@ -179,9 +188,11 @@ final class AcpPendingPermission {
     required List<AcpPermissionOption> options,
     required this.requestedAt,
     this.title,
+    this.description,
     this.toolKind,
     this.subject,
     this.fullSubject,
+    this.isInteraction = false,
   }) : options = List<AcpPermissionOption>.unmodifiable(options);
 
   /// Local key that uniquely identifies this pending request within a session.
@@ -205,6 +216,9 @@ final class AcpPendingPermission {
   /// `tool_call`), so this is the authoritative label for the prompt.
   final String? title;
 
+  /// Optional prompt-only description carried by ACP v2 permission requests.
+  final String? description;
+
   /// Tool kind carried by the permission request, when supplied.
   final AcpToolKind? toolKind;
 
@@ -216,6 +230,10 @@ final class AcpPendingPermission {
   /// multiline. Shown only when the user expands the prompt; never logged.
   final String? fullSubject;
 
+  /// Whether this request is an `interaction_*` user-input question rather
+  /// than a tool approval.
+  final bool isInteraction;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -225,9 +243,11 @@ final class AcpPendingPermission {
           toolCallId == other.toolCallId &&
           requestedAt == other.requestedAt &&
           title == other.title &&
+          description == other.description &&
           toolKind == other.toolKind &&
           subject == other.subject &&
           fullSubject == other.fullSubject &&
+          isInteraction == other.isInteraction &&
           const ListEquality<AcpPermissionOption>().equals(
             options,
             other.options,
@@ -240,9 +260,11 @@ final class AcpPendingPermission {
     toolCallId,
     requestedAt,
     title,
+    description,
     toolKind,
     subject,
     fullSubject,
+    isInteraction,
     const ListEquality<AcpPermissionOption>().hash(options),
   );
 }
@@ -316,6 +338,7 @@ final class AcpLiveTool {
     required this.status,
     required this.title,
     Iterable<String> terminalIds = const [],
+    this.startedAt,
   }) : terminalIds = Set.unmodifiable(terminalIds);
 
   /// ACP session that owns the invocation and its terminal references.
@@ -330,12 +353,16 @@ final class AcpLiveTool {
   /// Attached terminal IDs that were running when content was received.
   final Set<String> terminalIds;
 
+  /// Timestamp when this live tool was first observed by the client.
+  final DateTime? startedAt;
+
   @override
   bool operator ==(Object other) =>
       other is AcpLiveTool &&
       sessionId == other.sessionId &&
       status == other.status &&
       title == other.title &&
+      startedAt == other.startedAt &&
       const SetEquality<String>().equals(terminalIds, other.terminalIds);
 
   @override
@@ -343,6 +370,7 @@ final class AcpLiveTool {
     sessionId,
     status,
     title,
+    startedAt,
     const SetEquality<String>().hash(terminalIds),
   );
 }
@@ -365,6 +393,7 @@ final class AcpSessionState {
     required this.status,
     required this.createdAt,
     required this.lastActivityAt,
+    this.sessionUpdatedAt,
     this.title,
     this.attached = true,
     this.detachReason,
@@ -376,16 +405,23 @@ final class AcpSessionState {
     this.modelState,
     List<AcpSessionConfigOption> configOptions =
         const <AcpSessionConfigOption>[],
-    this.autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    bool autoApprovePermissions = false,
     List<AcpAvailableCommand> availableCommands = const <AcpAvailableCommand>[],
     List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
     List<AcpPromptSuggestion> promptSuggestions = const <AcpPromptSuggestion>[],
     this.usage,
-    this.notice,
+    this.lastTurnUsage,
+    List<AcpNoticeUpdate>? notices,
+    AcpNoticeUpdate? notice,
     Map<String, AcpChildActivity> childStates = const {},
+    Map<String, AcpTokenUsage> childUsages = const {},
     Map<String, AcpLiveTool> liveTools = const {},
     this.backgroundWork = AcpBackgroundWork.none,
+    List<AcpBackgroundWorkRef> v2BackgroundWork =
+        const <AcpBackgroundWorkRef>[],
     this.lastStopReason,
+    this.activeTurnToken = 0,
     this.steeringMessageId,
     this.editingQueuedMessageId,
     this.promptStatus = AcpPromptStatus.idle,
@@ -401,8 +437,23 @@ final class AcpSessionState {
     this.error,
     this.warning,
     this.timeline = const AcpTimeline.empty(),
-  }) : childStates = Map.unmodifiable(childStates),
+  }) : permissionPolicy =
+           permissionPolicy ??
+           (autoApprovePermissions
+               ? AcpPermissionPolicy.yolo
+               : AcpPermissionPolicy.ask),
+       notices = List<AcpNoticeUpdate>.unmodifiable(
+         notices ??
+             (notice == null
+                 ? const <AcpNoticeUpdate>[]
+                 : <AcpNoticeUpdate>[notice]),
+       ),
+       childStates = Map.unmodifiable(childStates),
+       childUsages = Map.unmodifiable(childUsages),
        liveTools = Map.unmodifiable(liveTools),
+       v2BackgroundWork = List<AcpBackgroundWorkRef>.unmodifiable(
+         v2BackgroundWork,
+       ),
        authMethods = List<AcpAuthMethod>.unmodifiable(authMethods),
        configOptions = List<AcpSessionConfigOption>.unmodifiable(configOptions),
        availableCommands = List<AcpAvailableCommand>.unmodifiable(
@@ -454,6 +505,10 @@ final class AcpSessionState {
   /// Most recent local activity timestamp.
   final DateTime lastActivityAt;
 
+  /// Optional agent-reported session update timestamp from
+  /// `session_info_update.updatedAt`, kept separate from [lastActivityAt].
+  final DateTime? sessionUpdatedAt;
+
   /// Most recent successful ACP initialization result, if any.
   final AcpInitializeResult? initialization;
 
@@ -476,8 +531,14 @@ final class AcpSessionState {
   /// Latest generic session configuration options.
   final List<AcpSessionConfigOption> configOptions;
 
-  /// Whether MonkeySSH auto-approves supported requests for this session.
-  final bool autoApprovePermissions;
+  /// Local permission policy for this session (`ask`, `autoAcceptEdits`, or
+  /// `yolo`).
+  final AcpPermissionPolicy permissionPolicy;
+
+  /// Whether MonkeySSH auto-approves all supported requests for this session
+  /// (`permissionPolicy == AcpPermissionPolicy.yolo`).
+  bool get autoApprovePermissions =>
+      permissionPolicy == AcpPermissionPolicy.yolo;
 
   /// Latest available slash commands.
   final List<AcpAvailableCommand> availableCommands;
@@ -491,11 +552,18 @@ final class AcpSessionState {
   /// and an empty one withdraws it. Never part of the history.
   final List<AcpPromptSuggestion> promptSuggestions;
 
-  /// Most recent undismissed live advisory.
-  final AcpNoticeUpdate? notice;
+  /// Undismissed live advisories in arrival order (bounded).
+  final List<AcpNoticeUpdate> notices;
+
+  /// Oldest undismissed live advisory, or `null` when none are queued.
+  AcpNoticeUpdate? get notice => notices.isEmpty ? null : notices.first;
 
   /// Activity confirmed by child announcements on the current connection.
   final Map<String, AcpChildActivity> childStates;
+
+  /// Per-child token usage reported on subagent `idle` states (unstable
+  /// `Usage`), keyed by child session id.
+  final Map<String, AcpTokenUsage> childUsages;
 
   /// Nonfinal tool statuses confirmed live, keyed by the scoped tool ID.
   final Map<String, AcpLiveTool> liveTools;
@@ -503,8 +571,14 @@ final class AcpSessionState {
   /// Background commands, watches and unprompted output confirmed live.
   final AcpBackgroundWork backgroundWork;
 
+  /// Active background work items reported by ACP v2 `state_update`.
+  final List<AcpBackgroundWorkRef> v2BackgroundWork;
+
   /// Latest usage/context update.
   final AcpUsageUpdate? usage;
+
+  /// Token usage summary from the most recent completed turn (ACP v1/v2).
+  final AcpTokenUsage? lastTurnUsage;
 
   /// Stop reason of the most recent completed prompt turn.
   final AcpStopReason? lastStopReason;
@@ -512,19 +586,26 @@ final class AcpSessionState {
   /// Current prompt turn status.
   final AcpPromptStatus promptStatus;
 
+  /// Monotonic token identifying the active prompt turn on this session.
+  final int activeTurnToken;
+
   /// Local prompt awaiting a steering acknowledgement, if any.
   final String? steeringMessageId;
 
   /// Local queued prompt currently open for editing in the composer, if any.
   final String? editingQueuedMessageId;
 
-  /// Whether a queued message can be offered to this turn.
+  /// Whether a queued message can steer the active turn.
+  ///
+  /// Agents advertising `_session/steering` or speaking ACP v2 accept steering
+  /// natively; other initialized agents interrupt the active turn with
+  /// `session/cancel` and send the steered message next.
   bool get canSteerQueuedPrompt =>
       attached &&
       status == AcpConnectionStatus.ready &&
       promptStatus == AcpPromptStatus.streaming &&
       steeringMessageId == null &&
-      (initialization?.supportsSteering ?? false);
+      initialization != null;
 
   /// Permission requests awaiting a user decision.
   final List<AcpPendingPermission> pendingPermissions;
@@ -645,6 +726,8 @@ final class AcpSessionState {
     AcpDetachReason? detachReason,
     bool clearDetachReason = false,
     DateTime? lastActivityAt,
+    DateTime? sessionUpdatedAt,
+    bool clearSessionUpdatedAt = false,
     AcpInitializeResult? initialization,
     List<AcpAuthMethod>? authMethods,
     bool? pendingAuthentication,
@@ -652,19 +735,26 @@ final class AcpSessionState {
     AcpSessionModeState? modeState,
     AcpModelState? modelState,
     List<AcpSessionConfigOption>? configOptions,
+    AcpPermissionPolicy? permissionPolicy,
     bool? autoApprovePermissions,
     List<AcpAvailableCommand>? availableCommands,
     List<AcpPlanEntry>? plan,
     List<AcpPromptSuggestion>? promptSuggestions,
     AcpUsageUpdate? usage,
+    AcpTokenUsage? lastTurnUsage,
+    bool clearLastTurnUsage = false,
+    List<AcpNoticeUpdate>? notices,
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
     Map<String, AcpChildActivity>? childStates,
+    Map<String, AcpTokenUsage>? childUsages,
     Map<String, AcpLiveTool>? liveTools,
     AcpBackgroundWork? backgroundWork,
+    List<AcpBackgroundWorkRef>? v2BackgroundWork,
     AcpStopReason? lastStopReason,
     bool clearLastStopReason = false,
     AcpPromptStatus? promptStatus,
+    int? activeTurnToken,
     String? steeringMessageId,
     bool clearSteeringMessageId = false,
     String? editingQueuedMessageId,
@@ -692,6 +782,9 @@ final class AcpSessionState {
         : (detachReason ?? this.detachReason),
     createdAt: createdAt,
     lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+    sessionUpdatedAt: clearSessionUpdatedAt
+        ? null
+        : (sessionUpdatedAt ?? this.sessionUpdatedAt),
     initialization: initialization ?? this.initialization,
     authMethods: authMethods ?? this.authMethods,
     pendingAuthentication: pendingAuthentication ?? this.pendingAuthentication,
@@ -699,20 +792,37 @@ final class AcpSessionState {
     modeState: modeState ?? this.modeState,
     modelState: modelState ?? this.modelState,
     configOptions: configOptions ?? this.configOptions,
-    autoApprovePermissions:
-        autoApprovePermissions ?? this.autoApprovePermissions,
+    permissionPolicy:
+        permissionPolicy ??
+        (autoApprovePermissions == null
+            ? this.permissionPolicy
+            : (autoApprovePermissions
+                  ? AcpPermissionPolicy.yolo
+                  : AcpPermissionPolicy.ask)),
     availableCommands: availableCommands ?? this.availableCommands,
     plan: plan ?? this.plan,
     promptSuggestions: promptSuggestions ?? this.promptSuggestions,
     usage: usage ?? this.usage,
+    lastTurnUsage: clearLastTurnUsage
+        ? null
+        : (lastTurnUsage ?? this.lastTurnUsage),
     childStates: childStates ?? this.childStates,
+    childUsages: childUsages ?? this.childUsages,
     liveTools: liveTools ?? this.liveTools,
     backgroundWork: backgroundWork ?? this.backgroundWork,
-    notice: clearNotice ? null : notice ?? this.notice,
+    v2BackgroundWork: v2BackgroundWork ?? this.v2BackgroundWork,
+    notices:
+        notices ??
+        (clearNotice
+            ? const <AcpNoticeUpdate>[]
+            : notice != null
+            ? <AcpNoticeUpdate>[notice]
+            : this.notices),
     lastStopReason: clearLastStopReason
         ? null
         : (lastStopReason ?? this.lastStopReason),
     promptStatus: promptStatus ?? this.promptStatus,
+    activeTurnToken: activeTurnToken ?? this.activeTurnToken,
     steeringMessageId: clearSteeringMessageId
         ? null
         : steeringMessageId ?? this.steeringMessageId,
@@ -743,25 +853,39 @@ final class AcpSessionState {
           detachReason == other.detachReason &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt &&
+          sessionUpdatedAt == other.sessionUpdatedAt &&
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
           authStatus == other.authStatus &&
           modeState == other.modeState &&
           modelState == other.modelState &&
-          autoApprovePermissions == other.autoApprovePermissions &&
-          notice == other.notice &&
+          permissionPolicy == other.permissionPolicy &&
+          const ListEquality<AcpNoticeUpdate>().equals(
+            notices,
+            other.notices,
+          ) &&
           const MapEquality<String, AcpChildActivity>().equals(
             childStates,
             other.childStates,
+          ) &&
+          const MapEquality<String, AcpTokenUsage>().equals(
+            childUsages,
+            other.childUsages,
           ) &&
           const MapEquality<String, AcpLiveTool>().equals(
             liveTools,
             other.liveTools,
           ) &&
           backgroundWork == other.backgroundWork &&
+          const ListEquality<AcpBackgroundWorkRef>().equals(
+            v2BackgroundWork,
+            other.v2BackgroundWork,
+          ) &&
           usage == other.usage &&
+          lastTurnUsage == other.lastTurnUsage &&
           lastStopReason == other.lastStopReason &&
           promptStatus == other.promptStatus &&
+          activeTurnToken == other.activeTurnToken &&
           steeringMessageId == other.steeringMessageId &&
           editingQueuedMessageId == other.editingQueuedMessageId &&
           transportState == other.transportState &&
@@ -818,21 +942,30 @@ final class AcpSessionState {
     lastActivityAt,
     initialization,
     pendingAuthentication,
-    autoApprovePermissions,
-    Object.hash(promptStatus, steeringMessageId, editingQueuedMessageId),
+    permissionPolicy,
+    Object.hash(
+      promptStatus,
+      activeTurnToken,
+      steeringMessageId,
+      editingQueuedMessageId,
+      sessionUpdatedAt,
+    ),
     usage,
+    lastTurnUsage,
     lastStopReason,
     transportState,
     error,
     warning,
     timeline,
     Object.hash(
-      notice,
+      const ListEquality<AcpNoticeUpdate>().hash(notices),
       detachReason,
       authStatus,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
+      const MapEquality<String, AcpTokenUsage>().hash(childUsages),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),
       backgroundWork,
+      const ListEquality<AcpBackgroundWorkRef>().hash(v2BackgroundWork),
       const ListEquality<AcpAuthMethod>().hash(authMethods),
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),

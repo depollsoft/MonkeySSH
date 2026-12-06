@@ -12621,6 +12621,9 @@ func TestControlRunCommandOptions(t *testing.T) {
 	if !slices.Contains(hello.Capabilities, runCommandOptionsCapability) {
 		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandOptionsCapability)
 	}
+	if !slices.Contains(hello.Capabilities, runCommandWindowsRawCmdCapability) {
+		t.Fatalf("hello capabilities = %v, want %s", hello.Capabilities, runCommandWindowsRawCmdCapability)
+	}
 	if response := readResponse(); response.Type != "window_list" {
 		t.Fatalf("second response type = %q, want window_list", response.Type)
 	}
@@ -13288,7 +13291,7 @@ func TestWithheldAttachOscSuffixTrimmedRequiresSuffixMatch(t *testing.T) {
 
 func TestCommandNameForProcessGroupUsesCachedProcessTable(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '42 1 42 zsh zsh\\n'\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '42 1 42 42 zsh zsh\\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
@@ -13344,7 +13347,7 @@ func TestFailedProcessTableRefreshIsCached(t *testing.T) {
 	cache.mu.Lock()
 	failedAt := cache.loadedAt
 	cache.mu.Unlock()
-	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '42 1 42 zsh zsh\\n'\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '42 1 42 42 zsh zsh\\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if got := cachedProcessTable(failedAt.Add(499 * time.Millisecond)); got != nil {

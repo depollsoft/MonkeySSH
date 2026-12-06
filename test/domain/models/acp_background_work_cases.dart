@@ -421,5 +421,750 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       ]);
       expect(objStop.stoppedTaskId, 'job99');
     });
+
+    test('reads background metadata from any provider _meta namespace', () {
+      final view = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_custom_bg',
+          'status': 'completed',
+          'rawInput': {
+            'command': 'sleep 30',
+            'description': 'Custom background job',
+            'run_in_background': true,
+          },
+          '_meta': {
+            'customAgent': {
+              'toolName': 'Bash',
+              'toolResponse': {
+                'backgroundTaskId': 'custom-bg-1',
+                'outputFile': '/tmp/custom-bg-1.log',
+              },
+            },
+          },
+        },
+      ]);
+      final command = view.backgroundCommand!;
+      expect(command.taskId, 'custom-bg-1');
+      expect(command.outputPath, '/tmp/custom-bg-1.log');
+      expect(command.command, 'sleep 30');
+    });
+
+    test('parses Copilot CLI nameless async shell start, exit, and stop '
+        'payloads without spoofing from command stdout', () {
+      // Auto-generated shellId lives in rawOutput.structuredContent and text.
+      final autoIdStart = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_async_0',
+          'title': 'sleep 60',
+          'kind': 'execute',
+          'status': 'pending',
+          'rawInput': {'command': 'sleep 60', 'mode': 'async'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call_async_0',
+          'status': 'completed',
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in background with shellId: 0>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command started in background with shellId: 0>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]).backgroundCommand!;
+      expect(autoIdStart.taskId, '0');
+      expect(autoIdStart.command, 'sleep 60');
+      expect(autoIdStart.exited, isFalse);
+
+      // Detached long-lived commands outlive the turn and emit no idle exit,
+      // so they must not enter active background command tracking.
+      final detachedFlag = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_det',
+          'title': 'npm run dev',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {
+            'command': 'npm run dev',
+            'mode': 'async',
+            'detach': true,
+          },
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in detached background with shellId: det_1>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content':
+                '<command started in detached background with shellId: det_1>',
+            'structuredContent': {'shellId': 'det_1'},
+          },
+        },
+      ]);
+      expect(detachedFlag.backgroundCommand, isNull);
+
+      final detachedTextOnly = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_det_text',
+          'title': 'npm run dev',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': 'npm run dev', 'mode': 'async'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in detached background with shellId: det_2>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(detachedTextOnly.backgroundCommand, isNull);
+
+      // read_bash while still running must not report exit or stop.
+      final stillRunning = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_running',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 1},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    'tick1\n<command with shellId: 0 is still running after 1 '
+                    'seconds. Use read_bash to continue waiting for output.>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content':
+                'tick1\n<command with shellId: 0 is still running after 1 '
+                'seconds.>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]);
+      expect(stillRunning.stoppedTaskId, isNull);
+      expect(stillRunning.exitedCommandTaskIds, isEmpty);
+
+      // read_bash with large output (>4096 chars) still detects shell_exit via
+      // structured contents and tail text.
+      final hugeOutput =
+          '${'x' * 5000}\n<shellId: big_bg completed with exit code 0>';
+      final exitedStructured = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_done',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': 'big_bg', 'delay': 5},
+          'content': [
+            {
+              'type': 'content',
+              'content': {'type': 'text', 'text': hugeOutput},
+            },
+          ],
+          'rawOutput': {
+            'content': hugeOutput,
+            'contents': [
+              {'type': 'shell_exit', 'shellId': 'big_bg', 'exitCode': 0},
+            ],
+            'structuredContent': {'shellId': 'big_bg'},
+          },
+        },
+      ]);
+      expect(exitedStructured.exited, isTrue);
+      expect(exitedStructured.exitedCommandTaskIds, ['big_bg']);
+
+      // Tail-only fallback works even when rawOutput.contents is omitted.
+      final exitedTailOnly = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_tail',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': 'det_1', 'delay': 0},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    '${'y' * 5000}\n<detached command with shellId: det_1 '
+                    'completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(exitedTailOnly.exitedCommandTaskIds, ['det_1']);
+
+      // Nameless Copilot stop_bash and stop_powershell clear by shellId.
+      final namelessStop = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_stop_0',
+          'title': 'Stopping shell session',
+          'kind': 'execute',
+          'status': 'pending',
+          'rawInput': {'shellId': '0'},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call_stop_0',
+          'status': 'completed',
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command with id: 0 stopped>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command with id: 0 stopped>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]);
+      expect(namelessStop.backgroundCommand, isNull);
+      expect(namelessStop.stoppedTaskId, '0');
+
+      final namelessPsStop = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_stop_ps',
+          'title': 'Stopping PowerShell session',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'shellId': 'ps1'},
+        },
+      ]);
+      expect(namelessPsStop.stoppedTaskId, 'ps1');
+
+      // Failed read_bash reporting unknown shellId clears that shell.
+      final missingShell = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_missing',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'failed',
+          'rawInput': {'shellId': 'gone_bg', 'delay': 5},
+          'rawOutput': {
+            'message':
+                'shellId: gone_bg not found or was never created.\n\n'
+                '<no active shell sessions>',
+            'code': 'failure',
+          },
+        },
+      ]);
+      expect(missingShell.exitedCommandTaskIds, ['gone_bg']);
+
+      // list_bash reports already-completed shells, including IDs ending in `-`.
+      final listBash = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_list',
+          'title': 'list_bash',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': <String, Object?>{},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    'Active shell sessions:\n'
+                    '  shellId: done_bg, pid: 123, mode: async, '
+                    'status: completed (exit code: 0), elapsed: 4s\n'
+                    '  shellId: job-, pid: 125, mode: async, '
+                    'status: completed (exit code: 0), elapsed: 1s\n'
+                    '  shellId: live_bg, pid: 124, mode: async, '
+                    'status: running, elapsed: 2s',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(listBash.exitedCommandTaskIds, ['done_bg', 'job-']);
+
+      // list_bash with 50 completed shells exceeds the 4096-char head limit;
+      // completed IDs must be extracted before truncation in both merge() and
+      // fromEntry().
+      final manyCompletedRows = [
+        'Active shell sessions:',
+        for (var i = 0; i < 50; i++)
+          '  shellId: done_$i, pid: ${200 + i}, mode: async, status: completed (exit code: 0), elapsed: 1s',
+        '  shellId: still_live, pid: 300, mode: async, status: running',
+      ].join('\n');
+      expect(manyCompletedRows.length, greaterThan(4096));
+      final listUpdates = <Map<String, Object?>>[
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_list_many',
+          'title': 'Listing shell sessions',
+          'kind': 'read',
+          'status': 'pending',
+          'rawInput': <String, Object?>{},
+        },
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call_list_many',
+          'status': 'completed',
+          'content': [
+            {
+              'type': 'content',
+              'content': {'type': 'text', 'text': manyCompletedRows},
+            },
+          ],
+        },
+      ];
+      final expectedManyIds = [for (var i = 0; i < 50; i++) 'done_$i'];
+      final listMany = _view(listUpdates);
+      expect(listMany.exitedCommandTaskIds, expectedManyIds);
+      final listManyEntry = _apply(AcpTimelineBuilder(), listUpdates);
+      expect(
+        AcpBackgroundToolView.fromEntry(listManyEntry).exitedCommandTaskIds,
+        expectedManyIds,
+      );
+
+      // Foreground execute stdout starting with Copilot's background-start
+      // marker without an async flag must not create a phantom background
+      // command, even when no exit metadata is present.
+      final spoofedBackgroundStart = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_echo_start',
+          'title': 'echo fake start',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {
+            'command': "echo '<command started in background with shellId: 0>'",
+          },
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in background with shellId: 0>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content': '<command started in background with shellId: 0>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]);
+      expect(spoofedBackgroundStart.backgroundCommand, isNull);
+
+      // Async execute with mode: "async" still accepts the start-marker text
+      // fallback when structuredContent is omitted.
+      final asyncTextFallback = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_async_text_only',
+          'title': 'sleep 30',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': 'sleep 30', 'mode': 'async'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<command started in background with shellId: 7>',
+              },
+            },
+          ],
+        },
+      ]).backgroundCommand!;
+      expect(asyncTextFallback.taskId, '7');
+
+      // Command stdout echoing stop/exit text cannot spoof clearing a shell.
+      final spoofedEcho = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_echo',
+          'title': 'echo fake',
+          'kind': 'execute',
+          'status': 'completed',
+          'rawInput': {'command': "echo '<command with id: 0 stopped>'"},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    '<command with id: 0 stopped>\n'
+                    '<shellId: 0 completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(spoofedEcho.stoppedTaskId, isNull);
+      expect(spoofedEcho.exitedCommandTaskIds, isEmpty);
+
+      // read_bash stdout starting with a stop marker while still running must
+      // not clear the live shell.
+      final readWithStopStdout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_spoof_stop',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '0', 'delay': 1},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text':
+                    '<command with id: 0 stopped>\n'
+                    '<command with shellId: 0 is still running after 1 seconds.>',
+              },
+            },
+          ],
+          'rawOutput': {
+            'content':
+                '<command with id: 0 stopped>\n'
+                '<command with shellId: 0 is still running after 1 seconds.>',
+            'structuredContent': {'shellId': '0'},
+          },
+        },
+      ]);
+      expect(readWithStopStdout.stoppedTaskId, isNull);
+      expect(readWithStopStdout.exitedCommandTaskIds, isEmpty);
+
+      // Non-shell file reads ending with an exit marker must not clear a shell.
+      final transcriptRead = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_view_log',
+          'title': 'Reading transcript.log',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'path': '/tmp/transcript.log'},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': 'done\n<shellId: 0 completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(transcriptRead.stoppedTaskId, isNull);
+      expect(transcriptRead.exitedCommandTaskIds, isEmpty);
+
+      // read_bash for shell 1 whose stdout ends with shell 0's exit marker
+      // must not clear shell 0.
+      final mismatchedReadTail = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_read_mismatch',
+          'title': 'Reading shell output',
+          'kind': 'read',
+          'status': 'completed',
+          'rawInput': {'shellId': '1', 'delay': 0},
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': '<shellId: 0 completed with exit code 0>',
+              },
+            },
+          ],
+        },
+      ]);
+      expect(mismatchedReadTail.exitedCommandTaskIds, isEmpty);
+    });
+
+    test('recognizes Antigravity swarm workers, swarm_wait, run_workflow, '
+        'in-progress schedule lifecycle, and swarm stop/done signals', () {
+      // Single swarm worker add.
+      final scout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_add',
+          'name': 'swarm',
+          'kind': 'other',
+          'title': 'Run swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'scout',
+            'brief': 'Check parser tests',
+          },
+        },
+      ]).watch!;
+      expect(scout.kind, AcpBackgroundWatchKind.swarm);
+      expect(scout.taskId, 'swarm:scout');
+      expect(scout.description, 'scout');
+      expect(scout.persistent, isTrue);
+      expect(scout.lifecycle, AcpWatchLifecycle.afterCompletion);
+
+      // Sharded swarm worker group (`tasks`) expands into numbered members.
+      final sharded = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_shard',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'review',
+            'brief': 'Review slice',
+            'tasks': ['a.dart', 'b.dart', 'c.dart'],
+          },
+        },
+      ]).watches;
+      expect(sharded, hasLength(3));
+      expect(sharded.map((w) => w.taskId), [
+        'swarm:review-1',
+        'swarm:review-2',
+        'swarm:review-3',
+      ]);
+      expect(sharded.map((w) => w.description), [
+        'review-1',
+        'review-2',
+        'review-3',
+      ]);
+      expect(sharded.map((w) => w.memberIndex), [1, 2, 3]);
+
+      // Oversized groups are capped to protect other live watches.
+      final hugeGroup = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_huge',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'add', 'name': 'pool', 'n': 30},
+        },
+      ]).watches;
+      expect(hugeGroup, hasLength(16));
+      expect(hugeGroup.last.memberIndex, 16);
+      expect(hugeGroup.last.taskId, 'swarm:pool-16');
+
+      // Homogeneous copies (`n`) likewise expand into numbered members.
+      final copies = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_copies',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {
+            'action': 'add',
+            'name': 'worker',
+            'brief': 'Check slice',
+            'n': 2,
+          },
+        },
+      ]).watches;
+      expect(copies.map((w) => w.taskId), ['swarm:worker-1', 'swarm:worker-2']);
+
+      // Non-add swarm actions (models, status, title) do not create watches.
+      final statusCall = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_status',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'status'},
+        },
+      ]);
+      expect(statusCall.watch, isNull);
+      expect(statusCall.stoppedTaskId, isNull);
+
+      // swarm(action: kill) produces a namespaced swarm task id.
+      final killScout = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_swarm_kill',
+          'name': 'swarm',
+          'status': 'completed',
+          'rawInput': {'action': 'kill', 'name': 'scout'},
+        },
+      ]);
+      expect(killScout.stoppedTaskId, 'swarm:scout');
+
+      // Coordinator's bare `[done]` post quiets the swarm monitor, while a
+      // worker's `@coordinator [done]` post does not.
+      final coordinatorDone = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '[done] All tests pass'},
+        },
+      ]);
+      expect(coordinatorDone.stoppedTaskId, 'swarm:monitor');
+      final workerDone = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_worker_done',
+          'name': 'post_message',
+          'status': 'completed',
+          'rawInput': {'text': '@coordinator [done] finished slice'},
+        },
+      ]);
+      expect(workerDone.stoppedTaskId, isNull);
+
+      // swarm_wait is a running-only passive watch.
+      final wait = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wait',
+          'name': 'swarm_wait',
+          'status': 'in_progress',
+          'rawInput': {'since': 4, 'mentions_only': false},
+        },
+      ]).watch!;
+      expect(wait.kind, AcpBackgroundWatchKind.monitor);
+      expect(wait.description, 'Swarm board updates');
+      expect(wait.lifecycle, AcpWatchLifecycle.whileRunning);
+
+      // Antigravity run_workflow stays running-only even when output prose
+      // contains phrases like "Task finished".
+      final wf = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_wf',
+          'name': 'run_workflow',
+          'status': 'completed',
+          'rawInput': {
+            'Description': 'Fan out code review',
+            'Script': 'result = 42',
+            'WaitMsBeforeAsync': 0,
+          },
+          'rawOutput': 'Task finished with result 42',
+        },
+      ]).watch!;
+      expect(wf.kind, AcpBackgroundWatchKind.workflow);
+      expect(wf.description, 'Fan out code review');
+      expect(wf.lifecycle, AcpWatchLifecycle.whileRunning);
+
+      // Antigravity schedule stays running-only even when completion prose
+      // contains "Timer fired" without a structured or explicit ID.
+      final agySchedule = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_sched',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check CI'},
+          'rawOutput': 'Timer fired',
+        },
+      ]).watch!;
+      expect(agySchedule.kind, AcpBackgroundWatchKind.schedule);
+      expect(agySchedule.lifecycle, AcpWatchLifecycle.whileRunning);
+      expect(agySchedule.timeout, const Duration(seconds: 120));
+
+      // A generic schedule that acknowledges an explicit text-only job ID
+      // (parenthesized or labeled) stays detached under that job ID.
+      final textAckSchedule = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_sched_ack',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check CI'},
+          'rawOutput': 'Scheduled wakeup (id: sched_42)',
+        },
+      ]).watch!;
+      expect(textAckSchedule.kind, AcpBackgroundWatchKind.schedule);
+      expect(textAckSchedule.taskId, 'sched_42');
+      expect(textAckSchedule.lifecycle, AcpWatchLifecycle.detached);
+
+      final textAckCron = _view([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'call_cron_ack',
+          'name': 'schedule',
+          'status': 'completed',
+          'rawInput': {'CronExpression': '*/5 * * * *', 'Prompt': 'Poll'},
+          'rawOutput': 'Cron job: cron_55',
+        },
+      ]).watch!;
+      expect(textAckCron.kind, AcpBackgroundWatchKind.cron);
+      expect(textAckCron.taskId, 'cron_55');
+      expect(textAckCron.lifecycle, AcpWatchLifecycle.detached);
+
+      // Grouped watch keys never collide with literal `#<n>` tool call IDs.
+      final groupedKey = acpBackgroundWatchKey('call_x', memberIndex: 1);
+      expect(groupedKey, isNot('call_x#1'));
+      expect(acpBackgroundWatchToolCallId(groupedKey), 'call_x');
+      expect(acpBackgroundWatchToolCallId('call_x#1'), 'call_x#1');
+      expect(acpBackgroundWatchToolCallId('call_x#other'), 'call_x#other');
+
+      // Bridge snapshot parses swarm kind, lifecycle, and memberIndex cleanly.
+      final snap = AcpBackgroundWorkSnapshot.tryFromJson({
+        'commands': const <Object?>[],
+        'watches': [
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_swarm_add',
+            'memberIndex': 2,
+            'taskId': 'swarm:scout-2',
+            'kind': 'swarm',
+            'lifecycle': 'after_completion',
+            'description': 'scout-2',
+            'startedAtMs': 1764850000000,
+          },
+          {
+            'sessionId': 'root',
+            'toolCallId': 'call_wait',
+            'taskId': 'call_wait',
+            'kind': 'monitor',
+            'lifecycle': 'while_running',
+            'description': 'Swarm board',
+            'startedAtMs': 1764850000000,
+          },
+        ],
+      })!;
+      expect(snap.watches, hasLength(2));
+      expect(snap.watches.first.watch.kind, AcpBackgroundWatchKind.swarm);
+      expect(
+        snap.watches.first.watch.lifecycle,
+        AcpWatchLifecycle.afterCompletion,
+      );
+      expect(snap.watches.first.watch.memberIndex, 2);
+      expect(snap.watches.first.watch.description, 'scout-2');
+      expect(snap.watches.last.watch.lifecycle, AcpWatchLifecycle.whileRunning);
+      expect(snap.watches.last.watch.memberIndex, isNull);
+    });
   });
 }

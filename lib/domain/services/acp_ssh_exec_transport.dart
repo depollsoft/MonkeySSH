@@ -64,6 +64,7 @@ Future<AcpExecSessionListResult> listRemoteAcpSessionsOverExec(
   required Duration timeout,
   required int max,
   List<String?> workingDirectories = const <String?>[null],
+  AcpSessionArchiveFilter? archived,
   int? maxPagesPerDirectory,
   bool continueOnListError = false,
   bool destroyAbandonedExec = false,
@@ -91,6 +92,15 @@ Future<AcpExecSessionListResult> listRemoteAcpSessionsOverExec(
         hadError: false,
       );
     }
+    final supportsArchive = initialization.agentCapabilities.session.archive;
+    if (archived == AcpSessionArchiveFilter.only && !supportsArchive) {
+      return (
+        supported: true,
+        sessions: const <AcpSessionInfo>[],
+        hadError: false,
+      );
+    }
+    final effectiveArchived = supportsArchive ? archived : null;
 
     final sessionsById = <String, AcpSessionInfo>{};
     var hadError = false;
@@ -108,6 +118,7 @@ Future<AcpExecSessionListResult> listRemoteAcpSessionsOverExec(
           result = await client.listSessions(
             cwd: cwd,
             cursor: cursor,
+            archived: effectiveArchived,
             timeout: timeout,
           );
         } on AcpProtocolException {

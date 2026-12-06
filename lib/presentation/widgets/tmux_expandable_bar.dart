@@ -48,22 +48,21 @@ Widget buildNativeAcpHandleIcon({
   required AgentLaunchTool? tool,
 }) {
   final color = theme.colorScheme.primary;
-  return SizedBox(
-    width: 22,
-    height: 20,
+  return SizedBox.square(
+    dimension: AcpCardMetrics.leadingExtent,
     child: Stack(
       clipBehavior: Clip.none,
-      alignment: Alignment.centerLeft,
+      alignment: Alignment.center,
       children: [
         AgentToolIcon(
           key: const ValueKey('native-acp-handle-icon'),
           tool: tool,
-          size: 16,
+          size: AcpCardMetrics.leadingExtent,
           color: color,
         ),
         Positioned(
-          right: 0,
-          bottom: 0,
+          right: -3,
+          bottom: -2,
           child: AcpNativeBadge(
             key: const ValueKey('native-acp-handle-indicator'),
             color: color,
@@ -81,6 +80,10 @@ Widget buildTmuxExpandableBarTestHost({
   required WidgetRef ref,
   required SshSession session,
   required RemoteMultiplexerService remoteMultiplexerService,
+  AcpSessionKey? activeNativeAcpSessionKey,
+  AcpChatActionsController? nativeChatActions,
+  RemoteMuxBackend activeMuxBackend = RemoteMuxBackend.tmux,
+  bool initiallyExpanded = true,
   void Function(
     SshSession session,
     String sessionName, {
@@ -95,10 +98,12 @@ Widget buildTmuxExpandableBarTestHost({
   recoveryGeneration: 0,
   isProUser: false,
   startClisInYoloMode: false,
-  initiallyExpanded: true,
+  initiallyExpanded: initiallyExpanded,
   ref: ref,
   remoteMultiplexerService: remoteMultiplexerService,
-  activeMuxBackend: RemoteMuxBackend.tmux,
+  activeMuxBackend: activeMuxBackend,
+  activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+  nativeChatActions: nativeChatActions,
   onAction: (_) async {},
   onExpandedChanged: (_) {},
   onSidebarDragOffsetChanged: (_) {},
@@ -134,6 +139,7 @@ class _TmuxExpandableBar extends StatefulWidget {
     this.hostLabel,
     this.scopeWorkingDirectory,
     this.activeNativeAcpSessionKey,
+    this.nativeChatActions,
     this.onWindowsChanged,
     this.onWindowStateChanged,
     this.onActiveWindowTerminalModeChanged,
@@ -234,6 +240,9 @@ class _TmuxExpandableBar extends StatefulWidget {
 
   /// Native ACP session currently replacing the terminal viewport.
   final AcpSessionKey? activeNativeAcpSessionKey;
+
+  /// Controller carrying the active native chat's ongoing-activity chip.
+  final AcpChatActionsController? nativeChatActions;
 
   /// Height of the collapsed handle bar. The terminal adds this as
   /// bottom padding so the handle sits over empty space.
@@ -544,7 +553,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           before.providerLabel != after.providerLabel ||
           before.cwd != after.cwd ||
           before.isLive != after.isLive ||
-          piUsageModelProvider(before) != piUsageModelProvider(after) ||
+          usageModelProviderForSession(before) !=
+              usageModelProviderForSession(after) ||
           AcpActivitySnapshot.fromSession(before) !=
               AcpActivitySnapshot.fromSession(after)) {
         return false;
@@ -1773,7 +1783,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         : null;
     final activeNativeTool = activeNative == null
         ? null
-        : agentLaunchToolForAcpProviderId(activeNative.key.providerId);
+        : agentToolForBuiltinAcpProviderId(activeNative.key.providerId);
     final tooltip = _expanded
         ? 'Collapse tmux windows'
         : 'Show tmux windows: $label';
@@ -1790,63 +1800,114 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
 
   Widget _buildHandleBar(ThemeData theme) {
     final presentation = _resolveHandlePresentation(theme);
+    final activityListenable = widget.activeNativeAcpSessionKey != null
+        ? widget.nativeChatActions?.activityChip
+        : null;
 
-    return Semantics(
-      button: true,
-      toggled: _expanded,
-      label: 'tmux windows: ${presentation.label}',
-      hint: _expanded
-          ? 'Double tap to collapse the tmux window list'
-          : 'Double tap to show tmux windows',
-      child: Tooltip(
-        message: presentation.tooltip,
-        child: GestureDetector(
-          key: const ValueKey('tmux-handle-bar'),
-          behavior: HitTestBehavior.opaque,
-          onTap: _toggleExpanded,
-          child: SizedBox(
-            height: _TmuxExpandableBar.handleHeight,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Row(
+    Widget buildRow(AcpChatActivityChip? activityChip) => GestureDetector(
+      key: const ValueKey('tmux-handle-bar'),
+      behavior: HitTestBehavior.opaque,
+      excludeFromSemantics: true,
+      onTap: _toggleExpanded,
+      child: SizedBox(
+        height: _TmuxExpandableBar.handleHeight,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: kAcpMessageThreadPadding.left + AcpCardMetrics.inset,
+          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final maxChipWidth = (constraints.maxWidth * 0.48).clamp(
+                88.0,
+                190.0,
+              );
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  presentation.icon,
-                  const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      presentation.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                        fontWeight: FontWeight.w600,
+                    child: Semantics(
+                      container: true,
+                      button: true,
+                      toggled: _expanded,
+                      onTap: _toggleExpanded,
+                      label: 'tmux windows: ${presentation.label}',
+                      hint: _expanded
+                          ? 'Double tap to collapse the tmux window list'
+                          : 'Double tap to show tmux windows',
+                      child: Tooltip(
+                        message: presentation.tooltip,
+                        child: Row(
+                          children: [
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: AcpCardMetrics.leadingExtent,
+                                minHeight: AcpCardMetrics.leadingExtent,
+                              ),
+                              child: Center(
+                                widthFactor: 1,
+                                heightFactor: 1,
+                                child: presentation.icon,
+                              ),
+                            ),
+                            const SizedBox(width: AcpCardMetrics.leadingGap),
+                            Expanded(
+                              child: ExcludeSemantics(
+                                child: Text(
+                                  presentation.label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.onSurfaceVariant.withAlpha(110),
-                      borderRadius: BorderRadius.circular(999),
+                  if (activityChip != null) ...[
+                    const SizedBox(width: FluttyTheme.spacingSm),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: maxChipWidth),
+                      child: _TmuxHandleActivityChip(
+                        chip: activityChip,
+                        onTap: () {
+                          collapseIfExpanded();
+                          activityChip.onTap();
+                        },
+                      ),
                     ),
-                    child: const SizedBox(width: 28, height: 4),
-                  ),
-                  const SizedBox(width: 8),
-                  AnimatedRotation(
-                    duration: const Duration(milliseconds: 300),
-                    turns: _expanded ? 0.5 : 0,
-                    child: Icon(
-                      Icons.keyboard_arrow_up,
-                      size: 20,
-                      color: theme.colorScheme.onSurfaceVariant,
+                  ],
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  ExcludeSemantics(
+                    child: Center(
+                      widthFactor: 1,
+                      child: AnimatedRotation(
+                        duration: const Duration(milliseconds: 300),
+                        turns: _expanded ? 0.5 : 0,
+                        child: Icon(
+                          Icons.expand_less,
+                          size: AcpCardMetrics.disclosureSize,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
                     ),
                   ),
                 ],
-              ),
-            ),
+              );
+            },
           ),
         ),
       ),
+    );
+
+    if (activityListenable == null) return buildRow(null);
+    return ValueListenableBuilder<AcpChatActivityChip?>(
+      valueListenable: activityListenable,
+      builder: (_, chip, _) => buildRow(chip),
     );
   }
 
@@ -1938,7 +1999,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         session: widget.session,
         tool: tool,
         modelProvider: nativeWindowIndex != null
-            ? piUsageModelProvider(_activeNativeAcpEntry)
+            ? usageModelProviderForSession(_activeNativeAcpEntry)
             : activeTmuxWindow(_displayedWindows ?? const [])
                   ?.agentModelProvider,
         diameter: diameter,
@@ -2085,15 +2146,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final isActive = window.isNativeAcp
         ? activeNativeKey?.bridgeId == window.nativeAcpBridgeId
         : window.isActive && activeNativeKey == null;
-    final windowTool = window.isNativeAcp
-        ? agentLaunchToolForAcpProviderId(window.nativeAcpProviderId!)
-        : window.foregroundAgentTool;
+    final windowTool = window.displayAgentTool;
     final nativeSession = window.isNativeAcp
         ? _sessionForNativeWindow(window)
         : null;
     final progress = _progressForWindow(window);
     final title = _redactStoreScreenshotIdentities
-        ? _storeScreenshotWindowTitle(window)
+        ? storeScreenshotWindowTitle(window)
         : nativeSession == null
         ? (window.agentSessionDisplayTitle ??
               _recentNativeWindowTitle(window) ??
@@ -2348,7 +2407,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   ) {
     final key = entry.key;
     final windowIndex = _nativeAcpWindowIndex(entry);
-    final agentTool = agentLaunchToolForAcpProviderId(key.providerId);
+    final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
     final isActive = widget.activeNativeAcpSessionKey == key;
     final activity = acpSessionActivityDisplay(entry);
     final identityColor = agentWindowIdentityColor(
@@ -2454,7 +2513,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
 
   Future<void> _confirmCloseWindow(TmuxWindow window) async {
     final title = _redactStoreScreenshotIdentities
-        ? _storeScreenshotWindowTitle(window)
+        ? storeScreenshotWindowTitle(window)
         : window.displayTitle;
     final confirmed = await confirmMuxWindowClose(
       context: context,
@@ -2509,7 +2568,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         isActive: isActive,
         showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
         displayTitle: _redactStoreScreenshotIdentities
-            ? _storeScreenshotWindowTitle(window)
+            ? storeScreenshotWindowTitle(window)
             : null,
         fallbackTitle: _recentNativeWindowTitle(window),
       ),
@@ -2545,10 +2604,124 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   }
 }
 
+/// Compact ongoing-activity pill tucked inside the collapsed MonkeyMux bottom
+/// handle bar so live work stays one tap away without stacking a separate bar
+/// above the chat composer.
+class _TmuxHandleActivityChip extends StatelessWidget {
+  const _TmuxHandleActivityChip({required this.chip, required this.onTap});
+
+  final AcpChatActivityChip chip;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final fill = chip.needsInput
+        ? scheme.errorContainer
+        : chip.muted
+        ? scheme.surfaceContainerLow
+        : Color.alphaBlend(
+            scheme.primary.withValues(alpha: isDark ? 0.14 : 0.09),
+            scheme.surfaceContainerLow,
+          );
+    final borderColor = chip.needsInput
+        ? scheme.error.withValues(alpha: 0.45)
+        : chip.muted
+        ? scheme.outlineVariant
+        : Color.alphaBlend(
+            scheme.primary.withValues(alpha: isDark ? 0.30 : 0.24),
+            scheme.outlineVariant,
+          );
+    final iconColor = chip.needsInput
+        ? scheme.onErrorContainer
+        : chip.muted
+        ? legibleColor(scheme.onSurfaceVariant, background: fill)
+        : legibleColor(scheme.primary, background: fill);
+    final textColor = chip.needsInput
+        ? scheme.onErrorContainer
+        : chip.muted
+        ? legibleColor(scheme.onSurfaceVariant, background: fill)
+        : scheme.onSurface;
+    final summaryText = chip.plainText;
+    final labelStyle = (theme.textTheme.labelMedium ?? const TextStyle())
+        .copyWith(fontSize: 12, fontWeight: FontWeight.w600, color: textColor);
+    final monoStyle = FluttyTheme.monoStyle.copyWith(
+      fontSize: 11.5,
+      fontWeight: FontWeight.w600,
+      color: textColor,
+    );
+
+    return Semantics(
+      container: true,
+      button: true,
+      onTap: onTap,
+      label: 'Ongoing activity: $summaryText',
+      hint: 'Show active tasks and subagents',
+      child: ExcludeSemantics(
+        child: Tooltip(
+          message: 'Show ongoing activity: $summaryText',
+          child: GestureDetector(
+            key: const ValueKey('tmux-handle-activity-chip'),
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: SizedBox(
+              height: _TmuxExpandableBar.handleHeight,
+              child: Center(
+                widthFactor: 1,
+                child: Material(
+                  color: fill,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(999),
+                    side: BorderSide(color: borderColor),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onTap,
+                    borderRadius: BorderRadius.circular(999),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(chip.icon, size: 14, color: iconColor),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text.rich(
+                              buildAcpActivitySummarySpan(
+                                label: chip.label,
+                                counter: chip.counter,
+                                counterLeads: chip.counterLeads,
+                                labelStyle: labelStyle,
+                                monoStyle: monoStyle,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Store-safe window title that brands by detected agent without private names.
-String _storeScreenshotWindowTitle(TmuxWindow window) {
+@visibleForTesting
+String storeScreenshotWindowTitle(TmuxWindow window) {
   final tool =
-      window.foregroundAgentTool ??
+      window.displayAgentTool ??
       agentLaunchToolForCommandName(window.name) ??
       agentLaunchToolForCommandText(window.name);
   if (tool != null) {

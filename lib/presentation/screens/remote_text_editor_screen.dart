@@ -139,6 +139,7 @@ Widget buildRemoteTextEditorScreenForTesting({
   required TextEditingController controller,
   required Future<void> Function(String text) onSave,
   String? filePath,
+  bool isNewFile = false,
   RemoteEditorConflictHandler? conflictHandler,
   ScrollController? horizontalScrollController,
   TerminalThemeData? terminalTheme,
@@ -148,6 +149,7 @@ Widget buildRemoteTextEditorScreenForTesting({
 }) => RemoteTextEditorScreen(
   fileName: fileName,
   filePath: filePath,
+  isNewFile: isNewFile,
   controller: controller,
   onSave: onSave,
   conflictHandler: conflictHandler,
@@ -190,6 +192,7 @@ class RemoteTextEditorScreen extends StatefulWidget {
     required this.fontFamily,
     required this.initialFontSize,
     this.filePath,
+    this.isNewFile = false,
     this.conflictHandler,
     this.horizontalScrollController,
     this.terminalTheme,
@@ -202,6 +205,9 @@ class RemoteTextEditorScreen extends StatefulWidget {
 
   /// Full remote path shown in the app bar when available.
   final String? filePath;
+
+  /// Whether this file is being created and has not been saved to the host yet.
+  final bool isNewFile;
 
   /// Text controller for the editable content.
   final TextEditingController controller;
@@ -237,6 +243,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   bool _wrapLines = false;
   bool _previewing = false;
   bool _saving = false;
+  late bool _isNewFile;
   late FocusNode _editorFocusNode;
   late double _fontSize;
   late ScrollController _horizontalScrollController;
@@ -298,6 +305,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   @override
   void initState() {
     super.initState();
+    _isNewFile = widget.isNewFile;
     _editorFocusNode = FocusNode();
     _fontSize = clampRemoteEditorFontSize(widget.initialFontSize);
     _horizontalScrollController =
@@ -327,6 +335,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       oldWidget.controller.removeListener(_handleControllerChanged);
       _ensureInitialSelectionIsVisibleFromStart(widget.controller);
       _initialText = widget.controller.text;
+      _isNewFile = widget.isNewFile;
       widget.controller.addListener(_handleControllerChanged);
       _cachedText = null;
       _cachedSelection = null;
@@ -680,6 +689,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       );
       setState(() {
         _initialText = text;
+        _isNewFile = false;
         _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
       });
@@ -1118,7 +1128,8 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     final previewBuilder = widget.previewBuilder;
     final previewing = _previewing && previewBuilder != null;
     // One title for both modes; the toggle says which one is showing.
-    final title = 'Edit ${widget.filePath ?? widget.fileName}';
+    final title =
+        '${_isNewFile ? 'New' : 'Edit'} ${widget.filePath ?? widget.fileName}';
 
     return Theme(
       data: theme.copyWith(

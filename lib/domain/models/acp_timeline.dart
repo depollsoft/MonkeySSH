@@ -4,10 +4,12 @@ import 'dart:math' as math;
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
+import '../services/acp_v2_terminal_decoder.dart';
 import 'acp_attachment.dart';
 import 'acp_content.dart';
 import 'acp_json.dart';
 import 'acp_session_cursors.dart';
+import 'acp_tool_meta.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
 
@@ -71,25 +73,6 @@ final class AcpTimelineLimits {
 
   /// Maximum approximate total bytes retained across the whole timeline.
   final int maxTotalBytes;
-}
-
-/// Role of a streamed ACP message in the domain timeline.
-String? _claudeParentToolUseId(Map<String, Object?> meta) {
-  final claude = meta['claudeCode'];
-  if (claude is! Map) {
-    return null;
-  }
-  final value = claude['parentToolUseId'];
-  return value is String &&
-          value.isNotEmpty &&
-          value.length <= acpMaxIdentifierCharacters
-      ? value
-      : null;
-}
-
-bool _claudeSubagent(Map<String, Object?> meta) {
-  final claude = meta['claudeCode'];
-  return claude is Map && claude['subagent'] == true;
 }
 
 /// Identifier prefix of prompts this client appends before the agent echoes
@@ -284,6 +267,50 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   );
 }
 
+/// Image results reported in typed tool content, before history drops bytes.
+enum AcpToolImageResults {
+  /// No image was reported in typed content.
+  none,
+
+  /// Exactly one image was reported and it is visible to the user.
+  single,
+
+  /// Multiple visible images cannot be paired with a single read location.
+  multiple,
+
+  /// At least one image excludes the user. Raw duplicates have no reliable audience.
+  restricted;
+
+  AcpToolImageResults _append(AcpToolContent item) {
+    if (this == restricted) return restricted;
+    final added = _from(<AcpToolContent>[item]);
+    return switch (added) {
+      none => this,
+      restricted => restricted,
+      single => this == none ? single : multiple,
+      multiple => multiple,
+    };
+  }
+
+  static AcpToolImageResults _from(List<AcpToolContent> content) {
+    var result = none;
+    for (final item in content) {
+      if (item case AcpToolContentBlock(
+        content: AcpImageContent(:final annotations),
+      )) {
+        final audience = annotations?.audience;
+        if (audience != null &&
+            audience.isNotEmpty &&
+            !audience.contains('user')) {
+          return restricted;
+        }
+        result = result == none ? single : multiple;
+      }
+    }
+    return result;
+  }
+}
+
 /// A single tool call assembled by merging its initial `tool_call` update with
 /// every later `tool_call_update` that shares the same tool-call identifier.
 @immutable
@@ -298,9 +325,11 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.toolKind,
     this.status,
     List<AcpToolContent> content = const <AcpToolContent>[],
+    AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     this.rawInput,
     this.rawOutput,
+    this.canCancel = false,
     this.parentToolCallId,
     this.isSubagent = false,
     AcpJsonMap meta = const <String, Object?>{},
@@ -316,6 +345,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.streamedTerminalExitCode,
     this.streamedTerminalSignal,
   }) : content = List<AcpToolContent>.unmodifiable(content),
+       imageResults = imageResults ?? AcpToolImageResults._from(content),
        locations = List<AcpToolLocation>.unmodifiable(locations),
        meta = meta.isEmpty
            ? const <String, Object?>{}
@@ -346,6 +376,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Latest known content payloads.
   final List<AcpToolContent> content;
 
+  /// Count and visibility of image results, retained even when [content] is trimmed.
+  final AcpToolImageResults imageResults;
+
   /// Latest known associated file locations.
   final List<AcpToolLocation> locations;
 
@@ -354,6 +387,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
 
   /// Latest opaque raw output.
   final Object? rawOutput;
+
+  /// Whether the agent allows cancelling this tool call via `tool_call/cancel`
+  /// (ACP v2 `capabilities.cancel`).
+  final bool canCancel;
 
   /// Launching tool call for a nested subagent update, when present.
   final String? parentToolCallId;
@@ -525,12 +562,14 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       status: nextStatus,
       content: nextContent,
       locations: nextLocations,
+      imageResults: update.content == null ? imageResults : null,
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
+      canCancel: update.hasCapabilities ? update.canCancel : canCancel,
       parentToolCallId: child == null
-          ? (_claudeParentToolUseId(update.meta) ?? parentToolCallId)
+          ? (acpMetaParentToolCallId(update.meta) ?? parentToolCallId)
           : acpChildGroup(child),
-      isSubagent: isSubagent || _claudeSubagent(update.meta),
+      isSubagent: isSubagent || acpMetaIsSubagent(update.meta),
       meta: nextMeta,
       mcpUiAttachments: mergedAttachments,
       startedAt: nextStartedAt,
@@ -550,6 +589,77 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     return mergedEntry;
   }
 
+  /// Returns a copy with [item] appended to [content] (ACP v2
+  /// `tool_call_content_chunk`).
+  AcpToolCallEntry appendToolContent(
+    AcpToolContent item, {
+    DateTime? timestamp,
+  }) => AcpToolCallEntry(
+    toolCallId: toolCallId,
+    order: order,
+    title: title,
+    name: name,
+    reason: reason,
+    toolKind: toolKind,
+    status: status,
+    content: [...content, item],
+    imageResults: imageResults._append(item),
+    locations: locations,
+    rawInput: rawInput,
+    rawOutput: rawOutput,
+    canCancel: canCancel,
+    parentToolCallId: parentToolCallId,
+    isSubagent: isSubagent,
+    meta: meta,
+    mcpUiAttachments: mcpUiAttachments,
+    startedAt: startedAt ?? (!_isTerminalToolStatus(status) ? timestamp : null),
+    updatedAt: timestamp ?? updatedAt,
+    completedAt: completedAt,
+    streamUpdateCount: streamUpdateCount + 1,
+    streamedTerminalOutput: streamedTerminalOutput,
+    streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
+    streamedTerminalId: streamedTerminalId,
+    streamedTerminalCwd: streamedTerminalCwd,
+    streamedTerminalExitCode: streamedTerminalExitCode,
+    streamedTerminalSignal: streamedTerminalSignal,
+  );
+
+  /// Returns a copy synced with an ACP v2 agent-owned display terminal state.
+  AcpToolCallEntry withDisplayTerminal(AcpDisplayTerminal terminal) =>
+      AcpToolCallEntry(
+        toolCallId: toolCallId,
+        order: order,
+        title: title,
+        name: name,
+        reason: reason,
+        toolKind: toolKind,
+        status: status,
+        content: content,
+        locations: locations,
+        imageResults: imageResults,
+        rawInput: rawInput,
+        rawOutput: rawOutput,
+        canCancel: canCancel,
+        parentToolCallId: parentToolCallId,
+        isSubagent: isSubagent,
+        meta: meta,
+        mcpUiAttachments: mcpUiAttachments,
+        startedAt: startedAt,
+        updatedAt: updatedAt,
+        completedAt: completedAt,
+        streamUpdateCount: streamUpdateCount,
+        streamedTerminalOutput: terminal.output.isEmpty
+            ? (terminal.outputTruncated ? '' : null)
+            : terminal.output,
+        streamedTerminalOutputTruncated: terminal.outputTruncated,
+        streamedTerminalId: terminal.terminalId,
+        streamedTerminalCwd: terminal.cwd ?? streamedTerminalCwd,
+        streamedTerminalExitCode:
+            terminal.exitStatus?.exitCode ?? streamedTerminalExitCode,
+        streamedTerminalSignal:
+            terminal.exitStatus?.signal ?? streamedTerminalSignal,
+      );
+
   /// Returns a copy with updated [mcpUiAttachments] and optional status/raw
   /// payload overrides.
   AcpToolCallEntry withMcpUiAttachments(
@@ -567,8 +677,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status ?? this.status,
     content: content,
     locations: locations,
+    imageResults: imageResults,
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
+    canCancel: canCancel,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -596,6 +708,8 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           reason == other.reason &&
           toolKind == other.toolKind &&
           status == other.status &&
+          imageResults == other.imageResults &&
+          canCancel == other.canCancel &&
           const DeepCollectionEquality().equals(rawInput, other.rawInput) &&
           const DeepCollectionEquality().equals(rawOutput, other.rawOutput) &&
           parentToolCallId == other.parentToolCallId &&
@@ -630,6 +744,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     name,
     toolKind,
     status,
+    imageResults,
     const DeepCollectionEquality().hash(rawInput),
     const DeepCollectionEquality().hash(rawOutput),
     parentToolCallId,
@@ -642,6 +757,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     streamedTerminalOutputTruncated,
     Object.hash(
       reason,
+      canCancel,
       streamedTerminalId,
       streamedTerminalCwd,
       streamedTerminalExitCode,
@@ -666,6 +782,7 @@ final class AcpActivityRecord extends AcpTimelineEntry {
     required this.fields,
     required this.body,
     this.contentRevision = 0,
+    this.updateSequence = 0,
   });
   @override
   final int order;
@@ -684,6 +801,12 @@ final class AcpActivityRecord extends AcpTimelineEntry {
 
   /// Fingerprint of the latest full activity-body replacement, between chunks.
   final int contentRevision;
+
+  /// Monotonic sequence number of the latest update that touched this record.
+  ///
+  /// Because records stay at their first-seen [order] when patched in place,
+  /// [updateSequence] identifies which record was updated most recently.
+  final int updateSequence;
 
   /// Content assembled from snapshots and streamed chunks.
   final AcpMessageEntry body;
@@ -723,6 +846,77 @@ String? _normalizeChildLabel(Object? value) {
       : trimmed;
 }
 
+/// Immutable snapshot of an ACP v2 agent-owned display terminal
+/// (`terminal_update` + `terminal_output_chunk`).
+@immutable
+final class AcpDisplayTerminal {
+  /// Creates a display terminal snapshot.
+  const AcpDisplayTerminal({
+    required this.terminalId,
+    this.command,
+    this.cwd,
+    this.size,
+    this.output = '',
+    this.outputTruncated = false,
+    this.exitStatus,
+    this.canCancel = false,
+  });
+
+  /// Terminal identifier.
+  final String terminalId;
+
+  /// Command line (never logged).
+  final String? command;
+
+  /// Working directory (never logged).
+  final String? cwd;
+
+  /// Terminal dimensions.
+  final AcpTerminalSize? size;
+
+  /// Bounded UTF-8 decoded output (never logged).
+  final String output;
+
+  /// Whether earlier output was dropped to stay within memory limits.
+  final bool outputTruncated;
+
+  /// Terminal exit status, once exited.
+  final AcpDisplayTerminalExitStatus? exitStatus;
+
+  /// Whether `terminal/cancel` is allowed for this terminal.
+  final bool canCancel;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpDisplayTerminal &&
+          terminalId == other.terminalId &&
+          command == other.command &&
+          cwd == other.cwd &&
+          size == other.size &&
+          output == other.output &&
+          outputTruncated == other.outputTruncated &&
+          exitStatus == other.exitStatus &&
+          canCancel == other.canCancel;
+
+  @override
+  int get hashCode => Object.hash(
+    terminalId,
+    command,
+    cwd,
+    size,
+    output,
+    outputTruncated,
+    exitStatus,
+    canCancel,
+  );
+
+  // Never include command, cwd, or output.
+  @override
+  String toString() =>
+      'AcpDisplayTerminal(canCancel: $canCancel, exited: ${exitStatus != null})';
+}
+
 /// Immutable snapshot of a session's normalized in-memory timeline.
 @immutable
 final class AcpTimeline {
@@ -735,9 +929,12 @@ final class AcpTimeline {
     this.source,
     this.cursors = const AcpSessionCursors.empty(),
     Map<String, AcpChildLabel> childLabels = const {},
+    Map<String, AcpDisplayTerminal> terminals = const {},
+    this.legacyPlanUpdateSequence = 0,
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
        queuedPrompts = List.unmodifiable(queuedPrompts),
-       childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels);
+       childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels),
+       terminals = Map<String, AcpDisplayTerminal>.unmodifiable(terminals);
 
   /// Creates the shared empty timeline.
   const AcpTimeline.empty()
@@ -746,7 +943,9 @@ final class AcpTimeline {
       overflowed = false,
       source = null,
       cursors = const AcpSessionCursors.empty(),
-      childLabels = const <String, AcpChildLabel>{};
+      childLabels = const <String, AcpChildLabel>{},
+      terminals = const <String, AcpDisplayTerminal>{},
+      legacyPlanUpdateSequence = 0;
 
   /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
@@ -774,6 +973,15 @@ final class AcpTimeline {
   /// this timeline, retained even after its launch record is trimmed.
   final Map<String, AcpChildLabel> childLabels;
 
+  /// Latest ACP v2 agent-owned display terminal snapshots keyed by scoped
+  /// terminal identifier (`terminalId` for root, scoped for child sessions).
+  final Map<String, AcpDisplayTerminal> terminals;
+
+  /// Monotonic sequence assigned to the most recent root ACP v1 [AcpPlanUpdate]
+  /// from the same counter as [AcpActivityRecord.updateSequence], so newer v2
+  /// `plan_update` records and v1 plans stay strictly ordered.
+  final int legacyPlanUpdateSequence;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
@@ -786,6 +994,7 @@ final class AcpTimeline {
       other is AcpTimeline &&
           overflowed == other.overflowed &&
           cursors == other.cursors &&
+          legacyPlanUpdateSequence == other.legacyPlanUpdateSequence &&
           const ListEquality<AcpTimelineEntry>().equals(
             entries,
             other.entries,
@@ -797,15 +1006,21 @@ final class AcpTimeline {
           const MapEquality<String, AcpChildLabel>().equals(
             childLabels,
             other.childLabels,
+          ) &&
+          const MapEquality<String, AcpDisplayTerminal>().equals(
+            terminals,
+            other.terminals,
           );
 
   @override
   int get hashCode => Object.hash(
     overflowed,
     cursors,
+    legacyPlanUpdateSequence,
     const ListEquality<AcpTimelineEntry>().hash(entries),
     const ListEquality<AcpMessageEntry>().hash(queuedPrompts),
     const MapEquality<String, AcpChildLabel>().hash(childLabels),
+    const MapEquality<String, AcpDisplayTerminal>().hash(terminals),
   );
 }
 
@@ -977,10 +1192,25 @@ int _approximateToolContentBytes(AcpToolContent content) =>
           AcpToolContentBlock(:final content) => approximateContentBlockBytes(
             content,
           ),
-          AcpToolDiff(:final path, :final oldText, :final newText) =>
+          AcpToolDiff(
+            :final path,
+            :final oldText,
+            :final newText,
+            :final changes,
+            :final patch,
+          ) =>
             _utf8ByteLength(path) +
                 _utf8ByteLength(oldText ?? '') +
-                _utf8ByteLength(newText),
+                _utf8ByteLength(newText) +
+                (patch == null ? 0 : _utf8ByteLength(patch.text) + 16) +
+                changes.fold<int>(
+                  0,
+                  (sum, c) =>
+                      sum +
+                      _utf8ByteLength(c.path) +
+                      _utf8ByteLength(c.oldPath ?? '') +
+                      32,
+                ),
           AcpToolTerminal(:final terminalId) => terminalId.length + 16,
           AcpToolSessionReference(:final sessionId) => sessionId.length + 16,
           AcpUnknownToolContent(:final raw) => _approximateJsonBytes(raw),
@@ -1110,13 +1340,15 @@ final class _PromptEcho {
       bytes = other.bytes,
       index = other.index,
       textOffset = other.textOffset,
-      remoteId = other.remoteId;
+      remoteId = other.remoteId,
+      remoteIdAuthoritative = other.remoteIdAuthoritative;
 
   final List<AcpContentBlock> blocks;
   final int bytes;
   int index = 0;
   int textOffset = 0;
   String? remoteId;
+  bool remoteIdAuthoritative = false;
 
   bool get complete => index == blocks.length;
 
@@ -1151,6 +1383,106 @@ final class _PromptEcho {
   }
 }
 
+/// Snapshot of a pending local prompt's live echo progress.
+@immutable
+final class AcpPendingPromptEcho {
+  /// Creates a snapshot of a pending local prompt's live echo progress.
+  const AcpPendingPromptEcho({
+    required this.localMessageId,
+    required this.index,
+    required this.textOffset,
+    this.remoteMessageId,
+    this.remoteMessageIdAuthoritative = false,
+    this.fromAmbiguousOther = false,
+  });
+
+  /// Local message identifier awaiting echo completion.
+  final String localMessageId;
+
+  /// Index of the next content block awaiting echo matching.
+  final int index;
+
+  /// Character offset within the current text block already matched.
+  final int textOffset;
+
+  /// Remote message identifier already observed for this echo, if any.
+  final String? remoteMessageId;
+
+  /// Whether [remoteMessageId] was confirmed by a prompt acknowledgement.
+  final bool remoteMessageIdAuthoritative;
+
+  /// Whether [index], [textOffset], and [remoteMessageId] came from an
+  /// ambiguous chunk match shared with a prompt of different content.
+  final bool fromAmbiguousOther;
+}
+
+final class _EchoedRemoteUserMessage {
+  _EchoedRemoteUserMessage({
+    required this.localMessageId,
+    List<AcpContentBlock>? originalLocalContent,
+    this.authoritative = false,
+    List<AcpContentBlock>? editedContent,
+  }) : _originalLocalContent = authoritative || originalLocalContent == null
+           ? null
+           : List<AcpContentBlock>.unmodifiable(originalLocalContent),
+       _editedContent = authoritative || editedContent == null
+           ? null
+           : List<AcpContentBlock>.unmodifiable(editedContent) {
+    _retainedBytes =
+        _approximateBlocksBytes(_originalLocalContent) +
+        _approximateBlocksBytes(_editedContent);
+  }
+
+  String localMessageId;
+  bool authoritative;
+  List<AcpContentBlock>? _originalLocalContent;
+  List<AcpContentBlock>? _editedContent;
+  int _retainedBytes = 0;
+
+  List<AcpContentBlock>? get originalLocalContent => _originalLocalContent;
+  List<AcpContentBlock>? get editedContent => _editedContent;
+  int get retainedBytes => _retainedBytes;
+
+  void setEditedContent(List<AcpContentBlock>? blocks) {
+    if (authoritative || blocks == null) {
+      _editedContent = null;
+    } else {
+      _editedContent = List<AcpContentBlock>.unmodifiable(blocks);
+    }
+    _retainedBytes =
+        _approximateBlocksBytes(_originalLocalContent) +
+        _approximateBlocksBytes(_editedContent);
+  }
+
+  void markAuthoritative() {
+    authoritative = true;
+    releasePayloads();
+  }
+
+  void releasePayloads() {
+    _originalLocalContent = null;
+    _editedContent = null;
+    _retainedBytes = 0;
+  }
+
+  static int _approximateBlocksBytes(List<AcpContentBlock>? blocks) {
+    if (blocks == null) return 0;
+    return blocks.fold<int>(
+      0,
+      (total, block) => total + approximateContentBlockBytes(block),
+    );
+  }
+}
+
+final class _DisplacedRemoteUserEcho {
+  _DisplacedRemoteUserEcho({required this.binding, this.partialEcho});
+
+  final _EchoedRemoteUserMessage binding;
+  final _PromptEcho? partialEcho;
+
+  int get retainedBytes => binding.retainedBytes + (partialEcho?.bytes ?? 0);
+}
+
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
 ///
 /// The builder groups user/agent/thought content chunks by message identifier
@@ -1180,6 +1512,8 @@ class AcpTimelineBuilder {
   final bool _recordTimestamps;
   final _queuedPrompts = <String, AcpMessageEntry>{};
   int _nextOrder = 0;
+  int _nextActivityUpdateSequence = 0;
+  int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
   AcpJsonMap? _openTailMeta;
@@ -1193,11 +1527,20 @@ class AcpTimelineBuilder {
   // Several local prompts may share the chunks received so far. Their
   // speculative positions share the original content until one wins.
   final _ambiguousEchoes = <String, _PromptEcho>{};
+  // Remote user_message IDs already bound to local prompts when their first
+  // echo arrived (including before the prompt ACK correlates them).
+  final _echoedRemoteUserMessages = <String, _EchoedRemoteUserMessage>{};
+  final _authoritativeRemoteIdsByLocal = <String, String>{};
+  final _displacedEchoes = <String, _DisplacedRemoteUserEcho>{};
+  static const _kMaxEchoedRemoteUserMessageIds = 512;
+  static const _kMaxDisplacedEchoes = 64;
   bool _suppressingUserEcho = false;
   String? _suppressedUserEchoMessageId;
   final _cursors = AcpSessionCursorTracker();
   final _childLabels = <String, AcpChildLabel>{};
   final _evictedChildren = <String>{};
+  final _terminals = <String, _MutableDisplayTerminal>{};
+  static const _kMaxRetainedTerminals = 256;
 
   /// Latest `title` and `description` seen for each announced child session.
   Map<String, AcpChildLabel> get childLabels => Map.unmodifiable(_childLabels);
@@ -1277,6 +1620,527 @@ class AcpTimelineBuilder {
   void expectSteerEcho(String messageId, List<AcpContentBlock> content) =>
       _rememberPromptEcho(messageId, content);
 
+  /// Returns pending live echoes whose full content matches [content],
+  /// preserving any partial chunk progress and observed remote message ID.
+  List<AcpPendingPromptEcho> pendingPromptEchoesMatching(
+    List<AcpContentBlock> content,
+  ) {
+    if (_promptEchoes.isEmpty || content.isEmpty) return const [];
+    const equality = DeepCollectionEquality();
+    final matchingIds = <String>{};
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.blocks.length != content.length) continue;
+      var same = true;
+      for (var i = 0; i < content.length; i++) {
+        if (!equality.equals(value.blocks[i].toJson(), content[i].toJson())) {
+          same = false;
+          break;
+        }
+      }
+      if (same) matchingIds.add(key);
+    }
+    if (matchingIds.isEmpty) return const [];
+    final ambiguousHasOther = _ambiguousEchoes.keys.any(
+      (id) => !matchingIds.contains(id),
+    );
+    var usedAmbiguousProgress = false;
+    final matches = <AcpPendingPromptEcho>[];
+    for (final id in matchingIds) {
+      final ambiguous = !usedAmbiguousProgress ? _ambiguousEchoes[id] : null;
+      if (ambiguous != null) {
+        usedAmbiguousProgress = true;
+      }
+      final active = ambiguous ?? _promptEchoes[id]!;
+      matches.add(
+        AcpPendingPromptEcho(
+          localMessageId: id,
+          index: active.index,
+          textOffset: active.textOffset,
+          remoteMessageId: active.remoteId,
+          remoteMessageIdAuthoritative: active.remoteIdAuthoritative,
+          fromAmbiguousOther: ambiguous != null && ambiguousHasOther,
+        ),
+      );
+    }
+    return matches;
+  }
+
+  /// Returns the local user message identifier bound to [remoteMessageId]
+  /// when a live echo already matched it, or `null` otherwise.
+  String? localUserMessageIdForEchoedRemoteId(String remoteMessageId) =>
+      _echoedRemoteUserMessages[remoteMessageId]?.localMessageId;
+
+  /// Approximate bytes currently retained by speculative and displaced user
+  /// echo reconciliation caches (authoritative bindings release payloads).
+  @visibleForTesting
+  int get debugRetainedEchoCacheBytes => _retainedEchoCacheBytes();
+
+  /// Associates a local prompt with its acknowledged [remoteMessageId] so
+  /// pending echoes disambiguate immediately and any speculative prior
+  /// bindings (including pre-acknowledgement edits) are reconciled.
+  ///
+  /// Returns a fresh [AcpTimeline] snapshot when reconciliation updated visible
+  /// timeline entries or queued prompts, or `null` otherwise.
+  AcpTimeline? correlatePromptRemoteMessageId(
+    String localMessageId,
+    String remoteMessageId,
+  ) {
+    if (remoteMessageId.isEmpty || remoteMessageId == localMessageId) {
+      return null;
+    }
+    _rememberAuthoritativeLocalRemoteId(localMessageId, remoteMessageId);
+    var timelineChanged = false;
+
+    final displacedMatch = _displacedEchoes.remove(remoteMessageId);
+    final bindingForR =
+        displacedMatch?.binding ?? _echoedRemoteUserMessages[remoteMessageId];
+    String? displacedRemoteId;
+    _EchoedRemoteUserMessage? bindingForL;
+    for (final MapEntry(:key, :value) in _echoedRemoteUserMessages.entries) {
+      if (value.localMessageId == localMessageId && key != remoteMessageId) {
+        if (!value.authoritative) {
+          displacedRemoteId = key;
+          bindingForL = value;
+        }
+        break;
+      }
+    }
+
+    final stolenFromLocalId =
+        (displacedMatch == null &&
+            bindingForR != null &&
+            bindingForR.localMessageId != localMessageId &&
+            !bindingForR.authoritative)
+        ? bindingForR.localMessageId
+        : null;
+    final claimingR = displacedMatch != null || stolenFromLocalId != null;
+
+    if (displacedMatch == null &&
+        bindingForR != null &&
+        bindingForR.localMessageId == localMessageId) {
+      bindingForR.markAuthoritative();
+    }
+
+    if (claimingR || displacedRemoteId != null) {
+      var stolenPartial = displacedMatch?.partialEcho;
+      if (stolenFromLocalId != null) {
+        final existing = _promptEchoes[stolenFromLocalId];
+        if (existing != null && existing.remoteId == remoteMessageId) {
+          stolenPartial = _promptEchoes.remove(stolenFromLocalId);
+        }
+        _echoedRemoteUserMessages.remove(remoteMessageId);
+      }
+
+      _PromptEcho? displacedPartial;
+      if (displacedRemoteId != null) {
+        final existing = _promptEchoes[localMessageId];
+        if (existing != null && existing.remoteId == displacedRemoteId) {
+          displacedPartial = _promptEchoes.remove(localMessageId);
+        }
+        _echoedRemoteUserMessages.remove(displacedRemoteId);
+        if (_pendingLocalUserMessageId == localMessageId &&
+            _suppressedUserEchoMessageId == displacedRemoteId) {
+          _suppressingUserEcho = false;
+          _suppressedUserEchoMessageId = null;
+        }
+      }
+
+      _PromptEcho? localUnusedPending;
+      if (claimingR && bindingForR != null) {
+        final prevPending = _promptEchoes.remove(localMessageId);
+        if (prevPending != null &&
+            prevPending.remoteId != null &&
+            prevPending.remoteId != remoteMessageId &&
+            prevPending.remoteId != displacedRemoteId &&
+            !prevPending.remoteIdAuthoritative) {
+          localUnusedPending = prevPending;
+        }
+        _ambiguousEchoes.remove(localMessageId);
+        if (_ambiguousEchoes.length == 1 &&
+            _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
+          _commitEcho(_ambiguousEchoes.entries.single);
+          timelineChanged = true;
+        }
+        timelineChanged |= _attachEchoToLocal(
+          localMessageId: localMessageId,
+          remoteMessageId: remoteMessageId,
+          binding: bindingForR,
+          partialEcho: stolenPartial,
+          authoritative: true,
+        );
+      } else if (displacedRemoteId != null && bindingForL != null) {
+        final displacedOriginal = bindingForL.originalLocalContent;
+        if (displacedOriginal != null) {
+          if (bindingForL.editedContent != null) {
+            timelineChanged |= _setLocalUserEntryContent(
+              localMessageId,
+              displacedOriginal,
+            );
+          }
+          if (_hasLocalUserPrompt(localMessageId)) {
+            _promptEchoes[localMessageId] = _PromptEcho(displacedOriginal)
+              ..remoteId = remoteMessageId
+              ..remoteIdAuthoritative = true;
+          }
+        }
+      }
+
+      if (stolenFromLocalId != null && bindingForR != null) {
+        final stolenOriginal = bindingForR.originalLocalContent;
+        final displacedOriginal = bindingForL?.originalLocalContent;
+        if (displacedRemoteId != null &&
+            bindingForL != null &&
+            displacedOriginal != null &&
+            stolenOriginal != null &&
+            _canLocalAdoptRemote(
+              stolenFromLocalId,
+              displacedRemoteId,
+              displacedOriginal,
+              expectedContent: stolenOriginal,
+            )) {
+          timelineChanged |= _attachEchoToLocal(
+            localMessageId: stolenFromLocalId,
+            remoteMessageId: displacedRemoteId,
+            binding: bindingForL,
+            partialEcho: displacedPartial,
+            authoritative:
+                _authoritativeRemoteIdsByLocal[stolenFromLocalId] ==
+                displacedRemoteId,
+          );
+          displacedRemoteId = null;
+          bindingForL = null;
+          displacedPartial = null;
+        } else {
+          if (bindingForR.editedContent != null && stolenOriginal != null) {
+            timelineChanged |= _setLocalUserEntryContent(
+              stolenFromLocalId,
+              stolenOriginal,
+            );
+          }
+          if (_pendingLocalUserMessageId == stolenFromLocalId &&
+              _suppressedUserEchoMessageId == remoteMessageId) {
+            _suppressingUserEcho = false;
+            _suppressedUserEchoMessageId = null;
+          }
+          if (_hasLocalUserPrompt(stolenFromLocalId) &&
+              stolenOriginal != null) {
+            final stolenAuthId =
+                _authoritativeRemoteIdsByLocal[stolenFromLocalId];
+            if (localUnusedPending != null &&
+                _contentBlocksEqual(
+                  localUnusedPending.blocks,
+                  stolenOriginal,
+                ) &&
+                (stolenAuthId == null ||
+                    localUnusedPending.remoteId == stolenAuthId)) {
+              _promptEchoes[stolenFromLocalId] = localUnusedPending;
+            } else {
+              _promptEchoes[stolenFromLocalId] = _PromptEcho(stolenOriginal)
+                ..remoteId = stolenAuthId
+                ..remoteIdAuthoritative = stolenAuthId != null;
+            }
+          }
+        }
+      }
+
+      if (displacedRemoteId != null && bindingForL != null) {
+        final displacedOriginal =
+            bindingForL.originalLocalContent ?? displacedPartial?.blocks;
+        if (displacedOriginal != null) {
+          final recipient = _findPendingEchoRecipient(
+            displacedRemoteId,
+            displacedOriginal,
+            excludingLocalId: localMessageId,
+          );
+          if (recipient != null) {
+            _promptEchoes.remove(recipient);
+            _ambiguousEchoes.remove(recipient);
+            if (_ambiguousEchoes.length == 1 &&
+                _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
+              _commitEcho(_ambiguousEchoes.entries.single);
+              timelineChanged = true;
+            }
+            timelineChanged |= _attachEchoToLocal(
+              localMessageId: recipient,
+              remoteMessageId: displacedRemoteId,
+              binding: bindingForL,
+              partialEcho: displacedPartial,
+              authoritative:
+                  _authoritativeRemoteIdsByLocal[recipient] ==
+                  displacedRemoteId,
+            );
+          } else {
+            _rememberDisplacedEcho(
+              displacedRemoteId,
+              bindingForL,
+              displacedPartial,
+            );
+          }
+        }
+      }
+    }
+
+    final pending = _promptEchoes[localMessageId];
+    if (pending != null) {
+      if (pending.remoteId == null ||
+          pending.remoteId == localMessageId ||
+          pending.remoteId == remoteMessageId) {
+        pending
+          ..remoteId = remoteMessageId
+          ..remoteIdAuthoritative = true;
+      } else if (!pending.remoteIdAuthoritative) {
+        _promptEchoes[localMessageId] = _PromptEcho(pending.blocks)
+          ..remoteId = remoteMessageId
+          ..remoteIdAuthoritative = true;
+      }
+    }
+    if (_ambiguousEchoes.isNotEmpty) {
+      final ambiguous = _ambiguousEchoes[localMessageId];
+      if (ambiguous == null) {
+        if (_ambiguousEchoes.values.any(
+          (echo) => echo.remoteId == remoteMessageId,
+        )) {
+          _ambiguousEchoes.clear();
+        }
+      } else if (ambiguous.remoteId == remoteMessageId) {
+        ambiguous.remoteIdAuthoritative = true;
+        _commitEcho(MapEntry(localMessageId, ambiguous));
+        timelineChanged = true;
+      } else if (ambiguous.remoteId != null) {
+        _ambiguousEchoes.remove(localMessageId);
+        if (_ambiguousEchoes.length == 1) {
+          _commitEcho(_ambiguousEchoes.entries.single);
+          timelineChanged = true;
+        }
+      }
+    }
+    if (timelineChanged) {
+      _enforceLimits();
+      return snapshot();
+    }
+    return null;
+  }
+
+  static bool _contentBlocksEqual(
+    List<AcpContentBlock> a,
+    List<AcpContentBlock> b,
+  ) {
+    if (a.length != b.length) return false;
+    const equality = DeepCollectionEquality();
+    for (var i = 0; i < a.length; i++) {
+      if (!equality.equals(a[i].toJson(), b[i].toJson())) return false;
+    }
+    return true;
+  }
+
+  int _findLocalUserEntryIndex(String localMessageId) {
+    for (var i = _entries.length - 1; i >= 0; i--) {
+      final entry = _entries[i];
+      if (entry is AcpMessageEntry &&
+          entry.role == AcpMessageRole.user &&
+          entry.messageId == localMessageId &&
+          entry.parentToolCallId == null) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  bool _hasLocalUserPrompt(String localMessageId) =>
+      _queuedPrompts.containsKey(localMessageId) ||
+      _findLocalUserEntryIndex(localMessageId) >= 0;
+
+  bool _setLocalUserEntryContent(
+    String localMessageId,
+    List<AcpContentBlock> content,
+  ) {
+    final index = _findLocalUserEntryIndex(localMessageId);
+    if (index < 0) return false;
+    final entry = _entries[index] as AcpMessageEntry;
+    final bounded = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: entry.role,
+        order: entry.order,
+        messageId: entry.messageId,
+        parentToolCallId: entry.parentToolCallId,
+        queued: entry.queued,
+        startedAt: entry.startedAt,
+        content: content,
+      ),
+    );
+    if (bounded.droppedSize == entry.droppedSize &&
+        _contentBlocksEqual(bounded.content, entry.content)) {
+      return false;
+    }
+    _replaceEntry(index, bounded);
+    return true;
+  }
+
+  bool _canLocalAdoptRemote(
+    String localMessageId,
+    String remoteMessageId,
+    List<AcpContentBlock> remoteOriginalContent, {
+    required List<AcpContentBlock> expectedContent,
+  }) {
+    if (!_hasLocalUserPrompt(localMessageId)) return false;
+    final authRemote = _authoritativeRemoteIdsByLocal[localMessageId];
+    if (authRemote != null && authRemote != remoteMessageId) return false;
+    return _contentBlocksEqual(remoteOriginalContent, expectedContent);
+  }
+
+  String? _findPendingEchoRecipient(
+    String remoteMessageId,
+    List<AcpContentBlock> remoteOriginalContent, {
+    required String excludingLocalId,
+  }) {
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (key == excludingLocalId) continue;
+      if (value.index > 0 || value.textOffset > 0) continue;
+      if (value.remoteId != null && value.remoteId != remoteMessageId) {
+        continue;
+      }
+      final authRemote = _authoritativeRemoteIdsByLocal[key];
+      if (authRemote != null && authRemote != remoteMessageId) continue;
+      if (_contentBlocksEqual(value.blocks, remoteOriginalContent)) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  bool _attachEchoToLocal({
+    required String localMessageId,
+    required String remoteMessageId,
+    required _EchoedRemoteUserMessage binding,
+    required _PromptEcho? partialEcho,
+    required bool authoritative,
+  }) {
+    var changed = _promoteQueuedPromptIfPresent(localMessageId);
+    final desiredContent = partialEcho == null
+        ? (binding.editedContent ?? binding.originalLocalContent)
+        : (binding.originalLocalContent ?? partialEcho.blocks);
+    if (desiredContent != null) {
+      changed |= _setLocalUserEntryContent(localMessageId, desiredContent);
+    }
+    if (partialEcho != null) {
+      partialEcho
+        ..remoteId = remoteMessageId
+        ..remoteIdAuthoritative = authoritative;
+      _promptEchoes[localMessageId] = partialEcho;
+    }
+    _rememberEchoedRemoteUserMessage(
+      remoteMessageId,
+      localMessageId,
+      originalLocalContent: binding.originalLocalContent,
+      authoritative: authoritative,
+      editedContent: partialEcho == null ? binding.editedContent : null,
+    );
+    if (localMessageId == _pendingLocalUserMessageId) {
+      if (partialEcho == null) {
+        _clearPendingUserEcho();
+      } else {
+        _suppressingUserEcho = true;
+        _suppressedUserEchoMessageId = remoteMessageId;
+      }
+    }
+    return changed;
+  }
+
+  void _rememberAuthoritativeLocalRemoteId(
+    String localMessageId,
+    String remoteMessageId,
+  ) {
+    _authoritativeRemoteIdsByLocal.remove(localMessageId);
+    while (_authoritativeRemoteIdsByLocal.length >=
+        _kMaxEchoedRemoteUserMessageIds) {
+      _authoritativeRemoteIdsByLocal.remove(
+        _authoritativeRemoteIdsByLocal.keys.first,
+      );
+    }
+    _authoritativeRemoteIdsByLocal[localMessageId] = remoteMessageId;
+  }
+
+  void _rememberDisplacedEcho(
+    String remoteMessageId,
+    _EchoedRemoteUserMessage binding,
+    _PromptEcho? partialEcho,
+  ) {
+    _displacedEchoes.remove(remoteMessageId);
+    if (binding.originalLocalContent == null && partialEcho == null) return;
+    while (_displacedEchoes.length >= _kMaxDisplacedEchoes) {
+      _displacedEchoes.remove(_displacedEchoes.keys.first);
+    }
+    _displacedEchoes[remoteMessageId] = _DisplacedRemoteUserEcho(
+      binding: _EchoedRemoteUserMessage(
+        localMessageId: '',
+        originalLocalContent: binding.originalLocalContent,
+        editedContent: binding.editedContent,
+      ),
+      partialEcho: partialEcho,
+    );
+    _enforceEchoCacheBudget();
+  }
+
+  void _rememberEchoedRemoteUserMessage(
+    String remoteMessageId,
+    String localMessageId, {
+    List<AcpContentBlock>? originalLocalContent,
+    bool authoritative = false,
+    List<AcpContentBlock>? editedContent,
+  }) {
+    if (remoteMessageId.isEmpty || remoteMessageId == localMessageId) return;
+    _displacedEchoes.remove(remoteMessageId);
+    _echoedRemoteUserMessages.remove(remoteMessageId);
+    while (_echoedRemoteUserMessages.length >=
+        _kMaxEchoedRemoteUserMessageIds) {
+      _echoedRemoteUserMessages.remove(_echoedRemoteUserMessages.keys.first);
+    }
+    _echoedRemoteUserMessages[remoteMessageId] = _EchoedRemoteUserMessage(
+      localMessageId: localMessageId,
+      originalLocalContent: originalLocalContent,
+      authoritative: authoritative,
+      editedContent: editedContent,
+    );
+    if (!authoritative) {
+      _enforceEchoCacheBudget();
+    }
+  }
+
+  int _retainedEchoCacheBytes() {
+    var total = 0;
+    for (final binding in _echoedRemoteUserMessages.values) {
+      total += binding.retainedBytes;
+    }
+    for (final displaced in _displacedEchoes.values) {
+      total += displaced.retainedBytes;
+    }
+    return total;
+  }
+
+  void _enforceEchoCacheBudget() {
+    var total = _retainedEchoCacheBytes();
+    if (total <= _limits.maxTotalBytes) return;
+    while (_displacedEchoes.isNotEmpty && total > _limits.maxTotalBytes) {
+      final oldestKey = _displacedEchoes.keys.first;
+      total -= _displacedEchoes.remove(oldestKey)!.retainedBytes;
+    }
+    if (total <= _limits.maxTotalBytes) return;
+    for (final binding in _echoedRemoteUserMessages.values) {
+      if (total <= _limits.maxTotalBytes) break;
+      final bytes = binding.retainedBytes;
+      if (bytes == 0) continue;
+      binding.releasePayloads();
+      total -= bytes;
+    }
+  }
+
+  void _forgetEchoedRemoteUserMessageIds(String localMessageId) {
+    _echoedRemoteUserMessages.removeWhere(
+      (_, binding) => binding.localMessageId == localMessageId,
+    );
+    _authoritativeRemoteIdsByLocal.remove(localMessageId);
+  }
+
   void _rememberPromptEcho(String messageId, List<AcpContentBlock> content) {
     final echo = _PromptEcho(content);
     var bytes = _promptEchoes.values.fold(
@@ -1288,34 +2152,105 @@ class AcpTimelineBuilder {
     while (_promptEchoes.isNotEmpty && bytes > _limits.maxTotalBytes) {
       final oldest = _promptEchoes.keys.first;
       bytes -= _promptEchoes[oldest]!.bytes;
-      forgetSteerEcho(oldest);
+      _promptEchoes.remove(oldest);
+      _ambiguousEchoes.remove(oldest);
     }
     _promptEchoes[messageId] = echo;
   }
 
   /// Stops matching echoes once the provider declines a steer.
   void forgetSteerEcho(String messageId) {
+    _forgetSteerEcho(messageId, enforceLimits: true);
+  }
+
+  void _forgetSteerEcho(String messageId, {required bool enforceLimits}) {
     _promptEchoes.remove(messageId);
-    _ambiguousEchoes.remove(messageId);
+    if (_ambiguousEchoes.remove(messageId) != null &&
+        _ambiguousEchoes.length == 1 &&
+        _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
+      _commitEcho(_ambiguousEchoes.entries.single);
+      if (enforceLimits) {
+        _enforceLimits();
+      }
+    }
   }
 
   /// Places a waiting prompt after the output received before its delivery.
   AcpTimeline markLocalUserPromptSent(String messageId) {
-    final queued = _queuedPrompts.remove(messageId);
-    if (queued != null) {
-      final sent = AcpMessageEntry(
-        role: queued.role,
-        order: _nextOrder++,
-        messageId: messageId,
-        droppedSize: queued.droppedSize,
-        startedAt: queued.startedAt,
-        content: queued.content,
-      );
-      _entries.add(sent);
-      _totalBytes += approximateTimelineEntryBytes(sent);
-      _openMessages.remove(null);
+    if (_promoteQueuedPromptIfPresent(messageId)) {
       _enforceLimits();
     }
+    return snapshot();
+  }
+
+  bool _promoteQueuedPromptIfPresent(String messageId) {
+    final queued = _queuedPrompts.remove(messageId);
+    if (queued == null) return false;
+    final sent = AcpMessageEntry(
+      role: queued.role,
+      order: _nextOrder++,
+      messageId: messageId,
+      droppedSize: queued.droppedSize,
+      startedAt: queued.startedAt,
+      content: queued.content,
+    );
+    _entries.add(sent);
+    _totalBytes += approximateTimelineEntryBytes(sent);
+    _openMessages.remove(null);
+    return true;
+  }
+
+  /// Restores a local prompt back into the waiting queue if a live echo
+  /// promoted it into the timeline before steering was declined.
+  ///
+  /// Returns `null` when [messageId] is still queued or not in the timeline.
+  AcpTimeline? restoreQueuedUserPrompt(
+    String messageId, {
+    required List<String> queueOrder,
+  }) {
+    if (_queuedPrompts.containsKey(messageId)) return null;
+    final index = _entries.indexWhere(
+      (entry) =>
+          entry is AcpMessageEntry &&
+          entry.role == AcpMessageRole.user &&
+          entry.messageId == messageId,
+    );
+    if (index < 0) return null;
+    final entry = _entries.removeAt(index) as AcpMessageEntry;
+    _totalBytes -= approximateTimelineEntryBytes(entry);
+    _forgetEchoedRemoteUserMessageIds(messageId);
+    _rebuildIndexes();
+    final restored = AcpMessageEntry(
+      role: entry.role,
+      order: -1,
+      messageId: messageId,
+      queued: true,
+      droppedSize: entry.droppedSize,
+      startedAt: entry.startedAt,
+      content: entry.content,
+    );
+    final existing = Map<String, AcpMessageEntry>.of(_queuedPrompts)
+      ..[messageId] = restored;
+    _queuedPrompts.clear();
+    for (final id in queueOrder) {
+      final item = existing.remove(id);
+      if (item != null) _queuedPrompts[id] = item;
+    }
+    _queuedPrompts.addAll(existing);
+    return snapshot();
+  }
+
+  /// Moves a queued local prompt to the front of the queue so it dispatches
+  /// next. Returns `null` when [messageId] is not queued or is already first.
+  AcpTimeline? promoteQueuedUserPrompt(String messageId) {
+    final target = _queuedPrompts[messageId];
+    if (target == null || _queuedPrompts.keys.first == messageId) return null;
+    final rest = Map<String, AcpMessageEntry>.of(_queuedPrompts)
+      ..remove(messageId);
+    _queuedPrompts
+      ..clear()
+      ..[messageId] = target
+      ..addAll(rest);
     return snapshot();
   }
 
@@ -1355,6 +2290,7 @@ class AcpTimelineBuilder {
       _rebuildIndexes();
     }
     forgetSteerEcho(messageId);
+    _forgetEchoedRemoteUserMessageIds(messageId);
     if (_pendingLocalUserMessageId == messageId) {
       _clearPendingUserEcho();
     }
@@ -1384,12 +2320,36 @@ class AcpTimelineBuilder {
         );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
+      case AcpMessageUpdate():
+        _applyMessageUpsert(
+          update,
+          childSessionId,
+          live: recordTimestamps ?? _recordTimestamps,
+        );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
       case AcpToolCallUpdate():
         _applyToolCall(
           update,
           child: childSessionId,
           timestamp: (recordTimestamps ?? _recordTimestamps) ? _clock() : null,
         );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpToolCallContentChunkUpdate():
+        _applyToolCallContentChunk(
+          update,
+          child: childSessionId,
+          timestamp: (recordTimestamps ?? _recordTimestamps) ? _clock() : null,
+        );
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpTerminalUpdate():
+        _applyTerminalUpdate(update, child: childSessionId);
+        _enforceLimits();
+        return createSnapshot ? snapshot() : null;
+      case AcpTerminalOutputChunkUpdate():
+        _applyTerminalOutputChunk(update, child: childSessionId);
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
       case AcpActivityUpdate():
@@ -1421,9 +2381,15 @@ class AcpTimelineBuilder {
       case final AcpCursorUpdate cursor when childSessionId == null:
         if (!_cursors.apply(cursor)) return null;
         return createSnapshot ? snapshot() : null;
-      case AcpNoticeUpdate():
-      // Session-scoped updates are normalized on the session state, not here.
+      // Root v1 plans live on AcpSessionState.plan rather than as timeline
+      // entries, so apply() still returns null, while recording their update
+      // sequence against the shared activity counter so newer v2 plan_update
+      // records and v1 plans stay strictly ordered.
       case AcpPlanUpdate():
+        _legacyPlanUpdateSequence = ++_nextActivityUpdateSequence;
+        return null;
+      // Session-scoped updates are normalized on the session state, not here.
+      case AcpNoticeUpdate():
       case AcpAvailableCommandsUpdate():
       case AcpCurrentModeUpdate():
       case AcpCurrentModelUpdate():
@@ -1432,6 +2398,8 @@ class AcpTimelineBuilder {
       case AcpUsageUpdate():
       case AcpPromptSuggestionsUpdate():
       case AcpCursorUpdate():
+      case AcpStateUpdate():
+      case AcpReplayCompleteUpdate():
       case AcpUnknownSessionUpdate():
         return null;
     }
@@ -1546,6 +2514,11 @@ class AcpTimelineBuilder {
     source: _source,
     cursors: _cursors.snapshot(),
     childLabels: _childLabels,
+    terminals: {
+      for (final MapEntry(:key, :value) in _terminals.entries)
+        key: value.snapshot(),
+    },
+    legacyPlanUpdateSequence: _legacyPlanUpdateSequence,
   );
 
   /// Carries unsent local prompts into a replacement history after a reload.
@@ -1589,9 +2562,11 @@ class AcpTimelineBuilder {
       toolKind: defaults?.toolKind,
       status: defaults?.status,
       content: defaults?.content ?? const [],
+      imageResults: defaults?.imageResults,
       locations: defaults?.locations ?? const [],
       rawInput: defaults?.rawInput,
       rawOutput: defaults?.rawOutput,
+      canCancel: defaults?.canCancel ?? false,
       parentToolCallId: defaults?.parentToolCallId,
       isSubagent: defaults?.isSubagent ?? false,
       meta: defaults?.meta ?? const <String, Object?>{},
@@ -1619,20 +2594,22 @@ class AcpTimelineBuilder {
     if (role == null) return;
     final messageId = update.messageId;
     final parentToolCallId = child == null
-        ? _claudeParentToolUseId(update.meta)
+        ? acpMetaParentToolCallId(update.meta)
         : acpChildGroup(child);
+    final isSubagentTurn = child != null || acpMetaIsSubagentTurn(update.meta);
     final block = update.content;
-    if (parentToolCallId == null &&
+    if (!isSubagentTurn &&
         role == AcpMessageRole.user &&
         _consumePromptEcho(block, messageId)) {
       return;
     }
     if (child == null &&
+        !isSubagentTurn &&
         role == AcpMessageRole.user &&
         _shouldSuppressUserEcho(messageId)) {
       return;
     }
-    if (child == null && role != AcpMessageRole.user) {
+    if (!isSubagentTurn && role != AcpMessageRole.user) {
       _clearPendingUserEcho();
     }
 
@@ -1768,12 +2745,29 @@ class AcpTimelineBuilder {
       fields.clear();
       fields['type'] = plan['type'];
       if (plan['path'] case final String path) fields['path'] = path;
+      final uri = AcpJson.string(plan, 'uri');
+      if (uri != null && uri.isNotEmpty) {
+        fields['uri'] = uri;
+        if (!fields.containsKey('path')) {
+          final parsedUri = Uri.tryParse(uri);
+          if (parsedUri != null &&
+              parsedUri.scheme == 'file' &&
+              parsedUri.path.isNotEmpty) {
+            fields['path'] = Uri.decodeComponent(parsedUri.path);
+          }
+        }
+      }
       if (plan['type'] == 'items') fields['entries'] = plan['entries'];
       final markdown = AcpJson.string(plan, 'content');
       body = AcpMessageEntry(
         role: body.role,
         order: order,
-        content: [if (markdown != null) AcpTextContent(markdown)],
+        content: [
+          if (markdown != null)
+            AcpTextContent(markdown)
+          else if (plan['type'] == 'file' && uri != null && uri.isNotEmpty)
+            AcpTextContent('Plan file: $uri'),
+        ],
       );
     } else {
       for (final key in const [
@@ -1816,6 +2810,7 @@ class AcpTimelineBuilder {
       fields: Map.unmodifiable(fields),
       body: _boundedMessageEntry(body),
       contentRevision: revision,
+      updateSequence: ++_nextActivityUpdateSequence,
     );
     if (previous == null) {
       _entries.add(record);
@@ -1850,6 +2845,250 @@ class AcpTimelineBuilder {
   int get _maxCoalescedTextChars =>
       math.min(4 * 1024, _limits.maxEntryBytes ~/ 4);
 
+  void _applyMessageUpsert(
+    AcpMessageUpdate update,
+    String? child, {
+    required bool live,
+  }) {
+    final role = _roleFor(update.kind);
+    if (role == null || update.messageId.isEmpty) return;
+    final parentToolCallId = child == null
+        ? acpMetaParentToolCallId(update.meta)
+        : acpChildGroup(child);
+    final isSubagentTurn = child != null || acpMetaIsSubagentTurn(update.meta);
+    if (!isSubagentTurn && role != AcpMessageRole.user) {
+      _clearPendingUserEcho();
+    }
+    final correlatedBinding = (!isSubagentTurn && role == AcpMessageRole.user)
+        ? _echoedRemoteUserMessages[update.messageId]
+        : null;
+    if (correlatedBinding == null &&
+        !isSubagentTurn &&
+        role == AcpMessageRole.user &&
+        _displacedEchoes.containsKey(update.messageId)) {
+      if (update.hasContent) {
+        final displaced = _displacedEchoes[update.messageId]!;
+        final original = displaced.binding.originalLocalContent;
+        if (original != null) {
+          displaced.binding.setEditedContent(
+            _contentBlocksEqual(update.content, original)
+                ? null
+                : update.content,
+          );
+          _enforceEchoCacheBudget();
+        }
+      }
+      return;
+    }
+    final correlatedMessageId = correlatedBinding?.localMessageId;
+    if (correlatedMessageId == null &&
+        !isSubagentTurn &&
+        role == AcpMessageRole.user &&
+        update.hasContent &&
+        _consumePromptEchoUpsert(
+          update.content,
+          remoteMessageId: update.messageId,
+        )) {
+      return;
+    }
+    final messageId = correlatedMessageId ?? update.messageId;
+
+    for (var i = _entries.length - 1; i >= 0; i--) {
+      final entry = _entries[i];
+      if (entry is AcpMessageEntry &&
+          entry.role == role &&
+          entry.messageId == messageId &&
+          (entry.parentToolCallId == parentToolCallId ||
+              (parentToolCallId == null &&
+                  acpChildSessionId(entry.parentToolCallId) == null))) {
+        if (!update.hasContent) return;
+        _replaceEntry(
+          i,
+          AcpMessageEntry(
+            role: entry.role,
+            order: entry.order,
+            messageId: entry.messageId,
+            parentToolCallId: entry.parentToolCallId,
+            queued: entry.queued,
+            startedAt: entry.startedAt,
+            content: update.content,
+          ),
+        );
+        if (correlatedBinding != null &&
+            !correlatedBinding.authoritative &&
+            correlatedBinding.originalLocalContent != null) {
+          correlatedBinding.setEditedContent(
+            _contentBlocksEqual(
+                  update.content,
+                  correlatedBinding.originalLocalContent!,
+                )
+                ? null
+                : update.content,
+          );
+          _enforceEchoCacheBudget();
+        }
+        if (correlatedMessageId != null &&
+            _promptEchoes[correlatedMessageId]?.remoteId == update.messageId) {
+          _promptEchoes.remove(correlatedMessageId);
+          if (correlatedMessageId == _pendingLocalUserMessageId) {
+            _clearPendingUserEcho();
+          }
+        }
+        _openMessages[child] = (
+          index: i,
+          order: entry.order,
+          plain: update.meta.isEmpty && update.extensions.isEmpty,
+        );
+        return;
+      }
+    }
+
+    final entry = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: role,
+        order: _nextOrder++,
+        messageId: messageId,
+        parentToolCallId: parentToolCallId,
+        startedAt: live ? _clock() : null,
+        content: update.hasContent ? update.content : const <AcpContentBlock>[],
+      ),
+    );
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    _entries.add(entry);
+    _openMessages[child] = (
+      index: _entries.length - 1,
+      order: entry.order,
+      plain: update.meta.isEmpty && update.extensions.isEmpty,
+    );
+  }
+
+  bool _consumePromptEchoUpsert(
+    List<AcpContentBlock> incoming, {
+    required String remoteMessageId,
+  }) {
+    if (_promptEchoes.isEmpty) return false;
+    const equality = DeepCollectionEquality();
+    bool blocksMatch(_PromptEcho value) {
+      if (value.blocks.length != incoming.length) return false;
+      for (var i = 0; i < incoming.length; i++) {
+        if (!equality.equals(value.blocks[i].toJson(), incoming[i].toJson())) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (remoteMessageId.startsWith(_localUserMessageIdPrefix)) {
+      final correlated = _promptEchoes[remoteMessageId];
+      if (correlated == null || !blocksMatch(correlated)) return false;
+      _finishConsumedPromptEchoUpsert(
+        remoteMessageId,
+        remoteMessageId,
+        remoteIdForAmbiguous: correlated.remoteId,
+      );
+      return true;
+    }
+
+    if (remoteMessageId.isNotEmpty) {
+      for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+        if (value.remoteId != remoteMessageId) continue;
+        if (!blocksMatch(value)) return false;
+        _finishConsumedPromptEchoUpsert(key, remoteMessageId);
+        return true;
+      }
+
+      for (final MapEntry(:key, :value) in _ambiguousEchoes.entries) {
+        if (value.remoteId != remoteMessageId) continue;
+        final pending = _promptEchoes[key];
+        if (pending == null || !blocksMatch(pending)) continue;
+        _finishConsumedPromptEchoUpsert(
+          key,
+          remoteMessageId,
+          clearsAmbiguousStream: true,
+        );
+        return true;
+      }
+    }
+
+    final eligible = <String>[];
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.remoteId != null &&
+          remoteMessageId.isNotEmpty &&
+          value.remoteId != remoteMessageId) {
+        continue;
+      }
+      if (!blocksMatch(value)) continue;
+      eligible.add(key);
+    }
+    if (eligible.isEmpty) return false;
+
+    String? chosen;
+    if (_ambiguousEchoes.isNotEmpty &&
+        remoteMessageId.isNotEmpty &&
+        _ambiguousEchoes.values.any(
+          (echo) => echo.remoteId != null && echo.remoteId != remoteMessageId,
+        )) {
+      for (final id in eligible) {
+        if (!_ambiguousEchoes.containsKey(id)) {
+          chosen = id;
+          break;
+        }
+      }
+      if (chosen == null) {
+        final firstAmbiguous = _ambiguousEchoes.keys.first;
+        for (final id in eligible) {
+          if (id != firstAmbiguous) {
+            chosen = id;
+            break;
+          }
+        }
+        if (chosen == null && _ambiguousEchoes.length > 1) {
+          chosen = eligible.first;
+        }
+        if (chosen == null) return false;
+      }
+    }
+    chosen ??= eligible.first;
+    _finishConsumedPromptEchoUpsert(chosen, remoteMessageId);
+    return true;
+  }
+
+  void _finishConsumedPromptEchoUpsert(
+    String localMessageId,
+    String remoteMessageId, {
+    String? remoteIdForAmbiguous,
+    bool clearsAmbiguousStream = false,
+  }) {
+    final removedEcho = _promptEchoes.remove(localMessageId);
+    if (clearsAmbiguousStream) {
+      _ambiguousEchoes.clear();
+    } else if (_ambiguousEchoes.containsKey(localMessageId)) {
+      final removed = _ambiguousEchoes.remove(localMessageId)!;
+      final effectiveRemoteId =
+          remoteIdForAmbiguous ??
+          (remoteMessageId.isNotEmpty ? remoteMessageId : null);
+      if (effectiveRemoteId != null && removed.remoteId == effectiveRemoteId) {
+        _ambiguousEchoes.clear();
+      } else if (_ambiguousEchoes.length == 1) {
+        _commitEcho(_ambiguousEchoes.entries.single);
+      }
+    }
+    if (localMessageId == _pendingLocalUserMessageId) {
+      _clearPendingUserEcho();
+    }
+    _promoteQueuedPromptIfPresent(localMessageId);
+    if (removedEcho != null) {
+      _rememberEchoedRemoteUserMessage(
+        remoteMessageId,
+        localMessageId,
+        originalLocalContent: removedEcho.blocks,
+        authoritative:
+            removedEcho.remoteIdAuthoritative ||
+            _authoritativeRemoteIdsByLocal[localMessageId] == remoteMessageId,
+      );
+    }
+  }
+
   void _applyToolCall(
     AcpToolCallUpdate update, {
     String? child,
@@ -1857,15 +3096,16 @@ class AcpTimelineBuilder {
   }) {
     final id = acpScopedToolId(child, update.toolCallId);
     if (update.toolCallId.isEmpty) return;
-    if (child == null) _clearPendingUserEcho();
+    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
+      _clearPendingUserEcho();
+    }
     final existingIndex = _toolCallIndex[id];
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
-        final merged = existing.merge(
-          update,
+        final merged = _syncToolCallTerminals(
+          existing.merge(update, child: child, timestamp: timestamp),
           child: child,
-          timestamp: timestamp,
         );
         final absorbed = child == null
             ? _absorbMatchingSyntheticMcpUi(merged)
@@ -1878,10 +3118,10 @@ class AcpTimelineBuilder {
       }
     }
     final order = _nextOrder++;
-    final merged = _newToolCall(
-      id,
-      order,
-    ).merge(update, child: child, timestamp: timestamp);
+    final merged = _syncToolCallTerminals(
+      _newToolCall(id, order).merge(update, child: child, timestamp: timestamp),
+      child: child,
+    );
     final absorbed = child == null
         ? _absorbMatchingSyntheticMcpUi(merged)
         : merged;
@@ -1891,6 +3131,127 @@ class AcpTimelineBuilder {
     _entries.add(entry);
     // A tool call interrupts streaming in its own session.
     _openMessages.remove(child);
+  }
+
+  void _applyToolCallContentChunk(
+    AcpToolCallContentChunkUpdate update, {
+    String? child,
+    DateTime? timestamp,
+  }) {
+    if (update.toolCallId.isEmpty) return;
+    final id = acpScopedToolId(child, update.toolCallId);
+    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
+      _clearPendingUserEcho();
+    }
+    final existingIndex = _toolCallIndex[id];
+    if (existingIndex != null && existingIndex < _entries.length) {
+      final existing = _entries[existingIndex];
+      if (existing is AcpToolCallEntry) {
+        final updated = _syncToolCallTerminals(
+          existing.appendToolContent(update.content, timestamp: timestamp),
+          child: child,
+        );
+        _replaceEntry(existingIndex, updated);
+        return;
+      }
+    }
+    final order = _nextOrder++;
+    final created = _syncToolCallTerminals(
+      _newToolCall(
+        id,
+        order,
+      ).appendToolContent(update.content, timestamp: timestamp),
+      child: child,
+    );
+    final entry = _boundedToolCall(created);
+    _toolCallIndex[id] = _entries.length;
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    _entries.add(entry);
+    _openMessages.remove(child);
+  }
+
+  String _scopedTerminalKey(String? child, String terminalId) => child == null
+      ? terminalId
+      : 'term\u0000${child.length}:$child$terminalId';
+
+  _MutableDisplayTerminal _ensureTerminal(String? child, String terminalId) {
+    final key = _scopedTerminalKey(child, terminalId);
+    final existing = _terminals[key];
+    if (existing != null) return existing;
+    if (_terminals.length >= _kMaxRetainedTerminals) {
+      _terminals.remove(_terminals.keys.first);
+    }
+    final created = _MutableDisplayTerminal(terminalId);
+    _terminals[key] = created;
+    return created;
+  }
+
+  void _applyTerminalUpdate(AcpTerminalUpdate update, {String? child}) {
+    if (update.terminalId.isEmpty) return;
+    final state = _ensureTerminal(child, update.terminalId);
+    if (update.hasCommand) state.command = update.command;
+    if (update.hasCwd) state.cwd = update.cwd;
+    if (update.hasSize) state.size = update.size;
+    if (update.hasOutput) {
+      state.decoder.replaceBase64Snapshot(update.outputBase64);
+    }
+    if (update.hasExitStatus) {
+      state.exitStatus = update.exitStatus;
+      if (update.exitStatus != null) {
+        state.decoder.flush();
+      }
+    }
+    if (update.hasCapabilities) {
+      state.canCancel = update.canCancel;
+    }
+    _syncTerminalToToolCalls(state.snapshot(), child: child);
+  }
+
+  void _applyTerminalOutputChunk(
+    AcpTerminalOutputChunkUpdate update, {
+    String? child,
+  }) {
+    if (update.terminalId.isEmpty) return;
+    final state = _ensureTerminal(child, update.terminalId);
+    state.decoder.addBase64Chunk(update.data);
+    _syncTerminalToToolCalls(state.snapshot(), child: child);
+  }
+
+  AcpToolCallEntry _syncToolCallTerminals(
+    AcpToolCallEntry entry, {
+    String? child,
+  }) {
+    for (final item in entry.content) {
+      if (item is AcpToolTerminal && item.terminalId.isNotEmpty) {
+        final state = _terminals[_scopedTerminalKey(child, item.terminalId)];
+        if (state != null) {
+          return entry.withDisplayTerminal(state.snapshot());
+        }
+      }
+    }
+    return entry;
+  }
+
+  void _syncTerminalToToolCalls(AcpDisplayTerminal terminal, {String? child}) {
+    final expectedParent = child == null ? null : acpChildGroup(child);
+    for (var i = 0; i < _entries.length; i++) {
+      final entry = _entries[i];
+      if (entry is! AcpToolCallEntry) continue;
+      if (child != null && entry.parentToolCallId != expectedParent) continue;
+      if (child == null && acpChildSessionId(entry.parentToolCallId) != null) {
+        continue;
+      }
+      final matches =
+          entry.streamedTerminalId == terminal.terminalId ||
+          entry.content.any(
+            (item) =>
+                item is AcpToolTerminal &&
+                item.terminalId == terminal.terminalId,
+          );
+      if (matches) {
+        _replaceEntry(i, entry.withDisplayTerminal(terminal));
+      }
+    }
   }
 
   /// If a synthetic `mcp-ui-<eventId>` entry arrived just before this real
@@ -2308,6 +3669,7 @@ class AcpTimelineBuilder {
       reason: reason,
       toolKind: entry.toolKind,
       status: entry.status,
+      imageResults: entry.imageResults,
       content: [
         for (var i = 0; i < entry.content.length; i++)
           if (keptContent.contains(i)) entry.content[i],
@@ -2315,6 +3677,7 @@ class AcpTimelineBuilder {
       locations: locations,
       rawInput: rawInput,
       rawOutput: rawOutput,
+      canCancel: entry.canCancel,
       parentToolCallId: entry.parentToolCallId,
       isSubagent: entry.isSubagent,
       meta: boundedMeta,
@@ -2346,14 +3709,17 @@ class AcpTimelineBuilder {
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
-      if (dropped is AcpMessageEntry) {
-        if (dropped.messageId case final id?) forgetSteerEcho(id);
-      } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
-        _markChildEvicted(dropped.id);
-      }
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
       droppedThisCall = true;
+      if (dropped is AcpMessageEntry) {
+        if (dropped.messageId case final id?) {
+          _forgetSteerEcho(id, enforceLimits: false);
+          _forgetEchoedRemoteUserMessageIds(id);
+        }
+      } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
+        _markChildEvicted(dropped.id);
+      }
     }
     if (droppedThisCall) {
       _rebuildIndexes();
@@ -2442,10 +3808,41 @@ class AcpTimelineBuilder {
     Map<String, _PromptEcho> candidates,
     AcpContentBlock chunk,
     String? remoteId,
-  ) => {
-    for (final MapEntry(:key, :value) in candidates.entries)
-      key: ?value.advance(chunk, remoteId),
-  };
+  ) {
+    if (remoteId != null && remoteId.isNotEmpty) {
+      if (remoteId.startsWith(_localUserMessageIdPrefix)) {
+        final correlated = candidates[remoteId];
+        if (correlated == null) return const {};
+        final advanced = correlated.advance(
+          chunk,
+          correlated.remoteId == null ? remoteId : null,
+        );
+        return advanced == null ? const {} : {remoteId: advanced};
+      }
+      final boundLocalId = _echoedRemoteUserMessages[remoteId]?.localMessageId;
+      if (boundLocalId != null) {
+        final bound = candidates[boundLocalId];
+        if (bound == null) return const {};
+        final advanced = bound.advance(chunk, remoteId);
+        return advanced == null ? const {} : {boundLocalId: advanced};
+      }
+      var hasOwner = false;
+      final owned = <String, _PromptEcho>{};
+      for (final MapEntry(:key, :value) in candidates.entries) {
+        if (value.remoteId != remoteId) continue;
+        hasOwner = true;
+        final advanced = value.advance(chunk, remoteId);
+        if (advanced != null) {
+          owned[key] = advanced;
+        }
+      }
+      if (hasOwner) return owned;
+    }
+    return {
+      for (final MapEntry(:key, :value) in candidates.entries)
+        key: ?value.advance(chunk, remoteId),
+    };
+  }
 
   void _recordEchoMatches(Map<String, _PromptEcho> matches) {
     if (matches.length == 1 || matches.values.every((echo) => echo.complete)) {
@@ -2463,6 +3860,23 @@ class AcpTimelineBuilder {
       _promptEchoes.remove(match.key);
     } else {
       _promptEchoes[match.key] = match.value;
+    }
+    _promoteQueuedPromptIfPresent(match.key);
+    if (match.value.remoteId case final remoteId? when remoteId.isNotEmpty) {
+      final existing = _echoedRemoteUserMessages[remoteId];
+      _rememberEchoedRemoteUserMessage(
+        remoteId,
+        match.key,
+        originalLocalContent: match.value.blocks,
+        authoritative:
+            (existing?.localMessageId == match.key &&
+                existing!.authoritative) ||
+            match.value.remoteIdAuthoritative ||
+            _authoritativeRemoteIdsByLocal[match.key] == remoteId,
+        editedContent: existing?.localMessageId == match.key
+            ? existing!.editedContent
+            : null,
+      );
     }
     if (match.key == _pendingLocalUserMessageId) {
       _shouldSuppressUserEcho(match.value.remoteId);
@@ -2486,7 +3900,9 @@ class AcpTimelineBuilder {
   }
 
   void _clearPendingUserEcho() {
-    if (!_ambiguousEchoes.containsKey(_pendingLocalUserMessageId)) {
+    final pending = _promptEchoes[_pendingLocalUserMessageId];
+    if (!_ambiguousEchoes.containsKey(_pendingLocalUserMessageId) &&
+        (pending == null || (pending.index == 0 && pending.textOffset == 0))) {
       _promptEchoes.remove(_pendingLocalUserMessageId);
     }
     _pendingLocalUserMessageId = null;
@@ -2495,11 +3911,34 @@ class AcpTimelineBuilder {
   }
 
   static AcpMessageRole? _roleFor(String kind) => switch (kind) {
-    'user_message_chunk' => AcpMessageRole.user,
-    'agent_message_chunk' => AcpMessageRole.agent,
-    'agent_thought_chunk' => AcpMessageRole.thought,
+    'user_message_chunk' || 'user_message' => AcpMessageRole.user,
+    'agent_message_chunk' || 'agent_message' => AcpMessageRole.agent,
+    'agent_thought_chunk' || 'agent_thought' => AcpMessageRole.thought,
     _ => null,
   };
+}
+
+final class _MutableDisplayTerminal {
+  _MutableDisplayTerminal(this.terminalId);
+
+  final String terminalId;
+  final AcpV2TerminalDecoder decoder = AcpV2TerminalDecoder();
+  String? command;
+  String? cwd;
+  AcpTerminalSize? size;
+  AcpDisplayTerminalExitStatus? exitStatus;
+  bool canCancel = false;
+
+  AcpDisplayTerminal snapshot() => AcpDisplayTerminal(
+    terminalId: terminalId,
+    command: command,
+    cwd: cwd,
+    size: size,
+    output: decoder.output,
+    outputTruncated: decoder.truncated,
+    exitStatus: exitStatus,
+    canCancel: canCancel,
+  );
 }
 
 bool _isMcpUiToolContent(AcpToolContent item) =>
@@ -2511,10 +3950,25 @@ AcpJsonMap _boundedToolMeta(AcpJsonMap meta, {int maxBytes = 4096}) {
   if (meta.isEmpty || maxBytes <= 2) return const <String, Object?>{};
   if (_approximateJsonBytes(meta) <= maxBytes) return meta;
   final preserved = <String, Object?>{};
+  bool tryPreserve(String key, Object value) {
+    final candidate = <String, Object?>{...preserved, key: value};
+    if (_approximateJsonBytes(candidate) <= maxBytes) {
+      preserved[key] = value;
+      return true;
+    }
+    return false;
+  }
+
   for (final key in const <String>[
-    'claudeCode',
     'terminal_info',
     'terminal_exit',
+    'toolName',
+    'tool_name',
+    'parentToolCallId',
+    'parentToolUseId',
+    'parent_tool_call_id',
+    'parent_tool_use_id',
+    'subagent',
     'reason',
     'explanation',
     'justification',
@@ -2523,17 +3977,19 @@ AcpJsonMap _boundedToolMeta(AcpJsonMap meta, {int maxBytes = 4096}) {
   ]) {
     final value = meta[key];
     if (value == null) continue;
-    final candidate = <String, Object?>{...preserved, key: value};
-    if (_approximateJsonBytes(candidate) <= maxBytes) {
-      preserved[key] = value;
+    tryPreserve(key, value);
+  }
+  for (final MapEntry(:key, :value) in acpProviderToolMetaNamespaces(meta)) {
+    if (!tryPreserve(key, value)) {
+      final compacted = compactAcpProviderMetaNamespace(value);
+      if (compacted.isNotEmpty) {
+        tryPreserve(key, compacted);
+      }
     }
   }
   final toolMeta = McpUiToolMeta.tryFromMeta(meta);
   if (toolMeta != null) {
-    final candidate = <String, Object?>{...preserved, 'ui': toolMeta.toJson()};
-    if (_approximateJsonBytes(candidate) <= maxBytes) {
-      preserved['ui'] = toolMeta.toJson();
-    }
+    tryPreserve('ui', toolMeta.toJson());
   }
   return preserved.isEmpty
       ? const <String, Object?>{}
@@ -2706,6 +4162,12 @@ Object? _boundStructuredToolPayload(
     return truncated.isEmpty ? const {'_truncated': true} : truncated;
   }
   if (payload is Map) {
+    if (payload
+        case {'type': 'image', 'annotations': {'audience': final List audience}}
+        when audience.isNotEmpty && !audience.contains('user')) {
+      // Do not trim away the audience but keep the image or its URI.
+      return const {'_truncated': true};
+    }
     final result = <String, Object?>{};
     // Reserve space for `{"_truncated":true}` framing overhead.
     var remaining = maxBytes - 20;
@@ -2745,6 +4207,13 @@ Object? _boundStructuredToolPayload(
       final value = entry.value;
       final Object? boundedValue;
       if (value is String) {
+        // A partial base64 image isn't a smaller image. Keep its metadata so
+        // a file read can still show the original without retaining junk.
+        if (key == 'data' &&
+            payload['type'] == 'image' &&
+            _approximateJsonBytes(value) > valueBudget) {
+          continue;
+        }
         final isOutputField = const {
           'stdout',
           'stderr',
@@ -2988,10 +4457,11 @@ List<McpUiAttachment> _mergeProxyAttachmentIntoList(
 bool _toolCallMatchesName(AcpToolCallEntry entry, String mcpToolName) {
   final target = mcpToolName.trim().toLowerCase();
   if (target.isEmpty) return false;
+  final metaToolName = acpMetaToolName(entry.meta);
   final candidates = <String>[
     if (entry.name != null) entry.name!,
     if (entry.title != null) entry.title!,
-    ..._claudeToolNames(entry.meta),
+    ?metaToolName,
   ];
   for (final raw in candidates) {
     final normalized = raw.trim().toLowerCase();
@@ -3008,11 +4478,4 @@ bool _toolCallMatchesName(AcpToolCallEntry entry, String mcpToolName) {
     }
   }
   return false;
-}
-
-Iterable<String> _claudeToolNames(AcpJsonMap meta) sync* {
-  final claude = AcpJson.objectField(meta, 'claudeCode');
-  if (claude == null) return;
-  final toolName = AcpJson.string(claude, 'toolName');
-  if (toolName != null && toolName.isNotEmpty) yield toolName;
 }

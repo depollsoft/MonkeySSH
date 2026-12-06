@@ -3,6 +3,64 @@
 library;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart';
+
+/// Compact summary of live native-chat work shown inside the bottom mux bar.
+@immutable
+final class AcpChatActivityChip {
+  /// Creates an activity chip descriptor.
+  const AcpChatActivityChip({
+    required this.label,
+    required this.icon,
+    required this.needsInput,
+    required this.onTap,
+    this.counter,
+    this.counterLeads = false,
+    this.muted = false,
+  });
+
+  /// Short status summary such as `1 queued`, `2 running`, or a task title.
+  final String label;
+
+  /// Optional mono task counter such as `3/7`.
+  final String? counter;
+
+  /// Whether [counter] precedes [label] (`3/7 Run tests`) instead of trailing
+  /// after a dot separator (`2 running · 3/7`).
+  final bool counterLeads;
+
+  /// Semantic icon matching the ongoing-activity header.
+  final IconData icon;
+
+  /// Whether at least one activity is waiting on the user.
+  final bool needsInput;
+
+  /// Whether the chip shows a quiet completed or document state in muted ink
+  /// instead of Signal Teal.
+  final bool muted;
+
+  /// Opens the full agent-work sheet for the active native chat.
+  final VoidCallback onTap;
+
+  /// Plain-text summary for semantics and tooltips.
+  String get plainText {
+    final count = counter;
+    if (count == null || count.isEmpty) return label;
+    if (label.isEmpty) return count;
+    return counterLeads ? '$count $label' : '$label · $count';
+  }
+
+  /// Whether [other] displays the same icon, label, counter, and tone.
+  bool matchesDisplay(AcpChatActivityChip? other) =>
+      other != null &&
+      other.label == label &&
+      other.counter == counter &&
+      other.counterLeads == counterLeads &&
+      other.icon == icon &&
+      other.needsInput == needsInput &&
+      other.muted == muted;
+}
 
 /// Forwards transcript and session actions to the currently mounted native chat.
 ///
@@ -11,7 +69,9 @@ import 'package:flutter/foundation.dart';
 /// is active. Calls are ignored while no conversation is attached.
 class AcpChatActionsController {
   Object? _owner;
+  Object? _chipOwner;
   VoidCallback? _openSearch;
+  VoidCallback? _openTasks;
   VoidCallback? _exportTranscript;
   VoidCallback? _resumeSession;
   VoidCallback? _openSettings;
@@ -20,12 +80,53 @@ class AcpChatActionsController {
   VoidCallback? _renameSession;
   VoidCallback? _forkSession;
   VoidCallback? _signOut;
+  final ValueNotifier<AcpChatActivityChip?> _activityChip =
+      ValueNotifier<AcpChatActivityChip?>(null);
+  bool _disposed = false;
 
   /// Whether a conversation is attached to receive actions.
   bool get isAttached => _owner != null;
 
+  /// Current ongoing-activity summary published by the active native chat.
+  ValueListenable<AcpChatActivityChip?> get activityChip => _activityChip;
+
+  /// Publishes [chip] for the currently attached native chat [owner].
+  void updateActivityChip(Object owner, AcpChatActivityChip? chip) {
+    if (_disposed || !identical(_owner, owner)) return;
+    _chipOwner = chip == null ? null : owner;
+    final current = _activityChip.value;
+    if (chip == null && current == null) return;
+    if (chip != null &&
+        chip.matchesDisplay(current) &&
+        chip.onTap == current?.onTap) {
+      return;
+    }
+    _activityChip.value = chip;
+  }
+
+  void _clearActivityChipSafely() {
+    if (_disposed || _activityChip.value == null) return;
+    final binding = WidgetsBinding.instance;
+    final phase = binding.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      binding.addPostFrameCallback((_) {
+        if (!_disposed && !identical(_chipOwner, _owner)) {
+          _chipOwner = null;
+          _activityChip.value = null;
+        }
+      });
+    } else {
+      _chipOwner = null;
+      _activityChip.value = null;
+    }
+  }
+
   /// Opens the find bar over the transcript.
   void openSearch() => _openSearch?.call();
+
+  /// Opens the agent tasks and activity sheet focused on the tasks section.
+  void openTasks() => _openTasks?.call();
 
   /// Opens the Markdown export preview for the loaded transcript.
   void exportTranscript() => _exportTranscript?.call();
@@ -57,6 +158,7 @@ class AcpChatActionsController {
     required VoidCallback openSearch,
     required VoidCallback exportTranscript,
     required VoidCallback resumeSession,
+    VoidCallback? openTasks,
     VoidCallback? openSettings,
     VoidCallback? openModelProviders,
     VoidCallback? reconnect,
@@ -64,8 +166,10 @@ class AcpChatActionsController {
     VoidCallback? forkSession,
     VoidCallback? signOut,
   }) {
+    final ownerChanged = !identical(_owner, owner);
     _owner = owner;
     _openSearch = openSearch;
+    _openTasks = openTasks;
     _exportTranscript = exportTranscript;
     _resumeSession = resumeSession;
     _openSettings = openSettings;
@@ -74,6 +178,9 @@ class AcpChatActionsController {
     _renameSession = renameSession;
     _forkSession = forkSession;
     _signOut = signOut;
+    if (ownerChanged) {
+      _clearActivityChipSafely();
+    }
   }
 
   /// Stops routing actions to [owner], if it is still the attached one.
@@ -81,6 +188,7 @@ class AcpChatActionsController {
     if (!identical(_owner, owner)) return;
     _owner = null;
     _openSearch = null;
+    _openTasks = null;
     _exportTranscript = null;
     _resumeSession = null;
     _openSettings = null;
@@ -89,5 +197,14 @@ class AcpChatActionsController {
     _renameSession = null;
     _forkSession = null;
     _signOut = null;
+    _clearActivityChipSafely();
+  }
+
+  /// Releases the underlying listenables when the owning shell disposes.
+  void dispose() {
+    _disposed = true;
+    _owner = null;
+    _chipOwner = null;
+    _activityChip.dispose();
   }
 }

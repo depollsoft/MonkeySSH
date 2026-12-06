@@ -3,6 +3,7 @@ import 'dart:async';
 import '../models/acp_background_work.dart';
 import '../models/acp_json.dart';
 import '../models/acp_timeline.dart' show acpScopedToolId;
+import '../models/acp_tool_meta.dart';
 import '../models/acp_updates.dart';
 
 /// Schedules [callback] after [delay]; replaceable in tests.
@@ -50,9 +51,14 @@ class AcpBackgroundWorkTracker {
   final _calls = <String, AcpBackgroundToolView>{};
   final _wireToolIds = <String, String>{};
   final _snapshotWatchIds = <String>{};
+  final _excludedCommandIds = <String>{};
+  final _excludedWatchIds = <String>{};
+  final _stoppedSpawnCallIds = <String>{};
+  final _appliedStopCallIds = <String>{};
   final _rootCalls = <String>{};
   AcpBackgroundWork _state = AcpBackgroundWork.none;
   DateTime? _lastAgentOutputAt;
+  var _holdingCapabilityRequest = false;
   Timer? _timer;
   var _disposed = false;
 
@@ -78,11 +84,29 @@ class AcpBackgroundWorkTracker {
     switch (update) {
       case AcpToolCallUpdate():
         _observeTool(scope, sessionId, update, sameScope: sameScope);
-        if (root && update.isInitial) _agentOutput(promptOpen: promptOpen);
+        if (root && (update.isInitial || _state.agentTurn)) {
+          _agentOutput(promptOpen: promptOpen);
+        }
+      case AcpToolCallContentChunkUpdate() when root:
+        _agentOutput(promptOpen: promptOpen);
       case AcpContentChunkUpdate(:final kind)
           when root &&
               (kind == 'agent_message_chunk' || kind == 'agent_thought_chunk'):
         _agentOutput(promptOpen: promptOpen);
+      case AcpMessageUpdate(:final kind)
+          when root && (kind == 'agent_message' || kind == 'agent_thought'):
+        _agentOutput(promptOpen: promptOpen);
+      case AcpPlanUpdate() when root:
+        _agentOutput(promptOpen: promptOpen);
+      case AcpActivityUpdate(kind: 'plan_update' || 'plan_removed') when root:
+        _agentOutput(promptOpen: promptOpen);
+      case AcpStateUpdate(:final state) when root:
+        if (state == AcpSessionExecutionState.running ||
+            state == AcpSessionExecutionState.requiresAction) {
+          _agentOutput(promptOpen: promptOpen);
+        } else if (state == AcpSessionExecutionState.idle) {
+          _setAgentTurn(false);
+        }
       case AcpUsageUpdate(:final meta, :final extensions)
           when root && _state.agentTurn && _endsAgentCycle(meta, extensions):
         _setAgentTurn(false);
@@ -114,6 +138,10 @@ class AcpBackgroundWorkTracker {
         scopeFor(entry.command.sessionId),
         entry.toolCallId,
       );
+      if (_excludedCommandIds.contains(id)) {
+        _recordExcluded(_excludedCommandIds, id);
+        continue;
+      }
       if (!commands.containsKey(id)) {
         commands[id] = entry.command;
         _wireToolIds[id] = entry.toolCallId;
@@ -123,10 +151,18 @@ class AcpBackgroundWorkTracker {
       if (!ownsSession(entry.watch.sessionId) || _expired(entry.watch, now)) {
         continue;
       }
-      final id = acpScopedToolId(
+      final scopedBase = acpScopedToolId(
         scopeFor(entry.watch.sessionId),
         entry.toolCallId,
       );
+      final id = acpBackgroundWatchKey(
+        scopedBase,
+        memberIndex: entry.watch.memberIndex,
+      );
+      if (_excludedWatchIds.contains(id)) {
+        _recordExcluded(_excludedWatchIds, id);
+        continue;
+      }
       if (!watches.containsKey(id)) {
         watches[id] = entry.watch;
         _wireToolIds[id] = entry.toolCallId;
@@ -155,12 +191,38 @@ class AcpBackgroundWorkTracker {
     final watches = <String, AcpLiveBackgroundWatch>{};
     for (final entry in snapshot.commands) {
       final id = acpScopedToolId(entry.command.sessionId, entry.toolCallId);
-      commands[id] = entry.command;
+      if (_excludedCommandIds.contains(id)) {
+        _recordExcluded(_excludedCommandIds, id);
+        continue;
+      }
+      final existing = _state.commands[id];
+      final cmd = entry.command;
+      commands[id] = cmd.taskId == null && existing?.taskId != null
+          ? AcpLiveBackgroundCommand(
+              sessionId: cmd.sessionId,
+              title: cmd.title,
+              description: cmd.description ?? existing!.description,
+              command: cmd.command ?? existing!.command,
+              taskId: existing!.taskId,
+              outputPath: cmd.outputPath ?? existing.outputPath,
+            )
+          : cmd;
       _wireToolIds[id] = entry.toolCallId;
     }
     for (final entry in snapshot.watches) {
       if (_expired(entry.watch, now)) continue;
-      final id = acpScopedToolId(entry.watch.sessionId, entry.toolCallId);
+      final scopedBase = acpScopedToolId(
+        entry.watch.sessionId,
+        entry.toolCallId,
+      );
+      final id = acpBackgroundWatchKey(
+        scopedBase,
+        memberIndex: entry.watch.memberIndex,
+      );
+      if (_excludedWatchIds.contains(id)) {
+        _recordExcluded(_excludedWatchIds, id);
+        continue;
+      }
       watches[id] = entry.watch;
       _wireToolIds[id] = entry.toolCallId;
       _snapshotWatchIds.add(id);
@@ -168,10 +230,21 @@ class AcpBackgroundWorkTracker {
     // Drop cached call views for items that left the authoritative snapshot,
     // while keeping unrelated in-flight launching calls intact.
     for (final oldId in _state.commands.keys) {
-      if (!commands.containsKey(oldId)) _calls.remove(oldId);
+      if (!commands.containsKey(oldId) && !_hasWatchForCall(watches, oldId)) {
+        _calls.remove(oldId);
+      }
     }
-    for (final oldId in _state.watches.keys) {
-      if (!watches.containsKey(oldId)) _calls.remove(oldId);
+    for (final MapEntry(key: oldId, value: oldWatch)
+        in _state.watches.entries) {
+      if (!watches.containsKey(oldId)) {
+        final baseId = oldWatch.memberIndex == null
+            ? oldId
+            : acpBackgroundWatchToolCallId(oldId);
+        if (!commands.containsKey(baseId) &&
+            !_hasWatchForCall(watches, baseId)) {
+          _calls.remove(baseId);
+        }
+      }
     }
     _trim(commands);
     _trim(watches);
@@ -199,8 +272,13 @@ class AcpBackgroundWorkTracker {
     final watches = <String, AcpLiveBackgroundWatch>{};
     for (final MapEntry(:key, :value) in _state.watches.entries) {
       if (!ownsSession(value.sessionId) || _expired(value, now)) continue;
-      final wireId = _wireToolIds[key] ?? key;
-      watches[acpScopedToolId(scopeFor(value.sessionId), wireId)] = value;
+      final wireId = _wireToolIds[key] ?? acpBackgroundWatchToolCallId(key);
+      final scopedBase = acpScopedToolId(scopeFor(value.sessionId), wireId);
+      watches[acpBackgroundWatchKey(
+            scopedBase,
+            memberIndex: value.memberIndex,
+          )] =
+          value;
     }
     if (commands.isEmpty && watches.isEmpty && !agentTurn) {
       return AcpBackgroundWork.none;
@@ -212,10 +290,59 @@ class AcpBackgroundWorkTracker {
     );
   }
 
+  /// Applies an explicit root-session foreground work signal (for example
+  /// Copilot CLI `assistant.turn_start` / `assistant.idle`).
+  ///
+  /// Returns whether [state] changed.
+  bool observeForegroundSignal({
+    required bool running,
+    required bool promptOpen,
+  }) {
+    if (_disposed) return false;
+    final before = _state;
+    _pruneWatches(_clock());
+    if (running) {
+      _agentOutput(promptOpen: promptOpen);
+    } else {
+      _setAgentTurn(false);
+    }
+    _schedule();
+    return !identical(before, _state);
+  }
+
+  /// Tracks whether the root session has a pending permission, file-write, or
+  /// elicitation request awaiting user input.
+  ///
+  /// While [hasPending] is true, an unprompted turn stays open instead of
+  /// timing out after [agentTurnIdleTimeout]. When [hasPending] clears after
+  /// the user answers, the idle timeout restarts from now so the agent's
+  /// follow-up reply is captured smoothly. Returns whether [state] changed.
+  bool setPendingCapabilityRequests({
+    required bool hasPending,
+    required bool promptOpen,
+  }) {
+    if (_disposed) return false;
+    final before = _state;
+    _pruneWatches(_clock());
+    final wasHolding = _holdingCapabilityRequest;
+    _holdingCapabilityRequest = hasPending;
+    if (hasPending) {
+      if (!promptOpen) {
+        _lastAgentOutputAt = _clock();
+        _setAgentTurn(true);
+      }
+    } else if (wasHolding && _state.agentTurn) {
+      _lastAgentOutputAt = _clock();
+    }
+    _schedule();
+    return !identical(before, _state);
+  }
+
   /// Ends an unprompted turn: a prompt started or answered. Returns whether
   /// [state] changed.
   bool endAgentTurn() {
     if (_disposed) return false;
+    _rootCalls.clear();
     final changed = _setAgentTurn(false);
     _schedule();
     return changed;
@@ -229,8 +356,13 @@ class AcpBackgroundWorkTracker {
     _calls.clear();
     _wireToolIds.clear();
     _snapshotWatchIds.clear();
+    _excludedCommandIds.clear();
+    _excludedWatchIds.clear();
+    _stoppedSpawnCallIds.clear();
+    _appliedStopCallIds.clear();
     _rootCalls.clear();
     _lastAgentOutputAt = null;
+    _holdingCapabilityRequest = false;
     final changed = !_state.isEmpty;
     _state = AcpBackgroundWork.none;
     return changed;
@@ -242,15 +374,12 @@ class AcpBackgroundWorkTracker {
     reset();
   }
 
-  static bool _isNested(AcpJsonMap meta) {
-    final claude = AcpJson.objectField(meta, 'claudeCode');
-    return claude != null && AcpJson.string(claude, 'parentToolUseId') != null;
-  }
+  static bool _isNested(AcpJsonMap meta) => acpMetaIsSubagentTurn(meta);
 
-  /// The end of a model cycle: a usage report with the session's cost.
-  /// Claude Code also stamps it with `_claude/origin`.
+  /// The end of a model cycle: a usage report with the session's cost or a
+  /// provider origin marker (for example `_claude/origin`).
   static bool _endsAgentCycle(AcpJsonMap meta, AcpJsonMap extensions) =>
-      extensions['cost'] is Map || meta['_claude/origin'] is Map;
+      extensions['cost'] is Map || acpMetaHasOrigin(meta);
 
   void _agentOutput({required bool promptOpen}) {
     if (promptOpen) {
@@ -280,9 +409,9 @@ class AcpBackgroundWorkTracker {
   }) {
     if (update.toolCallId.isEmpty) return;
     final id = acpScopedToolId(scope, update.toolCallId);
-    final view = (_calls.remove(id) ?? const AcpBackgroundToolView()).merge(
-      update,
-    );
+    final previousView = _calls.remove(id);
+    final previousStatus = previousView?.status;
+    final view = (previousView ?? const AcpBackgroundToolView()).merge(update);
     final commands = Map.of(_state.commands);
     final watches = Map.of(_state.watches);
     final status = view.status;
@@ -292,9 +421,15 @@ class AcpBackgroundWorkTracker {
         status == AcpToolStatus.cancelled;
 
     final command = view.backgroundCommand;
-    if (view.exited || (finished && status != AcpToolStatus.completed)) {
-      commands.remove(id);
+    if (view.exited ||
+        view.isDisqualifiedCommand ||
+        (finished && status != AcpToolStatus.completed)) {
+      final removed = commands.remove(id) != null;
+      if (view.isDisqualifiedCommand || command != null || removed) {
+        _recordExcluded(_excludedCommandIds, id);
+      }
     } else if (command != null && status == AcpToolStatus.completed) {
+      _excludedCommandIds.remove(id);
       commands.remove(id);
       commands[id] = AcpLiveBackgroundCommand(
         sessionId: sessionId,
@@ -307,91 +442,246 @@ class AcpBackgroundWorkTracker {
       _wireToolIds[id] = update.toolCallId;
     }
 
-    final watch = view.watch;
-    final existingWatch = watches[id];
-    final snapshotBackedWatch =
-        existingWatch != null && _snapshotWatchIds.contains(id);
-    final watchActive =
-        status == AcpToolStatus.completed ||
-        status == AcpToolStatus.inProgress ||
-        status == AcpToolStatus.paused ||
-        (snapshotBackedWatch && status == null);
+    final detectedWatches = view.watches;
+    final previousCompletedAfterCompletionKeys =
+        previousStatus == AcpToolStatus.completed && previousView != null
+        ? {
+            for (final w in previousView.watches)
+              if (w.lifecycle == AcpWatchLifecycle.afterCompletion)
+                acpBackgroundWatchKey(id, memberIndex: w.memberIndex),
+          }
+        : const <String>{};
+    AcpWatchLifecycle effectiveLifecycle(
+      AcpBackgroundWatchFacts watch,
+      String watchId,
+    ) {
+      final existingWatch = watches[watchId];
+      final snapshotBacked =
+          existingWatch != null && _snapshotWatchIds.contains(watchId);
+      if (snapshotBacked &&
+          existingWatch.lifecycle == AcpWatchLifecycle.detached &&
+          watch.lifecycle == AcpWatchLifecycle.whileRunning &&
+          (watch.kind == AcpBackgroundWatchKind.schedule ||
+              watch.kind == AcpBackgroundWatchKind.cron)) {
+        return AcpWatchLifecycle.detached;
+      }
+      return watch.lifecycle;
+    }
+
+    final completedRunningOnlyWatch =
+        detectedWatches.isNotEmpty &&
+        detectedWatches.every((w) {
+          final watchId = acpBackgroundWatchKey(id, memberIndex: w.memberIndex);
+          return effectiveLifecycle(w, watchId) ==
+              AcpWatchLifecycle.whileRunning;
+        }) &&
+        status == AcpToolStatus.completed;
+    bool belongsToCall(String watchId, AcpLiveBackgroundWatch watch) =>
+        _watchBelongsToCall(watchId, watch, id);
+
     if (status == AcpToolStatus.failed ||
         status == AcpToolStatus.cancelled ||
-        view.isDisqualifiedWatch) {
-      watches.remove(id);
-      _snapshotWatchIds.remove(id);
-    } else if (watch != null && watchActive) {
+        view.isDisqualifiedWatch ||
+        completedRunningOnlyWatch) {
+      final removedIds = [
+        for (final MapEntry(:key, :value) in watches.entries)
+          if (belongsToCall(key, value)) key,
+      ];
+      for (final key in removedIds) {
+        watches.remove(key);
+        _snapshotWatchIds.remove(key);
+        _recordExcluded(_excludedWatchIds, key);
+      }
+      if (removedIds.isEmpty &&
+          (view.isDisqualifiedWatch ||
+              completedRunningOnlyWatch ||
+              detectedWatches.isNotEmpty)) {
+        _recordExcluded(_excludedWatchIds, id);
+      }
+    } else if (detectedWatches.isNotEmpty) {
       final now = _clock();
-      final startedAt = existingWatch?.startedAt ?? now;
-      final DateTime? expiresAt;
-      if (watch.persistent &&
-          (watch.hasExplicitPersistence || !snapshotBackedWatch)) {
-        expiresAt = null;
-      } else if (snapshotBackedWatch &&
-          existingWatch.expiresAt == null &&
-          !watch.hasExplicitPersistence) {
-        expiresAt = null;
-      } else if (watch.scheduledFor != null) {
-        expiresAt = watch.scheduledFor;
-      } else if (watch.timeout != null) {
-        expiresAt = startedAt.add(watch.timeout!);
-      } else if (snapshotBackedWatch && !watch.hasExplicitPersistence) {
-        expiresAt = existingWatch.expiresAt;
-      } else {
-        expiresAt =
-            existingWatch?.expiresAt ?? startedAt.add(defaultWatchTimeout);
-      }
-      if (expiresAt == null || now.isBefore(expiresAt)) {
-        final taskId =
-            !watch.hasExplicitTaskId &&
-                existingWatch != null &&
-                (snapshotBackedWatch ||
-                    existingWatch.taskId != update.toolCallId)
-            ? existingWatch.taskId
-            : watch.taskId;
-        final recurring = snapshotBackedWatch && !watch.hasExplicitRecurring
-            ? existingWatch.recurring
-            : watch.recurring;
-        watches[id] = AcpLiveBackgroundWatch(
-          sessionId: sessionId,
-          taskId: taskId,
-          kind: watch.kind,
-          description:
-              _bounded(watch.description) ?? existingWatch?.description,
-          scheduleExpression:
-              _bounded(watch.scheduleExpression) ??
-              existingWatch?.scheduleExpression,
-          startedAt: startedAt,
-          expiresAt: expiresAt,
-          recurring: recurring,
+      final activeWatchIds = <String>{};
+      for (final watch in detectedWatches) {
+        final watchId = acpBackgroundWatchKey(
+          id,
+          memberIndex: watch.memberIndex,
         );
-        _wireToolIds[id] = update.toolCallId;
-      } else {
-        watches.remove(id);
-        _snapshotWatchIds.remove(id);
+        final wireToolId = update.toolCallId;
+        activeWatchIds.add(watchId);
+        final existingWatch = watches[watchId];
+        final snapshotBackedWatch =
+            existingWatch != null && _snapshotWatchIds.contains(watchId);
+        final lifecycle = effectiveLifecycle(watch, watchId);
+        if (lifecycle == AcpWatchLifecycle.afterCompletion &&
+            status == AcpToolStatus.completed &&
+            ((previousCompletedAfterCompletionKeys.contains(watchId) &&
+                    existingWatch == null) ||
+                _excludedWatchIds.contains(watchId) ||
+                _stoppedSpawnCallIds.contains(id))) {
+          // A spawn call that already created this member or was explicitly
+          // stopped does not resurrect stopped workers on duplicate updates.
+          continue;
+        }
+        final watchActive = switch (lifecycle) {
+          AcpWatchLifecycle.whileRunning =>
+            status == AcpToolStatus.inProgress ||
+                status == AcpToolStatus.paused ||
+                (snapshotBackedWatch && status == null),
+          AcpWatchLifecycle.afterCompletion =>
+            status == AcpToolStatus.completed ||
+                (snapshotBackedWatch && status == null),
+          AcpWatchLifecycle.detached =>
+            status == AcpToolStatus.completed ||
+                status == AcpToolStatus.inProgress ||
+                status == AcpToolStatus.paused ||
+                (snapshotBackedWatch && status == null),
+        };
+        if (!watchActive) {
+          if (!snapshotBackedWatch ||
+              lifecycle == AcpWatchLifecycle.whileRunning) {
+            watches.remove(watchId);
+          }
+          continue;
+        }
+        final startedAt = existingWatch?.startedAt ?? now;
+        final DateTime? expiresAt;
+        if (watch.persistent &&
+            (watch.hasExplicitPersistence || !snapshotBackedWatch)) {
+          expiresAt = null;
+        } else if (snapshotBackedWatch &&
+            existingWatch.expiresAt == null &&
+            !watch.hasExplicitPersistence) {
+          expiresAt = null;
+        } else if (watch.scheduledFor != null) {
+          expiresAt = watch.scheduledFor;
+        } else if (watch.timeout != null) {
+          expiresAt = startedAt.add(watch.timeout!);
+        } else if (snapshotBackedWatch && !watch.hasExplicitPersistence) {
+          expiresAt = existingWatch.expiresAt;
+        } else {
+          expiresAt =
+              existingWatch?.expiresAt ?? startedAt.add(defaultWatchTimeout);
+        }
+        if (expiresAt == null || now.isBefore(expiresAt)) {
+          _excludedWatchIds.remove(watchId);
+          final taskId =
+              !watch.hasExplicitTaskId &&
+                  existingWatch != null &&
+                  (snapshotBackedWatch || existingWatch.taskId != wireToolId)
+              ? existingWatch.taskId
+              : watch.taskId;
+          final recurring = snapshotBackedWatch && !watch.hasExplicitRecurring
+              ? existingWatch.recurring
+              : watch.recurring;
+          watches[watchId] = AcpLiveBackgroundWatch(
+            sessionId: sessionId,
+            taskId: taskId,
+            kind: watch.kind,
+            lifecycle: lifecycle,
+            memberIndex: watch.memberIndex,
+            description:
+                _bounded(watch.description) ?? existingWatch?.description,
+            scheduleExpression:
+                _bounded(watch.scheduleExpression) ??
+                existingWatch?.scheduleExpression,
+            startedAt: startedAt,
+            expiresAt: expiresAt,
+            recurring: recurring,
+          );
+          _wireToolIds[watchId] = wireToolId;
+        } else {
+          watches.remove(watchId);
+          _snapshotWatchIds.remove(watchId);
+        }
       }
-    } else if (!snapshotBackedWatch) {
+      // Retract stale keys for this call that are no longer emitted and not
+      // snapshot-backed.
+      watches.removeWhere(
+        (key, value) =>
+            belongsToCall(key, value) &&
+            !activeWatchIds.contains(key) &&
+            !_snapshotWatchIds.contains(key),
+      );
+    } else {
       // Retract provisional watches if merged metadata no longer describes a
-      // live watch. Snapshot-backed watches survive sparse status-only updates
-      // that omit the original tool name or input.
-      watches.remove(id);
+      // live watch. Snapshot-backed detached/afterCompletion watches survive
+      // sparse status-only updates, whereas snapshot-backed whileRunning
+      // watches end as soon as their call completes.
+      watches.removeWhere(
+        (key, value) =>
+            belongsToCall(key, value) &&
+            (!_snapshotWatchIds.contains(key) ||
+                (status == AcpToolStatus.completed &&
+                    value.lifecycle == AcpWatchLifecycle.whileRunning)),
+      );
     }
 
     if (view.stoppedTaskId case final stopped?) {
+      final stopKey = '$id\u0000$stopped';
+      if (!_appliedStopCallIds.contains(stopKey)) {
+        _recordExcluded(_appliedStopCallIds, stopKey);
+        commands.removeWhere(
+          (_, item) =>
+              item.taskId == stopped &&
+              (sameScope == null || sameScope(item.sessionId)),
+        );
+        final stoppedWatchBaseIds = <String>{};
+        watches.removeWhere((key, item) {
+          final matches =
+              _matchesStoppedTaskId(item.taskId, stopped) &&
+              (sameScope == null || sameScope(item.sessionId));
+          if (matches) {
+            stoppedWatchBaseIds.add(
+              item.memberIndex == null
+                  ? key
+                  : acpBackgroundWatchToolCallId(key),
+            );
+          }
+          return matches;
+        });
+        for (final baseId in stoppedWatchBaseIds) {
+          if (!_hasWatchForCall(watches, baseId)) {
+            _recordExcluded(_stoppedSpawnCallIds, baseId);
+          }
+        }
+      }
+    }
+
+    final exitedCommandIds = view.exitedCommandTaskIds;
+    if (exitedCommandIds.isNotEmpty) {
       commands.removeWhere(
         (_, item) =>
-            item.taskId == stopped &&
-            (sameScope == null || sameScope(item.sessionId)),
-      );
-      watches.removeWhere(
-        (_, item) =>
-            item.taskId == stopped &&
+            item.taskId != null &&
+            exitedCommandIds.contains(item.taskId) &&
             (sameScope == null || sameScope(item.sessionId)),
       );
     }
 
-    if (!finished || commands.containsKey(id) || watches.containsKey(id)) {
+    for (final oldId in _state.commands.keys) {
+      if (!commands.containsKey(oldId)) {
+        _recordExcluded(_excludedCommandIds, oldId);
+        if (!_hasWatchForCall(watches, oldId)) {
+          _calls.remove(oldId);
+        }
+      }
+    }
+    for (final MapEntry(key: oldId, value: oldWatch)
+        in _state.watches.entries) {
+      if (!watches.containsKey(oldId)) {
+        _recordExcluded(_excludedWatchIds, oldId);
+        final baseId = oldWatch.memberIndex == null
+            ? oldId
+            : acpBackgroundWatchToolCallId(oldId);
+        if (!commands.containsKey(baseId) &&
+            !_hasWatchForCall(watches, baseId)) {
+          _calls.remove(baseId);
+        }
+      }
+    }
+
+    if (!finished ||
+        commands.containsKey(id) ||
+        _hasWatchForCall(watches, id)) {
       _calls[id] = view;
       while (_calls.length > _maxTrackedCalls) {
         _calls.remove(_calls.keys.first);
@@ -417,6 +707,52 @@ class AcpBackgroundWorkTracker {
       (id, _) => !commands.containsKey(id) && !watches.containsKey(id),
     );
     _snapshotWatchIds.retainAll(watches.keys);
+  }
+
+  static bool _watchBelongsToCall(
+    String watchKey,
+    AcpLiveBackgroundWatch watch,
+    String baseCallId,
+  ) =>
+      watchKey == baseCallId ||
+      (watch.memberIndex != null &&
+          acpBackgroundWatchToolCallId(watchKey) == baseCallId);
+
+  static bool _hasWatchForCall(
+    Map<String, AcpLiveBackgroundWatch> watches,
+    String baseCallId,
+  ) {
+    if (watches.containsKey(baseCallId)) return true;
+    for (final MapEntry(:key, :value) in watches.entries) {
+      if (value.memberIndex != null &&
+          acpBackgroundWatchToolCallId(key) == baseCallId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void _recordExcluded(Set<String> excluded, String id) {
+    excluded
+      ..remove(id)
+      ..add(id);
+    while (excluded.length > _maxTrackedCalls) {
+      excluded.remove(excluded.first);
+    }
+  }
+
+  static bool _matchesStoppedTaskId(String itemTaskId, String stoppedTaskId) {
+    if (itemTaskId == stoppedTaskId) return true;
+    if (!stoppedTaskId.startsWith('swarm:')) return false;
+    final prefix = '$stoppedTaskId-';
+    if (!itemTaskId.startsWith(prefix)) return false;
+    final suffix = itemTaskId.substring(prefix.length);
+    if (suffix.isEmpty) return false;
+    for (var i = 0; i < suffix.length; i++) {
+      final code = suffix.codeUnitAt(i);
+      if (code < 0x30 || code > 0x39) return false;
+    }
+    return true;
   }
 
   static void _trim(Map<String, Object> items) {
@@ -467,7 +803,7 @@ class AcpBackgroundWorkTracker {
     for (final watch in _state.watches.values) {
       consider(watch.expiresAt);
     }
-    if (_state.agentTurn) {
+    if (_state.agentTurn && !_holdingCapabilityRequest) {
       consider(_lastAgentOutputAt?.add(agentTurnIdleTimeout));
     }
     final deadline = next;
@@ -486,9 +822,9 @@ class AcpBackgroundWorkTracker {
     if (_state.agentTurn &&
         quietSince != null &&
         !now.isBefore(quietSince.add(agentTurnIdleTimeout))) {
-      // A root tool call still running keeps the turn open: the agent is
-      // waiting on it rather than done.
-      if (_rootCalls.isNotEmpty) {
+      // A root tool call still running or a pending user request keeps the
+      // turn open: the agent is waiting on it rather than done.
+      if (_rootCalls.isNotEmpty || _holdingCapabilityRequest) {
         _lastAgentOutputAt = now;
       } else {
         _setAgentTurn(false);

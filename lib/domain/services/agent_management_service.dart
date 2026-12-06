@@ -10,11 +10,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../models/agent_launch_preset.dart';
+import '../models/agent_catalog.dart';
 import '../models/agent_runtime_info.dart';
 import '../models/agent_usage.dart';
 import '../models/agent_version.dart';
 import '../models/monetization.dart';
+import '../models/terminal_transcript.dart';
 import 'agent_session_discovery_service.dart';
 import 'agent_usage_parser.dart';
 import 'agent_usage_posix_command.dart';
@@ -146,8 +147,7 @@ if [ -z "$version_output" ]; then
 fi;
 ''';
 
-const _defaultPathExport =
-    r'export PATH="$HOME/.opencode/bin:$HOME/.grok/bin:$HOME/.local/bin:$HOME/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/homebrew/bin:$HOME/homebrew/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"; ';
+final String _defaultPathExport = remoteFastPathPrefix;
 
 /// Startup files whose PATH the host scripts take, in login order. The
 /// last is the interactive file of the user's shell, if bash or zsh.
@@ -209,6 +209,7 @@ final String _userPathPrefix = [
   r'export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; ',
 ].join();
 const _pathMarker = '__monkeyssh_agent_path__=';
+const _envPathMarker = '__monkeyssh_agent_env_path__=';
 const _versionMarker = '__monkeyssh_agent_version__=';
 const _repairMarker = '__monkeyssh_agent_repair__';
 // Version-probe failure output of a package installed with skipped scripts.
@@ -220,307 +221,291 @@ const _sourceMarker = '__monkeyssh_agent_source__=';
 const _latestMarker = '__monkeyssh_agent_latest__=';
 const _installedMarker = '__monkeyssh_agent_installed__=';
 
+AgentRuntimeDefinition _cliRuntime(
+  AgentLaunchTool tool, {
+  List<String>? executableNames,
+  AgentPackageRegistry? registry,
+  String? packageName,
+  List<String> packageExtras = const [],
+  String? homebrewFormula,
+  String? posixInstallerUrl,
+  String? windowsInstallerUrl,
+  Map<String, String> installerEnvironment = const {},
+  bool installerPicksBinFromPath = false,
+  List<String> selfUpdateArguments = const [],
+  int? backgroundUpdateExitCode,
+  Map<String, String> versionEnvironment = const {},
+  Map<String, String> updateEnvironment = const {},
+  Map<String, String> syncUpdateEnvironment = const {},
+  String? posixVersionFallback,
+  String? repairScript,
+  ({String url, String pattern})? officialVersionLookup,
+  bool latestVersionUrlPlatformSuffix = false,
+  ({String belowVersion, String message})? legacyInstallation,
+  ({String marker, String source})? installerLayout,
+  ({String lastVersion, String installMethod})? retiredRegistry,
+  Set<String> selfManagedInstallMethods = const <String>{},
+}) {
+  final identity = agentDescriptorFor(tool).identity;
+  return AgentRuntimeDefinition(
+    id: 'cli:${identity.usageId}',
+    label: identity.label,
+    kind: AgentRuntimeKind.cli,
+    tool: tool,
+    executableNames: executableNames ?? identity.candidateCommandNames,
+    registry: registry,
+    packageName: packageName,
+    packageExtras: packageExtras,
+    homebrewFormula: homebrewFormula,
+    posixInstallerUrl: posixInstallerUrl,
+    windowsInstallerUrl: windowsInstallerUrl,
+    installerEnvironment: installerEnvironment,
+    installerPicksBinFromPath: installerPicksBinFromPath,
+    selfUpdateArguments: selfUpdateArguments,
+    backgroundUpdateExitCode: backgroundUpdateExitCode,
+    versionEnvironment: versionEnvironment,
+    updateEnvironment: updateEnvironment,
+    syncUpdateEnvironment: syncUpdateEnvironment,
+    posixVersionFallback: posixVersionFallback,
+    repairScript: repairScript,
+    officialVersionLookup: officialVersionLookup,
+    latestVersionUrlPlatformSuffix: latestVersionUrlPlatformSuffix,
+    legacyInstallation: legacyInstallation,
+    installerLayout: installerLayout,
+    retiredRegistry: retiredRegistry,
+    selfManagedInstallMethods: selfManagedInstallMethods,
+  );
+}
+
+AgentRuntimeDefinition _sharedAcpRuntime(AgentLaunchTool tool) {
+  final identity = agentDescriptorFor(tool).identity;
+  final cli = _cliRuntimeByTool[tool]!;
+  return AgentRuntimeDefinition(
+    id: 'acp:${identity.usageId}',
+    label: '${identity.effectiveAcpLabel} ACP',
+    kind: AgentRuntimeKind.acpAdapter,
+    tool: tool,
+    executableNames: cli.executableNames,
+    registry: cli.registry,
+    packageName: cli.packageName,
+    packageExtras: cli.packageExtras,
+    homebrewFormula: cli.homebrewFormula,
+    posixInstallerUrl: cli.posixInstallerUrl,
+    windowsInstallerUrl: cli.windowsInstallerUrl,
+    installerEnvironment: cli.installerEnvironment,
+    sharesCliInstallation: true,
+  );
+}
+
+AgentRuntimeDefinition _standaloneAcpRuntime(
+  AgentLaunchTool tool, {
+  required AgentPackageRegistry registry,
+  required String packageName,
+}) {
+  final identity = agentDescriptorFor(tool).identity;
+  return AgentRuntimeDefinition(
+    id: 'acp:${identity.usageId}',
+    label: '${identity.effectiveAcpLabel} ACP',
+    kind: AgentRuntimeKind.acpAdapter,
+    tool: tool,
+    executableNames: identity.acpCandidateExecutableNames,
+    registry: registry,
+    packageName: packageName,
+  );
+}
+
 /// Supported remote coding-agent CLIs.
-const agentCliRuntimeDefinitions = <AgentRuntimeDefinition>[
-  AgentRuntimeDefinition(
-    id: 'cli:claude',
-    label: 'Claude Code',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.claudeCode,
-    executableNames: ['claude', 'claude-code'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@anthropic-ai/claude-code',
-    selfUpdateArguments: ['update'],
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:copilot',
-    label: 'Copilot CLI',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.copilotCli,
-    executableNames: ['copilot', 'github-copilot'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@github/copilot',
-    selfUpdateArguments: ['update'],
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:codex',
-    label: 'Codex',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.codex,
-    executableNames: ['codex', 'codex-cli'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@openai/codex',
-    selfUpdateArguments: ['update'],
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:opencode',
-    label: 'OpenCode',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.openCode,
-    executableNames: ['opencode2', 'opencode', 'open-code'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@opencode/cli',
-    homebrewFormula: 'opencode-v2',
-    selfUpdateArguments: ['upgrade'],
-    repairScript: _openCodeRepairScript,
-    legacyInstallation: _openCodeLegacyInstallation,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:antigravity',
-    label: 'Antigravity',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.antigravity,
-    executableNames: ['agy', 'antigravity', 'antigravity-cli'],
-    posixInstallerUrl: 'https://antigravity.google/cli',
-    windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
-    selfUpdateArguments: ['update'],
-    officialVersionLookup: (
-      url: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/',
-      pattern: _jsonVersionPattern,
-    ),
-    latestVersionUrlPlatformSuffix: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:cursor',
-    label: 'Cursor Agent',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.cursorAgent,
-    executableNames: ['cursor-agent'],
-    posixInstallerUrl: 'https://cursor.com/install',
-    windowsInstallerUrl: 'https://cursor.com/install?win32=true',
-    selfUpdateArguments: ['update'],
-    officialVersionLookup: _cursorVersionLookup,
-    // Cursor checks the macOS keychain before dispatching even `update`.
-    // Updating needs no credentials. Use its in-memory store for this process
-    // only, avoiding keychain access without moving saved credentials to disk.
-    updateEnvironment: {
-      'AGENT_CLI_CREDENTIAL_STORE': 'memory',
-      'NO_COLOR': '1',
-    },
-    posixVersionFallback: _posixCursorVersionFallback,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:pi',
-    label: 'Pi',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.pi,
-    executableNames: ['pi'],
-    // npm installations are still detected and updated in place. New
-    // installations use the pi.dev installer, which pins every dependency
-    // and migrates an npm installation it finds.
-    registry: AgentPackageRegistry.npm,
-    packageName: '@earendil-works/pi-coding-agent',
-    posixInstallerUrl: 'https://pi.dev/install.sh',
-    windowsInstallerUrl: 'https://pi.dev/install.ps1',
-    // It links `pi` into the first of ~/.local/bin, ~/bin and a few others on
-    // PATH, else into Homebrew's bin, else into ~/.pi/agent/bin, and edits no
-    // profile without a terminal.
-    installerPicksBinFromPath: true,
-    // `pi update` updates both kinds of installation to the release pi.dev
-    // reports, which can trail npm's latest tag.
-    selfUpdateArguments: ['update', '--self'],
-    officialVersionLookup: (
-      url: 'https://pi.dev/api/latest-version',
-      pattern: _jsonVersionPattern,
-    ),
-    // The installer's launcher, `~/.pi/agent/bin/pi`, runs a pinned release
-    // from `~/.pi/agent/install/releases/<version>`.
-    installerLayout: (
-      marker: 'install/managed-install.json',
-      source: 'Pi installer',
-    ),
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:hermes',
-    label: 'Hermes',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.hermes,
-    executableNames: ['hermes', 'hermes-agent'],
-    // pipx installations are still detected. New installations use the
-    // official installer: a git checkout that `hermes update` keeps current,
-    // with every extra native chat needs (`hermes acp` needs `acp`).
-    registry: AgentPackageRegistry.pipx,
-    packageName: 'hermes-agent',
-    packageExtras: ['acp'],
-    posixInstallerUrl: 'https://hermes-agent.nousresearch.com/install.sh',
-    windowsInstallerUrl: 'https://hermes-agent.nousresearch.com/install.ps1',
-    // Homebrew core packages Hermes too; `hermes update` refuses that copy.
-    homebrewFormula: 'hermes-agent',
-    selfUpdateArguments: ['update', '--yes'],
-    officialVersionLookup: _hermesVersionLookup,
-    // PyPI stopped at 0.19.0 and `hermes update` refuses a pip install. Its
-    // `--version` reports `Install method: pip` or `git`.
-    retiredRegistry: (lastVersion: '0.19.0', installMethod: 'pip'),
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:openclaw',
-    label: 'OpenClaw',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.openclaw,
-    executableNames: ['openclaw'],
-    // npm installations are still detected and repaired. New installations
-    // use the official installer, which also brings in a Node.js new enough
-    // for OpenClaw (24.22.1+ or 26.12.1+ since 2026.10.9) where npm would
-    // install a CLI the host's Node cannot start.
-    registry: AgentPackageRegistry.npm,
-    packageName: 'openclaw',
-    posixInstallerUrl: 'https://openclaw.ai/install.sh',
-    windowsInstallerUrl: 'https://openclaw.ai/install.ps1',
-    installerEnvironment: {
-      'OPENCLAW_NO_ONBOARD': '1',
-      'OPENCLAW_NO_PROMPT': '1',
-    },
-    selfUpdateArguments: ['update', '--yes'],
-    // Since 2026.9.5, an update handed to a managed Gateway's background
-    // helper exits 75: accepted and still running.
-    backgroundUpdateExitCode: 75,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:grok',
-    label: 'Grok Build',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.grokBuild,
-    executableNames: ['grok'],
-    posixInstallerUrl: 'https://x.ai/cli/install.sh',
-    windowsInstallerUrl: 'https://x.ai/cli/install.ps1',
-    selfUpdateArguments: ['update'],
-    officialVersionLookup: _grokVersionLookup,
-  ),
-  AgentRuntimeDefinition(
-    id: 'cli:muse',
-    label: 'Muse Code',
-    kind: AgentRuntimeKind.cli,
-    tool: AgentLaunchTool.museCode,
-    executableNames: ['muse'],
-    posixInstallerUrl: 'https://dev.meta.ai/install.sh',
-    windowsInstallerUrl: 'https://dev.meta.ai/install.ps1',
-    homebrewFormula: 'muse-code',
-    officialVersionLookup: (
-      url: 'https://api.meta.ai/muse-code/channels/muse-stable',
-      pattern: _jsonVersionPattern,
-    ),
-    versionEnvironment: {'MUSE_NO_AUTO_UPDATE': '1'},
-    // Muse's launcher owns updates. Force its documented synchronous update
-    // path against the resolved installation rather than installing a second
-    // copy.
-    syncUpdateEnvironment: {
-      'MUSE_SYNC_UPDATE': '1',
-      'MUSE_NO_AUTO_UPDATE': '0',
-    },
-  ),
-];
+final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
+    List<AgentRuntimeDefinition>.unmodifiable([
+      _cliRuntime(
+        AgentLaunchTool.claudeCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@anthropic-ai/claude-code',
+        selfUpdateArguments: const ['update'],
+      ),
+      _cliRuntime(
+        AgentLaunchTool.copilotCli,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@github/copilot',
+        selfUpdateArguments: const ['update'],
+      ),
+      _cliRuntime(
+        AgentLaunchTool.codex,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@openai/codex',
+        selfUpdateArguments: const ['update'],
+      ),
+      _cliRuntime(
+        AgentLaunchTool.openCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@opencode/cli',
+        homebrewFormula: 'opencode-v2',
+        selfUpdateArguments: const ['upgrade'],
+        repairScript: _openCodeRepairScript,
+        legacyInstallation: _openCodeLegacyInstallation,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.antigravity,
+        posixInstallerUrl: 'https://antigravity.google/cli',
+        windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
+        selfUpdateArguments: const ['update'],
+        officialVersionLookup: (
+          url: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/',
+          pattern: _jsonVersionPattern,
+        ),
+        latestVersionUrlPlatformSuffix: true,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.cursorAgent,
+        executableNames: agentDescriptorFor(AgentLaunchTool.cursorAgent)
+            .identity
+            .acpCandidateExecutableNames,
+        posixInstallerUrl: 'https://cursor.com/install',
+        windowsInstallerUrl: 'https://cursor.com/install?win32=true',
+        selfUpdateArguments: const ['update'],
+        officialVersionLookup: _cursorVersionLookup,
+        // Cursor checks the macOS keychain before dispatching even `update`.
+        // Updating needs no credentials. Use its in-memory store for this
+        // process only, avoiding keychain access without moving saved
+        // credentials to disk.
+        updateEnvironment: const {
+          'AGENT_CLI_CREDENTIAL_STORE': 'memory',
+          'NO_COLOR': '1',
+        },
+        posixVersionFallback: _posixCursorVersionFallback,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.pi,
+        // npm installations are still detected and updated in place. New
+        // installations use the pi.dev installer, which pins every dependency
+        // and migrates an npm installation it finds.
+        registry: AgentPackageRegistry.npm,
+        packageName: '@earendil-works/pi-coding-agent',
+        posixInstallerUrl: 'https://pi.dev/install.sh',
+        windowsInstallerUrl: 'https://pi.dev/install.ps1',
+        // It links `pi` into the first of ~/.local/bin, ~/bin and a few others
+        // on PATH, else into Homebrew's bin, else into ~/.pi/agent/bin, and
+        // edits no profile without a terminal.
+        installerPicksBinFromPath: true,
+        // `pi update` updates both kinds of installation to the release pi.dev
+        // reports, which can trail npm's latest tag.
+        selfUpdateArguments: const ['update', '--self'],
+        officialVersionLookup: (
+          url: 'https://pi.dev/api/latest-version',
+          pattern: _jsonVersionPattern,
+        ),
+        // The installer's launcher, `~/.pi/agent/bin/pi`, runs a pinned
+        // release from `~/.pi/agent/install/releases/<version>`.
+        installerLayout: (
+          marker: 'install/managed-install.json',
+          source: 'Pi installer',
+        ),
+      ),
+      _cliRuntime(
+        AgentLaunchTool.hermes,
+        // pipx installations are still detected. New installations use the
+        // official installer: a git checkout that `hermes update` keeps
+        // current, with every extra native chat needs (`hermes acp` needs
+        // `acp`).
+        registry: AgentPackageRegistry.pipx,
+        packageName: 'hermes-agent',
+        packageExtras: const ['acp'],
+        posixInstallerUrl: 'https://hermes-agent.nousresearch.com/install.sh',
+        windowsInstallerUrl:
+            'https://hermes-agent.nousresearch.com/install.ps1',
+        // Homebrew core packages Hermes too; `hermes update` refuses that copy.
+        homebrewFormula: 'hermes-agent',
+        selfUpdateArguments: const ['update', '--yes'],
+        officialVersionLookup: _hermesVersionLookup,
+        // PyPI stopped at 0.19.0 and `hermes update` refuses a pip install.
+        // Its `--version` reports `Install method: pip` or `git`.
+        retiredRegistry: (lastVersion: '0.19.0', installMethod: 'pip'),
+        // A git checkout updates itself, whatever formula Homebrew also lists.
+        selfManagedInstallMethods: const {'git'},
+      ),
+      _cliRuntime(
+        AgentLaunchTool.openclaw,
+        // npm installations are still detected and repaired. New installations
+        // use the official installer, which also brings in a Node.js new enough
+        // for OpenClaw (24.22.1+ or 26.12.1+ since 2026.10.9) where npm would
+        // install a CLI the host's Node cannot start.
+        registry: AgentPackageRegistry.npm,
+        packageName: 'openclaw',
+        posixInstallerUrl: 'https://openclaw.ai/install.sh',
+        windowsInstallerUrl: 'https://openclaw.ai/install.ps1',
+        installerEnvironment: const {
+          'OPENCLAW_NO_ONBOARD': '1',
+          'OPENCLAW_NO_PROMPT': '1',
+        },
+        selfUpdateArguments: const ['update', '--yes'],
+        // Since 2026.9.5, an update handed to a managed Gateway's background
+        // helper exits 75: accepted and still running.
+        backgroundUpdateExitCode: 75,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.grokBuild,
+        posixInstallerUrl: 'https://x.ai/cli/install.sh',
+        windowsInstallerUrl: 'https://x.ai/cli/install.ps1',
+        selfUpdateArguments: const ['update'],
+        officialVersionLookup: _grokVersionLookup,
+      ),
+      _cliRuntime(
+        AgentLaunchTool.museCode,
+        posixInstallerUrl: 'https://dev.meta.ai/install.sh',
+        windowsInstallerUrl: 'https://dev.meta.ai/install.ps1',
+        homebrewFormula: 'muse-code',
+        officialVersionLookup: (
+          url: 'https://api.meta.ai/muse-code/channels/muse-stable',
+          pattern: _jsonVersionPattern,
+        ),
+        versionEnvironment: const {'MUSE_NO_AUTO_UPDATE': '1'},
+        // Muse's launcher owns updates. Force its documented synchronous update
+        // path against the resolved installation rather than installing a
+        // second copy.
+        syncUpdateEnvironment: const {
+          'MUSE_SYNC_UPDATE': '1',
+          'MUSE_NO_AUTO_UPDATE': '0',
+        },
+      ),
+    ]);
+
+final Map<AgentLaunchTool, AgentRuntimeDefinition> _cliRuntimeByTool =
+    Map.unmodifiable({
+      for (final definition in agentCliRuntimeDefinitions)
+        ?definition.tool: definition,
+    });
 
 /// Supported built-in ACP adapters.
-const agentAcpRuntimeDefinitions = <AgentRuntimeDefinition>[
-  AgentRuntimeDefinition(
-    id: 'acp:copilot',
-    label: 'Copilot CLI ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.copilotCli,
-    executableNames: ['copilot', 'github-copilot'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@github/copilot',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:claude',
-    label: 'Claude Agent ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.claudeCode,
-    executableNames: ['claude-agent-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@agentclientprotocol/claude-agent-acp',
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:codex',
-    label: 'Codex ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.codex,
-    executableNames: ['codex-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@agentclientprotocol/codex-acp',
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:opencode',
-    label: 'OpenCode ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.openCode,
-    executableNames: ['opencode2', 'opencode', 'open-code'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@opencode/cli',
-    homebrewFormula: 'opencode-v2',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:cursor',
-    label: 'Cursor Agent ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.cursorAgent,
-    executableNames: ['cursor-agent'],
-    posixInstallerUrl: 'https://cursor.com/install',
-    windowsInstallerUrl: 'https://cursor.com/install?win32=true',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:antigravity',
-    label: 'Antigravity ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.antigravity,
-    executableNames: ['agy', 'antigravity', 'antigravity-cli'],
-    posixInstallerUrl: 'https://antigravity.google/cli',
-    windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:pi',
-    label: 'Pi ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.pi,
-    executableNames: ['pi-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: 'pi-acp',
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:hermes',
-    label: 'Hermes ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.hermes,
-    executableNames: ['hermes', 'hermes-agent'],
-    registry: AgentPackageRegistry.pipx,
-    packageName: 'hermes-agent',
-    packageExtras: ['acp'],
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:openclaw',
-    label: 'OpenClaw ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.openclaw,
-    executableNames: ['openclaw'],
-    registry: AgentPackageRegistry.npm,
-    packageName: 'openclaw',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:grok',
-    label: 'Grok Build ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.grokBuild,
-    executableNames: ['grok'],
-    posixInstallerUrl: 'https://x.ai/cli/install.sh',
-    windowsInstallerUrl: 'https://x.ai/cli/install.ps1',
-    sharesCliInstallation: true,
-  ),
-  AgentRuntimeDefinition(
-    id: 'acp:muse',
-    label: 'Muse Code ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: AgentLaunchTool.museCode,
-    executableNames: ['muse-code-acp'],
-    registry: AgentPackageRegistry.npm,
-    packageName: '@bex-co/muse-code-acp',
-  ),
-];
+final List<AgentRuntimeDefinition> agentAcpRuntimeDefinitions =
+    List<AgentRuntimeDefinition>.unmodifiable([
+      _sharedAcpRuntime(AgentLaunchTool.copilotCli),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.claudeCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@agentclientprotocol/claude-agent-acp',
+      ),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.codex,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@agentclientprotocol/codex-acp',
+      ),
+      _sharedAcpRuntime(AgentLaunchTool.openCode),
+      _sharedAcpRuntime(AgentLaunchTool.cursorAgent),
+      _sharedAcpRuntime(AgentLaunchTool.antigravity),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.pi,
+        registry: AgentPackageRegistry.npm,
+        packageName: 'pi-acp',
+      ),
+      _sharedAcpRuntime(AgentLaunchTool.hermes),
+      _sharedAcpRuntime(AgentLaunchTool.openclaw),
+      _sharedAcpRuntime(AgentLaunchTool.grokBuild),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.museCode,
+        registry: AgentPackageRegistry.npm,
+        packageName: '@bex-co/muse-code-acp',
+      ),
+    ]);
 
 /// ACP adapters that require an installation separate from their agent CLI.
 final agentStandaloneAcpRuntimeDefinitions =
@@ -671,6 +656,7 @@ String? buildAgentInstallCommand(
       windows: windows,
       environment: definition.installerEnvironment,
       userPath: definition.installerPicksBinFromPath,
+      binaryName: definition.executableNames.first,
     );
   }
   final package = definition.packageName;
@@ -811,19 +797,33 @@ class AgentManagementService {
   static const _monkeyMuxRunCommandTimeout = Duration(seconds: 20);
 
   static const _updateCheckTtl = Duration(minutes: 15);
+  static const _resolvedPathTtl = Duration(seconds: 60);
   static const _maxRuntimeCacheEntries = 32;
   static const _usageSnapshotTtl = Duration(hours: 1);
 
   final AgentSessionDiscoveryService _discovery;
   final Map<int, ({DateTime checkedAt, List<AgentRuntimeInfo> runtimes})>
   _runtimeCache = {};
-  final Map<int, Future<List<AgentRuntimeInfo>>> _inFlightUpdateChecks = {};
+  final _resolvedPathCache = Expando<({DateTime at, String path})>();
+  final _probeRevisions = Expando<int>();
+  final Map<
+    int,
+    ({
+      int revision,
+      Future<List<AgentRuntimeInfo>> future,
+      List<void Function(List<AgentRuntimeInfo>)> discoveryListeners,
+      List<AgentRuntimeInfo>? discovered,
+    })
+  >
+  _inFlightUpdateChecks = {};
   final Map<
     int,
     ({
       SshSession session,
       String selection,
       List<bool Function()> observers,
+      List<void Function(Map<String, AgentUsage>)> updateListeners,
+      Map<String, AgentUsage>? latestPartial,
       Future<Map<String, AgentUsage>> future,
     })
   >
@@ -937,6 +937,51 @@ class AgentManagementService {
     );
   }
 
+  int _probeRevision(SshSession session) => _probeRevisions[session] ?? 0;
+
+  int _bumpProbeRevision(SshSession session) {
+    final next = _probeRevision(session) + 1;
+    _probeRevisions[session] = next;
+    return next;
+  }
+
+  /// Clears the cached POSIX login PATH for [session] and advances its probe
+  /// revision so in-flight probes from before the change are neither reused nor
+  /// allowed to write back stale PATH or runtime snapshots.
+  void invalidateResolvedPath(SshSession session) {
+    _resolvedPathCache[session] = null;
+    _bumpProbeRevision(session);
+  }
+
+  String? _cachedResolvedPath(SshSession session) {
+    // Only cache PATH on POSIX: `_profilePrefix` extracts only PATH from a
+    // subshell, whereas Windows PowerShell profiles can set other `$env:*`
+    // variables (such as `NPM_CONFIG_REGISTRY` or `CLAUDE_CONFIG_DIR`).
+    if (session.remoteIsWindows) return null;
+    final cached = _resolvedPathCache[session];
+    if (cached == null) return null;
+    if (_now().difference(cached.at) >= _resolvedPathTtl) {
+      _resolvedPathCache[session] = null;
+      return null;
+    }
+    return cached.path;
+  }
+
+  void _rememberResolvedPath(
+    SshSession session,
+    String output, {
+    required int expectedRevision,
+  }) {
+    if (session.remoteIsWindows ||
+        _probeRevision(session) != expectedRevision) {
+      return;
+    }
+    final path = _extractResolvedPath(output);
+    if (path != null) {
+      _resolvedPathCache[session] = (at: _now(), path: path);
+    }
+  }
+
   /// Returns cached update information or probes the active host.
   /// Periodic checks bypass the cache with [forceRefresh], but share in-flight work.
   Future<List<AgentRuntimeInfo>> checkForUpdates(
@@ -949,18 +994,47 @@ class AgentManagementService {
     if (!forceRefresh && cached != null) {
       return _holdBackgroundUpdates(session, cached.runtimes);
     }
+    final revision = _probeRevision(session);
     final existing = _inFlightUpdateChecks[session.connectionId];
-    if (existing != null) return existing;
+    if (existing != null && existing.revision == revision) {
+      return existing.future;
+    }
 
+    final listeners = <void Function(List<AgentRuntimeInfo>)>[];
     late final Future<List<AgentRuntimeInfo>> check;
-    check = _inspectAll(session, priority: SshExecPriority.low).whenComplete(
-      () {
-        if (identical(_inFlightUpdateChecks[session.connectionId], check)) {
-          _inFlightUpdateChecks.remove(session.connectionId);
-        }
-      },
+    check =
+        _inspectAll(
+          session,
+          priority: SshExecPriority.low,
+          expectedRevision: revision,
+          onDiscovered: (discovered) {
+            final current = _inFlightUpdateChecks[session.connectionId];
+            if (current != null && identical(current.future, check)) {
+              _inFlightUpdateChecks[session.connectionId] = (
+                revision: revision,
+                future: check,
+                discoveryListeners: current.discoveryListeners,
+                discovered: discovered,
+              );
+              for (final listener in List.of(current.discoveryListeners)) {
+                listener(discovered);
+              }
+            }
+          },
+        ).whenComplete(() {
+          if (identical(
+            _inFlightUpdateChecks[session.connectionId]?.future,
+            check,
+          )) {
+            _inFlightUpdateChecks.remove(session.connectionId);
+          }
+        });
+    _inFlightUpdateChecks[session.connectionId] = (
+      revision: revision,
+      future: check,
+      discoveryListeners: listeners,
+      discovered: null,
     );
-    _inFlightUpdateChecks[session.connectionId] = check;
     return check;
   }
 
@@ -970,24 +1044,55 @@ class AgentManagementService {
     void Function(List<AgentRuntimeInfo>)? onDiscovered,
   }) async {
     if (!await _canManageAgents()) return const [];
+    final revision = _probeRevision(session);
     final inFlight = _inFlightUpdateChecks[session.connectionId];
     if (inFlight != null) {
-      try {
-        await inFlight;
-      } on Object {
-        // A stale background failure must not abort an explicit refresh.
+      if (inFlight.revision == revision) {
+        if (onDiscovered != null) {
+          if (inFlight.discovered case final discovered?) {
+            onDiscovered(discovered);
+          } else {
+            inFlight.discoveryListeners.add(onDiscovered);
+          }
+        }
+        try {
+          final result = await inFlight.future;
+          if (_probeRevision(session) == revision &&
+              result.isNotEmpty &&
+              !result.every(
+                (runtime) => runtime.status == AgentRuntimeStatus.failed,
+              )) {
+            _invalidateUsageRuntime(session);
+            _discovery.invalidateSession(session);
+            return _holdBackgroundUpdates(session, result);
+          }
+        } on Object {
+          // A stale background failure must not abort an explicit refresh.
+        }
+      } else {
+        try {
+          await inFlight.future;
+        } on Object {
+          // Wait out superseded background work before starting a fresh probe.
+        }
       }
     }
     _invalidateUsageRuntime(session);
     _discovery.invalidateSession(session);
-    return _inspectAll(session, onDiscovered: onDiscovered);
+    return _inspectAll(
+      session,
+      expectedRevision: _probeRevision(session),
+      onDiscovered: onDiscovered,
+    );
   }
 
   Future<List<AgentRuntimeInfo>> _inspectAll(
     SshSession session, {
     SshExecPriority priority = SshExecPriority.normal,
+    int? expectedRevision,
     void Function(List<AgentRuntimeInfo>)? onDiscovered,
   }) async {
+    final revision = expectedRevision ?? _probeRevision(session);
     final definitions = agentRuntimeDefinitions;
     List<AgentRuntimeInfo> failure(String message) {
       final failed = [
@@ -1007,7 +1112,7 @@ class AgentManagementService {
                 (runtime) => runtime.status != AgentRuntimeStatus.failed,
               )
           ? failed
-          : _cacheRuntimes(session, failed);
+          : _cacheRuntimes(session, failed, expectedRevision: revision);
     }
 
     final AgentRuntimeActionResult batch;
@@ -1017,6 +1122,7 @@ class AgentManagementService {
         buildAgentBatchProbeCommand(
           definitions,
           windows: session.remoteIsWindows,
+          resolvedPath: _cachedResolvedPath(session),
         ),
         priority: priority,
         timeout:
@@ -1030,6 +1136,7 @@ class AgentManagementService {
     } on Object catch (error) {
       return failure(_probeFailureMessage(error));
     }
+    _rememberResolvedPath(session, batch.output, expectedRevision: revision);
     final snapshots = parseAgentBatchProbeOutput(batch.output);
     // Every agent prints a record, installed or not. A command that printed
     // none did not run, which is not the same as finding nothing installed.
@@ -1056,6 +1163,7 @@ class AgentManagementService {
           buildAgentMetadataProbeCommand(
             installedDefinitions,
             windows: session.remoteIsWindows,
+            resolvedPath: _cachedResolvedPath(session),
           ),
           priority: priority,
           timeout:
@@ -1077,7 +1185,10 @@ class AgentManagementService {
           metadata: metadata[definition.id],
         ),
     ];
-    return _holdBackgroundUpdates(session, _cacheRuntimes(session, runtimes));
+    return _holdBackgroundUpdates(
+      session,
+      _cacheRuntimes(session, runtimes, expectedRevision: revision),
+    );
   }
 
   void _pruneRuntimeCache() {
@@ -1089,8 +1200,10 @@ class AgentManagementService {
 
   List<AgentRuntimeInfo> _cacheRuntimes(
     SshSession session,
-    List<AgentRuntimeInfo> runtimes,
-  ) {
+    List<AgentRuntimeInfo> runtimes, {
+    required int expectedRevision,
+  }) {
+    if (_probeRevision(session) != expectedRevision) return runtimes;
     _pruneRuntimeCache();
     _runtimeCache.remove(session.connectionId);
     if (_runtimeCache.length >= _maxRuntimeCacheEntries) {
@@ -1108,6 +1221,7 @@ class AgentManagementService {
     SshSession session,
     AgentRuntimeDefinition definition, {
     SshExecPriority priority = SshExecPriority.normal,
+    bool preferVersionCommand = false,
   }) async {
     if (!await _canManageAgents()) {
       return AgentRuntimeInfo(
@@ -1119,26 +1233,46 @@ class AgentManagementService {
     if (definition.kind == AgentRuntimeKind.cli && definition.tool != null) {
       _invalidateUsageRuntime(session, tool: definition.tool);
     }
+    final revision = _probeRevision(session);
     try {
       final probeOutput = await _run(
         session,
-        buildAgentBatchProbeCommand([
-          definition,
-        ], windows: session.remoteIsWindows),
+        buildAgentBatchProbeCommand(
+          [definition],
+          windows: session.remoteIsWindows,
+          resolvedPath: _cachedResolvedPath(session),
+          preferVersionCommand: preferVersionCommand,
+        ),
         priority: priority,
         timeout: _timeouts.batchProbe,
       );
-      final snapshot =
-          parseAgentBatchProbeOutput(probeOutput.output)[definition.id] ??
-          const AgentProbeSnapshot();
+      _rememberResolvedPath(
+        session,
+        probeOutput.output,
+        expectedRevision: revision,
+      );
+      final snapshot = parseAgentBatchProbeOutput(
+        probeOutput.output,
+      )[definition.id];
+      // Every agent prints a record, installed or not. Missing output means the
+      // remote probe did not run, not that the agent was uninstalled.
+      if (snapshot == null) {
+        return AgentRuntimeInfo(
+          definition: definition,
+          status: AgentRuntimeStatus.failed,
+          message: 'The host did not run the check. Try again.',
+        );
+      }
       AgentMetadataSnapshot? metadata;
       if (snapshot.executablePath != null) {
         try {
           final metadataOutput = await _run(
             session,
-            buildAgentMetadataProbeCommand([
-              definition,
-            ], windows: session.remoteIsWindows),
+            buildAgentMetadataProbeCommand(
+              [definition],
+              windows: session.remoteIsWindows,
+              resolvedPath: _cachedResolvedPath(session),
+            ),
             priority: priority,
             timeout: _timeouts.metadataProbe,
             keepPartialOutputOnTimeout: true,
@@ -1202,12 +1336,11 @@ class AgentManagementService {
         source == _registrySource(definition.registry)) {
       source = _detectionSourceFromPath(path);
     } else if (source == 'Homebrew' &&
-        _installMethodPattern
-                .firstMatch(snapshot.versionOutput ?? '')
-                ?.group(1) ==
-            'git') {
-      // Hermes names the running copy's install method. A git checkout
-      // updates itself, whatever formula Homebrew also lists.
+        definition.selfManagedInstallMethods.contains(
+          _installMethodPattern
+              .firstMatch(snapshot.versionOutput ?? '')
+              ?.group(1),
+        )) {
       source = _detectionSourceFromPath(path);
     }
     final latest = parseAgentVersion(metadata?.latestVersionOutput ?? '');
@@ -1303,13 +1436,16 @@ class AgentManagementService {
         identical(revisions[tool], revision);
     var runtime = cache[tool];
     if (runtime == null || _now().difference(runtime.at) >= _updateCheckTtl) {
+      final pathRevision = _probeRevision(session);
       final AgentRuntimeActionResult result;
       try {
         result = await _run(
           session,
-          buildAgentBatchProbeCommand([
-            definition,
-          ], windows: session.remoteIsWindows),
+          buildAgentBatchProbeCommand(
+            [definition],
+            windows: session.remoteIsWindows,
+            resolvedPath: _cachedResolvedPath(session),
+          ),
           priority: SshExecPriority.low,
           timeout: _timeouts.usageProbe,
           shouldContinue: runtimeCurrent,
@@ -1318,6 +1454,11 @@ class AgentManagementService {
         return null;
       }
       if (!runtimeCurrent()) return null;
+      _rememberResolvedPath(
+        session,
+        result.output,
+        expectedRevision: pathRevision,
+      );
       final snapshot = parseAgentBatchProbeOutput(result.output)[definition.id];
       // A failed/incomplete probe is not proof that the CLI is absent.
       if (!result.succeeded || snapshot == null) return null;
@@ -1327,6 +1468,7 @@ class AgentManagementService {
         status: path == null
             ? AgentRuntimeStatus.notInstalled
             : AgentRuntimeStatus.installed,
+        installedVersion: parseAgentVersion(snapshot.versionOutput ?? ''),
         executablePath: path,
       );
       runtime = (at: _now(), runtime: installed);
@@ -1346,17 +1488,29 @@ class AgentManagementService {
   /// [forceRefresh] is for a refresh the user asked for: it reads again
   /// anything older than [agentUsageForcedRefreshInterval], and still waits
   /// out a provider's rate limit.
+  ///
+  /// When [onUpdate] is provided, cached results and streaming SSH responses
+  /// are delivered per agent as each provider finishes.
   Future<Map<String, AgentUsage>> readUsage(
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
     bool forceRefresh = false,
-  }) => _readUsageWhenCurrent(session, runtimes, forceRefresh: forceRefresh);
+    bool Function()? shouldContinue,
+    void Function(Map<String, AgentUsage>)? onUpdate,
+  }) => _readUsageWhenCurrent(
+    session,
+    runtimes,
+    forceRefresh: forceRefresh,
+    shouldContinue: shouldContinue,
+    onUpdate: onUpdate,
+  );
 
   Future<Map<String, AgentUsage>> _readUsageWhenCurrent(
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
     bool forceRefresh = false,
     bool Function()? shouldContinue,
+    void Function(Map<String, AgentUsage>)? onUpdate,
   }) async {
     bool current() => shouldContinue?.call() ?? true;
     if (!current() || !await _canManageAgents() || !current()) return const {};
@@ -1371,6 +1525,20 @@ class AgentManagementService {
     ]..sort();
     // A forced read must not settle for an unforced one already in flight.
     final selection = jsonEncode([forceRefresh, ...selectedRows]);
+    void Function(Map<String, AgentUsage>)? guardedListener;
+    if (onUpdate != null) {
+      var latestSeq = 0;
+      guardedListener = (partial) {
+        if (!current()) return;
+        final seq = ++latestSeq;
+        unawaited(
+          _canManageAgents().then((allowed) {
+            if (!allowed || !current() || seq != latestSeq) return;
+            onUpdate(partial);
+          }),
+        );
+      };
+    }
     while (true) {
       if (!current() || !await _canManageAgents() || !current()) {
         return const {};
@@ -1381,6 +1549,12 @@ class AgentManagementService {
           existing.selection == selection) {
         // A dismissed ring must not cancel another visible consumer's request.
         existing.observers.add(current);
+        if (guardedListener != null) {
+          existing.updateListeners.add(guardedListener);
+          if (existing.latestPartial case final partial?) {
+            guardedListener(partial);
+          }
+        }
         final result = await existing.future;
         return current() && await _canManageAgents() && current()
             ? result
@@ -1390,14 +1564,42 @@ class AgentManagementService {
       if (!current()) return const {};
     }
     final observers = <bool Function()>[current];
+    final updateListeners = <void Function(Map<String, AgentUsage>)>[
+      ?guardedListener,
+    ];
     bool requested() => observers.any((observer) => observer());
+    Map<String, AgentUsage>? latestPartial;
     late final Future<Map<String, AgentUsage>> check;
+    var registered = false;
+    void notifyPartial(Map<String, AgentUsage> partial) {
+      final copy = Map<String, AgentUsage>.unmodifiable(partial);
+      latestPartial = copy;
+      if (registered) {
+        final currentEntry = _inFlightUsageChecks[session.connectionId];
+        if (currentEntry != null && identical(currentEntry.future, check)) {
+          _inFlightUsageChecks[session.connectionId] = (
+            session: currentEntry.session,
+            selection: currentEntry.selection,
+            observers: currentEntry.observers,
+            updateListeners: currentEntry.updateListeners,
+            latestPartial: copy,
+            future: check,
+          );
+        }
+      }
+      if (updateListeners.isEmpty) return;
+      for (final listener in List.of(updateListeners)) {
+        listener(copy);
+      }
+    }
+
     check =
         _readUsage(
           session,
           snapshot,
           forceRefresh: forceRefresh,
           shouldContinue: requested,
+          onPartialUpdate: notifyPartial,
         ).whenComplete(() {
           if (identical(
             _inFlightUsageChecks[session.connectionId]?.future,
@@ -1410,8 +1612,11 @@ class AgentManagementService {
       session: session,
       selection: selection,
       observers: observers,
+      updateListeners: updateListeners,
+      latestPartial: latestPartial,
       future: check,
     );
+    registered = true;
     final result = await check;
     // Dispatched reads still cache useful responses and cooldowns, but cancelled
     // callers receive no result and cannot publish it into a different window.
@@ -1444,23 +1649,27 @@ class AgentManagementService {
   String _buildCachedPosixUsageCommand({
     required String sha256Hex,
     required Map<String, String> agents,
+    String? resolvedPath,
   }) =>
-      '$_profilePrefix ${buildCachedPosixAgentUsageCommand(sha256Hex: sha256Hex, agents: agents)}';
+      '${_posixPathPrefix(resolvedPath)}${buildCachedPosixAgentUsageCommand(sha256Hex: sha256Hex, agents: agents)}';
 
   String _buildBootstrapPosixUsageCommand({
     required String source,
     required String sha256Hex,
     required Map<String, String> agents,
+    String? resolvedPath,
   }) =>
-      '$_profilePrefix ${buildBootstrapPosixAgentUsageCommand(source: source, sha256Hex: sha256Hex, agents: agents)}';
+      '${_posixPathPrefix(resolvedPath)}${buildBootstrapPosixAgentUsageCommand(source: source, sha256Hex: sha256Hex, agents: agents)}';
 
   Future<Map<String, AgentUsage>> _readUsage(
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
     required bool forceRefresh,
     required bool Function() shouldContinue,
+    void Function(Map<String, AgentUsage>)? onPartialUpdate,
   }) async {
     final selected = <String, String>{};
+    final usageIdToRuntimeId = <String, String>{};
     final refreshIntervals = <String, Duration>{};
     final result = <String, AgentUsage>{};
     for (final runtime in runtimes) {
@@ -1471,6 +1680,7 @@ class AgentManagementService {
       final id = runtime.definition.usageId;
       if (id != null && runtime.executablePath != null) {
         selected[id] = runtime.executablePath!;
+        usageIdToRuntimeId[id] = runtime.definition.id;
         refreshIntervals[id] = forceRefresh
             ? agentUsageForcedRefreshInterval
             : agentUsageRefreshInterval(runtime.definition.tool);
@@ -1540,24 +1750,106 @@ class AgentManagementService {
     if (pending.isEmpty) {
       return _mapUsageToRuntimes(runtimes, result, selected, parsed);
     }
+    if (onPartialUpdate != null) {
+      final ready = <String, AgentUsage>{
+        for (final runtime in runtimes)
+          if (result[runtime.definition.id]?.status ==
+              AgentUsageStatus.unsupported)
+            runtime.definition.id: result[runtime.definition.id]!,
+        for (final entry in parsed.entries)
+          ?usageIdToRuntimeId[entry.key]: entry.value,
+      };
+      if (ready.isNotEmpty) onPartialUpdate(ready);
+    }
     try {
       if (!shouldContinue()) throw const _UsageReadCancelled();
       final probe = await _loadUsageProbeBundle();
       if (!shouldContinue()) throw const _UsageReadCancelled();
       final source = probe.source;
       final sha256Hex = probe.sha256Hex;
+      final resolvedPath = _cachedResolvedPath(session);
       final cachedOnRemote =
           !session.remoteIsWindows &&
           _remoteCachedUsageProbeSha[session.connectionId] == sha256Hex;
       final command = session.remoteIsWindows
           ? buildWindowsAgentUsageCommand(pending)
           : cachedOnRemote
-          ? _buildCachedPosixUsageCommand(sha256Hex: sha256Hex, agents: pending)
+          ? _buildCachedPosixUsageCommand(
+              sha256Hex: sha256Hex,
+              agents: pending,
+              resolvedPath: resolvedPath,
+            )
           : _buildBootstrapPosixUsageCommand(
               source: source,
               sha256Hex: sha256Hex,
               agents: pending,
+              resolvedPath: resolvedPath,
             );
+      final streamedValues = <String, AgentUsage>{};
+      final lineBuffer = StringBuffer();
+      var discardingOversizedLine = false;
+      const maxUsageLineLength = 65536;
+      void handleStdoutChunk(String chunk) {
+        var start = 0;
+        var updated = false;
+        while (start < chunk.length) {
+          final newline = chunk.indexOf('\n', start);
+          if (newline < 0) {
+            if (!discardingOversizedLine) {
+              if (lineBuffer.length + (chunk.length - start) >
+                  maxUsageLineLength) {
+                lineBuffer.clear();
+                discardingOversizedLine = true;
+              } else {
+                lineBuffer.write(chunk.substring(start));
+              }
+            }
+            break;
+          }
+          if (discardingOversizedLine) {
+            discardingOversizedLine = false;
+            start = newline + 1;
+            continue;
+          }
+          final segment = chunk.substring(start, newline);
+          start = newline + 1;
+          if (lineBuffer.length + segment.length > maxUsageLineLength) {
+            lineBuffer.clear();
+            continue;
+          }
+          final line = lineBuffer.isEmpty
+              ? segment
+              : (lineBuffer..write(segment)).toString();
+          lineBuffer.clear();
+          if (!line.startsWith('__monkeyssh_usage__=')) continue;
+          final parsedLine = parseAgentUsageOutput(line, checkedAt: _now());
+          for (final entry in parsedLine.entries) {
+            if (!pending.containsKey(entry.key) ||
+                streamedValues.containsKey(entry.key)) {
+              continue;
+            }
+            final remembered = _rememberUsageCooldown(
+              session,
+              entry.key,
+              entry.value,
+            );
+            streamedValues[entry.key] = remembered;
+            parsed[entry.key] = remembered;
+            updated = true;
+          }
+        }
+        if (updated && onPartialUpdate != null) {
+          onPartialUpdate({
+            for (final runtime in runtimes)
+              if (result[runtime.definition.id]?.status ==
+                  AgentUsageStatus.unsupported)
+                runtime.definition.id: result[runtime.definition.id]!,
+            for (final entry in parsed.entries)
+              ?usageIdToRuntimeId[entry.key]: entry.value,
+          });
+        }
+      }
+
       var response = await _run(
         session,
         command,
@@ -1567,21 +1859,28 @@ class AgentManagementService {
         timeout: _timeouts.install,
         keepPartialOutputOnTimeout: true,
         shouldContinue: shouldContinue,
+        stdoutOnlyOutput: true,
+        onStdoutChunk: handleStdoutChunk,
       );
       if (cachedOnRemote &&
           response.output.contains(posixAgentUsageCacheMissMarker)) {
         _remoteCachedUsageProbeSha.remove(session.connectionId);
         if (!shouldContinue()) throw const _UsageReadCancelled();
+        lineBuffer.clear();
+        discardingOversizedLine = false;
         response = await _run(
           session,
           _buildBootstrapPosixUsageCommand(
             source: source,
             sha256Hex: sha256Hex,
             agents: pending,
+            resolvedPath: resolvedPath,
           ),
           timeout: _timeouts.install,
           keepPartialOutputOnTimeout: true,
           shouldContinue: shouldContinue,
+          stdoutOnlyOutput: true,
+          onStdoutChunk: handleStdoutChunk,
         );
       }
       if (!session.remoteIsWindows &&
@@ -1598,7 +1897,9 @@ class AgentManagementService {
       final values = <String, AgentUsage>{
         for (final entry in rawValues.entries)
           if (pending.containsKey(entry.key))
-            entry.key: _rememberUsageCooldown(session, entry.key, entry.value),
+            entry.key:
+                streamedValues[entry.key] ??
+                _rememberUsageCooldown(session, entry.key, entry.value),
       };
       parsed.addAll(values);
       for (final entry in values.entries) {
@@ -1832,6 +2133,8 @@ class AgentManagementService {
       },
     );
     late AgentRuntimeActionResult result;
+    AgentRuntimeInfo? verifiedRuntime;
+    final pathBefore = _cachedResolvedPath(session);
     try {
       result = await _run(
         session,
@@ -1839,6 +2142,9 @@ class AgentManagementService {
         onOutput: onOutput,
         unlimitedTimeout: true,
       );
+      // An installer may have added a new bin directory to login profiles;
+      // bump the session revision so older probes cannot overwrite fresh state.
+      invalidateResolvedPath(session);
       // An accepted background update may be replacing the installation
       // right now, so a check at this point proves nothing either way.
       final acceptedInBackground =
@@ -1861,7 +2167,11 @@ class AgentManagementService {
       if (result.succeeded &&
           !acceptedInBackground &&
           definition.kind == AgentRuntimeKind.cli) {
-        var verified = await inspect(session, definition);
+        var verified = await inspect(
+          session,
+          definition,
+          preferVersionCommand: true,
+        );
         // An updater can leave its package's postinstall scripts pending.
         // Finish setup on the newly detected launcher, not the old path or a
         // different global package installation.
@@ -1885,8 +2195,8 @@ class AgentManagementService {
                 'agentId': definition.id,
               },
             );
-            const message =
-                '\nRequired setup scripts did not run. Repairing OpenCode automatically.\n';
+            final message =
+                '\nRequired setup scripts did not run. Repairing ${definition.label} automatically.\n';
             onOutput?.call(message);
             late final AgentRuntimeActionResult repairResult;
             try {
@@ -1908,7 +2218,11 @@ class AgentManagementService {
               output: '${result.output}$message${repairResult.output}',
             );
             if (repairResult.succeeded) {
-              verified = await inspect(session, definition);
+              verified = await inspect(
+                session,
+                definition,
+                preferVersionCommand: true,
+              );
             }
           }
         }
@@ -1928,7 +2242,16 @@ class AgentManagementService {
             'success': healthy,
           },
         );
-        if (!healthy) {
+        if (healthy) {
+          // Only reuse single-row in-place updates when PATH did not change;
+          // a newly added bin directory could expose other supported tools.
+          final pathAfter = _cachedResolvedPath(session);
+          if (session.remoteIsWindows ||
+              pathBefore == null ||
+              pathAfter == pathBefore) {
+            verifiedRuntime = verified;
+          }
+        } else {
           result = AgentRuntimeActionResult(
             succeeded: false,
             exitCode: result.exitCode,
@@ -1940,16 +2263,15 @@ class AgentManagementService {
         }
       }
 
-      // The result dialog is plain text. Strip terminal colors and cursor
-      // controls after assembling update and repair output, since escapes can
-      // cross SSH packets.
+      // The result dialog is plain text. Play the assembled update and repair
+      // output through a terminal, since escapes can cross SSH packets and a
+      // spinner's redraws should read as its last frame, not every frame.
       result = AgentRuntimeActionResult(
         succeeded: result.succeeded,
         exitCode: result.exitCode,
-        output: result.output
-            .replaceAll(RegExp(r'\x1B\[[0-?]*[ -/]*[@-~]'), '')
-            .trim(),
+        output: TerminalTranscript.render(result.output),
         finishingInBackground: result.finishingInBackground,
+        verifiedRuntime: verifiedRuntime,
       );
       DiagnosticsLogService.instance.info(
         'agent.management',
@@ -1964,6 +2286,7 @@ class AgentManagementService {
         },
       );
     } on Object catch (error) {
+      invalidateResolvedPath(session);
       DiagnosticsLogService.instance.warning(
         'agent.management',
         'action_failed',
@@ -1981,7 +2304,23 @@ class AgentManagementService {
         _invalidateUsageRuntime(session, tool: definition.tool);
       }
     }
-    _runtimeCache.remove(session.connectionId);
+    if (verifiedRuntime != null) {
+      final cached = _runtimeCache[session.connectionId];
+      if (cached != null) {
+        _runtimeCache[session.connectionId] = (
+          checkedAt: cached.checkedAt,
+          runtimes: [
+            for (final entry in cached.runtimes)
+              if (entry.definition.id == definition.id)
+                verifiedRuntime
+              else
+                entry,
+          ],
+        );
+      }
+    } else {
+      _runtimeCache.remove(session.connectionId);
+    }
     _discovery.invalidateSession(session);
     return result;
   }
@@ -2042,12 +2381,31 @@ class AgentManagementService {
 
   Future<bool> _supportsMonkeyMuxRunOptions(
     SshSession session,
-    String workspace,
-  ) async {
+    String workspace, {
+    required Duration timeout,
+  }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return false;
     try {
-      return await monkeyMux.supportsRunCommandOptions(session, workspace);
+      return await monkeyMux
+          .supportsRunCommandOptions(session, workspace)
+          .timeout(timeout);
+    } on Object {
+      return false;
+    }
+  }
+
+  Future<bool> _supportsWindowsRawRunCommand(
+    SshSession session,
+    String workspace, {
+    required Duration timeout,
+  }) async {
+    final monkeyMux = _monkeyMux;
+    if (monkeyMux == null) return false;
+    try {
+      return await monkeyMux
+          .supportsWindowsRawRunCommand(session, workspace)
+          .timeout(timeout);
     } on Object {
       return false;
     }
@@ -2057,6 +2415,8 @@ class AgentManagementService {
     SshSession session,
     String command, {
     ValueChanged<String>? onOutput,
+    ValueChanged<String>? onStdoutChunk,
+    bool stdoutOnlyOutput = false,
     Duration? timeout,
     bool unlimitedTimeout = false,
     bool keepPartialOutputOnTimeout = false,
@@ -2070,11 +2430,20 @@ class AgentManagementService {
     final workspace = MonkeyMuxService.workspaceName(session);
     final hasMonkeyMux =
         _monkeyMux != null && workspace != null && runTimeout != null;
+    final needsWindowsRawCmd = session.remoteIsWindows && command.contains('"');
+    final canUseMonkeyMux =
+        hasMonkeyMux &&
+        (!needsWindowsRawCmd ||
+            await _supportsWindowsRawRunCommand(
+              session,
+              workspace,
+              timeout: runTimeout,
+            ));
     final needsRunOptions =
         input != null ||
         keepPartialOutputOnTimeout ||
         (runTimeout != null && runTimeout > _monkeyMuxRunCommandTimeout);
-    if (hasMonkeyMux && onOutput == null) {
+    if (canUseMonkeyMux && onOutput == null) {
       if (!needsRunOptions) {
         return _runViaMonkeyMux(
           session,
@@ -2085,7 +2454,11 @@ class AgentManagementService {
           shouldContinue: shouldContinue,
         );
       }
-      if (await _supportsMonkeyMuxRunOptions(session, workspace)) {
+      if (await _supportsMonkeyMuxRunOptions(
+        session,
+        workspace,
+        timeout: runTimeout,
+      )) {
         return _runViaMonkeyMux(
           session,
           workspace,
@@ -2101,7 +2474,7 @@ class AgentManagementService {
         );
       }
     }
-    final canFallbackToLegacyMonkeyMux = hasMonkeyMux && input == null;
+    final canFallbackToLegacyMonkeyMux = canUseMonkeyMux && input == null;
     try {
       return await session.runQueuedExec(() async {
         if (shouldContinue != null &&
@@ -2117,19 +2490,25 @@ class AgentManagementService {
         var finished = false;
         try {
           final output = StringBuffer();
-          void add(String chunk) {
+          void addStdout(String chunk) {
             output.write(chunk);
+            onOutput?.call(chunk);
+            onStdoutChunk?.call(chunk);
+          }
+
+          void addStderr(String chunk) {
+            if (!stdoutOnlyOutput) output.write(chunk);
             onOutput?.call(chunk);
           }
 
           final stdout = exec.stdout
               .cast<List<int>>()
               .transform(const Utf8Decoder(allowMalformed: true))
-              .forEach(add);
+              .forEach(addStdout);
           final stderr = exec.stderr
               .cast<List<int>>()
               .transform(const Utf8Decoder(allowMalformed: true))
-              .forEach(add);
+              .forEach(addStderr);
           if (input != null) exec.stdin.add(input);
           final completion = Future.wait<void>([
             stdout,
@@ -2315,13 +2694,62 @@ Map<String, AgentProbeSnapshot> parseAgentBatchProbeOutput(String output) {
   return snapshots;
 }
 
+String _posixPathPrefix(String? resolvedPath) =>
+    resolvedPath != null &&
+        resolvedPath.isNotEmpty &&
+        !resolvedPath.contains('\n') &&
+        !resolvedPath.contains('\r')
+    ? 'export PATH=${shellEscapePosix(resolvedPath)}; '
+    : _profilePrefix;
+
+String? _extractResolvedPath(String output) {
+  for (final rawLine in const LineSplitter().convert(output)) {
+    if (!rawLine.startsWith(_envPathMarker)) continue;
+    final value = rawLine.substring(_envPathMarker.length);
+    if (value.isNotEmpty &&
+        !value.contains('\x00') &&
+        !value.contains('\r') &&
+        !value.contains('\n')) {
+      return value;
+    }
+  }
+  return null;
+}
+
+// Reads top-level `name` and string `version` from each candidate global npm
+// package.json in one bounded Node process (run in parallel with network
+// lookups) so nested keys like `scripts.version` can never misreport a version.
+const _npmPackageVersionsScript = '''
+const fs = require('fs');
+const path = require('path');
+const dirs = process.argv[1].split(':').filter(Boolean);
+for (const pair of process.argv.slice(2)) {
+  const sep = pair.indexOf('=');
+  const id = pair.slice(0, sep);
+  const pkg = pair.slice(sep + 1);
+  for (const dir of dirs) {
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(dir, pkg, 'package.json'), 'utf8'));
+      if (data && data.name === pkg && typeof data.version === 'string' && data.version) {
+        console.log(id + '=' + data.version);
+        break;
+      }
+    } catch {}
+  }
+}
+''';
+
 // Runspaces work on Windows PowerShell 5.1 without extra modules. Each worker
 // returns a complete record so markers from different agents never interleave.
-String _windowsParallelRecords(List<String> records) {
+String _windowsParallelRecords(
+  List<String> records, {
+  String maxRunspacesExpr = '4',
+}) {
+  final count = records.isEmpty ? 1 : records.length;
   final scripts = records
       .map(
         (record) => powerShellSingleQuote(
-          r'param($__flNpmGlobal, $__flPipxGlobal); '
+          r'param($__flNpmGlobal, $__flPipxGlobal, $__flNpmDirs, $__flCustomNpmReg); '
           r"$ErrorActionPreference='SilentlyContinue'; $ProgressPreference='SilentlyContinue';"
           '$_windowsVersionRunner'
           r'$__flOut=New-Object System.Text.StringBuilder; '
@@ -2330,11 +2758,12 @@ String _windowsParallelRecords(List<String> records) {
         ),
       )
       .join(',');
-  return r'$__flPool=[RunspaceFactory]::CreateRunspacePool(1,4); $__flPool.Open(); '
+  return '\$__flMaxRs=[Math]::Min($count,[Math]::Max(1,($maxRunspacesExpr))); '
+      r'$__flPool=[RunspaceFactory]::CreateRunspacePool(1,$__flMaxRs); $__flPool.Open(); '
       r'$__flJobs=@(); try { '
       'foreach (\$__flScript in @($scripts)) { '
       r'$__flWorker=[PowerShell]::Create(); $__flWorker.RunspacePool=$__flPool; '
-      r'[void]$__flWorker.AddScript($__flScript).AddArgument($__flNpmGlobal).AddArgument($__flPipxGlobal); '
+      r'[void]$__flWorker.AddScript($__flScript).AddArgument($__flNpmGlobal).AddArgument($__flPipxGlobal).AddArgument($__flNpmDirs).AddArgument($__flCustomNpmReg); '
       r'$__flJobs+=@{Worker=$__flWorker; Handle=$__flWorker.BeginInvoke()} }; '
       r'foreach ($__flJob in $__flJobs) { '
       r'try { foreach ($__flRecord in $__flJob.Worker.EndInvoke($__flJob.Handle)) { '
@@ -2356,6 +2785,8 @@ String buildAgentBatchProbeCommand(
   List<AgentRuntimeDefinition> definitions, {
   required bool windows,
   int versionTimeoutSeconds = 5,
+  String? resolvedPath,
+  bool preferVersionCommand = false,
 }) {
   if (windows) {
     final records = [
@@ -2364,25 +2795,43 @@ String buildAgentBatchProbeCommand(
             _buildWindowsProbeBody(definition) +
             _windowsRecordEnd,
     ];
+    // Cap concurrent PowerShell child processes by host CPU count (2..8) so
+    // low-core VMs do not push `--version` probes past the 5s per-CLI timeout.
     return buildCompactWindowsPowerShellCommand(
-      '$powerShellProfilePathPreamble${_windowsParallelRecords(records)}',
+      '$powerShellProfilePathPreamble'
+      '${_windowsParallelRecords(records, maxRunspacesExpr: '[Math]::Min(8,[Math]::Max(2,[Environment]::ProcessorCount))')}',
     );
   }
 
-  final command =
-      StringBuffer(
-          _posixVersionRunner(versionTimeoutSeconds: versionTimeoutSeconds),
-        )
-        ..write(
-          r'__fl_probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/monkeyssh-agent.XXXXXX") || exit 1; ',
-        )
-        ..write('__fl_probe_pids=; ');
+  final command = StringBuffer(
+    _posixVersionRunner(versionTimeoutSeconds: versionTimeoutSeconds),
+  );
+  if (resolvedPath == null) {
+    // Only emit the PATH marker when PATH has no CR or LF so a legal multiline
+    // PATH is never truncated and cached incompletely.
+    command.write(
+      r'__fl_nl=$(printf "\n_"); __fl_nl=${__fl_nl%_}; '
+      r'__fl_cr=$(printf "\r"); '
+      r'case "$PATH" in *"$__fl_nl"*|*"$__fl_cr"*) ;; '
+      '*) printf ${shellEscapePosix('$_envPathMarker%s\\n')} "\$PATH";; esac; ',
+    );
+  }
+  command
+    ..write(
+      r'__fl_probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/monkeyssh-agent.XXXXXX") || exit 1; ',
+    )
+    ..write('__fl_probe_pids=; ');
   for (var index = 0; index < definitions.length; index += 1) {
     final definition = definitions[index];
     command
       ..write('( printf ${shellEscapePosix('$_runtimeMarker%s\\n')} ')
       ..write('${shellEscapePosix(definition.id)}; ')
-      ..write(_buildPosixProbeBody(definition))
+      ..write(
+        _buildPosixProbeBody(
+          definition,
+          preferVersionCommand: preferVersionCommand,
+        ),
+      )
       ..write('; printf ${shellEscapePosix('$_runtimeEndMarker\\n')} ) ')
       ..write('> "\$__fl_probe_dir/$index" 2>&1 & ')
       ..write('__fl_probe_pids="\$__fl_probe_pids \$!"; ');
@@ -2394,23 +2843,102 @@ String buildAgentBatchProbeCommand(
     command.write('cat "\$__fl_probe_dir/$index"; ');
   }
   command.write(r'rm -rf "$__fl_probe_dir"; ');
-  return '${_profilePrefix}sh -c ${shellEscapePosix(command.toString())}';
+  return '${_posixPathPrefix(resolvedPath)}sh -c ${shellEscapePosix(command.toString())}';
 }
 
 /// Builds one remote command for package ownership and upstream versions.
 String buildAgentMetadataProbeCommand(
   List<AgentRuntimeDefinition> definitions, {
   required bool windows,
+  String? resolvedPath,
 }) {
+  final hasNpm = definitions.any(
+    (definition) =>
+        definition.registry == AgentPackageRegistry.npm &&
+        definition.packageName != null,
+  );
+  final hasPipx = definitions.any(
+    (definition) =>
+        definition.registry == AgentPackageRegistry.pipx &&
+        definition.packageName != null,
+  );
+  final hasNpmLatest = definitions.any(
+    (definition) =>
+        definition.registry == AgentPackageRegistry.npm &&
+        definition.packageName != null &&
+        definition.officialVersionLookup == null,
+  );
+
   if (windows) {
+    // Keep `$__flNpmGlobal =` at the top even for empty lists (cleanup tests
+    // slice up to it), while avoiding spawning npm/pipx unless needed.
     final body =
         StringBuffer('$powerShellProfilePathPreamble$_windowsVersionRunner')
+          ..write(r'$__flNpmGlobal = $null; $__flPipxGlobal = $null; ')
+          ..write(r'$__flNpmDirs = @(); $__flCustomNpmReg = $false; ')
           ..write(
-            r"$__flNpmGlobal = Invoke-AgentProbe '& npm list -g --depth=0 2>$null';",
-          )
-          ..write(
-            r"$__flPipxGlobal = Invoke-AgentProbe '& pipx list --short 2>$null';",
+            'try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}; ',
           );
+    if (hasNpm || hasNpmLatest) {
+      // Collect effective npmrc files and detect config overrides once so both
+      // global package lookup and registry selection honor npm configuration.
+      body.write(
+        r'$__flNpmCmd = Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1; '
+        r'$__flNpmBinDir = if ($__flNpmCmd) { Split-Path -Parent $__flNpmCmd.Source } else { $null }; '
+        r'$__flNpmOverride = [bool]($env:NPM_CONFIG_USERCONFIG -or $env:npm_config_userconfig -or $env:NPM_CONFIG_GLOBALCONFIG -or $env:npm_config_globalconfig); '
+        r'$__flNpmRcFiles = @(); '
+        r'if ($env:USERPROFILE) { $__flNpmRcFiles += (Join-Path $env:USERPROFILE ".npmrc") }; '
+        r'if ($env:APPDATA) { $__flNpmRcFiles += (Join-Path $env:APPDATA "npm\etc\npmrc") }; '
+        r'if ($__flNpmBinDir) { $__flNpmRcFiles += (Join-Path $__flNpmBinDir "etc\npmrc"); $__flNpmRcFiles += (Join-Path $__flNpmBinDir "npmrc") }; '
+        r'if ($env:ProgramData) { $__flNpmRcFiles += (Join-Path $env:ProgramData "npm\npmrc") }; ',
+      );
+    }
+    if (hasNpm) {
+      // Locate npm's global node_modules directly (<5ms) before falling back
+      // to `npm list -g --depth=0` (~1.5-3s).
+      body.write(
+        r'if (!$__flNpmOverride) { '
+        r'$__flNpmPrefix = if ($env:NPM_CONFIG_PREFIX) { $env:NPM_CONFIG_PREFIX } elseif ($env:npm_config_prefix) { $env:npm_config_prefix } else { $null }; '
+        r'if (!$__flNpmPrefix) { '
+        r'foreach ($__flRc in $__flNpmRcFiles) { '
+        r'if ($__flRc -and (Test-Path -LiteralPath $__flRc -PathType Leaf)) { '
+        r'foreach ($__flRcLine in (Get-Content -LiteralPath $__flRc -ErrorAction SilentlyContinue)) { '
+        r'''if ($__flRcLine -match '^\s*prefix\s*=\s*(.+)$') { $__flNpmPrefix = $Matches[1].Trim().Trim("'" + '"'); break } } '''
+        r'if ($__flNpmPrefix) { break } } } }; '
+        r'if ($__flNpmPrefix) { '
+        r'if ($env:USERPROFILE -and $__flNpmPrefix -match "^~[/\\](.*)$") { $__flNpmPrefix = Join-Path $env:USERPROFILE $Matches[1] }; '
+        r'if ($__flNpmPrefix -notmatch "[\$%]") { '
+        r'$__flPrefNm = Join-Path $__flNpmPrefix "node_modules"; '
+        r'if (Test-Path -LiteralPath $__flPrefNm -PathType Container) { $__flNpmDirs = @($__flPrefNm) } } } '
+        'else { '
+        r'if ($__flNpmBinDir) { '
+        r'$__flAppNpm = if ($env:APPDATA) { Join-Path $env:APPDATA "npm\node_modules" } else { $null }; '
+        r'$__flDirNpm = Join-Path $__flNpmBinDir "node_modules"; '
+        r'if ($__flAppNpm -and (Test-Path -LiteralPath $__flAppNpm -PathType Container)) { $__flNpmDirs += $__flAppNpm }; '
+        r'if ((Test-Path -LiteralPath (Join-Path $__flDirNpm "npm") -PathType Container) -and ($__flNpmDirs -notcontains $__flDirNpm)) { $__flNpmDirs += $__flDirNpm } } } }; '
+        r'''if ($__flNpmDirs.Count -eq 0) { $__flNpmGlobal = Invoke-AgentProbe '& npm list -g --depth=0 2>$null' }; ''',
+      );
+    }
+    if (hasNpmLatest) {
+      body.write(
+        r'if ($__flNpmOverride -or $env:NPM_CONFIG_TAG -or $env:npm_config_tag -or $env:NPM_CONFIG_PROXY -or $env:npm_config_proxy -or $env:NPM_CONFIG_HTTPS_PROXY -or $env:npm_config_https_proxy) { $__flCustomNpmReg = $true }; '
+        r'$__flRegEnv = if ($env:NPM_CONFIG_REGISTRY) { $env:NPM_CONFIG_REGISTRY } elseif ($env:npm_config_registry) { $env:npm_config_registry } else { "" }; '
+        r'if ($__flRegEnv -and ($__flRegEnv -notmatch "^https?://registry\.npmjs\.org/?$")) { $__flCustomNpmReg = $true }; '
+        r'if (!$__flCustomNpmReg -and @(Get-ChildItem Env: | Where-Object { $_.Name -match "^npm_config_@.*registry$" }).Count -gt 0) { $__flCustomNpmReg = $true }; '
+        r'if (!$__flCustomNpmReg) { '
+        r'foreach ($__flRc in $__flNpmRcFiles) { '
+        r'if ($__flRc -and (Test-Path -LiteralPath $__flRc -PathType Leaf)) { '
+        r'foreach ($__flRcLine in (Get-Content -LiteralPath $__flRc -ErrorAction SilentlyContinue)) { '
+        r'''if ($__flRcLine -match '^\s*(@[^:]+:)?registry\s*=\s*(.+)$') { $v = $Matches[2].Trim().Trim("'" + '"'); if ($v -notmatch '^https?://registry\.npmjs\.org/?$') { $__flCustomNpmReg = $true; break } } '''
+        r'''elseif ($__flRcLine -match '^\s*(tag|proxy|https-proxy)\s*=\s*(.+)$') { $v = $Matches[2].Trim().Trim("'" + '"'); if ($Matches[1] -ne 'tag' -or $v -ne 'latest') { $__flCustomNpmReg = $true; break } } } '''
+        r'if ($__flCustomNpmReg) { break } } } }; ',
+      );
+    }
+    if (hasPipx) {
+      body.write(
+        r"$__flPipxGlobal = Invoke-AgentProbe '& pipx list --short 2>$null';",
+      );
+    }
     final records = <String>[];
     final preamble = body.toString();
     for (final definition in definitions) {
@@ -2426,21 +2954,58 @@ String buildAgentMetadataProbeCommand(
       if (layout != null) {
         body.write(_windowsInstallerLayoutSource(definition, layout));
       }
+      final official = _fallbackVersionLookup(definition);
+      String? httpLookup;
+      if (official != null) {
+        final pattern = official.pattern.replaceAll('[[:space:]]', r'\s');
+        var uri = powerShellSingleQuote(official.url);
+        final suffixSetup = definition.latestVersionUrlPlatformSuffix
+            ? r'$__flArch = $env:PROCESSOR_ARCHITECTURE.ToLower();'
+                  r'if($env:PROCESSOR_ARCHITEW6432){$__flArch = $env:PROCESSOR_ARCHITEW6432.ToLower()};'
+            : '';
+        if (definition.latestVersionUrlPlatformSuffix) {
+          uri = "($uri + 'windows_' + \$__flArch + '.json')";
+        }
+        httpLookup =
+            'if([string]::IsNullOrWhiteSpace(\$__flLatest)){$suffixSetup try{'
+            '\$__flRelease=(Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri $uri -ErrorAction Stop).Content;'
+            'if(\$__flRelease -match ${powerShellSingleQuote(pattern)}){\$__flLatest=\$Matches[0]}'
+            '}catch{}};';
+      }
       if (package != null && definition.registry == AgentPackageRegistry.npm) {
         final needle = powerShellSingleQuote('$package@');
+        final relPkg = powerShellSingleQuote(package.replaceAll('/', r'\'));
+        final quotedPkg = powerShellSingleQuote(package);
         body.write(
+          '${layout == null ? r'$__flManaged=$false;' : ''}'
+          r'if(!$__flManaged){'
+          r'if($__flNpmDirs.Count -gt 0){'
+          'foreach(\$__flNmDir in \$__flNpmDirs){'
+          '\$__flPj=Join-Path (Join-Path \$__flNmDir $relPkg) \'package.json\';'
+          r'if(Test-Path -LiteralPath $__flPj -PathType Leaf){'
+          'try{\$__flPkg=Get-Content -LiteralPath \$__flPj -Raw | ConvertFrom-Json;'
+          'if(\$__flPkg.name -eq $quotedPkg -and \$__flPkg.version -is [string] -and \$__flPkg.version){'
+          '[void]\$__flOut.AppendLine(${powerShellSingleQuote('$_sourceMarker npm global')});'
+          r'$__flInstalled=$__flPkg.version;break}}catch{}}}}'
+          'else{'
           '\$__flNeedle=$needle;'
           r'$__flLine=($__flNpmGlobal -split "`n" | Where-Object { $_.Contains($__flNeedle) } | Select-Object -First 1);'
-          // The installer's launcher, not a leftover npm package, runs.
-          '${layout == null ? '' : r'if($__flManaged){$__flLine=$null};'}'
           r'if($null -ne $__flLine){'
           '[void]\$__flOut.AppendLine(${powerShellSingleQuote('$_sourceMarker npm global')});'
-          r'$__flInstalled=$__flLine.Substring($__flLine.IndexOf($__flNeedle)+$__flNeedle.Length).Split(" ")[0]};',
+          r'$__flInstalled=$__flLine.Substring($__flLine.IndexOf($__flNeedle)+$__flNeedle.Length).Split(" ")[0]}}};',
         );
         if (definition.officialVersionLookup == null) {
+          final npmView =
+              '\$__flLatest=Invoke-AgentProbe ${powerShellSingleQuote('& npm view ${powerShellSingleQuote(package)} version --fetch-retries=0 --fetch-timeout=2500 2>\$null; exit \$LASTEXITCODE')};';
+          // Prefer direct registry HTTP only when default public npm settings
+          // are active. When a custom registry/tag/proxy is configured, query
+          // `npm view` only and never leak package names to public npmjs.org.
           body.write(
-            '\$__flLatest=Invoke-AgentProbe ${powerShellSingleQuote('& npm view ${powerShellSingleQuote(package)} version --fetch-retries=0 --fetch-timeout=2500 2>\$null; exit \$LASTEXITCODE')};',
+            'if(\$__flCustomNpmReg){$npmView}'
+            'else{${httpLookup ?? ''}if([string]::IsNullOrWhiteSpace(\$__flLatest)){$npmView}};',
           );
+        } else if (httpLookup != null) {
+          body.write(httpLookup);
         }
       } else if (package != null &&
           definition.registry == AgentPackageRegistry.pipx) {
@@ -2457,24 +3022,9 @@ String buildAgentMetadataProbeCommand(
             '\$__flLatest=Invoke-AgentProbe ${powerShellSingleQuote('& py -m pip index versions ${powerShellSingleQuote(package)} --retries 0 --timeout 3 2>\$null; exit \$LASTEXITCODE')};',
           );
         }
-      }
-      final official = _fallbackVersionLookup(definition);
-      if (official != null) {
-        final pattern = official.pattern.replaceAll('[[:space:]]', r'\s');
-        var uri = powerShellSingleQuote(official.url);
-        if (definition.latestVersionUrlPlatformSuffix) {
-          body.write(
-            r'$__flArch = $env:PROCESSOR_ARCHITECTURE.ToLower();'
-            r'if($env:PROCESSOR_ARCHITEW6432){$__flArch = $env:PROCESSOR_ARCHITEW6432.ToLower()};',
-          );
-          uri = "($uri + 'windows_' + \$__flArch + '.json')";
-        }
-        body.write(
-          'if([string]::IsNullOrWhiteSpace(\$__flLatest)){try{'
-          '\$__flRelease=(Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri $uri -ErrorAction Stop).Content;'
-          'if(\$__flRelease -match ${powerShellSingleQuote(pattern)}){\$__flLatest=\$Matches[0]}'
-          '}catch{}};',
-        );
+        if (httpLookup != null) body.write(httpLookup);
+      } else if (httpLookup != null) {
+        body.write(httpLookup);
       }
       body
         ..write(
@@ -2492,56 +3042,218 @@ String buildAgentMetadataProbeCommand(
       records.add(body.toString());
     }
     return buildCompactWindowsPowerShellCommand(
-      '$preamble${_windowsParallelRecords(records)}',
+      '$preamble'
+      r'$__flMetaRs = if ($__flCustomNpmReg) { 4 } else { 12 }; '
+      '${_windowsParallelRecords(records, maxRunspacesExpr: r'$__flMetaRs')}',
     );
   }
 
-  final command = StringBuffer('$_profilePrefix\n${_posixVersionRunner()}')
-    ..write(
-      r'__fl_meta_dir=$(mktemp -d "${TMPDIR:-/tmp}/monkeyssh-meta.XXXXXX") || exit 1; ',
-    )
-    ..write(
-      r'__fl_agent_version npm list -g --depth=0 > "$__fl_meta_dir/npm" 2>/dev/null & ',
-    )
-    ..write(
+  final command =
+      StringBuffer(
+          '${_posixPathPrefix(resolvedPath)}\n${_posixVersionRunner()}',
+        )
+        ..write(
+          r'__fl_meta_dir=$(mktemp -d "${TMPDIR:-/tmp}/monkeyssh-meta.XXXXXX") || exit 1; ',
+        )
+        ..write(
+          '__fl_npm_dirs=; __fl_npm_fast=; __fl_custom_npm_reg=; __fl_have_curl=; '
+          'command -v curl >/dev/null 2>&1 && __fl_have_curl=1; ',
+        );
+  if (hasNpm || hasNpmLatest) {
+    command.write(
+      r'__fl_npm_bin=$(command -v npm 2>/dev/null || true); '
+      r'__fl_npm_p=; [ -n "$__fl_npm_bin" ] && __fl_npm_p="${__fl_npm_bin%/bin/*}"; '
+      '__fl_npm_override=; '
+      r'[ -n "${NPM_CONFIG_USERCONFIG:-}${npm_config_userconfig:-}${NPM_CONFIG_GLOBALCONFIG:-}${npm_config_globalconfig:-}" ] && __fl_npm_override=1; ',
+    );
+  }
+  if (hasNpm) {
+    // Resolve npm's global node_modules directory in <1ms and read top-level
+    // package.json versions in one Node call run in parallel with curl, falling
+    // back to `npm list -g --depth=0` whenever config overrides or non-standard
+    // layouts are present.
+    final npmPairs = [
+      for (final definition in definitions)
+        if (definition.registry == AgentPackageRegistry.npm &&
+            definition.packageName != null)
+          shellEscapePosix('${definition.id}=${definition.packageName!}'),
+    ].join(' ');
+    command.write(
+      r'__fl_npm_prefix="${NPM_CONFIG_PREFIX:-${npm_config_prefix:-}}"; '
+      r'if [ -z "$__fl_npm_override" ]; then '
+      r'if [ -z "$__fl_npm_prefix" ]; then '
+      r'for __fl_rc_file in "$HOME/.npmrc" ${__fl_npm_p:+"$__fl_npm_p/etc/npmrc"} /etc/npmrc; do '
+      r'[ -r "$__fl_rc_file" ] || continue; '
+      '__fl_npm_prefix=\$(sed -nE ${shellEscapePosix(r'''s/^[[:space:]]*prefix[[:space:]]*=[[:space:]]*["']?([^"']+)["']?[[:space:]]*$/\1/p''')} "\$__fl_rc_file" 2>/dev/null | head -n 1 | sed ${shellEscapePosix(r's/[[:space:]]*$//')}); '
+      r'[ -n "$__fl_npm_prefix" ] && break; '
+      'done; fi; '
+      r'if [ -n "$__fl_npm_prefix" ]; then '
+      // Escape tilde in parameter removal so bash/dash/zsh strip literal `~/`.
+      r'case "$__fl_npm_prefix" in '
+      r'"~/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\~/}";; '
+      r'''"\${HOME}/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\$\{HOME\}/}";; '''
+      r'''"\$HOME/"*) __fl_npm_prefix="$HOME/${__fl_npm_prefix#\$HOME/}";; '''
+      'esac; '
+      r'case "$__fl_npm_prefix" in *\$*) ;; *) '
+      r'[ -d "$__fl_npm_prefix/lib/node_modules" ] && __fl_npm_dirs="$__fl_npm_prefix/lib/node_modules";; '
+      'esac; '
+      'elif [ -n "\$__fl_npm_p" ] && [ -d "\$__fl_npm_p/lib/node_modules/npm" ]; then '
+      r'__fl_npm_dirs="$__fl_npm_p/lib/node_modules"; '
+      r'if [ "$__fl_npm_p" = "/usr" ] && [ -d "/usr/local/lib/node_modules" ]; then '
+      r'__fl_npm_dirs="/usr/local/lib/node_modules:$__fl_npm_dirs"; '
+      'fi; fi; fi; '
+      r'if [ -n "$__fl_npm_dirs" ] && command -v node >/dev/null 2>&1; then '
+      '__fl_npm_fast=1; '
+      '__fl_agent_version node -e ${shellEscapePosix(_npmPackageVersionsScript)} "\$__fl_npm_dirs" $npmPairs > "\$__fl_meta_dir/npm_fast" 2>/dev/null & '
+      'else '
+      r'__fl_agent_version npm list -g --depth=0 > "$__fl_meta_dir/npm" 2>/dev/null & '
+      'fi; ',
+    );
+  }
+  if (hasNpmLatest) {
+    command.write(
+      r'[ -n "$__fl_npm_override" ] && __fl_custom_npm_reg=1; '
+      r'[ -n "${NPM_CONFIG_TAG:-}${npm_config_tag:-}${NPM_CONFIG_PROXY:-}${npm_config_proxy:-}${NPM_CONFIG_HTTPS_PROXY:-}${npm_config_https_proxy:-}" ] && __fl_custom_npm_reg=1; '
+      r'case "${NPM_CONFIG_REGISTRY:-${npm_config_registry:-}}" in '
+      '""|https://registry.npmjs.org|https://registry.npmjs.org/|http://registry.npmjs.org|http://registry.npmjs.org/) ;; '
+      '*) __fl_custom_npm_reg=1 ;; esac; '
+      'if [ -z "\$__fl_custom_npm_reg" ] && env 2>/dev/null | grep -Eiq ${shellEscapePosix('^npm_config_@[^=]*registry=')}; then '
+      '__fl_custom_npm_reg=1; fi; '
+      r'if [ -z "$__fl_custom_npm_reg" ]; then '
+      r'for __fl_rc_file in "$HOME/.npmrc" ${__fl_npm_prefix:+"$__fl_npm_prefix/etc/npmrc"} ${__fl_npm_p:+"$__fl_npm_p/etc/npmrc"} /etc/npmrc; do '
+      r'[ -r "$__fl_rc_file" ] || continue; '
+      'if grep -E ${shellEscapePosix('^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=')} "\$__fl_rc_file" 2>/dev/null | grep -Eivq ${shellEscapePosix(r'''^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=[[:space:]]*["']?https?://registry\.npmjs\.org/?["']?[[:space:]]*$''')}; then '
+      '__fl_custom_npm_reg=1; break; fi; '
+      'if grep -Eiq ${shellEscapePosix('^[[:space:]]*(proxy|https-proxy)[[:space:]]*=')} "\$__fl_rc_file" 2>/dev/null; then '
+      '__fl_custom_npm_reg=1; break; fi; '
+      'if grep -E ${shellEscapePosix('^[[:space:]]*tag[[:space:]]*=')} "\$__fl_rc_file" 2>/dev/null | grep -Eivq ${shellEscapePosix(r'''^[[:space:]]*tag[[:space:]]*=[[:space:]]*["']?latest["']?[[:space:]]*$''')}; then '
+      '__fl_custom_npm_reg=1; break; fi; '
+      'done; fi; ',
+    );
+  }
+  if (hasPipx) {
+    command.write(
       r'__fl_agent_version pipx list --short > "$__fl_meta_dir/pipx" 2>/dev/null & ',
-    )
-    ..write(
-      r'__fl_agent_version brew list --versions > "$__fl_meta_dir/brew" 2>/dev/null & wait; ',
-    )
-    ..write(r'__fl_npm_global=$(cat "$__fl_meta_dir/npm"); ')
-    ..write(r'__fl_pipx_global=$(cat "$__fl_meta_dir/pipx"); ')
-    ..write(r'__fl_brew_global=$(cat "$__fl_meta_dir/brew"); ');
+    );
+  }
+  // Launch all upstream latest-version requests in parallel with any package
+  // ownership reads; throttle in waves of 4 when using `npm view` (custom
+  // registry or no curl).
   for (final (index, definition) in definitions.indexed) {
-    command.write('( ');
+    final package = definition.packageName;
+    final official = _fallbackVersionLookup(definition);
+    String? curlSnippet;
+    if (official != null) {
+      final buf = StringBuffer();
+      var uri = shellEscapePosix(official.url);
+      if (definition.latestVersionUrlPlatformSuffix) {
+        buf.write(
+          r'__fl_os=$(uname -s | tr "[:upper:]" "[:lower:]"); '
+          r'__fl_arch=$(uname -m); '
+          r'case "$__fl_arch" in x86_64) __fl_arch=amd64;; aarch64) __fl_arch=arm64;; esac; '
+          r'__fl_platform="$__fl_os"_"$__fl_arch"; '
+          r'if [ "$__fl_os" = linux ] && ldd --version 2>&1 | grep -qi musl; then __fl_platform="${__fl_platform}_musl"; fi; ',
+        );
+        uri = '$uri"\$__fl_platform.json"';
+      }
+      buf.write(
+        '__fl_latest=\$(curl -fsSL --max-time 5 $uri 2>/dev/null | '
+        'grep -Eo ${shellEscapePosix(official.pattern)} | head -n 1); ',
+      );
+      curlSnippet = buf.toString();
+    }
+    command.write('( __fl_latest=; ');
+    if (package != null &&
+        definition.registry == AgentPackageRegistry.npm &&
+        definition.officialVersionLookup == null) {
+      final npmView =
+          '__fl_latest=\$(__fl_agent_version npm view ${shellEscapePosix(package)} version '
+          '--fetch-retries=0 --fetch-timeout=2500 2>/dev/null | head -n 1); ';
+      // When custom npm config (registry, tag, proxy) is active, query `npm
+      // view` only so private mirrors are never bypassed for public npmjs.org.
+      command.write(
+        'if [ -n "\$__fl_custom_npm_reg" ]; then $npmView'
+        'else '
+        '${curlSnippet ?? ''}'
+        'if [ -z "\$__fl_latest" ]; then $npmView fi; '
+        'fi; ',
+      );
+    } else if (package != null &&
+        definition.registry == AgentPackageRegistry.pipx &&
+        definition.officialVersionLookup == null) {
+      command.write(
+        '__fl_latest=\$(__fl_agent_version python3 -m pip index versions ${shellEscapePosix(package)} 2>/dev/null | head -n 1); ',
+      );
+      if (curlSnippet != null) {
+        command.write('if [ -z "\$__fl_latest" ]; then $curlSnippet fi; ');
+      }
+    } else if (curlSnippet != null) {
+      command.write(curlSnippet);
+    }
+    command.write(
+      '[ -n "\$__fl_latest" ] && printf ${shellEscapePosix(r'%s\n')} "\$__fl_latest"; '
+      ') > "\$__fl_meta_dir/latest.$index" 2>/dev/null & ',
+    );
+    if ((index + 1) % 4 == 0) {
+      command.write(
+        r'if [ -n "$__fl_custom_npm_reg" ] || [ -z "$__fl_have_curl" ]; then wait; fi; ',
+      );
+    }
+  }
+  command.write('wait; ');
+  if (hasNpm) {
+    command.write(
+      r'__fl_npm_global=; [ -f "$__fl_meta_dir/npm" ] && __fl_npm_global=$(cat "$__fl_meta_dir/npm"); '
+      r'__fl_npm_fast_out=; [ -f "$__fl_meta_dir/npm_fast" ] && __fl_npm_fast_out=$(cat "$__fl_meta_dir/npm_fast"); ',
+    );
+  }
+  if (hasPipx) {
+    command.write(
+      r'__fl_pipx_global=; [ -f "$__fl_meta_dir/pipx" ] && __fl_pipx_global=$(cat "$__fl_meta_dir/pipx"); ',
+    );
+  }
+  for (final (index, definition) in definitions.indexed) {
     final package = definition.packageName;
     final formula = definition.homebrewFormula;
     command
       ..write('printf ${shellEscapePosix('$_runtimeMarker%s\\n')} ')
       ..write('${shellEscapePosix(definition.id)}; ')
-      ..write('__fl_source=; __fl_installed=; __fl_latest=; __fl_line=; ');
+      ..write('__fl_source=; __fl_installed=; __fl_line=; ');
     if (definition.installerLayout case final layout?) {
       command.write(_posixInstallerLayoutSource(definition, layout));
     }
     if (formula != null) {
-      // A listed formula or cask counts only when the executable that runs
-      // resolves into its keg or Caskroom (Muse ships as a cask). Another
-      // copy ahead on PATH updates its own way.
+      // A Homebrew formula or cask owns the copy only when the running
+      // executable resolves into its Cellar keg or Caskroom directory (Muse
+      // ships as a cask). Extracting the version from that path avoids a
+      // ~2s `brew list --versions` invocation.
+      final quotedFormula = shellEscapePosix(formula);
       command.write(
-        'if [ -z "\$__fl_source" ]; then '
-        '__fl_line=\$(printf ${shellEscapePosix(r'%s\n')} "\$__fl_brew_global" | '
-        'grep -E ${shellEscapePosix('^$formula([[:space:]]|\$)')} | head -n 1); '
-        'if [ -n "\$__fl_line" ]; then '
+        'if [ -z "\$__fl_source" ] && command -v brew >/dev/null 2>&1; then '
         '${_posixResolvedLauncher(definition)}'
-        'case "\$__fl_launcher" in */Cellar/${shellEscapePosix(formula)}/*|*/Caskroom/${shellEscapePosix(formula)}/*) '
+        'case "\$__fl_launcher" in '
+        '*/Cellar/$quotedFormula/*) '
         '__fl_source=${shellEscapePosix('Homebrew')}; '
-        '__fl_installed=\$(printf ${shellEscapePosix(r'%s\n')} "\$__fl_line" | awk ${shellEscapePosix('{print \u00242}')});; '
-        'esac; fi; fi; ',
+        '__fl_after=\u0024{__fl_launcher#*/Cellar/$quotedFormula/}; '
+        '__fl_installed=\u0024{__fl_after%%/*};; '
+        '*/Caskroom/$quotedFormula/*) '
+        '__fl_source=${shellEscapePosix('Homebrew')}; '
+        '__fl_after=\u0024{__fl_launcher#*/Caskroom/$quotedFormula/}; '
+        '__fl_installed=\u0024{__fl_after%%/*};; '
+        'esac; fi; ',
       );
     }
     if (package != null && definition.registry == AgentPackageRegistry.npm) {
       command.write(
         'if [ -z "\$__fl_source" ]; then '
+        'if [ -n "\$__fl_npm_fast" ]; then '
+        '__fl_line=\$(printf ${shellEscapePosix(r'%s\n')} "\$__fl_npm_fast_out" | '
+        'grep -F -- ${shellEscapePosix('${definition.id}=')} | head -n 1); '
+        'if [ -n "\$__fl_line" ]; then '
+        '__fl_source=${shellEscapePosix('npm global')}; '
+        '__fl_installed=\u0024{__fl_line#*=}; '
+        'fi; '
+        'else '
         '__fl_line=\$(printf ${shellEscapePosix(r'%s\n')} "\$__fl_npm_global" | '
         'grep -F -- ${shellEscapePosix('$package@')} | head -n 1); '
         'if [ -n "\$__fl_line" ]; then '
@@ -2549,14 +3261,8 @@ String buildAgentMetadataProbeCommand(
         '__fl_prefix=${shellEscapePosix('$package@')}; '
         '__fl_installed=\u0024{__fl_line##*"\$__fl_prefix"}; '
         '__fl_installed=\u0024{__fl_installed%% *}; '
-        'fi; fi; ',
+        'fi; fi; fi; ',
       );
-      if (definition.officialVersionLookup == null) {
-        command.write(
-          '__fl_latest=\$(__fl_agent_version npm view ${shellEscapePosix(package)} version '
-          '--fetch-retries=0 --fetch-timeout=2500 2>/dev/null | head -n 1); ',
-        );
-      }
     } else if (package != null &&
         definition.registry == AgentPackageRegistry.pipx) {
       command.write(
@@ -2568,31 +3274,11 @@ String buildAgentMetadataProbeCommand(
         '__fl_installed=\$(printf ${shellEscapePosix(r'%s\n')} "\$__fl_line" | awk ${shellEscapePosix('{print \u00242}')}); '
         'fi; fi; ',
       );
-      if (definition.officialVersionLookup == null) {
-        command.write(
-          '__fl_latest=\$(__fl_agent_version python3 -m pip index versions ${shellEscapePosix(package)} 2>/dev/null | head -n 1); ',
-        );
-      }
-    }
-    final official = _fallbackVersionLookup(definition);
-    if (official != null) {
-      var uri = shellEscapePosix(official.url);
-      if (definition.latestVersionUrlPlatformSuffix) {
-        command.write(
-          r'__fl_os=$(uname -s | tr "[:upper:]" "[:lower:]"); '
-          r'__fl_arch=$(uname -m); '
-          r'case "$__fl_arch" in x86_64) __fl_arch=amd64;; aarch64) __fl_arch=arm64;; esac; '
-          r'__fl_platform="$__fl_os"_"$__fl_arch"; '
-          r'if [ "$__fl_os" = linux ] && ldd --version 2>&1 | grep -qi musl; then __fl_platform="${__fl_platform}_musl"; fi; ',
-        );
-        uri = '$uri"\$__fl_platform.json"';
-      }
-      command.write(
-        'if [ -z "\$__fl_latest" ]; then __fl_latest=\$(curl -fsSL --max-time 5 $uri 2>/dev/null | '
-        'grep -Eo ${shellEscapePosix(official.pattern)} | head -n 1); fi; ',
-      );
     }
     command
+      ..write(
+        '__fl_latest=\$(cat "\$__fl_meta_dir/latest.$index" 2>/dev/null); ',
+      )
       ..write(
         '[ -n "\$__fl_source" ] && printf ${shellEscapePosix('$_sourceMarker%s\\n')} "\$__fl_source"; ',
       )
@@ -2602,13 +3288,7 @@ String buildAgentMetadataProbeCommand(
       ..write(
         '[ -n "\$__fl_latest" ] && printf ${shellEscapePosix('$_latestMarker%s\\n')} "\$__fl_latest"; ',
       )
-      ..write('printf ${shellEscapePosix('$_runtimeEndMarker\\n')}; ')
-      ..write(') > "\$__fl_meta_dir/$index" 2>/dev/null & ');
-    if ((index + 1) % 4 == 0) command.write('wait; ');
-  }
-  command.write('wait; ');
-  for (var index = 0; index < definitions.length; index++) {
-    command.write('cat "\$__fl_meta_dir/$index"; ');
+      ..write('printf ${shellEscapePosix('$_runtimeEndMarker\\n')}; ');
   }
   command.write(r'rm -rf "$__fl_meta_dir"; ');
   return command.toString();
@@ -2634,15 +3314,34 @@ String _buildWindowsProbeBody(AgentRuntimeDefinition definition) {
       'elseif(\$__flProbeFailure -match ${powerShellSingleQuote(_skippedPostinstallPattern)}){[void]\$__flOut.AppendLine(${powerShellSingleQuote(_repairMarker)})};',
     ] else if (definition.packageName != null &&
         definition.registry == AgentPackageRegistry.npm) ...[
-      '''\$__flScript = ${powerShellSingleQuote('& node -e ${powerShellSingleQuote(_agentPackageVersionScript)} ')} + (ConvertTo-AgentLiteral \$__flCommand.Source) + ${powerShellSingleQuote(' ${powerShellSingleQuote(definition.packageName!)}; exit \$LASTEXITCODE')};''',
-      r'$__flVersion = Invoke-AgentProbe $__flScript;',
+      // Read the package.json behind the launcher directly in PowerShell to
+      // avoid spawning a child PowerShell + Node process per ACP adapter.
+      r'$__flVersion=$null;try{$__flCur=[IO.Path]::GetFullPath($__flCommand.Source);',
+      r'for($__flHop=0;$__flHop -lt 16;$__flHop++){$__flIt=Get-Item -LiteralPath $__flCur -Force;',
+      r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
+      r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
+      r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))};',
+      r'$__flDir=Split-Path $__flCur -Parent;',
+      '\$__flPkgName=${powerShellSingleQuote(definition.packageName!)};',
+      '\$__flRelPkg=${powerShellSingleQuote(definition.packageName!.replaceAll('/', r'\'))};',
+      r'while($__flDir){',
+      r'foreach($__flRoot in @($__flDir,(Join-Path (Join-Path $__flDir "node_modules") $__flRelPkg))){',
+      r'$__flPj=Join-Path $__flRoot "package.json";',
+      r'if(Test-Path -LiteralPath $__flPj -PathType Leaf){',
+      r'try{$__flPk=Get-Content -LiteralPath $__flPj -Raw | ConvertFrom-Json;',
+      r'if($__flPk.name -eq $__flPkgName -and $__flPk.version -is [string] -and $__flPk.version){$__flVersion=$__flPk.version;break}}catch{}}};',
+      r'if($__flVersion){break};$__flParent=Split-Path $__flDir -Parent;if($__flParent -eq $__flDir){break};$__flDir=$__flParent}}catch{};',
+      '''if(!\$__flVersion){\$__flScript = ${powerShellSingleQuote('& node -e ${powerShellSingleQuote(_agentPackageVersionScript)} ')} + (ConvertTo-AgentLiteral \$__flCommand.Source) + ${powerShellSingleQuote(' ${powerShellSingleQuote(definition.packageName!)}; exit \$LASTEXITCODE')};\$__flVersion = Invoke-AgentProbe \$__flScript};''',
       'if(\$__flVersion){[void]\$__flOut.AppendLine(${powerShellSingleQuote(_versionMarker)} + \$__flVersion.Trim())};',
     ],
     'break}',
   ].join();
 }
 
-String _buildPosixProbeBody(AgentRuntimeDefinition definition) {
+String _buildPosixProbeBody(
+  AgentRuntimeDefinition definition, {
+  bool preferVersionCommand = false,
+}) {
   final candidates = definition.executableNames.map(shellEscapePosix).join(' ');
   final versionArguments = definition.versionArguments
       .map(shellEscapePosix)
@@ -2650,19 +3349,25 @@ String _buildPosixProbeBody(AgentRuntimeDefinition definition) {
   final versionEnvironment = definition.versionEnvironment.isEmpty
       ? ''
       : 'env ${_posixEnvironment(definition.versionEnvironment)}';
+  final fallback = definition.posixVersionFallback ?? '';
   final versionProbe = definition.kind == AgentRuntimeKind.cli
-      ? '__fl_version_file=\$(mktemp "\u0024{TMPDIR:-/tmp}/monkeyssh-version.XXXXXX" 2>/dev/null || true); '
+      ? 'version_output=; '
+            // On routine discovery, try any symlink-based version hint (Cursor)
+            // before spawning the CLI. Post-install verification runs the
+            // binary first so a broken executable cannot pass on symlink alone.
+            '${preferVersionCommand ? '' : fallback}'
+            'if [ -z "\$version_output" ]; then '
+            '__fl_version_file=\$(mktemp "\u0024{TMPDIR:-/tmp}/monkeyssh-version.XXXXXX" 2>/dev/null || true); '
             'if [ -n "\$__fl_version_file" ]; then '
-            'version_output=; '
             'if __fl_agent_version $versionEnvironment"\$resolved" $versionArguments >"\$__fl_version_file" 2>&1; then '
             'version_output=\$(head -n 4 "\$__fl_version_file" | tr ${shellEscapePosix(r'\r\n')} ${shellEscapePosix('  ')}); '
             'elif grep -Eiq ${shellEscapePosix(_skippedPostinstallPattern)} "\$__fl_version_file"; then '
             'printf ${shellEscapePosix('$_repairMarker\n')}; '
             'fi; '
             'rm -f "\$__fl_version_file"; '
-            '${definition.posixVersionFallback ?? ''}'
+            'fi; fi; '
+            '${preferVersionCommand ? fallback : ''}'
             'printf ${shellEscapePosix('$_versionMarker%s\\n')} "\$version_output"; '
-            'fi; '
       : definition.packageName != null &&
             definition.registry == AgentPackageRegistry.npm
       ? 'version_output=\$(__fl_agent_version node -e ${shellEscapePosix(_agentPackageVersionScript)} "\$resolved" ${shellEscapePosix(definition.packageName!)} 2>/dev/null); '
@@ -2722,21 +3427,70 @@ String _retiredRegistryMessage(
   String path,
 ) {
   final package = definition.packageName;
+  final registryName = _registryDisplayName(definition.registry);
   final retired =
-      '${definition.label} stopped publishing to PyPI at '
+      '${definition.label} stopped publishing to $registryName at '
       '${definition.retiredRegistry!.lastVersion}, so this $source '
       'installation cannot update.';
   final reinstall = 're-check and install ${definition.label} again.';
-  if (source != 'pip') {
-    return '$retired Run `pipx uninstall $package` on the host (settings '
+  final uninstall = _registryUninstallCommand(
+    definition.registry,
+    package: package,
+    source: source,
+  );
+  if (uninstall != null) {
+    return '$retired Run `$uninstall` on the host (settings '
         'stay), then $reinstall';
   }
-  // Hermes reports pip for any PyPI copy it does not otherwise recognize:
-  // pip, uv tool or a virtual environment.
-  final python = path.contains(r'\') ? 'py' : 'python3';
+  final alternatives = _fallbackRegistryUninstallCommands(
+    definition.registry,
+    package: package,
+    windows: path.contains(r'\'),
+  );
+  if (alternatives.isEmpty) {
+    return '$retired Uninstall it on the host (settings stay), then $reinstall';
+  }
   return '$retired Remove it with the tool that installed it, such as '
-      '`$python -m pip uninstall $package` or `uv tool uninstall $package` '
+      '${alternatives.map((command) => '`$command`').join(' or ')} '
       '(settings stay), then $reinstall';
+}
+
+String _registryDisplayName(AgentPackageRegistry? registry) =>
+    switch (registry) {
+      AgentPackageRegistry.npm => 'npm',
+      AgentPackageRegistry.pipx => 'PyPI',
+      null => 'its package registry',
+    };
+
+String? _registryUninstallCommand(
+  AgentPackageRegistry? registry, {
+  required String? package,
+  required String source,
+}) {
+  if (package == null) return null;
+  return switch (registry) {
+    AgentPackageRegistry.npm when source == 'npm global' =>
+      'npm uninstall -g $package',
+    AgentPackageRegistry.pipx when source == 'pipx' =>
+      'pipx uninstall $package',
+    _ => null,
+  };
+}
+
+List<String> _fallbackRegistryUninstallCommands(
+  AgentPackageRegistry? registry, {
+  required String? package,
+  required bool windows,
+}) {
+  if (package == null) return const [];
+  return switch (registry) {
+    AgentPackageRegistry.pipx => [
+      '${windows ? 'py' : 'python3'} -m pip uninstall $package',
+      'uv tool uninstall $package',
+    ],
+    AgentPackageRegistry.npm => ['npm uninstall -g $package'],
+    null => const [],
+  };
 }
 
 /// Install source the metadata probe reports for [registry]'s installations.
@@ -2823,6 +3577,7 @@ String _buildOfficialAgentInstallerCommand(
   required bool windows,
   Map<String, String> environment = const {},
   bool userPath = false,
+  String? binaryName,
 }) {
   if (windows) {
     return buildCompactWindowsPowerShellCommand(
@@ -2849,19 +3604,20 @@ String _buildOfficialAgentInstallerCommand(
   final run =
       '${_posixEnvironment(environment)}sh -c ${shellEscapePosix(script)}';
   if (!userPath) return '$_profilePrefix$run';
+  final targetBinary = binaryName ?? 'agent';
   // Debian and Ubuntu profiles add ~/.local/bin only once it exists, so it
   // exists while they are read and is removed again if nothing went in.
   return r'__fl_new_bin=; [ -d "$HOME/.local/bin" ] || '
       r'{ mkdir -p "$HOME/.local/bin" 2>/dev/null && __fl_new_bin=1; }; '
       '( $_userPathPrefix'
       // With neither a home bin directory on the user's PATH nor a Homebrew
-      // bin the installer would take (writable, holding `brew` and no `pi`
-      // yet), it would use a directory no PATH lists, where the app cannot
-      // find it either. ~/.local/bin is better then. `sh` splits PATH the
-      // same way under every login shell.
+      // bin the installer would take (writable, holding `brew` and no target
+      // binary yet), it would use a directory no PATH lists, where the app
+      // cannot find it either. ~/.local/bin is better then. `sh` splits PATH
+      // the same way under every login shell.
       r"__fl_brew=$(sh -c 'IFS=:; for d in $PATH; do "
       r'[ -n "$d" ] && [ -x "$d/brew" ] && [ -w "$d" ] && '
-      r'[ ! -e "$d/pi" ] && [ ! -L "$d/pi" ] && { echo 1; break; }; '
+      '[ ! -e "\$d/$targetBinary" ] && [ ! -L "\$d/$targetBinary" ] && { echo 1; break; }; '
       "done'); "
       r'[ -n "$__fl_brew" ] || export PATH="$PATH:$HOME/.local/bin"; '
       '$run ); __fl_code=\$?; '

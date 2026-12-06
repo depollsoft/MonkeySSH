@@ -6,6 +6,7 @@ import '../../domain/models/acp_session_state.dart' as session;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import 'acp_chat_typography.dart';
+import 'acp_floating_surface.dart';
 import 'terminal_menu_style.dart';
 
 /// A user-decision surface abstracting both the session-manager permission
@@ -32,19 +33,26 @@ final class AcpToolPermissionPrompt extends AcpPermissionPrompt {
     required this.options,
     required this.onSelect,
     required this.onCancel,
+    this.description,
     this.toolLine,
     this.contextLine,
     this.fullContextLine,
     this.locationLine,
+    this.isInteraction = false,
   });
 
   @override
   final String stableKey;
 
   /// The headline: the reason the agent gave for the tool call, or
-  /// `Allow <tool title>?` when it gave none.
+  /// `Allow <tool title>?` when it gave none (or the question text when
+  /// [isInteraction] is true).
   @override
   final String title;
+
+  /// Optional description carried by ACP v2 permission requests or
+  /// user-input interaction questions.
+  final String? description;
 
   /// The tool title (often the command itself) under a reason headline, at
   /// full contrast so the user sees what runs, not only why.
@@ -59,9 +67,13 @@ final class AcpToolPermissionPrompt extends AcpPermissionPrompt {
   /// Optional host and working-directory context (e.g. `mac-studio · …/app`).
   final String? locationLine;
 
+  /// Whether this prompt is an `interaction_*` single-choice user question
+  /// rather than a tool approval.
+  final bool isInteraction;
+
   @override
   String get semanticsLabel =>
-      [title, ?locationLine, ?toolLine, ?contextLine].join(', ');
+      [title, ?description, ?locationLine, ?toolLine, ?contextLine].join(', ');
 
   /// The exact options offered by the agent.
   final List<AcpPermissionOption> options;
@@ -154,6 +166,22 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
       acpPermissionTitleText(pending.title) ??
       acpPermissionTitleText(toolTitle);
   final why = acpPermissionTitleText(reason);
+  final description = nonEmpty(pending.description);
+  if (pending.isInteraction) {
+    final questionTitle = title ?? why ?? 'Choose an option';
+    final promptDescription =
+        description ?? (why != null && why != questionTitle ? why : null);
+    return AcpToolPermissionPrompt(
+      stableKey: 'session:${pending.sessionId}:${pending.requestKey}',
+      title: [?owner, questionTitle].join(' · '),
+      description: promptDescription,
+      locationLine: nonEmpty(locationLine),
+      options: pending.options,
+      onSelect: onSelect,
+      onCancel: onCancel,
+      isInteraction: true,
+    );
+  }
   final headline = why != null && why != title
       ? why
       : title == null
@@ -165,6 +193,12 @@ AcpToolPermissionPrompt acpToolPromptFromSession(
   return AcpToolPermissionPrompt(
     stableKey: 'session:${pending.sessionId}:${pending.requestKey}',
     title: [?owner, headline].join(' · '),
+    description:
+        description != null &&
+            description != headline &&
+            description != toolLine
+        ? description
+        : null,
     toolLine: toolLine,
     contextLine: subject != null && subject != title ? subject : null,
     // Keep the unabridged command independently of title deduplication so
@@ -285,39 +319,37 @@ class _PermissionCardState extends State<_PermissionCard> {
       widget.onResolve;
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      label: prompt.semanticsLabel,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: switch (prompt) {
-            AcpToolPermissionPrompt() => _buildTool(
-              context,
-              prompt as AcpToolPermissionPrompt,
-            ),
-            AcpWritePermissionPrompt() => _buildWrite(
-              context,
-              prompt as AcpWritePermissionPrompt,
-            ),
-          },
-        ),
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    liveRegion: true,
+    label: prompt.semanticsLabel,
+    child: AcpFloatingSurface(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: switch (prompt) {
+          AcpToolPermissionPrompt(isInteraction: true) => _buildInteraction(
+            context,
+            prompt as AcpToolPermissionPrompt,
+          ),
+          AcpToolPermissionPrompt() => _buildTool(
+            context,
+            prompt as AcpToolPermissionPrompt,
+          ),
+          AcpWritePermissionPrompt() => _buildWrite(
+            context,
+            prompt as AcpWritePermissionPrompt,
+          ),
+        },
       ),
-    );
-  }
+    ),
+  );
 
   /// Splits permission options into one-time primary actions (at most one
   /// allow-once and one reject-once) and overflow actions (persistent rules
   /// such as Always allow / Always reject, plus any extra options).
+  ///
+  /// When a provider omits both `allow_once` and `reject_once`, promotes up to
+  /// two options into the primary row so actions are never buried behind More.
   static (List<AcpPermissionOption>, List<AcpPermissionOption>) _splitOptions(
     List<AcpPermissionOption> options,
   ) {
@@ -336,6 +368,11 @@ class _PermissionCardState extends State<_PermissionCard> {
       }
     }
     final primary = <AcpPermissionOption>[?allowOnce, ?rejectOnce];
+    if (primary.isEmpty && overflow.isNotEmpty) {
+      final promotedCount = overflow.length < 2 ? overflow.length : 2;
+      primary.addAll(overflow.take(promotedCount));
+      overflow.removeRange(0, promotedCount);
+    }
     return (primary, overflow);
   }
 
@@ -365,7 +402,7 @@ class _PermissionCardState extends State<_PermissionCard> {
     final mono = AcpChatTypography.monoStyleOf(context);
     final iconColor = legibleColor(
       scheme.primary,
-      background: scheme.surfaceContainerHigh,
+      background: resolveAcpFloatingSurfaceColor(scheme),
       minimumContrast: 3,
     );
     final previewStyle = mono.copyWith(
@@ -455,6 +492,17 @@ class _PermissionCardState extends State<_PermissionCard> {
                 ),
               ),
             ],
+            if (prompt.description case final description?) ...[
+              const SizedBox(height: FluttyTheme.spacingXs),
+              Text(
+                description,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
             if (prompt.toolLine case final toolLine?) ...[
               const SizedBox(height: FluttyTheme.spacingXs),
               Text(
@@ -526,9 +574,183 @@ class _PermissionCardState extends State<_PermissionCard> {
                 _buildOverflowMenu(context, prompt, overflowOptions),
               ],
             ),
+            for (final option in primaryOptions)
+              if (option.securityWarning case final warning?
+                  when warning.displayText.isNotEmpty) ...[
+                const SizedBox(height: FluttyTheme.spacingXs),
+                _buildSecurityWarningCallout(
+                  context,
+                  option: option,
+                  warning: warning,
+                  showOptionName: primaryOptions.length > 1,
+                ),
+              ],
           ],
         );
       },
+    );
+  }
+
+  Widget _buildInteraction(
+    BuildContext context,
+    AcpToolPermissionPrompt prompt,
+  ) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final iconColor = legibleColor(
+      scheme.primary,
+      background: scheme.surfaceContainerHigh,
+      minimumContrast: 3,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.help_outline, size: 20, color: iconColor),
+            const SizedBox(width: FluttyTheme.spacingSm),
+            Expanded(
+              child: Text(
+                prompt.title,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall,
+              ),
+            ),
+          ],
+        ),
+        if (prompt.locationLine case final location?) ...[
+          const SizedBox(height: 2),
+          Text(
+            location,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: mono.copyWith(
+              color: scheme.onSurfaceVariant,
+              fontSize: 11.5,
+            ),
+          ),
+        ],
+        if (prompt.description case final description?) ...[
+          const SizedBox(height: FluttyTheme.spacingXs),
+          Text(
+            description,
+            maxLines: 6,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+        const SizedBox(height: FluttyTheme.spacingSm),
+        for (final (index, option) in prompt.options.indexed) ...[
+          if (index > 0) const SizedBox(height: FluttyTheme.spacingXs),
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              alignment: Alignment.centerLeft,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              minimumSize: const Size(44, 44),
+            ),
+            onPressed: busy
+                ? null
+                : () => onResolve(() => prompt.onSelect(option.id)),
+            child: Text(option.name.isEmpty ? option.id : option.name),
+          ),
+          if (option.securityWarning case final warning?
+              when warning.displayText.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            _buildSecurityWarningCallout(
+              context,
+              option: option,
+              warning: warning,
+              showOptionName: false,
+            ),
+          ],
+        ],
+        const SizedBox(height: FluttyTheme.spacingXs),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: scheme.onSurfaceVariant,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              minimumSize: const Size(44, 36),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: busy ? null : () => onResolve(prompt.onCancel),
+            child: const Text('Dismiss'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSecurityWarningCallout(
+    BuildContext context, {
+    required AcpPermissionOption option,
+    required AcpPermissionSecurityWarning warning,
+    required bool showOptionName,
+  }) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final fill = Color.alphaBlend(
+      scheme.tertiary.withValues(alpha: 0.12),
+      scheme.surfaceContainerHigh,
+    );
+    final warningColor = legibleColor(
+      scheme.tertiary,
+      background: fill,
+      minimumContrast: 3,
+    );
+    final textColor = legibleColor(scheme.onSurface, background: fill);
+    final optionLabel = option.name.isEmpty ? option.id : option.name;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: fill,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+        border: Border.all(color: warningColor.withValues(alpha: 0.45)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(
+                Icons.warning_amber_rounded,
+                size: 16,
+                color: warningColor,
+              ),
+            ),
+            const SizedBox(width: FluttyTheme.spacingXs),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (showOptionName)
+                    Text(
+                      optionLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: warningColor,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  Text(
+                    warning.displayText,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: textColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -588,6 +810,45 @@ class _PermissionCardState extends State<_PermissionCard> {
                     style: Theme.of(context).textTheme.bodySmall
                         ?.copyWith(color: scheme.onSurfaceVariant),
                   ),
+                if (option.securityWarning case final warning?
+                    when warning.displayText.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 260),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: Icon(
+                            Icons.warning_amber_rounded,
+                            size: 14,
+                            color: legibleColor(
+                              scheme.tertiary,
+                              background: scheme.surfaceContainerHigh,
+                              minimumContrast: 3,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            warning.displayText,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: legibleColor(
+                                    scheme.tertiary,
+                                    background: scheme.surfaceContainerHigh,
+                                    minimumContrast: 3,
+                                  ),
+                                ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -689,7 +950,7 @@ class _PermissionCardState extends State<_PermissionCard> {
     final scheme = theme.colorScheme;
     final iconColor = legibleColor(
       scheme.primary,
-      background: scheme.surfaceContainerHigh,
+      background: resolveAcpFloatingSurfaceColor(scheme),
       minimumContrast: 3,
     );
     return Column(

@@ -815,12 +815,16 @@ void registerDomainServicesTelemetryServiceTests() {
 
         test('allowlists failure categories', () async {
           await service.logAcpFailure(category: 'bridgeUnavailable');
+          await service.logAcpFailure(category: 'keychainLocked');
           await service.logAcpFailure(category: '/etc/passwd');
 
           expect(analytics.events[0].parameters, {
             'category': 'bridge_unavailable',
           });
-          expect(analytics.events[1].parameters, {'category': 'unknown'});
+          expect(analytics.events[1].parameters, {
+            'category': 'keychain_locked',
+          });
+          expect(analytics.events[2].parameters, {'category': 'unknown'});
         });
       });
     });

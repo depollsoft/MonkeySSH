@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
@@ -63,6 +64,13 @@ extension AcpToolKindPresentation on AcpToolKind {
   };
 }
 
+/// Dwell duration before a standalone active tool call auto-expands.
+///
+/// Sub-second tool calls (such as quick edits, reads, or searches) finish
+/// before this elapses and stay as compact single-line cards instead of
+/// flashing open and shutting again.
+const Duration kAcpToolAutoExpandDelay = Duration(milliseconds: 400);
+
 /// Renders a single tool call as a compact, expandable status row with rich
 /// specialized presentations when available.
 ///
@@ -72,8 +80,9 @@ extension AcpToolKindPresentation on AcpToolKind {
 /// code, match count, line range, batch progress, or elapsed timer), and a
 /// status indicator conveyed with both icon/shape and label (never colour
 /// alone). Standalone active calls expand automatically once live output,
-/// terminals, diffs, or structured items arrive, stay expanded on failure,
-/// and honor manual user toggles across streaming updates.
+/// terminals, diffs, or structured items persist past [autoExpandDelay], stay
+/// expanded on failure, and honor manual user toggles across streaming
+/// updates.
 class AcpToolCallView extends StatefulWidget {
   /// Creates a tool call view.
   const AcpToolCallView({
@@ -82,6 +91,8 @@ class AcpToolCallView extends StatefulWidget {
     this.initiallyExpanded = false,
     this.grouped = false,
     this.autoExpandWhenActive = true,
+    this.autoExpandDelay = kAcpToolAutoExpandDelay,
+    this.now,
     this.revealToken,
     this.onOpenLocation,
     this.onTapLink,
@@ -102,6 +113,12 @@ class AcpToolCallView extends StatefulWidget {
   /// Whether active calls auto-expand when output, terminals, or diffs arrive.
   final bool autoExpandWhenActive;
 
+  /// Minimum active age before an active call with live content auto-expands.
+  final Duration autoExpandDelay;
+
+  /// Optional clock override for deterministic dwell-delay tests.
+  final DateTime Function()? now;
+
   /// Keeps the details expanded while non-null, even when the call finishes,
   /// and expands them again whenever it changes. Transcript search uses it
   /// to reveal a match inside the details.
@@ -121,6 +138,9 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
   var _userToggled = false;
   late bool _expanded = _initialExpanded(widget.toolCall);
   late String? _headerPreview = acpToolCallCompactTarget(widget.toolCall);
+  Timer? _autoExpandTimer;
+
+  DateTime _currentTime() => (widget.now ?? DateTime.now)();
 
   static bool _isActive(AcpToolCall call) =>
       call.status == AcpToolStatus.pending ||
@@ -176,67 +196,150 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
       call.diffs.isNotEmpty ||
       call.resources.isNotEmpty ||
       call.terminalIds.isNotEmpty ||
+      call.displayTerminals.isNotEmpty ||
       (call.presentation != null &&
           _presentationHasDetails(call.presentation!));
 
   static bool _hasDetailsFor(AcpToolCall call) =>
       _hasBodyDetailsFor(call) || (call.reason?.trim().isNotEmpty ?? false);
 
-  bool _shouldAutoExpand(AcpToolCall call) {
-    if (_isActive(call)) {
-      return (call.rawOutput?.isNotEmpty ?? false) ||
+  static bool _hasActiveLiveContent(AcpToolCall call) =>
+      _isActive(call) &&
+      ((call.rawOutput?.isNotEmpty ?? false) ||
           call.terminalIds.isNotEmpty ||
+          call.displayTerminals.isNotEmpty ||
           call.diffs.isNotEmpty ||
           (call.presentation != null &&
-              _presentationHasLiveContent(call.presentation!));
+              _presentationHasLiveContent(call.presentation!)));
+
+  bool _shouldAutoExpandFailed(AcpToolCall call) =>
+      !widget.grouped &&
+      call.status == AcpToolStatus.failed &&
+      _hasDetailsFor(call);
+
+  Duration _remainingAutoExpandDelay(
+    AcpToolCall call, {
+    required bool isInitialMount,
+  }) {
+    final delay = widget.autoExpandDelay;
+    if (delay <= Duration.zero) return Duration.zero;
+    final startedAt = call.startedAt;
+    if (startedAt == null) {
+      return isInitialMount ? Duration.zero : delay;
     }
-    if (!widget.grouped &&
-        call.status == AcpToolStatus.failed &&
-        _hasDetailsFor(call)) {
-      return true;
+    final elapsed = _currentTime().difference(startedAt);
+    if (elapsed >= delay) return Duration.zero;
+    if (elapsed.isNegative) return delay;
+    return delay - elapsed;
+  }
+
+  bool _shouldAutoExpandImmediately(
+    AcpToolCall call, {
+    required bool isInitialMount,
+  }) {
+    if (_hasActiveLiveContent(call)) {
+      return _remainingAutoExpandDelay(call, isInitialMount: isInitialMount) <=
+          Duration.zero;
     }
-    return false;
+    return _shouldAutoExpandFailed(call);
   }
 
   bool _initialExpanded(AcpToolCall call) =>
       widget.initiallyExpanded ||
       widget.revealToken != null ||
-      (widget.autoExpandWhenActive && _shouldAutoExpand(call));
+      (widget.autoExpandWhenActive &&
+          _shouldAutoExpandImmediately(call, isInitialMount: true));
+
+  void _cancelAutoExpandTimer() {
+    _autoExpandTimer?.cancel();
+    _autoExpandTimer = null;
+  }
+
+  void _syncAutoExpandTimer({required bool isInitialMount}) {
+    if (!widget.autoExpandWhenActive ||
+        _userToggled ||
+        _expanded ||
+        !_hasActiveLiveContent(widget.toolCall)) {
+      _cancelAutoExpandTimer();
+      return;
+    }
+    if (_autoExpandTimer != null) return;
+    final remaining = _remainingAutoExpandDelay(
+      widget.toolCall,
+      isInitialMount: isInitialMount,
+    );
+    if (remaining <= Duration.zero) {
+      _expanded = true;
+      return;
+    }
+    _autoExpandTimer = Timer(remaining, () {
+      _autoExpandTimer = null;
+      if (!mounted ||
+          _userToggled ||
+          _expanded ||
+          !widget.autoExpandWhenActive ||
+          !_hasActiveLiveContent(widget.toolCall)) {
+        return;
+      }
+      setState(() => _expanded = true);
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncAutoExpandTimer(isInitialMount: true);
+  }
 
   @override
   void didUpdateWidget(covariant AcpToolCallView oldWidget) {
     super.didUpdateWidget(oldWidget);
     final toolIdChanged = oldWidget.toolCall.id != widget.toolCall.id;
     if (toolIdChanged) {
+      _cancelAutoExpandTimer();
       _userToggled = false;
       _expanded = _initialExpanded(widget.toolCall);
+      _syncAutoExpandTimer(isInitialMount: true);
     } else if (widget.autoExpandWhenActive) {
-      final becameAutoExpandable =
-          (!oldWidget.autoExpandWhenActive ||
-              !_shouldAutoExpand(oldWidget.toolCall)) &&
-          _shouldAutoExpand(widget.toolCall);
-      if (becameAutoExpandable && !_userToggled) {
+      if (_shouldAutoExpandImmediately(
+            widget.toolCall,
+            isInitialMount: false,
+          ) &&
+          !_userToggled) {
+        _cancelAutoExpandTimer();
         _expanded = true;
       } else if (_isActive(oldWidget.toolCall) &&
           !_isActive(widget.toolCall) &&
           !_userToggled) {
-        final keepFailedOpen =
-            !widget.grouped &&
-            widget.toolCall.status == AcpToolStatus.failed &&
-            _hasDetailsFor(widget.toolCall);
+        _cancelAutoExpandTimer();
+        final keepFailedOpen = _shouldAutoExpandFailed(widget.toolCall);
         _expanded =
             keepFailedOpen ||
             widget.initiallyExpanded ||
             widget.revealToken != null;
+      } else {
+        if (oldWidget.autoExpandDelay != widget.autoExpandDelay) {
+          _cancelAutoExpandTimer();
+        }
+        _syncAutoExpandTimer(isInitialMount: false);
       }
+    } else {
+      _cancelAutoExpandTimer();
     }
     if (widget.revealToken != null &&
         widget.revealToken != oldWidget.revealToken) {
+      _cancelAutoExpandTimer();
       _expanded = true;
     }
     if (oldWidget.toolCall != widget.toolCall) {
       _headerPreview = acpToolCallCompactTarget(widget.toolCall);
     }
+  }
+
+  @override
+  void dispose() {
+    _cancelAutoExpandTimer();
+    super.dispose();
   }
 
   /// The command an expanded body prints in its `$ command` pane, or `null`
@@ -258,10 +361,13 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
 
   bool get _hasDetails => _hasDetailsFor(widget.toolCall);
 
-  void _toggleExpanded() => setState(() {
-    _expanded = !_expanded;
-    _userToggled = true;
-  });
+  void _toggleExpanded() {
+    _cancelAutoExpandTimer();
+    setState(() {
+      _expanded = !_expanded;
+      _userToggled = true;
+    });
+  }
 
   bool _bodyShowsCursorBlock(BuildContext context, AcpToolCall call) {
     if (call.terminalIds.isNotEmpty &&
@@ -421,7 +527,8 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     switch (presentation) {
       case final AcpCommandToolPresentation p:
         final exit = AcpTerminalExitBadge.resolve(
-          running: _isActive(call),
+          running: _isActive(call) && !p.exited,
+          exited: p.exited,
           exitCode: p.exitCode,
           signal: p.signal,
           interrupted: p.interrupted,
@@ -1081,6 +1188,34 @@ class _ToolCallDetails extends StatelessWidget {
       }
     }
 
+    final primaryDisplayTerminalId =
+        presentation is AcpCommandToolPresentation && !commandBodySuppressed
+        ? presentation.terminalId
+        : null;
+    for (final displayTerminal in toolCall.displayTerminals) {
+      if (displayTerminal.terminalId == primaryDisplayTerminalId) continue;
+      final running = active && !displayTerminal.exited;
+      final exitBadge = AcpTerminalExitBadge.resolve(
+        running: running,
+        exited: displayTerminal.exited,
+        exitCode: displayTerminal.exitCode,
+        signal: displayTerminal.signal,
+      );
+      sections.add(
+        AcpLiveTerminalPane(
+          key: ValueKey('display-terminal-${displayTerminal.terminalId}'),
+          command: displayTerminal.command,
+          cwd: displayTerminal.cwd,
+          stdout: displayTerminal.output,
+          running: running,
+          truncated: displayTerminal.outputTruncated,
+          exitBadge: exitBadge,
+          embedded: true,
+          onTapPath: acpPathTapHandler(onTapLink),
+        ),
+      );
+    }
+
     if (!presentationHandlesDiffs && toolCall.diffs.isNotEmpty) {
       final canOpen = onOpenLocation != null || onTapLink != null;
       void openDiffPath(String path) {
@@ -1199,6 +1334,30 @@ class _ToolCallDetails extends StatelessWidget {
               fontSize: 11.5,
               color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
+          ),
+        );
+      }
+    }
+    if (toolCall.displayTerminals.isNotEmpty) {
+      for (final displayTerminal in toolCall.displayTerminals) {
+        final running = active && !displayTerminal.exited;
+        final exitBadge = AcpTerminalExitBadge.resolve(
+          running: running,
+          exited: displayTerminal.exited,
+          exitCode: displayTerminal.exitCode,
+          signal: displayTerminal.signal,
+        );
+        children.add(
+          AcpLiveTerminalPane(
+            key: ValueKey('display-terminal-${displayTerminal.terminalId}'),
+            command: displayTerminal.command,
+            cwd: displayTerminal.cwd,
+            stdout: displayTerminal.output,
+            running: running,
+            truncated: displayTerminal.outputTruncated,
+            exitBadge: exitBadge,
+            embedded: true,
+            onTapPath: acpPathTapHandler(onTapLink),
           ),
         );
       }

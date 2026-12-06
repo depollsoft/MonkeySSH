@@ -7,6 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
 import '../models/remote_multiplexer.dart';
 import '../models/terminal_backend.dart';
@@ -50,6 +51,11 @@ const _windowListWatchdogTimeout = Duration(seconds: 30);
 /// Capability advertised by MonkeyMux servers whose `run_command` handler
 /// accepts `stdin`, `timeoutMs`, and `keepPartialOutput`.
 const monkeyMuxRunCommandOptionsCapability = 'run-command-options-v1';
+
+/// Capability advertised by MonkeyMux servers whose Windows `run_command`
+/// handler passes raw `cmd.exe` command lines without escaping double quotes.
+const monkeyMuxRunCommandWindowsRawCmdCapability =
+    'run-command-windows-raw-cmd-v1';
 
 /// Maximum per-command timeout accepted by MonkeyMux `run_command`.
 const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
@@ -219,6 +225,10 @@ class MonkeyMuxServerStatus {
   /// Whether `run_command` accepts `stdin`, `timeoutMs`, and `keepPartialOutput`.
   bool get supportsRunCommandOptions =>
       capabilities.contains(monkeyMuxRunCommandOptionsCapability);
+
+  /// Whether Windows `run_command` preserves double quotes in `cmd.exe` commands.
+  bool get supportsWindowsRawRunCommand =>
+      capabilities.contains(monkeyMuxRunCommandWindowsRawCmdCapability);
 
   /// Whether this server differs from the app-bundled helper version.
   bool needsUpdate(String bundledVersion) {
@@ -1416,6 +1426,19 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     final observer = _resolveObserver(session, sessionName, key);
     final status = await observer.ensureConnectionStatus();
     return status?.supportsRunCommandOptions ?? false;
+  }
+
+  /// Whether [session]'s workspace server preserves double quotes in Windows
+  /// `cmd.exe` commands passed to `run_command`.
+  Future<bool> supportsWindowsRawRunCommand(
+    SshSession session,
+    String sessionName,
+  ) async {
+    if (isAppReviewDemoSession(session)) return false;
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final observer = _resolveObserver(session, sessionName, key);
+    final status = await observer.ensureConnectionStatus();
+    return status?.supportsWindowsRawRunCommand ?? false;
   }
 
   /// Runs a short-lived command through the MonkeyMux control client.
@@ -3309,9 +3332,9 @@ TmuxWindow? _windowFromJson(Object? value) {
     agentSessionTitle: unsupportedTool
         ? null
         : trimmedOrNull(value['agentSessionTitle'] as String?),
-    agentModelProvider: agentTool == AgentLaunchTool.pi
-        ? trimmedOrNull(value['agentModelProvider'] as String?)
-        : null,
+    agentModelProvider: unsupportedTool
+        ? null
+        : trimmedOrNull(value['agentModelProvider'] as String?),
     activeAgentSessionConfidence:
         agentSessionId != null && value['agentSessionIdentityExact'] == true
         ? AgentSessionConfidence.high
@@ -3480,7 +3503,7 @@ Duration monkeyMuxOneShotResponseTimeoutForTesting(
 ) => _oneShotResponseTimeout(request);
 
 AgentLaunchTool? _agentToolFromMonkeyMuxMetadata(String? value) =>
-    agentLaunchToolForCommandName(value);
+    agentDescriptorForMetadata(value)?.tool;
 
 /// Quotes a single MonkeyMux command argument for the remote shell. POSIX hosts
 /// use single-quote escaping; Windows hosts use [_windowsQuoteArg], which

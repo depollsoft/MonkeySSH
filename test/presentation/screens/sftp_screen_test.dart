@@ -871,15 +871,7 @@ void main() {
 
       expect(find.text('notes.txt'), findsOneWidget);
       expect(find.text('0 B'), findsOneWidget);
-      expect(findTooltip('Upload files'), findsOneWidget);
-      expect(
-        tester
-            .widget<IconButton>(
-              find.widgetWithIcon(IconButton, Icons.create_new_folder),
-            )
-            .onPressed,
-        isNotNull,
-      );
+      expect(findTooltip('Add to folder'), findsOneWidget);
     });
 
     testWidgets('handles stale SSH errors while opening the browser', (
@@ -904,17 +896,9 @@ void main() {
         ),
         findsOneWidget,
       );
-      // With no SFTP client there is nothing to upload or create a folder
-      // with.
+      // With no SFTP client there is nothing to add or upload with.
       expect(find.byType(FloatingActionButton), findsNothing);
-      expect(
-        tester
-            .widget<IconButton>(
-              find.widgetWithIcon(IconButton, Icons.create_new_folder),
-            )
-            .onPressed,
-        isNull,
-      );
+      expect(findTooltip('Add to folder'), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -1311,7 +1295,9 @@ void main() {
       FilePickerPlatform.instance = picker;
       addTearDown(() => FilePickerPlatform.instance = previous);
       final sftp = await _pumpCrashlyticsBrowser(tester);
-      await tester.tap(findTooltip('Upload files'));
+      await tester.tap(findTooltip('Add to folder'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Upload files'));
       await tester.pumpAndSettle();
       expect(
         find.text('Could not open the file picker. Try again.'),
@@ -1376,19 +1362,23 @@ void main() {
           ).thenAnswer((_) async => failedFile);
           when(() => failedFile.writeBytes(any(), offset: any(named: 'offset')))
               .thenAnswer((_) => Future<void>.error(failure));
-          final failedClosed = (await tester.runAsync(
-            () async => Completer<void>(),
-          ))!;
+          final failedClosed = Completer<void>();
           when(failedFile.close)
               .thenAnswer((_) async => failedClosed.complete());
           final message = hasEarlierSuccess
               ? 'Uploaded 1 of 3 files. Upload failed. Check the connection and try again.'
               : 'Upload failed. Check the connection and try again.';
-          await tester.runAsync(() async {
-            await tester.tap(findTooltip('Upload files'));
-            await failedClosed.future.timeout(const Duration(seconds: 5));
-          });
+          await tester.tap(findTooltip('Add to folder'));
           await tester.pumpAndSettle();
+          await tester.tap(find.text('Upload files'));
+          await tester.pumpAndSettle();
+          for (var i = 0; i < 20 && !failedClosed.isCompleted; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)),
+            );
+            await tester.pumpAndSettle();
+          }
+          expect(failedClosed.isCompleted, isTrue);
           expect(
             find.descendant(
               of: find.byType(SnackBar),
@@ -1460,7 +1450,9 @@ void main() {
         when(() => sftp.open('/home/demo/notes.txt'))
             .thenAnswer((_) => Future<SftpFile>.error(failure));
         if (action == 'mkdir') {
-          await tester.tap(findTooltip('New folder'));
+          await tester.tap(findTooltip('Add to folder'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('New folder'));
           await tester.pumpAndSettle();
           await tester.enterText(_dialogTextField, 'new-folder');
           await tester.pumpAndSettle();
@@ -1643,7 +1635,10 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          await tester.tap(findTooltip('Upload files'));
+          await tester.tap(findTooltip('Add to folder'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Upload files'));
+          await tester.pump();
           await tester.pump();
           expect(destinations, ['/home/demo/first.txt']);
           await tester.tap(find.text('home'));
@@ -1809,7 +1804,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(findTooltip('Upload files'), findsOneWidget);
+      expect(findTooltip('Add to folder'), findsOneWidget);
 
       // The listing channel goes stale after a frame, as over a network, and
       // the replacement is still opening.
@@ -1823,7 +1818,7 @@ void main() {
 
       expect(sftpOpenAttempts, 2);
       // The scaffold's own button: the old one may still be animating out.
-      Widget? uploadButton() => tester
+      Widget? addButton() => tester
           .widget<Scaffold>(
             find.descendant(
               of: find.byType(SftpScreen),
@@ -1831,19 +1826,11 @@ void main() {
             ),
           )
           .floatingActionButton;
-      expect(uploadButton(), isNull);
-      expect(
-        tester
-            .widget<IconButton>(
-              find.widgetWithIcon(IconButton, Icons.create_new_folder),
-            )
-            .onPressed,
-        isNull,
-      );
+      expect(addButton(), isNull);
 
       reopening.complete(freshSftp);
       await tester.pumpAndSettle();
-      expect(uploadButton(), isNotNull);
+      expect(addButton(), isNotNull);
 
       await tester.pumpWidget(const SizedBox.shrink());
     });

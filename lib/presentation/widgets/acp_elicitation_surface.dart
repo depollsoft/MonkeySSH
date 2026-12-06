@@ -10,6 +10,7 @@ import '../models/acp_elicitation_questions.dart';
 import 'acp_chat_typography.dart';
 import 'acp_elicitation_form_sheet.dart';
 import 'acp_elicitation_url_sheet.dart';
+import 'acp_floating_surface.dart';
 import 'cursor_block.dart';
 import 'terminal_menu_style.dart';
 
@@ -414,25 +415,17 @@ class _CardFrame extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      label: label,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 4, 12),
-          child: child,
-        ),
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    liveRegion: true,
+    label: label,
+    child: AcpFloatingSurface(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 4, 12),
+        child: child,
       ),
-    );
-  }
+    ),
+  );
 }
 
 class _ElicitationCard extends StatelessWidget {

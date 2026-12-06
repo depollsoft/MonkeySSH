@@ -20,24 +20,18 @@ import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_slash_command.dart';
+import '../widgets/acp_markdown_virtualization.dart'
+    show acpUserTextLineCount, shouldCollapseAcpUserText;
 import 'acp_turn_recovery.dart';
 
 export '../../domain/models/acp_composer_draft.dart'
     show AcpRestoredDraftNotice;
-
-/// Minimum insertion size promoted to a compact pasted-text chip.
-const int kAcpLargePasteThresholdChars = 2000;
-
-/// Minimum line count promoted to a compact pasted-text chip.
-const int kAcpLargePasteThresholdLines = 20;
-
-int _acpComposerPasteLineCount(String text) =>
-    text.codeUnits.where((unit) => unit == 10).length + 1;
+export '../widgets/acp_markdown_virtualization.dart'
+    show kAcpLargePasteThresholdChars, kAcpLargePasteThresholdLines;
 
 /// Whether [text] is large enough to collapse out of the editable field.
 bool shouldCollapseAcpComposerPaste(String text) =>
-    text.length >= kAcpLargePasteThresholdChars ||
-    _acpComposerPasteLineCount(text) >= kAcpLargePasteThresholdLines;
+    shouldCollapseAcpUserText(text);
 
 /// Coarse activity of the composer's primary action.
 enum AcpComposerActivity {
@@ -177,6 +171,43 @@ class AcpComposerAttachment {
   );
 }
 
+/// Identifies the session and active turn targeted when steering a draft.
+@immutable
+final class AcpSteeringTarget {
+  /// Creates a steering target for [sessionKey] and its active turn.
+  const AcpSteeringTarget({
+    required this.sessionKey,
+    required this.turnToken,
+    required this.turnGeneration,
+    required this.rebindGeneration,
+  });
+
+  /// Session that owned the active turn when steering was requested.
+  final AcpSessionKey sessionKey;
+
+  /// Active turn token reported by [AcpSessionState.activeTurnToken].
+  final int turnToken;
+
+  /// Local composer turn counter at the moment steering was requested.
+  final int turnGeneration;
+
+  /// Local composer session-rebind counter when steering was requested.
+  final int rebindGeneration;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpSteeringTarget &&
+          sessionKey == other.sessionKey &&
+          turnToken == other.turnToken &&
+          turnGeneration == other.turnGeneration &&
+          rebindGeneration == other.rebindGeneration;
+
+  @override
+  int get hashCode =>
+      Object.hash(sessionKey, turnToken, turnGeneration, rebindGeneration);
+}
+
 /// Holds and coordinates the multiline text, ordered attachments, preparation
 /// progress, slash-command query, and send/cancel lifecycle for one ACP
 /// session's composer.
@@ -225,12 +256,17 @@ class AcpComposerController extends ChangeNotifier {
   var _sendingPaused = false;
   var _text = '';
   var _caret = 0;
+  var _selectionCollapsed = true;
   final List<AcpComposerAttachment> _attachments = <AcpComposerAttachment>[];
   var _nextAttachmentId = 0;
 
   var _sendState = _SendState.idle;
   AcpAttachmentCancellationToken? _cancellation;
+  AcpSessionKey? _preparingExpectedSessionKey;
   AcpComposerError? _error;
+  var _turnGeneration = 0;
+  var _rebindGeneration = 0;
+  var _pauseGeneration = 0;
 
   // A rejected prompt's draft, held while a newer send is still preparing so
   // that send's clear cannot wipe the restored text and attachments.
@@ -264,6 +300,9 @@ class AcpComposerController extends ChangeNotifier {
 
   /// The current caret offset within [text].
   int get caret => _caret;
+
+  /// Whether the composer's text selection is currently collapsed at [caret].
+  bool get isSelectionCollapsed => _selectionCollapsed;
 
   /// The ordered attachment drafts.
   List<AcpComposerAttachment> get attachments =>
@@ -396,12 +435,53 @@ class AcpComposerController extends ChangeNotifier {
                 (_attachments.isEmpty || _session!.initialization != null)));
   }
 
+  /// Whether this draft can be offered to the active turn as a steer.
+  bool get canSteerDraft =>
+      canSend &&
+      !isEditingQueuedPrompt &&
+      !isShellCommandMode &&
+      _clientCommandForDraft() == null &&
+      (_session?.canSteerQueuedPrompt ?? false);
+
+  /// Captures the current session and active turn for a steering request, or
+  /// returns `null` if the draft cannot steer right now.
+  AcpSteeringTarget? captureSteeringTarget() {
+    if (!canSteerDraft) return null;
+    final session = _session;
+    if (session == null) return null;
+    return AcpSteeringTarget(
+      sessionKey: _sessionKey,
+      turnToken: session.activeTurnToken,
+      turnGeneration: _turnGeneration,
+      rebindGeneration: _rebindGeneration,
+    );
+  }
+
+  /// Whether this composer is still bound to the session captured in [target].
+  bool matchesSteeringSession(AcpSteeringTarget target) =>
+      _sessionKey == target.sessionKey &&
+      _rebindGeneration == target.rebindGeneration;
+
+  /// Whether this composer is still targeting the same session and active turn
+  /// captured in [target], and that turn can still take a steer.
+  bool matchesSteeringTarget(AcpSteeringTarget target) =>
+      matchesSteeringSession(target) &&
+      _turnGeneration == target.turnGeneration &&
+      _session?.activeTurnToken == target.turnToken &&
+      (_session?.canSteerQueuedPrompt ?? false);
+
   /// Whether sending is held while the chat hands over to another session.
   bool get sendingPaused => _sendingPaused;
 
   set sendingPaused(bool value) {
     if (_sendingPaused == value) return;
     _sendingPaused = value;
+    if (value) {
+      _pauseGeneration++;
+      if (_sendState == _SendState.preparing) {
+        _cancellation?.cancel();
+      }
+    }
     if (!_disposed) notifyListeners();
   }
 
@@ -418,16 +498,19 @@ class AcpComposerController extends ChangeNotifier {
   bool get isEditable => !_disposed && _sendState == _SendState.idle;
 
   /// Updates the composer text and caret, recomputing the slash query.
-  void setText(String value, {int? caret}) {
+  void setText(String value, {int? caret, bool selectionCollapsed = true}) {
     if (!isEditable) {
       return;
     }
     final nextCaret = (caret ?? value.length).clamp(0, value.length);
-    if (value == _text && nextCaret == _caret) {
+    if (value == _text &&
+        nextCaret == _caret &&
+        selectionCollapsed == _selectionCollapsed) {
       return;
     }
     _text = value;
     _caret = nextCaret;
+    _selectionCollapsed = selectionCollapsed;
     _clearRestoredNoticeWhenEmpty();
     _recomputeSlash();
     notifyListeners();
@@ -454,6 +537,7 @@ class AcpComposerController extends ChangeNotifier {
       final hadText = _text.trim().isNotEmpty;
       _text = hadText ? '${draft.text}\n\n$_text' : draft.text;
       _caret = hadText ? _text.length : draft.caret.clamp(0, _text.length);
+      _selectionCollapsed = true;
     }
     final room = (limits.maxCount - _attachments.length).clamp(
       0,
@@ -516,6 +600,14 @@ class AcpComposerController extends ChangeNotifier {
   bool _applySession(AcpSessionState? session) {
     final previous = _session;
     _session = session;
+    final previousStreaming =
+        previous?.promptStatus == AcpPromptStatus.streaming;
+    final nextStreaming = session?.promptStatus == AcpPromptStatus.streaming;
+    if ((previousStreaming && !nextStreaming) ||
+        previous?.activeTurnToken != session?.activeTurnToken ||
+        previous?.key != session?.key) {
+      _turnGeneration++;
+    }
     // Snapshots re-wrap the command list, so compare contents rather than
     // list identity; the commands themselves are reused between snapshots.
     final commandsChanged = !listEquals(
@@ -585,6 +677,7 @@ class AcpComposerController extends ChangeNotifier {
         (previous?.initialization == null) !=
             (session?.initialization == null) ||
         previous?.promptStatus != session?.promptStatus ||
+        previous?.canSteerQueuedPrompt != session?.canSteerQueuedPrompt ||
         previousPrompt?.image != prompt?.image ||
         previousPrompt?.audio != prompt?.audio ||
         previousPrompt?.embeddedContext != prompt?.embeddedContext;
@@ -596,7 +689,16 @@ class AcpComposerController extends ChangeNotifier {
     AcpSessionKey sessionKey, {
     required AcpSessionState? session,
   }) {
+    final keyChanged = _sessionKey != sessionKey;
     _sessionKey = sessionKey;
+    if (keyChanged) {
+      _rebindGeneration++;
+      _turnGeneration++;
+      if (_preparingExpectedSessionKey != null &&
+          _preparingExpectedSessionKey != sessionKey) {
+        _cancellation?.cancel();
+      }
+    }
     _applySession(session);
     notifyListeners();
   }
@@ -661,7 +763,7 @@ class AcpComposerController extends ChangeNotifier {
       );
       return false;
     }
-    final lineCount = _acpComposerPasteLineCount(text);
+    final lineCount = acpUserTextLineCount(text);
     return addAttachment(
       AcpAttachmentCandidate.memory(
         name: lineCount == 1 ? 'Pasted text' : 'Pasted text · $lineCount lines',
@@ -733,6 +835,7 @@ class AcpComposerController extends ChangeNotifier {
     _onShellCommand = onRun;
     if (_disposed) return;
     if (hadHandler != (onRun != null)) {
+      _recomputeSlash();
       notifyListeners();
     }
   }
@@ -772,27 +875,36 @@ class AcpComposerController extends ChangeNotifier {
   void _runClientCommand(AcpAvailableCommand command) {
     _text = '';
     _caret = 0;
+    _selectionCollapsed = true;
     _recomputeSlash();
     notifyListeners();
     _onClientCommand?.call(command);
   }
 
-  /// Inserts [command] for the active leading slash token, or runs it when
-  /// it is one of this app's own commands.
+  /// Inserts [command] for the active slash token, or runs it when it is one
+  /// of this app's own commands at the start of the prompt.
   void selectSlashCommand(AcpAvailableCommand command) {
     if (!isEditable) {
       return;
     }
+    final isLeadingCommand = _slashQuery != null
+        ? _text.substring(0, _slashQuery!.start).trim().isEmpty
+        : _text.trim().isEmpty;
     if (_clientCommands.contains(command)) {
-      if (isEditingQueuedPrompt) {
+      if (isEditingQueuedPrompt || !isLeadingCommand) {
         return;
       }
       _runClientCommand(command);
       return;
     }
-    final insertion = applySlashCommand(fullText: _text, command: command);
+    final insertion = applySlashCommand(
+      fullText: _text,
+      command: command,
+      caret: _caret,
+    );
     _text = insertion.text;
     _caret = insertion.caret;
+    _selectionCollapsed = true;
     _recomputeSlash();
     notifyListeners();
   }
@@ -848,6 +960,7 @@ class AcpComposerController extends ChangeNotifier {
     if (tracked != null) {
       _text = tracked.text;
       _caret = _text.length;
+      _selectionCollapsed = true;
       _attachments.addAll(
         tracked.attachments.map(
           (attachment) => attachment.copyWith(
@@ -874,6 +987,7 @@ class AcpComposerController extends ChangeNotifier {
       }
       _text = textParts.join('\n\n');
       _caret = _text.length;
+      _selectionCollapsed = true;
       _editingPreservedBlocks = List<AcpContentBlock>.unmodifiable(preserved);
     }
     _recomputeSlash();
@@ -931,6 +1045,7 @@ class AcpComposerController extends ChangeNotifier {
     if (stashed != null) {
       _text = stashed.text;
       _caret = stashed.caret.clamp(0, _text.length);
+      _selectionCollapsed = true;
       _attachments
         ..clear()
         ..addAll(stashed.attachments);
@@ -942,6 +1057,7 @@ class AcpComposerController extends ChangeNotifier {
     } else {
       _text = '';
       _caret = 0;
+      _selectionCollapsed = true;
       _attachments.clear();
       _restoredDraftNotice = null;
       _lastRestore = null;
@@ -964,9 +1080,18 @@ class AcpComposerController extends ChangeNotifier {
   ///
   /// Returns `true` as soon as the prompt is accepted into the bounded local
   /// session queue, or `false` when preparation/submission failed before it
-  /// could be queued.
-  Future<bool> send() async {
+  /// could be queued. When [expectedSessionKey] is given and the composer
+  /// rebinds to another session before submission, preparation aborts without
+  /// submitting and leaves the draft intact. [onQueued] receives the submitted
+  /// session and local message identifier, if the prompt entered the queue.
+  Future<bool> send({
+    AcpSessionKey? expectedSessionKey,
+    void Function(AcpSessionKey key, String localMessageId)? onQueued,
+  }) async {
     if (!canSend) {
+      return false;
+    }
+    if (expectedSessionKey != null && _sessionKey != expectedSessionKey) {
       return false;
     }
     final editingMessageId = _editingQueuedMessageId;
@@ -985,6 +1110,7 @@ class AcpComposerController extends ChangeNotifier {
         }
         _text = '';
         _caret = 0;
+        _selectionCollapsed = true;
         _error = null;
         _clearRestoredNoticeWhenEmpty();
         _recomputeSlash();
@@ -1008,8 +1134,18 @@ class AcpComposerController extends ChangeNotifier {
         ),
     ]);
 
+    final startRebindGeneration = _rebindGeneration;
+    final startPauseGeneration = _pauseGeneration;
+    bool abortedByTransition() =>
+        _sendingPaused ||
+        _pauseGeneration != startPauseGeneration ||
+        (expectedSessionKey != null &&
+            (_sessionKey != expectedSessionKey ||
+                _rebindGeneration != startRebindGeneration));
+
     final cancellation = AcpAttachmentCancellationToken();
     _cancellation = cancellation;
+    _preparingExpectedSessionKey = expectedSessionKey;
     _error = null;
     _retryableFailure = false;
     _maybeSentRestored = false;
@@ -1027,8 +1163,9 @@ class AcpComposerController extends ChangeNotifier {
               uploader: _uploaderBuilder?.call(),
               cancellationToken: cancellation,
               onUploadProgress: (progress) {
-                if (editingMessageId != null &&
-                    _editingQueuedMessageId != editingMessageId) {
+                if ((editingMessageId != null &&
+                        _editingQueuedMessageId != editingMessageId) ||
+                    abortedByTransition()) {
                   return;
                 }
                 _onUploadProgress(progress);
@@ -1042,7 +1179,18 @@ class AcpComposerController extends ChangeNotifier {
         return false;
       }
       _cancellation = null;
+      _preparingExpectedSessionKey = null;
       _sendState = _SendState.idle;
+      if (abortedByTransition()) {
+        _markAttachments(
+          AcpComposerAttachmentStatus.ready,
+          clearProgress: true,
+          clearError: true,
+        );
+        _applyPendingRestore();
+        notifyListeners();
+        return false;
+      }
       if (editingMessageId != null &&
           _editingQueuedMessageId != editingMessageId) {
         _markAttachments(
@@ -1073,7 +1221,18 @@ class AcpComposerController extends ChangeNotifier {
         return false;
       }
       _cancellation = null;
+      _preparingExpectedSessionKey = null;
       _sendState = _SendState.idle;
+      if (abortedByTransition()) {
+        _markAttachments(
+          AcpComposerAttachmentStatus.ready,
+          clearProgress: true,
+          clearError: true,
+        );
+        _applyPendingRestore();
+        notifyListeners();
+        return false;
+      }
       if (editingMessageId != null &&
           _editingQueuedMessageId != editingMessageId) {
         _markAttachments(
@@ -1098,8 +1257,15 @@ class AcpComposerController extends ChangeNotifier {
       return false;
     }
     _cancellation = null;
+    _preparingExpectedSessionKey = null;
     _sendState = _SendState.idle;
     _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
+
+    if (abortedByTransition()) {
+      _applyPendingRestore();
+      notifyListeners();
+      return false;
+    }
 
     if (editingMessageId != null) {
       if (_editingQueuedMessageId != editingMessageId) {
@@ -1162,9 +1328,10 @@ class AcpComposerController extends ChangeNotifier {
 
     String? queuedMessageId;
     final Future<AcpPromptResult> promptFuture;
+    final submittedKey = sessionKey;
     try {
       promptFuture = _manager.promptWithMcpUiModelContext(
-        sessionKey,
+        submittedKey,
         content,
         onQueued: (id) => queuedMessageId = id,
       );
@@ -1183,6 +1350,7 @@ class AcpComposerController extends ChangeNotifier {
     }
     _text = '';
     _caret = 0;
+    _selectionCollapsed = true;
     _attachments.clear();
     _error = null;
     if (_turnRecovery?.withdrawnBySend ?? false) _turnRecovery = null;
@@ -1205,6 +1373,9 @@ class AcpComposerController extends ChangeNotifier {
         localMessageId: queuedMessageId,
       ),
     );
+    if (queuedMessageId case final id?) {
+      onQueued?.call(submittedKey, id);
+    }
     return true;
   }
 
@@ -1567,6 +1738,7 @@ class AcpComposerController extends ChangeNotifier {
     );
     _text = merged.text;
     _caret = merged.caret;
+    _selectionCollapsed = true;
     _reportRestore();
     _lastRestore = merged.lastRestore;
   }
@@ -1617,6 +1789,7 @@ class AcpComposerController extends ChangeNotifier {
     if (snapshotText.isNotEmpty) {
       _text = _text.trim().isEmpty ? snapshotText : '$snapshotText\n\n$_text';
       _caret = _text.length;
+      _selectionCollapsed = true;
     }
     final currentIds = _attachments.map((attachment) => attachment.id).toSet();
     _attachments.insertAll(
@@ -1727,14 +1900,19 @@ class AcpComposerController extends ChangeNotifier {
   }
 
   void _recomputeSlash() {
-    final textBeforeCaret = _text.substring(0, _caret.clamp(0, _text.length));
-    final query = parseSlashQuery(textBeforeCaret);
+    if (isShellCommandMode || !_selectionCollapsed) {
+      _slashQuery = null;
+      _slashCommands = const <AcpAvailableCommand>[];
+      return;
+    }
+    final query = parseSlashQuery(_text, caret: _caret);
     _slashQuery = query;
     if (query == null) {
       _slashCommands = const <AcpAvailableCommand>[];
       return;
     }
-    final clientCommands = isEditingQueuedPrompt
+    final isLeadingCommand = _text.substring(0, query.start).trim().isEmpty;
+    final clientCommands = isEditingQueuedPrompt || !isLeadingCommand
         ? const <AcpAvailableCommand>[]
         : _clientCommands;
     final clientNames = {for (final command in clientCommands) command.name};
@@ -1743,7 +1921,7 @@ class AcpComposerController extends ChangeNotifier {
       for (final command
           in _session?.availableCommands ?? const <AcpAvailableCommand>[])
         if (!clientNames.contains(command.name)) command,
-    ]);
+    ], matchDescription: isLeadingCommand);
   }
 
   void _setError(AcpComposerError error) {

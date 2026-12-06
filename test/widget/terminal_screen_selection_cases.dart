@@ -1259,6 +1259,127 @@ void registerTerminalScreenSelectionTests() {
           r'C:\Users\demo\Documents\notes.txt',
         );
       });
+
+      test('ignores slash commands while keeping multi-segment and trailing-slash paths', () {
+        const text =
+            'Run /doit /compact /clear /skill:doit /skill:12 /init /dev /tmp '
+            '/v1.0 /v1.0:42 /main.dart /? then open /tmp/ and /tmp/output.log '
+            'and /main.dart:42:7 and ~/project and lib/main.dart';
+        final detectedPaths = detectTerminalFilePaths(text);
+
+        expect(detectedPaths.map((path) => path.path), [
+          '/tmp/',
+          '/tmp/output.log',
+          '/main.dart',
+          '~/project',
+          'lib/main.dart',
+        ]);
+      });
+
+      test('preserves wrapped paths across lines without welding trailing slash commands', () {
+        expect(
+          detectTerminalFilePaths('❯ /\nlib/main.dart').map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('│ ❯ / │\n│ lib/main.dart │')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('│ ❯ /doit │\n│ /help │').map((p) => p.path),
+          isEmpty,
+        );
+        expect(
+          detectTerminalFilePaths('│ /doit │\n│ /help │').map((p) => p.path),
+          isEmpty,
+        );
+        expect(
+          detectTerminalFilePaths('│ /doit │\n│ lib/main.dart │')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('│ / │\n│ lib/main.dart │')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('user@host:~\$ /doit\nlib/main.dart')
+              .map((p) => p.path),
+          ['~', 'lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('user@host:~\$ /\nlib/main.dart')
+              .map((p) => p.path),
+          ['~', 'lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('claude ❯ /doit\nlib/main.dart')
+              .map((p) => p.path),
+          ['lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('user@host:~\$ cat /Users\n/me/app/main.dart')
+              .map((p) => p.path),
+          ['~', '/Users/me/app/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Open /\nvar/log/app.log').map((p) => p.path),
+          ['/var/log/app.log'],
+        );
+        expect(
+          detectTerminalFilePaths('List /tmp/\n/compact').map((p) => p.path),
+          ['/tmp/'],
+        );
+        expect(
+          detectTerminalFilePaths('Open /tmp ▐\n/project/main.dart ▐')
+              .map((p) => p.path),
+          ['/tmp/project/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /var █\n│ /log/app.log')
+              .map((p) => p.path),
+          ['/var/log/app.log'],
+        );
+        expect(
+          detectTerminalFilePaths('/Users █\n│ /me/app/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/app/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /data █\n│ /MODEL12')
+              .map((p) => p.path),
+          ['/data/MODEL12'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /Us\ners/me/app/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/app/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Read /Users\n/me/app/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/app/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths('Open /Users/me/lib\n/main.dart')
+              .map((p) => p.path),
+          ['/Users/me/lib/main.dart'],
+        );
+        expect(
+          detectTerminalFilePaths(
+            'Read /Users/me/lib █\n│ /node_mo █\n│ dules/pkg/index.js',
+          ).map((p) => p.path),
+          ['/Users/me/lib/node_modules/pkg/index.js'],
+        );
+        expect(
+          detectTerminalFilePaths(
+            'Read /Users/me/lib █\n│ /node_mo █\n│ dules █\n│ /pkg/index.js │',
+          ).map((p) => p.path),
+          ['/Users/me/lib/node_modules/pkg/index.js'],
+        );
+      });
     });
 
     group('detectTerminalLinkAtTextOffset', () {
@@ -2021,6 +2142,23 @@ void registerTerminalScreenSelectionTests() {
         );
       });
 
+      test('does not weld slash commands across rendered lines', () {
+        const commandsText = '❯ /doit\n/help';
+        expect(detectTerminalFilePaths(commandsText), isEmpty);
+
+        const commandBeforePath = '❯ /doit\nlib/main.dart';
+        expect(
+          detectTerminalFilePaths(commandBeforePath).map((path) => path.path),
+          ['lib/main.dart'],
+        );
+
+        const pathBeforeCommand = 'Read /tmp/output.log\n/compact';
+        expect(
+          detectTerminalFilePaths(pathBeforeCommand).map((path) => path.path),
+          ['/tmp/output.log'],
+        );
+      });
+
       test('returns null when the tapped offset is outside the path', () {
         expect(
           detectTerminalFilePathAtTextOffset(
@@ -2433,6 +2571,44 @@ void registerTerminalScreenSelectionTests() {
           '~/Code/flutty [⇢main]',
           false,
         ),
+        ('❯ /', 'lib/main.dart', false),
+        ('│ ❯ / │', '│ lib/main.dart │', false),
+        ('│ / │', '│ lib/main.dart │', false),
+        ('❯ /doit', '/help', false),
+        ('│ ❯ /doit │', '│ /help │', false),
+        ('│ /doit │', '│ /help │', false),
+        ('│ /doit │', '│ lib/main.dart │', false),
+        ('❯ /doit', 'lib/main.dart', false),
+        ('❯ /doit', '/tmp/output.log', false),
+        (r'user@host:~$ /doit', 'lib/main.dart', false),
+        (r'user@host:~$ /', 'lib/main.dart', false),
+        (r'user@host:~$ /doit', '/tmp/output.log', false),
+        ('claude ❯ /doit', 'lib/main.dart', false),
+        ('copilot> /doit', 'lib/main.dart', false),
+        ('user@host ~/repo % /doit', 'lib/main.dart', false),
+        ('root@host:/# /compact', 'lib/main.dart', false),
+        (r'user@host:~$ cat /Users', '/me/app/main.dart', true),
+        ('Read /tmp/output.log', '/compact', false),
+        ('Read /tmp/', '/compact', false),
+        ('List /tmp/', '/compact', false),
+        ('Open /tmp ▐', '/project/main.dart ▐', true),
+        ('Read /var █', '│ /log/app.log', true),
+        ('/Users █', '│ /me/app/main.dart', true),
+        ('Read /data █', '│ /MODEL12', true),
+        ('/Users/me/lib █', '│ /MODEL12', true),
+        ('/Users █', '│ ~/Code/app', false),
+        ('Read /Us', 'ers/me/app/main.dart', true),
+        ('Read /Users', '/me/app/main.dart', true),
+        ('ファイル /Users', '/me/app/main.dart', true),
+        ('Open /Users/me/lib', '/main.dart', true),
+        ('See https://example.com █', '│ /login', true),
+        ('See https://example.com', '/login', false),
+        ('See https://example.com', 'Done.', false),
+        (
+          '│ https://first.example.com/a │',
+          '│ https://second.example.com/b │',
+          false,
+        ),
       ]) {
         test('joins "$previous" to "$next": $expected', () {
           expect(
@@ -2444,6 +2620,310 @@ void registerTerminalScreenSelectionTests() {
           );
         });
       }
+    });
+
+    group('resolveTerminalPathSnapshotRowRange', () {
+      test('preserves context across three-row gutter-wrapped paths from every row', () {
+        const lines = [
+          'Read /Users/me/lib █',
+          '│ /node_mo █',
+          '│ dules/pkg/index.js',
+        ];
+        for (var row = 0; row < lines.length; row++) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: lines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => lines[i],
+          );
+          expect(range.startRow, 0, reason: 'tapped row $row');
+          expect(range.endRow, 2, reason: 'tapped row $row');
+        }
+      });
+
+      test(
+        'preserves context across four-row wraps with a slashless middle row',
+        () {
+          const lines = [
+            'Read /Users/me/lib █',
+            '│ /node_mo █',
+            '│ dules █',
+            '│ /pkg/index.js │',
+          ];
+          for (var row = 0; row < lines.length; row++) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              lineCount: lines.length,
+              row: row,
+              isWrappedAt: (_) => false,
+              lineTextAt: (i) => lines[i],
+            );
+            expect(range.startRow, 0, reason: 'tapped row $row');
+            expect(range.endRow, 3, reason: 'tapped row $row');
+          }
+        },
+      );
+
+      test(
+        'preserves context across multi-row gutter-wrapped URLs from every row',
+        () {
+          const lines = [
+            'See https://example.com █',
+            '│ /oauth █',
+            '│ /callback │',
+          ];
+          for (var row = 0; row < lines.length; row++) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              lineCount: lines.length,
+              row: row,
+              isWrappedAt: (_) => false,
+              lineTextAt: (i) => lines[i],
+            );
+            expect(range.startRow, 0, reason: 'tapped row $row');
+            expect(range.endRow, 2, reason: 'tapped row $row');
+          }
+          final fullText = lines.join('\n');
+          expect(
+            detectTerminalLinkAtTextOffset(
+              fullText,
+              fullText.indexOf('callback'),
+            )?.uri.toString(),
+            'https://example.com/oauth/callback',
+          );
+        },
+      );
+
+      test(
+        'keeps bordered slash commands separate from a following path row',
+        () {
+          const lines = ['│ /doit │', '│ /help │', '│ lib/main.dart │'];
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: lines.length,
+            row: 2,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => lines[i],
+          );
+          expect(range.startRow, 2);
+          expect(range.endRow, 2);
+        },
+      );
+
+      test('resolves long 16-row gutter-wrapped slashless URLs consistently from every row', () {
+        final fragments = List<String>.generate(
+          15,
+          (index) => 'chunk${index.toString().padLeft(2, '0')}abcdef',
+        );
+        final lines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (final fragment in fragments) '│ $fragment │',
+        ];
+        final expectedUrl =
+            'https://example.com/oauth?state=seed00${fragments.join()}';
+
+        for (var row = 0; row < lines.length; row++) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: lines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => lines[i],
+          );
+          expect(range.startRow, 0, reason: 'tapped row $row');
+          expect(range.endRow, lines.length - 1, reason: 'tapped row $row');
+        }
+
+        final fullText = lines.join('\n');
+        expect(
+          detectTerminalLinkAtTextOffset(
+            fullText,
+            fullText.indexOf(fragments.last),
+          )?.uri.toString(),
+          expectedUrl,
+        );
+      });
+
+      test('bounds work and keeps anchored spans consistent past the line limit', () {
+        final longUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 140; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+        ];
+        for (final row in const [0, 64, 127]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: longUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => longUrlLines[i],
+          );
+          expect(range.startRow, 0, reason: 'row $row');
+          expect(range.endRow, 127, reason: 'row $row');
+        }
+        final pastUrlCap = resolveTerminalPathSnapshotRowRange(
+          lineCount: longUrlLines.length,
+          row: 128,
+          isWrappedAt: (_) => false,
+          lineTextAt: (i) => longUrlLines[i],
+        );
+        expect(pastUrlCap.startRow, 128);
+        expect(pastUrlCap.endRow, 128);
+
+        final longPathLines = List<String>.filled(140, '│ /seg/part │');
+        for (final row in const [0, 64, 127]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: longPathLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => longPathLines[i],
+          );
+          expect(range.startRow, 0, reason: 'row $row');
+          expect(range.endRow, 127, reason: 'row $row');
+        }
+        final pastPathCap = resolveTerminalPathSnapshotRowRange(
+          lineCount: longPathLines.length,
+          row: 128,
+          isWrappedAt: (_) => false,
+          lineTextAt: (i) => longPathLines[i],
+        );
+        expect(pastPathCap.startRow, 128);
+        expect(pastPathCap.endRow, 128);
+
+        // Mixed-fragment 140-row URL: scheme on row 0, slashless fragments
+        // on rows 1..99, and path-like `/seg/part` fragments on rows 100..139.
+        // Rows past the original anchor's 128-line cap must stay standalone
+        // instead of resetting onto row 100 as an unanchored SFTP path.
+        final longMixedUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 100; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+          for (var i = 100; i < 140; i++) '│ /seg/part │',
+        ];
+        for (final row in const [0, 64, 100, 127]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: longMixedUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => longMixedUrlLines[i],
+          );
+          expect(range.startRow, 0, reason: 'mixed row $row');
+          expect(range.endRow, 127, reason: 'mixed row $row');
+        }
+        for (final row in const [128, 129, 139]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: longMixedUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => longMixedUrlLines[i],
+          );
+          expect(range.startRow, row, reason: 'past mixed cap row $row');
+          expect(range.endRow, row, reason: 'past mixed cap row $row');
+          expect(range.signatureStartRow, 0, reason: 'sig start row $row');
+        }
+
+        // Same anchor-cap preservation when `/seg/part` starts at row 128
+        // (exact cap boundary) or after a single slashless row (row 2).
+        final boundaryMixedUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 128; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+          for (var i = 128; i < 140; i++) '│ /seg/part │',
+        ];
+        for (final row in const [128, 129, 139]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: boundaryMixedUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => boundaryMixedUrlLines[i],
+          );
+          expect(range.startRow, row, reason: 'boundary mixed row $row');
+          expect(range.endRow, row, reason: 'boundary mixed row $row');
+        }
+
+        final shortGapMixedUrlLines = <String>[
+          '│ https://example.com/oauth?state=seed00 │',
+          '│ frag001abcdef │',
+          for (var i = 2; i < 140; i++) '│ /seg/part │',
+        ];
+        for (final row in const [128, 129, 139]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: shortGapMixedUrlLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => shortGapMixedUrlLines[i],
+          );
+          expect(range.startRow, row, reason: 'short-gap mixed row $row');
+          expect(range.endRow, row, reason: 'short-gap mixed row $row');
+        }
+
+        // Unrelated single-token rows before a real wrapped path must still
+        // allow that wrapped path to resolve across all of its rows.
+        final wordsBeforePathLines = <String>[
+          for (var i = 0; i < 200; i++)
+            '│ word${i.toString().padLeft(3, '0')}abcdef │',
+          '│ /Users/me/lib │',
+          '│ /node_mo │',
+          '│ dules │',
+          '│ /pkg/index.js │',
+        ];
+        for (final row in const [200, 201, 202, 203]) {
+          final range = resolveTerminalPathSnapshotRowRange(
+            lineCount: wordsBeforePathLines.length,
+            row: row,
+            isWrappedAt: (_) => false,
+            lineTextAt: (i) => wordsBeforePathLines[i],
+          );
+          expect(range.startRow, 200, reason: 'real path row $row');
+          expect(range.endRow, 203, reason: 'real path row $row');
+        }
+
+        var reads = 0;
+        final singleTokenLines = List<String>.filled(500, '│ aaaaaaaa │');
+        final bounded = resolveTerminalPathSnapshotRowRange(
+          lineCount: singleTokenLines.length,
+          row: 499,
+          isWrappedAt: (_) => false,
+          lineTextAt: (i) {
+            reads++;
+            return singleTokenLines[i];
+          },
+        );
+        expect(bounded.startRow, 499);
+        expect(bounded.endRow, 499);
+        expect(reads, lessThanOrEqualTo(130));
+      });
+
+      test('records signatureStartRow and signatureEndRow across every inspected wrapped row', () {
+        const lines = [
+          'Open /Users/me/lib',
+          '│                   ',
+          '   ',
+          'footer',
+        ];
+        const wrapped = [false, false, true, false];
+        final range = resolveTerminalPathSnapshotRowRange(
+          lineCount: lines.length,
+          row: 0,
+          isWrappedAt: (i) => wrapped[i],
+          lineTextAt: (i) => lines[i],
+        );
+        expect(range.startRow, 0);
+        expect(range.endRow, 0);
+        expect(range.signatureStartRow, 0);
+        // Forward probe read soft-wrapped rows 1..2 and checked row 3's
+        // isWrapped boundary.
+        expect(range.signatureEndRow, 3);
+
+        const backwardLines = ['hello ', 'world', '/main.dart'];
+        const backwardWrapped = [false, true, false];
+        final backwardRange = resolveTerminalPathSnapshotRowRange(
+          lineCount: backwardLines.length,
+          row: 2,
+          isWrappedAt: (i) => backwardWrapped[i],
+          lineTextAt: (i) => backwardLines[i],
+        );
+        expect(backwardRange.startRow, 2);
+        expect(backwardRange.endRow, 2);
+        // Backward probe read soft-wrapped rows 0..1.
+        expect(backwardRange.signatureStartRow, 0);
+        expect(backwardRange.signatureEndRow, 2);
+      });
     });
 
     group('terminalRowMayContainPath', () {

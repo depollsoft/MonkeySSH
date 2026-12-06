@@ -1,63 +1,34 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/foundation.dart';
-
 import '../../domain/models/acp_handoff.dart';
+import '../../domain/models/acp_permission_policy.dart';
 import '../../domain/models/acp_protocol.dart';
-import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
-import '../../domain/services/pi_model_scope_metadata_service.dart';
+import '../models/acp_provider_chat_adapter.dart';
+
+export '../models/acp_provider_chat_adapter.dart'
+    show
+        AcpProviderChatState,
+        AcpProviderPromptSender,
+        AcpQuickChoice,
+        AcpQuickSelectorData,
+        copilotFusionModelId,
+        copilotFusionTierCommand;
 
 List<AcpQuickSelectorData> buildAcpQuickSelectors(
   AcpSessionState session, {
   required String providerId,
-  required List<String>? piEnabledModelPatterns,
   required Future<void> Function(String configId, Object value) setConfigOption,
   required Future<void> Function(String value) setModel,
   required Future<void> Function(String value) setMode,
-  required Future<void> Function({required bool enabled})
-  setAutoApprovePermissions,
-  String? copilotFusionTier,
-  Future<void> Function(String tier)? setCopilotFusionTier,
+  Future<void> Function(AcpPermissionPolicy policy)? setPermissionPolicy,
+  Future<void> Function({required bool enabled})? setAutoApprovePermissions,
+  AcpProviderChatState? providerChatState,
+  AcpProviderPromptSender? sendPrompt,
   List<AcpHandoffAgent> switchAgents = const <AcpHandoffAgent>[],
   Future<void> Function(AcpHandoffAgent agent)? switchAgent,
 }) {
-  ({List<AcpQuickChoice> visible, List<AcpQuickChoice> hidden})
-  partitionPiModelChoices(
-    List<AcpQuickChoice> allChoices,
-    String currentValue,
-  ) {
-    final patterns = piEnabledModelPatterns;
-    if (providerId != AcpBuiltinProviderIds.pi ||
-        patterns == null ||
-        patterns.isEmpty) {
-      return (visible: allChoices, hidden: const <AcpQuickChoice>[]);
-    }
-    final byValue = <String, AcpQuickChoice>{
-      for (final choice in allChoices) choice.value: choice,
-    };
-    final scopedIds = resolvePiScopedModelIds(
-      patterns: patterns,
-      availableModelIds: byValue.keys.toList(growable: false),
-      modelNames: <String, String>{
-        for (final choice in allChoices) choice.value: choice.label,
-      },
-    );
-    final visible = <AcpQuickChoice>[for (final id in scopedIds) ?byValue[id]];
-    final current = byValue[currentValue];
-    if (current != null &&
-        !visible.any((choice) => choice.value == currentValue)) {
-      visible.insert(0, current);
-    }
-    final visibleValues = visible.map((choice) => choice.value).toSet();
-    final hidden = allChoices
-        .where((choice) => !visibleValues.contains(choice.value))
-        .toList(growable: false);
-    return (
-      visible: List<AcpQuickChoice>.unmodifiable(visible),
-      hidden: List<AcpQuickChoice>.unmodifiable(hidden),
-    );
-  }
+  final adapter = acpProviderChatAdapterFor(providerId);
 
   final generic = session.configOptions.whereType<AcpSelectConfigOption>();
   AcpSelectConfigOption? firstMatching(
@@ -65,9 +36,23 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   ) => generic.where(matches).firstOrNull;
 
   final modelOption = firstMatching(
-    (option) => (option.category ?? '').toLowerCase() == 'model',
+    (option) => _quickConfigCategory(option) == 'model',
   );
-  final effortOption = firstMatching(_quickConfigOptionIsEffort);
+  final modelConfigOptions = [
+    for (final option in session.configOptions)
+      if (_quickConfigCategory(option) == 'model_config' &&
+          !_quickConfigOptionIsPermissionMode(option))
+        option,
+  ];
+  final speedOptions = [
+    for (final option in session.configOptions)
+      if (_quickConfigCategory(option) == 'speed' &&
+          !_quickConfigOptionIsPermissionMode(option))
+        option,
+  ];
+  final effortOption =
+      firstMatching(_quickConfigOptionHasThoughtCategory) ??
+      firstMatching(_quickConfigOptionIsEffort);
   final permissionOption = firstMatching(_quickConfigOptionIsPermissionMode);
   final permissionToggle = session.configOptions
       .whereType<AcpBooleanConfigOption>()
@@ -75,48 +60,41 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
       .firstOrNull;
   final modeOption = firstMatching(
     (option) =>
-        (option.category ?? '').toLowerCase() == 'mode' &&
+        _quickConfigCategory(option) == 'mode' &&
         !_quickConfigOptionIsEffort(option) &&
         !_quickConfigOptionIsPermissionMode(option),
   );
   final selectors = <AcpQuickSelectorData>[];
   final displayedOptionIds = <String>{};
 
-  // Copilot CLI offers Copilot Fusion over ACP as a model named "Auto".
-  final copilotFusionOffered =
-      providerId == AcpBuiltinProviderIds.copilotCli &&
-      modelOption != null &&
-      _quickConfigChoices(modelOption)
-          .any((choice) => choice.value == copilotFusionModelId);
+  var rawModelChoices = const <AcpQuickChoice>[];
+  String? currentModelId;
 
   void addGeneric(
     String label,
     AcpSelectConfigOption? option, {
-    bool scopePiModels = false,
+    bool isModelOption = false,
   }) {
     if (option == null) {
       return;
     }
-    final allChoices = [
-      for (final choice in _quickConfigChoices(option))
-        if (copilotFusionOffered &&
-            identical(option, modelOption) &&
-            choice.value == copilotFusionModelId)
-          const AcpQuickChoice(
-            value: copilotFusionModelId,
-            label: 'Copilot Fusion',
-            description: 'Copilot picks the models and workflow for each task.',
-          )
-        else
-          choice,
-    ];
+    final allChoices = _quickConfigChoices(option);
     if (allChoices.isEmpty) {
       return;
     }
     displayedOptionIds.add(option.id);
-    final partition = scopePiModels
-        ? partitionPiModelChoices(allChoices, option.currentValue)
+    final partition = isModelOption && adapter != null
+        ? adapter.transformModelChoices(
+            session,
+            choices: allChoices,
+            currentValue: option.currentValue,
+            state: providerChatState,
+          )
         : (visible: allChoices, hidden: const <AcpQuickChoice>[]);
+    if (isModelOption) {
+      rawModelChoices = allChoices;
+      currentModelId = option.currentValue;
+    }
     selectors.add(
       AcpQuickSelectorData(
         label: label,
@@ -128,7 +106,55 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     );
   }
 
-  addGeneric('Model', modelOption, scopePiModels: true);
+  void addBoolean(
+    String label,
+    AcpBooleanConfigOption option, {
+    String falseLabel = 'Off',
+    String trueLabel = 'On',
+    String? falseDescription,
+    String? trueDescription,
+  }) {
+    displayedOptionIds.add(option.id);
+    selectors.add(
+      AcpQuickSelectorData(
+        label: label,
+        currentValue: option.currentValue ? 'true' : 'false',
+        choices: [
+          AcpQuickChoice(
+            value: 'false',
+            label: falseLabel,
+            description: falseDescription,
+          ),
+          AcpQuickChoice(
+            value: 'true',
+            label: trueLabel,
+            description: trueDescription ?? option.description,
+          ),
+        ],
+        onSelected: (value) => setConfigOption(option.id, value == 'true'),
+      ),
+    );
+  }
+
+  bool addOption(
+    String label,
+    AcpSessionConfigOption option, {
+    String falseLabel = 'Off',
+    String trueLabel = 'On',
+  }) {
+    final before = selectors.length;
+    switch (option) {
+      case AcpSelectConfigOption():
+        addGeneric(label, option);
+      case AcpBooleanConfigOption():
+        addBoolean(label, option, falseLabel: falseLabel, trueLabel: trueLabel);
+      case AcpUnknownConfigOption():
+        break;
+    }
+    return selectors.length > before;
+  }
+
+  addGeneric('Model', modelOption, isModelOption: true);
   if (modelOption == null) {
     final state = session.modelState;
     if (state != null && state.availableModels.isNotEmpty) {
@@ -140,10 +166,16 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
             description: model.description,
           ),
       ];
-      final partition = partitionPiModelChoices(
-        allChoices,
-        state.currentModelId,
-      );
+      rawModelChoices = allChoices;
+      currentModelId = state.currentModelId;
+      final partition = adapter != null
+          ? adapter.transformModelChoices(
+              session,
+              choices: allChoices,
+              currentValue: state.currentModelId,
+              state: providerChatState,
+            )
+          : (visible: allChoices, hidden: const <AcpQuickChoice>[]);
       selectors.add(
         AcpQuickSelectorData(
           label: 'Model',
@@ -156,39 +188,35 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     }
   }
 
-  // ACP carries no option for the Fusion tier, so it is set with Copilot's
-  // own /model command, and only a tier chosen here is known.
-  if (copilotFusionOffered &&
-      setCopilotFusionTier != null &&
-      modelOption.currentValue == copilotFusionModelId &&
-      session.availableCommands.any((command) => command.name == 'model')) {
-    selectors.add(
-      AcpQuickSelectorData(
-        label: 'Fusion tier',
-        currentValue: copilotFusionTier ?? '',
-        // The command is a prompt, and one sent during a turn waits for it.
-        // A model picked meanwhile would then lose to the older tier choice.
-        enabled: session.promptStatus == AcpPromptStatus.idle,
-        choices: const [
-          AcpQuickChoice(
-            value: 'standard',
-            label: 'Standard',
-            description: 'Versatile models for everyday coding.',
-          ),
-          AcpQuickChoice(
-            value: 'high',
-            label: 'High',
-            description: 'Capable models for harder tasks.',
-          ),
-          AcpQuickChoice(
-            value: 'max',
-            label: 'Max',
-            description: 'The most capable models for the hardest tasks.',
-          ),
-        ],
-        onSelected: setCopilotFusionTier,
+  if (adapter != null) {
+    selectors.addAll(
+      adapter.extraSelectorsAfterModel(
+        session,
+        rawModelChoices: rawModelChoices,
+        currentModelId: currentModelId,
+        state: providerChatState,
+        sendPrompt: sendPrompt,
       ),
     );
+  }
+
+  // ACP v1 specifies rendering `model_config` and `speed` near `model`.
+  for (final option in modelConfigOptions) {
+    if (!displayedOptionIds.contains(option.id)) {
+      addOption(option.name.isEmpty ? option.id : option.name, option);
+    }
+  }
+  var addedPrimarySpeed = false;
+  for (final option in speedOptions) {
+    if (displayedOptionIds.contains(option.id)) {
+      continue;
+    }
+    final label = !addedPrimarySpeed
+        ? 'Speed'
+        : (option.name.isEmpty ? option.id : option.name);
+    if (addOption(label, option, falseLabel: 'Standard', trueLabel: 'Fast')) {
+      addedPrimarySpeed = true;
+    }
   }
 
   addGeneric('Effort', effortOption);
@@ -220,41 +248,80 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   if (permissionOption == null) {
     if (permissionToggle != null) {
       displayedOptionIds.add(permissionToggle.id);
+      selectors.add(
+        AcpQuickSelectorData(
+          label: 'Permission',
+          currentValue: permissionToggle.currentValue ? 'true' : 'false',
+          choices: const [
+            AcpQuickChoice(
+              value: 'false',
+              label: 'Ask',
+              description: 'Ask before protected actions.',
+            ),
+            AcpQuickChoice(
+              value: 'true',
+              label: 'YOLO',
+              description: 'Auto-approve supported actions for this session.',
+            ),
+          ],
+          onSelected: (value) =>
+              setConfigOption(permissionToggle.id, value == 'true'),
+        ),
+      );
+    } else {
+      selectors.add(
+        AcpQuickSelectorData(
+          label: 'Permission',
+          currentValue: session.permissionPolicy.name,
+          choices: [
+            AcpQuickChoice(
+              value: AcpPermissionPolicy.ask.name,
+              label: 'Ask',
+              description: 'Ask before edits and commands.',
+            ),
+            AcpQuickChoice(
+              value: AcpPermissionPolicy.autoAcceptEdits.name,
+              label: 'Auto-accept edits',
+              description:
+                  'Auto-approve file edits strictly inside the workspace; '
+                  'still ask for commands and outside paths.',
+            ),
+            AcpQuickChoice(
+              value: AcpPermissionPolicy.yolo.name,
+              label: 'YOLO',
+              description: 'Auto-approve supported actions for this session.',
+            ),
+          ],
+          onSelected: (value) {
+            final policy = AcpPermissionPolicy.values.firstWhere(
+              (candidate) => candidate.name == value,
+              orElse: () => value == 'true'
+                  ? AcpPermissionPolicy.yolo
+                  : AcpPermissionPolicy.ask,
+            );
+            if (setPermissionPolicy != null) {
+              return setPermissionPolicy(policy);
+            }
+            if (setAutoApprovePermissions != null) {
+              return setAutoApprovePermissions(
+                enabled: policy == AcpPermissionPolicy.yolo,
+              );
+            }
+            return Future<void>.value();
+          },
+        ),
+      );
     }
-    final autoApprove =
-        permissionToggle?.currentValue ?? session.autoApprovePermissions;
-    final onSelected = permissionToggle != null
-        ? (String value) =>
-              setConfigOption(permissionToggle.id, value == 'true')
-        : (String value) => setAutoApprovePermissions(enabled: value == 'true');
-    selectors.add(
-      AcpQuickSelectorData(
-        label: 'Permission',
-        currentValue: autoApprove ? 'true' : 'false',
-        choices: const [
-          AcpQuickChoice(
-            value: 'false',
-            label: 'Ask',
-            description: 'Ask before protected actions.',
-          ),
-          AcpQuickChoice(
-            value: 'true',
-            label: 'YOLO',
-            description: 'Auto-approve supported actions for this session.',
-          ),
-        ],
-        onSelected: onSelected,
-      ),
-    );
   }
 
-  // ACP providers may use extension categories such as Codex's
-  // model_config (Fast mode) or collaboration_mode. Preserve the canonical
-  // Model / Effort / Mode ordering above, then surface every remaining
-  // advertised select option instead of silently hiding it.
-  for (final option in generic) {
-    if (!displayedOptionIds.contains(option.id)) {
-      addGeneric(option.name.isEmpty ? option.id : option.name, option);
+  // Surface any remaining advertised select and boolean options (such as
+  // extension categories like collaboration_mode) instead of silently hiding
+  // them.
+  for (final option in session.configOptions) {
+    if (!displayedOptionIds.contains(option.id) &&
+        !(option is AcpBooleanConfigOption &&
+            _quickConfigOptionIsPermissionMode(option))) {
+      addOption(option.name.isEmpty ? option.id : option.name, option);
     }
   }
   // The other agents this chat can go on with are offered where the model
@@ -296,14 +363,18 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   ];
 }
 
-/// The model id Copilot CLI gives Copilot Fusion.
-const copilotFusionModelId = 'auto';
+String _quickConfigCategory(AcpSessionConfigOption option) =>
+    (option.category ?? '').trim().toLowerCase();
 
-/// The Copilot CLI command that sets the Copilot Fusion [tier].
-String copilotFusionTierCommand(String tier) => '/model fusion $tier';
+bool _quickConfigOptionHasThoughtCategory(AcpSessionConfigOption option) {
+  final category = _quickConfigCategory(option);
+  return category == 'thought_level' ||
+      category == 'thought' ||
+      category == 'thinking';
+}
 
 bool _quickConfigOptionIsPermissionMode(AcpSessionConfigOption option) {
-  final category = (option.category ?? '').toLowerCase();
+  final category = _quickConfigCategory(option);
   final identity = '${option.id} ${option.name}'.toLowerCase();
   return category == 'permission' ||
       category == 'permissions' ||
@@ -314,6 +385,13 @@ bool _quickConfigOptionIsPermissionMode(AcpSessionConfigOption option) {
 }
 
 bool _quickConfigOptionIsEffort(AcpSelectConfigOption option) {
+  if (_quickConfigOptionHasThoughtCategory(option)) {
+    return true;
+  }
+  final category = _quickConfigCategory(option);
+  if (category == 'speed' || category == 'model_config') {
+    return false;
+  }
   final identity = '${option.id} ${option.name}'.toLowerCase();
   if (identity.contains('effort') ||
       identity.contains('reasoning') ||
@@ -384,71 +462,3 @@ List<AcpQuickChoice> _quickConfigChoices(AcpSelectConfigOption option) => [
         name: value.name.isEmpty ? value.value : value.name,
       ),
 ];
-
-@immutable
-class AcpQuickChoice {
-  const AcpQuickChoice({
-    required this.value,
-    required this.label,
-    this.description,
-    this.group,
-    this.name,
-  });
-
-  final String value;
-  final String label;
-  final String? description;
-
-  /// Name of the group the agent lists this choice under, if it has one.
-  final String? group;
-
-  /// The choice's name within [group]; [label] names both.
-  final String? name;
-}
-
-@immutable
-class AcpQuickSelectorData {
-  const AcpQuickSelectorData({
-    required this.label,
-    required this.currentValue,
-    required this.choices,
-    required this.onSelected,
-    this.hiddenChoices = const <AcpQuickChoice>[],
-    this.enabled = true,
-    this.actions = const <AcpQuickChoice>[],
-    this.actionsLabel,
-    this.onAction,
-  });
-
-  /// This selector, also offering [actions] under [label].
-  AcpQuickSelectorData withActions(
-    List<AcpQuickChoice> actions, {
-    required String label,
-    required Future<void> Function(String value) onAction,
-  }) => AcpQuickSelectorData(
-    label: this.label,
-    currentValue: currentValue,
-    choices: choices,
-    hiddenChoices: hiddenChoices,
-    onSelected: onSelected,
-    enabled: enabled,
-    actions: actions,
-    actionsLabel: label,
-    onAction: onAction,
-  );
-
-  final String label;
-  final String currentValue;
-  final List<AcpQuickChoice> choices;
-  final List<AcpQuickChoice> hiddenChoices;
-  final Future<void> Function(String value) onSelected;
-
-  /// What the menu offers besides a value of its own, listed below the
-  /// choices under [actionsLabel]: the other agents a chat can go on with.
-  final List<AcpQuickChoice> actions;
-  final String? actionsLabel;
-  final Future<void> Function(String value)? onAction;
-
-  /// Whether a choice can be made now.
-  final bool enabled;
-}

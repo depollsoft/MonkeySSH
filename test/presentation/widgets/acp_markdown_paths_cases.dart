@@ -87,6 +87,23 @@ cat /tmp/output.log
       expect(elements(nodes, 'pre'), hasLength(1));
     });
 
+    test('does not link slash commands in prose or inline code', () {
+      final nodes = parse(
+        'Use /doit, `/compact`, /skill:doit, /init, /dev, and `/v1.0` '
+        'before checking /tmp/ and `/tmp/output.log` or [tmp](/tmp).',
+      );
+      final links = elements(nodes, 'a').toList();
+      expect(
+        links.map((link) => resolveAcpMarkdownPath(link.attributes['href']!)),
+        ['/tmp/', '/tmp/output.log', '/tmp'],
+      );
+      expect(links.map((link) => link.textContent), [
+        '/tmp/',
+        '/tmp/output.log',
+        'tmp',
+      ]);
+    });
+
     test('keeps explicit, reference and automatic URLs intact', () {
       final nodes = parse('''
 [lib/main.dart](https://example.com/docs) and [`/tmp/file`](./other.dart)

@@ -9,7 +9,12 @@ import 'acp_inline_image.dart';
 import 'acp_markdown.dart';
 import 'acp_markdown_data_images.dart';
 import 'acp_tool_chrome.dart'
-    show AcpCardFrame, AcpCardLeading, AcpCardMetrics, AcpToolSurfaces;
+    show
+        AcpCardFrame,
+        AcpCardLeading,
+        AcpCardMetrics,
+        AcpToolExpandTransition,
+        AcpToolSurfaces;
 
 const int _streamingSentenceSplitThreshold = 60;
 const int _minStreamingSentenceLength = 8;
@@ -289,8 +294,9 @@ bool _isHighSurrogate(int codeUnit) => codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
 /// The header shows a brain icon beside a single-line, lower-contrast italic
 /// summary of the reasoning (updating live while streaming and falling back to
 /// `Thinking…` or `Thought` when no readable text is present yet) and a
-/// disclosure control. Expansion uses an [AnimatedSize] whose duration honours
-/// the platform reduced-motion setting.
+/// disclosure control. The header shimmers only while streaming. Both the
+/// shimmer and the expansion animation respect the platform reduced-motion
+/// setting.
 class AcpThoughtView extends StatefulWidget {
   /// Creates a thought view.
   const AcpThoughtView({
@@ -383,6 +389,17 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
       background: background,
     );
     final headerLabel = _headerLabel;
+    final headerText = Text(
+      headerLabel,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: (theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12))
+          .copyWith(
+            color: mutedForeground,
+            fontStyle: FontStyle.italic,
+            fontWeight: FontWeight.w400,
+          ),
+    );
     final semanticsLabel = streaming
         ? (!_expanded && _summary != null
               ? 'Thinking, $headerLabel'
@@ -427,19 +444,16 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                         ),
                         const SizedBox(width: AcpCardMetrics.leadingGap),
                         Expanded(
-                          child: Text(
-                            headerLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style:
-                                (theme.textTheme.labelMedium ??
-                                        const TextStyle(fontSize: 12))
-                                    .copyWith(
-                                      color: mutedForeground,
-                                      fontStyle: FontStyle.italic,
-                                      fontWeight: FontWeight.w400,
-                                    ),
-                          ),
+                          child: streaming && !reduceMotion
+                              ? _ThoughtShimmer(
+                                  ink: mutedForeground,
+                                  highlight: Color.alphaBlend(
+                                    scheme.onSurface,
+                                    background,
+                                  ),
+                                  child: headerText,
+                                )
+                              : headerText,
                         ),
                         if (widget.trailing case final trailing?)
                           // At most a share of the header, so a long time at a
@@ -468,26 +482,24 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
                 ),
               ),
             ),
-            _ThoughtBody(
-              reduceMotion: reduceMotion,
-              child: _expanded
-                  ? Padding(
-                      padding: const EdgeInsets.fromLTRB(
-                        AcpCardMetrics.inset,
-                        0,
-                        AcpCardMetrics.inset,
-                        AcpCardMetrics.inset,
-                      ),
-                      child: DefaultTextStyle.merge(
-                        style: TextStyle(color: mutedForeground),
-                        child: AcpMarkdown(
-                          data: widget.entry.markdown,
-                          onTapLink: widget.onTapLink,
-                          imageResolver: widget.imageResolver,
-                        ),
-                      ),
-                    )
-                  : const SizedBox(width: double.infinity),
+            AcpToolExpandTransition.builder(
+              expanded: _expanded,
+              childBuilder: (context) => Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  AcpCardMetrics.inset,
+                  0,
+                  AcpCardMetrics.inset,
+                  AcpCardMetrics.inset,
+                ),
+                child: DefaultTextStyle.merge(
+                  style: TextStyle(color: mutedForeground),
+                  child: AcpMarkdown(
+                    data: widget.entry.markdown,
+                    onTapLink: widget.onTapLink,
+                    imageResolver: widget.imageResolver,
+                  ),
+                ),
+              ),
             ),
           ],
         ),
@@ -496,24 +508,42 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
   }
 }
 
-/// Reveals thought content, animating the size change only when the platform
-/// allows motion (an [AnimatedSize] with a zero duration is invalid).
-class _ThoughtBody extends StatelessWidget {
-  const _ThoughtBody({required this.reduceMotion, required this.child});
+class _ThoughtShimmer extends StatelessWidget {
+  const _ThoughtShimmer({
+    required this.ink,
+    required this.highlight,
+    required this.child,
+  });
 
-  final bool reduceMotion;
+  final Color ink;
+  final Color highlight;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    if (reduceMotion) {
-      return child;
-    }
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 150),
-      alignment: Alignment.topCenter,
-      curve: Curves.easeOut,
-      child: child,
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final gradient = LinearGradient(colors: [ink, highlight, ink]);
+    // Fit the sweep to the label, not the empty space after a short "Thinking…".
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: RepaintBoundary(
+        child: RepeatingAnimationBuilder<double>(
+          animatable: Tween(begin: 0, end: 1),
+          duration: const Duration(milliseconds: 1800),
+          builder: (context, phase, child) => ShaderMask(
+            blendMode: BlendMode.srcIn,
+            shaderCallback: (bounds) {
+              final band = (bounds.width * 0.45).clamp(36.0, 100.0);
+              final travel = (bounds.width + band) * (rtl ? 1 - phase : phase);
+              return gradient.createShader(
+                Rect.fromLTWH(travel - band, 0, band, bounds.height),
+              );
+            },
+            child: child,
+          ),
+          child: child,
+        ),
+      ),
     );
   }
 }

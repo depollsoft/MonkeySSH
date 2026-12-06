@@ -22,15 +22,26 @@ Stream<DiscoveredSessionsResult> loadResumableAcpSessions({
   required String toolName,
   required int max,
   String? cwd,
+  AcpSessionArchiveFilter? archived,
   Stream<DiscoveredSessionsResult> Function()? fallback,
 }) async* {
+  // Filesystem discovery knows nothing about ACP archive state, so allow it
+  // only for non-archived listings (`null` or `exclude`), never `include`/`only`.
+  final allowFallback =
+      fallback != null &&
+      (archived == null || archived == AcpSessionArchiveFilter.exclude);
   List<AcpSessionInfo>? listed;
   try {
-    listed = await manager.listStoredSessions(key, max: max, cwd: cwd);
+    listed = await manager.listStoredSessions(
+      key,
+      max: max,
+      cwd: cwd,
+      archived: archived,
+    );
   } on Object {
-    if (fallback == null) rethrow;
+    if (!allowFallback) rethrow;
   }
-  if (listed != null && (listed.isNotEmpty || fallback == null)) {
+  if (listed != null && (listed.isNotEmpty || !allowFallback)) {
     yield DiscoveredSessionsResult(
       sessions: resumableSessionsFromAcp(listed, toolName: toolName),
       attemptedTools: [toolName],
@@ -63,6 +74,7 @@ List<ToolSessionInfo> resumableSessionsFromAcp(
                 _ => null,
               },
               additionalDirectories: session.additionalDirectories,
+              archived: session.archived ?? false,
             ),
           ),
       ]..sort((a, b) {

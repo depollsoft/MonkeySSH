@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -14,6 +15,8 @@ AcpSessionState _session(
   AcpTimeline timeline, {
   Map<String, AcpChildActivity> children = const {},
   Map<String, AcpLiveTool> tools = const {},
+  List<AcpPendingPermission> pendingPermissions = const [],
+  AcpBackgroundWork? backgroundWork,
 }) {
   final now = DateTime(2026);
   return AcpSessionState(
@@ -31,6 +34,8 @@ AcpSessionState _session(
     timeline: timeline,
     childStates: children,
     liveTools: tools,
+    pendingPermissions: pendingPermissions,
+    backgroundWork: backgroundWork ?? AcpBackgroundWork.none,
   );
 }
 
@@ -456,6 +461,205 @@ void registerAcpSubagentPresentationTests() {
       expect(byId['title-only']?.description, isNull);
       expect(byId['bare']?.title, 'Subagent');
       expect(byId['bare']?.description, isNull);
+    });
+
+    test('buildAcpOngoingActivityTree nests tools, decisions, background work, '
+        'terminals, and child subagents under their owning agent', () {
+      final now = DateTime(2026, 12, 5, 7, 34);
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'claude',
+            'title': 'Claude Agent',
+          }),
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'posix',
+            'title': 'cd /repo && rg posix',
+            'kind': 'execute',
+            'status': 'pending',
+            'rawInput': {
+              'description': 'Locate POSIX helper functions',
+              'command': 'cd /repo && rg posix',
+            },
+          }),
+          childSessionId: 'claude',
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'term-call',
+            'title': 'flutter test',
+            'kind': 'execute',
+            'status': 'in_progress',
+            'rawInput': {'description': 'Run unit tests'},
+            'content': [
+              {'type': 'terminal', 'terminalId': 't1'},
+            ],
+          }),
+          childSessionId: 'claude',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'verifier',
+            'title': 'Verifier',
+          }),
+          childSessionId: 'claude',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'codex',
+            'title': 'Codex',
+          }),
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'push',
+            'title': 'git push',
+            'kind': 'execute',
+            'status': 'pending',
+            'rawInput': {'description': 'Push branch'},
+          }),
+          childSessionId: 'codex',
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'legacy-agent',
+            'title': 'Legacy worker',
+            'kind': 'other',
+            'status': 'in_progress',
+            '_meta': {
+              'claudeCode': {'toolName': 'Agent'},
+            },
+          }),
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'legacy-step',
+            'title': 'grep lib/',
+            'kind': 'search',
+            'status': 'in_progress',
+            '_meta': {
+              'claudeCode': {'parentToolUseId': 'legacy-agent'},
+            },
+          }),
+        );
+
+      final state = _session(
+        builder.snapshot(),
+        children: {
+          'claude': _live('running'),
+          'verifier': _live('running'),
+          'codex': _live('requires_action'),
+        },
+        tools: {
+          acpScopedToolId('claude', 'posix'): AcpLiveTool(
+            sessionId: 'claude',
+            status: 'pending',
+            title: 'Locate POSIX helper functions',
+          ),
+          acpScopedToolId('claude', 'term-call'): AcpLiveTool(
+            sessionId: 'claude',
+            status: 'in_progress',
+            title: 'Run unit tests',
+            terminalIds: const ['t1'],
+          ),
+          'legacy-agent': AcpLiveTool(
+            sessionId: 'root',
+            status: 'in_progress',
+            title: 'Legacy worker',
+          ),
+          'legacy-step': AcpLiveTool(
+            sessionId: 'root',
+            status: 'in_progress',
+            title: 'grep lib/',
+          ),
+          'root-tool': AcpLiveTool(
+            sessionId: 'root',
+            status: 'in_progress',
+            title: 'Check git status',
+          ),
+        },
+        pendingPermissions: [
+          AcpPendingPermission(
+            requestKey: 'req-codex',
+            sessionId: 'codex',
+            toolCallId: acpScopedToolId('codex', 'push'),
+            title: 'git push',
+            options: const [],
+            requestedAt: now,
+          ),
+          AcpPendingPermission(
+            requestKey: 'req-root',
+            sessionId: 'root',
+            toolCallId: 'root-perm',
+            title: 'Approve deploy',
+            options: const [],
+            requestedAt: now,
+          ),
+        ],
+        backgroundWork: AcpBackgroundWork(
+          watches: {
+            acpScopedToolId('verifier', 'watch-1'): AcpLiveBackgroundWatch(
+              sessionId: 'verifier',
+              taskId: 'mon-1',
+              description: 'CI run',
+              startedAt: now,
+            ),
+          },
+        ),
+      );
+      final entries = mapAcpSessionTimeline(state);
+      final agents = acpSessionSubagents(state, entries);
+      final items = acpOngoingActivity(state, entries, const [
+        (sessionId: 'claude', terminalId: 't1', command: 'flutter test'),
+      ]);
+      final tree = buildAcpOngoingActivityTree(items: items, agents: agents);
+
+      // Root decision stays at top; root work stays outside subagent trees.
+      expect(tree.rootDecisions.map((i) => i.title), ['Approve deploy']);
+      expect(tree.rootWork.map((i) => i.title), ['Check git status']);
+
+      // Codex has a pending permission so it is promoted ahead of Claude Agent.
+      expect(tree.agents.map((node) => node.agent.title), [
+        'Codex',
+        'Claude Agent',
+        'Legacy worker',
+      ]);
+      expect(tree.agents[0].needsInput, isTrue);
+      expect(tree.agents[0].items.map((i) => (i.title, i.phase)), [
+        ('Push branch', AcpActivityPhase.needsInput),
+      ]);
+
+      // Claude Agent carries its running terminal before its queued tool, plus
+      // its nested child subagent Verifier (which carries its own monitor).
+      final claudeNode = tree.agents[1];
+      expect(claudeNode.items.map((i) => (i.title, i.phase, i.subtitle)), [
+        ('Run unit tests', AcpActivityPhase.running, 'flutter test'),
+        (
+          'Locate POSIX helper functions',
+          AcpActivityPhase.queued,
+          'cd /repo && rg posix',
+        ),
+      ]);
+      expect(claudeNode.items.last.toolKind, p.AcpToolKind.execute);
+      expect(claudeNode.items.last.subtitleIsMono, isTrue);
+      expect(claudeNode.subagents.map((n) => n.agent.title), ['Verifier']);
+      expect(claudeNode.subagents.single.items.map((i) => i.title), [
+        'Watching: CI run',
+      ]);
+
+      // Legacy tool-launched subagent nests its parentToolCallId child tool.
+      final legacyNode = tree.agents[2];
+      expect(legacyNode.items.map((i) => i.title), ['grep lib/']);
     });
   });
 }

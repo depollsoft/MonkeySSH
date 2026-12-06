@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // anyFrame is one JSON-RPC message of an ACP stream.
@@ -123,10 +124,8 @@ func (c *anyConn) writeCtx(ctx context.Context, frame map[string]any, state *ato
 	if !state.CompareAndSwap(anyWriteQueued, anyWriteInProgress) {
 		return ctx.Err()
 	}
+	data = append(data, '\n')
 	if _, err := c.w.Write(data); err != nil {
-		return err
-	}
-	if _, err := c.w.Write([]byte{'\n'}); err != nil {
 		return err
 	}
 	state.Store(anyWriteSent)
@@ -305,14 +304,43 @@ func (c *anyConn) callFirstOpts(
 				forget()
 				return nil, anyError(-32800, "The request was cancelled before it was sent.")
 			}
-			switch writeState.Load() {
-			case anyWriteSent:
+			if writeState.Load() == anyWriteSent {
 				return abandonAfterSend()
-			default:
-				forget()
-				onBlockedWrite()
-				return nil, anyError(-32800, "The request was cancelled while sending.")
 			}
+			// A fast reader can receive the frame and trigger cancellation
+			// before writeCtx returns from Write and updates writeState. Give
+			// an unblocked write a brief window to finish before closing the
+			// stream as stalled.
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case err := <-writeDone:
+				timer.Stop()
+				if result, failure, ok := bufferedReply(); ok {
+					return result, failure
+				}
+				if err == nil {
+					return abandonAfterSend()
+				}
+				forget()
+				return nil, errAnyAgentStopped
+			case <-c.done:
+				timer.Stop()
+				if result, failure, ok := bufferedReply(); ok {
+					return result, failure
+				}
+				forget()
+				return nil, errAnyAgentStopped
+			case <-timer.C:
+			}
+			if result, failure, ok := bufferedReply(); ok {
+				return result, failure
+			}
+			if writeState.Load() == anyWriteSent {
+				return abandonAfterSend()
+			}
+			forget()
+			onBlockedWrite()
+			return nil, anyError(-32800, "The request was cancelled while sending.")
 		case <-c.done:
 			if result, failure, ok := bufferedReply(); ok {
 				return result, failure

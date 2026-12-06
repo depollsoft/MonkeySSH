@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -193,7 +194,14 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> stopped = <String>[];
   final List<String> detached = <String>[];
   final List<String> deleted = <String>[];
+  final List<String> archived = <String>[];
+  final List<(String, String)> archivedRemote = <(String, String)>[];
+  final List<(String, String)> unarchivedRemote = <(String, String)>[];
+  AcpSessionError? archiveRemoteError;
+  AcpSessionError? unarchiveRemoteError;
   final List<String> selected = <String>[];
+  final Map<String, AcpSessionKey> sessionKeySuccessors =
+      <String, AcpSessionKey>{};
   final List<({String key, bool resetAttempts})> retryReconnectCalls = [];
   bool retryReconnectResult = true;
   final List<({int hostId, String providerId, String cwd})> starts = [];
@@ -283,6 +291,10 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Completer<void>? startSetupGate;
   final List<AcpLaunchCommand?> startLaunchOverrides = <AcpLaunchCommand?>[];
   final List<bool> startAutoApprovePermissions = <bool>[];
+  final List<AcpPermissionPolicy> startPermissionPolicies =
+      <AcpPermissionPolicy>[];
+  final List<AcpPermissionPolicy> reconnectPermissionPolicies =
+      <AcpPermissionPolicy>[];
   final List<AcpSessionWorkspaceOptions?> startWorkspaces =
       <AcpSessionWorkspaceOptions?>[];
   final List<AcpSessionWorkspaceOptions?> reconnectWorkspaces =
@@ -400,15 +412,29 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Terminal login returned by [terminalAuthenticationLaunch].
   AcpTerminalAuthLaunch? terminalLaunch;
   final List<bool> autoApprovePermissionSets = <bool>[];
+  final List<AcpPermissionPolicy> permissionPolicySets =
+      <AcpPermissionPolicy>[];
   final List<String> modeSets = <String>[];
+  final List<(AcpSessionKey, String)> cancelledToolCalls =
+      <(AcpSessionKey, String)>[];
+  final List<(AcpSessionKey, String)> cancelledTerminals =
+      <(AcpSessionKey, String)>[];
 
   void emit(AcpSessionManagerState state) {
     _current = state;
     _emitter.add(state);
   }
 
+  void recordSessionKeySuccessor(AcpSessionKey from, AcpSessionKey to) {
+    sessionKeySuccessors[from.value] = to;
+  }
+
   @override
   AcpSessionManagerState get state => _current;
+
+  @override
+  AcpSessionKey resolveCurrentKey(AcpSessionKey key) =>
+      sessionKeySuccessors[key.value] ?? key;
 
   @override
   Stream<AcpSessionManagerState> get states async* {
@@ -475,6 +501,31 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
+  Future<void> archiveSession(AcpSessionKey key) async {
+    archived.add(key.value);
+  }
+
+  @override
+  Future<AcpSessionError?> archiveRemoteSession(
+    AcpSessionKey key,
+    String acpSessionId, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    archivedRemote.add((key.value, acpSessionId));
+    return archiveRemoteError;
+  }
+
+  @override
+  Future<AcpSessionError?> unarchiveRemoteSession(
+    AcpSessionKey key,
+    String acpSessionId, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    unarchivedRemote.add((key.value, acpSessionId));
+    return unarchiveRemoteError;
+  }
+
+  @override
   Future<void> respondToPermission(
     AcpSessionKey key,
     String requestKey,
@@ -521,6 +572,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// `(max, cwd)` of each [listStoredSessions] call.
   final List<({int max, String? cwd})> storedSessionLists = [];
 
+  /// Archive filters passed to [listStoredSessions], in call order.
+  final List<AcpSessionArchiveFilter?> storedSessionArchiveFilters = [];
+
   /// Each [resumeSessionInPlace] request, in order.
   final List<
     ({
@@ -533,19 +587,38 @@ class FakeAcpSessionManager extends AcpSessionManager {
   >
   resumesInPlace = [];
 
+  /// `unarchiveFirst` flags passed to [resumeSessionInPlace], in call order.
+  final List<bool> resumeInPlaceUnarchiveFlags = [];
+
   /// Result of [resumeSessionInPlace]; `null` succeeds with the requested
   /// session on the same bridge. A completer holds the load open.
   AcpSessionLaunchResult? resumeInPlaceResult;
   Completer<void>? resumeInPlaceGate;
 
   @override
+  Future<AcpSessionListResult> listStoredSessionsPage(
+    AcpSessionKey key, {
+    String? cwd,
+    String? cursor,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final sessions = storedSessions;
+    if (sessions == null) {
+      throw const AcpUnsupportedCapabilityException('session/list');
+    }
+    return AcpSessionListResult(sessions: sessions);
+  }
+
+  @override
   Future<List<AcpSessionInfo>> listStoredSessions(
     AcpSessionKey key, {
     required int max,
     String? cwd,
+    AcpSessionArchiveFilter? archived,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     storedSessionLists.add((max: max, cwd: cwd));
+    storedSessionArchiveFilters.add(archived);
     final sessions = storedSessions;
     if (sessions == null) {
       throw const AcpUnsupportedCapabilityException('session/list');
@@ -560,6 +633,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     String? cwd,
     List<String>? additionalDirectories,
     String? title,
+    bool unarchiveFirst = false,
   }) async {
     resumesInPlace.add((
       key: key,
@@ -568,6 +642,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
       additionalDirectories: additionalDirectories,
       title: title,
     ));
+    resumeInPlaceUnarchiveFlags.add(unarchiveFirst);
     await resumeInPlaceGate?.future;
     return resumeInPlaceResult ??
         AcpSessionLaunchStarted(
@@ -612,13 +687,20 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
+    final resolvedPolicy =
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : AcpPermissionPolicy.ask);
     starts.add((hostId: hostId, providerId: providerId, cwd: cwd));
     startLaunchOverrides.add(launchCommandOverride);
-    startAutoApprovePermissions.add(autoApprovePermissions);
+    startPermissionPolicies.add(resolvedPolicy);
+    startAutoApprovePermissions.add(resolvedPolicy == AcpPermissionPolicy.yolo);
     startWorkspaces.add(workspace);
     startChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
@@ -652,6 +734,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpLaunchCommand? launchCommandOverride,
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
@@ -660,6 +743,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) async {
+    reconnectPermissionPolicies.add(
+      permissionPolicy ??
+          (autoApprovePermissions
+              ? AcpPermissionPolicy.yolo
+              : AcpPermissionPolicy.ask),
+    );
     reconnectStillWanted.add(stillWanted);
     reconnectTakeOvers.add(takeOver);
     reconnectWorkspaces.add(workspace);
@@ -755,6 +844,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
           source: s.timeline.source,
           cursors: s.timeline.cursors,
           childLabels: s.timeline.childLabels,
+          terminals: s.timeline.terminals,
         ),
       ),
     );
@@ -832,6 +922,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
           source: s.timeline.source,
           cursors: s.timeline.cursors,
           childLabels: s.timeline.childLabels,
+          terminals: s.timeline.terminals,
         ),
       ),
     );
@@ -839,11 +930,31 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
+  Future<void> setPermissionPolicy(
+    AcpSessionKey key,
+    AcpPermissionPolicy policy,
+  ) async {
+    permissionPolicySets.add(policy);
+    autoApprovePermissionSets.add(policy == AcpPermissionPolicy.yolo);
+  }
+
+  @override
   Future<void> setAutoApprovePermissions(
     AcpSessionKey key, {
     required bool enabled,
-  }) async {
-    autoApprovePermissionSets.add(enabled);
+  }) => setPermissionPolicy(
+    key,
+    enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
+  );
+
+  @override
+  Future<void> cancelToolCall(AcpSessionKey key, String toolCallId) async {
+    cancelledToolCalls.add((key, toolCallId));
+  }
+
+  @override
+  Future<void> cancelTerminal(AcpSessionKey key, String terminalId) async {
+    cancelledTerminals.add((key, terminalId));
   }
 
   @override

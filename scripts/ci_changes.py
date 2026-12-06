@@ -53,14 +53,20 @@ IOS_TEST_INPUTS = {
     'docs/push-notification-vectors.json',
     'scripts/test_ios_push_notification_content.sh',
 }
+# Cross-language contract verified by Dart, Go, and Node test suites.
+AGENT_CONTRACT_INPUTS = {
+    'docs/agent-contract.json',
+}
 # Inputs of the other Windows-only tests in build-windows. They gate only the
 # merge-queue build (not `windows_native`), so a PR keeps the cheap path.
 # ci_changes_test derives the required set from ci.yml so the two cannot drift.
 WINDOWS_GATING_INPUTS = {
     'dart_test.yaml',
     'lib/domain/models/acp_provider.dart',
+    'lib/domain/models/agent_catalog.dart',
     'lib/domain/models/agent_runtime_info.dart',
     'lib/domain/services/agent_management_service.dart',
+    'lib/domain/services/agent_session_discovery_service.dart',
     'lib/domain/services/agent_usage_windows_command.dart',
     'lib/domain/services/monkeymux_acp_bridge_service.dart',
     'test/domain/services/agent_management_service_test.dart',
@@ -75,6 +81,9 @@ WINDOWS_GATING_INPUTS = {
     'test/helpers/powershell_test_helpers.dart',
     'test/scripts/agent_usage_windows_test.cjs',
 }
+WINDOWS_GATING_PREFIXES = (
+    'lib/domain/services/agent_session_discovery/',
+)
 
 # Keep the non-required preview/deployment workflow triggers aligned with these
 # inputs. The regression test checks all three YAML lists against this one.
@@ -131,10 +140,12 @@ def classify(paths):
             daemon and (not path.endswith('_test.go')
                         or path.startswith('remote/monkeymux/conpty/'))
         ) or path in PAYLOAD_SCRIPTS
+        contract = path in AGENT_CONTRACT_INPUTS
         tooling = (
             path.startswith(('scripts/', 'test/scripts/', '.github/'))
             or path in {'Gemfile', 'Gemfile.lock'}
             or '/fastlane/' in path
+            or contract
         )
         result['tooling'] |= tooling
         # ci.yml owns the pinned Flutter SDK and the terminal-test and esctest
@@ -143,10 +154,14 @@ def classify(paths):
             path.startswith('third_party/') or path == '.github/workflows/ci.yml'
         )
         result['deps'] |= path in DEPENDENCY_LOCKS
-        windows_test_input = path in WINDOWS_TEST_INPUTS or path in WINDOWS_GATING_INPUTS
+        windows_test_input = (
+            path in WINDOWS_TEST_INPUTS
+            or path in WINDOWS_GATING_INPUTS
+            or path.startswith(WINDOWS_GATING_PREFIXES)
+        )
         result['windows'] |= windows_test_input
         result['windows_native'] |= path in WINDOWS_TEST_INPUTS
-        result['go'] |= daemon or payload or path == '.github/workflows/ci.yml'
+        result['go'] |= daemon or payload or contract or path == '.github/workflows/ci.yml'
         result['functions'] |= (
             path.startswith('functions/')
             or path in FUNCTIONS_PATHS
@@ -190,6 +205,7 @@ def classify(paths):
         # Every build job needs monkeymux-assets, which run_check enables.
         result['run_check'] |= (
             global_build or native or payload or windows_test_input or firebase
+            or contract
             or path.endswith('.dart')
             or path in {
                 'analysis_options.yaml',

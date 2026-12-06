@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
+import 'package:monkeyssh/presentation/widgets/agent_tool_marks.dart';
 import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
@@ -86,6 +87,24 @@ void registerTmuxToolPickerSheetTests() {
 
         expect(find.byType(SvgPicture), findsNothing);
         expect(find.byIcon(Icons.terminal), findsOneWidget);
+      });
+
+      testWidgets('renders a branded svg for ACP label aliases', (
+        tester,
+      ) async {
+        await tester.pumpWidget(
+          _wrap(const AgentToolIcon(toolName: 'Claude Agent')),
+        );
+
+        expect(find.byType(SvgPicture), findsOneWidget);
+        expect(find.byIcon(Icons.smart_toy_outlined), findsNothing);
+      });
+
+      test('museCodeMarkSvg strips sizing and title metadata', () {
+        expect(museCodeMarkSvg, isNot(contains('<title>')));
+        expect(museCodeMarkSvg, isNot(contains('width=')));
+        expect(museCodeMarkSvg, isNot(contains('height=')));
+        expect(museCodeMarkSvg, isNot(contains('style=')));
       });
     });
 

@@ -3,6 +3,7 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/presentation/models/acp_provider_chat_adapter.dart';
 import 'package:monkeyssh/presentation/screens/acp_quick_selectors.dart';
 
 import '../../support/fake_acp_session_manager.dart';
@@ -16,18 +17,35 @@ void registerPresentationScreensAgentChatScreenTests() {
       AcpSessionState session, {
       List<String>? scope,
       String? fusionTier,
-    }) => buildAcpQuickSelectors(
-      session,
-      providerId: session.key.providerId,
-      piEnabledModelPatterns: scope,
-      setConfigOption: (id, value) async => selected.add((id, value)),
-      setModel: (value) async => selected.add(('model', value)),
-      setMode: (value) async => selected.add(('mode', value)),
-      setAutoApprovePermissions: ({required enabled}) async =>
-          selected.add(('autoApprove', enabled)),
-      copilotFusionTier: fusionTier,
-      setCopilotFusionTier: (tier) async => selected.add(('fusionTier', tier)),
-    );
+      AcpProviderChatState? providerChatState,
+      AcpStopReason promptStopReason = AcpStopReason.endTurn,
+    }) {
+      final state =
+          providerChatState ??
+          switch (session.key.providerId) {
+            AcpBuiltinProviderIds.pi => PiAcpProviderChatState(
+              enabledModelPatterns: scope,
+            ),
+            AcpBuiltinProviderIds.copilotCli => CopilotAcpProviderChatState(
+              fusionTier: fusionTier,
+            ),
+            _ => null,
+          };
+      return buildAcpQuickSelectors(
+        session,
+        providerId: session.key.providerId,
+        providerChatState: state,
+        setConfigOption: (id, value) async => selected.add((id, value)),
+        setModel: (value) async => selected.add(('model', value)),
+        setMode: (value) async => selected.add(('mode', value)),
+        setAutoApprovePermissions: ({required enabled}) async =>
+            selected.add(('autoApprove', enabled)),
+        sendPrompt: (command) async {
+          selected.add(('prompt', command));
+          return promptStopReason;
+        },
+      );
+    }
 
     group('Copilot Fusion', () {
       // Copilot CLI 1.0.117 offers Fusion as "Auto" and drops its effort
@@ -60,7 +78,8 @@ void registerPresentationScreensAgentChatScreenTests() {
       );
 
       test('names the Auto model and offers its tiers', () async {
-        final result = selectors(copilot());
+        final copilotState = CopilotAcpProviderChatState();
+        final result = selectors(copilot(), providerChatState: copilotState);
         expect(result.map((item) => item.label), [
           'Model',
           'Fusion tier',
@@ -81,11 +100,62 @@ void registerPresentationScreensAgentChatScreenTests() {
         await tier.onSelected('max');
         await result.first.onSelected('claude-sonnet-5.5');
         expect(selected, [
-          ('fusionTier', 'max'),
+          ('prompt', '/model fusion max'),
           ('model', 'claude-sonnet-5.5'),
         ]);
+        expect(copilotState.fusionTier, 'max');
         expect(copilotFusionTierCommand('max'), '/model fusion max');
       });
+
+      test('names Auto and offers tiers with legacy modelState too', () async {
+        final copilotState = CopilotAcpProviderChatState();
+        final session = fakeAcpSession(
+          key: fakeAcpKey(),
+          availableCommands: const [
+            AcpAvailableCommand(name: 'model', description: ''),
+          ],
+          modelState: const AcpModelState(
+            currentModelId: 'auto',
+            availableModels: [
+              AcpModelInfo(
+                id: 'auto',
+                name: 'Auto',
+                description: 'Let Copilot pick the best model',
+              ),
+              AcpModelInfo(id: 'claude-sonnet-5.5', name: 'Sonnet'),
+            ],
+          ),
+        );
+        final result = selectors(session, providerChatState: copilotState);
+        expect(result.map((item) => item.label), [
+          'Model',
+          'Fusion tier',
+          'Permission',
+        ]);
+        expect(result.first.choices.map((choice) => choice.label), [
+          'Copilot Fusion',
+          'Sonnet',
+        ]);
+        await result[1].onSelected('high');
+        expect(selected, [('prompt', '/model fusion high')]);
+        expect(copilotState.fusionTier, 'high');
+      });
+
+      test(
+        'does not record fusion tier when the slash command is cancelled',
+        () async {
+          final copilotState = CopilotAcpProviderChatState(
+            fusionTier: 'standard',
+          );
+          final result = selectors(
+            copilot(),
+            providerChatState: copilotState,
+            promptStopReason: AcpStopReason.cancelled,
+          );
+          await expectLater(result[1].onSelected('max'), throwsStateError);
+          expect(copilotState.fusionTier, 'standard');
+        },
+      );
 
       test('shows the tier chosen in this chat', () {
         final result = selectors(copilot(), fusionTier: 'high');
@@ -125,12 +195,16 @@ void registerPresentationScreensAgentChatScreenTests() {
     test('empty sessions expose the fallback permission choices', () async {
       final result = selectors(fakeAcpSession());
       expect(result.map((item) => item.label), ['Permission']);
-      expect(result.single.currentValue, 'false');
+      expect(result.single.currentValue, 'ask');
       expect(
         result.single.choices.map((choice) => (choice.value, choice.label)),
-        [('false', 'Ask'), ('true', 'YOLO')],
+        [
+          ('ask', 'Ask'),
+          ('autoAcceptEdits', 'Auto-accept edits'),
+          ('yolo', 'YOLO'),
+        ],
       );
-      await result.single.onSelected('true');
+      await result.single.onSelected('yolo');
       expect(selected, [('autoApprove', true)]);
     });
 
@@ -201,21 +275,21 @@ void registerPresentationScreensAgentChatScreenTests() {
           ),
         );
         expect(result.map((item) => item.label), [
+          'Fast mode',
           'Effort',
           'Permission',
-          'Fast mode',
         ]);
-        expect(result[1].choices.map((choice) => choice.label), [
+        expect(result[2].choices.map((choice) => choice.label), [
           'YOLO',
           'Plan only',
         ]);
-        await result[0].onSelected('high');
-        await result[1].onSelected('plan');
-        await result[2].onSelected('on');
+        await result[0].onSelected('on');
+        await result[1].onSelected('high');
+        await result[2].onSelected('plan');
         expect(selected, [
+          ('fast', 'on'),
           ('session-mode', 'high'),
           ('approval-mode', 'plan'),
-          ('fast', 'on'),
         ]);
       },
     );
@@ -311,6 +385,218 @@ void registerPresentationScreensAgentChatScreenTests() {
       expect(model.label, 'Model');
       expect(model.choices, hasLength(1));
       expect(model.hiddenChoices, hasLength(1));
+    });
+
+    test('orders model_config and speed near model and matches thought_level first', () async {
+      final result = selectors(
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'reasoning-fallback',
+              name: 'Reasoning hint',
+              currentValue: 'a',
+              options: [
+                AcpConfigValue(value: 'a', name: 'A'),
+                AcpConfigValue(value: 'b', name: 'B'),
+              ],
+            ),
+            AcpSelectConfigOption(
+              id: 'mode',
+              name: 'Mode',
+              category: 'mode',
+              currentValue: 'code',
+              options: [
+                AcpConfigValue(value: 'code', name: 'Code'),
+                AcpConfigValue(value: 'plan', name: 'Plan'),
+              ],
+            ),
+            AcpSelectConfigOption(
+              id: 'budget',
+              name: 'Budget',
+              category: 'thought_level',
+              currentValue: 'balanced',
+              options: [
+                AcpConfigValue(value: 'concise', name: 'Concise'),
+                AcpConfigValue(value: 'balanced', name: 'Balanced'),
+                AcpConfigValue(value: 'deep', name: 'Deep'),
+              ],
+            ),
+            AcpBooleanConfigOption(
+              id: 'fast-toggle',
+              name: 'Fast mode',
+              category: 'speed',
+              description: 'Prefer faster responses',
+              currentValue: false,
+            ),
+            AcpSelectConfigOption(
+              id: 'context-size',
+              name: 'Context',
+              category: 'model_config',
+              currentValue: '200k',
+              options: [
+                AcpConfigValue(value: '200k', name: '200k'),
+                AcpConfigValue(value: '1m', name: '1M'),
+              ],
+            ),
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'sonnet',
+              options: [
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                AcpConfigValue(value: 'opus', name: 'Opus'),
+              ],
+            ),
+            AcpBooleanConfigOption(
+              id: 'web-search',
+              name: 'Web search',
+              category: 'other',
+              currentValue: true,
+            ),
+          ],
+        ),
+      );
+
+      expect(result.map((item) => item.label), [
+        'Model',
+        'Context',
+        'Speed',
+        'Effort',
+        'Mode',
+        'Permission',
+        'Reasoning hint',
+        'Web search',
+      ]);
+
+      final speed = result[2];
+      expect(speed.currentValue, 'false');
+      expect(speed.choices.map((c) => (c.value, c.label)), [
+        ('false', 'Standard'),
+        ('true', 'Fast'),
+      ]);
+      expect(speed.choices.last.description, 'Prefer faster responses');
+      await speed.onSelected('true');
+
+      final effort = result[3];
+      expect(effort.currentValue, 'balanced');
+      await effort.onSelected('deep');
+
+      final webSearch = result.last;
+      expect(webSearch.currentValue, 'true');
+      expect(webSearch.choices.map((c) => (c.value, c.label)), [
+        ('false', 'Off'),
+        ('true', 'On'),
+      ]);
+      await webSearch.onSelected('false');
+
+      expect(selected, [
+        ('fast-toggle', true),
+        ('budget', 'deep'),
+        ('web-search', false),
+      ]);
+    });
+
+    test('select speed option with low/medium/high stays Speed and is not hijacked as Effort', () async {
+      final result = selectors(
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'sonnet',
+              options: [
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                AcpConfigValue(value: 'opus', name: 'Opus'),
+              ],
+            ),
+            AcpSelectConfigOption(
+              id: 'speed-tier',
+              name: 'Response speed',
+              category: 'speed',
+              currentValue: 'medium',
+              options: [
+                AcpConfigValue(value: 'low', name: 'Slow'),
+                AcpConfigValue(value: 'medium', name: 'Normal'),
+                AcpConfigValue(value: 'high', name: 'Fast'),
+              ],
+            ),
+            AcpBooleanConfigOption(
+              id: 'ext-ctx',
+              name: 'Extended context',
+              category: 'model_config',
+              currentValue: false,
+            ),
+          ],
+        ),
+      );
+
+      expect(result.map((item) => item.label), [
+        'Model',
+        'Extended context',
+        'Speed',
+        'Permission',
+      ]);
+      await result[1].onSelected('true');
+      await result[2].onSelected('high');
+      expect(selected, [('ext-ctx', true), ('speed-tier', 'high')]);
+    });
+
+    test('does not render a boolean permission toggle alongside a permission '
+        'select, keeps additional permission selects, and keeps Speed label when '
+        'an earlier speed option is unknown', () {
+      final result = selectors(
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'perm-select',
+              name: 'Approval mode',
+              category: 'permissions',
+              currentValue: 'ask',
+              options: [
+                AcpConfigValue(value: 'ask', name: 'Ask'),
+                AcpConfigValue(value: 'auto', name: 'Auto'),
+              ],
+            ),
+            AcpSelectConfigOption(
+              id: 'sandbox-select',
+              name: 'Sandbox',
+              category: 'permissions',
+              currentValue: 'workspace',
+              options: [
+                AcpConfigValue(value: 'workspace', name: 'Workspace'),
+                AcpConfigValue(value: 'full', name: 'Full'),
+              ],
+            ),
+            AcpBooleanConfigOption(
+              id: 'perm-bool',
+              name: 'Auto-approve edits',
+              category: 'permission',
+              currentValue: false,
+            ),
+            AcpUnknownConfigOption(
+              id: 'speed-unknown',
+              name: 'Future speed',
+              category: 'speed',
+              type: 'slider',
+              raw: {},
+            ),
+            AcpBooleanConfigOption(
+              id: 'speed-bool',
+              name: 'Fast mode',
+              category: 'speed',
+              currentValue: true,
+            ),
+          ],
+        ),
+      );
+
+      expect(result.map((item) => item.label), [
+        'Speed',
+        'Permission',
+        'Sandbox',
+      ]);
     });
   });
 }

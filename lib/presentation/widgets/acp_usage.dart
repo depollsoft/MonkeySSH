@@ -54,6 +54,39 @@ class AcpUsageView extends StatelessWidget {
     return formatter.format(amount);
   }
 
+  String? _formatTurnSummary() {
+    final parts = <String>[];
+    final input = usage.inputTokens;
+    final output = usage.outputTokens;
+    final total = usage.turnTotalTokens;
+    final cachedRead = usage.cachedReadTokens;
+    final cachedWrite = usage.cachedWriteTokens;
+    final thought = usage.thoughtTokens;
+
+    if (input != null) {
+      parts.add('${_formatTokens(input)} in');
+    }
+    if (output != null) {
+      parts.add('${_formatTokens(output)} out');
+    }
+    if (parts.isEmpty && total != null) {
+      parts.add('${_formatTokens(total)} tokens');
+    }
+    if (cachedRead != null && cachedRead > 0) {
+      parts.add('${_formatTokens(cachedRead)} cached');
+    }
+    if (cachedWrite != null && cachedWrite > 0) {
+      parts.add('${_formatTokens(cachedWrite)} cache write');
+    }
+    if (thought != null && thought > 0) {
+      parts.add('${_formatTokens(thought)} thought');
+    }
+    if (parts.isEmpty) {
+      return null;
+    }
+    return 'Last turn: ${parts.join(' · ')}';
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!usage.hasData) {
@@ -73,6 +106,12 @@ class AcpUsageView extends StatelessWidget {
         : '${_formatTokens(used)} context tokens';
     final cost = _formatCost(context);
     final fraction = usage.contextFraction;
+    final turnSummary = _formatTurnSummary();
+    final hasPrimaryRow = usage.hasContextData || cost != null;
+
+    if (!hasPrimaryRow && turnSummary == null) {
+      return const SizedBox.shrink();
+    }
 
     Widget withTrailing(Widget detail) {
       final indicator = trailing;
@@ -87,35 +126,42 @@ class AcpUsageView extends StatelessWidget {
       );
     }
 
-    final contextDetails = <Widget>[
-      Icon(Icons.data_usage_rounded, size: 13, color: scheme.onSurfaceVariant),
-      if (stats.isNotEmpty) Text(stats, style: labelStyle),
-      if (fraction != null) ...[
-        SizedBox(
-          width: 48,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(2),
-            child: LinearProgressIndicator(
-              value: fraction,
-              minHeight: 4,
-              backgroundColor: scheme.outlineVariant,
-              valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+    final semanticParts = <String>[
+      'Usage',
+      if (cost != null) 'session cost $cost',
+      if (fraction != null) 'context ${(fraction * 100).round()} percent',
+      ?turnSummary,
+    ];
+
+    Widget? primaryRow;
+    if (hasPrimaryRow) {
+      final contextDetails = <Widget>[
+        Icon(
+          Icons.data_usage_rounded,
+          size: 13,
+          color: scheme.onSurfaceVariant,
+        ),
+        if (stats.isNotEmpty) Text(stats, style: labelStyle),
+        if (fraction != null) ...[
+          SizedBox(
+            width: 48,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: LinearProgressIndicator(
+                value: fraction,
+                minHeight: 4,
+                backgroundColor: scheme.outlineVariant,
+                valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+              ),
             ),
           ),
-        ),
-        Text('${(fraction * 100).round()}%', style: labelStyle),
-      ],
-    ];
-    if (cost == null && trailing != null) {
-      contextDetails.last = withTrailing(contextDetails.last);
-    }
-
-    return Semantics(
-      container: true,
-      label:
-          'Usage${cost == null ? '' : ', session cost $cost'}${fraction != null ? ', context '
-                    '${(fraction * 100).round()} percent' : ''}',
-      child: Wrap(
+          Text('${(fraction * 100).round()}%', style: labelStyle),
+        ],
+      ];
+      if (cost == null && trailing != null) {
+        contextDetails.last = withTrailing(contextDetails.last);
+      }
+      primaryRow = Wrap(
         crossAxisAlignment: WrapCrossAlignment.center,
         spacing: FluttyTheme.spacingMd,
         runSpacing: FluttyTheme.spacingXs,
@@ -127,7 +173,45 @@ class AcpUsageView extends StatelessWidget {
           ),
           if (cost != null) withTrailing(Text(cost, style: labelStyle)),
         ],
-      ),
+      );
+    }
+
+    final Widget content;
+    if (primaryRow != null && turnSummary != null) {
+      content = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        spacing: 2,
+        children: [
+          primaryRow,
+          Text(turnSummary, style: labelStyle),
+        ],
+      );
+    } else if (primaryRow != null) {
+      content = primaryRow;
+    } else {
+      content = Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: FluttyTheme.spacingXs,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(
+              Icons.data_usage_rounded,
+              size: 13,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          Flexible(child: withTrailing(Text(turnSummary!, style: labelStyle))),
+        ],
+      );
+    }
+
+    return Semantics(
+      container: true,
+      label: semanticParts.join(', '),
+      child: content,
     );
   }
 }

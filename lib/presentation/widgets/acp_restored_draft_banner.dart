@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../controllers/acp_composer_controller.dart';
+import 'acp_floating_surface.dart';
+import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Marks a composer draft that came back from storage, so the user knows it
 /// is still unsent and which attachments did not come back.
@@ -88,79 +90,96 @@ class AcpRestoredDraftBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      child: Container(
-        width: double.infinity,
-        // Hairline only, no fill: the note annotates the draft below and
-        // stays quieter than the composer it describes.
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        padding: const EdgeInsetsDirectional.only(
-          start: FluttyTheme.spacingMd,
-          top: FluttyTheme.spacingXs,
-          bottom: FluttyTheme.spacingXs,
-        ),
-        child: Row(
-          children: [
-            ExcludeSemantics(
-              child: Icon(
-                Icons.edit_note_rounded,
-                size: 20,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: FluttyTheme.spacingXs,
+      child: AcpFloatingSurface(
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: AcpCardMetrics.inset,
+            top: FluttyTheme.spacingXs,
+            bottom: FluttyTheme.spacingXs,
+          ),
+          child: Row(
+            children: [
+              ExcludeSemantics(
+                child: AcpCardLeading(
+                  child: Icon(
+                    Icons.edit_note_rounded,
+                    size: AcpCardMetrics.leadingExtent,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      headlineFor(notice),
-                      style: FluttyTheme.monoStyle.copyWith(
-                        fontWeight: FontWeight.w600,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    if (detail.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text.rich(
-                        TextSpan(
-                          children: [
-                            for (final part in detail)
-                              TextSpan(
-                                text: part.text,
-                                // Names as the attachment strip shows them.
-                                style: part.isName
-                                    ? TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        color: scheme.onSurface,
-                                      )
-                                    : null,
-                              ),
-                          ],
-                        ),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: AcpCardMetrics.leadingGap),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: FluttyTheme.spacingXs,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        headlineFor(notice),
+                        style: FluttyTheme.monoStyle.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
                         ),
                       ),
+                      if (detail.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text.rich(
+                          TextSpan(
+                            children: [
+                              for (final part in detail)
+                                TextSpan(
+                                  text: part.text,
+                                  // Names as the attachment strip shows them.
+                                  style: part.isName
+                                      ? TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          color: scheme.onSurface,
+                                        )
+                                      : null,
+                                ),
+                            ],
+                          ),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
-            ),
-            IconButton(
-              tooltip: 'Hide notice',
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              icon: Icon(Icons.close, size: 18, color: scheme.onSurfaceVariant),
-              onPressed: onDismiss,
-            ),
-          ],
+              IconButton(
+                tooltip: 'Hide notice',
+                padding: const EdgeInsetsDirectional.only(
+                  start:
+                      48 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+                  end: AcpCardMetrics.inset,
+                ),
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsetsDirectional.only(
+                    start:
+                        48 -
+                        AcpCardMetrics.disclosureSize -
+                        AcpCardMetrics.inset,
+                    end: AcpCardMetrics.inset,
+                  ),
+                ),
+                icon: Icon(
+                  Icons.close,
+                  size: AcpCardMetrics.disclosureSize,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: onDismiss,
+              ),
+            ],
+          ),
         ),
       ),
     );

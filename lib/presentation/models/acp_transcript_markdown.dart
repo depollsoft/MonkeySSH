@@ -332,6 +332,11 @@ final class _ExportWriter {
           _block('**Plan**\n\n${_sanitizeMarkdown(markdown)}');
           break;
         }
+        if (plan.isFileReference) {
+          final target = _oneLine(plan.uri ?? plan.path ?? '');
+          _block('**Plan file**\n\n`${_escapeInline(target)}`');
+          break;
+        }
         final items = [for (final item in plan.items) _planItem(item)];
         _block(
           '**Plan** · ${plan.completedCount} of ${plan.totalCount} done'
@@ -479,11 +484,20 @@ final class _ExportWriter {
 }
 
 String _planItem(AcpPlanItem item) {
-  final mark = item.status == AcpPlanItemStatus.completed ? 'x' : ' ';
+  final mark = switch (item.status) {
+    AcpPlanItemStatus.completed => 'x',
+    AcpPlanItemStatus.skipped => '-',
+    AcpPlanItemStatus.pending || AcpPlanItemStatus.inProgress => ' ',
+  };
   return '- [$mark] ${_oneLine(item.title)}';
 }
 
 String _fencedDiff(AcpDiff diff) {
+  if (diff.isPatchless) {
+    return [
+      for (final change in diff.changes) _formatPatchlessDiffChange(change),
+    ].join('\n');
+  }
   final lines = diff.unifiedDiff.trimRight().split('\n');
   final kept = lines.length > kAcpExportMaxDiffLines
       ? lines.sublist(0, kAcpExportMaxDiffLines)
@@ -498,6 +512,18 @@ String _fencedDiff(AcpDiff diff) {
     );
   }
   return buffer.toString();
+}
+
+String _formatPatchlessDiffChange(AcpDiffChange change) {
+  final op = _oneLine(change.operation.isEmpty ? 'change' : change.operation);
+  final path = _oneLine(change.path);
+  final oldPath = change.oldPath == null ? '' : _oneLine(change.oldPath!);
+  final target = oldPath.isNotEmpty && oldPath != path
+      ? '`$oldPath` → `$path`'
+      : '`$path`';
+  final type = change.fileType?.trim();
+  final typeSuffix = (type != null && type.isNotEmpty) ? ' ($type)' : '';
+  return '- `$op`: $target$typeSuffix';
 }
 
 /// A backtick fence longer than any backtick run in [text].

@@ -8,8 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/app_metadata.dart';
-import '../models/acp_provider.dart';
-import '../models/agent_launch_preset.dart';
+import '../models/agent_catalog.dart';
 import '../models/monetization.dart';
 import 'diagnostics_log_service.dart';
 import 'settings_service.dart';
@@ -188,7 +187,9 @@ class TelemetryService {
     'share',
   };
   static final _allowedAcpProviderCategories = <String>{
-    for (final provider in acpBuiltinProviders) provider.telemetryCategory,
+    for (final descriptor in agentCatalog)
+      descriptor.identity.acpTelemetryCategory,
+    kAgentAnyTelemetryCategory,
     'unknown',
   };
   static const _allowedAcpSessionEndReasons = <String>{
@@ -215,6 +216,7 @@ class TelemetryService {
     'bridge_expired',
     'provider_exited',
     'authentication_required',
+    'keychain_locked',
     'unsupported_capability',
     'transport',
     'protocol',
@@ -932,22 +934,22 @@ class TelemetryService {
     return 'debug';
   }
 
-  /// Builds the agent-tool analytics allowlist from [AgentLaunchTool].
+  /// Builds the agent-tool analytics allowlist from [agentCatalog].
   ///
-  /// Uses [AgentLaunchTool.uiDisplayOrder] as the curated shipped-tool set so
-  /// analytics stays aligned with product UI. Includes both snake_case and
-  /// compacted legacy forms so older event values remain accepted.
+  /// Uses [agentCatalog] as the curated shipped-tool set so analytics stays
+  /// aligned with product UI. Includes both snake_case and compacted legacy
+  /// forms so older event values remain accepted.
   static Set<String> _buildAllowedAgentTools() {
     final allowed = <String>{'all', 'unknown'};
-    for (final tool in AgentLaunchTool.uiDisplayOrder) {
+    for (final descriptor in agentCatalog) {
+      final identity = descriptor.identity;
       allowed
-        ..addAll(_telemetryAllowlistTokens(tool.name))
-        ..addAll(_telemetryAllowlistTokens(tool.commandName));
-      final label = tool.discoveredSessionToolName;
-      if (label != null) {
-        allowed.addAll(_telemetryAllowlistTokens(label));
-      }
-      for (final command in tool.candidateCommandNames) {
+        ..addAll(_telemetryAllowlistTokens(identity.tool.name))
+        ..addAll(_telemetryAllowlistTokens(identity.commandName))
+        ..addAll(_telemetryAllowlistTokens(identity.label))
+        ..addAll(_telemetryAllowlistTokens(identity.wireId))
+        ..addAll(_telemetryAllowlistTokens(identity.usageId));
+      for (final command in identity.candidateCommandNames) {
         allowed.addAll(_telemetryAllowlistTokens(command));
       }
     }

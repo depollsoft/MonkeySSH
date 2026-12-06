@@ -831,5 +831,223 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(copyName, endsWith(' (copy)'));
       });
     });
+
+    group('new file sessions', () {
+      const newPath = '/home/demo/fresh.yaml';
+      late InMemorySftpClient server;
+
+      setUp(() {
+        server = InMemorySftpClient();
+      });
+
+      test('creates a missing file with owner-only permissions and transitions to normal tracking', () async {
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+
+        expect(session.isNewFile, isTrue);
+        expect(
+          await session.checkForChanges(server),
+          RemoteFileChange.unchanged,
+        );
+
+        await session.save(server, _bytes('env: prod\n'));
+
+        expect(session.isNewFile, isFalse);
+        expect(_text(server, newPath), 'env: prod\n');
+        expect(server.modes[newPath], 0x180);
+        expect(server.modeAtFirstWrite.values, everyElement(0x180));
+        expect(
+          await session.checkForChanges(server),
+          RemoteFileChange.unchanged,
+        );
+      });
+
+      test(
+        'detects a file, folder, or symlink that appeared on the host',
+        () async {
+          final session = RemoteFileEditSession(remotePath: newPath)
+            ..acceptNewFile();
+
+          server.writeFile(newPath, _bytes('from agent\n'));
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.modified,
+          );
+
+          server
+            ..deleteFile(newPath)
+            ..directories.add(newPath);
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.notAFile,
+          );
+
+          server.directories.remove(newPath);
+          server.links[newPath] = '/home/demo/missing-target';
+          expect(
+            await session.checkForChanges(server),
+            RemoteFileChange.notAFile,
+          );
+        },
+      );
+
+      test('refuses to overwrite a file that appeared unless forced', () async {
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+
+        server.writeFile(newPath, _bytes('agent won\n'), mode: 0x1A4);
+
+        await expectLater(
+          session.save(server, _bytes('phone draft\n')),
+          throwsA(isA<RemoteFileChangedDuringSaveException>()),
+        );
+        expect(_text(server, newPath), 'agent won\n');
+        expect(session.isNewFile, isTrue);
+
+        await session.save(server, _bytes('phone draft\n'), force: true);
+        expect(_text(server, newPath), 'phone draft\n');
+        expect(server.modes[newPath], 0x1A4);
+        expect(session.isNewFile, isFalse);
+      });
+
+      test('saveCopy for a new-file draft uses owner-only permissions even if a 0644 file appeared at the target', () async {
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+        server.writeFile(
+          newPath,
+          _bytes('from another process\n'),
+          mode: 0x1A4,
+          group: 2000,
+        );
+        server.memberGroups.add(2000);
+
+        final copyPath = await session.saveCopy(server, _bytes('secret\n'));
+
+        expect(_text(server, copyPath), 'secret\n');
+        expect(server.modes[copyPath], 0x180);
+        expect(server.groups[copyPath], 1000);
+        expect(_text(server, newPath), 'from another process\n');
+      });
+
+      test('detects a concurrent writer (including an empty file) during staging on posix and non-posix rename hosts without deleting it', () async {
+        for (final posix in [true, false]) {
+          for (final concurrentContent in ['concurrent\n', '']) {
+            final host = InMemorySftpClient()..posixRename = posix;
+            host.afterWrite = (path) {
+              if (path.endsWith('/new')) {
+                host.writeFile(newPath, _bytes(concurrentContent));
+              }
+            };
+            final session = RemoteFileEditSession(remotePath: newPath)
+              ..acceptNewFile();
+
+            await expectLater(
+              session.save(host, _bytes('phone draft\n')),
+              throwsA(isA<RemoteFileChangedDuringSaveException>()),
+            );
+            expect(host.files.containsKey(newPath), isTrue);
+            expect(_text(host, newPath), concurrentContent);
+            expect(session.isNewFile, isTrue);
+            expect(
+              host.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          }
+        }
+
+        // Also verify a non-posix-rename host succeeds cleanly when uncontested.
+        final nonPosix = InMemorySftpClient()..posixRename = false;
+        final cleanSession = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+        await cleanSession.save(nonPosix, _bytes('clean\n'));
+        expect(_text(nonPosix, newPath), 'clean\n');
+        expect(nonPosix.modes[newPath], 0x180);
+        expect(
+          nonPosix.directories.where((d) => d.contains('.monkeyssh-save-')),
+          isEmpty,
+        );
+      });
+
+      test('closes staged handle and cleans scratch when non-SftpStatusError occurs during setup', () async {
+        final closedPaths = <String>[];
+        server
+          ..afterClose = closedPaths.add
+          ..afterFstat = (path) {
+            if (path.endsWith('/new')) {
+              server.setStatFailure = StateError('unexpected failure');
+            }
+          };
+        final session = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+
+        await expectLater(
+          session.save(server, _bytes('draft\n')),
+          throwsA(isA<StateError>()),
+        );
+        expect(
+          closedPaths.where((path) => path.endsWith('/new')),
+          hasLength(1),
+        );
+        expect(server.files.containsKey(newPath), isFalse);
+        expect(
+          server.directories.where((d) => d.contains('.monkeyssh-save-')),
+          isEmpty,
+        );
+      });
+
+      test('in-place fallback enforces owner-only creation and never truncates or deletes a target', () async {
+        // Host denies scratch mkdir and creates files as 0644 -> refused before
+        // writing any content, without removing the public target path.
+        server
+          ..createMode = 0x1A4
+          ..mkdirFailure = SftpStatusError(
+            SftpStatusCode.permissionDenied,
+            'no mkdir',
+          );
+        final wideSession = RemoteFileEditSession(remotePath: newPath)
+          ..acceptNewFile();
+        await expectLater(
+          wideSession.save(server, _bytes('secret\n')),
+          throwsA(isA<RemoteFileRefusedException>()),
+        );
+        expect(server.files[newPath], isEmpty);
+        expect(server.writes, isEmpty);
+
+        // Host creates files as 0600 -> in-place exclusive create succeeds on a fresh path.
+        const privatePath = '/home/demo/private.yaml';
+        server.createMode = 0x180;
+        final privateSession = RemoteFileEditSession(remotePath: privatePath)
+          ..acceptNewFile();
+        await privateSession.save(server, _bytes('secret\n'));
+        expect(_text(server, privatePath), 'secret\n');
+        expect(server.modes[privatePath], 0x180);
+
+        // Host rejects setStat (opUnsupported) but creates files as 0600 ->
+        // in-place fallback skips redundant chmod and succeeds.
+        const noChmodPath = '/home/demo/no-chmod.yaml';
+        final noChmodHost = InMemorySftpClient()
+          ..createMode = 0x180
+          ..setStatFailure = SftpStatusError(
+            SftpStatusCode.opUnsupported,
+            'no chmod',
+          );
+        final noChmodSession = RemoteFileEditSession(remotePath: noChmodPath)
+          ..acceptNewFile();
+        await noChmodSession.save(noChmodHost, _bytes('ok\n'));
+        expect(_text(noChmodHost, noChmodPath), 'ok\n');
+        expect(noChmodHost.modes[noChmodPath], 0x180);
+        expect(noChmodHost.setStats, isEmpty);
+
+        // Another session racing against that existing file fails without truncating it.
+        final racing = RemoteFileEditSession(remotePath: privatePath)
+          ..acceptNewFile();
+        await expectLater(
+          racing.save(server, _bytes('clobber\n')),
+          throwsA(isA<RemoteFileChangedDuringSaveException>()),
+        );
+        expect(_text(server, privatePath), 'secret\n');
+        expect(racing.isNewFile, isTrue);
+      });
+    });
   });
 }

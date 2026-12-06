@@ -223,6 +223,7 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     required super.id,
     required this.launchToolCallId,
     required List<AcpTimelineEntry> entries,
+    super.parentToolCallId,
     this.owner,
     this.sessionId,
     this.toolActivity,
@@ -288,6 +289,7 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
   @override
   List<Object?> get props => [
     id,
+    parentToolCallId,
     launchToolCallId,
     owner,
     entries,
@@ -328,20 +330,24 @@ Map<String, AcpToolCall> acpToolCallsById(Iterable<AcpTimelineEntry> entries) {
 }
 
 /// A plan / task list emitted by the assistant.
-
 final class AcpPlanEntry extends AcpTimelineEntry {
   /// Creates a plan entry.
   const AcpPlanEntry({
     required super.id,
     required this.plan,
     super.parentToolCallId,
+    this.updateSequence = 0,
   });
 
   /// The plan to render.
   final AcpPlan plan;
 
+  /// Monotonic update order used to pick the most recently updated plan when
+  /// multiple plans exist in the same conversation.
+  final int updateSequence;
+
   @override
-  List<Object?> get props => [id, plan];
+  List<Object?> get props => [id, plan, updateSequence];
 }
 
 /// A tool call and its (possibly merged) updates.
@@ -697,7 +703,7 @@ enum AcpToolStatus {
   /// The tool call is currently executing.
   running,
 
-  /// The tool call started and is suspended until resumed.
+  /// The tool call started and is suspended until resumed (ACP v2).
   paused,
 
   /// The tool call finished successfully.
@@ -759,7 +765,38 @@ class AcpToolLocation extends Equatable {
   List<Object?> get props => [path, line];
 }
 
-/// A unified-diff produced by a tool call.
+/// One structured file-level change in an ACP v2 [AcpDiff].
+@immutable
+final class AcpDiffChange extends Equatable {
+  /// Creates a structured file-change descriptor.
+  const AcpDiffChange({
+    required this.operation,
+    required this.path,
+    this.oldPath,
+    this.fileType,
+    this.mimeType,
+  });
+
+  /// Change operation: `add`, `modify`, `delete`, `move`, `copy`, or future.
+  final String operation;
+
+  /// Target file path (never logged).
+  final String path;
+
+  /// Previous file path for `move` or `copy` operations (never logged).
+  final String? oldPath;
+
+  /// Optional file type (`text`, `binary`, `directory`, `symlink`).
+  final String? fileType;
+
+  /// Optional MIME type.
+  final String? mimeType;
+
+  @override
+  List<Object?> get props => [operation, path, oldPath, fileType, mimeType];
+}
+
+/// A unified-diff or structured file-change diff produced by a tool call.
 @immutable
 class AcpDiff extends Equatable {
   /// Creates a diff with an already-formatted unified diff string.
@@ -768,6 +805,8 @@ class AcpDiff extends Equatable {
     required String unifiedDiff,
     this.oldText,
     this.newText,
+    this.changes = const <AcpDiffChange>[],
+    this.patchFormat,
   }) : _unifiedDiff = unifiedDiff,
        _computeUnifiedDiff = null,
        _computeLineCounts = null;
@@ -783,6 +822,8 @@ class AcpDiff extends Equatable {
     ({int added, int removed}) Function()? computeLineCounts,
     this.oldText,
     this.newText,
+    this.changes = const <AcpDiffChange>[],
+    this.patchFormat,
   }) : _unifiedDiff = null,
        _computeUnifiedDiff = computeUnifiedDiff,
        _computeLineCounts = computeLineCounts;
@@ -818,10 +859,83 @@ class AcpDiff extends Equatable {
   /// The updated text, when available.
   final String? newText;
 
+  /// Structured file-level changes (ACP v2), empty for v1 diffs.
+  final List<AcpDiffChange> changes;
+
+  /// Optional patch format discriminator (for example `git_patch`).
+  final String? patchFormat;
+
+  /// Whether this diff carries textual patch lines (or computes them lazily).
+  bool get hasPatch =>
+      _computeUnifiedDiff != null ||
+      (_unifiedDiff != null && _unifiedDiff.trim().isNotEmpty);
+
+  /// Whether this diff is a patchless ACP v2 file-change summary (for example
+  /// binary, delete, move, copy, or symlink without textual hunks).
+  bool get isPatchless => !hasPatch && changes.isNotEmpty;
+
   @override
   List<Object?> get props => _unifiedDiff != null
-      ? [path, _unifiedDiff, oldText, newText]
-      : [path, oldText, newText];
+      ? [path, _unifiedDiff, oldText, newText, changes, patchFormat]
+      : [path, oldText, newText, changes, patchFormat];
+}
+
+/// Presentation snapshot of an ACP v2 agent-owned display terminal attached
+/// to a tool call.
+@immutable
+final class AcpDisplayTerminal extends Equatable {
+  /// Creates a display terminal snapshot.
+  const AcpDisplayTerminal({
+    required this.terminalId,
+    this.command,
+    this.cwd,
+    this.output = '',
+    this.outputTruncated = false,
+    this.exited = false,
+    this.exitCode,
+    this.signal,
+    this.canCancel = false,
+  });
+
+  /// Agent-assigned terminal identifier.
+  final String terminalId;
+
+  /// Command line executed in this terminal (never logged).
+  final String? command;
+
+  /// Working directory for the command, when reported (never logged).
+  final String? cwd;
+
+  /// Bounded decoded terminal output (never logged).
+  final String output;
+
+  /// Whether earlier output was dropped to stay within memory limits.
+  final bool outputTruncated;
+
+  /// Whether the terminal process has exited.
+  final bool exited;
+
+  /// Process exit code, when exited.
+  final int? exitCode;
+
+  /// Termination signal name, when exited via signal.
+  final String? signal;
+
+  /// Whether the agent allows cancelling this terminal via `terminal/cancel`.
+  final bool canCancel;
+
+  @override
+  List<Object?> get props => [
+    terminalId,
+    command,
+    cwd,
+    output,
+    outputTruncated,
+    exited,
+    exitCode,
+    signal,
+    canCancel,
+  ];
 }
 
 /// Typed, structured presentation payload for an [AcpToolCall].
@@ -844,11 +958,13 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     this.stderr,
     this.exitCode,
     this.signal,
+    this.exited = false,
     this.interrupted = false,
     this.isLiveOutput = false,
     this.outputTruncated = false,
     this.runsInBackground = false,
     this.outputPath,
+    this.canCancel = false,
   });
 
   /// Command line executed by the tool (never logged).
@@ -879,6 +995,9 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
   /// Termination signal name, when reported.
   final String? signal;
 
+  /// Whether the backing command or display terminal has exited.
+  final bool exited;
+
   /// Whether the command was interrupted.
   final bool interrupted;
 
@@ -894,6 +1013,9 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
 
   /// Remote file a background command writes its output to (never logged).
   final String? outputPath;
+
+  /// Whether the backing ACP v2 display terminal advertises `cancel`.
+  final bool canCancel;
 
   static final RegExp _ansiEscape = RegExp(
     '\x1B\\[[0-?]*[ -/]*[@-~]'
@@ -954,11 +1076,13 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     stderr,
     exitCode,
     signal,
+    exited,
     interrupted,
     isLiveOutput,
     outputTruncated,
     runsInBackground,
     outputPath,
+    canCancel,
   ];
 }
 
@@ -1283,6 +1407,7 @@ class AcpToolCall extends Equatable {
     this.completedAt,
     this.isStreaming = false,
     this.backgroundStatusLabel,
+    this.canCancel = false,
     this.presentation,
     List<AcpToolLocation> locations = const [],
     List<AcpDiff> diffs = const [],
@@ -1291,6 +1416,7 @@ class AcpToolCall extends Equatable {
     List<AcpResourceRef> resources = const [],
     List<McpUiAttachment> mcpUiAttachments = const [],
     List<String> terminalIds = const [],
+    List<AcpDisplayTerminal> displayTerminals = const [],
     this.omittedTerminalCount = 0,
     List<AcpSessionLink> sessionLinks = const [],
   }) : sessionLinks = List.unmodifiable(sessionLinks),
@@ -1300,7 +1426,8 @@ class AcpToolCall extends Equatable {
        audio = List.unmodifiable(audio),
        resources = List.unmodifiable(resources),
        mcpUiAttachments = List.unmodifiable(mcpUiAttachments),
-       terminalIds = List.unmodifiable(terminalIds);
+       terminalIds = List.unmodifiable(terminalIds),
+       displayTerminals = List.unmodifiable(displayTerminals);
 
   /// The tool-call identifier used to merge updates.
   final String id;
@@ -1348,6 +1475,10 @@ class AcpToolCall extends Equatable {
   /// Whether this tool call is actively executing or receiving live updates.
   final bool isStreaming;
 
+  /// Whether the agent allows cancelling this tool call via `tool_call/cancel`
+  /// (ACP v2 `capabilities.cancel`).
+  final bool canCancel;
+
   /// Typed, structured presentation payload for rich rendering.
   final AcpToolPresentation? presentation;
 
@@ -1383,8 +1514,12 @@ class AcpToolCall extends Equatable {
   /// [kAcpToolMaxTerminals].
   final List<String> terminalIds;
 
-  /// Further terminals the tool call names beyond [terminalIds], counted
-  /// but not rendered.
+  /// ACP v2 agent-owned display terminals referenced by this tool call, at
+  /// most [kAcpToolMaxTerminals].
+  final List<AcpDisplayTerminal> displayTerminals;
+
+  /// Further terminals the tool call names beyond [terminalIds] and
+  /// [displayTerminals], counted but not rendered.
   final int omittedTerminalCount;
 
   /// Sessions this tool call operates on, in content order.
@@ -1407,6 +1542,7 @@ class AcpToolCall extends Equatable {
     completedAt,
     isStreaming,
     backgroundStatusLabel,
+    canCancel,
     presentation,
     locations,
     diffs,
@@ -1415,6 +1551,7 @@ class AcpToolCall extends Equatable {
     resources,
     mcpUiAttachments,
     terminalIds,
+    displayTerminals,
     omittedTerminalCount,
     sessionLinks,
   ];
@@ -1434,6 +1571,9 @@ enum AcpPlanItemStatus {
 
   /// Completed.
   completed,
+
+  /// Skipped, cancelled, or no longer needed.
+  skipped,
 }
 
 /// Priority of a single plan item.
@@ -1477,30 +1617,67 @@ class AcpPlan extends Equatable {
   /// Creates a plan from ordered [items].
   ///
   /// [items] is defensively wrapped in an unmodifiable list.
-  AcpPlan({List<AcpPlanItem> items = const [], this.markdown, this.path})
-    : items = List.unmodifiable(items);
+  AcpPlan({
+    List<AcpPlanItem> items = const [],
+    this.markdown,
+    this.path,
+    this.uri,
+  }) : items = List.unmodifiable(items);
 
   /// Markdown document supplied in place of checklist items.
   final String? markdown;
 
-  /// Optional remote file containing the plan.
+  /// Optional remote or local file path containing the plan (never logged).
   final String? path;
+
+  /// Optional URI referencing an external plan file (`plan_update`
+  /// `type: "file"`, never logged).
+  final String? uri;
 
   /// The ordered plan items.
   final List<AcpPlanItem> items;
+
+  /// Whether this plan is a file/URI reference rather than checklist items or
+  /// inline Markdown content.
+  bool get isFileReference =>
+      items.isEmpty &&
+      (markdown == null || markdown!.trim().isEmpty) &&
+      ((uri != null && uri!.trim().isNotEmpty) ||
+          (path != null && path!.trim().isNotEmpty));
+
+  /// Whether this plan has structured checklist items.
+  bool get hasItems => items.isNotEmpty;
+
+  /// Whether this plan is a standalone Markdown or file/URI document without
+  /// checklist items.
+  bool get isDocument =>
+      items.isEmpty &&
+      ((markdown != null && markdown!.trim().isNotEmpty) || isFileReference);
 
   /// The number of completed items.
   int get completedCount =>
       items.where((i) => i.status == AcpPlanItemStatus.completed).length;
 
+  /// The number of finished items (completed or skipped/cancelled).
+  int get finishedCount => items
+      .where(
+        (i) =>
+            i.status == AcpPlanItemStatus.completed ||
+            i.status == AcpPlanItemStatus.skipped,
+      )
+      .length;
+
+  /// Whether this plan has items and every item is completed or skipped.
+  bool get isAllFinished => totalCount > 0 && finishedCount >= totalCount;
+
   /// The total number of items.
   int get totalCount => items.length;
 
   /// Completion fraction in the range `0.0`–`1.0`.
-  double get progress => totalCount == 0 ? 0 : completedCount / totalCount;
+  double get progress => totalCount == 0 ? 0 : finishedCount / totalCount;
 
   @override
-  List<Object?> get props => [items, markdown, path];
+  List<Object?> get props => [items, markdown, path, uri];
 }
 
 /// Token usage / context-window metrics for a session.
@@ -1512,6 +1689,12 @@ class AcpUsage extends Equatable {
     this.contextUsedTokens,
     this.costAmount,
     this.currency,
+    this.turnTotalTokens,
+    this.inputTokens,
+    this.outputTokens,
+    this.thoughtTokens,
+    this.cachedReadTokens,
+    this.cachedWriteTokens,
   });
 
   /// The model context window size in tokens, if reported.
@@ -1526,6 +1709,24 @@ class AcpUsage extends Equatable {
   /// Currency code or non-monetary cost unit reported by the agent.
   final String? currency;
 
+  /// Total tokens consumed in the latest prompt turn, if reported.
+  final int? turnTotalTokens;
+
+  /// Input prompt tokens for the latest turn, if reported.
+  final int? inputTokens;
+
+  /// Output completion tokens for the latest turn, if reported.
+  final int? outputTokens;
+
+  /// Reasoning/thought tokens for the latest turn, if reported.
+  final int? thoughtTokens;
+
+  /// Prompt-cache read tokens for the latest turn, if reported.
+  final int? cachedReadTokens;
+
+  /// Prompt-cache write tokens for the latest turn, if reported.
+  final int? cachedWriteTokens;
+
   /// Fraction of the context window in use (`0.0`–`1.0`), when derivable.
   double? get contextFraction {
     final window = contextWindow;
@@ -1536,9 +1737,20 @@ class AcpUsage extends Equatable {
     return (used / window).clamp(0.0, 1.0);
   }
 
+  /// Whether context-window metrics are present.
+  bool get hasContextData => contextWindow != null || contextUsedTokens != null;
+
+  /// Whether per-turn token breakdown metrics are present.
+  bool get hasTurnUsage =>
+      turnTotalTokens != null ||
+      inputTokens != null ||
+      outputTokens != null ||
+      thoughtTokens != null ||
+      cachedReadTokens != null ||
+      cachedWriteTokens != null;
+
   /// Whether any metric is available to render.
-  bool get hasData =>
-      contextWindow != null || contextUsedTokens != null || costAmount != null;
+  bool get hasData => hasContextData || costAmount != null || hasTurnUsage;
 
   @override
   List<Object?> get props => [
@@ -1546,5 +1758,11 @@ class AcpUsage extends Equatable {
     contextUsedTokens,
     costAmount,
     currency,
+    turnTotalTokens,
+    inputTokens,
+    outputTokens,
+    thoughtTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
   ];
 }

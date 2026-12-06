@@ -22,6 +22,10 @@ import '../../domain/models/acp_session_state.dart' as d;
 import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_updates.dart' as d;
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/services/remote_file_service.dart'
+    show normalizeSftpAbsolutePath;
+import '../screens/sftp_browser_logic.dart'
+    show isPreviewableImageFileName, isSvgFileName;
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
@@ -179,9 +183,11 @@ String? buildAcpConversationPreview(
           '${entry.isSubagent ? 'Subagent' : 'Tool'}: '
               '${entry.toolCall.title} · ${entry.toolCall.status.name}',
         AcpPlanEntry() =>
-          entry.plan.markdown == null
-              ? 'Plan: ${entry.plan.completedCount}/${entry.plan.totalCount}'
-              : 'Plan: ${clean(entry.plan.markdown!)}',
+          entry.plan.markdown != null
+              ? 'Plan: ${clean(entry.plan.markdown!)}'
+              : entry.plan.isFileReference
+              ? 'Plan file: ${clean(entry.plan.path ?? entry.plan.uri!)}'
+              : 'Plan: ${entry.plan.completedCount}/${entry.plan.totalCount}',
         AcpUsageEntry() || AcpThoughtEntry() => '',
         AcpStatusEntry() => clean(entry.message),
         AcpInlineTerminalEntry(:final command) =>
@@ -240,6 +246,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
             rememberedLabels[id]?.description,
       ).name,
   };
+  final timelineTerminals = state.timeline.terminals;
   for (final entry in domainEntries) {
     final mapped = switch (entry) {
       d.AcpActivityRecord(kind: 'child') => _mapActivity(
@@ -252,19 +259,28 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
         participants: participants,
       ),
       d.AcpToolCallEntry()
-          when entry.content.any((item) => item is d.AcpToolSessionReference) =>
+          when entry.content.any((item) => item is d.AcpToolSessionReference) ||
+              (timelineTerminals.isNotEmpty &&
+                  (entry.streamedTerminalId != null ||
+                      entry.content.any(
+                        (item) => item is d.AcpToolTerminal,
+                      ))) =>
         _mapToolCall(
           entry,
-          sessions: (
-            root: state.key.acpSessionId,
-            announced: announced,
-            labels: rememberedLabels,
-            live: state.childStates,
-          ),
+          sessions:
+              entry.content.any((item) => item is d.AcpToolSessionReference)
+              ? (
+                  root: state.key.acpSessionId,
+                  announced: announced,
+                  labels: rememberedLabels,
+                  live: state.childStates,
+                )
+              : null,
+          terminals: timelineTerminals,
           inBackground: state.backgroundWork.commands.containsKey(
             entry.toolCallId,
           ),
-          liveWatch: state.backgroundWork.watches[entry.toolCallId],
+          liveWatch: state.backgroundWork.watchForToolCall(entry.toolCallId),
         ),
       _ => _mapTimelineEntryCached(
         entry,
@@ -273,7 +289,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
             entry is d.AcpToolCallEntry &&
             state.backgroundWork.commands.containsKey(entry.toolCallId),
         liveWatch: entry is d.AcpToolCallEntry
-            ? state.backgroundWork.watches[entry.toolCallId]
+            ? state.backgroundWork.watchForToolCall(entry.toolCallId)
             : null,
       ),
     };
@@ -287,10 +303,16 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
 
   final plan = _mapPlan(state.plan);
   if (plan != null) {
-    entries.add(AcpPlanEntry(id: 'plan', plan: plan));
+    entries.add(
+      AcpPlanEntry(
+        id: 'plan',
+        plan: plan,
+        updateSequence: state.timeline.legacyPlanUpdateSequence,
+      ),
+    );
   }
 
-  final usage = _mapUsage(state.usage);
+  final usage = _mapUsage(state.usage, lastTurnUsage: state.lastTurnUsage);
   if (usage != null) {
     entries.add(AcpUsageEntry(id: 'usage', usage: usage));
   }
@@ -357,12 +379,19 @@ AcpTimelineEntry? _mapActivity(
       'markdown' => AcpPlan(
         markdown: _markdownFromContent(record.body.content),
         path: fields['path'] as String?,
+        uri: fields['uri'] as String?,
       ),
+      'file' => _mapFilePlan(fields),
       _ => null,
     };
     return plan == null
         ? null
-        : AcpPlanEntry(id: id, parentToolCallId: parent, plan: plan);
+        : AcpPlanEntry(
+            id: id,
+            parentToolCallId: parent,
+            plan: plan,
+            updateSequence: record.updateSequence,
+          );
   }
   if (record.kind == 'child') {
     final label = acpSubagentLabel(
@@ -455,6 +484,7 @@ Map<String, AcpSubagentToolActivity> _subagentToolActivity(
                   status: running
                       ? AcpToolStatus.running
                       : AcpToolStatus.pending,
+                  startedAt: live.startedAt,
                 ),
       additionalCount: previous == null ? 0 : previous.additionalCount + 1,
       running: running || (previous?.running ?? false),
@@ -538,6 +568,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     final scope = d.acpChildSessionId(group) ?? parentSession;
     return AcpSubagentTranscriptEntry(
       id: 'subagent-$group',
+      parentToolCallId: entry.parentToolCallId,
       launchToolCallId: group,
       sessionId: scope,
       toolActivity: liveActivity[group],
@@ -765,8 +796,16 @@ AcpImageContent? _mapImage(d.AcpImageContent block) {
   final cached = _sharedMappedImages[block];
   if (cached != null) return cached;
   final uri = block.uri;
-  final data = block.data;
-  final mimeType = block.mimeType.isEmpty ? null : block.mimeType;
+  var data = block.data;
+  var mimeType = block.mimeType.isEmpty ? null : block.mimeType;
+  if (data.startsWith('data:')) {
+    final separator = data.indexOf(',');
+    final header = separator < 0 ? '' : data.substring(5, separator);
+    if (header.toLowerCase().endsWith(';base64')) {
+      mimeType ??= header.substring(0, header.length - ';base64'.length);
+      data = data.substring(separator + 1);
+    }
+  }
   AcpImageContent? image;
   // Preflight the decoded size from the base64 length before ever decoding, so
   // an oversized payload can never force an unbounded allocation into memory.
@@ -887,9 +926,11 @@ AcpToolCallEntry _mapToolCall(
     Map<String, d.AcpChildActivity> live,
   })?
   sessions,
+  Map<String, d.AcpDisplayTerminal> terminals = const {},
   bool inBackground = false,
   d.AcpLiveBackgroundWatch? liveWatch,
 }) {
+  final childSessionId = d.acpChildSessionId(entry.parentToolCallId);
   final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
       ? entry.mcpUiAttachments
       : extractMcpUiAttachmentsFromToolCall(
@@ -914,33 +955,43 @@ AcpToolCallEntry _mapToolCall(
 
   final diffs = <AcpDiff>[];
   final audio = <AcpAudioClip>[];
-  final (images, outputText) = _extractRawToolOutput(entry.rawOutput);
+  final rawOutputForUser =
+      entry.imageResults == d.AcpToolImageResults.restricted
+      ? null
+      : entry.rawOutput;
+  final (images, outputText, trimmedImages, hiddenRawImage) =
+      _extractRawToolOutput(rawOutputForUser);
   final outputBlocks = <String>[];
   final resources = <AcpResourceRef>[];
   final terminalIds = <String>{};
+  final displayTerminalsById = <String, AcpDisplayTerminal>{};
   final omittedTerminalIds = <String>{};
   final sessionLinks = <String, AcpSessionLink>{};
   for (final content in entry.content) {
     switch (content) {
       case d.AcpToolDiff():
-        diffs.add(
-          AcpDiff.lazy(
-            path: content.path,
-            computeUnifiedDiff: () =>
-                _sharedUnifiedDiffs[content] ??= _buildUnifiedDiff(
-                  path: content.path,
-                  oldText: content.oldText,
-                  newText: content.newText,
-                ),
-            computeLineCounts: () =>
-                _sharedDiffLineCounts[content] ??= countAcpUnifiedDiffLines(
-                  oldText: content.oldText,
-                  newText: content.newText,
-                ),
-            oldText: content.oldText,
-            newText: content.newText,
-          ),
-        );
+        if (content.isV2) {
+          diffs.addAll(_mapV2ToolDiff(content));
+        } else {
+          diffs.add(
+            AcpDiff.lazy(
+              path: content.path,
+              computeUnifiedDiff: () =>
+                  _sharedUnifiedDiffs[content] ??= _buildUnifiedDiff(
+                    path: content.path,
+                    oldText: content.oldText,
+                    newText: content.newText,
+                  ),
+              computeLineCounts: () =>
+                  _sharedDiffLineCounts[content] ??= countAcpUnifiedDiffLines(
+                    oldText: content.oldText,
+                    newText: content.newText,
+                  ),
+              oldText: content.oldText,
+              newText: content.newText,
+            ),
+          );
+        }
       case d.AcpToolContentBlock():
         final inner = content.content;
         if (!_isForUser(inner)) continue;
@@ -964,13 +1015,34 @@ AcpToolCallEntry _mapToolCall(
           }
         }
       case d.AcpToolTerminal(:final terminalId):
-        if (terminalId.isEmpty || terminalIds.contains(terminalId)) continue;
+        if (terminalId.isEmpty ||
+            terminalIds.contains(terminalId) ||
+            displayTerminalsById.containsKey(terminalId)) {
+          continue;
+        }
+        final displayTerminal = _lookupDisplayTerminal(
+          terminals,
+          childSessionId: childSessionId,
+          terminalId: terminalId,
+        );
+        if (displayTerminal != null) {
+          if (terminalIds.length + displayTerminalsById.length <
+              kAcpToolMaxTerminals) {
+            displayTerminalsById[terminalId] = _mapDisplayTerminal(
+              displayTerminal,
+            );
+          } else {
+            omittedTerminalIds.add(terminalId);
+          }
+          continue;
+        }
         // A terminal the agent announced in `_meta.terminal_info` is a display
         // terminal: the agent runs the command and streams its output into
         // the tool call's `_meta`, which the command presentation shows. Only
         // other terminals are ones this client runs through `terminal/create`.
         if (terminalId == entry.streamedTerminalId) continue;
-        if (terminalIds.length < kAcpToolMaxTerminals) {
+        if (terminalIds.length + displayTerminalsById.length <
+            kAcpToolMaxTerminals) {
           terminalIds.add(terminalId);
         } else {
           omittedTerminalIds.add(terminalId);
@@ -1007,6 +1079,20 @@ AcpToolCallEntry _mapToolCall(
         break;
     }
   }
+  if (entry.streamedTerminalId case final streamedId?
+      when streamedId.isNotEmpty &&
+          !displayTerminalsById.containsKey(streamedId) &&
+          terminalIds.length + displayTerminalsById.length <
+              kAcpToolMaxTerminals) {
+    final displayTerminal = _lookupDisplayTerminal(
+      terminals,
+      childSessionId: childSessionId,
+      terminalId: streamedId,
+    );
+    if (displayTerminal != null) {
+      displayTerminalsById[streamedId] = _mapDisplayTerminal(displayTerminal);
+    }
+  }
 
   final rawInput = _formatCached(
     _sharedFormattedInputs,
@@ -1038,9 +1124,11 @@ AcpToolCallEntry _mapToolCall(
   final hasInlineMcpUi = rawMcpUiAttachments.any(
     (attachment) => attachment.inlineResource != null,
   );
-  final rawOutputForDisplay = hasInlineMcpUi
-      ? _stripMcpUiResourcesFromRawOutput(entry.rawOutput)
-      : entry.rawOutput;
+  final rawOutputForDisplay = hiddenRawImage
+      ? null
+      : hasInlineMcpUi
+      ? _stripMcpUiResourcesFromRawOutput(rawOutputForUser)
+      : rawOutputForUser;
   final formattedOutput =
       visibleOutputBlocks.isEmpty && images.isEmpty && audio.isEmpty
       ? (identical(rawOutputForDisplay, entry.rawOutput)
@@ -1110,11 +1198,15 @@ AcpToolCallEntry _mapToolCall(
       ? rawVisibleOutputBlocks
       : const <String>[];
   final terminalIdList = terminalIds.toList();
+  final displayTerminalList = displayTerminalsById.values.toList(
+    growable: false,
+  );
   final subject = extractAcpToolSubject(
     entry,
     inputMap: inputMap,
     diffs: diffs,
     title: resolvedTitle,
+    displayTerminals: displayTerminalList,
   );
   final extractedReason = extractAcpToolReason(
     entry,
@@ -1139,6 +1231,7 @@ AcpToolCallEntry _mapToolCall(
     diffs: diffs,
     locations: mappedLocations,
     terminalIds: terminalIdList,
+    displayTerminals: displayTerminalList,
     maxToolTextChars: kAcpMapperMaxToolTextChars,
     promotedReason: extractedReason.reason,
     consumedReasonKey: extractedReason.consumedInputKey,
@@ -1152,7 +1245,7 @@ AcpToolCallEntry _mapToolCall(
     id: acpPresentationEntryId(entry),
     parentToolCallId: entry.parentToolCallId,
     isSubagent: entry.isSubagent,
-    sessionId: d.acpChildSessionId(entry.parentToolCallId),
+    sessionId: childSessionId,
     toolCall: AcpToolCall(
       id: entry.toolCallId,
       title: resolvedTitle,
@@ -1177,18 +1270,66 @@ AcpToolCallEntry _mapToolCall(
       isStreaming: isStreaming,
       backgroundStatusLabel:
           watchStatusLabel ?? (inBackground ? 'in background' : null),
+      canCancel: entry.canCancel,
       presentation: presentation,
       resources: resources,
       mcpUiAttachments: mcpUiAttachments,
       terminalIds: terminalIdList,
+      displayTerminals: displayTerminalList,
       omittedTerminalCount: omittedTerminalIds.length,
       sessionLinks: sessionLinks.values.toList(growable: false),
       locations: mappedLocations,
       diffs: diffs,
-      images: images,
+      images: _readImagePreviews(entry, presentation, images, trimmedImages),
       audio: audio,
     ),
   );
+}
+
+/// A completed read can outlive its embedded image bytes in bounded history.
+/// Only pair a single result with an unambiguous raster file on this host.
+List<AcpImageContent> _readImagePreviews(
+  d.AcpToolCallEntry entry,
+  AcpToolPresentation? presentation,
+  List<AcpImageContent> images,
+  int trimmedImages,
+) {
+  if (presentation is! AcpReadToolPresentation ||
+      entry.status != d.AcpToolStatus.completed ||
+      images.length + trimmedImages > 1 ||
+      entry.imageResults == d.AcpToolImageResults.restricted ||
+      entry.imageResults == d.AcpToolImageResults.multiple ||
+      (images.isEmpty &&
+          trimmedImages == 0 &&
+          entry.imageResults != d.AcpToolImageResults.single)) {
+    return images;
+  }
+  // Prefer the link the user can open: the input may be relative even when
+  // the agent reports an absolute location for the same file.
+  final path = entry.locations.firstOrNull?.path ?? presentation.filePath;
+  if (path == null ||
+      !isPreviewableImageFileName(path) ||
+      isSvgFileName(path) ||
+      path.startsWith('//') ||
+      path.startsWith(r'\\') ||
+      entry.locations.any((location) => location.path != path)) {
+    return images;
+  }
+  // POSIX paths from tools are literal: do not decode '%' or strip '#'.
+  final uri = path.startsWith('/') ? path : normalizeSftpAbsolutePath(path);
+  if (uri == null) return images;
+  final image = images.firstOrNull;
+  final source = image?.uri;
+  if (source != null &&
+      (source.startsWith('/') || source.startsWith('file:'))) {
+    return images;
+  }
+  final embedded =
+      image?.dataUri ??
+      (source != null && source.startsWith('data:') ? source : null);
+  return [
+    AcpImageContent(uri: uri, dataUri: embedded, mimeType: image?.mimeType),
+  ];
 }
 
 /// [formatAcpToolPayload] memoised per decoded JSON payload object, which the
@@ -1208,39 +1349,40 @@ AcpToolCallEntry _mapToolCall(
   );
 }
 
-(List<AcpImageContent>, List<String>) _extractRawToolOutput(Object? rawOutput) {
+(List<AcpImageContent>, List<String>, int, bool) _extractRawToolOutput(
+  Object? rawOutput,
+) {
   const maxImages = 8;
   const maxNodes = 256;
   final images = <AcpImageContent>[];
   final output = <String>[];
   var visitedNodes = 0;
+  var trimmedImages = 0;
+  var hiddenImage = false;
 
   void visit(Object? value, int depth) {
     if (visitedNodes++ >= maxNodes || value == null || depth > 6) return;
     if (value is Map) {
       final map = value;
       if (map['type']?.toString().toLowerCase() == 'image') {
+        if (map['annotations'] case {'audience': final List audience}
+            when audience.isNotEmpty && !audience.contains('user')) {
+          hiddenImage = true;
+          return;
+        }
         if (images.length >= maxImages) return;
-        var data = map['data'] is String ? map['data']! as String : '';
-        var mimeType = map['mimeType'] is String
+        final data = map['data'] is String ? map['data']! as String : '';
+        final mimeType = map['mimeType'] is String
             ? map['mimeType']! as String
             : (map['mime_type'] is String ? map['mime_type']! as String : '');
         final uri = map['uri'] is String ? map['uri']! as String : null;
-        if (data.startsWith('data:')) {
-          final separator = data.indexOf(',');
-          final header = separator < 0 ? '' : data.substring(5, separator);
-          if (separator >= 0 && header.toLowerCase().endsWith(';base64')) {
-            if (mimeType.isEmpty) {
-              mimeType = header.substring(0, header.length - ';base64'.length);
-            }
-            data = data.substring(separator + 1);
-          }
-        }
         final image = _mapImage(
           d.AcpImageContent(data: data, mimeType: mimeType, uri: uri),
         );
         if (image != null && !images.contains(image)) {
           images.add(image);
+        } else if (image == null && map['_truncated'] == true) {
+          trimmedImages++;
         }
         return;
       }
@@ -1277,7 +1419,7 @@ AcpToolCallEntry _mapToolCall(
   }
 
   visit(rawOutput, 0);
-  return (images, output);
+  return (images, output, trimmedImages, hiddenImage);
 }
 
 bool _isRawMcpUiResourceEntry(Map<Object?, Object?> map) {
@@ -1400,7 +1542,340 @@ String _watchStatusLabel(d.AcpBackgroundWatchKind kind) => switch (kind) {
   d.AcpBackgroundWatchKind.workflow => 'in background',
   d.AcpBackgroundWatchKind.schedule ||
   d.AcpBackgroundWatchKind.cron => 'scheduled',
+  d.AcpBackgroundWatchKind.swarm => 'in swarm',
 };
+
+d.AcpDisplayTerminal? _lookupDisplayTerminal(
+  Map<String, d.AcpDisplayTerminal> terminals, {
+  required String? childSessionId,
+  required String terminalId,
+}) {
+  if (terminals.isEmpty || terminalId.isEmpty) return null;
+  if (childSessionId != null) {
+    final scoped =
+        'term\u0000${childSessionId.length}:$childSessionId$terminalId';
+    if (terminals[scoped] case final found?) return found;
+  }
+  return terminals[terminalId];
+}
+
+AcpDisplayTerminal _mapDisplayTerminal(d.AcpDisplayTerminal terminal) =>
+    AcpDisplayTerminal(
+      terminalId: terminal.terminalId,
+      command: terminal.command,
+      cwd: terminal.cwd,
+      output: terminal.output,
+      outputTruncated: terminal.outputTruncated,
+      exited: terminal.exitStatus != null,
+      exitCode: terminal.exitStatus?.exitCode,
+      signal: terminal.exitStatus?.signal,
+      canCancel: terminal.canCancel,
+    );
+
+AcpPlan? _mapFilePlan(Map<String, Object?> fields) {
+  final rawUri = (fields['uri'] as String?)?.trim();
+  final uri = (rawUri != null && rawUri.isNotEmpty) ? rawUri : null;
+  var path = (fields['path'] as String?)?.trim();
+  if (path != null && path.isEmpty) path = null;
+  if (path == null && uri != null) {
+    final parsed = Uri.tryParse(uri);
+    if (parsed != null && parsed.scheme == 'file' && parsed.path.isNotEmpty) {
+      path = Uri.decodeComponent(parsed.path);
+    }
+  }
+  if (uri == null && path == null) return null;
+  return AcpPlan(path: path, uri: uri);
+}
+
+List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
+  final changes = List<AcpDiffChange>.unmodifiable(<AcpDiffChange>[
+    for (final change in diff.changes)
+      AcpDiffChange(
+        operation: change.operation,
+        path: change.path,
+        oldPath: change.oldPath,
+        fileType: change.fileType,
+        mimeType: change.mimeType,
+      ),
+  ]);
+  final fallbackPath = diff.path.isNotEmpty
+      ? diff.path
+      : (changes.isNotEmpty ? changes.first.path : 'changes');
+  final rawPatch = diff.patch;
+  final patchText = rawPatch?.text.replaceAll('\r\n', '\n').trimRight();
+  if (rawPatch == null || patchText == null || patchText.trim().isEmpty) {
+    final label = changes.length > 1
+        ? '${changes.length} files changed'
+        : fallbackPath;
+    return <AcpDiff>[AcpDiff(path: label, unifiedDiff: '', changes: changes)];
+  }
+
+  final boundedPatch = _bound(patchText, kAcpMapperMaxDiffSourceChars * 2);
+  final patchFormat = rawPatch.format;
+
+  // Bare `@@ ` hunk-only patch without `diff --git` or `---`/`+++` headers:
+  // synthesize absolute-path headers from `changes[0]` without `a/`/`b/`.
+  final hasGitHeader = RegExp(
+    r'^diff --git\s+',
+    multiLine: true,
+  ).hasMatch(boundedPatch);
+  final hasFileHeaders =
+      RegExp(r'^---\s+', multiLine: true).hasMatch(boundedPatch) &&
+      RegExp(r'^\+\+\+\s+', multiLine: true).hasMatch(boundedPatch);
+  final hasHunkHeader = RegExp(
+    r'^@@\s',
+    multiLine: true,
+  ).hasMatch(boundedPatch);
+
+  if (!hasGitHeader && !hasFileHeaders && hasHunkHeader) {
+    final primary = changes.firstOrNull;
+    final targetPath = (primary != null && primary.path.isNotEmpty)
+        ? primary.path
+        : fallbackPath;
+    final oldHeader = switch (primary?.operation) {
+      'add' => '/dev/null',
+      'move' ||
+      'copy' when primary?.oldPath?.isNotEmpty ?? false => primary!.oldPath!,
+      _ => targetPath,
+    };
+    final newHeader = primary?.operation == 'delete' ? '/dev/null' : targetPath;
+    final normalized = '--- $oldHeader\n+++ $newHeader\n$boundedPatch';
+    return <AcpDiff>[
+      AcpDiff(
+        path: targetPath,
+        unifiedDiff: normalized,
+        changes: changes,
+        patchFormat: patchFormat,
+      ),
+    ];
+  }
+
+  final sections = _splitV2PatchSections(boundedPatch);
+  if (sections.length <= 1) {
+    final section = sections.isEmpty ? boundedPatch : sections.single;
+    final extractedPath = _extractV2PatchPath(section);
+    if (changes.length <= 1) {
+      final resolvedPath = changes.isNotEmpty && changes.first.path.isNotEmpty
+          ? changes.first.path
+          : (extractedPath ?? fallbackPath);
+      return <AcpDiff>[
+        AcpDiff(
+          path: resolvedPath,
+          unifiedDiff: section,
+          changes: changes,
+          patchFormat: patchFormat,
+        ),
+      ];
+    }
+    final matched = <AcpDiffChange>[];
+    final unmatched = <AcpDiffChange>[];
+    for (final change in changes) {
+      if (extractedPath != null &&
+          _v2ChangeMatchesPath(change, extractedPath)) {
+        matched.add(change);
+      } else {
+        unmatched.add(change);
+      }
+    }
+    final resolvedPath = matched.isNotEmpty && matched.first.path.isNotEmpty
+        ? matched.first.path
+        : (extractedPath ?? fallbackPath);
+    return <AcpDiff>[
+      AcpDiff(
+        path: resolvedPath,
+        unifiedDiff: section,
+        changes: List<AcpDiffChange>.unmodifiable(
+          matched.isNotEmpty ? matched : changes,
+        ),
+        patchFormat: patchFormat,
+      ),
+      if (matched.isNotEmpty && unmatched.isNotEmpty)
+        AcpDiff(
+          path: unmatched.length == 1
+              ? unmatched.first.path
+              : '${unmatched.length} files changed',
+          unifiedDiff: '',
+          changes: List<AcpDiffChange>.unmodifiable(unmatched),
+        ),
+    ];
+  }
+
+  final matchedChangeIndices = <int>{};
+  final result = <AcpDiff>[];
+  for (final section in sections) {
+    final extractedPath = _extractV2PatchPath(section);
+    final sectionChanges = <AcpDiffChange>[];
+    if (extractedPath != null) {
+      for (var i = 0; i < changes.length; i++) {
+        if (matchedChangeIndices.contains(i)) continue;
+        if (_v2ChangeMatchesPath(changes[i], extractedPath)) {
+          matchedChangeIndices.add(i);
+          sectionChanges.add(changes[i]);
+        }
+      }
+    }
+    final resolvedPath =
+        sectionChanges.isNotEmpty && sectionChanges.first.path.isNotEmpty
+        ? sectionChanges.first.path
+        : (extractedPath ?? fallbackPath);
+    result.add(
+      AcpDiff(
+        path: resolvedPath,
+        unifiedDiff: section,
+        changes: List<AcpDiffChange>.unmodifiable(sectionChanges),
+        patchFormat: patchFormat,
+      ),
+    );
+  }
+  final unmatched = <AcpDiffChange>[
+    for (var i = 0; i < changes.length; i++)
+      if (!matchedChangeIndices.contains(i)) changes[i],
+  ];
+  if (unmatched.isNotEmpty) {
+    result.add(
+      AcpDiff(
+        path: unmatched.length == 1
+            ? unmatched.first.path
+            : '${unmatched.length} files changed',
+        unifiedDiff: '',
+        changes: List<AcpDiffChange>.unmodifiable(unmatched),
+      ),
+    );
+  }
+  return result;
+}
+
+List<String> _splitV2PatchSections(String patch) {
+  final gitStarts = RegExp(
+    r'^diff --git\s+',
+    multiLine: true,
+  ).allMatches(patch).map((m) => m.start).toList(growable: false);
+  if (gitStarts.length > 1) {
+    return <String>[
+      for (var i = 0; i < gitStarts.length; i++)
+        patch
+            .substring(
+              gitStarts[i],
+              i + 1 < gitStarts.length ? gitStarts[i + 1] : patch.length,
+            )
+            .trimRight(),
+    ];
+  }
+  final fileHeaderStarts = RegExp(
+    r'^---\s+.+\n\+\+\+\s+.+$',
+    multiLine: true,
+  ).allMatches(patch).map((m) => m.start).toList(growable: false);
+  if (fileHeaderStarts.length > 1) {
+    return <String>[
+      for (var i = 0; i < fileHeaderStarts.length; i++)
+        patch
+            .substring(
+              fileHeaderStarts[i],
+              i + 1 < fileHeaderStarts.length
+                  ? fileHeaderStarts[i + 1]
+                  : patch.length,
+            )
+            .trimRight(),
+    ];
+  }
+  return <String>[patch];
+}
+
+bool _v2ChangeMatchesPath(AcpDiffChange change, String extractedPath) {
+  if (change.path == extractedPath || change.oldPath == extractedPath) {
+    return true;
+  }
+  if (!extractedPath.startsWith('/') &&
+      (change.path.endsWith('/$extractedPath') ||
+          (change.oldPath?.endsWith('/$extractedPath') ?? false))) {
+    return true;
+  }
+  return false;
+}
+
+String _cleanPatchHeaderPath(
+  String raw, {
+  required bool stripAbPrefix,
+  required String abPrefix,
+}) {
+  var value = raw.trim();
+  final tabIndex = value.indexOf('\t');
+  if (tabIndex >= 0) {
+    value = value.substring(0, tabIndex).trim();
+  }
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.substring(1, value.length - 1);
+  }
+  if (stripAbPrefix && !value.startsWith('/') && value.startsWith(abPrefix)) {
+    value = value.substring(abPrefix.length);
+  }
+  return value;
+}
+
+String? _extractV2PatchPath(String section) {
+  final usesAb = RegExp(
+    r'^diff --git\s+"?a/[^\s"]+"?\s+"?b/[^\s"]+"?',
+    multiLine: true,
+  ).hasMatch(section);
+
+  final newMatch = RegExp(
+    r'^\+\+\+\s+(.+)$',
+    multiLine: true,
+  ).firstMatch(section);
+  if (newMatch != null) {
+    final path = _cleanPatchHeaderPath(
+      newMatch.group(1)!,
+      stripAbPrefix: usesAb,
+      abPrefix: 'b/',
+    );
+    if (path.isNotEmpty && path != '/dev/null') return path;
+  }
+
+  final oldMatch = RegExp(r'^---\s+(.+)$', multiLine: true).firstMatch(section);
+  if (oldMatch != null) {
+    final path = _cleanPatchHeaderPath(
+      oldMatch.group(1)!,
+      stripAbPrefix: usesAb,
+      abPrefix: 'a/',
+    );
+    if (path.isNotEmpty && path != '/dev/null') return path;
+  }
+
+  for (final header in const ['rename to ', 'copy to ']) {
+    final match = RegExp(
+      '^${RegExp.escape(header)}(.+)\$',
+      multiLine: true,
+    ).firstMatch(section);
+    if (match != null) {
+      final path = _cleanPatchHeaderPath(
+        match.group(1)!,
+        stripAbPrefix: false,
+        abPrefix: '',
+      );
+      if (path.isNotEmpty) return path;
+    }
+  }
+
+  final gitMatch = RegExp(
+    r'^diff --git\s+(".*?"|\S+)\s+(".*?"|\S+)',
+    multiLine: true,
+  ).firstMatch(section);
+  if (gitMatch != null) {
+    final right = _cleanPatchHeaderPath(
+      gitMatch.group(2)!,
+      stripAbPrefix: usesAb,
+      abPrefix: 'b/',
+    );
+    if (right.isNotEmpty && right != '/dev/null') return right;
+    final left = _cleanPatchHeaderPath(
+      gitMatch.group(1)!,
+      stripAbPrefix: usesAb,
+      abPrefix: 'a/',
+    );
+    if (left.isNotEmpty && left != '/dev/null') return left;
+  }
+  return null;
+}
 
 /// Formats opaque ACP tool input/output as bounded, YAML-like text and reports
 /// whether the payload is structured, including JSON encoded inside a string.
@@ -2167,6 +2642,10 @@ AcpPlanItemStatus _mapPlanStatus(d.AcpPlanStatus status) =>
     switch (status.value) {
       'in_progress' => AcpPlanItemStatus.inProgress,
       'completed' => AcpPlanItemStatus.completed,
+      'cancelled' ||
+      'canceled' ||
+      'skipped' ||
+      'failed' => AcpPlanItemStatus.skipped,
       _ => AcpPlanItemStatus.pending,
     };
 
@@ -2178,13 +2657,10 @@ AcpPlanPriority? _mapPlanPriority(d.AcpPlanPriority priority) =>
       _ => null,
     };
 
-AcpUsage? _mapUsage(d.AcpUsageUpdate? usage) {
-  if (usage == null) {
-    return null;
-  }
-  final window = usage.size >= 0 ? usage.size : null;
-  final used = usage.used >= 0 ? usage.used : null;
-  final cost = usage.extensions['cost'];
+AcpUsage? _mapUsage(d.AcpUsageUpdate? usage, {d.AcpTokenUsage? lastTurnUsage}) {
+  final window = usage != null && usage.size >= 0 ? usage.size : null;
+  final used = usage != null && usage.used >= 0 ? usage.used : null;
+  final cost = usage?.extensions['cost'];
   final amount = cost is Map ? cost['amount'] : null;
   final currency = cost is Map ? cost['currency'] : null;
   final validCost =
@@ -2193,15 +2669,42 @@ AcpUsage? _mapUsage(d.AcpUsageUpdate? usage) {
       amount >= 0 &&
       currency is String &&
       currency.trim().isNotEmpty;
-  if (window == null && used == null && !validCost) {
-    return null;
-  }
-  return AcpUsage(
+  final turnTotal = lastTurnUsage != null && lastTurnUsage.totalTokens >= 0
+      ? lastTurnUsage.totalTokens
+      : null;
+  final input = lastTurnUsage != null && lastTurnUsage.inputTokens >= 0
+      ? lastTurnUsage.inputTokens
+      : null;
+  final output = lastTurnUsage != null && lastTurnUsage.outputTokens >= 0
+      ? lastTurnUsage.outputTokens
+      : null;
+  final thought =
+      lastTurnUsage?.thoughtTokens != null && lastTurnUsage!.thoughtTokens! >= 0
+      ? lastTurnUsage.thoughtTokens
+      : null;
+  final cachedRead =
+      lastTurnUsage?.cachedReadTokens != null &&
+          lastTurnUsage!.cachedReadTokens! >= 0
+      ? lastTurnUsage.cachedReadTokens
+      : null;
+  final cachedWrite =
+      lastTurnUsage?.cachedWriteTokens != null &&
+          lastTurnUsage!.cachedWriteTokens! >= 0
+      ? lastTurnUsage.cachedWriteTokens
+      : null;
+  final mapped = AcpUsage(
     contextWindow: window,
     contextUsedTokens: used,
     costAmount: validCost ? amount : null,
     currency: validCost ? currency.trim() : null,
+    turnTotalTokens: turnTotal,
+    inputTokens: input,
+    outputTokens: output,
+    thoughtTokens: thought,
+    cachedReadTokens: cachedRead,
+    cachedWriteTokens: cachedWrite,
   );
+  return mapped.hasData ? mapped : null;
 }
 
 AcpStatusEntry? _mapFatalStatus(d.AcpSessionState state) {

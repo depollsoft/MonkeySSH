@@ -94,11 +94,12 @@ type handoffScope struct {
 
 // handoffAgent is how the client says one agent is started.
 type handoffAgent struct {
-	ID         string   `json:"id"`
-	Label      string   `json:"label"`
-	Aliases    []string `json:"aliases,omitempty"`
-	ProviderID string   `json:"providerId"`
-	Command    string   `json:"command,omitempty"`
+	ID          string   `json:"id"`
+	Label       string   `json:"label"`
+	Aliases     []string `json:"aliases,omitempty"`
+	ProviderID  string   `json:"providerId"`
+	Command     string   `json:"command,omitempty"`
+	SafeCommand string   `json:"safeCommand,omitempty"`
 	// Problem says why the agent cannot be started, for the calling agent.
 	Problem string `json:"problem,omitempty"`
 }
@@ -138,6 +139,11 @@ func (c *handoffConfig) valid() bool {
 				strings.ContainsRune(agent.Command, 0)) {
 			return false
 		}
+		if agent.SafeCommand != "" &&
+			(strings.TrimSpace(agent.SafeCommand) == "" || len(agent.SafeCommand) > 8192 ||
+				strings.ContainsRune(agent.SafeCommand, 0)) {
+			return false
+		}
 	}
 	return true
 }
@@ -164,6 +170,10 @@ type handoffBridgeState struct {
 	configured chan struct{}
 	tasks      []*handoffTask
 	nextTask   int
+	// knownOptions remembers the live session options (models, thought levels,
+	// modes, and config options) each agent last advertised in session/new on
+	// this bridge, keyed by agent id.
+	knownOptions map[string]handoffSessionOptions
 	// launching counts, per session, the agents being started for a task.
 	launching map[string]int
 	// stopGen increments whenever a session is stopped, cancelling launches
@@ -193,6 +203,7 @@ func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
 			setups:         map[string]string{},
 			sessionConfigs: map[string]*handoffConfig{},
 			configured:     make(chan struct{}),
+			knownOptions:   map[string]handoffSessionOptions{},
 			wakers:         map[string]bool{},
 			launching:      map[string]int{},
 			stopGen:        map[string]uint64{},
@@ -297,6 +308,12 @@ func (b *acpBridge) forgetHandoffSetup(requestID string) {
 // isHandoffMcpServer reports whether an mcpServers entry is the handoff
 // server the bridge wrote, which the MCP UI proxy leaves alone.
 func isHandoffMcpServer(fields map[string]json.RawMessage) bool {
+	if rawType, ok := fields["type"]; ok {
+		var serverType string
+		if json.Unmarshal(rawType, &serverType) == nil && serverType != "" && serverType != "stdio" {
+			return false
+		}
+	}
 	var args []string
 	if json.Unmarshal(fields["args"], &args) != nil || len(args) == 0 {
 		return false
@@ -331,8 +348,16 @@ func (b *acpBridge) rewriteHandoffMcpServers(raw json.RawMessage, requestID stri
 	changed := false
 	for _, server := range servers {
 		var fields map[string]json.RawMessage
+		var serverType string
 		var command string
-		if json.Unmarshal(server, &fields) != nil ||
+		if json.Unmarshal(server, &fields) != nil {
+			out = append(out, server)
+			continue
+		}
+		if rawType, ok := fields["type"]; ok {
+			_ = json.Unmarshal(rawType, &serverType)
+		}
+		if (serverType != "" && serverType != "stdio") ||
 			json.Unmarshal(fields["command"], &command) != nil ||
 			command != handoffMarkerCommand {
 			out = append(out, server)
@@ -377,6 +402,9 @@ func (b *acpBridge) handoffMcpServer(
 	exe, exeArgs, err := handoffCommandSpec(socketPath, args[0])
 	if err != nil {
 		return nil, false
+	}
+	if rawType, hasType := fields["type"]; (!hasType || string(bytes.TrimSpace(rawType)) == "null") && b.isAcpV2() {
+		fields["type"] = json.RawMessage(`"stdio"`)
 	}
 	fields["command"], _ = json.Marshal(exe)
 	fields["args"], _ = json.Marshal(exeArgs)
@@ -516,6 +544,10 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 		b.mu.Unlock()
 		if !autoApprove {
 			state.downgradeSessionPermissions(b, config.SessionID)
+		} else {
+			// Ensure downgraded child tasks keep their explicit Ask override
+			// even when the parent session enables auto-approval.
+			state.reapplyChildAskOverrides(b)
 		}
 		if anyAgent && config.Enabled {
 			// An any-agent chat's provider starts the agents itself.
@@ -624,7 +656,7 @@ type handoffMcpTool struct {
 }
 
 const handoffMcpInstructions = "MonkeySSH can hand work to the other coding agents installed on this " +
-	"machine (for example Claude Code, Codex, Copilot, Antigravity or OpenCode). Use these tools when " +
+	"machine (for example Claude Code, Codex, Copilot CLI, Antigravity or OpenCode). Use these tools when " +
 	"the user asks for another agent or model by name, or wants a second opinion or an independent " +
 	"review from a different agent. For ordinary subtasks use your own subagent tools. Call " +
 	"list_agents before the first delegate_task. The user sees a handed-off agent working inside " +
@@ -653,23 +685,75 @@ var handoffTaskIDSchema = map[string]any{
 	"description": "The task id delegate_task returned.",
 }
 
+var handoffModelSchema = map[string]any{
+	"type": "string",
+	"description": "Optional model id or display name for the agent to use. " +
+		"Leave out to keep the current/default model.",
+}
+
+var handoffThoughtLevelSchema = map[string]any{
+	"type": "string",
+	"description": "Optional reasoning / thinking effort level (for example \"low\", \"medium\", " +
+		"\"high\", or a display name) for the agent to use.",
+}
+
+var handoffModeSchema = map[string]any{
+	"type": "string",
+	"description": "Optional session mode id or display name (for example \"plan\", \"code\", or " +
+		"\"ask\") for the agent to use.",
+}
+
+var handoffConfigOptionsSchema = map[string]any{
+	"type": "object",
+	"description": "Optional map of additional ACP session config options (keyed by config id or " +
+		"name) to string or boolean values.",
+	"additionalProperties": map[string]any{
+		"oneOf": []map[string]any{
+			{"type": "string"},
+			{"type": "boolean"},
+		},
+	},
+}
+
+var handoffTimeoutSchema = map[string]any{
+	"type":    "integer",
+	"minimum": 1,
+	"maximum": 3600,
+	"description": "Optional maximum seconds to let the agent work on this turn before " +
+		"cancelling it automatically (1 to 3600). Unlike wait_seconds, which only limits how " +
+		"long this tool call waits, timeout_seconds enforces a hard deadline on the task turn.",
+}
+
 var handoffMcpTools = []handoffMcpTool{
 	{
 		Name:  "list_agents",
 		Title: "List agents",
 		Description: "List the other coding agents on this machine that can take a task through " +
-			"delegate_task, and the tasks this conversation has handed off so far.",
-		InputSchema: handoffObjectSchema([]string{}, map[string]any{}),
+			"delegate_task, their known models/options, and the tasks this conversation has handed " +
+			"off so far. Pass `agent` (optionally with `probe: true`) to inspect an agent's live " +
+			"models, thought levels, modes, and config options.",
+		InputSchema: handoffObjectSchema([]string{}, map[string]any{
+			"agent": map[string]any{
+				"type":        "string",
+				"description": "Optional agent id to inspect in detail (models, thought levels, modes, config options).",
+			},
+			"probe": map[string]any{
+				"type": "boolean",
+				"description": "When true, briefly starts the agent (with auto-approval disabled) to " +
+					"discover live models, thought levels, modes, and config options if not already known. " +
+					"Pass `agent` to probe one agent quickly.",
+			},
+		}),
 	},
 	{
 		Name:  "delegate_task",
 		Title: "Hand off a task",
 		Description: "Hand a task to another coding agent on this machine. It works in this " +
-			"conversation's working directory and starts with only `task`: none of this " +
-			"conversation's history, so include what it needs (the goal, " +
-			"the files that matter, constraints, what to report back). Returns a task id at once. " +
-			"When the agent finishes, its final message arrives in this conversation as a new " +
-			"message, so do not poll: carry on with other work, or end your turn if nothing is left.",
+			"conversation's working directory (or `cwd` if given) and starts with only `task`: none " +
+			"of this conversation's history, so include what it needs (the goal, the files that " +
+			"matter, constraints, what to report back). Returns a task id at once. When the agent " +
+			"finishes, its final message arrives in this conversation as a new message, so do not " +
+			"poll: carry on with other work, or end your turn if nothing is left.",
 		InputSchema: handoffObjectSchema([]string{"agent", "task", "summary"}, map[string]any{
 			"agent": map[string]any{
 				"type":        "string",
@@ -685,7 +769,24 @@ var handoffMcpTools = []handoffMcpTool{
 				"type":        "string",
 				"description": "A short summary of the task (a few words), shown to the user.",
 			},
-			"wait_seconds": handoffWaitSchema,
+			"model":          handoffModelSchema,
+			"thought_level":  handoffThoughtLevelSchema,
+			"mode":           handoffModeSchema,
+			"config_options": handoffConfigOptionsSchema,
+			"cwd": map[string]any{
+				"type": "string",
+				"description": "Optional working directory for the agent (absolute, ~-prefixed, or " +
+					"relative to this conversation's working directory). Leave out to use this " +
+					"conversation's directory.",
+			},
+			"auto_approve": map[string]any{
+				"type": "boolean",
+				"description": "Optional permission override. Pass false to require user approval " +
+					"even when this conversation auto-approves permissions. Cannot enable " +
+					"auto-approval when this conversation requires approval.",
+			},
+			"timeout_seconds": handoffTimeoutSchema,
+			"wait_seconds":    handoffWaitSchema,
 		}),
 	},
 	{
@@ -705,14 +806,21 @@ var handoffMcpTools = []handoffMcpTool{
 		Title: "Reply to a handed-off task",
 		Description: "Send a follow-up message to the agent of a handed-off task. It keeps its " +
 			"context for a while after it finishes, so use this to answer its question, respond to " +
-			"its result or ask for more. The reply arrives the same way as the first result.",
+			"its result or ask for more. You can optionally switch `model`, `thought_level`, " +
+			"`mode`, or `config_options` before the follow-up turn. The reply arrives the same way " +
+			"as the first result.",
 		InputSchema: handoffObjectSchema([]string{"task_id", "message"}, map[string]any{
 			"task_id": handoffTaskIDSchema,
 			"message": map[string]any{
 				"type":        "string",
 				"description": "The message for the other agent.",
 			},
-			"wait_seconds": handoffWaitSchema,
+			"model":           handoffModelSchema,
+			"thought_level":   handoffThoughtLevelSchema,
+			"mode":            handoffModeSchema,
+			"config_options":  handoffConfigOptionsSchema,
+			"timeout_seconds": handoffTimeoutSchema,
+			"wait_seconds":    handoffWaitSchema,
 		}),
 	},
 	{

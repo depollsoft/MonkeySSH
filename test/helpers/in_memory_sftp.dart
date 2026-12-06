@@ -262,6 +262,18 @@ class InMemorySftpClient extends Fake implements SftpClient {
   }
 
   @override
+  Future<void> renameNoReplace(String oldPath, String newPath) async {
+    if (files.containsKey(newPath) ||
+        links.containsKey(newPath) ||
+        directories.contains(newPath)) {
+      // Standard SFTP v3 SSH_FXP_RENAME refuses any existing destination.
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+    }
+    await rename(oldPath, newPath);
+  }
+
+  @override
   Future<void> rename(String oldPath, String newPath) async {
     if (directories.contains(newPath)) {
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.

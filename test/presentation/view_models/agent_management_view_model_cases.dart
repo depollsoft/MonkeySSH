@@ -22,12 +22,14 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     late AgentManagementViewModel model;
     late List<AgentRuntimeInfo> runtimes;
     late bool permitted;
+    late int providerRefreshes;
     late List<String> failures;
     late List<String> bulkFailures;
     setUp(() {
       service = _Service();
       session = _Session();
       permitted = true;
+      providerRefreshes = 0;
       failures = [];
       bulkFailures = [];
       runtimes = [
@@ -51,6 +53,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           session,
           any(),
           forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
         ),
       ).thenAnswer((_) async => {});
       model = AgentManagementViewModel(
@@ -72,7 +76,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         },
         canManageAgents: () async => permitted,
         onRuntimesRefreshed: (_) {},
-        onProvidersRefreshed: () {},
+        onProvidersRefreshed: () => providerRefreshes++,
         showActionResult: (_, result) async => failures.add(result.output),
         showBulkFailures: (labels) async => bulkFailures.addAll(labels),
       );
@@ -85,11 +89,25 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     test('only a requested refresh forces a usage read', () async {
       model.initialize();
       await pumpEventQueue();
-      verify(() => service.readUsage(session, any())).called(1);
+      verify(
+        () => service.readUsage(
+          session,
+          any(),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).called(1);
       await model.refresh();
       await pumpEventQueue();
-      verify(() => service.readUsage(session, any(), forceRefresh: true))
-          .called(1);
+      verify(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: true,
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).called(1);
     });
 
     test('a refresh that fails outright keeps the rows on screen', () async {
@@ -135,6 +153,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             session,
             any(),
             forceRefresh: any(named: 'forceRefresh'),
+            shouldContinue: any(named: 'shouldContinue'),
+            onUpdate: any(named: 'onUpdate'),
           ),
         ).thenAnswer((_) async {
           usageStarted.complete();
@@ -160,6 +180,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             session,
             any(),
             forceRefresh: any(named: 'forceRefresh'),
+            shouldContinue: any(named: 'shouldContinue'),
+            onUpdate: any(named: 'onUpdate'),
           ),
         ).called(1);
       },
@@ -348,6 +370,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           session,
           any(),
           forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
         ),
       );
     });
@@ -498,9 +522,12 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       },
     );
 
-    test('output keeps only the latest 1200 characters', () async {
+    test('live output redraws in place until the action ends', () async {
       await model.refresh();
       final runtime = runtimes.first;
+      final started = Completer<void>();
+      final result = Completer<AgentRuntimeActionResult>();
+      late void Function(String) output;
       when(
         () => service.installOrUpdate(
           session,
@@ -509,15 +536,28 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           current: runtime,
           onOutput: any(named: 'onOutput'),
         ),
-      ).thenAnswer((invocation) async {
-        final output =
-            invocation.namedArguments[#onOutput] as void Function(String);
-        output('x' * 1200);
-        output('end');
-        return const AgentRuntimeActionResult(succeeded: true, output: 'done');
+      ).thenAnswer((invocation) {
+        output = invocation.namedArguments[#onOutput] as void Function(String);
+        started.complete();
+        return result.future;
       });
-      await model.runAction(runtime);
-      expect(model.actionOutput[runtime.definition.id], '${'x' * 1197}end');
+      final action = model.runAction(runtime);
+      await started.future;
+      var notifications = 0;
+      model.addListener(() => notifications++);
+      // The frames of the spinner OpenCode's upgrade draws without a TTY.
+      output('\x1b[999D\x1b[J◐  Upgrading');
+      output('\x1b[999D\x1b[J◓  Upgrading.');
+      expect(model.actionOutput[runtime.definition.id]?.text, '◓  Upgrading.');
+      // Only the first text changes the row; the terminal view repaints the
+      // frames after it.
+      expect(notifications, 1);
+
+      result.complete(
+        const AgentRuntimeActionResult(succeeded: true, output: 'done'),
+      );
+      await action;
+      expect(model.actionOutput, isEmpty);
       expect(failures, isEmpty);
       expect(model.busy, isFalse);
     });
@@ -543,6 +583,150 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         status: AgentRuntimeStatus.updateAvailable,
       );
       expect(agentStatusPresentation(unknown, scheme).label, 'Update v? → v?');
+    });
+
+    test('streaming usage updates clear checking state per agent', () async {
+      final usageCompleter = Completer<Map<String, AgentUsage>>();
+      late void Function(Map<String, AgentUsage>) onUpdate;
+      late bool Function() shouldContinue;
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).thenAnswer((invocation) {
+        onUpdate =
+            invocation.namedArguments[#onUpdate]
+                as void Function(Map<String, AgentUsage>);
+        shouldContinue =
+            invocation.namedArguments[#shouldContinue] as bool Function();
+        return usageCompleter.future;
+      });
+
+      await model.refresh();
+      final firstId = runtimes.first.definition.id;
+      final secondId = runtimes[1].definition.id;
+      expect(model.checkingUsage, isTrue);
+      expect(shouldContinue(), isTrue);
+      expect(model.isCheckingUsage(firstId), isTrue);
+      expect(model.isCheckingUsage(secondId), isTrue);
+
+      onUpdate({firstId: const AgentUsage(status: AgentUsageStatus.available)});
+      expect(model.usage[firstId]?.status, AgentUsageStatus.available);
+      expect(model.isCheckingUsage(firstId), isFalse);
+      expect(model.isCheckingUsage(secondId), isTrue);
+
+      // Once all tracked rows have streamed in, none should flip back to
+      // checking even while the outer probe future is still finishing.
+      onUpdate({
+        secondId: const AgentUsage(status: AgentUsageStatus.notReported),
+      });
+      expect(model.checkingUsage, isTrue);
+      expect(model.isCheckingUsage(firstId), isFalse);
+      expect(model.isCheckingUsage(secondId), isFalse);
+
+      usageCompleter.complete({
+        firstId: const AgentUsage(status: AgentUsageStatus.available),
+        secondId: const AgentUsage(status: AgentUsageStatus.notReported),
+      });
+      await pumpEventQueue();
+      expect(model.checkingUsage, isFalse);
+      expect(model.isCheckingUsage(secondId), isFalse);
+      expect(model.usage[secondId]?.status, AgentUsageStatus.notReported);
+
+      model.dispose();
+      expect(shouldContinue(), isFalse);
+    });
+
+    test('explicit refresh and recheck invalidate cached resolved PATH while initialize preserves it', () async {
+      model.initialize();
+      await pumpEventQueue();
+      verifyNever(() => service.invalidateResolvedPath(session));
+
+      await model.refresh();
+      verify(() => service.invalidateResolvedPath(session)).called(1);
+
+      final target = runtimes.first;
+      when(() => service.inspect(session, target.definition))
+          .thenAnswer((_) async => target);
+      await model.recheck(target);
+      verify(() => service.invalidateResolvedPath(session)).called(1);
+    });
+
+    test(
+      'runAction applies verifiedRuntime in place without refreshAll',
+      () async {
+        await model.refresh();
+        clearInteractions(service);
+        final target = runtimes.first;
+        final verified = AgentRuntimeInfo(
+          definition: target.definition,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0',
+          latestVersion: '2.0',
+          executablePath: '/usr/local/bin/claude',
+          detectionSource: 'npm global',
+          managedByPackageManager: true,
+        );
+        when(
+          () => service.installOrUpdate(
+            session,
+            target.definition,
+            update: true,
+            current: target,
+            onOutput: any(named: 'onOutput'),
+          ),
+        ).thenAnswer(
+          (_) async => AgentRuntimeActionResult(
+            succeeded: true,
+            output: 'updated',
+            verifiedRuntime: verified,
+          ),
+        );
+
+        await model.runAction(target);
+
+        expect(model.runtimes.first, same(verified));
+        expect(model.busy, isFalse);
+        verifyNever(
+          () => service.refreshAll(
+            session,
+            onDiscovered: any(named: 'onDiscovered'),
+          ),
+        );
+      },
+    );
+
+    test('failed recheck keeps runtime status and row order intact', () async {
+      final failedRows = [
+        for (final definition in agentCliRuntimeDefinitions.take(3))
+          AgentRuntimeInfo(
+            definition: definition,
+            status: AgentRuntimeStatus.failed,
+            message: 'The host did not run the check. Try again.',
+          ),
+      ];
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) async => failedRows);
+      await model.refresh();
+      final providerRefreshesBefore = providerRefreshes;
+      final beforeIds = model.runtimes.map((r) => r.definition.id).toList();
+      when(() => service.inspect(session, failedRows.first.definition))
+          .thenAnswer((_) async => failedRows.first);
+
+      await model.recheck(failedRows.first);
+
+      expect(model.runtimes.map((r) => r.definition.id), beforeIds);
+      expect(model.runtimes.first.status, AgentRuntimeStatus.failed);
+      expect(providerRefreshes, providerRefreshesBefore);
+      expect(failures, hasLength(1));
     });
   });
 }

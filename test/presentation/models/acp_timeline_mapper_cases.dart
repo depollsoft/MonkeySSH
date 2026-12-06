@@ -11,8 +11,10 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
+import 'package:monkeyssh/presentation/models/acp_task_board.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 
 AcpSessionKey _key() => AcpSessionKey.of(
   hostId: 1,
@@ -26,6 +28,7 @@ AcpSessionState _state({
   AcpPromptStatus promptStatus = AcpPromptStatus.idle,
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
   AcpUsageUpdate? usage,
+  AcpTokenUsage? lastTurnUsage,
   AcpSessionError? error,
   AcpSessionError? warning,
   AcpConnectionStatus status = AcpConnectionStatus.ready,
@@ -42,6 +45,7 @@ AcpSessionState _state({
     promptStatus: promptStatus,
     plan: plan,
     usage: usage,
+    lastTurnUsage: lastTurnUsage,
     error: error,
     warning: warning,
     lastStopReason: lastStopReason,
@@ -174,25 +178,51 @@ void registerAcpTimelineMapperTests() {
           contains(AcpActivityKind.tool),
         );
         final items = acpOngoingActivity(state, entries, [terminal]);
-        expect(items.map((i) => i.kind), [
-          AcpActivityKind.terminal,
-          AcpActivityKind.checklist,
-        ]);
+        expect(items.map((i) => i.kind), [AcpActivityKind.terminal]);
         expect(acpActivitySummary(items), '1 running');
         expect(
           (items.first.target as AcpActivityTerminalTarget).terminal,
           terminal,
         );
-        final finished = state.copyWith(liveTools: {});
+        final board = acpTaskBoard(state, entries);
+        expect(board.hasUnfinished, isTrue);
+        expect(board.counterLabel, '0/1');
         expect(
-          acpActivitySummary(acpOngoingActivity(finished, entries, [])),
-          'Plan · 0 of 1 complete',
+          resolveAcpOngoingActivitySummary(
+            items: items,
+            agents: const [],
+            board: board,
+          )?.plainText,
+          '1 running · 0/1',
+        );
+        final finished = state.copyWith(liveTools: {});
+        expect(acpOngoingActivity(finished, entries, []), isEmpty);
+        expect(
+          resolveAcpOngoingActivitySummary(
+            items: const [],
+            agents: const [],
+            board: board,
+          )?.plainText,
+          '0/1 Review results',
+        );
+        expect(
+          resolveAcpOngoingActivitySummary(
+            items: const [],
+            agents: const [],
+            board: board,
+            turnActive: false,
+          ),
+          isNull,
         );
         expect(
           acpOngoingActivity(state.copyWith(attached: false), entries, [
             terminal,
           ]),
           isEmpty,
+        );
+        expect(
+          acpTaskBoard(state.copyWith(attached: false), entries).counterLabel,
+          '0/1',
         );
       },
     );
@@ -595,6 +625,156 @@ void registerAcpTimelineMapperTests() {
       );
       expect(tool.toolCall.rawOutput, 'Rendered image');
       expect(tool.toolCall.rawOutput, isNot(contains(imageData)));
+    });
+
+    test('keeps one embedded preview when view returns a data URI twice', () {
+      const path = '/tmp/result.png';
+      const data = 'data:image/png;base64,aGk=';
+      final timeline = AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'view',
+            order: 0,
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: path)],
+            content: const [
+              AcpToolContentBlock(
+                content: AcpImageContent(data: data, mimeType: 'image/png'),
+              ),
+            ],
+            rawOutput: const {
+              'type': 'image',
+              'data': data,
+              'mimeType': 'image/png',
+            },
+          ),
+        ],
+      );
+      final entry =
+          mapAcpSessionTimeline(_state(timeline: timeline)).single
+              as p.AcpToolCallEntry;
+      final image = entry.toolCall.images.single;
+      expect(image.dataUri, data);
+      expect(image.uri, path);
+    });
+
+    test(
+      'does not infer image previews from failed, ambiguous, or private reads',
+      () {
+        const path = '/tmp/result.png';
+        final timeline = AcpTimeline(
+          entries: [
+            for (final (index, (status, locations, content)) in [
+              (
+                AcpToolStatus.failed,
+                const [AcpToolLocation(path: path)],
+                const <AcpToolContent>[],
+              ),
+              (
+                AcpToolStatus.completed,
+                const [
+                  AcpToolLocation(path: path),
+                  AcpToolLocation(path: '/tmp/other.png'),
+                ],
+                const <AcpToolContent>[],
+              ),
+              (
+                AcpToolStatus.completed,
+                const [AcpToolLocation(path: 'https://example.org/result.png')],
+                const <AcpToolContent>[],
+              ),
+              (
+                AcpToolStatus.completed,
+                const [AcpToolLocation(path: path)],
+                const [
+                  AcpToolContentBlock(
+                    content: AcpImageContent(
+                      data: 'aGk=',
+                      mimeType: 'image/png',
+                      annotations: AcpAnnotations(audience: ['assistant']),
+                    ),
+                  ),
+                ],
+              ),
+            ].indexed)
+              AcpToolCallEntry(
+                toolCallId: 'read$index',
+                order: index,
+                status: status,
+                toolKind: AcpToolKind.read,
+                locations: locations,
+                content: content,
+              ),
+          ],
+        );
+        for (final entry in mapAcpSessionTimeline(
+          _state(timeline: timeline),
+        ).whereType<p.AcpToolCallEntry>()) {
+          expect(entry.toolCall.images, isEmpty);
+        }
+      },
+    );
+
+    test('trimmed image reads retain their original audience through status updates', () {
+      const path = '/tmp/shot.png';
+      final data = 'AAAA' * 1024;
+      for (final visible in [true, false]) {
+        final history =
+            AcpTimelineBuilder(
+                limits: const AcpTimelineLimits(maxEntryBytes: 1024),
+              )
+              ..apply(
+                AcpToolCallUpdate(
+                  toolCallId: 'view',
+                  isInitial: true,
+                  toolKind: AcpToolKind.read,
+                  locations: const [AcpToolLocation(path: path)],
+                  content: [
+                    AcpToolContentBlock(
+                      content: AcpImageContent(
+                        data: data,
+                        mimeType: 'image/png',
+                        annotations: AcpAnnotations(
+                          audience: visible
+                              ? const ['user']
+                              : const ['assistant'],
+                        ),
+                      ),
+                    ),
+                  ],
+                  // The unannotated raw duplicate must not override typed visibility.
+                  rawOutput: visible ? null : {'type': 'image', 'data': data},
+                ),
+              )
+              ..apply(
+                const AcpToolCallUpdate(
+                  toolCallId: 'view',
+                  status: AcpToolStatus.completed,
+                ),
+              );
+        final timeline = history.snapshot();
+        expect((timeline.entries.single as AcpToolCallEntry).content, isEmpty);
+        List<String?> previews(AcpTimeline timeline) =>
+            (mapAcpSessionTimeline(_state(timeline: timeline)).single
+                    as p.AcpToolCallEntry)
+                .toolCall
+                .images
+                .map((image) => image.uri)
+                .toList();
+        expect(previews(timeline), visible ? [path] : isEmpty);
+        // ACP content updates replace, rather than append to, the old result.
+        history.apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'view',
+            content: [
+              AcpToolContentBlock(content: AcpTextContent('No preview')),
+            ],
+            rawOutput: <String, Object?>{},
+          ),
+        );
+        expect(previews(history.snapshot()), isEmpty);
+      }
     });
 
     test('promotes textual unified diff output to a rich diff model', () {
@@ -1246,6 +1426,63 @@ hidden: false
           reason: 'old=${oldText?.length} new=${newText.length}',
         );
       }
+    });
+
+    test('maps lastTurnUsage alongside context window usage and turn-only', () {
+      const turnUsage = AcpTokenUsage(
+        totalTokens: 53000,
+        inputTokens: 35000,
+        outputTokens: 12000,
+        thoughtTokens: 5000,
+        cachedReadTokens: 5000,
+        cachedWriteTokens: 1000,
+      );
+
+      final combined =
+          mapAcpSessionTimeline(
+                _state(
+                  timeline: const AcpTimeline.empty(),
+                  usage: const AcpUsageUpdate(
+                    used: 53000,
+                    size: 200000,
+                    extensions: {
+                      'cost': {'amount': 0.04, 'currency': 'USD'},
+                    },
+                  ),
+                  lastTurnUsage: turnUsage,
+                ),
+              ).single
+              as p.AcpUsageEntry;
+      expect(combined.usage.contextWindow, 200000);
+      expect(combined.usage.contextUsedTokens, 53000);
+      expect(combined.usage.costAmount, 0.04);
+      expect(combined.usage.currency, 'USD');
+      expect(combined.usage.turnTotalTokens, 53000);
+      expect(combined.usage.inputTokens, 35000);
+      expect(combined.usage.outputTokens, 12000);
+      expect(combined.usage.thoughtTokens, 5000);
+      expect(combined.usage.cachedReadTokens, 5000);
+      expect(combined.usage.cachedWriteTokens, 1000);
+
+      final turnOnly =
+          mapAcpSessionTimeline(
+                _state(
+                  timeline: const AcpTimeline.empty(),
+                  lastTurnUsage: turnUsage,
+                ),
+              ).single
+              as p.AcpUsageEntry;
+      expect(turnOnly.usage.hasData, isTrue);
+      expect(turnOnly.usage.hasContextData, isFalse);
+      expect(turnOnly.usage.hasTurnUsage, isTrue);
+      expect(turnOnly.usage.contextFraction, isNull);
+      expect(turnOnly.usage.inputTokens, 35000);
+      expect(turnOnly.usage.outputTokens, 12000);
+
+      expect(
+        mapAcpSessionTimeline(_state(timeline: const AcpTimeline.empty())),
+        isEmpty,
+      );
     });
   });
 }

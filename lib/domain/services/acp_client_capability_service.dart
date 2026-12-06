@@ -11,12 +11,14 @@ import 'package:flutter/foundation.dart';
 import '../models/acp_client_capabilities.dart';
 import '../models/acp_elicitation.dart';
 import '../models/acp_json.dart';
+import '../models/acp_permission_policy.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_terminal_display.dart';
 import '../models/acp_updates.dart';
 import '../models/mcp_ui.dart';
 import 'acp_client.dart';
 import 'acp_json_rpc_connection.dart';
+import 'acp_mcp_over_acp_bridge.dart';
 import 'diagnostics_log_service.dart';
 import 'remote_file_service.dart';
 import 'ssh_exec_queue.dart';
@@ -87,17 +89,116 @@ abstract interface class AcpRemoteFileSystem {
   Future<void> write(String path, Uint8List bytes);
 }
 
+final _acpWindowsDrivePathPattern = RegExp(r'^/?[A-Za-z]:(?:[/\\]|$)');
+
+bool _isAcpWindowsDrivePath(String path) =>
+    _acpWindowsDrivePathPattern.hasMatch(path);
+
+/// Validates a canonical path returned by SFTP `realpath` or an
+/// [AcpRemoteFileSystem] implementation.
+///
+/// On POSIX hosts ([isPosix] is true), rejects literal backslashes, leading or
+/// trailing whitespace, NUL bytes, relative `.` / `..` segments, and any path
+/// whose meaning would change under [normalizeSftpAbsolutePath].
+///
+/// On Windows hosts ([isPosix] is false), validates drive paths and normalizes
+/// `\` separators to `/` SFTP representation while rejecting whitespace, NUL
+/// bytes, and `.` / `..` segments.
+String? _validateCanonicalSftpPath(String raw, {required bool isPosix}) {
+  if (raw.isEmpty || raw.contains('\u0000') || raw != raw.trim()) {
+    return null;
+  }
+  if (isPosix) {
+    if (raw.contains(r'\') || !raw.startsWith('/')) return null;
+    if (raw.split('/').any((segment) => segment == '.' || segment == '..')) {
+      return null;
+    }
+    final normalized = normalizeSftpAbsolutePath(raw);
+    if (normalized == null) return null;
+    final expected = raw.length > 1 && raw.endsWith('/')
+        ? raw.substring(0, raw.length - 1)
+        : raw;
+    if (normalized != expected) return null;
+    return normalized;
+  }
+  if (!_isAcpWindowsDrivePath(raw)) return null;
+  final slashForm = raw.replaceAll(r'\', '/');
+  if (slashForm
+      .split('/')
+      .any((segment) => segment == '.' || segment == '..')) {
+    return null;
+  }
+  return normalizeSftpAbsolutePath(slashForm);
+}
+
+String? _normalizeAbsoluteInputPathForSftp(
+  String raw, {
+  required bool isPosix,
+  List<String> roots = const <String>[],
+}) {
+  if (raw.isEmpty || raw.contains('\u0000') || raw != raw.trim()) {
+    return null;
+  }
+  if (isPosix) {
+    if (raw.contains(r'\') || !raw.startsWith('/')) return null;
+    if (raw.split('/').any((segment) => segment == '..')) return null;
+    return normalizeSftpAbsolutePath(raw);
+  }
+  if (!_isAcpWindowsDrivePath(raw)) return null;
+  final slashForm = raw.replaceAll(r'\', '/');
+  if (slashForm.split('/').any((segment) => segment == '..')) return null;
+  final aligned =
+      !slashForm.startsWith('/') && roots.any((root) => root.startsWith('/'))
+      ? '/$slashForm'
+      : slashForm;
+  return normalizeSftpAbsolutePath(aligned);
+}
+
+String _windowsContainmentKey(String canonicalPath) {
+  final stripped =
+      canonicalPath.startsWith('/') &&
+          RegExp(r'^/[A-Za-z]:(?:/|$)').hasMatch(canonicalPath)
+      ? canonicalPath.substring(1)
+      : canonicalPath;
+  return stripped.toLowerCase();
+}
+
+bool _isCanonicalPathWithinRoot(
+  String resolved,
+  String root, {
+  required bool isPosix,
+}) {
+  if (isPosix) {
+    return resolved == root ||
+        resolved.startsWith(root.endsWith('/') ? root : '$root/');
+  }
+  final resolvedKey = _windowsContainmentKey(resolved);
+  final rootKey = _windowsContainmentKey(root);
+  return resolvedKey == rootKey ||
+      resolvedKey.startsWith(rootKey.endsWith('/') ? rootKey : '$rootKey/');
+}
+
 /// SFTP implementation of [AcpRemoteFileSystem].
 final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
   /// Creates an SFTP-backed filesystem.
-  AcpSftpRemoteFileSystem(this._sftp);
+  ///
+  /// When [remoteIsWindows] is omitted, Windows path semantics are inferred
+  /// only for input paths matching a Windows drive root (`C:/...` or `/C:/...`).
+  AcpSftpRemoteFileSystem(this._sftp, {this.remoteIsWindows});
 
   final Future<SftpClient> Function() _sftp;
 
+  /// Optional explicit remote OS path style override.
+  final bool? remoteIsWindows;
+
+  bool _isPosixFor(String inputPath) =>
+      !(remoteIsWindows ?? _isAcpWindowsDrivePath(inputPath));
+
   @override
   Future<String> canonicalizeExistingPath(String path) async {
+    final isPosix = _isPosixFor(path);
     final resolved = await (await _sftp()).absolute(path);
-    final normalized = normalizeSftpAbsolutePath(resolved);
+    final normalized = _validateCanonicalSftpPath(resolved, isPosix: isPosix);
     if (normalized == null) {
       throw const AcpClientCapabilityException('Path could not be resolved');
     }
@@ -106,12 +207,24 @@ final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
 
   @override
   Future<String> canonicalizeWritePath(String path) async {
+    final isPosix = _isPosixFor(path);
     final sftp = await _sftp();
+    Future<void> rejectDanglingSymlink(String candidate) async {
+      try {
+        await sftp.stat(candidate, followLink: false);
+        // `stat(followLink: true)` returned noSuchFile, yet `lstat` found an
+        // entry: this is a dangling symlink and must fail closed.
+        throw const AcpClientCapabilityException('Path could not be resolved');
+      } on SftpStatusError catch (error) {
+        if (error.code != SftpStatusCode.noSuchFile) rethrow;
+      }
+    }
+
     try {
       // `absolute` uses SFTP realpath and follows an existing final symlink.
       await sftp.stat(path);
       final resolved = await sftp.absolute(path);
-      final normalized = normalizeSftpAbsolutePath(resolved);
+      final normalized = _validateCanonicalSftpPath(resolved, isPosix: isPosix);
       if (normalized == null) {
         throw const AcpClientCapabilityException('Path could not be resolved');
       }
@@ -119,17 +232,58 @@ final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
     } on SftpStatusError catch (error) {
       if (error.code != SftpStatusCode.noSuchFile) rethrow;
     }
+    await rejectDanglingSymlink(path);
 
-    final separator = path.lastIndexOf('/');
-    if (separator <= 0 || separator == path.length - 1) {
-      throw const AcpClientCapabilityException('Path could not be resolved');
+    // Walk up missing parent directories until an existing ancestor resolves
+    // through realpath, rejecting any dangling symlink along the way.
+    var current = path;
+    final missingSegments = <String>[];
+    while (true) {
+      final separator = current.lastIndexOf('/');
+      if (separator <= 0 || separator == current.length - 1) {
+        throw const AcpClientCapabilityException('Path could not be resolved');
+      }
+      final segment = current.substring(separator + 1);
+      if (segment.isEmpty ||
+          segment == '.' ||
+          segment == '..' ||
+          segment.contains('\u0000') ||
+          (isPosix && segment.contains(r'\'))) {
+        throw const AcpClientCapabilityException('Path could not be resolved');
+      }
+      missingSegments.add(segment);
+      final parent = current.substring(0, separator);
+      try {
+        final resolvedParent = await sftp.absolute(parent);
+        final normalizedParent = _validateCanonicalSftpPath(
+          resolvedParent,
+          isPosix: isPosix,
+        );
+        if (normalizedParent == null) {
+          throw const AcpClientCapabilityException(
+            'Path could not be resolved',
+          );
+        }
+        var result = normalizedParent;
+        for (final missing in missingSegments.reversed) {
+          result = joinRemotePath(result, missing);
+        }
+        final validatedResult = _validateCanonicalSftpPath(
+          result,
+          isPosix: isPosix,
+        );
+        if (validatedResult == null) {
+          throw const AcpClientCapabilityException(
+            'Path could not be resolved',
+          );
+        }
+        return validatedResult;
+      } on SftpStatusError catch (error) {
+        if (error.code != SftpStatusCode.noSuchFile) rethrow;
+      }
+      await rejectDanglingSymlink(parent);
+      current = parent;
     }
-    final parent = await sftp.absolute(path.substring(0, separator));
-    final normalizedParent = normalizeSftpAbsolutePath(parent);
-    if (normalizedParent == null) {
-      throw const AcpClientCapabilityException('Path could not be resolved');
-    }
-    return joinRemotePath(normalizedParent, path.substring(separator + 1));
   }
 
   @override
@@ -484,12 +638,28 @@ final class AcpClientCapabilityService {
     required this.terminalExecutor,
     required List<String> allowedRoots,
     required this.registry,
-    this.autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    bool autoApprovePermissions = false,
+    this.remoteIsWindows,
+    AcpMcpOverAcpBridge? mcpBridge,
     this.limits = const AcpClientCapabilityLimits(),
     DiagnosticsLogger? diagnostics,
     this.unpresentedElicitationTimeout = const Duration(seconds: 10),
   }) : allowedRoots = List<String>.unmodifiable(allowedRoots),
+       permissionPolicy =
+           permissionPolicy ??
+           (autoApprovePermissions
+               ? AcpPermissionPolicy.yolo
+               : AcpPermissionPolicy.ask),
+       _mcpBridge = mcpBridge,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
+
+  /// Explicit remote host OS path style override, if known.
+  ///
+  /// When `null`, inferred from [terminalExecutor] (if an
+  /// [AcpSshTerminalExecutor]) or from whether all allowed workspace roots for
+  /// the session use Windows drive syntax.
+  final bool? remoteIsWindows;
 
   /// How long a request-scoped elicitation may wait for any session view to
   /// mirror [registry] before it is answered `cancel` instead of hanging.
@@ -508,6 +678,23 @@ final class AcpClientCapabilityService {
 
   final Map<String, List<String>> _sessionAllowedRoots =
       <String, List<String>>{};
+  var _stateRevision = 0;
+  final Map<String, int> _sessionPolicyRevisions = <String, int>{};
+  final Map<String, int> _sessionRootRevisions = <String, int>{};
+
+  bool _isPosixForSession(String sessionId) {
+    final override = remoteIsWindows;
+    if (override != null) return !override;
+    final executor = terminalExecutor;
+    if (executor is AcpSshTerminalExecutor) {
+      return !executor.remoteIsWindows;
+    }
+    final roots = _allowedRootsForSession(sessionId);
+    if (roots.isNotEmpty && roots.every(_isAcpWindowsDrivePath)) {
+      return false;
+    }
+    return true;
+  }
 
   /// Sets the roots one ACP session sharing this bridge may access, so a
   /// fork or another session with different directories neither loses its
@@ -518,15 +705,21 @@ final class AcpClientCapabilityService {
     String? rootSessionId,
   }) {
     if (sessionId.isEmpty) return;
+    final rootSessionChanged =
+        rootSessionId != null && _rootSessionIds[sessionId] != rootSessionId;
     if (rootSessionId != null) _rootSessionIds[sessionId] = rootSessionId;
-    if (const ListEquality<String>().equals(
+    final rootsChanged = !const ListEquality<String>().equals(
       _sessionAllowedRoots[sessionId],
       roots,
-    )) {
+    );
+    if (!rootsChanged && !rootSessionChanged) {
       return;
     }
-    _sessionAllowedRoots[sessionId] = List<String>.unmodifiable(roots);
-    _canonicalRoots.remove(sessionId);
+    if (rootsChanged) {
+      _sessionAllowedRoots[sessionId] = List<String>.unmodifiable(roots);
+      _canonicalRoots.remove(sessionId);
+    }
+    _sessionRootRevisions[sessionId] = ++_stateRevision;
   }
 
   // A reported child workspace can narrow the host folders the user shared.
@@ -545,13 +738,18 @@ final class AcpClientCapabilityService {
     // Resolve each root independently: one missing additional directory
     // must not make every other root (including the cwd) unusable.
     final requested = _allowedRootsForSession(sessionId);
+    final isPosix = _isPosixForSession(sessionId);
     final resolved = await Future.wait(
       requested.map((root) async {
-        final normalizedRoot = normalizeSftpAbsolutePath(root);
+        final normalizedRoot = _normalizeAbsoluteInputPathForSftp(
+          root,
+          isPosix: isPosix,
+        );
         if (normalizedRoot == null) return null;
         try {
-          return normalizeSftpAbsolutePath(
+          return _validateCanonicalSftpPath(
             await fileSystem!.canonicalizeExistingPath(normalizedRoot),
+            isPosix: isPosix,
           );
         } on Object {
           return null;
@@ -569,25 +767,88 @@ final class AcpClientCapabilityService {
   /// User-decision registry. It may be retained over bridge detach/reconnect.
   final AcpPendingRequestRegistry registry;
 
+  /// Default permission policy for sessions sharing this bridge.
+  final AcpPermissionPolicy permissionPolicy;
+
   /// Whether the user explicitly enabled YOLO behavior for this host launch.
   ///
-  /// Permission requests choose only an agent-supplied allow-once option, and
-  /// file writes still pass all normal path and size validation before writing.
-  final bool autoApprovePermissions;
+  /// Permission requests choose `allow_once` only (never `allow_always`), never
+  /// auto-approve `interaction_*` questions, and file writes still pass all
+  /// normal path and size validation before writing.
+  bool get autoApprovePermissions =>
+      permissionPolicy == AcpPermissionPolicy.yolo;
 
-  final Map<String, bool> _sessionAutoApprovePermissions = <String, bool>{};
+  final Map<String, AcpPermissionPolicy> _sessionPermissionPolicies =
+      <String, AcpPermissionPolicy>{};
+  final AcpToolCallPathTracker _toolCallPathTracker = AcpToolCallPathTracker();
+
+  /// Overrides the permission policy for one ACP session sharing this bridge.
+  void setSessionPermissionPolicy(
+    String sessionId,
+    AcpPermissionPolicy policy,
+  ) {
+    if (sessionId.isEmpty) return;
+    _sessionPermissionPolicies[sessionId] = policy;
+    _sessionPolicyRevisions[sessionId] = ++_stateRevision;
+  }
 
   /// Overrides Ask/YOLO behavior for one ACP session sharing this bridge.
   void setSessionAutoApprovePermissions(
     String sessionId, {
     required bool enabled,
-  }) {
+  }) => setSessionPermissionPolicy(
+    sessionId,
+    enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
+  );
+
+  /// Active permission policy for [sessionId].
+  AcpPermissionPolicy permissionPolicyForSession(String sessionId) =>
+      _sessionPermissionPolicies[sessionId] ?? permissionPolicy;
+
+  /// Records a `tool_call` or `tool_call_update` for fail-closed workspace
+  /// containment evaluation under [AcpPermissionPolicy.autoAcceptEdits].
+  void observeToolCallUpdate(String sessionId, AcpToolCallUpdate update) =>
+      _toolCallPathTracker.observe(
+        sessionId,
+        update,
+        isPosix: _isPosixForSession(sessionId),
+      );
+
+  /// Records an incremental `tool_call_content_chunk` for fail-closed workspace
+  /// containment evaluation under [AcpPermissionPolicy.autoAcceptEdits].
+  void observeToolCallContentChunk(
+    String sessionId,
+    AcpToolCallContentChunkUpdate update,
+  ) => _toolCallPathTracker.observeContentChunk(
+    sessionId,
+    update,
+    isPosix: _isPosixForSession(sessionId),
+  );
+
+  /// Clears tracked tool-call metadata for [sessionId] (such as an ended
+  /// child or synthetic `copilot-task:*` session) without cancelling terminals
+  /// or pending requests.
+  void clearTrackedToolCalls(String sessionId) {
     if (sessionId.isEmpty) return;
-    _sessionAutoApprovePermissions[sessionId] = enabled;
+    _toolCallPathTracker.clearSession(sessionId);
   }
 
-  bool _autoApproveForSession(String sessionId) =>
-      _sessionAutoApprovePermissions[sessionId] ?? autoApprovePermissions;
+  AcpMcpOverAcpBridge? _mcpBridge;
+
+  /// Whether an MCP-over-ACP bridge has been initialized on this service.
+  bool get hasMcpBridge => _mcpBridge != null;
+
+  /// Dual-revision MCP-over-ACP bridge handling `mcp/message`, `mcp/connect`,
+  /// and `mcp/disconnect` requests and notifications while attached.
+  AcpMcpOverAcpBridge get mcpBridge => _mcpBridge ??= AcpMcpOverAcpBridge(
+    sendNotification: _sendMcpNotification,
+  );
+
+  Future<void> _sendMcpNotification(AcpJsonMap params) async {
+    final client = _attachedClient;
+    if (client == null || _closed) return;
+    await client.sendMcpNotification(params);
+  }
 
   /// Resource limits for this service.
   final AcpClientCapabilityLimits limits;
@@ -623,9 +884,13 @@ final class AcpClientCapabilityService {
   // Count overlapping teardowns so admission resumes only after all finish.
   final _closingSessions = <String, int>{};
   var _closed = false;
+  AcpClient? _attachedClient;
   StreamSubscription<AcpJsonRpcServerRequest>? _subscription;
   StreamSubscription<AcpRequestId>? _cancellationSubscription;
   StreamSubscription<String>? _elicitationCompletionSubscription;
+  StreamSubscription<AcpExtensionNotification>?
+  _extensionNotificationSubscription;
+  StreamSubscription<AcpSessionNotification>? _updatesSubscription;
   final _unpresentedElicitationTimers = <String, Timer>{};
   var _nextTerminalId = 0;
   // Unique to this service, so a tool card restored from an earlier
@@ -666,10 +931,15 @@ final class AcpClientCapabilityService {
   );
 
   /// What a bridge announces to an agent it starts while this client is away:
-  /// [capabilities] without file access and terminals, which only an attached
-  /// client can serve. Such an agent uses its own tools for both.
+  /// [capabilities] without file access, terminals, or client-hosted
+  /// MCP-over-ACP, which only an attached client can serve. Such an agent uses
+  /// its own tools for both.
   AcpClientCapabilities get unattendedCapabilities {
     final attended = capabilities;
+    final unattendedMeta = Map<String, Object?>.of(attended.meta)
+      ..remove('mcp');
+    final unattendedExtensions = Map<String, Object?>.of(attended.extensions)
+      ..remove('mcp');
     return AcpClientCapabilities(
       sessionActivity: attended.sessionActivity,
       promptSuggestions: attended.promptSuggestions,
@@ -678,8 +948,8 @@ final class AcpClientCapabilityService {
       terminalAuth: attended.terminalAuth,
       elicitationForm: attended.elicitationForm,
       elicitationUrl: attended.elicitationUrl,
-      meta: attended.meta,
-      extensions: attended.extensions,
+      meta: unattendedMeta,
+      extensions: unattendedExtensions,
     );
   }
 
@@ -726,35 +996,52 @@ final class AcpClientCapabilityService {
   /// [registry] and terminals alive for bridge replay after reconnect.
   void attach(AcpClient client) {
     if (_closed) throw StateError('ACP capability service is closed');
+    _attachedClient = client;
     _subscription?.cancel();
     _cancellationSubscription?.cancel();
     _elicitationCompletionSubscription?.cancel();
+    _extensionNotificationSubscription?.cancel();
+    _updatesSubscription?.cancel();
     _cancellationSubscription = client.serverRequestCancellations.listen(
       _onServerRequestCancelled,
     );
     _elicitationCompletionSubscription = client.elicitationCompletions.listen(
       _onElicitationCompleted,
     );
+    _extensionNotificationSubscription = client.extensionNotifications.listen(
+      _onExtensionNotification,
+    );
+    _updatesSubscription = client.updates.listen(_onSessionUpdate);
     _subscription = client.serverRequests.listen(_handle);
   }
 
-  /// Attaches to [client] and initializes it with exactly these capabilities.
+  /// Attaches to [client] and initializes it with exactly these capabilities,
+  /// optionally merging [extraCapabilitiesMeta] into `_meta`.
   Future<AcpInitializeResult> initialize(
     AcpClient client, {
     Duration? timeout,
+    AcpJsonMap extraCapabilitiesMeta = const <String, Object?>{},
   }) {
     attach(client);
-    return client.initialize(capabilities: capabilities, timeout: timeout);
+    final advertised = extraCapabilitiesMeta.isEmpty
+        ? capabilities
+        : capabilities.withMetaExtras(extraCapabilitiesMeta);
+    return client.initialize(capabilities: advertised, timeout: timeout);
   }
 
   /// Stops receiving requests without cancelling retained user decisions.
   Future<void> detach() async {
+    _attachedClient = null;
     await _subscription?.cancel();
     _subscription = null;
     await _cancellationSubscription?.cancel();
     _cancellationSubscription = null;
     await _elicitationCompletionSubscription?.cancel();
     _elicitationCompletionSubscription = null;
+    await _extensionNotificationSubscription?.cancel();
+    _extensionNotificationSubscription = null;
+    await _updatesSubscription?.cancel();
+    _updatesSubscription = null;
     // A retained request-scoped elicitation restarts its no-viewer deadline
     // when the bridge replays it after reconnect.
     for (final timer in _unpresentedElicitationTimers.values) {
@@ -768,13 +1055,17 @@ final class AcpClientCapabilityService {
     _closed = true;
     _activeRequests.clear();
     await detach();
+    await _mcpBridge?.dispose();
     await Future.wait<void>(
       _terminals.values.map((terminal) => terminal.release()),
     );
     _terminals.clear();
     _terminalActivity.value++;
     _terminalDisplays.clear();
-    _sessionAutoApprovePermissions.clear();
+    _sessionPermissionPolicies.clear();
+    _sessionPolicyRevisions.clear();
+    _sessionRootRevisions.clear();
+    _toolCallPathTracker.clear();
     await registry.close();
   }
 
@@ -800,7 +1091,10 @@ final class AcpClientCapabilityService {
     _closingSessions.update(sessionId, (count) => count + 1, ifAbsent: () => 1);
     try {
       _activeRequests.removeWhere((_, owner) => owner == sessionId);
-      _sessionAutoApprovePermissions.remove(sessionId);
+      _sessionPermissionPolicies.remove(sessionId);
+      _sessionPolicyRevisions.remove(sessionId);
+      _sessionRootRevisions.remove(sessionId);
+      _toolCallPathTracker.clearSession(sessionId);
       _sessionAllowedRoots.remove(sessionId);
       _rootSessionIds.remove(sessionId);
       _canonicalRoots.remove(sessionId);
@@ -1052,6 +1346,36 @@ final class AcpClientCapabilityService {
     }
   }
 
+  void _onExtensionNotification(AcpExtensionNotification notification) {
+    if (_closed || notification.method != kAcpMcpMessageMethod) return;
+    final bridge = _mcpBridge;
+    if (bridge == null) return;
+    unawaited(
+      bridge.handleNotification(notification.method, notification.params),
+    );
+  }
+
+  void _onSessionUpdate(AcpSessionNotification notification) {
+    if (_closed) return;
+    final isPosix = _isPosixForSession(notification.sessionId);
+    switch (notification.update) {
+      case final AcpToolCallUpdate update:
+        _toolCallPathTracker.observe(
+          notification.sessionId,
+          update,
+          isPosix: isPosix,
+        );
+      case final AcpToolCallContentChunkUpdate chunk:
+        _toolCallPathTracker.observeContentChunk(
+          notification.sessionId,
+          chunk,
+          isPosix: isPosix,
+        );
+      default:
+        break;
+    }
+  }
+
   Future<void> _respondSafely(Future<void> Function() respond) async {
     try {
       await respond();
@@ -1094,6 +1418,10 @@ final class AcpClientCapabilityService {
           await _terminalRelease(request);
         case 'elicitation/create':
           await _elicitation(request);
+        case kAcpMcpMessageMethod:
+        case kAcpMcpConnectMethod:
+        case kAcpMcpDisconnectMethod:
+          await mcpBridge.handleServerRequest(request);
         default:
           await request.respondError(-32601, 'Method not found');
       }
@@ -1140,23 +1468,62 @@ final class AcpClientCapabilityService {
     if (permission.sessionId.isEmpty || permission.options.isEmpty) {
       throw const AcpClientCapabilityException('Invalid permission request');
     }
-    if (_autoApproveForSession(permission.sessionId)) {
-      final option = permission.options
-          .where(
-            (candidate) => candidate.kind == AcpPermissionOptionKind.allowOnce,
-          )
-          .firstOrNull;
-      if (option != null) {
-        await request.respond(<String, Object?>{
-          'outcome': AcpSelectedPermissionOutcome(option.id).toJson(),
-        });
-        _diagnostics.info(
-          'acp.capability',
-          'permission_auto_approved',
-          fields: {'optionKind': AcpPermissionOptionKind.allowOnce.value},
+    final sessionId = permission.sessionId;
+    final toolCallId = permission.toolCall.toolCallId;
+    final isPosix = _isPosixForSession(sessionId);
+    final requestRequiresApproval =
+        AcpJson.object(permission.meta['monkeyssh'])?['permissionPolicy'] ==
+        'ask';
+    final policy = requestRequiresApproval
+        ? AcpPermissionPolicy.ask
+        : permissionPolicyForSession(sessionId);
+    final policyRevision = _sessionPolicyRevisions[sessionId] ?? 0;
+    final rootSessionId = _rootSessionIds[sessionId];
+    final sessionRootsRevision = _sessionRootRevisions[sessionId] ?? 0;
+    final parentRootsRevision = rootSessionId == null
+        ? 0
+        : (_sessionRootRevisions[rootSessionId] ?? 0);
+    final tracked = _toolCallPathTracker.lookup(sessionId, toolCallId);
+    final toolCallRevision = _toolCallPathTracker.revisionFor(
+      sessionId,
+      toolCallId,
+    );
+    final decision =
+        await AcpPermissionPolicyEvaluator.evaluatePermissionRequest(
+          policy: policy,
+          request: permission,
+          tracked: tracked,
+          isPosix: isPosix,
+          isPathWithinWorkspace: (candidatePath) =>
+              _isCandidatePathWithinWorkspace(
+                candidatePath,
+                sessionId: sessionId,
+              ),
         );
-        return;
-      }
+    _ensureRequestActive(request);
+    final currentRootSessionId = _rootSessionIds[sessionId];
+    final stateChanged =
+        (_sessionPolicyRevisions[sessionId] ?? 0) != policyRevision ||
+        (_sessionRootRevisions[sessionId] ?? 0) != sessionRootsRevision ||
+        currentRootSessionId != rootSessionId ||
+        (currentRootSessionId != null &&
+            (_sessionRootRevisions[currentRootSessionId] ?? 0) !=
+                parentRootsRevision) ||
+        _toolCallPathTracker.revisionFor(sessionId, toolCallId) !=
+            toolCallRevision;
+    if (!stateChanged &&
+        decision.autoApprove &&
+        decision.selectedOption != null) {
+      final option = decision.selectedOption!;
+      await request.respond(<String, Object?>{
+        'outcome': AcpSelectedPermissionOutcome(option.id).toJson(),
+      });
+      _diagnostics.info(
+        'acp.capability',
+        'permission_auto_approved',
+        fields: {'policy': policy.name, 'optionKind': option.kind.value},
+      );
+      return;
     }
     final registered = registry.register(
       AcpPendingPermission(request, permission),
@@ -1177,6 +1544,74 @@ final class AcpClientCapabilityService {
       'permission_pending',
       fields: {'optionCount': permission.options.length},
     );
+  }
+
+  Future<bool> _isCandidatePathWithinWorkspace(
+    String candidatePath, {
+    required String sessionId,
+  }) async {
+    if (fileSystem == null) return false;
+    final isPosix = _isPosixForSession(sessionId);
+    if (AcpPermissionPolicyEvaluator.checkablePath(
+          candidatePath,
+          isPosix: isPosix,
+        ) ==
+        null) {
+      return false;
+    }
+    final roots = _allowedRootsForSession(sessionId);
+    final String absoluteCandidate;
+    if (isPosix) {
+      if (candidatePath.startsWith('/')) {
+        absoluteCandidate = candidatePath;
+      } else {
+        // Fail closed on any parent traversal in relative paths before joining.
+        if (candidatePath.split('/').any((s) => s == '..')) {
+          return false;
+        }
+        if (roots.isEmpty) return false;
+        absoluteCandidate = joinRemotePath(roots.first, candidatePath);
+      }
+    } else {
+      // Windows host: reject UNC paths and drive-relative roots, and fail
+      // closed on any parent traversal segment before converting to SFTP form.
+      if (candidatePath.startsWith(r'\\')) return false;
+      if (candidatePath.split(RegExp(r'[/\\]')).any((s) => s == '..')) {
+        return false;
+      }
+      if (_isAcpWindowsDrivePath(candidatePath)) {
+        final normalized = _normalizeAbsoluteInputPathForSftp(
+          candidatePath,
+          isPosix: false,
+          roots: roots,
+        );
+        if (normalized == null) return false;
+        absoluteCandidate = normalized;
+      } else {
+        if (candidatePath.startsWith('/') || candidatePath.startsWith(r'\')) {
+          return false;
+        }
+        if (roots.isEmpty) return false;
+        final relativePosix = candidatePath.replaceAll(r'\', '/');
+        final normalizedRoot = _normalizeAbsoluteInputPathForSftp(
+          roots.first,
+          isPosix: false,
+          roots: roots,
+        );
+        if (normalizedRoot == null) return false;
+        absoluteCandidate = joinRemotePath(normalizedRoot, relativePosix);
+      }
+    }
+    try {
+      await _validatedPath(
+        absoluteCandidate,
+        sessionId: sessionId,
+        forWrite: true,
+      );
+      return true;
+    } on Object {
+      return false;
+    }
   }
 
   Future<void> _elicitation(AcpJsonRpcServerRequest request) async {
@@ -1303,11 +1738,16 @@ final class AcpClientCapabilityService {
         'Write exceeds the configured limit',
       );
     }
-    if (_autoApproveForSession(sessionId)) {
+    final policy = permissionPolicyForSession(sessionId);
+    if (AcpPermissionPolicyEvaluator.shouldAutoApproveValidatedWrite(policy)) {
       await _writeFile(path, content);
       _ensureRequestActive(request);
       await request.respond();
-      _diagnostics.info('acp.capability', 'write_auto_approved');
+      _diagnostics.info(
+        'acp.capability',
+        'write_auto_approved',
+        fields: {'policy': policy.name},
+      );
       return;
     }
     final registered = registry.register(
@@ -1508,29 +1948,36 @@ final class AcpClientCapabilityService {
     required String sessionId,
     required bool forWrite,
   }) async {
-    final normalized = normalizeSftpAbsolutePath(candidate);
-    final includesTraversal = candidate
-        .replaceAll(r'\', '/')
-        .split('/')
-        .any((segment) => segment == '..');
-    if (normalized == null || includesTraversal || fileSystem == null) {
-      throw const AcpClientCapabilityException('Path is not allowed');
-    }
+    final isPosix = _isPosixForSession(sessionId);
     final rootSession = _rootSessionIds[sessionId];
     final policies = {
       for (final owner in [sessionId, ?rootSession])
         owner: _allowedRootsForSession(owner),
     };
+    final normalized = _normalizeAbsoluteInputPathForSftp(
+      candidate,
+      isPosix: isPosix,
+      roots: policies[sessionId] ?? const <String>[],
+    );
+    if (normalized == null || fileSystem == null) {
+      throw const AcpClientCapabilityException('Path is not allowed');
+    }
     try {
-      final resolved = forWrite
+      final rawResolved = forWrite
           ? await fileSystem!.canonicalizeWritePath(normalized)
           : await fileSystem!.canonicalizeExistingPath(normalized);
+      final resolved = _validateCanonicalSftpPath(
+        rawResolved,
+        isPosix: isPosix,
+      );
+      if (resolved == null) {
+        throw const AcpClientCapabilityException('Path is not allowed');
+      }
       for (final owner in policies.keys) {
         final canonicalRoots = await _canonicalRootsForSession(owner);
         final allowed = canonicalRoots.any(
           (root) =>
-              resolved == root ||
-              resolved.startsWith(root.endsWith('/') ? root : '$root/'),
+              _isCanonicalPathWithinRoot(resolved, root, isPosix: isPosix),
         );
         if (!allowed) {
           throw const AcpClientCapabilityException('Path is not allowed');

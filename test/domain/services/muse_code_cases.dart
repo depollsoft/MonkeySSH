@@ -284,48 +284,66 @@ void registerDomainServicesMuseCodeTests() {
         ? 'powershell.exe'
         : Platform.environment['MONKEYSSH_TEST_POWERSHELL'];
 
-    test(
-      'Muse prerequisite probe honors an executable override on POSIX',
-      () async {
-        final temp = await Directory.systemTemp.createTemp('muse probe ');
-        addTearDown(() => temp.delete(recursive: true));
-        final binary = File('${temp.path}/custom muse');
-        await binary.writeAsString('#!/bin/sh\nexit 99\n');
-        await Process.run('chmod', ['+x', binary.path]);
-        final command = buildMonkeyMuxAcpExecutableProbeCommand(
-          const ['muse'],
-          overrideVariables: acpMuseCodeProvider
-              .executableProbe
-              .executableOverrideEnvironmentVariables,
+    test('Muse prerequisite probe honors an executable override on POSIX', () async {
+      final temp = await Directory.systemTemp.createTemp('muse probe ');
+      addTearDown(() => temp.delete(recursive: true));
+      final binary = File('${temp.path}/custom muse');
+      await binary.writeAsString('#!/bin/sh\nexit 99\n');
+      await Process.run('chmod', ['+x', binary.path]);
+      final command = buildMonkeyMuxAcpExecutableProbeCommand(
+        const ['muse'],
+        overrideVariables: acpMuseCodeProvider
+            .executableProbe
+            .executableOverrideEnvironmentVariables,
+      );
+      for (final override in [
+        binary.path,
+        '${temp.path}/missing',
+        'bash',
+        temp.path,
+        '   ',
+      ]) {
+        final valid = override == binary.path;
+        final result = await Process.run(
+          '/bin/bash',
+          ['-c', command],
+          environment: {
+            'HOME': temp.path,
+            'SHELL': '/bin/bash',
+            'MUSE_CODE_EXECUTABLE': override,
+          },
         );
-        for (final override in [
-          binary.path,
-          '${temp.path}/missing',
-          'bash',
-          temp.path,
-          '   ',
-        ]) {
-          final valid = override == binary.path;
-          final result = await Process.run(
-            '/bin/bash',
-            ['-c', command],
-            environment: {
-              'HOME': temp.path,
-              'SHELL': '/bin/bash',
-              'MUSE_CODE_EXECUTABLE': override,
-            },
-          );
-          expect(result.exitCode, 0);
-          final found = parseMonkeyMuxAcpExecutableProbeOutput(
-            result.stdout as String,
-            const ['muse'],
-            dependencyNames: const {'muse'},
-          );
-          expect(found, valid ? {'muse': binary.path} : isEmpty);
-        }
-      },
-      skip: Platform.isWindows ? 'Uses POSIX executable lookup' : false,
-    );
+        expect(result.exitCode, 0);
+        final parsed = parseMonkeyMuxAcpExecutableProbeResult(
+          result.stdout as String,
+          const ['muse'],
+          dependencyNames: const {'muse'},
+        );
+        expect(parsed.paths, valid ? {'muse': binary.path} : isEmpty);
+        expect(parsed.overrides, valid ? {'muse'} : isEmpty);
+      }
+      // Standard PATH lookup without an override is not tagged as an override.
+      final pathBin = File('${temp.path}/muse');
+      await pathBin.writeAsString('#!/bin/sh\nexit 0\n');
+      await Process.run('chmod', ['+x', pathBin.path]);
+      final onPathResult = await Process.run(
+        '/bin/bash',
+        ['-c', command],
+        environment: {
+          'HOME': temp.path,
+          'SHELL': '/bin/bash',
+          'PATH': '${temp.path}:/usr/bin:/bin',
+        },
+      );
+      expect(onPathResult.exitCode, 0);
+      final onPathParsed = parseMonkeyMuxAcpExecutableProbeResult(
+        onPathResult.stdout as String,
+        const ['muse'],
+        dependencyNames: const {'muse'},
+      );
+      expect(onPathParsed.paths, {'muse': pathBin.path});
+      expect(onPathParsed.overrides, isEmpty);
+    }, skip: Platform.isWindows ? 'Uses POSIX executable lookup' : false);
 
     test(
       'PowerShell Muse prerequisite probe honors an executable override',
@@ -361,12 +379,13 @@ void registerDomainServicesMuseCodeTests() {
             environment: {'MUSE_CODE_EXECUTABLE': override},
           );
           expect(result.exitCode, 0, reason: '${result.stderr}');
-          final found = parseMonkeyMuxAcpExecutableProbeOutput(
+          final parsed = parseMonkeyMuxAcpExecutableProbeResult(
             result.stdout as String,
             const ['muse'],
             dependencyNames: const {'muse'},
           );
-          expect(found.containsKey('muse'), valid);
+          expect(parsed.paths.containsKey('muse'), valid);
+          expect(parsed.overrides.contains('muse'), valid);
         }
       },
       skip: powerShell == null ? 'Requires PowerShell' : false,

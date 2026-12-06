@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage.dart';
+import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/ssh_service.dart';
 
@@ -38,9 +39,15 @@ class AgentManagementViewModel extends ChangeNotifier {
 
   List<AgentRuntimeInfo> runtimes = const [];
   final Set<String> runningActions = <String>{};
-  final Map<String, String> actionOutput = <String, String>{};
+
+  /// Live output of each running action, played through a terminal the row
+  /// shows, so spinners and progress bars redraw in place.
+  final Map<String, TerminalTranscript> actionOutput =
+      <String, TerminalTranscript>{};
   bool refreshing = false;
   bool checkingUsage = false;
+  final Set<String> checkingUsageIds = <String>{};
+  bool _hasTrackedUsageIds = false;
   int usageGeneration = 0;
   Map<String, AgentUsage> usage = {};
   Timer? _usageClock;
@@ -52,6 +59,9 @@ class AgentManagementViewModel extends ChangeNotifier {
   int totalUpdates = 0;
 
   bool get busy => updatingAll || runningActions.isNotEmpty;
+
+  bool isCheckingUsage(String id) =>
+      checkingUsage && (!_hasTrackedUsageIds || checkingUsageIds.contains(id));
 
   void initialize() {
     // Open on the last probe of this connection when there is one, so the
@@ -87,31 +97,61 @@ class AgentManagementViewModel extends ChangeNotifier {
 
   Future<void> _refreshUsage({bool force = false}) async {
     final generation = ++usageGeneration;
-    _change(() => checkingUsage = true);
+    final cliRuntimes = runtimes
+        .where((runtime) => runtime.definition.kind == AgentRuntimeKind.cli)
+        .toList();
+    _change(() {
+      checkingUsage = true;
+      _hasTrackedUsageIds = true;
+      checkingUsageIds
+        ..clear()
+        ..addAll([
+          for (final runtime in cliRuntimes)
+            if (runtime.status == AgentRuntimeStatus.installed ||
+                runtime.status == AgentRuntimeStatus.updateAvailable)
+              runtime.definition.id,
+        ]);
+    });
     try {
       final usage = await service().readUsage(
         session(),
-        runtimes
-            .where((runtime) => runtime.definition.kind == AgentRuntimeKind.cli)
-            .toList(),
+        cliRuntimes,
         forceRefresh: force,
+        shouldContinue: () => mounted && generation == usageGeneration,
+        onUpdate: (partial) {
+          if (!mounted || generation != usageGeneration || partial.isEmpty) {
+            return;
+          }
+          _change(() {
+            this.usage = {...this.usage, ...partial};
+            checkingUsageIds.removeAll(partial.keys);
+          });
+        },
       );
       if (!mounted || generation != usageGeneration) return;
-      _change(() => this.usage = usage);
+      _change(() {
+        this.usage = usage;
+        checkingUsageIds.clear();
+      });
     } on Object {
       if (!mounted || generation != usageGeneration) return;
-      _change(
-        () => usage = {
+      _change(() {
+        usage = {
           for (final runtime in runtimes)
             if (runtime.definition.kind == AgentRuntimeKind.cli)
               runtime.definition.id: const AgentUsage(
                 status: AgentUsageStatus.unavailable,
               ),
-        },
-      );
+        };
+        checkingUsageIds.clear();
+      });
     } finally {
       if (mounted && generation == usageGeneration) {
-        _change(() => checkingUsage = false);
+        _change(() {
+          checkingUsage = false;
+          _hasTrackedUsageIds = false;
+          checkingUsageIds.clear();
+        });
       }
     }
   }
@@ -126,6 +166,9 @@ class AgentManagementViewModel extends ChangeNotifier {
     if (!await canManageAgents() || !mounted) return;
     if (refreshing || (busy && !afterAction)) return;
     final forceUsage = !afterAction && !automatic;
+    if (forceUsage) {
+      service().invalidateResolvedPath(session());
+    }
     _change(() {
       refreshing = true;
       refreshError = null;
@@ -217,13 +260,17 @@ class AgentManagementViewModel extends ChangeNotifier {
       totalUpdates = updates.length;
       for (final runtime in updates) {
         queuedActions.add(runtime.definition.id);
-        actionOutput[runtime.definition.id] = '';
+        actionOutput.remove(runtime.definition.id);
       }
     });
     final failures = <String>[];
+    var allVerified = true;
     try {
       for (final runtime in updates) {
-        if (!await canManageAgents()) break;
+        if (!await canManageAgents()) {
+          allVerified = false;
+          break;
+        }
         final result = await _executeAction(
           runtime,
           actionService: actionService,
@@ -231,12 +278,22 @@ class AgentManagementViewModel extends ChangeNotifier {
           refreshAfterAction: false,
         );
         if (!result.succeeded) failures.add(runtime.definition.label);
+        final verified = result.verifiedRuntime;
+        if (verified == null || verified.status == AgentRuntimeStatus.failed) {
+          allVerified = false;
+        }
         if (mounted) _change(() => completedUpdates++);
       }
     } finally {
       if (mounted) {
         try {
-          await refresh(afterAction: true);
+          if (allVerified) {
+            onRuntimesRefreshed(runtimes);
+            onProvidersRefreshed();
+            unawaited(_refreshUsage());
+          } else {
+            await refresh(afterAction: true);
+          }
         } finally {
           if (mounted) {
             _change(() {
@@ -271,10 +328,12 @@ class AgentManagementViewModel extends ChangeNotifier {
   }) async {
     final id = runtime.definition.id;
     final update = runtime.status == AgentRuntimeStatus.updateAvailable;
+    // The six rows the agent's row shows.
+    final output = TerminalTranscript(rows: 6);
     _change(() {
       queuedActions.remove(id);
       runningActions.add(id);
-      actionOutput[id] = '';
+      actionOutput[id] = output;
     });
 
     late final AgentRuntimeActionResult result;
@@ -286,12 +345,11 @@ class AgentManagementViewModel extends ChangeNotifier {
         current: runtime,
         onOutput: (chunk) {
           if (!mounted) return;
-          _change(() {
-            final combined = '${actionOutput[id] ?? ''}$chunk';
-            actionOutput[id] = combined.length <= 1200
-                ? combined
-                : combined.substring(combined.length - 1200);
-          });
+          final hadText = output.hasText;
+          output.write(chunk);
+          // The row's terminal view repaints itself. The row only changes
+          // when the output first shows text.
+          if (!hadText && output.hasText) notifyListeners();
         },
       );
     } on Object catch (error) {
@@ -301,8 +359,32 @@ class AgentManagementViewModel extends ChangeNotifier {
       );
     } finally {
       if (mounted) {
-        if (refreshAfterAction) await refresh(afterAction: true);
-        if (mounted) _change(() => runningActions.remove(id));
+        final verified = result.verifiedRuntime;
+        final updatedInPlace =
+            verified != null && verified.status != AgentRuntimeStatus.failed;
+        if (updatedInPlace) {
+          _change(() {
+            runtimes = [
+              for (final entry in runtimes)
+                if (entry.definition.id == id) verified else entry,
+            ];
+          });
+        }
+        if (refreshAfterAction) {
+          if (updatedInPlace) {
+            onRuntimesRefreshed(runtimes);
+            onProvidersRefreshed();
+            unawaited(_refreshUsage());
+          } else {
+            await refresh(afterAction: true);
+          }
+        }
+        if (mounted) {
+          _change(() {
+            runningActions.remove(id);
+            actionOutput.remove(id);
+          });
+        }
       }
     }
     return result;
@@ -314,10 +396,11 @@ class AgentManagementViewModel extends ChangeNotifier {
     // An explicit re-check shows the installation as it is now, even while
     // an update may still be finishing in the background.
     service().releaseBackgroundUpdate(session(), runtime.definition);
+    service().invalidateResolvedPath(session());
     _change(() {
       runningActions.add(id);
       recheckingActions.add(id);
-      actionOutput[id] = '';
+      actionOutput.remove(id);
     });
     try {
       final updated = await service().inspect(session(), runtime.definition);

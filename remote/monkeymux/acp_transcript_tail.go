@@ -58,8 +58,9 @@ type acpTranscriptState struct {
 }
 
 type acpTranscriptPrompt struct {
-	sessionID string
-	output    bool
+	sessionID         string
+	output            bool
+	concurrentV2Steer bool
 }
 
 type acpTranscriptEntry struct {
@@ -73,6 +74,8 @@ type acpTranscriptEntry struct {
 	bytes     int
 	// requestID belongs to a prompt the bridge forwarded.
 	requestID string
+	// messageID is the normalized update.messageId for user message entries.
+	messageID string
 	prompt    bool
 	// chunk is the parsed form of the newest entry while deltas still merge.
 	chunk *acpTextChunk
@@ -200,9 +203,25 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	if prompt, ok := b.transcript.prompts[id]; ok {
 		delete(b.transcript.prompts, id)
 		// Like the client, drop a prompt the provider rejected before it
-		// produced any output; one that ran stays above its output.
-		if !succeeded && !prompt.output && !acpPromptRunError(response.Error) {
+		// produced any output; one that ran stays above its output. In ACP v2,
+		// -32800 on session/prompt means cancellation before insertion, and
+		// output emitted by an active Turn 1 while a concurrent v2 steer awaits
+		// insertion does not mean the steer ran.
+		if !succeeded &&
+			((b.isAcpV2Locked() && (acpPromptRunError(response.Error) || prompt.concurrentV2Steer)) ||
+				(!prompt.output && !acpPromptRunError(response.Error))) {
 			b.forgetTranscriptRequestLocked(id)
+			return
+		}
+		if succeeded {
+			var result struct {
+				MessageID json.RawMessage `json:"messageId"`
+			}
+			if json.Unmarshal(response.Result, &result) == nil {
+				if messageID := acpNormalizeMessageID(result.MessageID); messageID != "" {
+					b.reconcilePromptMessageIDLocked(id, prompt.sessionID, messageID)
+				}
+			}
 		}
 		return
 	}
@@ -257,7 +276,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 	inLoad := b.childInLoadLocked(sessionID)
 	if !inLoad {
 		switch kind {
-		case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
+		case "agent_message_chunk", "agent_thought_chunk", "agent_message", "agent_thought", "tool_call", "tool_call_update":
 			// Output the client saw live, even one too large to keep here,
 			// means the prompt ran.
 			for _, prompt := range b.transcript.prompts {
@@ -297,6 +316,57 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 		}
 	}
 	sessionID = b.transcript.internSession(sessionID)
+	var entryMessageID string
+	if kind == "user_message" {
+		if userMsg, ok := parseAcpUserMessageUpdate(data); ok {
+			if userMsg.hasContent {
+				entryMessageID = userMsg.messageID
+			}
+			if !inLoad && !userMsg.isSubagent {
+				if userMsg.messageID != "" && b.hasCommittedUserMessageLocked(sessionID, userMsg.messageID) {
+					b.forgetPromptEchoesForMessageIDLocked(sessionID, userMsg.messageID)
+					if userMsg.hasContent {
+						b.replaceCommittedEntriesInPlaceLocked(func(entry *acpTranscriptEntry) bool {
+							return b.stagedLoadLocked(entry) == nil &&
+								entry.sessionID == sessionID &&
+								(entry.kind == "user_message" || entry.kind == "user_message_chunk") &&
+								entry.messageID == userMsg.messageID
+						}, &acpTranscriptEntry{
+							sequence:  sequence,
+							sessionID: sessionID,
+							kind:      kind,
+							data:      data,
+							messageID: userMsg.messageID,
+						})
+						return
+					}
+					entryMessageID = ""
+				} else if matchedReqID, matched := b.matchUserMessageEchoLocked(sessionID, userMsg); matched {
+					if userMsg.messageID == "" {
+						return
+					}
+					if userMsg.hasContent {
+						if b.replaceCommittedEntriesInPlaceLocked(func(entry *acpTranscriptEntry) bool {
+							return b.stagedLoadLocked(entry) == nil &&
+								entry.prompt &&
+								entry.requestID == matchedReqID
+						}, &acpTranscriptEntry{
+							sequence:  sequence,
+							sessionID: sessionID,
+							kind:      kind,
+							data:      data,
+							messageID: userMsg.messageID,
+						}) {
+							return
+						}
+					} else {
+						b.reconcilePromptMessageIDLocked(matchedReqID, sessionID, userMsg.messageID)
+						entryMessageID = ""
+					}
+				}
+			}
+		}
+	}
 	if acpSessionStateKind(kind) {
 		// Only the newest of each kind of session state is current. A load's
 		// state stays staged beside the committed one until the load succeeds.
@@ -341,6 +411,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 		sessionID: sessionID,
 		kind:      kind,
 		data:      data,
+		messageID: entryMessageID,
 		load:      replaying,
 	})
 }
@@ -349,8 +420,11 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 // conversation a load replays.
 func acpConversationKind(kind string) bool {
 	switch kind {
-	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
-		"tool_call_update", "compaction_update", "compaction_summary_chunk", "session_message",
+	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
+		"user_message", "agent_message", "agent_thought",
+		"tool_call", "tool_call_update", "tool_call_content_chunk",
+		"terminal_update", "terminal_output_chunk",
+		"compaction_update", "compaction_summary_chunk", "session_message",
 		"session_message_chunk":
 		return true
 	}
@@ -550,11 +624,16 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		Params  params `json:"params"`
 	}
 	messageID := prompt.MessageID
-	if len(messageID) == 0 || string(messageID) == "null" {
+	messageIDStr := acpNormalizeMessageID(messageID)
+	if messageIDStr == "" {
 		// Inputs without an ID would replay as one user message when nothing
 		// separates them, such as two steers in a row.
-		messageID, _ = json.Marshal(fmt.Sprintf("monkeymux-input-%s-%d", b.id, b.transcript.serial))
+		messageIDStr = fmt.Sprintf("monkeymux-input-%s-%d", b.id, b.transcript.serial)
+		messageID, _ = json.Marshal(messageIDStr)
 	}
+	concurrentV2Steer := method == "session/prompt" &&
+		b.isAcpV2Locked() &&
+		b.push.hasActiveTurnExcludingLocked(prompt.SessionID, id)
 	if method == "_session/steering" {
 		if b.transcript.steering == nil {
 			b.transcript.steering = make(map[string]struct{})
@@ -564,9 +643,12 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		if b.transcript.prompts == nil {
 			b.transcript.prompts = make(map[string]*acpTranscriptPrompt)
 		}
-		b.transcript.prompts[id] = &acpTranscriptPrompt{sessionID: prompt.SessionID}
+		b.transcript.prompts[id] = &acpTranscriptPrompt{
+			sessionID:         prompt.SessionID,
+			concurrentV2Steer: concurrentV2Steer,
+		}
 	}
-	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering", prompt.Prompt)
+	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering" || concurrentV2Steer, prompt.Prompt)
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
 	for _, block := range prompt.Prompt {
@@ -592,8 +674,147 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			kind:      "user_message_chunk",
 			data:      data,
 			requestID: id,
+			messageID: messageIDStr,
 			prompt:    true,
 		})
+	}
+}
+
+func (b *acpBridge) hasCommittedUserMessageLocked(sessionID, messageID string) bool {
+	if messageID == "" {
+		return false
+	}
+	for _, entry := range b.transcript.entries {
+		if b.stagedLoadLocked(entry) == nil &&
+			entry.sessionID == sessionID &&
+			(entry.kind == "user_message" || entry.kind == "user_message_chunk") &&
+			entry.messageID == messageID {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *acpBridge) forgetPromptEchoesForMessageIDLocked(sessionID, messageID string) {
+	if messageID == "" {
+		return
+	}
+	for _, entry := range b.transcript.entries {
+		if b.stagedLoadLocked(entry) == nil &&
+			entry.sessionID == sessionID &&
+			entry.prompt &&
+			entry.requestID != "" &&
+			entry.messageID == messageID {
+			b.forgetPromptEchoLocked(sessionID, entry.requestID)
+		}
+	}
+}
+
+func (b *acpBridge) replaceCommittedEntriesInPlaceLocked(
+	match func(*acpTranscriptEntry) bool,
+	replacement *acpTranscriptEntry,
+) bool {
+	firstIndex := -1
+	for i, entry := range b.transcript.entries {
+		if match(entry) {
+			firstIndex = i
+			break
+		}
+	}
+	if firstIndex < 0 {
+		return false
+	}
+	replacement.serial = b.transcript.entries[firstIndex].serial
+	replacement.bytes = len(replacement.data) + acpReplayEventOverheadBytes
+	entries := b.transcript.entries
+	kept := entries[:0]
+	for i, entry := range entries {
+		if i == firstIndex {
+			b.transcript.bytes -= entry.bytes
+			b.transcript.bytes += replacement.bytes
+			kept = append(kept, replacement)
+			continue
+		}
+		if match(entry) {
+			b.transcript.bytes -= entry.bytes
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	clear(entries[len(kept):])
+	b.transcript.entries = kept
+	b.trimTranscriptLocked()
+	return true
+}
+
+func rewriteAcpUpdateMessageID(data json.RawMessage, messageID string) (json.RawMessage, bool) {
+	var envelope, params, update map[string]json.RawMessage
+	if json.Unmarshal(data, &envelope) != nil ||
+		json.Unmarshal(envelope["params"], &params) != nil ||
+		json.Unmarshal(params["update"], &update) != nil {
+		return nil, false
+	}
+	encodedID, err := json.Marshal(messageID)
+	if err != nil {
+		return nil, false
+	}
+	update["messageId"] = encodedID
+	if params["update"], err = json.Marshal(update); err != nil {
+		return nil, false
+	}
+	if envelope["params"], err = json.Marshal(params); err != nil {
+		return nil, false
+	}
+	rewritten, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, false
+	}
+	return rewritten, true
+}
+
+// reconcilePromptMessageIDLocked aligns a recorded prompt's synthetic messageId
+// with the provider-assigned messageId returned by a v2 session/prompt ack or
+// metadata patch, dropping any duplicate synthetic copy if the authoritative
+// user_message was already stored.
+func (b *acpBridge) reconcilePromptMessageIDLocked(requestID, sessionID, messageID string) {
+	if messageID == "" {
+		return
+	}
+	b.bindPromptEchoRemoteIDLocked(sessionID, requestID, messageID)
+	hasAuthoritative := false
+	for _, entry := range b.transcript.entries {
+		if b.stagedLoadLocked(entry) == nil &&
+			entry.sessionID == sessionID &&
+			entry.kind == "user_message" &&
+			entry.messageID == messageID {
+			hasAuthoritative = true
+			break
+		}
+	}
+	if hasAuthoritative {
+		b.forgetPromptEchoLocked(sessionID, requestID)
+		b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
+			return b.stagedLoadLocked(entry) == nil && entry.prompt && entry.requestID == requestID
+		})
+		return
+	}
+	changed := false
+	for _, entry := range b.transcript.entries {
+		if b.stagedLoadLocked(entry) != nil || !entry.prompt || entry.requestID != requestID {
+			continue
+		}
+		entry.finish()
+		if rewritten, ok := rewriteAcpUpdateMessageID(entry.data, messageID); ok {
+			newBytes := len(rewritten) + acpReplayEventOverheadBytes
+			b.transcript.bytes += newBytes - entry.bytes
+			entry.data = rewritten
+			entry.bytes = newBytes
+			entry.messageID = messageID
+			changed = true
+		}
+	}
+	if changed {
+		b.trimTranscriptLocked()
 	}
 }
 

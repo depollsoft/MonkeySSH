@@ -21,6 +21,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../models/agent_catalog.dart';
+
 /// Encodes [script] for `powershell.exe -EncodedCommand`.
 ///
 /// PowerShell expects the argument to be the base64 encoding of the UTF-16
@@ -157,7 +159,7 @@ String powerShellUtf8OutputScript(String body) =>
 /// output and errors are discarded so a chatty or broken profile cannot corrupt
 /// the caller's stdout, and the preferences are re-asserted afterwards in case a
 /// profile changed them.
-const String powerShellProfilePathPreamble =
+final String powerShellProfilePathPreamble =
     // Module auto-loading while evaluating profiles can emit CLIXML progress
     // before the preferences at the end of this preamble take effect.
     r"$ProgressPreference = 'SilentlyContinue'; "
@@ -167,9 +169,7 @@ const String powerShellProfilePathPreamble =
     r'if (![string]::IsNullOrWhiteSpace($__flEntry)) { '
     r'$__flEntry=[Environment]::ExpandEnvironmentVariables($__flEntry); '
     r"if (($env:Path -split ';') -notcontains $__flEntry) {$env:Path+=';'+$__flEntry} } }; "
-    r'if (![string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { '
-    r"$__flMuseBin=Join-Path $env:LOCALAPPDATA 'Programs\muse'; "
-    r"if (($env:Path -split ';') -notcontains $__flMuseBin) {$env:Path+=';'+$__flMuseBin} }; "
+    '${_buildWindowsAgentLocalAppDataPathBlock()}'
     r'$__flProfilePaths = @($PROFILE.AllUsersAllHosts, '
     r'$PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, '
     r'$PROFILE.CurrentUserCurrentHost) | Where-Object { $_ } | '
@@ -180,3 +180,13 @@ const String powerShellProfilePathPreamble =
     r"$ErrorActionPreference = 'SilentlyContinue'; "
     r'$ProgressPreference = '
     "'SilentlyContinue';";
+
+String _buildWindowsAgentLocalAppDataPathBlock() {
+  final subdirs = agentWindowsLocalAppDataSubdirs;
+  if (subdirs.isEmpty) return '';
+  final literals = subdirs.map(powerShellSingleQuote).join(',');
+  return r'if (![string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { '
+      'foreach (\$__flAgentSubdir in @($literals)) { '
+      r'$__flAgentBin=Join-Path $env:LOCALAPPDATA $__flAgentSubdir; '
+      r"if (($env:Path -split ';') -notcontains $__flAgentBin) {$env:Path+=';'+$__flAgentBin} } }; ";
+}

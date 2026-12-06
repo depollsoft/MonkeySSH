@@ -1,6 +1,34 @@
+import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
+
 import 'acp_content.dart';
 import 'acp_json.dart';
 import 'acp_protocol.dart';
+
+/// An unknown or provider-extension JSON-RPC notification received from an
+/// ACP agent (for example `github.com/copilot/sessionEvent`,
+/// `_session/retrying`, or `mcp/message`).
+final class AcpExtensionNotification {
+  /// Creates an extension notification.
+  const AcpExtensionNotification({
+    required this.method,
+    required this.params,
+    required this.raw,
+    this.isReplay = false,
+  });
+
+  /// JSON-RPC notification method.
+  final String method;
+
+  /// Raw notification parameters.
+  final Object? params;
+
+  /// Complete notification frame.
+  final AcpJsonMap raw;
+
+  /// Whether this notification was replayed from transport history.
+  final bool isReplay;
+}
 
 /// A streamed ACP update associated with a session.
 sealed class AcpSessionUpdate implements AcpExtensible {
@@ -14,8 +42,16 @@ sealed class AcpSessionUpdate implements AcpExtensible {
     'user_message_chunk' => AcpContentChunkUpdate.fromJson(json),
     'agent_message_chunk' => AcpContentChunkUpdate.fromJson(json),
     'agent_thought_chunk' => AcpContentChunkUpdate.fromJson(json),
+    'user_message' ||
+    'agent_message' ||
+    'agent_thought' => AcpMessageUpdate.fromJson(json),
     'tool_call' => AcpToolCallUpdate.fromJson(json, isInitial: true),
     'tool_call_update' => AcpToolCallUpdate.fromJson(json),
+    'tool_call_content_chunk' => AcpToolCallContentChunkUpdate.fromJson(json),
+    'terminal_update' => AcpTerminalUpdate.fromJson(json),
+    'terminal_output_chunk' => AcpTerminalOutputChunkUpdate.fromJson(json),
+    'state_update' => AcpStateUpdate.fromJson(json),
+    'replay_complete' => AcpReplayCompleteUpdate.fromJson(json),
     'notice' => AcpNoticeUpdate.fromJson(json),
     'compaction_update' ||
     'compaction_summary_chunk' ||
@@ -42,13 +78,27 @@ sealed class AcpSessionUpdate implements AcpExtensible {
 
 /// A live advisory. Each delivery is independent, even when the text matches.
 final class AcpNoticeUpdate extends AcpSessionUpdate {
+  /// Creates a live session notice.
+  const AcpNoticeUpdate({
+    required this.title,
+    this.severity = 'info',
+    this.description,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
   /// Decodes a live session notice.
   AcpNoticeUpdate.fromJson(AcpJsonMap json)
     : title = AcpJson.string(json, 'title') ?? '',
       severity = AcpJson.string(json, 'severity') ?? 'info',
       description = AcpJson.string(json, 'description'),
       meta = AcpJson.meta(json),
-      extensions = const {};
+      extensions = AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'title',
+        'severity',
+        'description',
+      ]);
 
   /// Short plain-text summary.
   final String title;
@@ -582,48 +632,222 @@ final class AcpToolContentBlock extends AcpToolContent {
   final AcpJsonMap extensions;
 }
 
-/// A file diff attached to a tool call.
-final class AcpToolDiff extends AcpToolContent {
-  /// Creates a tool diff.
-  const AcpToolDiff({
+/// One file-level change in an ACP v2 `diff` tool call content block.
+@immutable
+final class AcpDiffChange implements AcpExtensible {
+  /// Creates a diff change descriptor.
+  const AcpDiffChange({
+    required this.operation,
     required this.path,
-    required this.newText,
-    this.oldText,
+    this.oldPath,
+    this.fileType,
+    this.mimeType,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
 
-  /// Parses a tool diff.
-  factory AcpToolDiff.fromJson(AcpJsonMap json) => AcpToolDiff(
+  /// Parses a diff change descriptor.
+  factory AcpDiffChange.fromJson(AcpJsonMap json) => AcpDiffChange(
+    operation: AcpJson.string(json, 'operation') ?? '',
     path: AcpJson.string(json, 'path') ?? '',
-    oldText: AcpJson.string(json, 'oldText'),
-    newText: AcpJson.string(json, 'newText') ?? '',
+    oldPath: AcpJson.string(json, 'oldPath'),
+    fileType: AcpJson.string(json, 'fileType'),
+    mimeType: AcpJson.string(json, 'mimeType'),
     meta: AcpJson.meta(json),
     extensions: AcpJson.extensions(json, const [
-      'type',
+      'operation',
       'path',
-      'oldText',
-      'newText',
+      'oldPath',
+      'fileType',
+      'mimeType',
     ]),
   );
 
-  @override
-  String get type => 'diff';
+  /// Change operation: `add`, `delete`, `modify`, `move`, `copy`, or future.
+  final String operation;
 
-  /// Modified file path.
+  /// Target file path.
   final String path;
 
-  /// Previous file text, or `null` for a new file.
-  final String? oldText;
+  /// Previous path for `move` or `copy` operations.
+  final String? oldPath;
 
-  /// New file text.
-  final String newText;
+  /// Optional file type (`text`, `binary`, `directory`, `symlink`).
+  final String? fileType;
+
+  /// Optional MIME type.
+  final String? mimeType;
 
   @override
   final AcpJsonMap meta;
 
   @override
   final AcpJsonMap extensions;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpDiffChange &&
+          operation == other.operation &&
+          path == other.path &&
+          oldPath == other.oldPath &&
+          fileType == other.fileType &&
+          mimeType == other.mimeType &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    operation,
+    path,
+    oldPath,
+    fileType,
+    mimeType,
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
+}
+
+/// Optional textual patch attached to an ACP v2 `diff` tool call content block.
+@immutable
+final class AcpDiffPatch implements AcpExtensible {
+  /// Creates a diff patch payload.
+  const AcpDiffPatch({
+    required this.format,
+    required this.text,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a diff patch payload.
+  factory AcpDiffPatch.fromJson(AcpJsonMap json) => AcpDiffPatch(
+    format: AcpJson.string(json, 'format') ?? 'git_patch',
+    text: AcpJson.string(json, 'text') ?? '',
+    meta: AcpJson.meta(json),
+    extensions: AcpJson.extensions(json, const ['format', 'text']),
+  );
+
+  /// Patch format discriminator (for example `git_patch`).
+  final String format;
+
+  /// Raw patch text.
+  final String text;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpDiffPatch &&
+          format == other.format &&
+          text == other.text &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    format,
+    text,
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
+}
+
+/// A file diff attached to a tool call (supports both v1 `path`/`oldText`/
+/// `newText` and v2 `changes` + optional `patch`).
+@immutable
+final class AcpToolDiff extends AcpToolContent {
+  /// Creates a tool diff.
+  const AcpToolDiff({
+    required this.path,
+    required this.newText,
+    this.oldText,
+    this.changes = const <AcpDiffChange>[],
+    this.patch,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a tool diff.
+  factory AcpToolDiff.fromJson(AcpJsonMap json) {
+    final changes = json['changes'] is List
+        ? AcpJson.objectList(json['changes'], AcpDiffChange.fromJson)
+        : const <AcpDiffChange>[];
+    final rawPatch = AcpJson.objectField(json, 'patch');
+    final patch = rawPatch == null ? null : AcpDiffPatch.fromJson(rawPatch);
+    final explicitPath = AcpJson.string(json, 'path');
+    return AcpToolDiff(
+      path: explicitPath ?? (changes.isNotEmpty ? changes.first.path : ''),
+      oldText: AcpJson.string(json, 'oldText'),
+      newText: AcpJson.string(json, 'newText') ?? '',
+      changes: changes,
+      patch: patch,
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'type',
+        'path',
+        'oldText',
+        'newText',
+        'changes',
+        'patch',
+      ]),
+    );
+  }
+
+  @override
+  String get type => 'diff';
+
+  /// Modified file path (for v2 diffs without an explicit top-level `path`,
+  /// falls back to the first entry in [changes]).
+  final String path;
+
+  /// Previous file text (v1), or `null` for a new file or v2 diff.
+  final String? oldText;
+
+  /// New file text (v1), or empty for v2 diffs.
+  final String newText;
+
+  /// Structured file changes (ACP v2).
+  final List<AcpDiffChange> changes;
+
+  /// Optional textual patch (ACP v2).
+  final AcpDiffPatch? patch;
+
+  /// Whether this diff carries ACP v2 structured `changes` or `patch`.
+  bool get isV2 => changes.isNotEmpty || patch != null;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpToolDiff &&
+          path == other.path &&
+          oldText == other.oldText &&
+          newText == other.newText &&
+          patch == other.patch &&
+          const ListEquality<AcpDiffChange>().equals(changes, other.changes) &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    path,
+    oldText,
+    newText,
+    patch,
+    const ListEquality<AcpDiffChange>().hash(changes),
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
 }
 
 /// A client terminal attached to a tool call.
@@ -733,6 +957,8 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
     this.locations,
     this.rawInput,
     this.rawOutput,
+    this.hasCapabilities = false,
+    this.canCancel = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -744,6 +970,9 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
   }) {
     final toolKind = AcpJson.string(json, 'kind');
     final status = AcpJson.string(json, 'status');
+    final hasCapabilities = json.containsKey('capabilities');
+    final capabilities = AcpJson.objectField(json, 'capabilities');
+    final cancel = capabilities?['cancel'];
     String? reason;
     for (final key in const [
       'reason',
@@ -773,6 +1002,8 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
           : null,
       rawInput: json['rawInput'],
       rawOutput: json['rawOutput'],
+      hasCapabilities: hasCapabilities,
+      canCancel: cancel != null && cancel != false,
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'sessionUpdate',
@@ -789,6 +1020,7 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
         'locations',
         'rawInput',
         'rawOutput',
+        'capabilities',
       ]),
     );
   }
@@ -830,6 +1062,557 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
   /// Opaque raw tool output.
   final Object? rawOutput;
 
+  /// Whether this update included a `capabilities` patch field (ACP v2).
+  final bool hasCapabilities;
+
+  /// Whether `tool_call/cancel` is allowed while [hasCapabilities] is true.
+  final bool canCancel;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Forward-compatible ACP v2 session execution state (`state_update`).
+extension type const AcpSessionExecutionState(String value) {
+  /// The agent is actively working on foreground work.
+  static const running = AcpSessionExecutionState('running');
+
+  /// No foreground work is running.
+  static const idle = AcpSessionExecutionState('idle');
+
+  /// The agent is blocked waiting on client/user action.
+  static const requiresAction = AcpSessionExecutionState('requires_action');
+
+  /// Unknown or unrecognized state.
+  static const unknown = AcpSessionExecutionState('unknown');
+
+  /// Normalizes a wire state string; unrecognized values become [unknown].
+  static AcpSessionExecutionState fromWire(String? value) => switch (value) {
+    'running' => running,
+    'idle' => idle,
+    'requires_action' => requiresAction,
+    _ => unknown,
+  };
+}
+
+/// Reference to active background work reported in an ACP v2 `state_update`.
+@immutable
+final class AcpBackgroundWorkRef implements AcpExtensible {
+  /// Creates a background work reference.
+  const AcpBackgroundWorkRef({
+    required this.type,
+    required this.id,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a background work reference.
+  factory AcpBackgroundWorkRef.fromJson(AcpJsonMap json) {
+    final type = AcpJson.string(json, 'type') ?? 'unknown';
+    final id = switch (type) {
+      'terminal' => AcpJson.identifier(json, 'terminalId') ?? '',
+      'tool_call' => AcpJson.identifier(json, 'toolCallId') ?? '',
+      'subagent' => AcpJson.identifier(json, 'sessionId') ?? '',
+      _ =>
+        AcpJson.identifier(json, 'terminalId') ??
+            AcpJson.identifier(json, 'toolCallId') ??
+            AcpJson.identifier(json, 'sessionId') ??
+            AcpJson.identifier(json, 'id') ??
+            '',
+    };
+    return AcpBackgroundWorkRef(
+      type: type,
+      id: id,
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'type',
+        'terminalId',
+        'toolCallId',
+        'sessionId',
+        'id',
+      ]),
+    );
+  }
+
+  /// Background work kind (`terminal`, `tool_call`, `subagent`, or future).
+  final String type;
+
+  /// Referenced entity identifier (`terminalId`, `toolCallId`, or `sessionId`).
+  final String id;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpBackgroundWorkRef &&
+          type == other.type &&
+          id == other.id &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    type,
+    id,
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
+}
+
+/// Structured error reported on an ACP v2 idle `state_update`.
+final class AcpStateError implements AcpExtensible {
+  /// Creates a state error.
+  const AcpStateError({
+    required this.code,
+    required this.message,
+    this.data,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a state error.
+  factory AcpStateError.fromJson(AcpJsonMap json) => AcpStateError(
+    code: AcpJson.integer(json, 'code') ?? -32603,
+    message: AcpJson.string(json, 'message') ?? '',
+    data: json['data'],
+    meta: AcpJson.meta(json),
+    extensions: AcpJson.extensions(json, const ['code', 'message', 'data']),
+  );
+
+  /// JSON-RPC error code.
+  final int code;
+
+  /// Human-readable error message.
+  final String message;
+
+  /// Optional structured error data.
+  final Object? data;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// ACP v2 `state_update` reporting aggregate session execution state.
+final class AcpStateUpdate extends AcpSessionUpdate {
+  /// Creates a state update.
+  const AcpStateUpdate({
+    required this.state,
+    this.stopReason,
+    this.error,
+    this.usage,
+    this.background,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `state_update`.
+  factory AcpStateUpdate.fromJson(AcpJsonMap json) {
+    final rawStopReason = AcpJson.string(json, 'stopReason');
+    final rawError = AcpJson.objectField(json, 'error');
+    final rawBackground = json['background'];
+    return AcpStateUpdate(
+      state: AcpSessionExecutionState.fromWire(AcpJson.string(json, 'state')),
+      stopReason: rawStopReason == null ? null : AcpStopReason(rawStopReason),
+      error: rawError == null ? null : AcpStateError.fromJson(rawError),
+      usage: AcpTokenUsage.tryFromJson(json['usage']),
+      background: rawBackground is List
+          ? AcpJson.objectList(rawBackground, AcpBackgroundWorkRef.fromJson)
+          : null,
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'state',
+        'stopReason',
+        'error',
+        'usage',
+        'background',
+      ]),
+    );
+  }
+
+  @override
+  String get kind => 'state_update';
+
+  /// Aggregate session execution state.
+  final AcpSessionExecutionState state;
+
+  /// Optional stop reason when [state] is [AcpSessionExecutionState.idle].
+  final AcpStopReason? stopReason;
+
+  /// Optional error details when [stopReason] is [AcpStopReason.error].
+  final AcpStateError? error;
+
+  /// Optional token usage summary (ACP v2 unstable).
+  final AcpTokenUsage? usage;
+
+  /// Active background work items, or `null` when not reported by the agent.
+  final List<AcpBackgroundWorkRef>? background;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// ACP v2 whole-message upsert (`user_message`, `agent_message`, `agent_thought`).
+///
+/// Follows three-state semantics for [content]: when [hasContent] is `false`,
+/// existing content is left unchanged; when [hasContent] is `true` and
+/// [content] is empty (`null` or `[]`), accumulated content is cleared;
+/// otherwise [content] replaces the message's content.
+final class AcpMessageUpdate extends AcpSessionUpdate {
+  /// Creates a whole-message upsert.
+  const AcpMessageUpdate({
+    required this.kind,
+    required this.messageId,
+    this.hasContent = false,
+    this.content = const <AcpContentBlock>[],
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a whole-message upsert.
+  factory AcpMessageUpdate.fromJson(AcpJsonMap json) {
+    final hasContent = json.containsKey('content');
+    final rawContent = json['content'];
+    return AcpMessageUpdate(
+      kind: AcpJson.string(json, 'sessionUpdate') ?? 'unknown',
+      messageId: AcpJson.identifier(json, 'messageId') ?? '',
+      hasContent: hasContent,
+      content: rawContent is List
+          ? AcpJson.objectList(rawContent, AcpContentBlock.fromJson)
+          : const <AcpContentBlock>[],
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'messageId',
+        'content',
+      ]),
+    );
+  }
+
+  @override
+  final String kind;
+
+  /// Message identifier (unique per message kind within a session).
+  final String messageId;
+
+  /// Whether `content` was present on the wire (including explicit `null`).
+  final bool hasContent;
+
+  /// Replacement content blocks when [hasContent] is true.
+  final List<AcpContentBlock> content;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// ACP v2 incremental tool-call content append (`tool_call_content_chunk`).
+final class AcpToolCallContentChunkUpdate extends AcpSessionUpdate {
+  /// Creates a tool-call content chunk update.
+  const AcpToolCallContentChunkUpdate({
+    required this.toolCallId,
+    required this.content,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `tool_call_content_chunk`.
+  factory AcpToolCallContentChunkUpdate.fromJson(AcpJsonMap json) {
+    final raw =
+        AcpJson.objectField(json, 'content') ??
+        const <String, Object?>{'type': 'unknown'};
+    return AcpToolCallContentChunkUpdate(
+      toolCallId: AcpJson.identifier(json, 'toolCallId') ?? '',
+      content: AcpToolContent.fromJson(raw),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'toolCallId',
+        'content',
+      ]),
+    );
+  }
+
+  @override
+  String get kind => 'tool_call_content_chunk';
+
+  /// Target tool-call identifier.
+  final String toolCallId;
+
+  /// Content item to append to the tool call.
+  final AcpToolContent content;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Dimensions of an ACP v2 agent-owned display terminal.
+@immutable
+final class AcpTerminalSize {
+  /// Creates terminal dimensions.
+  const AcpTerminalSize({required this.cols, required this.rows});
+
+  /// Parses terminal dimensions, or returns `null` when invalid.
+  static AcpTerminalSize? tryFromJson(AcpJsonMap json) {
+    final cols = AcpJson.integer(json, 'cols');
+    final rows = AcpJson.integer(json, 'rows');
+    if (cols == null || rows == null || cols <= 0 || rows <= 0) return null;
+    return AcpTerminalSize(cols: cols, rows: rows);
+  }
+
+  /// Columns.
+  final int cols;
+
+  /// Rows.
+  final int rows;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpTerminalSize && cols == other.cols && rows == other.rows;
+
+  @override
+  int get hashCode => Object.hash(cols, rows);
+}
+
+/// Exit status of an ACP v2 agent-owned display terminal.
+@immutable
+final class AcpDisplayTerminalExitStatus implements AcpExtensible {
+  /// Creates a terminal exit status.
+  const AcpDisplayTerminalExitStatus({
+    this.exitCode,
+    this.signal,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a terminal exit status.
+  factory AcpDisplayTerminalExitStatus.fromJson(AcpJsonMap json) =>
+      AcpDisplayTerminalExitStatus(
+        exitCode: AcpJson.integer(json, 'exitCode'),
+        signal: AcpJson.string(json, 'signal'),
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const ['exitCode', 'signal']),
+      );
+
+  /// Signed exit code, or `null` if exited by signal.
+  final int? exitCode;
+
+  /// Terminating signal name, or `null`.
+  final String? signal;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpDisplayTerminalExitStatus &&
+          exitCode == other.exitCode &&
+          signal == other.signal &&
+          const DeepCollectionEquality().equals(meta, other.meta) &&
+          const DeepCollectionEquality().equals(extensions, other.extensions);
+
+  @override
+  int get hashCode => Object.hash(
+    exitCode,
+    signal,
+    const DeepCollectionEquality().hash(meta),
+    const DeepCollectionEquality().hash(extensions),
+  );
+}
+
+/// ACP v2 agent-owned display terminal upsert (`terminal_update`).
+///
+/// All optional fields follow three-state patch semantics: `has* == false`
+/// leaves the prior value intact, `has* == true` with a `null` value clears it.
+final class AcpTerminalUpdate extends AcpSessionUpdate {
+  /// Creates a terminal update.
+  const AcpTerminalUpdate({
+    required this.terminalId,
+    this.command,
+    this.hasCommand = false,
+    this.cwd,
+    this.hasCwd = false,
+    this.size,
+    this.hasSize = false,
+    this.outputBase64,
+    this.hasOutput = false,
+    this.exitStatus,
+    this.hasExitStatus = false,
+    this.canCancel = false,
+    this.hasCapabilities = false,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `terminal_update`.
+  factory AcpTerminalUpdate.fromJson(AcpJsonMap json) {
+    final sizeObj = AcpJson.objectField(json, 'size');
+    final outputObj = AcpJson.objectField(json, 'output');
+    final exitObj = AcpJson.objectField(json, 'exitStatus');
+    final capabilities = AcpJson.objectField(json, 'capabilities');
+    final cancel = capabilities?['cancel'];
+    return AcpTerminalUpdate(
+      terminalId: AcpJson.identifier(json, 'terminalId') ?? '',
+      command: AcpJson.string(json, 'command'),
+      hasCommand: json.containsKey('command'),
+      cwd: AcpJson.string(json, 'cwd'),
+      hasCwd: json.containsKey('cwd'),
+      size: sizeObj == null ? null : AcpTerminalSize.tryFromJson(sizeObj),
+      hasSize: json.containsKey('size'),
+      outputBase64: outputObj == null
+          ? null
+          : AcpJson.string(outputObj, 'data'),
+      hasOutput: json.containsKey('output'),
+      exitStatus: exitObj == null
+          ? null
+          : AcpDisplayTerminalExitStatus.fromJson(exitObj),
+      hasExitStatus: json.containsKey('exitStatus'),
+      canCancel: cancel != null && cancel != false,
+      hasCapabilities: json.containsKey('capabilities'),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'terminalId',
+        'command',
+        'cwd',
+        'size',
+        'output',
+        'exitStatus',
+        'capabilities',
+      ]),
+    );
+  }
+
+  @override
+  String get kind => 'terminal_update';
+
+  /// Terminal identifier.
+  final String terminalId;
+
+  /// Command line (never logged).
+  final String? command;
+
+  /// Whether `command` was present in the patch.
+  final bool hasCommand;
+
+  /// Working directory (never logged).
+  final String? cwd;
+
+  /// Whether `cwd` was present in the patch.
+  final bool hasCwd;
+
+  /// Terminal dimensions.
+  final AcpTerminalSize? size;
+
+  /// Whether `size` was present in the patch.
+  final bool hasSize;
+
+  /// Full base64 output snapshot replacement, or `null` when clearing.
+  final String? outputBase64;
+
+  /// Whether `output` was present in the patch.
+  final bool hasOutput;
+
+  /// Exit status, or `null` when clearing.
+  final AcpDisplayTerminalExitStatus? exitStatus;
+
+  /// Whether `exitStatus` was present in the patch.
+  final bool hasExitStatus;
+
+  /// Whether `terminal/cancel` is supported for this terminal.
+  final bool canCancel;
+
+  /// Whether `capabilities` was present in the patch.
+  final bool hasCapabilities;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// ACP v2 incremental base64 output append (`terminal_output_chunk`).
+final class AcpTerminalOutputChunkUpdate extends AcpSessionUpdate {
+  /// Creates a terminal output chunk update.
+  const AcpTerminalOutputChunkUpdate({
+    required this.terminalId,
+    required this.data,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `terminal_output_chunk`.
+  factory AcpTerminalOutputChunkUpdate.fromJson(AcpJsonMap json) =>
+      AcpTerminalOutputChunkUpdate(
+        terminalId: AcpJson.identifier(json, 'terminalId') ?? '',
+        data: AcpJson.string(json, 'data') ?? '',
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const [
+          'sessionUpdate',
+          'terminalId',
+          'data',
+        ]),
+      );
+
+  @override
+  String get kind => 'terminal_output_chunk';
+
+  /// Target terminal identifier.
+  final String terminalId;
+
+  /// RFC 4648 base64 chunk to decode independently and append.
+  final String data;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// ACP v2 replay completion marker (`replay_complete`).
+final class AcpReplayCompleteUpdate extends AcpSessionUpdate {
+  /// Creates a replay-complete update.
+  const AcpReplayCompleteUpdate({
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `replay_complete` update.
+  factory AcpReplayCompleteUpdate.fromJson(AcpJsonMap json) =>
+      AcpReplayCompleteUpdate(
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const ['sessionUpdate']),
+      );
+
+  @override
+  String get kind => 'replay_complete';
+
   @override
   final AcpJsonMap meta;
 
@@ -855,7 +1638,7 @@ final class AcpCommandInput implements AcpExtensible {
     extensions: AcpJson.extensions(json, const ['type', 'hint']),
   );
 
-  /// Input discriminator.
+  /// Input discriminator (`unstructured` in v1, `text` in v2).
   final String type;
 
   /// Placeholder hint.
@@ -888,6 +1671,7 @@ final class AcpAvailableCommand implements AcpExtensible {
       input: input == null ? null : AcpCommandInput.fromJson(input),
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
+        'type',
         'name',
         'description',
         'input',
@@ -1063,18 +1847,28 @@ final class AcpSessionInfoUpdate extends AcpSessionUpdate {
   const AcpSessionInfoUpdate({
     this.title,
     this.hasTitle = false,
+    this.updatedAt,
+    this.hasUpdatedAt = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
 
   /// Parses a session information update while preserving explicit `null`.
-  factory AcpSessionInfoUpdate.fromJson(AcpJsonMap json) =>
-      AcpSessionInfoUpdate(
-        title: AcpJson.string(json, 'title'),
-        hasTitle: json.containsKey('title'),
-        meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const ['sessionUpdate', 'title']),
-      );
+  factory AcpSessionInfoUpdate.fromJson(AcpJsonMap json) {
+    final rawUpdatedAt = AcpJson.string(json, 'updatedAt');
+    return AcpSessionInfoUpdate(
+      title: AcpJson.string(json, 'title'),
+      hasTitle: json.containsKey('title'),
+      updatedAt: rawUpdatedAt == null ? null : DateTime.tryParse(rawUpdatedAt),
+      hasUpdatedAt: json.containsKey('updatedAt'),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const [
+        'sessionUpdate',
+        'title',
+        'updatedAt',
+      ]),
+    );
+  }
 
   @override
   String get kind => 'session_info_update';
@@ -1084,6 +1878,12 @@ final class AcpSessionInfoUpdate extends AcpSessionUpdate {
 
   /// Whether the update contained the title field.
   final bool hasTitle;
+
+  /// Updated ISO-8601 timestamp, or `null` when cleared or unparseable.
+  final DateTime? updatedAt;
+
+  /// Whether the update contained the `updatedAt` field.
+  final bool hasUpdatedAt;
 
   @override
   final AcpJsonMap meta;
@@ -1221,6 +2021,58 @@ extension type const AcpPermissionOptionKind(String value) {
   static const rejectAlways = AcpPermissionOptionKind('reject_always');
 }
 
+/// Security warning metadata attached to a permission option
+/// (`_meta['agy.security.warning']`).
+@immutable
+final class AcpPermissionSecurityWarning {
+  /// Creates a security warning.
+  const AcpPermissionSecurityWarning({this.title, this.message});
+
+  /// Maximum character count before appending `...`.
+  static const maxDisplayLength = 512;
+
+  /// Extracts `_meta['agy.security.warning']`, returning `null` when absent
+  /// or empty.
+  static AcpPermissionSecurityWarning? tryFromMeta(AcpJsonMap meta) {
+    final raw = AcpJson.objectField(meta, 'agy.security.warning');
+    if (raw == null) return null;
+    final title = _truncateWarning(AcpJson.string(raw, 'title'));
+    final message = _truncateWarning(AcpJson.string(raw, 'message'));
+    if (title == null && message == null) return null;
+    return AcpPermissionSecurityWarning(title: title, message: message);
+  }
+
+  static String? _truncateWarning(String? value) {
+    final trimmed = value?.trim();
+    if (trimmed == null || trimmed.isEmpty) return null;
+    if (trimmed.length <= maxDisplayLength) return trimmed;
+    var end = maxDisplayLength;
+    if ((trimmed.codeUnitAt(end - 1) & 0xFC00) == 0xD800) {
+      end--;
+    }
+    return '${trimmed.substring(0, end)}...';
+  }
+
+  /// Optional warning title (truncated safely).
+  final String? title;
+
+  /// Optional warning message (truncated safely).
+  final String? message;
+
+  /// Preferred user-facing warning text (`message`, falling back to `title`).
+  String get displayText => message ?? title ?? '';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpPermissionSecurityWarning &&
+          title == other.title &&
+          message == other.message;
+
+  @override
+  int get hashCode => Object.hash(title, message);
+}
+
 /// A user-selectable answer to a permission request.
 final class AcpPermissionOption implements AcpExtensible {
   /// Creates a permission option.
@@ -1252,6 +2104,10 @@ final class AcpPermissionOption implements AcpExtensible {
   /// Permission behavior.
   final AcpPermissionOptionKind kind;
 
+  /// Optional provider security warning (`_meta['agy.security.warning']`).
+  AcpPermissionSecurityWarning? get securityWarning =>
+      AcpPermissionSecurityWarning.tryFromMeta(meta);
+
   @override
   final AcpJsonMap meta;
 
@@ -1259,29 +2115,215 @@ final class AcpPermissionOption implements AcpExtensible {
   final AcpJsonMap extensions;
 }
 
-/// Parameters of `session/request_permission`.
+/// Subject of an ACP v2 `session/request_permission` request.
+sealed class AcpPermissionSubject implements AcpExtensible {
+  const AcpPermissionSubject();
+
+  /// Parses a v2 permission subject (`tool_call`, `command`, or open `other`).
+  factory AcpPermissionSubject.fromJson(AcpJsonMap json) =>
+      switch (AcpJson.string(json, 'type')) {
+        'tool_call' => AcpToolCallPermissionSubject.fromJson(json),
+        'command' => AcpCommandPermissionSubject.fromJson(json),
+        _ => AcpOtherPermissionSubject.fromJson(json),
+      };
+
+  /// Subject discriminator.
+  String get type;
+}
+
+/// Permission subject targeting a tool call (`type: "tool_call"`).
+final class AcpToolCallPermissionSubject extends AcpPermissionSubject {
+  /// Creates a tool-call permission subject.
+  const AcpToolCallPermissionSubject({
+    required this.toolCall,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `tool_call` permission subject.
+  factory AcpToolCallPermissionSubject.fromJson(AcpJsonMap json) {
+    final rawToolCall =
+        AcpJson.objectField(json, 'toolCall') ??
+        const <String, Object?>{'toolCallId': ''};
+    return AcpToolCallPermissionSubject(
+      toolCall: AcpToolCallUpdate.fromJson(rawToolCall),
+      meta: AcpJson.meta(json),
+      extensions: AcpJson.extensions(json, const ['type', 'toolCall']),
+    );
+  }
+
+  @override
+  String get type => 'tool_call';
+
+  /// Tool call state associated with this permission prompt.
+  final AcpToolCallUpdate toolCall;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Permission subject targeting a shell command (`type: "command"`).
+final class AcpCommandPermissionSubject extends AcpPermissionSubject {
+  /// Creates a command permission subject.
+  const AcpCommandPermissionSubject({
+    required this.command,
+    required this.cwd,
+    this.toolCallId,
+    this.terminalId,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a `command` permission subject.
+  factory AcpCommandPermissionSubject.fromJson(AcpJsonMap json) =>
+      AcpCommandPermissionSubject(
+        command: AcpJson.string(json, 'command') ?? '',
+        cwd: AcpJson.string(json, 'cwd') ?? '',
+        toolCallId: AcpJson.identifier(json, 'toolCallId'),
+        terminalId: AcpJson.identifier(json, 'terminalId'),
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const [
+          'type',
+          'command',
+          'cwd',
+          'toolCallId',
+          'terminalId',
+        ]),
+      );
+
+  @override
+  String get type => 'command';
+
+  /// Command line requesting execution (never logged).
+  final String command;
+
+  /// Absolute working directory (never logged).
+  final String cwd;
+
+  /// Optional associated tool call identifier.
+  final String? toolCallId;
+
+  /// Optional associated terminal identifier.
+  final String? terminalId;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Forward-compatible fallback subject for unrecognized v2 permission subjects.
+final class AcpOtherPermissionSubject extends AcpPermissionSubject {
+  /// Creates an unrecognized permission subject.
+  const AcpOtherPermissionSubject({
+    required this.type,
+    required this.raw,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses an unrecognized permission subject.
+  factory AcpOtherPermissionSubject.fromJson(AcpJsonMap json) =>
+      AcpOtherPermissionSubject(
+        type: AcpJson.string(json, 'type') ?? 'other',
+        raw: AcpJson.immutableObject(json),
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const ['type']),
+      );
+
+  @override
+  final String type;
+
+  /// Complete unrecognized subject object.
+  final AcpJsonMap raw;
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// Parameters of `session/request_permission` (v1 `toolCall` or v2 `title` /
+/// `description` / `subject`).
 final class AcpPermissionRequest implements AcpExtensible {
   /// Creates permission-request parameters.
   const AcpPermissionRequest({
     required this.sessionId,
     required this.toolCall,
     this.options = const <AcpPermissionOption>[],
+    this.isV2 = false,
+    this.title,
+    this.description,
+    this.subject,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
 
-  /// Parses permission-request parameters.
+  /// Parses permission-request parameters, distinguishing v1 (`toolCall`) from
+  /// v2 (`title` without top-level `toolCall`).
   factory AcpPermissionRequest.fromJson(AcpJsonMap json) {
-    final toolCall =
-        AcpJson.objectField(json, 'toolCall') ??
-        const <String, Object?>{'toolCallId': ''};
+    final sessionId = AcpJson.identifier(json, 'sessionId') ?? '';
+    final options = AcpJson.objectList(
+      json['options'],
+      AcpPermissionOption.fromJson,
+    );
+    final rawV1ToolCall = AcpJson.objectField(json, 'toolCall');
+    final isV2 = rawV1ToolCall == null && json.containsKey('title');
+    if (isV2) {
+      final title = AcpJson.string(json, 'title');
+      final description = AcpJson.string(json, 'description');
+      final rawSubject = AcpJson.objectField(json, 'subject');
+      final subject = rawSubject == null
+          ? null
+          : AcpPermissionSubject.fromJson(rawSubject);
+      final toolCall = switch (subject) {
+        AcpToolCallPermissionSubject(:final toolCall) => toolCall,
+        AcpCommandPermissionSubject(
+          :final command,
+          :final cwd,
+          :final toolCallId,
+        ) =>
+          AcpToolCallUpdate(
+            toolCallId: toolCallId ?? '',
+            title: title,
+            reason: description,
+            toolKind: AcpToolKind.execute,
+            rawInput: <String, Object?>{'command': command, 'cwd': cwd},
+          ),
+        _ => AcpToolCallUpdate(
+          toolCallId: '',
+          title: title,
+          reason: description,
+        ),
+      };
+      return AcpPermissionRequest(
+        sessionId: sessionId,
+        toolCall: toolCall,
+        options: options,
+        isV2: true,
+        title: title,
+        description: description,
+        subject: subject,
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const [
+          'sessionId',
+          'title',
+          'description',
+          'subject',
+          'options',
+        ]),
+      );
+    }
+    final toolCall = rawV1ToolCall ?? const <String, Object?>{'toolCallId': ''};
     return AcpPermissionRequest(
-      sessionId: AcpJson.identifier(json, 'sessionId') ?? '',
+      sessionId: sessionId,
       toolCall: AcpToolCallUpdate.fromJson(toolCall),
-      options: AcpJson.objectList(
-        json['options'],
-        AcpPermissionOption.fromJson,
-      ),
+      options: options,
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'sessionId',
@@ -1294,11 +2336,25 @@ final class AcpPermissionRequest implements AcpExtensible {
   /// Session requesting permission.
   final String sessionId;
 
-  /// Tool call awaiting permission.
+  /// Tool call awaiting permission (for v2 `tool_call` subjects this is the
+  /// subject's tool call without overwriting its title with prompt copy; for
+  /// v2 `command`/generic subjects this provides a compatible view).
   final AcpToolCallUpdate toolCall;
 
   /// Choices offered to the user.
   final List<AcpPermissionOption> options;
+
+  /// Whether this request used the ACP v2 `title`/`subject` shape.
+  final bool isV2;
+
+  /// Prompt-only title on ACP v2 permission requests.
+  final String? title;
+
+  /// Optional prompt-only description on ACP v2 permission requests.
+  final String? description;
+
+  /// Structured subject on ACP v2 permission requests, or `null` when omitted.
+  final AcpPermissionSubject? subject;
 
   @override
   final AcpJsonMap meta;

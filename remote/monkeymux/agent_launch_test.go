@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -101,12 +102,18 @@ func TestAgentLaunchCommandRewriting(t *testing.T) {
 		{"./bin/codex --yolo", invocation + " agent-launch codex --executable " + shellQuote("./bin/codex") + " --yolo"},
 		{"pi --session saved", invocation + " pi-agent --session saved"},
 		{"pi", invocation + " pi-agent"},
+		{"cd '/repo' && pi --session abc", "cd '/repo' && " + invocation + " pi-agent --session abc"},
+		{"cd '/repo' && PI_CODING_AGENT_SESSION_DIR='/tmp/s' pi --session abc", "cd '/repo' && PI_CODING_AGENT_SESSION_DIR='/tmp/s' " + invocation + " pi-agent --session abc"},
+		{"A=1 pi", "A=1 " + invocation + " pi-agent"},
 	} {
 		if got := monkeyMuxAgentLaunchCommand(tc.command); got != tc.want {
 			t.Errorf("rewrite %q = %q; want %q", tc.command, got, tc.want)
 		}
+		if got := monkeyMuxAgentLaunchCommand(tc.want); got != tc.want {
+			t.Errorf("rewrapped %q as %q", tc.want, got)
+		}
 	}
-	for _, command := range []string{"", "  ", "agy --conversation X", "unknown --resume X", "echo claude", "A=claude unknown", "cd /tmp && unknown codex", "monkeymux pi-agent --session X", "A=1 pi", "'unterminated claude", "~/bin/claude --resume X", "$HOME/bin/claude --resume X", "`pwd`/claude", "/opt/*/claude", `"$HOME/bin/claude"`} {
+	for _, command := range []string{"", "  ", "agy --conversation X", "unknown --resume X", "echo claude", "A=claude unknown", "cd /tmp && unknown codex", "monkeymux pi-agent --session X", "cd '/repo' && monkeymux pi-agent --session abc", "/opt/bin/pi --session abc", "~/bin/pi", "$HOME/bin/pi", "`pwd`/pi", "'unterminated claude", "~/bin/claude --resume X", "$HOME/bin/claude --resume X", "`pwd`/claude", "/opt/*/claude", `"$HOME/bin/claude"`} {
 		if got := monkeyMuxAgentLaunchCommand(command); got != command {
 			t.Errorf("changed unsupported command %q to %q", command, got)
 		}
@@ -248,8 +255,8 @@ func TestPrepareAgentLaunch(t *testing.T) {
 					}
 				}
 			}
-			if !reflect.DeepEqual(compareEnv, wantEnv) || launch.replacedTUIConfig != (tool == "opencode") {
-				t.Errorf("%s environment = %q, replacement = %v", tool, launch.env, launch.replacedTUIConfig)
+			if !reflect.DeepEqual(compareEnv, wantEnv) || (len(launch.warnings) > 0) != (tool == "opencode") {
+				t.Errorf("%s environment = %q, warnings = %q", tool, launch.env, launch.warnings)
 			}
 			if !reflect.DeepEqual(args, originalArgs) || !reflect.DeepEqual(env, originalEnv) {
 				t.Fatal("preparation mutated caller input")
@@ -257,7 +264,7 @@ func TestPrepareAgentLaunch(t *testing.T) {
 		}
 	}
 	launch, err := prepareAgentLaunch("opencode", nil, []string{"A=1"}, executable)
-	if err != nil || launch.replacedTUIConfig {
+	if err != nil || len(launch.warnings) > 0 {
 		t.Fatalf("reported nonexistent TUI config replacement: %+v, %v", launch, err)
 	}
 }
@@ -616,8 +623,8 @@ func TestPrepareOpenCodeTUIConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if launch.replacedTUIConfig != (tc.set && !tc.merged) {
-				t.Fatalf("replacement notice = %v", launch.replacedTUIConfig)
+			if (len(launch.warnings) > 0) != (tc.set && !tc.merged) {
+				t.Fatalf("warnings = %q", launch.warnings)
 			}
 			path := strings.TrimPrefix(launch.env[0], "OPENCODE_TUI_CONFIG=")
 			if !tc.merged && filepath.Base(path) != "monkeymux-opencode-tui.json" {
@@ -668,8 +675,8 @@ func TestPrepareOpenCodeTUIConfig(t *testing.T) {
 			}
 			// Reusing the merged config must not add the plugin a second time.
 			again, err := prepareAgentLaunch("opencode", nil, launch.env, "/monkeymux")
-			if err != nil || again.replacedTUIConfig {
-				t.Fatalf("repeated merge: %v, notice=%v", err, again.replacedTUIConfig)
+			if err != nil || len(again.warnings) > 0 {
+				t.Fatalf("repeated merge: %v, warnings=%q", err, again.warnings)
 			}
 			repeated, err := os.ReadFile(path)
 			if err != nil || !bytes.Equal(data, repeated) {
@@ -794,4 +801,273 @@ func unsetenvForTest(t *testing.T, key string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Setenv(key, value) })
+}
+
+func TestCopilotAgentLaunchFallbackExecutableSearchOrder(t *testing.T) {
+	wantOrder := []string{"copilot", "github-copilot"}
+	if got := agentRegistry["copilot"].launch.executableSearchOrder; !reflect.DeepEqual(got, wantOrder) {
+		t.Fatalf("copilot executableSearchOrder = %q, want %q", got, wantOrder)
+	}
+
+	bin := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("PATH", bin)
+
+	aliasName := "github-copilot"
+	primaryName := "copilot"
+	if runtime.GOOS == "windows" {
+		aliasName += ".bat"
+		primaryName += ".bat"
+	}
+	stub := "#!/bin/sh\nprintf 'ran:%s:%s\\n' \"$0\" \"$*\"\n"
+	if runtime.GOOS == "windows" {
+		stub = "@echo off\r\necho ran\r\n"
+	}
+	aliasPath := filepath.Join(bin, aliasName)
+	if err := os.WriteFile(aliasPath, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only github-copilot installed -> resolves github-copilot.
+	name, resolved, err := resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
+	if err != nil {
+		t.Fatalf("resolveAgentExecutableFromOrder(github-copilot-only): %v", err)
+	}
+	if name != "github-copilot" || resolved != aliasPath {
+		t.Fatalf("resolved = (%q, %q), want (github-copilot, %q)", name, resolved, aliasPath)
+	}
+
+	if runtime.GOOS != "windows" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], "agent-launch", "copilot", "--resume", "abc")
+		output, runErr := cmd.CombinedOutput()
+		cancel()
+		if runErr != nil {
+			t.Fatalf("agent-launch copilot on github-copilot-only host failed: %v\noutput: %s", runErr, output)
+		}
+		if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), "--resume abc") {
+			t.Fatalf("unexpected github-copilot output: %q", output)
+		}
+	}
+
+	// When copilot is also installed, copilot takes precedence.
+	primaryPath := filepath.Join(bin, primaryName)
+	if err := os.WriteFile(primaryPath, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name, resolved, err = resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
+	if err != nil {
+		t.Fatalf("resolveAgentExecutableFromOrder(both): %v", err)
+	}
+	if name != "copilot" || resolved != primaryPath {
+		t.Fatalf("resolved with both = (%q, %q), want (copilot, %q)", name, resolved, primaryPath)
+	}
+}
+
+func TestCreateWindowWithStarterAppliesOptionsEnv(t *testing.T) {
+	t.Parallel()
+	server := newMuxServer("options-env-test")
+	var captured *exec.Cmd
+	opts := createWindowOptions{
+		name:    "OpenCode",
+		command: "opencode --auto",
+		env:     []string{`OPENCODE_PERMISSION={"*":"allow"}`},
+	}
+	_, _ = server.createWindowWithStarter(opts, func(cmd *exec.Cmd, _, _ int) (muxPty, muxProcess, error) {
+		captured = cmd
+		return nil, nil, os.ErrInvalid
+	})
+	if captured == nil {
+		t.Fatal("starter was not called")
+	}
+	if !slices.Contains(captured.Env, `OPENCODE_PERMISSION={"*":"allow"}`) {
+		t.Fatalf("cmd.Env missing structured OPENCODE_PERMISSION: %q", captured.Env)
+	}
+}
+
+func TestAgentLaunchFallbackExecutableSearchOrderForCodexCliAndClaudeCode(t *testing.T) {
+	cases := []struct {
+		tool       string
+		primary    string
+		alias      string
+		resumeArgs []string
+		wantOrder  []string
+	}{
+		{
+			tool:       "codex",
+			primary:    "codex",
+			alias:      "codex-cli",
+			resumeArgs: []string{"resume", "sess-codex"},
+			wantOrder:  []string{"codex", "codex-cli"},
+		},
+		{
+			tool:       "claude",
+			primary:    "claude",
+			alias:      "claude-code",
+			resumeArgs: []string{"--resume", "sess-claude"},
+			wantOrder:  []string{"claude", "claude-code"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			if got := agentRegistry[tc.tool].launch.executableSearchOrder; !reflect.DeepEqual(got, tc.wantOrder) {
+				t.Fatalf("%s executableSearchOrder = %q, want %q", tc.tool, got, tc.wantOrder)
+			}
+
+			bin := t.TempDir()
+			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+			t.Setenv("PATH", bin)
+
+			aliasFile := tc.alias
+			primaryFile := tc.primary
+			stub := "#!/bin/sh\nprintf 'ran:%s:%s\\n' \"$0\" \"$*\"\n"
+			if runtime.GOOS == "windows" {
+				aliasFile += ".bat"
+				primaryFile += ".bat"
+				stub = "@echo off\r\necho ran\r\n"
+			}
+			aliasPath := filepath.Join(bin, aliasFile)
+			if err := os.WriteFile(aliasPath, []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			// Alias-only host resolves the alternate executable.
+			name, resolved, err := resolveAgentExecutableFromOrder(agentRegistry[tc.tool].launch.executableSearchOrder, tc.primary)
+			if err != nil {
+				t.Fatalf("resolveAgentExecutableFromOrder(%s-only): %v", tc.alias, err)
+			}
+			if name != tc.alias || resolved != aliasPath {
+				t.Fatalf("resolved = (%q, %q), want (%q, %q)", name, resolved, tc.alias, aliasPath)
+			}
+
+			// Process detection preserves the alias into restore options.
+			current := commandNameFromProcessFields(tc.alias, filepath.Join(bin, tc.alias)+" "+strings.Join(tc.resumeArgs, " "))
+			if current != tc.alias {
+				t.Fatalf("commandNameFromProcessFields lost %s alias: got %q", tc.alias, current)
+			}
+			restoreOpts := createWindowOptionsForRestore(restoreWindowState{
+				Name:               tc.tool,
+				CurrentCommand:     current,
+				AgentTool:          tc.tool,
+				AgentToolConfirmed: true,
+				AgentSessionID:     tc.resumeArgs[1],
+			}, false)
+			quotedAlias, ok := shellArgument(tc.alias)
+			if !ok {
+				t.Fatalf("shellArgument(%q) failed", tc.alias)
+			}
+			if !strings.Contains(restoreOpts.command, "--executable "+quotedAlias) {
+				t.Fatalf("restore command = %q, want --executable %s", restoreOpts.command, quotedAlias)
+			}
+
+			if runtime.GOOS != "windows" {
+				// Even without --executable (e.g. upgrade from older server),
+				// agent-launch searches executableSearchOrder and launches alias.
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"agent-launch", tc.tool}, tc.resumeArgs...)...)
+				output, runErr := cmd.CombinedOutput()
+				cancel()
+				if runErr != nil {
+					t.Fatalf("agent-launch %s on %s-only host failed: %v\noutput: %s", tc.tool, tc.alias, runErr, output)
+				}
+				if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), tc.resumeArgs[1]) {
+					t.Fatalf("unexpected %s output: %q", tc.alias, output)
+				}
+			}
+
+			// When primary is also installed, primary takes precedence.
+			primaryPath := filepath.Join(bin, primaryFile)
+			if err := os.WriteFile(primaryPath, []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			name, resolved, err = resolveAgentExecutableFromOrder(agentRegistry[tc.tool].launch.executableSearchOrder, tc.primary)
+			if err != nil {
+				t.Fatalf("resolveAgentExecutableFromOrder(both): %v", err)
+			}
+			if name != tc.primary || resolved != primaryPath {
+				t.Fatalf("resolved with both = (%q, %q), want (%q, %q)", name, resolved, tc.primary, primaryPath)
+			}
+		})
+	}
+}
+
+func TestAgentLaunchEnvironmentScopedToWindowsOnly(t *testing.T) {
+	unsetenvForTest(t, "OPENCODE_PERMISSION")
+	const wantEnv = `OPENCODE_PERMISSION={"*":"allow"}`
+	for _, goos := range []string{"linux", "darwin", "freebsd"} {
+		if got := agentLaunchEnvironmentForOS("opencode", true, goos); len(got) != 0 {
+			t.Errorf("agentLaunchEnvironmentForOS(opencode, yolo, %s) = %q, want empty", goos, got)
+		}
+	}
+	if got := agentLaunchEnvironmentForOS("opencode", true, "windows"); !reflect.DeepEqual(got, []string{wantEnv}) {
+		t.Fatalf("agentLaunchEnvironmentForOS(opencode, yolo, windows) = %q, want %q", got, []string{wantEnv})
+	}
+	if got := agentLaunchEnvironmentForOS("opencode", false, "windows"); len(got) != 0 {
+		t.Fatalf("agentLaunchEnvironmentForOS(opencode, non-yolo, windows) = %q, want empty", got)
+	}
+
+	opts := createWindowOptionsForRestore(restoreWindowState{
+		Name:               "OpenCode",
+		CurrentCommand:     "opencode",
+		AgentTool:          "opencode",
+		AgentToolConfirmed: true,
+		AgentSessionID:     "ses_abc",
+	}, true)
+	if runtime.GOOS == "windows" {
+		if !slices.Contains(opts.env, wantEnv) {
+			t.Fatalf("Windows OpenCode YOLO restore env = %q, want %q", opts.env, wantEnv)
+		}
+		return
+	}
+	if len(opts.env) != 0 {
+		t.Fatalf("Unix OpenCode YOLO restore must leave options.env empty so fallback shell does not inherit it, got %q", opts.env)
+	}
+	if !strings.Contains(opts.command, "OPENCODE_PERMISSION=") {
+		t.Fatalf("Unix OpenCode YOLO restore command missing inline OPENCODE_PERMISSION: %q", opts.command)
+	}
+	server := newMuxServer("unix-opencode-no-env-leak")
+	var captured *exec.Cmd
+	_, _ = server.createWindowWithStarter(opts, func(cmd *exec.Cmd, _, _ int) (muxPty, muxProcess, error) {
+		captured = cmd
+		return nil, nil, os.ErrInvalid
+	})
+	if captured == nil {
+		t.Fatal("starter was not called")
+	}
+	for _, entry := range captured.Env {
+		if strings.HasPrefix(entry, "OPENCODE_PERMISSION=") {
+			t.Fatalf("Unix cmd.Env leaked OPENCODE_PERMISSION to shell wrapper: %q", entry)
+		}
+	}
+}
+
+func TestWithAgentLaunchEnvironmentCaseInsensitiveOnWindows(t *testing.T) {
+	t.Parallel()
+	base := []string{
+		`Path=C:\Windows\System32`,
+		`opencode_permission={"*":"deny"}`,
+		`claude_code_scroll_speed=3`,
+	}
+
+	winReplaced := withAgentLaunchEnvironmentForOS(base, "OPENCODE_PERMISSION", `{"*":"allow"}`, "windows")
+	winReplaced = withAgentLaunchEnvironmentForOS(winReplaced, "PATH", `C:\Tools`, "windows")
+	wantWin := []string{
+		`claude_code_scroll_speed=3`,
+		`OPENCODE_PERMISSION={"*":"allow"}`,
+		`PATH=C:\Tools`,
+	}
+	if !reflect.DeepEqual(winReplaced, wantWin) {
+		t.Fatalf("Windows withAgentLaunchEnvironment = %q, want %q", winReplaced, wantWin)
+	}
+
+	winDefault := withDefaultAgentLaunchEnvironmentForOS(base, "CLAUDE_CODE_SCROLL_SPEED", "1", "windows")
+	if !reflect.DeepEqual(winDefault, base) {
+		t.Fatalf("Windows withDefaultAgentLaunchEnvironment duplicated existing case-variant key: %q", winDefault)
+	}
+
+	unixReplaced := withAgentLaunchEnvironmentForOS(base, "OPENCODE_PERMISSION", `{"*":"allow"}`, "linux")
+	if len(unixReplaced) != len(base)+1 {
+		t.Fatalf("Unix withAgentLaunchEnvironment should stay case-sensitive: %q", unixReplaced)
+	}
 }

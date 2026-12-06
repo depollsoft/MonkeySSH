@@ -10,7 +10,9 @@ import 'acp_session_cursors_cases.dart';
 import 'acp_session_state_cases.dart';
 import 'acp_timeline_cases.dart';
 import 'acp_timeline_times_cases.dart';
+import 'acp_tool_meta_cases.dart';
 import 'acp_tool_subject_cases.dart';
+import 'agent_catalog_cases.dart';
 import 'agent_launch_preset_cases.dart';
 import 'agent_usage_rings_cases.dart';
 import 'agent_worktree_cases.dart';
@@ -23,6 +25,7 @@ import 'terminal_preview_cases.dart';
 import 'terminal_program_status_cases.dart';
 import 'terminal_progress_cases.dart';
 import 'terminal_theme_cases.dart';
+import 'terminal_transcript_cases.dart';
 import 'tmux_state_cases.dart';
 
 void main() {
@@ -36,7 +39,9 @@ void main() {
   registerDomainModelsAcpSessionStateTests();
   registerDomainModelsAcpTimelineTests();
   registerDomainModelsAcpTimelineTimesTests();
+  registerDomainModelsAcpToolMetaTests();
   registerDomainModelsAcpToolSubjectTests();
+  registerDomainModelsAgentCatalogTests();
   registerDomainModelsAgentLaunchPresetTests();
   registerDomainModelsAgentUsageRingsTests();
   registerDomainModelsAgentWorktreeTests();
@@ -49,5 +54,6 @@ void main() {
   registerDomainModelsTerminalProgramStatusTests();
   registerDomainModelsTerminalProgressTests();
   registerDomainModelsTerminalThemeTests();
+  registerDomainModelsTerminalTranscriptTests();
   registerDomainModelsTmuxStateTests();
 }

@@ -676,7 +676,12 @@ class WorkflowContractsTest(unittest.TestCase):
             with self.subTest(job=name):
                 if name in warm:
                     continue
-                self.assertIn("github.event_name != 'push'", job['if'])
+                self.assertNotIn("github.event_name == 'push'", job['if'])
+                self.assertTrue(
+                    "github.event_name != 'push'" in job['if']
+                    or "github.event_name == 'pull_request'" in job['if'],
+                    job['if'],
+                )
         # Push-only cache-warming jobs must never run on PRs or merge_group.
         for name in ['cache-probe', 'warm-linux-flutter', 'warm-windows-pub', 'warm-windows-go']:
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
@@ -1243,6 +1248,400 @@ class WorkflowContractsTest(unittest.TestCase):
             (hashed_paths | {'scripts/ci_cache_probe.py'}).issubset(sparse),
             f'Missing from cache-probe sparse-checkout: {(hashed_paths | {"scripts/ci_cache_probe.py"}) - sparse}',
         )
+
+    def test_pull_request_workflows_gate_on_ready_for_ci_label(self):
+        # All four PR workflows trigger only on `labeled` so intermediate agent
+        # and review pushes stay silent, and isolate unrelated labels in their
+        # concurrency groups so adding another label cannot cancel a live run.
+        for name in ['ci.yml', 'security.yml', 'preview.yml', 'preview-ios.yml']:
+            with self.subTest(workflow=name):
+                workflow = self.workflows[name]
+                triggers = workflow.get('on', workflow.get('true'))
+                self.assertEqual(triggers['pull_request']['types'], ['labeled'])
+                self.assertIn(
+                    "github.event.label.name != 'ready-for-ci' && '-other-label'",
+                    workflow['concurrency']['group'],
+                )
+
+        ci_jobs = self.workflows['ci.yml']['jobs']
+        self.assertEqual(
+            ci_jobs['changes']['if'],
+            "github.event_name != 'pull_request' || github.event.label.name == 'ready-for-ci'",
+        )
+        gate = ci_jobs['ci']
+        self.assertEqual(gate['permissions'], {
+            'actions': 'read',
+            'checks': 'read',
+            'contents': 'read',
+        })
+        clear_job = ci_jobs['clear-ready-label']
+        self.assertNotIn('needs', clear_job)
+        self.assertEqual(clear_job['runs-on'], 'ubuntu-latest')
+        self.assertEqual(clear_job['permissions'], {
+            'actions': 'read',
+            'contents': 'read',
+            'issues': 'write',
+            'pull-requests': 'write',
+        })
+        self.assertIn("github.event_name == 'pull_request'", clear_job['if'])
+        self.assertIn("github.event.label.name == 'ready-for-ci'", clear_job['if'])
+        self.assertIn('head.repo.full_name == github.repository', clear_job['if'])
+        self.assertIn("github.run_attempt == '1'", clear_job['if'])
+        self.assertFalse(any(s.get('uses', '').startswith('actions/checkout@') for s in clear_job['steps']))
+        clear_step = next(s for s in clear_job['steps'] if s.get('name') == 'Clear ready-for-ci label')
+        self.assertEqual(clear_step['if'], 'always()')
+        self.assertTrue(clear_step['continue-on-error'])
+
+        sec_jobs = self.workflows['security.yml']['jobs']
+        self.assertEqual(
+            sec_jobs['dependency-review']['if'],
+            "github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.label.name == 'ready-for-ci')",
+        )
+        self.assertEqual(
+            sec_jobs['secret-scan']['if'],
+            "github.event_name != 'pull_request' || github.event.label.name == 'ready-for-ci'",
+        )
+
+    def test_ci_gate_unrelated_label_preserves_prior_status_and_blocks_missing(self):
+        gate_script = self.workflows['ci.yml']['jobs']['ci']['steps'][0]['run']
+        self.assertIn('check_name=Detect%20Changes&filter=all', gate_script)
+        self.assertIn('check_name=CI&filter=all', gate_script)
+        base_env = {
+            'GITHUB_REPOSITORY': 'depollsoft/MonkeySSH',
+            'PR_HEAD_SHA': 'a' * 40,
+            'CURRENT_RUN_ID': '999',
+            'GH_TOKEN': 'test-token',
+            'CHANGES_RESULT': 'skipped',
+            'CACHE_PROBE_RESULT': 'skipped',
+            'MONKEYMUX_ASSETS_RESULT': 'skipped',
+            'WARM_LINUX_FLUTTER_RESULT': 'skipped',
+            'CHECK_RESULT': 'skipped',
+            'TOOLING_RESULT': 'skipped',
+            'TEST_RESULT': 'skipped',
+            'TERMINAL_TEST_RESULT': 'skipped',
+            'ESCTEST_RESULT': 'skipped',
+            'GO_TEST_RESULT': 'skipped',
+            'FUNCTIONS_TEST_RESULT': 'skipped',
+            'ANDROID_RESULT': 'skipped',
+            'IOS_RESULT': 'skipped',
+            'MACOS_RESULT': 'skipped',
+            'WARM_WINDOWS_PUB_RESULT': 'skipped',
+            'WARM_WINDOWS_GO_RESULT': 'skipped',
+            'WINDOWS_RESULT': 'skipped',
+            'LINUX_RESULT': 'skipped',
+        }
+
+        def ck(check_id, run_id, status='completed', conclusion='success', app='github-actions'):
+            url = (
+                f'https://github.com/depollsoft/MonkeySSH/actions/runs/{run_id}/job/{check_id}'
+                if app == 'github-actions' else f'https://example.com/{check_id}'
+            )
+            return {
+                'id': check_id,
+                'app': {'slug': app},
+                'status': status,
+                'conclusion': conclusion,
+                'details_url': url,
+            }
+
+        def wf_run(run_id, status='completed', conclusion='success', event='pull_request'):
+            return {'id': run_id, 'status': status, 'conclusion': conclusion, 'event': event}
+
+        def run_gate(
+            event_label,
+            runs_pages=None,
+            dc_pages=None,
+            ci_pages=None,
+            fail_on='',
+            event_name='pull_request',
+            changes_result='skipped',
+        ):
+            def encode(pages, key):
+                if pages is None:
+                    return json.dumps({key: []})
+                if isinstance(pages, str):
+                    return pages
+                return '\n'.join(json.dumps({key: page}) for page in pages)
+
+            with tempfile.TemporaryDirectory() as temp:
+                bin_dir = Path(temp)
+                (bin_dir / 'runs.json').write_text(encode(runs_pages, 'workflow_runs'))
+                (bin_dir / 'dc.json').write_text(encode(dc_pages, 'check_runs'))
+                (bin_dir / 'ci.json').write_text(encode(ci_pages, 'check_runs'))
+                gh = bin_dir / 'gh'
+                gh.write_text(
+                    '#!/bin/sh\n'
+                    'endpoint="$3"\n'
+                    'case "$endpoint" in\n'
+                    '  *"/actions/workflows/ci.yml/runs?"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "runs" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/runs.json"\n'
+                    '    ;;\n'
+                    '  *"check_name=Detect%20Changes&filter=all"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "dc" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/dc.json"\n'
+                    '    ;;\n'
+                    '  *"check_name=CI&filter=all"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "ci" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/ci.json"\n'
+                    '    ;;\n'
+                    '  *)\n'
+                    '    echo "unexpected endpoint: $endpoint" >&2\n'
+                    '    exit 2\n'
+                    '    ;;\n'
+                    'esac\n',
+                )
+                gh.chmod(0o755)
+                env = {
+                    **os.environ,
+                    **base_env,
+                    'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+                    'EVENT_NAME': event_name,
+                    'EVENT_LABEL': event_label,
+                    'CHANGES_RESULT': changes_result,
+                    'FAKE_DIR': str(bin_dir),
+                    'FAKE_FAIL_ON': fail_on,
+                }
+                return subprocess.run(
+                    ['bash', '-e', '-c', gate_script],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+
+        # No prior validation run: unrelated label must fail closed, not bypass.
+        res = run_gate('bug')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('ready-for-ci', res.stdout)
+        self.assertIn('latest validation state: missing', res.stdout)
+
+        # Prior validation A passed, then active validation B is still running:
+        # unrelated label must fail closed rather than copying A's stale success.
+        res = run_gate(
+            'bug',
+            runs_pages=[[wf_run(100), wf_run(200, status='in_progress', conclusion=None)]],
+            dc_pages=[[ck(10, 100), ck(20, 200)]],
+            ci_pages=[[ck(15, 100)]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: active', res.stdout)
+
+        # Prior validation A passed, unrelated-label run C copied A with a higher
+        # CI check ID, and newer validation B failed: C (skipped Detect Changes)
+        # must be ignored so B's failure is not masked.
+        res = run_gate(
+            'bug',
+            runs_pages=[[wf_run(100), wf_run(200, conclusion='failure'), wf_run(300), wf_run(999)]],
+            dc_pages=[[
+                ck(10, 100),
+                ck(20, 200),
+                ck(30, 300, conclusion='skipped'),
+                ck(90, 999, conclusion='skipped'),
+            ]],
+            ci_pages=[[
+                ck(15, 100),
+                ck(25, 200, conclusion='failure'),
+                ck(35, 300, conclusion='success'),
+                ck(40, 400, conclusion='success', app='third-party-app'),
+                ck(95, 999, conclusion='success'),
+            ]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: failure', res.stdout)
+
+        # Prior validation succeeded across paginated output (even after an
+        # earlier cancelled validation run and alongside unrelated-label runs).
+        res = run_gate(
+            'enhancement',
+            runs_pages=[
+                [wf_run(100, conclusion='cancelled'), wf_run(150)],
+                [wf_run(250), wf_run(260, conclusion='failure'), wf_run(999)],
+            ],
+            dc_pages=[
+                [ck(10, 100, conclusion='cancelled'), ck(15, 150, conclusion='skipped')],
+                [ck(20, 250), ck(26, 260, conclusion='skipped'), ck(90, 999, conclusion='skipped')],
+            ],
+            ci_pages=[
+                [ck(11, 100, conclusion='cancelled'), ck(16, 150)],
+                [ck(25, 250), ck(27, 260, conclusion='failure'), ck(95, 999)],
+            ],
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('Preserving prior passing CI check', res.stdout)
+
+        # Re-running failed jobs on an earlier failed validation run A produces a
+        # higher CI check ID than B's failure and preserves green once completed.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100), wf_run(200, conclusion='failure')]],
+            dc_pages=[[ck(10, 100), ck(20, 200)]],
+            ci_pages=[[ck(15, 100, conclusion='failure'), ck(25, 200, conclusion='failure'), ck(35, 100)]],
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # While a re-run of A is still in_progress, fail closed even if an earlier
+        # attempt succeeded.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, status='in_progress', conclusion=None)]],
+            dc_pages=[[ck(10, 100)]],
+            ci_pages=[[ck(15, 100)]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: active', res.stdout)
+
+        # A successful workflow with no matching CI check must fail closed
+        # rather than falling back to run.conclusion == 'success'.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, conclusion='success')]],
+            dc_pages=[[ck(10, 100, conclusion='success')]],
+            ci_pages=[],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: incomplete', res.stdout)
+
+        # A cancelled re-run whose older attempt had a green CI check must fail
+        # closed rather than returning the stale CI check's 'success'.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, conclusion='cancelled')]],
+            dc_pages=[[ck(10, 100, conclusion='success')]],
+            ci_pages=[[ck(15, 100, conclusion='success')]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: cancelled', res.stdout)
+
+        # A newer Detect Changes check (dc.id > ci.id) with only an older green
+        # CI check must fail closed rather than returning 'success'.
+        res = run_gate(
+            'enhancement',
+            runs_pages=[[wf_run(100, conclusion='success')]],
+            dc_pages=[[ck(10, 100), ck(20, 100)]],
+            ci_pages=[[ck(15, 100, conclusion='success')]],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('latest validation state: incomplete', res.stdout)
+
+        # API error on any lookup fails closed.
+        for fail_target in ['runs', 'dc', 'ci']:
+            with self.subTest(fail_target=fail_target):
+                res = run_gate(
+                    'enhancement',
+                    runs_pages=[[wf_run(100)]],
+                    dc_pages=[[ck(10, 100)]],
+                    ci_pages=[[ck(15, 100)]],
+                    fail_on=fail_target,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('latest validation state: api_error', res.stdout)
+
+        # Defense in depth: ready-for-ci PR run requires changes == success.
+        res = run_gate('ready-for-ci', changes_result='skipped')
+        self.assertNotEqual(res.returncode, 0)
+        res = run_gate('ready-for-ci', changes_result='success')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_clear_ready_label_guards_newer_events_and_handles_http_statuses(self):
+        clear_script = next(
+            s['run'] for s in self.workflows['ci.yml']['jobs']['clear-ready-label']['steps']
+            if s.get('name') == 'Clear ready-for-ci label'
+        )
+
+        def run_clear(
+            http_code='200',
+            run_created_at='2026-12-05T23:00:51Z',
+            event_pages=None,
+            fail_on='',
+        ):
+            if event_pages is None:
+                event_pages = [[
+                    {'id': 1, 'event': 'labeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:49Z'},
+                    {'id': 2, 'event': 'labeled', 'label': {'name': 'bug'}, 'created_at': '2026-12-05T23:00:55Z'},
+                    {'id': 3, 'event': 'review_requested', 'label': None, 'created_at': '2026-12-05T23:00:56Z'},
+                ]]
+            with tempfile.TemporaryDirectory() as temp:
+                bin_dir = Path(temp)
+                called_marker = bin_dir / 'curl_called'
+                (bin_dir / 'events.json').write_text('\n'.join(json.dumps(page) for page in event_pages))
+                gh = bin_dir / 'gh'
+                gh.write_text(
+                    '#!/bin/sh\n'
+                    'case "$*" in\n'
+                    '  *"/actions/runs/"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "run" ] && exit 1\n'
+                    '    printf "%s\\n" "$FAKE_RUN_CREATED_AT"\n'
+                    '    ;;\n'
+                    '  *"/issues/123/events?"*)\n'
+                    '    [ "$FAKE_FAIL_ON" = "events" ] && exit 1\n'
+                    '    cat "$FAKE_DIR/events.json"\n'
+                    '    ;;\n'
+                    '  *)\n'
+                    '    echo "unexpected gh args: $*" >&2\n'
+                    '    exit 2\n'
+                    '    ;;\n'
+                    'esac\n',
+                )
+                gh.chmod(0o755)
+                curl = bin_dir / 'curl'
+                curl.write_text(
+                    '#!/bin/sh\n'
+                    'touch "$FAKE_DIR/curl_called"\n'
+                    'printf "%s" "$FAKE_HTTP_CODE"\n',
+                )
+                curl.chmod(0o755)
+                res = subprocess.run(
+                    ['bash', '-e', '-c', clear_script],
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+                        'GITHUB_API_URL': 'https://api.github.com',
+                        'GITHUB_REPOSITORY': 'depollsoft/MonkeySSH',
+                        'PR_NUMBER': '123',
+                        'CURRENT_RUN_ID': '500',
+                        'GH_TOKEN': 'test-token',
+                        'FAKE_DIR': str(bin_dir),
+                        'FAKE_HTTP_CODE': http_code,
+                        'FAKE_RUN_CREATED_AT': run_created_at,
+                        'FAKE_FAIL_ON': fail_on,
+                    },
+                )
+                return res, called_marker.exists()
+
+        # Clears label cleanly on 200/204/404 and warns (exits non-zero) on 500,
+        # ignoring unrelated newer labels like 'bug'.
+        for http_code, should_pass in [('200', True), ('204', True), ('404', True), ('500', False)]:
+            with self.subTest(http_code=http_code):
+                res, called = run_clear(http_code=http_code)
+                self.assertTrue(called)
+                if should_pass:
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                else:
+                    self.assertNotEqual(res.returncode, 0)
+
+        # Newer ready-for-ci labeled event on a later page postdates this run:
+        # skip deletion without invoking curl so the newer run's label stays intact.
+        res, called = run_clear(
+            event_pages=[
+                [{'id': 1, 'event': 'labeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:49Z'}],
+                [
+                    {'id': 2, 'event': 'unlabeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:53Z'},
+                    {'id': 3, 'event': 'labeled', 'label': {'name': 'ready-for-ci'}, 'created_at': '2026-12-05T23:00:55Z'},
+                ],
+            ],
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(called)
+        self.assertIn('Skipping label cleanup', res.stdout)
+
+        # Lookup failure leaves the label untouched instead of deleting blindly.
+        for fail_target in ['run', 'events']:
+            with self.subTest(fail_target=fail_target):
+                res, called = run_clear(fail_on=fail_target)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(called)
 
 
 class TestShardAndHelperScriptsTest(unittest.TestCase):

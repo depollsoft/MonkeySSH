@@ -300,6 +300,14 @@ Future<void> _systemBack(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+/// Opens the Add sheet and taps Upload files.
+Future<void> _tapUploadFiles(WidgetTester tester) async {
+  await tester.tap(findTooltip('Add to folder'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Upload files'));
+  await tester.pumpAndSettle();
+}
+
 void _usePicker(_Picker picker) {
   final previous = FilePickerPlatform.instance;
   FilePickerPlatform.instance = picker;
@@ -633,10 +641,9 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     expect(find.text('uploading 1 of 2'), findsOneWidget);
-    expect(findTooltip('Upload files'), findsNothing);
+    expect(findTooltip('Add to folder'), findsNothing);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
     await tester.pump();
     transfers.uploadGate!.complete();
@@ -645,7 +652,7 @@ void main() {
     expect(transfers.uploads, ['$_home/first.txt']);
     expect(sftp.removed, ['$_home/first.txt']);
     expect(find.text('Upload cancelled'), findsOneWidget);
-    expect(findTooltip('Upload files'), findsOneWidget);
+    expect(findTooltip('Add to folder'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -800,8 +807,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
     await tester.pump();
     transfers.uploadGate!.complete();
@@ -896,8 +902,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.longPress(find.text('notes.txt'));
     await tester.pumpAndSettle();
 
@@ -1030,8 +1035,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
     await tester.pump();
     transfers.uploadGate!.complete();
@@ -1089,8 +1093,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
     await tester.pump();
     expect(find.text('cancelling after this file'), findsOneWidget);
@@ -1124,8 +1127,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
     await tester.pump();
     gate.complete();
@@ -1158,8 +1160,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
     await tester.pump();
     transfers.uploadGate!.complete();
@@ -1191,8 +1192,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
     await tester.pump();
     transfers.uploadGate!.complete();
@@ -1225,8 +1225,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.pumpWidget(const SizedBox.shrink());
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
@@ -1253,8 +1252,7 @@ void main() {
       showCloseButton: true,
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await _systemBack(tester);
     expect(find.byType(SftpScreen), findsOneWidget);
     expect(
@@ -1433,8 +1431,7 @@ void main() {
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
     );
 
-    await tester.tap(findTooltip('Upload files'));
-    await tester.pumpAndSettle();
+    await _tapUploadFiles(tester);
     await tester.tap(find.text('notes.txt'));
     await tester.pumpAndSettle();
 

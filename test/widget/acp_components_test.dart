@@ -330,7 +330,12 @@ void main() {
           await tester.pumpWidget(
             build(AcpToolStatus.running, firstOutput: 'matches: 3'),
           );
-          await tester.pump();
+          // Remains collapsed during the dwell window so sub-second calls do
+          // not flash open and shut.
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(find.textContaining('matches: 3'), findsNothing);
+
+          await tester.pump(kAcpToolAutoExpandDelay);
           expect(find.textContaining('matches: 3'), findsOneWidget);
           expect(find.textContaining('result: …'), findsNothing);
 
@@ -515,6 +520,98 @@ void main() {}
         expect(find.textContaining('void main()'), findsOneWidget);
       });
 
+      testWidgets('quick active tool call with diff never auto-expands and collapses '
+          'without flashing an empty box', (tester) async {
+        var clock = DateTime(2026, 12, 4, 19);
+        AcpToolCall editCall(AcpToolStatus status) => AcpToolCall(
+          id: 'quick-edit',
+          title: 'Editing turns.mjs',
+          kind: AcpToolKind.edit,
+          status: status,
+          startedAt: DateTime(2026, 12, 4, 19),
+          diffs: const [
+            AcpDiff(
+              path: 'harness/turns.mjs',
+              unifiedDiff: '@@ -1 +1,2 @@\n-old line\n+new line 1\n+new line 2',
+            ),
+          ],
+        );
+
+        Widget buildCall(AcpToolCall call, {bool disableAnimations = false}) =>
+            MaterialApp(
+              theme: FluttyTheme.dark,
+              home: MediaQuery(
+                data: MediaQueryData(disableAnimations: disableAnimations),
+                child: Scaffold(
+                  body: SingleChildScrollView(
+                    child: AcpToolCallView(toolCall: call, now: () => clock),
+                  ),
+                ),
+              ),
+            );
+
+        // Mount a freshly started pending edit that already carries a diff.
+        await tester.pumpWidget(buildCall(editCall(AcpToolStatus.pending)));
+        await tester.pump();
+        final collapsedHeight = tester
+            .getSize(find.byType(AcpToolCallView))
+            .height;
+        expect(find.byType(AcpDiffView), findsNothing);
+
+        // Finishes after 92ms: never auto-expands, height stays rock-steady.
+        clock = clock.add(const Duration(milliseconds: 92));
+        await tester.pump(const Duration(milliseconds: 92));
+        expect(find.byType(AcpDiffView), findsNothing);
+        expect(
+          tester.getSize(find.byType(AcpToolCallView)).height,
+          closeTo(collapsedHeight, 0.1),
+        );
+
+        await tester.pumpWidget(buildCall(editCall(AcpToolStatus.completed)));
+        await tester.pump(kAcpToolAutoExpandDelay);
+        expect(find.byType(AcpDiffView), findsNothing);
+        expect(
+          tester.getSize(find.byType(AcpToolCallView)).height,
+          closeTo(collapsedHeight, 0.1),
+        );
+
+        // A long-running tool auto-expands once it crosses the dwell delay,
+        // and keeps its diff mounted while sliding shut on completion (no
+        // empty box mid-collapse).
+        final longStart = clock;
+        AcpToolCall longEdit(AcpToolStatus status) => AcpToolCall(
+          id: 'long-edit',
+          title: 'Editing harness.mjs',
+          kind: AcpToolKind.edit,
+          status: status,
+          startedAt: longStart,
+          diffs: const [
+            AcpDiff(
+              path: 'harness/harness.mjs',
+              unifiedDiff: '@@ -1 +1,2 @@\n-before\n+after 1\n+after 2',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(buildCall(longEdit(AcpToolStatus.running)));
+        await tester.pump();
+        expect(find.byType(AcpDiffView), findsNothing);
+
+        clock = clock.add(kAcpToolAutoExpandDelay);
+        await tester.pump(kAcpToolAutoExpandDelay);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(AcpDiffView), findsOneWidget);
+
+        await tester.pumpWidget(buildCall(longEdit(AcpToolStatus.completed)));
+        await tester.pump();
+        // Mid-collapse (75ms of 150ms): diff is still rendered while shrinking.
+        await tester.pump(const Duration(milliseconds: 75));
+        expect(find.byType(AcpDiffView), findsOneWidget);
+        // Once collapsed, the diff unmounts cleanly.
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byType(AcpDiffView), findsNothing);
+      });
+
       testWidgets('renders a unified diff inside a tool call', (tester) async {
         await tester.pumpWidget(
           wrap(
@@ -620,6 +717,69 @@ void main() {}
     });
 
     group('AcpThoughtView', () {
+      testWidgets('shimmers only while streaming with motion enabled', (
+        tester,
+      ) async {
+        const label = 'Checking the build';
+        const captureKey = ValueKey('thought-card');
+        Future<void> show({
+          bool reduceMotion = false,
+          AcpStreamStatus status = AcpStreamStatus.streaming,
+        }) => tester.pumpWidget(
+          wrap(
+            MediaQuery(
+              data: MediaQueryData(disableAnimations: reduceMotion),
+              child: RepaintBoundary(
+                key: captureKey,
+                child: AcpThoughtView(
+                  entry: AcpThoughtEntry(
+                    id: 'th1',
+                    markdown: label,
+                    status: status,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        Future<Uint8List> pixels() async {
+          final bytes = await tester.runAsync(() async {
+            final image = await captureImage(
+              tester.element(find.byKey(captureKey)),
+            );
+            try {
+              return (await image.toByteData())!.buffer.asUint8List();
+            } finally {
+              image.dispose();
+            }
+          });
+          return bytes!;
+        }
+
+        Future<void> expectStaticLabel() async {
+          await tester.pumpAndSettle();
+          final before = await pixels();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(await pixels(), orderedEquals(before));
+        }
+
+        await show();
+        final before = await pixels();
+        await tester.pump(const Duration(milliseconds: 450));
+        final firstPass = await pixels();
+        await tester.pump(const Duration(milliseconds: 900));
+        expect(firstPass, isNot(orderedEquals(before)));
+        expect(await pixels(), isNot(orderedEquals(firstPass)));
+
+        await show(reduceMotion: true);
+        await expectStaticLabel();
+
+        await show();
+        await show(status: AcpStreamStatus.complete);
+        await expectStaticLabel();
+      });
+
       testWidgets('collapsed by default and expands on tap', (tester) async {
         await tester.pumpWidget(
           wrap(
@@ -1031,7 +1191,12 @@ void main() {}
             'AAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
         await tester.pumpWidget(
           wrap(
-            AcpInlineImage(image: AcpImageContent(uri: dataUri), maxBytes: 8),
+            AcpInlineImage(
+              image: AcpImageContent(dataUri: dataUri, uri: '/tmp/large.png'),
+              maxBytes: 8,
+              resolver: (_) =>
+                  fail('An oversized image must not trigger a file read'),
+            ),
           ),
         );
         await tester.pump();
@@ -1365,11 +1530,16 @@ void main() {}
         );
       }
 
-      testWidgets(
-        'malformed inline data resolves its original URI without caching remote bytes',
-        (tester) async {
+      for (final (failure, data) in [
+        ('invalid base64', 'not-base64!!!'),
+        ('invalid image header', base64Encode([1, 2, 3])),
+        ('invalid bitmap', base64Encode(buildPng(40, 20))),
+      ]) {
+        testWidgets('$failure falls back to the original file once', (
+          tester,
+        ) async {
           final image = AcpImageContent(
-            dataUri: 'data:image/png;base64,not-base64!!!',
+            dataUri: 'data:image/png;base64,$data',
             uri: 'file:///tmp/fallback.png',
           );
           var calls = 0;
@@ -1381,11 +1551,18 @@ void main() {}
           }
 
           await pumpInlineImage(tester, image, resolver: resolve);
+          for (var i = 0; calls == 0 && i < 100; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)),
+            );
+            await tester.pump();
+          }
+          await tester.pumpAndSettle();
           expect(displayedImageBytes(tester), _pngBytes);
           expect(calls, 1);
           expect(acpInlineImageCacheEntryCount, 0);
-        },
-      );
+        });
+      }
 
       testWidgets(
         'encoded image cache follows data even when the original URI is unchanged',

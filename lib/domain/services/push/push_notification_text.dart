@@ -1,3 +1,4 @@
+import '../../models/agent_catalog.dart';
 import 'push_event.dart';
 
 /// The text a push notification shows. The iOS notification service extension
@@ -7,19 +8,7 @@ typedef PushNotificationText = ({String title, String body});
 
 /// The agent names MonkeyMux reports in a payload's `agent`, as people know
 /// them.
-const pushAgentLabels = <String, String>{
-  'claude': 'Claude Code',
-  'codex': 'Codex',
-  'copilot': 'Copilot',
-  'opencode': 'OpenCode',
-  'antigravity': 'Antigravity',
-  'cursor-agent': 'Cursor Agent',
-  'pi': 'Pi',
-  'hermes': 'Hermes',
-  'openclaw': 'OpenClaw',
-  'grok': 'Grok',
-  'muse': 'Muse Code',
-};
+final Map<String, String> pushAgentLabels = agentPushLabels;
 
 /// The text for [kind] that names nothing: what the push function sends, and
 /// what the phone shows when a payload does not open.

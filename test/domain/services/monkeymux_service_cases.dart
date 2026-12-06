@@ -842,14 +842,50 @@ void registerDomainServicesMonkeymuxServiceTests() {
             expect(windows.single.agentSessionTitle, 'Task');
             expect(windows.single.agentModelProvider, provider);
           }
+          // Supported non-Pi agents preserve agentModelProvider; downstream
+          // usage rings decide whether to scope by it. Unsupported agents drop
+          // all agent metadata including agentModelProvider.
           expect(
             parseMonkeyMuxWindowSnapshotForTesting({
               ...snapshot,
               'agentTool': 'codex',
               'agentModelProvider': 'openai-codex',
             })!.agentModelProvider,
+            'openai-codex',
+          );
+          expect(
+            parseMonkeyMuxWindowSnapshotForTesting({
+              ...snapshot,
+              'agentTool': 'claude',
+              'agentModelProvider': 'anthropic',
+            })!.agentModelProvider,
+            'anthropic',
+          );
+          expect(
+            parseMonkeyMuxWindowSnapshotForTesting({
+              ...snapshot,
+              'agentTool': 'gemini',
+              'agentModelProvider': 'google',
+            })!.agentModelProvider,
             isNull,
           );
+          for (final (wireId, expectedTool) in const [
+            ('grok', AgentLaunchTool.grokBuild),
+            ('muse', AgentLaunchTool.museCode),
+            ('hermes', AgentLaunchTool.hermes),
+            ('openclaw', AgentLaunchTool.openclaw),
+            ('cursor-agent', AgentLaunchTool.cursorAgent),
+          ]) {
+            expect(
+              parseMonkeyMuxWindowSnapshotForTesting({
+                ...snapshot,
+                'name': 'shell',
+                'currentCommand': 'zsh',
+                'agentTool': wireId,
+              })!.foregroundAgentTool,
+              expectedTool,
+            );
+          }
         },
       );
 
@@ -2387,6 +2423,10 @@ void registerDomainServicesMonkeymuxServiceTests() {
           await service.supportsRunCommandOptions(session, 'work'),
           isTrue,
         );
+        expect(
+          await service.supportsWindowsRawRunCommand(session, 'work'),
+          isFalse,
+        );
 
         final result = await service.runClientCommand(
           session,
@@ -2410,6 +2450,62 @@ void registerDomainServicesMonkeymuxServiceTests() {
 
         await stdoutController.close();
         await service.clearCache(912);
+      });
+
+      test('supportsWindowsRawRunCommand reflects hello capability', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 913);
+        final stdoutController = StreamController<Uint8List>();
+        final controlSession = _buildSilentControlSession(stdoutController);
+        when(() => controlSession.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          final response = {
+            'id': request['id'],
+            'type': 'window_list',
+            'status': 'ok',
+            'windows': const <Object?>[],
+          };
+          scheduleMicrotask(
+            () => stdoutController.add(
+              Uint8List.fromList(utf8.encode('${jsonEncode(response)}\n')),
+            ),
+          );
+        });
+        when(() => installer.ensureInstalled(session))
+            .thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          _,
+        ) async {
+          scheduleMicrotask(
+            () => stdoutController.add(
+              Uint8List.fromList(
+                utf8.encode(
+                  '${jsonEncode({
+                    'type': 'hello',
+                    'status': 'ok',
+                    'version': '0.1.289',
+                    'capabilities': [monkeyMuxRunCommandOptionsCapability, monkeyMuxRunCommandWindowsRawCmdCapability],
+                  })}\n',
+                ),
+              ),
+            ),
+          );
+          return controlSession;
+        });
+
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        expect(
+          await service.supportsWindowsRawRunCommand(session, 'work'),
+          isTrue,
+        );
+
+        await stdoutController.close();
+        await service.clearCache(913);
       });
 
       test('periodic agent metadata probe pauses while backgrounded', () async {

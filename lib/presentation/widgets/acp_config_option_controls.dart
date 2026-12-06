@@ -21,9 +21,11 @@ typedef AcpLegacyModelSetter = Future<void> Function(String modelId);
 
 const _categoryOrder = <String>[
   'model',
+  'model_config',
+  'speed',
+  'thought',
   'mode',
   'agent',
-  'thought',
   'permissions',
 ];
 
@@ -83,8 +85,9 @@ Future<void> showAcpConfigOptions(
 /// A generic list of ACP session configuration controls.
 ///
 /// Renders [AcpSelectConfigOption] and [AcpBooleanConfigOption] values from the
-/// agent's advertised metadata, grouped by category (model, mode, agent,
-/// thought, permissions, then any others). Unknown option types degrade to a
+/// agent's advertised metadata, grouped by category (model, model_config,
+/// speed, thought_level/thought, mode, agent, permissions, then any others).
+/// Unknown option types degrade to a
 /// visible, disabled row rather than breaking the surface. Generic options are
 /// always applied through [onSetConfigOption]; the legacy mode/model states are
 /// only surfaced as a fallback when no generic option already covers them.
@@ -143,8 +146,15 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
   bool get _hasGenericModel =>
       widget.options.any((option) => _categoryOf(option) == 'model');
 
-  String _categoryOf(AcpSessionConfigOption option) =>
-      (option.category ?? 'other').toLowerCase();
+  String _categoryOf(AcpSessionConfigOption option) {
+    final normalized = (option.category ?? '').trim().toLowerCase();
+    if (normalized.isEmpty) return 'other';
+    return switch (normalized) {
+      'thought_level' || 'thinking' => 'thought',
+      'permission' => 'permissions',
+      _ => normalized,
+    };
+  }
 
   Future<void> _run(String id, Future<void> Function() action) async {
     setState(() {
@@ -272,13 +282,32 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
 
   String _categoryLabel(String category) => switch (category) {
     'model' => 'Model',
+    'model_config' => 'Model settings',
+    'speed' => 'Speed',
+    'thought' || 'thought_level' || 'thinking' => 'Thinking',
     'mode' => 'Mode',
     'agent' => 'Agent',
-    'thought' => 'Thinking',
-    'permissions' => 'Permissions',
+    'permissions' || 'permission' => 'Permissions',
     'other' => 'Other',
-    _ => category[0].toUpperCase() + category.substring(1),
+    _ => _formatCategoryLabel(category),
   };
+
+  String _formatCategoryLabel(String category) {
+    final stripped = category.replaceFirst(RegExp('^_+'), '').trim();
+    if (stripped.isEmpty) return 'Other';
+    final words = stripped
+        .split(RegExp(r'[_\-\s]+'))
+        .where((word) => word.isNotEmpty)
+        .toList(growable: false);
+    if (words.isEmpty) return 'Other';
+    final first = words.first;
+    final head = first[0].toUpperCase() + first.substring(1).toLowerCase();
+    if (words.length == 1) return head;
+    return [
+      head,
+      for (final word in words.skip(1)) word.toLowerCase(),
+    ].join(' ');
+  }
 
   Widget _buildOption(AcpSessionConfigOption option) {
     switch (option) {

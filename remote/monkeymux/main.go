@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.284"
+	monkeyMuxVersion                  = "0.1.290"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -96,6 +96,7 @@ const (
 	runCommandTimeout                 = 20 * time.Second
 	maxRunCommandTimeout              = 120 * time.Second
 	runCommandOptionsCapability       = "run-command-options-v1"
+	runCommandWindowsRawCmdCapability = "run-command-windows-raw-cmd-v1"
 	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
 	attachTransitionTimeout           = 3 * time.Second
@@ -386,6 +387,7 @@ var capabilities = []string{
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
 	runCommandOptionsCapability,
+	runCommandWindowsRawCmdCapability,
 }
 
 var (
@@ -1008,19 +1010,10 @@ type muxWindow struct {
 	agentIdentityServer       *muxServer
 	agentSessionIdentityExact bool
 	agentSessionTitle         string
-	piTitleMu                 sync.Mutex
-	piTitleScan               piSessionTitleScan
-	piNativeSessionBridgeID   string
-	piNativeSessionPath       string
-	piNativeSessionTitle      string
-	piNativeSessionCheckedAt  time.Time
-	// antigravityTitle labels a terminal window's bound Antigravity
-	// conversation. piTitleMu guards it too.
-	antigravityTitle    antigravityConversationTitle
-	nativeAgentTitle    nativeAgentSessionTitle
-	nativeAcpBridgeID   string
-	nativeAcpProviderID string
-	foregroundPid       int
+	nativeAgentTitle          nativeAgentSessionTitle
+	nativeAcpBridgeID         string
+	nativeAcpProviderID       string
+	foregroundPid             int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
 	interactiveShell bool
@@ -1581,105 +1574,6 @@ func printUsage(writer io.Writer) {
 func usageAndExit() {
 	printUsage(os.Stderr)
 	os.Exit(2)
-}
-
-const piIdentityExtensionSource = `export default function (pi) {
-  // MonkeySSH turns touch drags into wheel reports and measures how many rows
-  // one report moves, so for touch the client owns the scroll distance. Pi's
-  // default "auto" fullscreenWheelScrollLines speeds up fast wheel spins on
-  // every terminal except a local macOS one, which makes a quick drag
-  // overshoot. The client writes a touch report's column with a leading
-  // zero; those reports get the one line per report that Pi already uses for
-  // terminals that accelerate their own wheel input, and mouse wheel notches
-  // keep Pi's own behaviour. Pi has no flag or environment variable for this,
-  // so its fullscreen screen is patched; an explicit line count from the user
-  // still applies unchanged.
-  import("@earendil-works/pi-tui").then(({ TuiAltScreen }) => {
-    const screen = TuiAltScreen?.prototype;
-    const parse = screen?.parseWheelEvent;
-    if (typeof parse !== "function" || parse.monkeyMux) return;
-    const accelerates = new WeakMap();
-    const patched = function (data) {
-      const wheel = this.wheelScroll;
-      if (typeof wheel?.accelerate === "boolean") {
-        if (!accelerates.has(wheel)) accelerates.set(wheel, wheel.accelerate);
-        wheel.accelerate = accelerates.get(wheel) && !/^\x1b\[<\d+;0/.test(data);
-      }
-      return parse.call(this, data);
-    };
-    patched.monkeyMux = true;
-    screen.parseWheelEvent = patched;
-  }).catch(() => {});
-  const publish = (ctx, model) => {
-    const id = ctx.sessionManager.getSessionId();
-    const file = ctx.sessionManager.getSessionFile();
-    if (!id || !file) return;
-    const payload = Buffer.from(JSON.stringify({ id, file, provider: model?.provider ?? null }), "utf8")
-      .toString("base64url");
-    process.stdout.write("\u001b]1337;MonkeyMuxPi=" + payload + "\u0007");
-  };
-  pi.on("session_start", (_event, ctx) => publish(ctx, ctx.model));
-  pi.on("model_select", (event, ctx) => publish(ctx, event.model));
-  pi.on("session_shutdown", (_event, ctx) => publish(ctx, undefined));
-}
-`
-
-func piAgentCommand(args []string) {
-	extensionPath, err := ensurePiIdentityExtension()
-	if err != nil {
-		fatal(fmt.Errorf("prepare Pi session integration: %w", err))
-	}
-	commandArgs := make([]string, 0, len(args)+2)
-	commandArgs = append(commandArgs, "--extension", extensionPath)
-	commandArgs = append(commandArgs, args...)
-	command := exec.Command("pi", commandArgs...)
-	command.Stdin = os.Stdin
-	command.Stdout = os.Stdout
-	command.Stderr = os.Stderr
-	command.Env = os.Environ()
-	if err := command.Run(); err != nil {
-		if exitError, ok := err.(*exec.ExitError); ok {
-			os.Exit(exitError.ExitCode())
-		}
-		fatal(err)
-	}
-}
-
-func cursorAgentAuthCommand(args []string) {
-	if len(args) != 0 {
-		usageAndExit()
-	}
-	var command *exec.Cmd
-	if acpRuntimeGOOS == "darwin" {
-		command = exec.Command("/usr/bin/security", "unlock-keychain")
-	} else {
-		command = exec.Command("cursor-agent", "login")
-	}
-	command.Stdin = os.Stdin
-	command.Stdout = os.Stdout
-	command.Stderr = os.Stderr
-	command.Env = slices.Clone(os.Environ())
-	if err := command.Run(); err != nil {
-		if exitError, ok := err.(*exec.ExitError); ok {
-			os.Exit(exitError.ExitCode())
-		}
-		fatal(err)
-	}
-}
-
-func ensurePiIdentityExtension() (string, error) {
-	directory, err := runtimeDirectory()
-	if err != nil {
-		return "", err
-	}
-	path := filepath.Join(directory, "monkeymux-pi-identity.ts")
-	if data, readErr := os.ReadFile(path); readErr == nil && string(data) == piIdentityExtensionSource {
-		return path, nil
-	}
-	if err := os.WriteFile(path, []byte(piIdentityExtensionSource), 0o600); err != nil {
-		return "", err
-	}
-	return path, nil
 }
 
 func attachCommand(args []string) {
@@ -3569,6 +3463,9 @@ func enrichRestoreWithAgentCommandLines(restore *serverRestore) {
 	}
 	for i := range restore.Windows {
 		window := &restore.Windows[i]
+		if isNativeAcpRestoreWindow(*window) {
+			continue
+		}
 		tool := agentToolCandidateForRestore(*window)
 		if tool == "" || agentToolRelaunchable(tool) || len(window.CommandLine) > 0 || window.PanePid <= 0 {
 			continue
@@ -3582,6 +3479,10 @@ func enrichRestoreWithAgentCommandLines(restore *serverRestore) {
 			continue
 		}
 		window.CommandLine = argv
+		if strings.TrimSpace(window.AgentTool) == "" {
+			window.AgentTool = tool
+		}
+		window.AgentToolConfirmed = true
 	}
 }
 
@@ -3642,8 +3543,9 @@ func commandLineRelaunchCommand(tool string, argv []string) string {
 		quoted = append(quoted, argument)
 	}
 	launch := strings.Join(quoted, " ")
-	if tool == "hermes" && !hermesCommandLineResumes(argv) {
-		return resumeCommandWithFreshFallback(launch+" --continue", launch)
+	spec := agentRegistry[tool].launch
+	if spec.relaunchContinueArg != "" && (spec.argvResumes == nil || !spec.argvResumes(argv)) {
+		return resumeCommandWithFreshFallback(launch+" "+spec.relaunchContinueArg, launch)
 	}
 	return launch
 }
@@ -3681,25 +3583,13 @@ func launchedCommandForRestore(window restoreWindowState) string {
 	return launch
 }
 
-// hermesCommandLineResumes reports whether a Hermes command line already
-// names a session to resume or continue.
-func hermesCommandLineResumes(argv []string) bool {
-	for _, arg := range argv {
-		switch {
-		case arg == "-c", arg == "--continue", arg == "-r", arg == "--resume",
-			strings.HasPrefix(arg, "--continue="), strings.HasPrefix(arg, "--resume="):
-			return true
-		}
-	}
-	return false
-}
-
 func restoreNeedsWindowActivity(restore *serverRestore) bool {
 	if restore == nil {
 		return false
 	}
 	for _, window := range restore.Windows {
-		if agentToolCandidateForRestore(window) == "pi" &&
+		sessions := agentRegistry[agentToolCandidateForRestore(window)].sessions
+		if sessions != nil && sessions.needsWindowActivity &&
 			strings.TrimSpace(window.AgentSessionPath) == "" &&
 			window.LastActivityEpochSeconds <= 0 {
 			return true
@@ -4069,6 +3959,57 @@ func normalizeCapturedReplayHistory(history []byte) []byte {
 	return append([]byte(nil), history...)
 }
 
+type restoreOverrideCache struct {
+	windowsConsolePIDs map[int][]int
+	executables        map[int]string
+	commandLines       map[int][]string
+}
+
+func (c *restoreOverrideCache) consoleProcessList(panePID int, query func(int) []int) []int {
+	if c == nil {
+		return query(panePID)
+	}
+	if c.windowsConsolePIDs == nil {
+		c.windowsConsolePIDs = map[int][]int{}
+	}
+	if pids, ok := c.windowsConsolePIDs[panePID]; ok {
+		return pids
+	}
+	pids := query(panePID)
+	c.windowsConsolePIDs[panePID] = pids
+	return pids
+}
+
+func (c *restoreOverrideCache) processExecutable(pid int, query func(int) string) string {
+	if c == nil {
+		return query(pid)
+	}
+	if c.executables == nil {
+		c.executables = map[int]string{}
+	}
+	if exe, ok := c.executables[pid]; ok {
+		return exe
+	}
+	exe := query(pid)
+	c.executables[pid] = exe
+	return exe
+}
+
+func (c *restoreOverrideCache) processCommandLine(pid int, query func(int) []string) []string {
+	if c == nil {
+		return query(pid)
+	}
+	if c.commandLines == nil {
+		c.commandLines = map[int][]string{}
+	}
+	if argv, ok := c.commandLines[pid]; ok {
+		return argv
+	}
+	argv := query(pid)
+	c.commandLines[pid] = argv
+	return argv
+}
+
 func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	if restore == nil {
 		return
@@ -4076,29 +4017,88 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 	defer protectLiveAgentSessionInference(restore)()
 	defer protectProvisionalAgentSessionBindings(restore)()
 	defer protectExactAgentSessionBindings(restore)()
+	overrideCache := &restoreOverrideCache{}
 	panePids := map[int]struct{}{}
 	paneWorkingDirectories := map[int]string{}
-	hasPiWindows := false
-	tools := map[string]bool{}
+	customTools := map[string]bool{}
+	candidateTools := map[string]bool{}
 	for _, window := range restore.Windows {
-		tool := agentToolCandidateForRestore(window)
-		if tool == "pi" {
-			hasPiWindows = true
+		if isNativeAcpRestoreWindow(window) {
+			continue
 		}
-		if tool != "" && window.PanePid > 0 {
+		candidateTool := agentToolCandidateForRestore(window)
+		if candidateTool != "" && window.PanePid > 0 {
 			panePids[window.PanePid] = struct{}{}
 			paneWorkingDirectories[window.PanePid] = window.Cwd
 		}
-		if tool := agentToolForRestore(window); tool != "" && tool != "pi" {
-			tools[tool] = true
+		if sessions := agentRegistry[candidateTool].sessions; sessions != nil && sessions.customRestoreDiscovery != nil {
+			customTools[candidateTool] = true
+			continue
+		}
+		if candidateTool != "" {
+			candidateTools[candidateTool] = true
 		}
 	}
 	processes := map[int]processInfo{}
 	if len(panePids) > 0 {
 		processes = processTableForMetadata()
 	}
-	if hasPiWindows {
-		applyPiRestoreSessions(restore, discoverPiSessions(restore, processes, panePids))
+	for _, tool := range agentTools {
+		if customTools[tool] {
+			agentRegistry[tool].sessions.customRestoreDiscovery(restore, processes, panePids, overrideCache)
+		}
+	}
+	// Confirm live agent processes running inside a shell pane (e.g. a user-typed
+	// agent on Windows or a Unix agent whose foreground is a subshell) before
+	// running session discovery, while leaving exited agents with stale titles
+	// and background jobs in a shell pane unconfirmed so agentToolForRestore
+	// downgrades them to plain shells.
+	if len(processes) > 0 {
+		shellOverrideWindows := map[int]restoreWindowState{}
+		for _, window := range restore.Windows {
+			if isNativeAcpRestoreWindow(window) || window.PanePid <= 0 {
+				continue
+			}
+			if restoreWindowHasKnownShellCommand(window) {
+				shellOverrideWindows[window.PanePid] = window
+			}
+		}
+		for tool := range candidateTools {
+			live := uniqueShallowestProcessesByPaneMatching(
+				processes,
+				panePids,
+				func(panePid int, process processInfo, command string) bool {
+					if agentToolFromCommandName(command) != tool {
+						return false
+					}
+					if window, needsOverride := shellOverrideWindows[panePid]; needsOverride {
+						return restoreProcessConfirmsAgentOverride(window, processes, process, tool, overrideCache)
+					}
+					return true
+				},
+			)
+			for i := range restore.Windows {
+				window := &restore.Windows[i]
+				if isNativeAcpRestoreWindow(*window) || window.PanePid <= 0 || agentToolCandidateForRestore(*window) != tool {
+					continue
+				}
+				if _, ok := live[window.PanePid]; ok {
+					if strings.TrimSpace(window.AgentTool) == "" {
+						window.AgentTool = tool
+					}
+					window.AgentToolConfirmed = true
+				}
+			}
+		}
+	}
+	tools := map[string]bool{}
+	for _, window := range restore.Windows {
+		if isNativeAcpRestoreWindow(window) {
+			continue
+		}
+		if tool := agentToolForRestore(window); tool != "" && !customTools[tool] {
+			tools[tool] = true
+		}
 	}
 	discovered := map[string]map[int]string{}
 	if len(processes) > 0 {
@@ -4107,9 +4107,12 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 		}
 	}
 	for i := range restore.Windows {
+		if isNativeAcpRestoreWindow(restore.Windows[i]) {
+			continue
+		}
 		tool := agentToolForRestore(restore.Windows[i])
-		if tool == "" || tool == "pi" {
-			// applyPiRestoreSessions already assigned validated identities and
+		if tool == "" || customTools[tool] {
+			// Custom discovery already assigned validated identities and
 			// cleared stale carried ones. Do not fall through to ID-only generic
 			// discovery and lose the exact path.
 			continue
@@ -4122,66 +4125,6 @@ func enrichRestoreWithAgentSessionIDs(restore *serverRestore) {
 		// here could restore a duplicate identity it deliberately skipped.
 		restore.Windows[i].AgentSessionID = discovered[tool][restore.Windows[i].PanePid]
 	}
-}
-
-func applyPiRestoreSessions(restore *serverRestore, sessions map[int]piRestoreSession) {
-	for i := range restore.Windows {
-		if agentToolCandidateForRestore(restore.Windows[i]) != "pi" {
-			continue
-		}
-		restore.Windows[i].AgentSessionID = ""
-		restore.Windows[i].AgentSessionDir = ""
-		restore.Windows[i].AgentSessionPath = ""
-		restore.Windows[i].AgentSessionIdentityExact = false
-		if session, ok := sessions[i]; ok && agentToolForRestore(restore.Windows[i]) == "pi" {
-			restore.Windows[i].AgentSessionID = session.sessionID
-			restore.Windows[i].AgentSessionDir = session.sessionDir
-			restore.Windows[i].AgentSessionPath = session.sessionPath
-			restore.Windows[i].AgentSessionIdentityExact = session.identityExact
-		}
-	}
-}
-
-type antigravityHistoryEntry struct {
-	conversationID string
-	workspace      string
-	updatedAt      time.Time
-}
-
-func readAntigravityHistoryEntries() []antigravityHistoryEntry {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	file, err := os.Open(filepath.Join(home, ".gemini", "antigravity-cli", "history.jsonl"))
-	if err != nil {
-		return nil
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	entries := []antigravityHistoryEntry{}
-	for scanner.Scan() {
-		var raw struct {
-			ConversationID string `json:"conversationId"`
-			Workspace      string `json:"workspace"`
-			Timestamp      int64  `json:"timestamp"`
-		}
-		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
-			continue
-		}
-		sessionID := strings.TrimSpace(raw.ConversationID)
-		if sessionID == "" {
-			continue
-		}
-		entries = append(entries, antigravityHistoryEntry{
-			conversationID: sessionID,
-			workspace:      normalizedAgentWorkspacePath(raw.Workspace),
-			updatedAt:      unixDatabaseTime(strconv.FormatInt(raw.Timestamp, 10)),
-		})
-	}
-	return entries
 }
 
 func normalizedAgentWorkspacePath(value string) string {
@@ -4200,633 +4143,11 @@ func normalizedAgentWorkspacePath(value string) string {
 	return filepath.Clean(workspace)
 }
 
-// ── Cursor Agent ─────────────────────────────────────────────────────────────
-// Cursor persists chats under ~/.cursor/chats/<workspaceHash>/<chatId>/meta.json.
-// A fresh `cursor-agent` launch carries no resumable id in its process args.
-// Reserve exact chats for panes sharing a workspace. Only a single unresolved
-// pane may use recent activity; ambiguous siblings remain fresh.
-
-type cursorChatEntry struct {
-	chatID    string
-	cwd       string
-	updatedAt int64
-}
-
-// readCursorChatEntries reads recent Cursor chat metadata, ordered oldest to
-// newest so the newest match wins a reverse scan.
-func readCursorChatEntries() []cursorChatEntry {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	chatsRoot := filepath.Join(home, ".cursor", "chats")
-	workspaceDirs, err := os.ReadDir(chatsRoot)
-	if err != nil {
-		return nil
-	}
-	entries := []cursorChatEntry{}
-	for _, workspaceDir := range workspaceDirs {
-		if !workspaceDir.IsDir() {
-			continue
-		}
-		chatDirs, err := os.ReadDir(filepath.Join(chatsRoot, workspaceDir.Name()))
-		if err != nil {
-			continue
-		}
-		for _, chatDir := range chatDirs {
-			if !chatDir.IsDir() {
-				continue
-			}
-			metaPath := filepath.Join(
-				chatsRoot,
-				workspaceDir.Name(),
-				chatDir.Name(),
-				"meta.json",
-			)
-			if entry, ok := readCursorChatMeta(metaPath, chatDir.Name()); ok {
-				entries = append(entries, entry)
-			}
-		}
-	}
-	slices.SortStableFunc(entries, func(a, b cursorChatEntry) int {
-		return cmp.Compare(a.updatedAt, b.updatedAt)
-	})
-	return entries
-}
-
-func readCursorChatMeta(path string, chatID string) (cursorChatEntry, bool) {
-	// Current Cursor Agent writes hasConversation=false even for the chat id
-	// owned by a live newly-started TUI. Live assignment is already constrained
-	// by exact cwd and process start time, so that advisory flag must not hide it.
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return cursorChatEntry{}, false
-	}
-	var raw struct {
-		Cwd         string `json:"cwd"`
-		UpdatedAtMs int64  `json:"updatedAtMs"`
-		CreatedAtMs int64  `json:"createdAtMs"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return cursorChatEntry{}, false
-	}
-	sessionID := strings.TrimSpace(chatID)
-	if sessionID == "" {
-		return cursorChatEntry{}, false
-	}
-	updatedAt := raw.UpdatedAtMs
-	if updatedAt == 0 {
-		updatedAt = raw.CreatedAtMs
-	}
-	return cursorChatEntry{
-		chatID:    sessionID,
-		cwd:       normalizedAgentWorkspacePath(raw.Cwd),
-		updatedAt: updatedAt,
-	}, true
-}
-
-func cursorSessionIDForWorkspace(
-	entries []cursorChatEntry,
-	workspace string,
-	processStarted time.Time,
-	windowPids ...map[int]struct{},
-) string {
-	normalizedWorkspace := normalizedAgentWorkspacePath(workspace)
-	if normalizedWorkspace == "" {
-		return ""
-	}
-	for i := len(entries) - 1; i >= 0; i-- {
-		updatedAt := time.UnixMilli(entries[i].updatedAt)
-		if entries[i].cwd == normalizedWorkspace &&
-			sessionUpdatedDuringProcess(updatedAt, processStarted) &&
-			!agentSessionOwnedElsewhere("cursor-agent", entries[i].chatID, agentSessionWindowPIDs(windowPids)) {
-			return entries[i].chatID
-		}
-	}
-	return ""
-}
-
-// piSessionEntry is the resumable metadata stored in a primary Pi JSONL file.
-type piSessionEntry struct {
-	sessionID   string
-	sessionName string
-	rawCwd      string
-	cwd         string
-	path        string
-	modTime     time.Time
-	createdAt   time.Time
-	// parentPath is the session file this one was rotated or relocated from
-	// (the header's parentSession), which may no longer exist on disk.
-	parentPath string
-	// originDir and originCreatedAt describe the root of the parentSession
-	// chain: the directory name and creation time of the session the pane's
-	// Pi process originally started. Pi's worktree flow relocates a session
-	// to a new cwd-encoded directory with a fresh id and timestamp and
-	// deletes the original file, so only the chain origin still matches the
-	// pane's working directory and process start time.
-	originDir       string
-	originCreatedAt time.Time
-}
-
 var processStartedAtForMetadata = func(pid int) time.Time {
 	return inspectProcess(pid).started
 }
 
 var processTableForMetadata = readProcessTable
-
-type piRestoreSession struct {
-	sessionID     string
-	sessionDir    string
-	sessionPath   string
-	identityExact bool
-}
-
-// discoverPiSessions first correlates each pane with its live Pi process. A
-// named Pi session is matched to the exact terminal title Pi publishes. Pi
-// writes JSONL entries with short-lived append calls, so an open-file match is
-// only a best-effort shortcut. When neither is available, a unique session
-// header creation time is matched against the process start. File mtime is used
-// only to reject a match after later unowned activity, never to infer ownership.
-// Plain cwd fallback remains limited to one unambiguous unused primary session.
-func discoverPiSessions(
-	restore *serverRestore,
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-) map[int]piRestoreSession {
-	if restore == nil {
-		return nil
-	}
-	used := map[string]bool{}
-	for _, window := range restore.Windows {
-		if agentToolForRestore(window) == "pi" {
-			continue
-		}
-		if id := strings.TrimSpace(window.AgentSessionID); id != "" {
-			used[id] = true
-		}
-	}
-	piPanePids := map[int]struct{}{}
-	for _, window := range restore.Windows {
-		if window.PanePid > 0 && agentToolCandidateForRestore(window) == "pi" {
-			piPanePids[window.PanePid] = struct{}{}
-		}
-	}
-	piProcesses := piProcessesByPane(processes, panePids, piPanePids)
-	sessions := map[int]piRestoreSession{}
-	processStarts := map[int]time.Time{}
-	livePiWindows := map[int]bool{}
-	trustedPiWindows := map[int]bool{}
-	type fallbackKey struct {
-		root string
-		cwd  string
-	}
-	fallbackWindows := map[fallbackKey][]int{}
-	for i, window := range restore.Windows {
-		if agentToolCandidateForRestore(window) != "pi" {
-			continue
-		}
-		process, hasProcess := piProcesses[window.PanePid]
-		if agentToolForRestore(window) != "pi" && !hasProcess {
-			continue
-		}
-		if hasProcess {
-			restore.Windows[i].AgentToolConfirmed = true
-			livePiWindows[i] = true
-		}
-		trustedPiWindows[i] = hasProcess ||
-			(restore.Windows[i].AgentToolConfirmed &&
-				agentToolForRestore(restore.Windows[i]) == "pi")
-		if hasProcess {
-			if window.AgentSessionIdentityExact {
-				path := normalizedPiSessionDirectory(window.AgentSessionPath, window.Cwd)
-				if entry, ok := readPiSessionEntry(path); ok &&
-					entry.sessionID == strings.TrimSpace(window.AgentSessionID) &&
-					!used[entry.sessionID] {
-					sessions[i] = piRestoreSession{
-						sessionID:     entry.sessionID,
-						sessionDir:    filepath.Dir(entry.path),
-						sessionPath:   entry.path,
-						identityExact: true,
-					}
-					used[entry.sessionID] = true
-					continue
-				}
-			}
-			if entry, ok := piSessionFromProcessArgs(process.args, window.Cwd); ok && !used[entry.sessionID] {
-				sessions[i] = piRestoreSession{
-					sessionID:   entry.sessionID,
-					sessionDir:  filepath.Dir(entry.path),
-					sessionPath: entry.path,
-				}
-				used[entry.sessionID] = true
-				continue
-			}
-			if sessionID := agentSessionIDFromArgs("pi", process.args); safePiSessionIDPattern.MatchString(sessionID) && !used[sessionID] {
-				sessionDir := piSessionDirFromArgs(process.args, window.Cwd)
-				sessions[i] = piRestoreSession{sessionID: sessionID, sessionDir: sessionDir}
-				used[sessionID] = true
-				continue
-			}
-			if entry, ok := piSessionFromOpenFiles(process.pid); ok && !used[entry.sessionID] {
-				sessions[i] = piRestoreSession{
-					sessionID:   entry.sessionID,
-					sessionDir:  filepath.Dir(entry.path),
-					sessionPath: entry.path,
-				}
-				used[entry.sessionID] = true
-				continue
-			}
-			processStarts[i] = processStartedAtForMetadata(process.pid)
-		}
-		cwd := normalizedWorkingDirectory(window.Cwd)
-		if cwd == "" {
-			continue
-		}
-		root := ""
-		if hasProcess {
-			root = piSessionDirFromArgs(process.args, window.Cwd)
-		}
-		if root == "" && strings.TrimSpace(window.AgentSessionDir) != "" {
-			root = normalizedPiSessionDirectory(window.AgentSessionDir, window.Cwd)
-		}
-		if root == "" && strings.TrimSpace(window.AgentSessionPath) != "" {
-			root = filepath.Dir(normalizedPiSessionDirectory(window.AgentSessionPath, window.Cwd))
-		}
-		if root == "" {
-			root = piSessionRootForWorkingDirectory(window.Cwd)
-		}
-		if root != "" {
-			key := fallbackKey{root: root, cwd: cwd}
-			fallbackWindows[key] = append(fallbackWindows[key], i)
-		}
-	}
-	sessionsByRoot := map[string]*piRootSessions{}
-	keys := make([]fallbackKey, 0, len(fallbackWindows))
-	for key := range fallbackWindows {
-		keys = append(keys, key)
-	}
-	slices.SortFunc(keys, func(a, b fallbackKey) int {
-		return cmp.Or(cmp.Compare(a.root, b.root), cmp.Compare(a.cwd, b.cwd))
-	})
-	for _, key := range keys {
-		indices := fallbackWindows[key]
-		rootSessions, ok := sessionsByRoot[key.root]
-		if !ok {
-			rootSessions = &piRootSessions{entries: readPiSessionEntries(key.root)}
-			sessionsByRoot[key.root] = rootSessions
-		}
-		// Pi's interactive /resume picker can switch to a session recorded in a
-		// different working directory without putting the selected path in argv
-		// or changing the shell process' cwd. Load current names before applying
-		// cwd filtering so Pi's published title can retain that exact cross-cwd
-		// candidate. Unnamed titles retain every matching cwd basename and rely
-		// on the existing one-to-one activity/process evidence below.
-		entries := rootSessions.entries
-		if piPaneTitlesMayBeNamed(restore, indices) {
-			entries = rootSessions.withLatestNames()
-		}
-		encodedCwd := piEncodedSessionDirName(key.cwd)
-		candidates := []piSessionEntry{}
-		for _, entry := range entries {
-			if used[entry.sessionID] {
-				continue
-			}
-			matchesPublishedTitle := false
-			for _, index := range indices {
-				if piSessionMatchesPaneTitle(entry, restore.Windows[index].PaneTitle) ||
-					piSessionCwdMatchesPaneTitle(entry, restore.Windows[index].PaneTitle) {
-					matchesPublishedTitle = true
-					break
-				}
-			}
-			// A relocated session (Pi's worktree flow) records the pane's
-			// working directory only in the origin of its parentSession
-			// chain, so match either the live cwd, that origin bucket, or an
-			// exact title published after an interactive cross-cwd resume.
-			if entry.cwd == key.cwd ||
-				(encodedCwd != "" && entry.originDir == encodedCwd) ||
-				matchesPublishedTitle {
-				candidates = append(candidates, entry)
-			}
-		}
-
-		// Official Pi publishes named sessions as `π - <name> - <cwd>`;
-		// older/custom builds may use `Pi`. Unlike process-start correlation, this
-		// remains authoritative when Pi delayed creating
-		// its JSONL until the first assistant response or several restored Pi
-		// processes started together during an earlier helper upgrade.
-		for index, candidate := range uniquePiSessionsByPaneTitle(
-			restore,
-			indices,
-			candidates,
-		) {
-			if !trustedPiWindows[index] ||
-				!piSessionFreshForRestoreWindow(
-					restore.Windows[index],
-					candidate,
-					processStarts[index],
-					livePiWindows[index],
-				) {
-				continue
-			}
-			sessions[index] = piRestoreSession{
-				sessionID:   candidate.sessionID,
-				sessionDir:  filepath.Dir(candidate.path),
-				sessionPath: candidate.path,
-			}
-			used[candidate.sessionID] = true
-		}
-		remainingIndices := make([]int, 0, len(indices))
-		for _, index := range indices {
-			if _, ok := sessions[index]; !ok {
-				remainingIndices = append(remainingIndices, index)
-			}
-		}
-		remainingCandidates := make([]piSessionEntry, 0, len(candidates))
-		for _, candidate := range candidates {
-			if !used[candidate.sessionID] {
-				remainingCandidates = append(remainingCandidates, candidate)
-			}
-		}
-
-		// Unnamed Pi windows all publish the same `Pi - <cwd>` title. Their
-		// latest terminal output still brackets the JSONL append for that turn,
-		// which gives upgrades a one-to-one signal even after /new or /resume
-		// made process-start correlation stale. Fail closed if timestamps overlap.
-		activityMatches := uniquePiSessionsByWindowActivity(
-			restore,
-			remainingIndices,
-			remainingCandidates,
-			trustedPiWindows,
-		)
-		freshActivityMatches := map[int]piSessionEntry{}
-		activityOwnedSessionIDs := map[string]bool{}
-		for index, candidate := range activityMatches {
-			if !piSessionFreshForRestoreWindow(
-				restore.Windows[index],
-				candidate,
-				processStarts[index],
-				livePiWindows[index],
-			) {
-				continue
-			}
-			freshActivityMatches[index] = candidate
-			activityOwnedSessionIDs[candidate.sessionID] = true
-		}
-		for index, candidate := range freshActivityMatches {
-			if !processStarts[index].IsZero() && piSessionWasSuperseded(
-				remainingCandidates,
-				candidate,
-				processStarts[index],
-				activityOwnedSessionIDs,
-			) {
-				continue
-			}
-			sessions[index] = piRestoreSession{
-				sessionID:   candidate.sessionID,
-				sessionDir:  filepath.Dir(candidate.path),
-				sessionPath: candidate.path,
-			}
-			used[candidate.sessionID] = true
-		}
-		remainingIndices = remainingIndices[:0]
-		for _, index := range indices {
-			if _, ok := sessions[index]; !ok {
-				remainingIndices = append(remainingIndices, index)
-			}
-		}
-		remainingCandidates = remainingCandidates[:0]
-		for _, candidate := range candidates {
-			if !used[candidate.sessionID] {
-				remainingCandidates = append(remainingCandidates, candidate)
-			}
-		}
-
-		// Compute every pane's process-time match before reserving any session.
-		// A greedy pass can let an earlier pane steal a later pane's only match.
-		processMatchesByWindow := map[int][]piSessionEntry{}
-		for _, index := range remainingIndices {
-			processMatchesByWindow[index] = piLeafSessionMatches(
-				piSessionsCreatedForProcessStart(
-					remainingCandidates,
-					processStarts[index],
-				),
-				remainingCandidates,
-			)
-		}
-		provisional := uniqueAssignments(processMatchesByWindow, piSessionEntryID)
-		ownedSessionIDs := map[string]bool{}
-		for _, candidate := range provisional {
-			ownedSessionIDs[candidate.sessionID] = true
-		}
-		accepted := map[int]piSessionEntry{}
-		for index, candidate := range provisional {
-			if piSessionWasSuperseded(
-				remainingCandidates,
-				candidate,
-				processStarts[index],
-				ownedSessionIDs,
-			) {
-				continue
-			}
-			accepted[index] = candidate
-		}
-		for index, candidate := range accepted {
-			sessions[index] = piRestoreSession{
-				sessionID:   candidate.sessionID,
-				sessionDir:  filepath.Dir(candidate.path),
-				sessionPath: candidate.path,
-			}
-			used[candidate.sessionID] = true
-		}
-
-		// Persisted identity is the last evidence-backed correlation before the
-		// one-to-one cwd fallback. It carries unnamed Pi sessions through a second
-		// upgrade after Pi has hidden its argv, but it must never override live
-		// process/title evidence or a later /new or /resume rotation.
-		persisted := map[int]piSessionEntry{}
-		persistedOwners := map[string][]int{}
-		for _, index := range remainingIndices {
-			if _, ok := sessions[index]; ok || !livePiWindows[index] {
-				continue
-			}
-			state := restore.Windows[index]
-			persistedID := strings.TrimSpace(state.AgentSessionID)
-			persistedPath := strings.TrimSpace(state.AgentSessionPath)
-			if persistedID == "" && persistedPath == "" {
-				continue
-			}
-			matches := []piSessionEntry{}
-			for _, candidate := range remainingCandidates {
-				if used[candidate.sessionID] ||
-					(persistedID != "" && candidate.sessionID != persistedID) ||
-					(persistedPath != "" && candidate.path != filepath.Clean(persistedPath)) {
-					continue
-				}
-				matches = append(matches, candidate)
-			}
-			matches = piLeafSessionMatches(matches, remainingCandidates)
-			if len(matches) != 1 ||
-				!sessionUpdatedDuringProcess(matches[0].modTime, processStarts[index]) {
-				continue
-			}
-			persisted[index] = matches[0]
-			persistedOwners[matches[0].sessionID] = append(
-				persistedOwners[matches[0].sessionID],
-				index,
-			)
-		}
-		for index, candidate := range persisted {
-			if len(persistedOwners[candidate.sessionID]) != 1 {
-				delete(persisted, index)
-				continue
-			}
-			ownedSessionIDs[candidate.sessionID] = true
-		}
-		for index, candidate := range persisted {
-			if piSessionWasSuperseded(
-				remainingCandidates,
-				candidate,
-				processStarts[index],
-				ownedSessionIDs,
-			) {
-				continue
-			}
-			sessions[index] = piRestoreSession{
-				sessionID:   candidate.sessionID,
-				sessionDir:  filepath.Dir(candidate.path),
-				sessionPath: candidate.path,
-			}
-			used[candidate.sessionID] = true
-		}
-
-		// If process-table inspection was unavailable, a single confirmed Pi
-		// window may still own the newest primary session in its cwd bucket. This
-		// is weaker than an exact title/activity match, so allow it only for one
-		// window, require a unique newest file no later than captured activity,
-		// and never use it when another Pi pane could claim the same bucket.
-		if len(indices) == 1 {
-			index := indices[0]
-			if _, ok := sessions[index]; !ok && trustedPiWindows[index] &&
-				!livePiWindows[index] {
-				if candidate, ok := uniqueLatestPiSession(remainingCandidates); ok {
-					activity := time.Unix(restore.Windows[index].LastActivityEpochSeconds, 0)
-					if !activity.IsZero() &&
-						!candidate.modTime.After(activity.Add(piSessionActivityMatchTolerance)) {
-						sessions[index] = piRestoreSession{
-							sessionID:   candidate.sessionID,
-							sessionDir:  filepath.Dir(candidate.path),
-							sessionPath: candidate.path,
-						}
-						used[candidate.sessionID] = true
-					}
-				}
-			}
-		}
-
-		// Preserve the old cwd fallback only for a genuinely one-to-one
-		// bucket. Never hand a leftover session to a pane after a multi-pane
-		// process match was rejected as ambiguous.
-		if len(indices) == 1 && len(candidates) == 1 {
-			index := indices[0]
-			candidate := candidates[0]
-			if _, ok := sessions[index]; !ok &&
-				livePiWindows[index] &&
-				sessionUpdatedDuringProcess(candidate.modTime, processStarts[index]) &&
-				!piSessionWasSuperseded(
-					candidates,
-					candidate,
-					processStarts[index],
-					map[string]bool{candidate.sessionID: true},
-				) {
-				sessions[index] = piRestoreSession{
-					sessionID:   candidate.sessionID,
-					sessionDir:  filepath.Dir(candidate.path),
-					sessionPath: candidate.path,
-				}
-				used[candidate.sessionID] = true
-			}
-		}
-	}
-	return sessions
-}
-
-func piSessionEntryID(entry piSessionEntry) string { return entry.sessionID }
-
-func uniqueLatestPiSession(candidates []piSessionEntry) (piSessionEntry, bool) {
-	var latest piSessionEntry
-	found := false
-	tied := false
-	for _, candidate := range candidates {
-		if candidate.modTime.IsZero() {
-			continue
-		}
-		if !found || candidate.modTime.After(latest.modTime) {
-			latest = candidate
-			found = true
-			tied = false
-			continue
-		}
-		if candidate.modTime.Equal(latest.modTime) {
-			tied = true
-		}
-	}
-	return latest, found && !tied
-}
-
-func piSessionFreshForRestoreWindow(
-	window restoreWindowState,
-	candidate piSessionEntry,
-	processStarted time.Time,
-	hasLiveProcess bool,
-) bool {
-	if hasLiveProcess {
-		return sessionUpdatedDuringProcess(candidate.modTime, processStarted)
-	}
-	if !window.AgentToolConfirmed || agentToolForRestore(window) != "pi" {
-		return false
-	}
-	// A published Pi session name is an exact identity signal and remains
-	// stable even while a long-running progress animation advances window
-	// activity without touching the JSONL file.
-	if piSessionMatchesPaneTitle(candidate, window.PaneTitle) {
-		return true
-	}
-	if window.LastActivityEpochSeconds <= 0 || candidate.modTime.IsZero() {
-		return false
-	}
-	return withinActivityTolerance(candidate.modTime, time.Unix(window.LastActivityEpochSeconds, 0))
-}
-
-func uniquePiSessionsByWindowActivity(
-	restore *serverRestore,
-	indices []int,
-	candidates []piSessionEntry,
-	livePiWindows map[int]bool,
-) map[int]piSessionEntry {
-	matchesByWindow := map[int][]piSessionEntry{}
-	for _, index := range indices {
-		if !livePiWindows[index] {
-			continue
-		}
-		epoch := restore.Windows[index].LastActivityEpochSeconds
-		if epoch <= 0 {
-			continue
-		}
-		activity := time.Unix(epoch, 0)
-		matches := []piSessionEntry{}
-		for _, candidate := range candidates {
-			if candidate.modTime.IsZero() {
-				continue
-			}
-			if withinActivityTolerance(candidate.modTime, activity) {
-				matches = append(matches, candidate)
-			}
-		}
-		matchesByWindow[index] = piLeafSessionMatches(matches, candidates)
-	}
-	return uniqueAssignments(matchesByWindow, piSessionEntryID)
-}
 
 // uniqueAssignments binds each window to its single candidate when no other
 // window also matched that candidate.
@@ -4844,194 +4165,6 @@ func uniqueAssignments[T any](matchesByWindow map[int][]T, id func(T) string) ma
 		}
 	}
 	return assignments
-}
-
-func uniquePiSessionsByPaneTitle(
-	restore *serverRestore,
-	indices []int,
-	candidates []piSessionEntry,
-) map[int]piSessionEntry {
-	matchesByWindow := map[int][]piSessionEntry{}
-	for _, index := range indices {
-		matches := []piSessionEntry{}
-		for _, candidate := range candidates {
-			if piSessionMatchesPaneTitle(candidate, restore.Windows[index].PaneTitle) {
-				matches = append(matches, candidate)
-			}
-		}
-		matchesByWindow[index] = piLeafSessionMatches(matches, candidates)
-	}
-	return uniqueAssignments(matchesByWindow, piSessionEntryID)
-}
-
-func piPaneTitlesMayBeNamed(restore *serverRestore, indices []int) bool {
-	for _, index := range indices {
-		title := cleanTerminalTitle(restore.Windows[index].PaneTitle)
-		if strings.HasPrefix(title, "π - ") || strings.HasPrefix(title, "Pi - ") {
-			return true
-		}
-	}
-	return false
-}
-
-// piRootSessions holds one session root's entries for a single discovery pass.
-// Latest names need a full transcript scan, so they are loaded at most once per
-// root no matter how many cwd buckets share it.
-type piRootSessions struct {
-	entries []piSessionEntry
-	named   []piSessionEntry
-	loaded  bool
-}
-
-func (r *piRootSessions) withLatestNames() []piSessionEntry {
-	if r.loaded {
-		return r.named
-	}
-	r.loaded = true
-	r.named = append([]piSessionEntry(nil), r.entries...)
-	var scratch []byte
-	for i := range r.named {
-		name, found, reused := piLatestSessionName(r.named[i].path, scratch)
-		if found {
-			r.named[i].sessionName = name
-		}
-		scratch = reused
-	}
-	return r.named
-}
-
-func piSessionMatchesPaneTitle(entry piSessionEntry, paneTitle string) bool {
-	name := strings.TrimSpace(entry.sessionName)
-	titleCwd := firstNonEmptyString(entry.rawCwd, entry.cwd)
-	cwdName := filepath.Base(strings.TrimSpace(titleCwd))
-	if name == "" || cwdName == "" {
-		return false
-	}
-	title := cleanTerminalTitle(paneTitle)
-	wantSuffix := " - " + name + " - " + cwdName
-	return title == cleanTerminalTitle("π"+wantSuffix) ||
-		title == cleanTerminalTitle("Pi"+wantSuffix)
-}
-
-func piSessionCwdMatchesPaneTitle(entry piSessionEntry, paneTitle string) bool {
-	titleCwd := firstNonEmptyString(entry.rawCwd, entry.cwd)
-	cwdName := filepath.Base(strings.TrimSpace(titleCwd))
-	if cwdName == "" {
-		return false
-	}
-	title := cleanTerminalTitle(paneTitle)
-	wantSuffix := " - " + cwdName
-	return title == cleanTerminalTitle("π"+wantSuffix) ||
-		title == cleanTerminalTitle("Pi"+wantSuffix)
-}
-
-func piSessionsCreatedForProcessStart(
-	entries []piSessionEntry,
-	processStarted time.Time,
-) []piSessionEntry {
-	if processStarted.IsZero() {
-		return nil
-	}
-	matches := []piSessionEntry{}
-	for _, entry := range entries {
-		// A relocated session's own timestamp records the relocation, not the
-		// launch, so correlate the process start against the chain origin.
-		createdAt := entry.originCreatedAt
-		if createdAt.IsZero() {
-			createdAt = entry.createdAt
-		}
-		if createdAt.IsZero() {
-			continue
-		}
-		if !createdAt.Before(processStarted.Add(-2*time.Second)) &&
-			!createdAt.After(processStarted.Add(10*time.Second)) {
-			matches = append(matches, entry)
-		}
-	}
-	return matches
-}
-
-// piLeafSessionMatches drops matches that another match descends from. Both
-// rotation (/new, /resume) and worktree relocation record the file they came
-// from as parentSession, so a match that a sibling match links back to is a
-// session the pane has already left; the surviving leaf is where it is now.
-// Forks branch from a shared parent without superseding each other, so a
-// branched history keeps every leaf and stays ambiguous.
-func piLeafSessionMatches(matches []piSessionEntry, entries []piSessionEntry) []piSessionEntry {
-	if len(matches) < 2 {
-		return matches
-	}
-	parentByPath := make(map[string]string, len(entries))
-	for _, entry := range entries {
-		parentByPath[entry.path] = entry.parentPath
-	}
-	matchedPaths := make(map[string]struct{}, len(matches))
-	for _, match := range matches {
-		matchedPaths[match.path] = struct{}{}
-	}
-	ancestors := map[string]struct{}{}
-	for _, match := range matches {
-		seen := map[string]struct{}{}
-		for parent := match.parentPath; parent != ""; parent = parentByPath[parent] {
-			if _, ok := seen[parent]; ok {
-				break
-			}
-			seen[parent] = struct{}{}
-			if _, ok := matchedPaths[parent]; ok {
-				ancestors[parent] = struct{}{}
-			}
-		}
-	}
-	leaves := make([]piSessionEntry, 0, len(matches))
-	for _, match := range matches {
-		if _, ok := ancestors[match.path]; ok {
-			continue
-		}
-		leaves = append(leaves, match)
-	}
-	return leaves
-}
-
-// piSessionWasSuperseded prevents the process's initial session from winning
-// after Pi rotates to another session via /new or /resume. Sessions uniquely
-// owned by another pane's process-start match are ignored; any other same-cwd
-// file written later makes the current pane ambiguous and therefore fresh.
-func piSessionWasSuperseded(
-	entries []piSessionEntry,
-	candidate piSessionEntry,
-	processStarted time.Time,
-	ownedSessionIDs map[string]bool,
-) bool {
-	if processStarted.IsZero() {
-		return true
-	}
-	for _, entry := range entries {
-		if entry.sessionID == candidate.sessionID || ownedSessionIDs[entry.sessionID] {
-			continue
-		}
-		if entry.modTime.Before(processStarted.Add(-2 * time.Second)) {
-			continue
-		}
-		if entry.modTime.After(candidate.modTime) ||
-			(!entry.createdAt.IsZero() &&
-				entry.createdAt.After(processStarted.Add(10*time.Second)) &&
-				!entry.modTime.Before(candidate.modTime)) {
-			return true
-		}
-	}
-	return false
-}
-
-func piProcessesByPane(
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-	knownPiPanePids map[int]struct{},
-) map[int]processInfo {
-	return uniqueShallowestProcessesByPane(processes, panePids, func(panePid int, command string) bool {
-		_, knownPiPane := knownPiPanePids[panePid]
-		return agentToolFromCommandName(command) == "pi" ||
-			(knownPiPane && isGenericRuntimeCommandName(command))
-	})
 }
 
 func processDepthFromAncestor(processes map[int]processInfo, pid int, ancestor int) int {
@@ -5052,222 +4185,6 @@ func processDepthFromAncestor(processes map[int]processInfo, pid int, ancestor i
 		current = process.ppid
 	}
 	return -1
-}
-
-func piSessionFromProcessArgs(args string, cwd string) (piSessionEntry, bool) {
-	sessionArgument := strings.TrimSpace(agentSessionIDFromArgs("pi", args))
-	if sessionArgument == "" {
-		return piSessionEntry{}, false
-	}
-	if strings.ContainsAny(sessionArgument, "/\\") ||
-		strings.HasSuffix(strings.ToLower(sessionArgument), ".jsonl") {
-		return readPiSessionEntry(normalizedPiSessionDirectory(sessionArgument, cwd))
-	}
-	if !safePiSessionIDPattern.MatchString(sessionArgument) {
-		return piSessionEntry{}, false
-	}
-	root := piSessionDirFromArgs(args, cwd)
-	if root == "" {
-		root = piSessionRootForWorkingDirectory(cwd)
-	}
-	for _, entry := range readPiSessionEntries(root) {
-		if entry.sessionID == sessionArgument {
-			return entry, true
-		}
-	}
-	return piSessionEntry{}, false
-}
-
-func piSessionFromOpenFiles(pid int) (piSessionEntry, bool) {
-	matches := map[string]piSessionEntry{}
-	for _, path := range processOpenFilePathsForMetadata(pid) {
-		if !strings.HasSuffix(strings.ToLower(path), ".jsonl") {
-			continue
-		}
-		if entry, ok := readPiSessionEntry(path); ok {
-			matches[entry.sessionID] = entry
-		}
-	}
-	if len(matches) != 1 {
-		return piSessionEntry{}, false
-	}
-	for _, entry := range matches {
-		return entry, true
-	}
-	return piSessionEntry{}, false
-}
-
-func readPiSessionEntries(root string) []piSessionEntry {
-	root = strings.TrimSpace(root)
-	if root == "" {
-		return nil
-	}
-	entries := []piSessionEntry{}
-	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		relative, err := filepath.Rel(root, path)
-		if err != nil {
-			return nil
-		}
-		depth := 0
-		if relative != "." {
-			depth = len(strings.Split(relative, string(filepath.Separator)))
-		}
-		if entry.IsDir() {
-			if depth >= 2 {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if depth > 2 || !strings.HasSuffix(strings.ToLower(entry.Name()), ".jsonl") {
-			return nil
-		}
-		if session, ok := readPiSessionEntry(path); ok {
-			entries = append(entries, session)
-		}
-		return nil
-	})
-	annotatePiSessionOrigins(entries)
-	slices.SortStableFunc(entries, func(a, b piSessionEntry) int { return b.modTime.Compare(a.modTime) })
-	return entries
-}
-
-func piSessionRootForWorkingDirectory(cwd string) string {
-	if configured := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_SESSION_DIR")); configured != "" {
-		return normalizedPiSessionDirectory(configured, cwd)
-	}
-	agentDirectory := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
-	if agentDirectory == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return ""
-		}
-		agentDirectory = filepath.Join(home, ".pi", "agent")
-	} else {
-		agentDirectory = normalizedPiSessionDirectory(agentDirectory, cwd)
-	}
-	setting := readPiSessionDirectorySetting(filepath.Join(agentDirectory, "settings.json"))
-	projectDirectory := normalizedWorkingDirectory(cwd)
-	if projectDirectory != "" {
-		if projectSetting := readPiSessionDirectorySetting(filepath.Join(projectDirectory, ".pi", "settings.json")); projectSetting != "" {
-			setting = projectSetting
-		}
-	}
-	if setting != "" {
-		return normalizedPiSessionDirectory(setting, cwd)
-	}
-	return filepath.Join(agentDirectory, "sessions")
-}
-
-func readPiSessionDirectorySetting(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	var settings struct {
-		SessionDir string `json:"sessionDir"`
-	}
-	if json.Unmarshal(data, &settings) != nil {
-		return ""
-	}
-	return strings.TrimSpace(settings.SessionDir)
-}
-
-func piSessionDirFromArgs(args string, cwd string) string {
-	match := piSessionDirArgumentPattern.FindStringSubmatch(args)
-	if match == nil {
-		return ""
-	}
-	for _, group := range match[1:] {
-		if value := strings.TrimSpace(group); value != "" {
-			return normalizedPiSessionDirectory(value, cwd)
-		}
-	}
-	return ""
-}
-
-func normalizedPiSessionDirectory(path string, cwd string) string {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return ""
-	}
-	if expanded, err := expandHomePath(trimmed); err == nil {
-		trimmed = expanded
-	}
-	if !filepath.IsAbs(trimmed) {
-		base := normalizedWorkingDirectory(cwd)
-		if base == "" {
-			if absolute, err := filepath.Abs(trimmed); err == nil {
-				return filepath.Clean(absolute)
-			}
-			return filepath.Clean(trimmed)
-		}
-		trimmed = filepath.Join(base, trimmed)
-	}
-	return filepath.Clean(trimmed)
-}
-
-func readPiSessionEntry(path string) (piSessionEntry, bool) {
-	file, err := os.Open(path)
-	if err != nil {
-		return piSessionEntry{}, false
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return piSessionEntry{}, false
-	}
-	reader := bufio.NewReaderSize(file, 64*1024)
-	scannedBytes := 0
-	var scratch []byte
-	for scannedBytes < piSessionHeaderScanLimitBytes {
-		line, truncated, bytesRead, readErr := readBoundedLineInto(
-			reader,
-			piSessionMetadataRecordLimitBytes,
-			scratch,
-		)
-		scratch = line[:0]
-		scannedBytes += bytesRead
-		if readErr != nil {
-			return piSessionEntry{}, false
-		}
-		if scannedBytes > piSessionHeaderScanLimitBytes || truncated || len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var metadata struct {
-			Type          string `json:"type"`
-			ID            string `json:"id"`
-			Timestamp     string `json:"timestamp"`
-			Cwd           string `json:"cwd"`
-			ParentSession string `json:"parentSession"`
-		}
-		if json.Unmarshal(line, &metadata) != nil || metadata.Type != "session" {
-			continue
-		}
-		entry := piSessionEntry{
-			sessionID: strings.TrimSpace(metadata.ID),
-			rawCwd:    filepath.Clean(strings.TrimSpace(metadata.Cwd)),
-			cwd:       normalizedWorkingDirectory(metadata.Cwd),
-			path:      filepath.Clean(path),
-			modTime:   info.ModTime(),
-		}
-		if entry.sessionID == "" || entry.cwd == "" {
-			return piSessionEntry{}, false
-		}
-		entry.createdAt, _ = time.Parse(
-			time.RFC3339Nano,
-			strings.TrimSpace(metadata.Timestamp),
-		)
-		if parent := strings.TrimSpace(metadata.ParentSession); parent != "" {
-			entry.parentPath = filepath.Clean(parent)
-		}
-		entry.originDir = filepath.Base(filepath.Dir(entry.path))
-		entry.originCreatedAt = entry.createdAt
-		return entry, true
-	}
-	return piSessionEntry{}, false
 }
 
 // readBoundedLine consumes exactly one JSONL record without retaining more than
@@ -5310,170 +4227,15 @@ func readBoundedLineInto(reader *bufio.Reader, limit int, scratch []byte) ([]byt
 	}
 }
 
-// piLatestSessionName mirrors Pi's last-session_info-wins behavior. Empty names
-// are authoritative clears. Oversized unrelated records are skipped, while an
-// actual I/O error makes the name unusable rather than accepting stale metadata.
-// scratch is reused across records and returned for the next file.
-func piLatestSessionName(path string, scratch []byte) (string, bool, []byte) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", false, scratch
-	}
-	defer file.Close()
-	reader := bufio.NewReaderSize(file, 64*1024)
-	name := ""
-	found := false
-	for {
-		line, truncated, _, readErr := readBoundedLineInto(
-			reader,
-			piSessionMetadataRecordLimitBytes,
-			scratch,
-		)
-		if line != nil {
-			scratch = line[:0]
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				return name, found, scratch
-			}
-			return "", false, scratch
-		}
-		if truncated {
-			continue
-		}
-		var metadata struct {
-			Type string `json:"type"`
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(line, &metadata) == nil && metadata.Type == "session_info" {
-			name = strings.TrimSpace(metadata.Name)
-			found = true
-		}
-	}
+func isNativeAcpRestoreWindow(window restoreWindowState) bool {
+	return validAcpBridgeID(window.NativeAcpBridgeID) &&
+		validateAcpProviderID(window.NativeAcpProviderID) == nil
 }
 
-// piEncodedSessionDirName mirrors Pi's session bucket naming: the resolved
-// cwd with its leading separator stripped and every path separator or drive
-// colon replaced by "-", wrapped in "--". A deleted origin file's bucket name
-// therefore still identifies the working directory it was created in.
-func piEncodedSessionDirName(cwd string) string {
-	resolved := normalizedWorkingDirectory(cwd)
-	if resolved == "" {
-		return ""
-	}
-	if resolved[0] == '/' || resolved[0] == '\\' {
-		resolved = resolved[1:]
-	}
-	replaced := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(resolved)
-	return "--" + replaced + "--"
-}
-
-// piSessionFileTimestampPattern matches Pi's session file name prefix
-// (an RFC3339 timestamp with ":" and "." replaced by "-").
-var piSessionFileTimestampPattern = regexp.MustCompile(
-	`^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_`,
-)
-
-func piSessionCreatedAtFromFileName(name string) time.Time {
-	match := piSessionFileTimestampPattern.FindStringSubmatch(name)
-	if match == nil {
-		return time.Time{}
-	}
-	fields := make([]int, 0, 7)
-	for _, group := range match[1:] {
-		value, err := strconv.Atoi(group)
-		if err != nil {
-			return time.Time{}
-		}
-		fields = append(fields, value)
-	}
-	return time.Date(
-		fields[0],
-		time.Month(fields[1]),
-		fields[2],
-		fields[3],
-		fields[4],
-		fields[5],
-		fields[6]*int(time.Millisecond),
-		time.UTC,
-	)
-}
-
-// annotatePiSessionOrigins resolves each entry's parentSession chain to its
-// origin. Intermediate links may still exist on disk (rotation via /new keeps
-// the old file) or may be gone (worktree relocation deletes it); a missing
-// link terminates the chain with the directory name and file-name timestamp
-// taken from the dangling path itself.
-//
-// Each chain is walked once: every entry on a walk shares the walk's result.
-// An entry whose chain loops keeps its own origin.
-func annotatePiSessionOrigins(entries []piSessionEntry) {
-	type origin struct {
-		keepOwn      bool
-		hasCreatedAt bool
-		dir          string
-		createdAt    time.Time
-	}
-	const ( // the zero state is unvisited
-		visiting = iota + 1
-		resolved
-	)
-	byPath := make(map[string]int, len(entries))
-	for i := range entries {
-		byPath[entries[i].path] = i
-	}
-	origins := make([]origin, len(entries))
-	states := make([]uint8, len(entries))
-	var walk []int
-	for i := range entries {
-		walk = walk[:0]
-		var result origin
-		for current := i; ; {
-			if states[current] == resolved {
-				result = origins[current]
-				break
-			}
-			if states[current] == visiting {
-				result = origin{keepOwn: true}
-				break
-			}
-			states[current] = visiting
-			walk = append(walk, current)
-			parent := entries[current].parentPath
-			if parent == "" {
-				result = origin{
-					hasCreatedAt: true,
-					dir:          filepath.Base(filepath.Dir(entries[current].path)),
-					createdAt:    entries[current].createdAt,
-				}
-				break
-			}
-			next, ok := byPath[parent]
-			if !ok {
-				createdAt := piSessionCreatedAtFromFileName(filepath.Base(parent))
-				result = origin{
-					hasCreatedAt: !createdAt.IsZero(),
-					dir:          filepath.Base(filepath.Dir(parent)),
-					createdAt:    createdAt,
-				}
-				break
-			}
-			current = next
-		}
-		for _, index := range walk {
-			origins[index] = result
-			states[index] = resolved
-		}
-	}
-	for i, origin := range origins {
-		if origin.keepOwn {
-			continue
-		}
-		entries[i].originDir = origin.dir
-		if origin.hasCreatedAt {
-			entries[i].originCreatedAt = origin.createdAt
-		}
-	}
+func restoreWindowHasKnownShellCommand(window restoreWindowState) bool {
+	return strings.TrimSpace(window.CurrentCommand) != "" &&
+		isShellCommandName(window.CurrentCommand) &&
+		!window.AgentToolConfirmed
 }
 
 func agentToolCandidateForRestore(window restoreWindowState) string {
@@ -5491,7 +4253,7 @@ func agentToolCandidateForRestore(window restoreWindowState) string {
 
 func agentToolForRestore(window restoreWindowState) string {
 	tool := agentToolCandidateForRestore(window)
-	if tool == "pi" &&
+	if tool != "" &&
 		strings.TrimSpace(window.CurrentCommand) != "" &&
 		isShellCommandName(window.CurrentCommand) &&
 		!window.AgentToolConfirmed {
@@ -5503,19 +4265,6 @@ func agentToolForRestore(window restoreWindowState) string {
 		return ""
 	}
 	return tool
-}
-
-// agentToolRelaunchable reports whether this agent has a launch entry a
-// restore can start it from. Hermes and OpenClaw have none: the app can start
-// them with --profile and other flags a fixed command would drop. They restart
-// from their recorded command line (commandLineRelaunchCommand) or the command
-// the app launched them with (launchedCommandForRestore), and restore as a
-// plain shell when there is neither.
-func agentToolRelaunchable(tool string) bool {
-	if tool == "pi" {
-		return true
-	}
-	return agentRegistry[tool].launch.executable != ""
 }
 
 // agentToolRestoredAsShell reports whether restore recognized an agent in this
@@ -5530,11 +4279,12 @@ func agentToolRestoredAsShell(window restoreWindowState) bool {
 }
 
 type processInfo struct {
-	pid  int
-	ppid int
-	pgid int
-	comm string
-	args string
+	pid   int
+	ppid  int
+	pgid  int
+	tpgid int
+	comm  string
+	args  string
 }
 
 type processTableCache struct {
@@ -5564,83 +4314,6 @@ func cachedProcessTable(now time.Time) map[int]processInfo {
 		commandProcessTableCache.loadedAt = now.Add(time.Since(started))
 	}
 	return processes
-}
-
-// copilotLockModTime reports when a copilot inuse lock was last written, used to
-// prefer the freshest session dir when several map to the same pane.
-func copilotLockModTime(lock string) time.Time {
-	if info, err := os.Stat(lock); err == nil {
-		return info.ModTime()
-	}
-	return time.Time{}
-}
-
-// copilotRecentSessions lists on-disk copilot sessions with the working
-// directory recorded in each session's events log and its last update time.
-// It supplements authoritative inuse-lock discovery only with sessions updated
-// during the window's current process lifetime.
-func copilotRecentSessions() []recentAgentSession {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	stateDir := filepath.Join(home, ".copilot", "session-state")
-	entries, err := os.ReadDir(stateDir)
-	if err != nil {
-		return nil
-	}
-	var sessions []recentAgentSession
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		eventsPath := filepath.Join(stateDir, entry.Name(), "events.jsonl")
-		workingDirectory := copilotSessionWorkingDirectory(eventsPath)
-		if workingDirectory == "" {
-			continue
-		}
-		modTime := time.Time{}
-		if info, err := os.Stat(eventsPath); err == nil {
-			modTime = info.ModTime()
-		}
-		sessions = append(sessions, recentAgentSession{entry.Name(), workingDirectory, modTime})
-	}
-	return sessions
-}
-
-// copilotSessionWorkingDirectory returns the normalized working directory a
-// copilot session started in, read from the session.start event at the head of
-// its events log.
-func copilotSessionWorkingDirectory(eventsPath string) string {
-	file, err := os.Open(eventsPath)
-	if err != nil {
-		return ""
-	}
-	defer file.Close()
-	reader := bufio.NewReader(file)
-	// The cwd is recorded on the session.start event, which heads the log; scan
-	// a few lines defensively in case an unrelated event ever comes first.
-	for scanned := 0; scanned < 8; scanned++ {
-		line, err := reader.ReadString('\n')
-		if strings.TrimSpace(line) != "" {
-			var raw struct {
-				Data struct {
-					Context struct {
-						Cwd string `json:"cwd"`
-					} `json:"context"`
-				} `json:"data"`
-			}
-			if json.Unmarshal([]byte(line), &raw) == nil {
-				if cwd := normalizedWorkingDirectory(raw.Data.Context.Cwd); cwd != "" {
-					return cwd
-				}
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
-	return ""
 }
 
 // normalizedWorkingDirectory canonicalizes a working directory so a
@@ -5676,6 +4349,20 @@ func uniqueShallowestProcessesByPane(
 	panePids map[int]struct{},
 	match func(panePid int, command string) bool,
 ) map[int]processInfo {
+	return uniqueShallowestProcessesByPaneMatching(
+		processes,
+		panePids,
+		func(panePid int, _ processInfo, command string) bool {
+			return match(panePid, command)
+		},
+	)
+}
+
+func uniqueShallowestProcessesByPaneMatching(
+	processes map[int]processInfo,
+	panePids map[int]struct{},
+	match func(panePid int, process processInfo, command string) bool,
+) map[int]processInfo {
 	selected := map[int]processInfo{}
 	minimumDepth := map[int]int{}
 	minimumDepthCount := map[int]int{}
@@ -5685,7 +4372,7 @@ func uniqueShallowestProcessesByPane(
 			continue
 		}
 		command := commandNameFromProcessFields(process.comm, process.args)
-		if !match(panePid, command) {
+		if !match(panePid, process, command) {
 			continue
 		}
 		depth := processDepthFromAncestor(processes, process.pid, panePid)
@@ -5798,47 +4485,11 @@ func discoverRestoreAgentSessionIDs(
 // once, on first use, so a restore with many unresolved panes walks the session
 // tree a single time.
 func recentSessionsProvider(tool string) func(string) []recentAgentSession {
-	switch tool {
-	case "muse":
-		return storedSessionsByDirectory(normalizedMetadataPath, func() []recentAgentSession {
-			var sessions []recentAgentSession
-			for _, entry := range readMuseSessionCandidates() {
-				sessions = append(sessions, recentAgentSession{entry.id, entry.cwd, entry.created})
-			}
-			return sessions
-		})
-	case "codex":
-		return storedSessionsByDirectory(normalizedMetadataPath, codexRecentSessions)
-	case "claude":
-		return claudeRecentSessionsProvider()
-	case "opencode":
-		return storedSessionsByDirectory(normalizedMetadataPath, func() []recentAgentSession {
-			var sessions []recentAgentSession
-			for _, entry := range readOpenCodeSessionEntries() {
-				sessions = append(sessions, recentAgentSession{entry.sessionID, entry.directory, entry.updatedAt})
-			}
-			return sessions
-		})
-	case "copilot":
-		return storedSessionsByDirectory(normalizedWorkingDirectory, copilotRecentSessions)
-	case "antigravity":
-		return storedSessionsByDirectory(normalizedAgentWorkspacePath, func() []recentAgentSession {
-			var sessions []recentAgentSession
-			for _, entry := range readAntigravityHistoryEntries() {
-				sessions = append(sessions, recentAgentSession{entry.conversationID, entry.workspace, entry.updatedAt})
-			}
-			return sessions
-		})
-	case "cursor-agent":
-		return storedSessionsByDirectory(normalizedAgentWorkspacePath, func() []recentAgentSession {
-			var sessions []recentAgentSession
-			for _, entry := range readCursorChatEntries() {
-				sessions = append(sessions, recentAgentSession{entry.chatID, entry.cwd, time.UnixMilli(entry.updatedAt)})
-			}
-			return sessions
-		})
+	sessions := agentRegistry[tool].sessions
+	if sessions == nil || sessions.recentSessionsProvider == nil {
+		return nil
 	}
-	return nil
+	return sessions.recentSessionsProvider()
 }
 
 // storedSessionsByDirectory returns a lookup over a session store that loads
@@ -5865,293 +4516,6 @@ func storedSessionsByDirectory(
 		}
 		return sessions
 	}
-}
-
-func codexRecentSessions() []recentAgentSession {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	sessionsDir := filepath.Join(home, ".codex", "sessions")
-	var sessions []recentAgentSession
-	for _, path := range recentAgentSessionFiles(sessionsDir, 30, isCodexRolloutPath) {
-		info, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		if sessionID := codexSessionIDFromRolloutFile(path); sessionID != "" {
-			sessions = append(sessions, recentAgentSession{
-				sessionID, normalizedMetadataPath(codexRolloutWorkingDirectory(path)), info.ModTime(),
-			})
-		}
-	}
-	return sessions
-}
-
-func codexRolloutWorkingDirectory(path string) string {
-	if !isCodexRolloutPath(path) {
-		return ""
-	}
-	return jsonStringFieldFromFile(path, "cwd")
-}
-
-func codexSessionIDFromRolloutFile(path string) string {
-	if !isCodexRolloutPath(path) {
-		return ""
-	}
-	if sessionID := codexSessionIDFromRolloutName(filepath.Base(path)); sessionID != "" {
-		return sessionID
-	}
-	if sessionID := jsonStringFieldFromFile(path, "id"); sessionID != "" {
-		return sessionID
-	}
-	return ""
-}
-
-func isCodexRolloutPath(path string) bool {
-	normalized := filepath.ToSlash(path)
-	if !strings.Contains(normalized, "/.codex/sessions/") {
-		return false
-	}
-	name := filepath.Base(path)
-	return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
-}
-
-func codexSessionIDFromRolloutName(name string) string {
-	match := codexSessionIDPattern.FindStringSubmatch(name)
-	if len(match) > 1 {
-		return match[1]
-	}
-	return ""
-}
-
-// ── OpenCode ───────────────────────────────────────────────────────────────
-// OpenCode persists sessions in a SQLite store keyed by working directory, so
-// a session launched fresh (`opencode`, no `--session`) carries no resumable
-// ID in its process arguments. Recover only a same-directory row updated during
-// the current OpenCode process so an older project session is never injected.
-
-type openCodeSessionEntry struct {
-	sessionID string
-	directory string
-	updatedAt time.Time
-}
-
-// openCodeSessionEntriesReader is overridable in tests so the SQLite-backed
-// lookup can be stubbed without a live OpenCode database.
-var openCodeSessionEntriesReader = defaultOpenCodeSessionEntries
-
-func readOpenCodeSessionEntries() []openCodeSessionEntry {
-	return openCodeSessionEntriesReader()
-}
-
-// defaultOpenCodeSessionEntries reads the most recent top-level OpenCode
-// sessions from its SQLite store. OpenCode keeps recent writes in a WAL file,
-// so the lookup shells out to sqlite3 (which the app already requires for
-// OpenCode session discovery) instead of parsing the database file directly.
-func defaultOpenCodeSessionEntries() []openCodeSessionEntry {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	dataHome := os.Getenv("XDG_DATA_HOME")
-	if dataHome == "" {
-		dataHome = filepath.Join(home, ".local", "share")
-	}
-	dbName := os.Getenv("OPENCODE_DB")
-	if dbName == "" {
-		dbName = "opencode.db"
-	}
-	dbPath := dbName
-	if !filepath.IsAbs(dbPath) {
-		dbPath = filepath.Join(dataHome, "opencode", dbName)
-	}
-	if _, err := os.Stat(dbPath); err != nil {
-		return nil
-	}
-	sqlitePath, err := exec.LookPath("sqlite3")
-	if err != nil {
-		return nil
-	}
-	const separator = "\x1f"
-	query := "SELECT id, directory, time_updated FROM session_v2 " +
-		"WHERE parent_id IS NULL AND time_archived IS NULL " +
-		"ORDER BY time_updated DESC LIMIT 200;"
-	ctx, cancel := context.WithTimeout(context.Background(), processMetadataTimeout)
-	defer cancel()
-	output, err := exec.CommandContext(
-		ctx,
-		sqlitePath,
-		"-readonly",
-		"-separator", separator,
-		dbPath,
-		query,
-	).Output()
-	if err != nil && ctx.Err() == nil {
-		output, err = exec.CommandContext(ctx, sqlitePath,
-			"-readonly", "-separator", separator, dbPath,
-			strings.Replace(query, "FROM session_v2 ", "FROM session ", 1),
-		).Output()
-	}
-	if err != nil || ctx.Err() != nil {
-		return nil
-	}
-	entries := []openCodeSessionEntry{}
-	for _, line := range strings.Split(string(output), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		parts := strings.SplitN(line, separator, 3)
-		sessionID := strings.TrimSpace(parts[0])
-		if sessionID == "" {
-			continue
-		}
-		directory := ""
-		if len(parts) > 1 {
-			directory = normalizedMetadataPath(parts[1])
-		}
-		updatedAt := time.Time{}
-		if len(parts) > 2 {
-			updatedAt = unixDatabaseTime(parts[2])
-		}
-		entries = append(entries, openCodeSessionEntry{
-			sessionID: sessionID,
-			directory: directory,
-			updatedAt: updatedAt,
-		})
-	}
-	return entries
-}
-
-// ── Claude Code ──────────────────────────────────────────────────────────────
-// Claude Code stores each session as
-// `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl`. A freshly launched
-// `claude` carries no `--resume` argument, so recover the session from the
-// rollout file the process holds open, or a project file whose `cwd` matches
-// the pane and which was written during this Claude process's lifetime.
-
-var claudeSessionIDPattern = regexp.MustCompile(
-	`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`,
-)
-
-// claudeRecentSessionsProvider walks the project tree once and matches the
-// newest files against each directory asked for.
-func claudeRecentSessionsProvider() func(string) []recentAgentSession {
-	var files []string
-	loaded := false
-	return func(directory string) []recentAgentSession {
-		if directory = normalizedMetadataPath(directory); directory == "" {
-			return nil
-		}
-		if !loaded {
-			loaded = true
-			if home, err := os.UserHomeDir(); err == nil {
-				files = recentAgentSessionFiles(filepath.Join(home, ".claude", "projects"), 60, isClaudeProjectSessionPath)
-			}
-		}
-		var sessions []recentAgentSession
-		for _, path := range files {
-			info, err := os.Stat(path)
-			if err != nil || !claudeSessionMatchesWorkingDirectory(path, directory) {
-				continue
-			}
-			if sessionID := claudeSessionIDFromProjectFile(path); sessionID != "" {
-				sessions = append(sessions, recentAgentSession{sessionID, directory, info.ModTime()})
-			}
-		}
-		return sessions
-	}
-}
-
-// claudeSessionMatchesWorkingDirectory reports whether a project file belongs
-// to a Claude session running in workingDirectory, which the caller has already
-// normalized.
-//
-// The directory the file lives in is the signal to trust. Claude names it by
-// encoding the session's working directory, and entering a git worktree *moves*
-// the file into the worktree's project directory, so the name follows the
-// session. The per-message `cwd` does not: it tracks the agent's shell, so a
-// `cd` inside any tool call leaves the newest records naming a subdirectory,
-// while a relocated session's opening records still name the directory it
-// started in. Matching recorded values alone therefore missed every relocated
-// session — no `--resume` after a helper upgrade — and could hand that session
-// to an unrelated pane left behind in the original directory.
-//
-// Recorded directories stay the fallback for a project directory name this
-// encoding cannot account for: a Claude release that names them differently
-// must not cost every window its resume.
-func claudeSessionMatchesWorkingDirectory(path string, workingDirectory string) bool {
-	if workingDirectory == "" {
-		return false
-	}
-	projectDir := claudeEncodedProjectDirName(filepath.Base(filepath.Dir(path)))
-	if projectDir != "" && projectDir == claudeEncodedProjectDirName(workingDirectory) {
-		return true
-	}
-	recorded := claudeRecordedWorkingDirectories(path)
-	for _, dir := range recorded {
-		// The project directory encodes a directory this very session recorded,
-		// so the name is accounted for and names somewhere else: the session
-		// has moved on from workingDirectory.
-		if projectDir != "" && claudeEncodedProjectDirName(dir) == projectDir {
-			return false
-		}
-	}
-	for _, dir := range recorded {
-		if normalizedMetadataPath(dir) == workingDirectory {
-			return true
-		}
-	}
-	return false
-}
-
-// claudeRecordedWorkingDirectories returns the distinct `cwd` values a session
-// file records, read from its first and last sessionFileScanChunkBytes. A
-// relocated session names its new directory from the move onwards, so the two
-// ends together cover both the directory the session opened in and the one it
-// is using now, however long the transcript in between grew.
-func claudeRecordedWorkingDirectories(path string) []string {
-	return jsonStringFieldValuesFromFileEnds(path, "cwd")
-}
-
-// claudeEncodedProjectDirName mirrors how Claude Code names the directory a
-// session is stored in: every character outside [A-Za-z0-9] becomes "-", so
-// `/work/project` lives in `~/.claude/projects/-work-project`. Encoding an
-// already-encoded name is a no-op, so the same function normalizes both sides
-// of the comparison even if Claude later preserves more characters.
-func claudeEncodedProjectDirName(path string) string {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return ""
-	}
-	return strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-			return r
-		}
-		return '-'
-	}, trimmed)
-}
-
-func claudeSessionIDFromProjectFile(path string) string {
-	if !isClaudeProjectSessionPath(path) {
-		return ""
-	}
-	name := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	if claudeSessionIDPattern.MatchString(name) {
-		return name
-	}
-	if sessionID := jsonStringFieldFromFile(path, "sessionId"); claudeSessionIDPattern.MatchString(sessionID) {
-		return sessionID
-	}
-	return ""
-}
-
-func isClaudeProjectSessionPath(path string) bool {
-	normalized := filepath.ToSlash(path)
-	if !strings.Contains(normalized, "/.claude/projects/") {
-		return false
-	}
-	return strings.HasSuffix(normalized, ".jsonl")
 }
 
 // ── Shared agent session-file helpers ────────────────────────────────────────
@@ -6262,47 +4626,7 @@ func unixDatabaseTime(value string) time.Time {
 	}
 }
 
-// recentAgentSessionFiles returns up to limit matching files under root,
-// ordered most-recently-modified first.
-func recentAgentSessionFiles(
-	root string,
-	limit int,
-	match func(path string) bool,
-) []string {
-	if limit <= 0 {
-		return nil
-	}
-	type recentFile struct {
-		path    string
-		modTime time.Time
-	}
-	files := []recentFile{}
-	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry == nil || entry.IsDir() {
-			return nil
-		}
-		if !match(path) {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return nil
-		}
-		files = append(files, recentFile{path: path, modTime: info.ModTime()})
-		return nil
-	})
-	slices.SortFunc(files, func(a, b recentFile) int {
-		return b.modTime.Compare(a.modTime)
-	})
-	if len(files) > limit {
-		files = files[:limit]
-	}
-	paths := make([]string, 0, len(files))
-	for _, file := range files {
-		paths = append(paths, file.path)
-	}
-	return paths
-}
+const jsonStringFieldScanMaxLines = 256
 
 func jsonStringFieldFromFile(path string, field string) string {
 	file, err := os.Open(path)
@@ -6310,10 +4634,15 @@ func jsonStringFieldFromFile(path string, field string) string {
 		return ""
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		if value := jsonStringFieldFromLine(scanner.Text(), field); value != "" {
+	reader := bufio.NewReaderSize(io.LimitReader(file, sessionFileScanChunkBytes), 64*1024)
+	var scratch []byte
+	for lines := 0; lines < jsonStringFieldScanMaxLines; lines++ {
+		line, _, _, readErr := readBoundedLineInto(reader, sessionFileScanChunkBytes, scratch)
+		if readErr != nil {
+			break
+		}
+		scratch = line
+		if value := jsonStringFieldFromLine(string(line), field); value != "" {
 			return value
 		}
 	}
@@ -6438,19 +4767,6 @@ func normalizedMetadataPath(path string) string {
 	return filepath.Clean(trimmed)
 }
 
-func pidFromCopilotLockPath(path string) int {
-	name := filepath.Base(path)
-	if !strings.HasPrefix(name, "inuse.") || !strings.HasSuffix(name, ".lock") {
-		return 0
-	}
-	pidText := strings.TrimSuffix(strings.TrimPrefix(name, "inuse."), ".lock")
-	pid, err := strconv.Atoi(pidText)
-	if err != nil {
-		return 0
-	}
-	return pid
-}
-
 func ancestorPanePID(
 	processes map[int]processInfo,
 	pid int,
@@ -6472,21 +4788,6 @@ func ancestorPanePID(
 		current = process.ppid
 	}
 	return 0
-}
-
-func agentSessionIDFromArgs(tool string, args string) string {
-	for _, pattern := range agentRegistry[tool].resumeArgPatterns {
-		match := pattern.FindStringSubmatch(args)
-		if match == nil {
-			continue
-		}
-		for _, group := range match[1:] {
-			if strings.TrimSpace(group) != "" {
-				return strings.TrimSpace(group)
-			}
-		}
-	}
-	return ""
 }
 
 func serveSession(
@@ -6711,7 +5012,9 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		if err != nil {
 			continue
 		}
-		s.watchRestoredCodexResume(window, options)
+		if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
+			lifecycle.postRestoreWatch(s, window, options)
+		}
 		if firstID == "" {
 			firstID = window.id
 		}
@@ -6825,15 +5128,16 @@ func createWindowOptionsForRestore(
 	state restoreWindowState,
 	startInYoloMode bool,
 ) createWindowOptions {
-	if validAcpBridgeID(state.NativeAcpBridgeID) &&
-		validateAcpProviderID(state.NativeAcpProviderID) == nil {
+	if isNativeAcpRestoreWindow(state) {
 		args, _ := nativeAcpWindowArguments(state.NativeAcpBridgeID)
+		agentTool := nativeAgentToolForProvider(state.NativeAcpProviderID)
 		return createWindowOptions{
 			name:                  firstNonEmptyString(state.Name, state.PaneTitle, "Native agent"),
 			cwd:                   state.Cwd,
 			args:                  args,
 			paneTitle:             firstNonEmptyString(state.PaneTitle, state.Name),
-			agentTool:             state.AgentTool,
+			agentTool:             agentTool,
+			agentToolConfirmed:    agentTool != "",
 			nativeAcpBridgeID:     state.NativeAcpBridgeID,
 			nativeAcpProviderID:   state.NativeAcpProviderID,
 			cursorVisible:         state.CursorVisible,
@@ -6850,19 +5154,34 @@ func createWindowOptionsForRestore(
 		state.AgentSessionIdentityExact = false
 	}
 	command := ""
+	var env []string
 	if agentTool != "" {
 		// Relaunch the executable that was actually running when it is an
-		// alias of the tool (e.g. opencode2) rather than the canonical
-		// launcher. CurrentCommand is canonicalized to the tool name for
-		// tools that do not keep aliases, so those fall back to the default.
+		// alias of the tool (e.g. opencode2, codex-cli, claude-code) rather
+		// than the canonical launcher. Non-wrapped tools with multiple CLI
+		// aliases (such as antigravity) also fall back to the installed
+		// executable from executableSearchOrder when no alias was captured.
 		executable := ""
+		launchSpec := agentRegistry[agentTool].launch
 		if name := cleanProcessCommandName(state.CurrentCommand); name != "" &&
 			name != agentTool &&
-			name != agentRegistry[agentTool].launch.executable &&
+			name != launchSpec.executable &&
 			agentToolFromCommandName(name) == agentTool {
 			executable = name
 		}
-		launch := agentLaunchCommand(agentTool, startInYoloMode, executable)
+		if executable == "" && !launchSpec.wrappedLaunch && len(launchSpec.executableSearchOrder) > 1 {
+			if resolved, _, err := resolveAgentExecutableFromOrder(launchSpec.executableSearchOrder, launchSpec.executable); err == nil &&
+				resolved != "" &&
+				resolved != launchSpec.executable {
+				executable = resolved
+			}
+		}
+		launch := ""
+		if launchSpec.customLaunchCommand != nil {
+			launch = launchSpec.customLaunchCommand(state, startInYoloMode)
+		} else {
+			launch = agentLaunchCommand(agentTool, startInYoloMode, executable)
+		}
 		if !agentToolRelaunchable(agentTool) {
 			if len(state.CommandLine) > 0 {
 				launch = commandLineRelaunchCommand(agentTool, state.CommandLine)
@@ -6870,26 +5189,21 @@ func createWindowOptionsForRestore(
 				launch = launchedCommandForRestore(state)
 			}
 			state.AgentSessionID = ""
-		}
-		if agentTool == "pi" {
-			launch = piLaunchCommand(state.AgentSessionDir)
+		} else {
+			env = agentLaunchEnvironment(agentTool, startInYoloMode)
 		}
 		command = launch
 		if sessionID := strings.TrimSpace(state.AgentSessionID); sessionID != "" {
-			resume := agentResumeCommand(agentTool, sessionID, startInYoloMode, executable)
-			if agentTool == "pi" {
-				resume = piResumeCommand(
-					sessionID,
-					state.AgentSessionDir,
-					state.AgentSessionPath,
-				)
+			if launchSpec.customResumeCommand != nil {
+				resume := launchSpec.customResumeCommand(state, sessionID, startInYoloMode)
 				command = resumeCommandWithFreshFallback(resume, launch)
 			} else {
+				resume := agentResumeCommand(agentTool, sessionID, startInYoloMode, executable)
 				resume = monkeyMuxAgentLaunchCommand(resume)
-				if agentTool == "codex" {
+				if lifecycle := agentRegistry[agentTool].lifecycle; lifecycle != nil && lifecycle.wrapRestoreResume != nil {
 					// Wrap the CLI before adding a shell sequence, so the identity
-					// hook remains active when the lock wait completes.
-					resume = codexResumeGateCommand(sessionID, resume)
+					// hook remains active when any restore wrapper completes.
+					resume = lifecycle.wrapRestoreResume(sessionID, resume)
 				}
 				command = resumeCommandWithFreshFallback(
 					resume,
@@ -6897,9 +5211,12 @@ func createWindowOptionsForRestore(
 				)
 			}
 		}
+		if strings.TrimSpace(command) == "" {
+			env = nil
+		}
 	} else {
-		// A program the helper does not know as an agent, such as Grok Build,
-		// starts again from the command the app launched it with.
+		// A program the helper does not know as an agent starts again from the
+		// command the app launched it with.
 		command = launchedCommandForRestore(state)
 	}
 	history := []byte(nil)
@@ -6925,6 +5242,7 @@ func createWindowOptionsForRestore(
 	resume := programResumeForRestore(state, agentTool)
 	if resume != nil {
 		command = ""
+		env = nil
 		state.Cwd = resume.Cwd
 		if state.Cwd == "" {
 			state.Cwd, _ = os.UserHomeDir()
@@ -6938,6 +5256,7 @@ func createWindowOptionsForRestore(
 		name:                      firstNonEmptyString(state.Name, state.PaneTitle, state.CurrentCommand, "shell"),
 		cwd:                       state.Cwd,
 		command:                   command,
+		env:                       env,
 		programResume:             resume,
 		launchCommand:             state.LaunchCommand,
 		restoreCommand:            state.RestoreCommand,
@@ -6984,6 +5303,7 @@ type createWindowOptions struct {
 	cwd                       string
 	command                   string
 	args                      []string
+	env                       []string
 	launchCommand             string
 	restoreCommand            string
 	history                   []byte
@@ -7014,6 +5334,10 @@ func newWindowAgentTool(
 	options createWindowOptions,
 	name string,
 ) (tool string, confirmed bool) {
+	if strings.TrimSpace(options.nativeAcpProviderID) != "" || strings.TrimSpace(options.nativeAcpBridgeID) != "" {
+		tool = nativeAgentToolForProvider(options.nativeAcpProviderID)
+		return tool, tool != ""
+	}
 	if options.agentToolConfirmed {
 		return options.agentTool, true
 	}
@@ -7123,10 +5447,16 @@ func (s *muxServer) createWindowWithStarter(
 	if programResumeEnabled() {
 		resumeToken = newProgramResumeToken()
 	}
-	cmd.Env = withProgramResumeToken(
+	env := withProgramResumeToken(
 		withForwardedAgentSocket(terminalEnvironment(os.Environ())),
 		resumeToken,
 	)
+	for _, entry := range options.env {
+		if key, value, ok := strings.Cut(entry, "="); ok && key != "" {
+			env = withAgentLaunchEnvironment(env, key, value)
+		}
+	}
+	cmd.Env = env
 
 	s.mu.Lock()
 	if s.closed {
@@ -11191,13 +9521,13 @@ func startAcpBridgeInProcess(
 		return nil, errors.New("unable to allocate ACP bridge")
 	}
 	bridge, err := newAcpBridge(id, providerID, provider, command, cwd)
-	if errors.Is(err, errCursorAgentKeychainLocked) {
-		return nil, errCursorAgentKeychainLocked
+	var preflightErr *acpProviderPreflightError
+	if errors.As(err, &preflightErr) {
+		return nil, preflightErr
 	}
 	if err != nil {
 		return nil, errors.New("unable to start ACP provider")
 	}
-	bridge.providerID = providerID
 	if configure != nil {
 		configure(bridge)
 	}
@@ -11243,6 +9573,7 @@ func offerAgentHandoff(bridge *acpBridge) {
 				child.hostAutoApprove = autoApprove
 			})
 	}
+	bridge.handoffCachedModels = loadAnyAgentCachedModels
 }
 
 func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage) {
@@ -18775,7 +17106,15 @@ func isReplayUnsafeOscNotification(payload []byte) bool {
 	case "99", "777":
 		return true
 	case "1337":
-		return strings.HasPrefix(rest, "MonkeyMuxPi=") || strings.HasPrefix(rest, monkeyMuxAgentIdentityOSCPrefix)
+		if strings.HasPrefix(rest, monkeyMuxAgentIdentityOSCPrefix) {
+			return true
+		}
+		for _, tool := range agentTools {
+			if hooks := agentRegistry[tool].hooks; hooks != nil && hooks.osc1337Prefix != "" && strings.HasPrefix(rest, hooks.osc1337Prefix) {
+				return true
+			}
+		}
+		return false
 	case "9":
 		// iTerm2 notifications are `OSC 9 ; <text>`. ConEmu reuses OSC 9 with a
 		// numeric sub-command (9;4 progress, 9;9 working dir, ...); leave those
@@ -18813,6 +17152,9 @@ func (w *muxWindow) currentCommandLocked() string {
 }
 
 func (w *muxWindow) agentToolConfirmedLocked() bool {
+	if strings.TrimSpace(w.nativeAcpProviderID) != "" || strings.TrimSpace(w.nativeAcpBridgeID) != "" {
+		return nativeAgentToolForProvider(w.nativeAcpProviderID) != ""
+	}
 	if agentToolFromCommandName(w.currentCommandLocked()) != "" {
 		return true
 	}
@@ -18820,6 +17162,9 @@ func (w *muxWindow) agentToolConfirmedLocked() bool {
 }
 
 func (w *muxWindow) agentToolLocked() string {
+	if strings.TrimSpace(w.nativeAcpProviderID) != "" || strings.TrimSpace(w.nativeAcpBridgeID) != "" {
+		return nativeAgentToolForProvider(w.nativeAcpProviderID)
+	}
 	if tool := agentToolFromCommandName(w.currentCommandLocked()); tool != "" {
 		return tool
 	}
@@ -18934,13 +17279,13 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		command = commandNameForProcessGroup(pgrp)
 	}
 	tool := identity.agentTool
-	if command != "" {
+	if bridgeID == "" && command != "" {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
 	}
 	sessionTitle := w.readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID, now)
-	if sessionID == "" && tool == "cursor-agent" && pgrp > 0 {
+	if sessions := agentRegistry[tool].sessions; bridgeID == "" && sessionID == "" && sessions != nil && sessions.periodicFallback != nil && pgrp > 0 {
 		if started := processStartedAtForMetadata(pgrp); !started.IsZero() {
-			sessionID = cursorSessionIDForWorkspace(readCursorChatEntries(), identity.cwd, started)
+			sessionID = sessions.periodicFallback(identity.cwd, started)
 		}
 	}
 
@@ -19113,34 +17458,16 @@ func agentCommandNameFromProcessArgs(args string) string {
 		return ""
 	}
 	for _, token := range strings.Fields(trimmed) {
+		if strings.HasPrefix(token, "@") {
+			continue
+		}
 		command := cleanProcessCommandName(token)
 		if agentToolFromCommandName(command) != "" {
 			return canonicalAgentCommandName(command)
 		}
 	}
 
-	lowered := strings.ToLower(trimmed)
-	switch {
-	case strings.Contains(lowered, "@openai/codex") ||
-		strings.Contains(lowered, "/codex/bin/codex") ||
-		strings.Contains(lowered, "/codex.js"):
-		return "codex"
-	case strings.Contains(lowered, "@anthropic-ai/claude-code") ||
-		strings.Contains(lowered, "/claude-code/"):
-		return "claude"
-	case strings.Contains(lowered, "@earendil-works/pi-coding-agent") ||
-		strings.Contains(lowered, "@earendil-works\\pi-coding-agent") ||
-		strings.Contains(lowered, "@mariozechner/pi-coding-agent") ||
-		strings.Contains(lowered, "@mariozechner\\pi-coding-agent"):
-		return "pi"
-	case strings.Contains(lowered, "cursor-agent/versions/"):
-		// The `cursor-agent`/`agent` launchers are Node wrappers whose argv[0]
-		// (often the generic `agent`) is ambiguous, so match the versioned
-		// install path instead.
-		return "cursor-agent"
-	default:
-		return ""
-	}
+	return agentToolFromProcessArgsSubstring(strings.ToLower(trimmed))
 }
 
 func agentToolFromCommandText(command string) string {
@@ -19154,78 +17481,59 @@ func agentToolFromCommandText(command string) string {
 }
 
 func monkeyMuxAgentLaunchCommand(command string) string {
-	trimmed := strings.TrimSpace(command)
-	if trimmed == "pi" {
-		return monkeyMuxPiAgentLaunchCommand()
-	}
-	if strings.HasPrefix(trimmed, "pi ") {
-		return monkeyMuxPiAgentLaunchCommand() + trimmed[len("pi"):]
+	for _, tool := range agentTools {
+		if rewrite := agentRegistry[tool].launch.rewriteLaunchCommand; rewrite != nil {
+			if rewritten, ok := rewrite(command); ok {
+				return rewritten
+			}
+		}
 	}
 	return rewriteAgentLaunchCommand(command)
 }
 
-func monkeyMuxPiAgentLaunchCommand() string {
-	executable, err := os.Executable()
-	if err == nil {
-		if invocation, ok := shellExecutableCommand(executable); ok {
-			return invocation + " pi-agent"
-		}
+func agentLaunchEnvironment(tool string, startInYoloMode bool) []string {
+	return agentLaunchEnvironmentForOS(tool, startInYoloMode, runtime.GOOS)
+}
+
+func agentLaunchEnvironmentForOS(tool string, startInYoloMode bool, goos string) []string {
+	// On Unix, agentLaunchCommand sets yoloEnvKey inline for the agent command
+	// only. Putting it on cmd.Env would leak YOLO permissions into
+	// holdAgentWindowCommand's `exec $SHELL -i` fallback shell.
+	if goos != "windows" || !startInYoloMode {
+		return nil
 	}
-	return "monkeymux pi-agent"
+	launch := agentRegistry[tool].launch
+	if launch.yoloEnvKey == "" {
+		return nil
+	}
+	return []string{launch.yoloEnvKey + "=" + launch.yoloEnvValue}
 }
 
 func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string) string {
-	if tool == "pi" {
-		return monkeyMuxPiAgentLaunchCommand()
-	}
 	launch := agentRegistry[tool].launch
+	if launch.customLaunchCommand != nil {
+		return launch.customLaunchCommand(restoreWindowState{}, startInYoloMode)
+	}
 	command := launch.executable
 	if len(executables) > 0 && executables[0] != "" {
 		var ok bool
-		command, ok = shellArgument(executables[0])
+		command, ok = shellExecutableCommand(executables[0])
 		if !ok {
 			return ""
 		}
 	}
+	if command == "" {
+		return ""
+	}
 	if startInYoloMode {
-		if tool == "opencode" {
-			return "OPENCODE_PERMISSION=" + shellQuote(`{"*":"allow"}`) + " " + command + " --auto"
-		}
 		if launch.permissionFlags != "" {
 			command += " " + launch.permissionFlags
 		}
+		if launch.yoloEnvKey != "" && runtime.GOOS != "windows" {
+			command = launch.yoloEnvKey + "=" + shellQuote(launch.yoloEnvValue) + " " + command
+		}
 	}
 	return command
-}
-
-func piLaunchCommand(sessionDir string) string {
-	sessionDir = strings.TrimSpace(sessionDir)
-	if sessionDir == "" {
-		return monkeyMuxPiAgentLaunchCommand()
-	}
-	argument, ok := shellArgument(sessionDir)
-	if !ok {
-		return ""
-	}
-	return monkeyMuxPiAgentLaunchCommand() + " --session-dir " + argument
-}
-
-func piResumeCommand(sessionID string, sessionDir string, sessionPath string) string {
-	if !safePiSessionIDPattern.MatchString(strings.TrimSpace(sessionID)) {
-		return ""
-	}
-	if sessionPath = strings.TrimSpace(sessionPath); sessionPath != "" {
-		argument, ok := shellArgument(sessionPath)
-		if !ok {
-			return ""
-		}
-		return monkeyMuxPiAgentLaunchCommand() + " --session " + argument
-	}
-	launch := piLaunchCommand(sessionDir)
-	if launch == "" {
-		return ""
-	}
-	return launch + " --session " + sessionID
 }
 
 func agentResumeCommand(tool string, sessionID string, startInYoloMode bool, executables ...string) string {
@@ -19233,33 +17541,35 @@ func agentResumeCommand(tool string, sessionID string, startInYoloMode bool, exe
 	if !ok {
 		return ""
 	}
-	if tool == "pi" {
-		if !safePiSessionIDPattern.MatchString(sessionID) {
-			return ""
-		}
-		return piResumeCommand(sessionID, "", "")
+	spec := agentRegistry[tool].launch
+	if spec.customResumeCommand != nil {
+		return spec.customResumeCommand(restoreWindowState{}, sessionID, startInYoloMode)
 	}
 	launch := agentLaunchCommand(tool, startInYoloMode, executables...)
 	if launch == "" {
 		return ""
 	}
-	spec := agentRegistry[tool].launch
-	if sessionID == "_continue" && tool == "muse" {
-		return launch + " resume --last"
-	}
-	if sessionID == "_continue" && spec.supportsContinue {
-		return launch + " --continue"
+	if sessionID == "_continue" && spec.continueArgs != "" {
+		return launch + " " + spec.continueArgs
 	}
 	return launch + " " + spec.resumeArgument + " " + quotedSessionID
 }
 
 func canonicalAgentCommandName(command string) string {
-	if agentToolFromCommandName(command) == "opencode" {
-		// CurrentCommand is also serialized into restore state. Keep the alias
-		// so a resumed pane launches the same CLI as its fresh fallback.
-		return cleanProcessCommandName(command)
+	cleaned := cleanProcessCommandName(command)
+	tool := agentToolFromCommandName(command)
+	if tool != "" {
+		descriptor := agentRegistry[tool]
+		if descriptor.identity.preserveExecutableAlias ||
+			slices.Contains(descriptor.launch.executableSearchOrder, strings.ToLower(cleaned)) {
+			// CurrentCommand is also serialized into restore state. Keep static
+			// CLI aliases (e.g. opencode2, codex-cli, claude-code) so restore
+			// relaunches the same CLI as before, while collapsing dynamic
+			// binaries (e.g. muse-bin-*) and ACP-only adapters to the tool id.
+			return cleaned
+		}
 	}
-	return firstNonEmptyString(agentToolFromCommandName(command), cleanProcessCommandName(command))
+	return firstNonEmptyString(tool, cleaned)
 }
 
 // resumeCommandWithFreshFallback wraps a restored agent's --resume command
@@ -20015,7 +18325,12 @@ func (w *muxWindow) applyOscPayloadLocked(payload string) []string {
 	case programResumeOscCode:
 		w.applyProgramResumePayloadLocked(value)
 	case "1337":
-		w.applyPiIdentityPayloadLocked(value)
+		for _, tool := range agentTools {
+			if hooks := agentRegistry[tool].hooks; hooks != nil && hooks.osc1337Handler != nil &&
+				(hooks.osc1337Prefix == "" || strings.HasPrefix(value, hooks.osc1337Prefix)) {
+				hooks.osc1337Handler(w, value)
+			}
+		}
 		w.applyAgentIdentityPayloadLocked(value)
 		w.resetWheelGovernorIfInactiveLocked()
 	}
@@ -20036,48 +18351,6 @@ func (w *muxWindow) applyOscPayloadLocked(payload string) []string {
 		return nil
 	}
 	return queryKeys
-}
-
-func (w *muxWindow) applyPiIdentityPayloadLocked(value string) {
-	const prefix = "MonkeyMuxPi="
-	if !strings.HasPrefix(value, prefix) || w.agentToolLocked() != "pi" {
-		return
-	}
-	encoded := strings.TrimPrefix(value, prefix)
-	data, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil || len(data) == 0 || len(data) > oscBufferLimitBytes {
-		return
-	}
-	var identity struct {
-		ID       string `json:"id"`
-		File     string `json:"file"`
-		Provider string `json:"provider"`
-	}
-	if json.Unmarshal(data, &identity) != nil {
-		return
-	}
-	identity.ID = strings.TrimSpace(identity.ID)
-	identity.File = filepath.Clean(strings.TrimSpace(identity.File))
-	if !safePiSessionIDPattern.MatchString(identity.ID) ||
-		!filepath.IsAbs(identity.File) ||
-		!strings.HasSuffix(strings.ToLower(identity.File), ".jsonl") {
-		return
-	}
-	// Only known quota providers are exposed as window metadata. Missing or
-	// custom providers clear a previous selection, including older extensions.
-	w.agentModelProvider = ""
-	switch identity.Provider {
-	case "anthropic", "openai", "openai-codex", "github-copilot",
-		"google-antigravity", "google-gemini-cli", "openrouter", "nous":
-		w.agentModelProvider = identity.Provider
-	}
-	w.agentSessionID = identity.ID
-	w.agentSessionPath = identity.File
-	w.agentSessionDir = filepath.Dir(identity.File)
-	w.agentSessionIdentityExact = true
-	w.agentTool = "pi"
-	w.agentToolConfirmed = true
-	w.resetWheelGovernorIfInactiveLocked()
 }
 
 func appendThemeQueryKeys(existing []string, keys []string) []string {
@@ -20373,9 +18646,15 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 	// Mark the windows closed while still holding s.mu. A watcher that outruns
 	// the bounded wait below then finds its window already closed and returns
 	// from markWindowClosed before touching any server state.
-	codexWindows := make(map[*muxWindow]bool)
+	gracefulShutdowns := make(map[*muxWindow]func(time.Time))
 	for _, window := range windows {
-		codexWindows[window] = !window.closed && window.agentToolLocked() == "codex" && window.nativeAcpBridgeID == ""
+		if !window.closed && window.nativeAcpBridgeID == "" {
+			if lifecycle := agentRegistry[window.agentToolLocked()].lifecycle; lifecycle != nil && lifecycle.gracefulShutdown != nil {
+				if shutdown := lifecycle.gracefulShutdown(window); shutdown != nil {
+					gracefulShutdowns[window] = shutdown
+				}
+			}
+		}
 		window.closed = true
 		window.replies.take()
 		window.injectInput.close(fmt.Errorf("window %q not found", window.id))
@@ -20409,13 +18688,11 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 		var teardowns sync.WaitGroup
 		var otherWindows []*muxWindow
 		for _, window := range windows {
-			if process, ok := window.proc.(interface {
-				shutdownCodex(*muxWindow, time.Time)
-			}); ok && codexWindows[window] {
+			if shutdown := gracefulShutdowns[window]; shutdown != nil {
 				teardowns.Add(1)
 				go func() {
 					defer teardowns.Done()
-					process.shutdownCodex(window, shutdownDeadline)
+					shutdown(shutdownDeadline)
 					if window.pty != nil {
 						_ = window.closePty(window.pty)
 					}
@@ -20431,8 +18708,9 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 				_ = window.closePty(window.pty)
 			}
 		}
-		// Codex gets its separate graceful lock-release deadline. Other agents
-		// still need forced cleanup when they ignore the initial terminal hangup.
+		// Agents with custom graceful shutdown get their own deadline above.
+		// Other windows still need forced cleanup when they ignore the initial
+		// terminal hangup.
 		killSurvivingWindowProcesses(otherWindows, foregroundGroups, windowHangupGrace)
 		// Bridges stop independently, and confirming that one already exited
 		// takes up to a retry window, so stop them in parallel: shutdown then
