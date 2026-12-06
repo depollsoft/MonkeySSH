@@ -6018,14 +6018,21 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         );
         final process = await Process.start('sh', ['-c', command]);
         final fastSeen = Completer<void>();
+        final stdoutDone = Completer<void>();
         final buffer = StringBuffer();
-        final sub = process.stdout.transform(utf8.decoder).listen((chunk) {
-          buffer.write(chunk);
-          final parsed = parseAgentBatchProbeOutput(buffer.toString());
-          if (parsed.containsKey('cli:fast') && !fastSeen.isCompleted) {
-            fastSeen.complete();
-          }
-        });
+        final sub = process.stdout
+            .transform(utf8.decoder)
+            .listen(
+              (chunk) {
+                buffer.write(chunk);
+                final parsed = parseAgentBatchProbeOutput(buffer.toString());
+                if (parsed.containsKey('cli:fast') && !fastSeen.isCompleted) {
+                  fastSeen.complete();
+                }
+              },
+              onDone: stdoutDone.complete,
+              onError: stdoutDone.completeError,
+            );
         addTearDown(sub.cancel);
 
         // Fast agent must arrive while slow agent is still blocked on the gate.
@@ -6036,6 +6043,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         );
         gate.writeAsStringSync('go');
         expect(await process.exitCode.timeout(const Duration(seconds: 5)), 0);
+        await stdoutDone.future.timeout(const Duration(seconds: 5));
         final all = parseAgentBatchProbeOutput(buffer.toString());
         expect(all['cli:fast']?.versionOutput, '1.0.0');
         expect(all['cli:slow']?.versionOutput, '2.0.0');
