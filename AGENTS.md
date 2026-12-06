@@ -14,25 +14,46 @@ The app uses `package:material_ui/material_ui.dart` and `package:cupertino_ui/cu
 ## What CI runs on which event
 
 `ci.yml` fires on `pull_request`, `merge_group` and `push` to `main`, but the three
-runs are deliberately not equivalent — the GitHub Team plan caps concurrent macOS
+runs are deliberately not equivalent. The GitHub Team plan caps concurrent macOS
 jobs at 5, and `preview-ios.yml` holds one of them for the same commit.
 
+- **`pull_request` (opt-in via `ready-for-ci`)**: `ci.yml`, `security.yml`,
+  `preview.yml` and `preview-ios.yml` trigger only on `pull_request` `labeled`
+  events for the `ready-for-ci` label, not on `opened` or `synchronize` pushes.
+  Copilot Code Review still runs on every push to non-draft PRs, so agents must:
+  - Open PRs without `ready-for-ci` while iterating or working through review
+    rounds. Run local checks (`flutter analyze`, `dart format .`, targeted
+    tests) and push intermediate fixes without burning CI, Android/iOS preview
+    builds, Firebase Distribution, or Play Internal App Sharing.
+  - Add `ready-for-ci` (`gh pr edit <n> --add-label ready-for-ci`, or
+    `gh pr create --label ready-for-ci` for a finished single-commit PR) only
+    when the PR head is an actual merge candidate.
+  - `ci.yml` consumes and clears `ready-for-ci` automatically as soon as the
+    run starts, so cancelling a build or pushing more fixes while CI is still
+    running does not leave the label stuck. Re-adding `ready-for-ci` on a new
+    commit cancels the superseded run. (If a run was cancelled while still
+    queued before any job started, remove and re-add `ready-for-ci`.)
+  - Adding an unrelated label (such as `bug`) does not run heavy jobs and does
+    not bypass the `CI` required check; the gate preserves a prior passing `CI`
+    check on the same head SHA and fails otherwise.
+  - When `ready-for-ci` runs, `pull_request` still skips `build-ios` /
+    `build-macos` / `build-windows` unless the platform's own native directory
+    changed (`<platform>_native` in `scripts/ci_changes.py`). A `pubspec.lock`
+    bump alone does not build them on a PR; the merge queue does. Android and
+    Linux build as before. `build-windows` is also the only job that runs the
+    Windows-only tests: `WINDOWS_TEST_INPUTS` count as native Windows changes,
+    and `WINDOWS_GATING_INPUTS` (the other inputs of those tests, which
+    `test/scripts/ci_changes_test.py` derives from `ci.yml`) build Windows in
+    the merge queue only. `build-ios` likewise runs the notification service
+    extension's Swift test, so its inputs outside `ios/` (`IOS_TEST_INPUTS`)
+    count as native iOS changes.
 - **`merge_group`** is the gating run and the only one that does everything an
-  affected change needs. Treat a merge-queue failure as the real failure.
-- **`pull_request`** skips `build-ios` / `build-macos` / `build-windows` unless the
-  platform's own native directory changed (`<platform>_native` in
-  `scripts/ci_changes.py`). A `pubspec.lock` bump alone does not build them on a PR;
-  the merge queue does. Android and Linux build as before. `build-windows` is also
-  the only job that runs the Windows-only tests: `WINDOWS_TEST_INPUTS` count as
-  native Windows changes, and `WINDOWS_GATING_INPUTS` (the other inputs of those
-  tests, which `test/scripts/ci_changes_test.py` derives from `ci.yml`) build
-  Windows in the merge queue only. `build-ios` likewise runs the notification
-  service extension's Swift test, so its inputs outside `ios/`
-  (`IOS_TEST_INPUTS`) count as native iOS changes.
+  affected change needs, regardless of labels. Treat a merge-queue failure as
+  the real failure.
 - **`push` to `main`** is cache warming only. Actions caches written from a
   `gh-readonly-queue/...` ref are scoped to that throwaway ref, so only a run on
   `main` can write caches that later PRs restore. It runs `changes`,
-  `monkeymux-assets`, and — when a dependency lockfile moved (`deps`) —
+  `monkeymux-assets`, and when a dependency lockfile moved (`deps`),
   `build-ios` / `build-macos`. Every other job carries `github.event_name != 'push'`.
 
 MonkeyMux payload changes set `go` and `run_check` but not the platform builds: the

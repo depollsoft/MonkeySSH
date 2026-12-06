@@ -301,10 +301,12 @@ class DeploymentContractsTest(unittest.TestCase):
             workflow = self.workflows[name]
             triggers = workflow.get('on', workflow.get('true'))
             self.assertIn('pull_request', triggers)
-            self.assertIn('ready_for_review', triggers['pull_request']['types'])
+            self.assertEqual(triggers['pull_request']['types'], ['labeled'])
             self.assertNotIn('workflow_run', triggers)
+            self.assertIn("github.event.label.name != 'ready-for-ci'", workflow['concurrency']['group'])
             for job_name, job in workflow['jobs'].items():
                 self.assertIn('!github.event.pull_request.draft', job['if'], (name, job_name))
+                self.assertIn("github.event.label.name == 'ready-for-ci'", job['if'], (name, job_name))
             job = workflow['jobs']['compute-version']
             self.assertIn('head.repo.full_name == github.repository', job['if'])
             version_step = next(s for s in job['steps'] if s.get('id') == 'version')
@@ -331,6 +333,129 @@ class DeploymentContractsTest(unittest.TestCase):
             'pullRequest.draft',
             self.workflows['preview-internal-app-sharing.yml']['jobs']['upload-android']['steps'][0]['with']['script'],
         )
+
+    def test_preview_consumers_skip_all_skipped_runs_and_fail_on_missing_built_artifacts(self):
+        # Execute the real github-script bodies for both workflow_run consumers
+        # to confirm label-gated (all-skipped) PR Preview runs skip cleanly
+        # while runs that executed jobs without producing an AAB still fail.
+        cases = [
+            (
+                'firebase-distribution.yml',
+                self.workflows['firebase-distribution.yml']['jobs']['resolve-preview']['steps'][0]['with']['script'],
+                'should-distribute',
+            ),
+            (
+                'preview-internal-app-sharing.yml',
+                self.workflows['preview-internal-app-sharing.yml']['jobs']['upload-android']['steps'][0]['with']['script'],
+                'should-upload',
+            ),
+        ]
+        harness = r"""
+const [scriptJson, jobsJson] = process.argv.slice(1);
+const script = JSON.parse(scriptJson);
+const jobs = JSON.parse(jobsJson);
+const sha = 'a'.repeat(40);
+const outputs = {};
+const notices = [];
+const failed = [];
+const core = {
+  notice: (msg) => notices.push(msg),
+  warning: (msg) => notices.push(msg),
+  setOutput: (k, v) => { outputs[k] = v; },
+  setFailed: (msg) => failed.push(msg),
+};
+const context = {
+  repo: {owner: 'depollsoft', repo: 'MonkeySSH'},
+  payload: {
+    workflow_run: {
+      id: 4242,
+      workflow_id: 7,
+      run_attempt: 2,
+      event: 'pull_request',
+      head_sha: sha,
+      pull_requests: [{number: 1150}],
+    },
+  },
+};
+const listArtifacts = () => 'listArtifacts';
+const listJobs = () => 'listJobs';
+const github = {
+  paginate: async (fn, params) => {
+    if (fn === listArtifacts) return [];
+    if (fn === listJobs) {
+      if (params.run_id !== 4242 || params.attempt_number !== 2) {
+        throw new Error('Unexpected job lookup params: ' + JSON.stringify(params));
+      }
+      return jobs;
+    }
+    throw new Error('Unexpected paginate fn');
+  },
+  rest: {
+    actions: {
+      listWorkflowRunArtifacts: listArtifacts,
+      listJobsForWorkflowRunAttempt: listJobs,
+      getWorkflow: async () => ({data: {name: 'PR Preview'}}),
+    },
+    pulls: {
+      get: async () => ({
+        data: {
+          number: 1150,
+          state: 'open',
+          draft: false,
+          title: 'Test PR',
+          head: {sha, ref: 'ci/test', repo: {full_name: 'depollsoft/MonkeySSH'}},
+        },
+      }),
+    },
+  },
+};
+(async () => {
+  const fn = new Function('github', 'context', 'core', `return (async () => {\n${script}\n})();`);
+  await fn(github, context, core);
+  process.stdout.write(JSON.stringify({outputs, notices, failed}));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        for wf_name, script, output_key in cases:
+            # All jobs skipped (e.g. unrelated label): skip cleanly.
+            with self.subTest(workflow=wf_name, case='all_skipped'):
+                skipped_jobs = [
+                    {'name': 'Compute Version', 'conclusion': 'skipped'},
+                    {'name': 'Build Android Preview', 'conclusion': 'skipped'},
+                ]
+                proc = subprocess.run(
+                    ['node', '-e', harness, json.dumps(script), json.dumps(skipped_jobs)],
+                    capture_output=True, text=True, check=True,
+                )
+                result = json.loads(proc.stdout)
+                self.assertEqual(result['failed'], [])
+                self.assertEqual(result['outputs'].get(output_key), 'false')
+                self.assertTrue(result['notices'])
+
+            # Build ran without producing an AAB: must still fail.
+            with self.subTest(workflow=wf_name, case='ran_missing_artifact'):
+                ran_jobs = [
+                    {'name': 'Compute Version', 'conclusion': 'success'},
+                    {'name': 'Build Android Preview / Build & Deploy Android (private)', 'conclusion': 'success'},
+                ]
+                proc = subprocess.run(
+                    ['node', '-e', harness, json.dumps(script), json.dumps(ran_jobs)],
+                    capture_output=True, text=True, check=True,
+                )
+                result = json.loads(proc.stdout)
+                self.assertEqual(len(result['failed']), 1)
+                self.assertNotEqual(result['outputs'].get(output_key), 'true')
+
+            # Empty job list: fail closed rather than silently skipping.
+            with self.subTest(workflow=wf_name, case='empty_jobs'):
+                proc = subprocess.run(
+                    ['node', '-e', harness, json.dumps(script), json.dumps([])],
+                    capture_output=True, text=True, check=True,
+                )
+                result = json.loads(proc.stdout)
+                self.assertEqual(len(result['failed']), 1)
 
     def test_distribution_uses_workflow_identity_instead_of_custom_run_title(self):
         jobs = self.workflows['firebase-distribution.yml']['jobs']

@@ -49,8 +49,13 @@ flutter test test/path/to/relevant_test.dart
 
 Run the full `flutter test` suite locally when the touched area is broad,
 high-risk, or lacks a narrower targeted test. Otherwise, CI runs the full suite
-after the PR is opened. CI will fail if there are ANY analyzer issues
-(including `info` level). Common issues to watch for:
+once the PR receives the `ready-for-ci` label. Leave `ready-for-ci` off while
+pushing intermediate commits or iterating on review feedback (Copilot review
+still runs on non-draft pushes); add `ready-for-ci` once the PR head is ready to
+merge. `ci.yml` clears `ready-for-ci` automatically as soon as the run starts,
+so re-adding it on a follow-up commit cancels any superseded run. CI will fail
+if there are ANY analyzer issues (including `info` level). Common issues to
+watch for:
 
 - **`public_member_api_docs`**: Add `///` documentation to all public members
 - **`prefer_const_constructors`**: Use `const` for widget constructors when possible

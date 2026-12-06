@@ -3,7 +3,7 @@ name: PR Preview
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [labeled]
     paths:
       - 'lib/**'
       - 'pubspec.yaml'
@@ -48,7 +48,7 @@ on:
       - '.github/actions/flutter-setup/**'
 
 concurrency:
-  group: preview-${{ github.event.pull_request.number }}
+  group: preview-${{ github.event.pull_request.number }}${{ github.event.label.name != 'ready-for-ci' && '-other-label' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -59,7 +59,7 @@ permissions:
 jobs:
   compute-version:
     name: Compute Version
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: compute-version
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci'
     permissions:
       issues: write
       pull-requests: write
@@ -176,7 +176,7 @@ jobs:
   build-android:
     name: Build Android Preview
     needs: compute-version
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci'
     permissions:
       actions: read
       contents: read
@@ -205,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [compute-version, build-android]
-    if: always() && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && needs.compute-version.result == 'success'
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci' && needs.compute-version.result == 'success'
     permissions:
       issues: write
       actions: read

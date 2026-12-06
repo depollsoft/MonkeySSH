@@ -89,6 +89,23 @@ jobs:
             );
 
             if (!aabArtifact) {
+              const jobs = await github.paginate(
+                github.rest.actions.listJobsForWorkflowRunAttempt,
+                {
+                  owner,
+                  repo,
+                  run_id: workflowRun.id,
+                  attempt_number: workflowRun.run_attempt ?? 1,
+                  per_page: 100,
+                },
+              );
+              if (jobs.length > 0 && jobs.every((job) => job.conclusion === 'skipped')) {
+                core.notice(
+                  `Skipping Internal App Sharing upload for workflow run ${workflowRun.id}; all preview jobs were skipped.`,
+                );
+                core.setOutput('should-upload', 'false');
+                return;
+              }
               core.setFailed(
                 `No reusable Android AAB artifact was found on workflow run ${workflowRun.id}.`,
               );

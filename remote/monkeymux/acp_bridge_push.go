@@ -385,6 +385,21 @@ func (p *acpBridgePushSignals) observeStateUpdateLocked(
 	}
 }
 
+func (p *acpBridgePushSignals) hasActiveTurnExcludingLocked(sessionID, excludePromptID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if _, active := p.activeTurns[sessionID]; active {
+		return true
+	}
+	for id, prompt := range p.prompts {
+		if id != excludePromptID && prompt.sessionID == sessionID && !prompt.settled {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *acpBridgePushSignals) clearActiveTurnsLocked() {
 	p.activeTurns = nil
 	p.prompts = nil
