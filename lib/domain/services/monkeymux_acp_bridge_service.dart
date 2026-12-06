@@ -331,8 +331,10 @@ const _acpExecutableProbeOverrideMarker = 'override';
 /// [buildMonkeyMuxAcpWindowsExecutableProbeScript] output.
 ///
 /// [paths] maps each resolved executable name to its absolute path on the
-/// remote host. [overrides] contains the subset of keys in [paths] that were
-/// resolved from an explicit environment override outside `PATH`.
+/// remote host. [overrides] contains the subset of keys in [paths] that must
+/// keep their absolute path in terminal commands (either resolved from an
+/// explicit environment override outside `PATH` or from a later `PATH` entry
+/// shadowed by a rejected alias).
 typedef AcpExecutableProbeResult = ({
   Map<String, String> paths,
   Set<String> overrides,
@@ -381,7 +383,29 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
         'o=$_acpExecutableProbeOverrideMarker; '
         'fi; fi; fi; ';
   }).join();
-  final grokAliasGuard = names.any(_cursorAliasNames.contains)
+  final hasCursorAlias = names.any(_cursorAliasNames.contains);
+  final pathLookup = hasCursorAlias
+      ? r'if [ "$c" = cursor-agent ] || [ "$c" = agent ]; then '
+            'p=; __fl_sh=; '
+            r'if [ -n "$PATH" ]; then '
+            r'__fl_d="$PATH:"; '
+            r'while [ -n "$__fl_d" ]; do '
+            r'__fl_dir=${__fl_d%%:*}; __fl_d=${__fl_d#*:}; '
+            r'case "$__fl_dir" in /*) ;; *) continue;; esac; '
+            r'__fl_cand="${__fl_dir%/}/$c"; '
+            r'[ -f "$__fl_cand" ] && [ -x "$__fl_cand" ] || continue; '
+            r'__fl_t="$__fl_cand"; __fl_h=0; '
+            r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
+            r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
+            r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
+            r'__fl_h=$((__fl_h + 1)); done; '
+            r'case "$__fl_cand:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) __fl_sh=1; continue;; esac; '
+            r'p="$__fl_cand"; [ -n "$__fl_sh" ] && o='
+            '$_acpExecutableProbeOverrideMarker; break; '
+            'done; fi; '
+            r'else p=$(command -v "$c" 2>/dev/null || true); fi; '
+      : r'p=$(command -v "$c" 2>/dev/null || true); ';
+  final overrideGrokGuard = overrides.keys.any(_cursorAliasNames.contains)
       ? r'if [ "$c" = cursor-agent ] || [ "$c" = agent ]; then '
             r'__fl_t="$p"; __fl_h=0; '
             r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
@@ -393,9 +417,10 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
       : '';
   final inner =
       'for c in ${names.join(' ')}; do '
-      r'p=$(command -v "$c" 2>/dev/null || true); o=; '
+      'o=; '
+      '$pathLookup'
       '$overrideChecks'
-      '$grokAliasGuard'
+      '$overrideGrokGuard'
       r'case "$p" in /*) if [ -n "$o" ]; then printf "%s'
       '$_acpExecutableProbeSeparator'
       '%s'
@@ -422,12 +447,36 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
   final overrideMarker = powerShellSingleQuote(
     _acpExecutableProbeOverrideMarker,
   );
-  final lookup = [
+  final defaultLookup = [
     r'$__flCmd=Get-Command -Name $__flName -CommandType Application,ExternalScript -ErrorAction SilentlyContinue|Select-Object -First 1;',
     r'if($__flCmd -eq $null){continue};',
     r'$__flPath=$__flCmd.Path;',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Source};',
   ].join();
+  final lookup = names.any(_cursorAliasNames.contains)
+      ? [
+          r"if($__flName -eq 'cursor-agent' -or $__flName -eq 'agent'){",
+          r"$__flPath='';$__flShadowed=$false;",
+          r'foreach($__flCmd in @(Get-Command -Name $__flName -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)){',
+          r'if($null -eq $__flCmd){continue};',
+          r'$__flCand=$__flCmd.Path;',
+          r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Source};',
+          r'if([string]::IsNullOrWhiteSpace($__flCand)){continue};',
+          r'$__flCur=$__flCand;try{$__flCur=[IO.Path]::GetFullPath($__flCand);',
+          r'for($__flHop=0;$__flHop -lt 16;$__flHop++){$__flIt=Get-Item -LiteralPath $__flCur -Force;',
+          r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
+          r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
+          r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))}}catch{};',
+          r"if(($__flCand + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)'){",
+          r'$__flShadowed=$true;continue};',
+          r'$__flPath=$__flCand;',
+          'if(\$__flShadowed){\$__flSrc=$overrideMarker};',
+          'break}',
+          '}else{',
+          defaultLookup,
+          '};',
+        ].join()
+      : defaultLookup;
   final overrideClauses = overrides.entries.map((entry) {
     final variable = entry.value;
     return [
@@ -439,7 +488,7 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
       '}',
     ].join();
   }).toList();
-  final grokAliasGuard = names.any(_cursorAliasNames.contains)
+  final overrideGrokGuard = overrides.keys.any(_cursorAliasNames.contains)
       ? [
           r"if($__flName -eq 'cursor-agent' -or $__flName -eq 'agent'){",
           r'$__flCur=$__flPath;try{$__flCur=[IO.Path]::GetFullPath($__flPath);',
@@ -447,7 +496,7 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
           r"if($__flIt.LinkType -ne 'SymbolicLink'){break};",
           r'$__flTg=@($__flIt.Target)[0];if(-not $__flTg){break};',
           r'$__flCur=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $__flCur -Parent),$__flTg))}}catch{};',
-          r"if(($__flPath + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|$|\.exe)'){continue}};",
+          r"if(($__flPath + '|' + $__flCur) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)'){continue}};",
         ].join()
       : '';
   final body = [
@@ -458,9 +507,9 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
     if (overrideClauses.isEmpty)
       lookup
     else
-      '${overrideClauses.join('else')}else{$lookup}',
+      '${overrideClauses.join('else')}else{$lookup};',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){continue};',
-    if (grokAliasGuard.isNotEmpty) grokAliasGuard,
+    if (overrideGrokGuard.isNotEmpty) overrideGrokGuard,
     r"$__flPath=$__flPath -replace '\\','/';",
     '[void]\$__flOut.Append(\$__flName).Append($separator).Append(\$__flPath);',
     'if(\$__flSrc -ne \'\'){[void]\$__flOut.Append($separator).Append(\$__flSrc)};',

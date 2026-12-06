@@ -1356,8 +1356,92 @@ void main() {
         'cursor-agent',
         'agent',
       }),
-      contains('agent-host'),
+      allOf(
+        contains('agent-host'),
+        contains(
+          r'Get-Command -Name $__flName -All -CommandType Application,ExternalScript',
+        ),
+        contains(r'if($__flShadowed){$__flSrc='),
+      ),
     );
+  });
+
+  test('ACP executable probe continues past Grok aliases to find coexisting Cursor and marks shadowed hits', () async {
+    if (Platform.isWindows) return;
+    final shells = ['/bin/bash', if (File('/bin/zsh').existsSync()) '/bin/zsh'];
+    final root = Directory(
+      (await Directory.systemTemp.createTemp('acp-grok-cursor-coexist-'))
+          .resolveSymbolicLinksSync(),
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final grokBin = Directory('${root.path}/.grok/bin')
+      ..createSync(recursive: true);
+    final localBin = Directory('${root.path}/.local/bin')
+      ..createSync(recursive: true);
+    final agentHost = File('${grokBin.path}/agent-host')
+      ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+    await Process.run('chmod', ['+x', agentHost.path]);
+    Link('${grokBin.path}/grok').createSync(agentHost.path);
+    Link('${grokBin.path}/cursor-agent').createSync(agentHost.path);
+    Link('${grokBin.path}/agent').createSync(agentHost.path);
+
+    final realCursor = File('${localBin.path}/cursor-agent')
+      ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+    final realAgent = File('${localBin.path}/agent')
+      ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+    await Process.run('chmod', ['+x', realCursor.path, realAgent.path]);
+
+    const requested = {'grok', 'cursor-agent', 'agent'};
+    final command = buildMonkeyMuxAcpExecutableProbeCommand(requested);
+    for (final shell in shells) {
+      final result = await Process.run(
+        shell,
+        ['-c', command],
+        environment: {
+          'HOME': root.path,
+          'SHELL': shell,
+          'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+        },
+        includeParentEnvironment: false,
+      );
+      expect(result.exitCode, 0, reason: '$shell: ${result.stderr}');
+      final parsed = parseMonkeyMuxAcpExecutableProbeResult(
+        result.stdout as String,
+        requested,
+      );
+      expect(parsed.paths, {
+        'grok': '${grokBin.path}/grok',
+        'cursor-agent': '${localBin.path}/cursor-agent',
+        'agent': '${localBin.path}/agent',
+      }, reason: shell);
+      // Shadowed Cursor aliases are flagged as overrides so terminal auth
+      // recovery preserves their absolute path instead of invoking Grok.
+      expect(parsed.overrides, {'cursor-agent', 'agent'}, reason: shell);
+    }
+
+    // Without Grok aliases ahead of Cursor, Cursor stays a normal PATH hit.
+    Link('${grokBin.path}/cursor-agent').deleteSync();
+    Link('${grokBin.path}/agent').deleteSync();
+    final unshadowed = await Process.run(
+      '/bin/bash',
+      ['-c', command],
+      environment: {
+        'HOME': root.path,
+        'SHELL': '/bin/bash',
+        'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+      },
+      includeParentEnvironment: false,
+    );
+    expect(unshadowed.exitCode, 0, reason: '${unshadowed.stderr}');
+    final unshadowedParsed = parseMonkeyMuxAcpExecutableProbeResult(
+      unshadowed.stdout as String,
+      requested,
+    );
+    expect(
+      unshadowedParsed.paths['cursor-agent'],
+      '${localBin.path}/cursor-agent',
+    );
+    expect(unshadowedParsed.overrides, isEmpty);
   });
 
   group('ACP support check', () {

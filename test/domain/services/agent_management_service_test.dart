@@ -2453,6 +2453,94 @@ EOF
     expect(snapshots['cli:cursor']?.versionOutput, '2026.09.10-abcdef0');
   });
 
+  test('continues PATH search past Grok aliases when genuine Cursor coexists later on PATH', () async {
+    final grokCli = agentCliRuntimeDefinitions.singleWhere(
+      (d) => d.id == 'cli:grok',
+    );
+    final cursorCli = agentCliRuntimeDefinitions.singleWhere(
+      (d) => d.id == 'cli:cursor',
+    );
+    final windowsScript = decodeEncodedPowerShell(
+      buildAgentBatchProbeCommand([cursorCli], windows: true),
+    );
+    expect(
+      windowsScript,
+      contains(
+        r'Get-Command -Name $__flName -All -CommandType Application,ExternalScript',
+      ),
+    );
+
+    if (Platform.isWindows) return;
+
+    final root = await Directory.systemTemp.createTemp('grok-cursor-coexist-');
+    addTearDown(() => root.delete(recursive: true));
+    final grokBin = Directory('${root.path}/.grok/bin')
+      ..createSync(recursive: true);
+    final localBin = Directory('${root.path}/.local/bin')
+      ..createSync(recursive: true);
+    final agentHost = File('${grokBin.path}/agent-host')
+      ..writeAsStringSync('#!/bin/sh\necho "grok 2.0.13"\n');
+    await Process.run('chmod', ['+x', agentHost.path]);
+    Link('${grokBin.path}/grok').createSync(agentHost.path);
+    Link('${grokBin.path}/cursor-agent').createSync(agentHost.path);
+    Link('${grokBin.path}/agent').createSync(agentHost.path);
+
+    final realCursor = File('${localBin.path}/cursor-agent')
+      ..writeAsStringSync('#!/bin/sh\necho "2026.09.12-feedbee"\n');
+    await Process.run('chmod', ['+x', realCursor.path]);
+
+    final probe = File('${root.path}/probe.sh')
+      ..writeAsStringSync(
+        buildAgentBatchProbeCommand([grokCli, cursorCli], windows: false),
+      );
+    final result = await Process.run(
+      'bash',
+      [probe.path],
+      environment: {
+        'HOME': root.path,
+        'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+      },
+      includeParentEnvironment: false,
+    );
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
+    expect(snapshots['cli:grok']?.executablePath, '${grokBin.path}/grok');
+    expect(snapshots['cli:grok']?.versionOutput, 'grok 2.0.13');
+    expect(
+      snapshots['cli:cursor']?.executablePath,
+      '${localBin.path}/cursor-agent',
+    );
+    expect(snapshots['cli:cursor']?.versionOutput, '2026.09.12-feedbee');
+
+    // Also verify fallback to a later genuine `agent` executable when Grok
+    // provides both `cursor-agent` and `agent` aliases earlier on PATH.
+    realCursor.deleteSync();
+    final realAgent = File('${localBin.path}/agent')
+      ..writeAsStringSync('#!/bin/sh\necho "2026.09.14-cafebabe"\n');
+    await Process.run('chmod', ['+x', realAgent.path]);
+    final agentOnlyResult = await Process.run(
+      'bash',
+      [probe.path],
+      environment: {
+        'HOME': root.path,
+        'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+      },
+      includeParentEnvironment: false,
+    );
+    expect(agentOnlyResult.exitCode, 0, reason: '${agentOnlyResult.stderr}');
+    final agentOnlySnapshots = parseAgentBatchProbeOutput(
+      agentOnlyResult.stdout as String,
+    );
+    expect(
+      agentOnlySnapshots['cli:cursor']?.executablePath,
+      '${localBin.path}/agent',
+    );
+    expect(
+      agentOnlySnapshots['cli:cursor']?.versionOutput,
+      '2026.09.14-cafebabe',
+    );
+  });
+
   group('buildAgentInstallCommand', () {
     test('builds npm install and update commands for POSIX and Windows', () {
       final definition = agentCliRuntimeDefinitions.first;

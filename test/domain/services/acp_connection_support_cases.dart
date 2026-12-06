@@ -1162,6 +1162,50 @@ void registerAcpConnectionSupportTests() {
           errorKind: AcpSessionErrorKind.keychainLocked,
         );
         expect(copilotKeychain, isNull);
+
+        // When Grok shadows cursor-agent on PATH, the probe marks the later
+        // genuine binary as an override so sign-in preserves its absolute path.
+        final shadowedClient = MockSshClient();
+        when(() => shadowedClient.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => shadowedClient.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      'cursor-agent\u001f/Users/dev/.local/bin/cursor-agent\u001foverride\n',
+                    ),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        final shadowedSession = SshSession(
+          connectionId: 94,
+          hostId: 3,
+          client: shadowedClient,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        final shadowedSignIn = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.cursorAgent,
+          session: shadowedSession,
+          errorKind: AcpSessionErrorKind.authenticationRequired,
+        );
+        expect(shadowedSignIn?.argv, [
+          '/Users/dev/.local/bin/cursor-agent',
+          'login',
+        ]);
       },
     );
 

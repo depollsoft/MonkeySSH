@@ -264,6 +264,7 @@ final class AgentIdentitySpec {
     this.supportsSessionDiscovery = true,
     this.posixPathEntries = const <String>[],
     this.windowsLocalAppDataSubdirs = const <String>[],
+    this.preserveResolvedExecutablePath = false,
     this.deprecatedReplacement,
     this.deprecationNotice,
   });
@@ -342,6 +343,11 @@ final class AgentIdentitySpec {
   /// remote probe `Path`.
   final List<String> windowsLocalAppDataSubdirs;
 
+  /// Whether this tool's command name can be shadowed on `PATH` by another
+  /// agent's alias (for example Grok Build 2.0's `cursor-agent` shim), so
+  /// terminal launches and resumes must preserve the resolved absolute path.
+  final bool preserveResolvedExecutablePath;
+
   /// Replacement agent when this tool has been deprecated upstream, or `null`
   /// for active tools.
   final AgentLaunchTool? deprecatedReplacement;
@@ -356,10 +362,11 @@ final class AgentIdentitySpec {
   /// Display label used for this agent's built-in ACP provider.
   String get effectiveAcpLabel => acpLabel ?? label;
 
-  /// Whether this tool has multiple candidate command names (or a preferred
-  /// candidate that differs from [commandName]), requiring host executable
-  /// resolution before rendering launch or resume commands.
+  /// Whether this tool requires host executable resolution before rendering
+  /// launch or resume commands (multiple candidate command names, a preferred
+  /// candidate differing from [commandName], or [preserveResolvedExecutablePath]).
   bool get needsExecutableProbe =>
+      preserveResolvedExecutablePath ||
       candidateCommandNames.length > 1 ||
       (candidateCommandNames.isNotEmpty &&
           candidateCommandNames.first != commandName);
@@ -907,6 +914,7 @@ final _cursorAgentDescriptor = AgentDescriptor(
     acpAdapterCommandNames: ['cursor-acp', 'cursor-agent-acp'],
     titleAliases: ['cursor agent', 'cursor-agent', 'cursor cli'],
     stateDirectorySubpaths: ['.cursor'],
+    preserveResolvedExecutablePath: true,
     deprecatedReplacement: AgentLaunchTool.grokBuild,
     deprecationNotice: 'Cursor CLI is now Grok Build. Switch to Grok Build.',
   ),

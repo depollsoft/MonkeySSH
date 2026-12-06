@@ -439,9 +439,10 @@ void registerDomainModelsAgentCatalogTests() {
       },
     );
 
-    test('needsExecutableProbe is true for every tool with multiple candidate names', () {
+    test('needsExecutableProbe is true for multi-candidate and shadowed-path tools', () {
       for (final descriptor in agentCatalog) {
         final expected =
+            descriptor.identity.preserveResolvedExecutablePath ||
             descriptor.identity.candidateCommandNames.length > 1 ||
             descriptor.identity.candidateCommandNames.first !=
                 descriptor.identity.commandName;
@@ -457,6 +458,47 @@ void registerDomainModelsAgentCatalogTests() {
       expect(AgentLaunchTool.codex.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.antigravity.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.hermes.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.cursorAgent.needsExecutableProbe, isTrue);
+    });
+
+    test('preserves absolute Cursor executable paths across POSIX and Windows launch and resume', () {
+      expect(
+        buildAgentToolCommand(
+          AgentLaunchTool.cursorAgent,
+          startInYoloMode: true,
+          executable: '/Users/my user/.local/bin/cursor-agent',
+        ),
+        "'/Users/my user/.local/bin/cursor-agent' --force",
+      );
+      expect(
+        buildAgentResumeCommand(
+          AgentLaunchTool.cursorAgent,
+          'chat-42',
+          startInYoloMode: true,
+          executable: '/Users/dev/.local/bin/cursor-agent',
+        ),
+        "'/Users/dev/.local/bin/cursor-agent' --force --resume 'chat-42'",
+      );
+      final winLaunch = buildAgentToolCommand(
+        AgentLaunchTool.cursorAgent,
+        startInYoloMode: true,
+        windows: true,
+        executable: 'C:/Users/dev/.local/bin/cursor-agent.cmd',
+      );
+      expect(
+        decodeEncodedPowerShell(winLaunch),
+        r"& 'C:\Users\dev\.local\bin\cursor-agent.cmd' --force",
+      );
+      final winResume = buildAgentResumeCommand(
+        AgentLaunchTool.cursorAgent,
+        'chat-42',
+        windows: true,
+        executable: 'C:/Users/dev/.local/bin/cursor-agent.cmd',
+      );
+      expect(
+        decodeEncodedPowerShell(winResume),
+        r"& 'C:\Users\dev\.local\bin\cursor-agent.cmd' --resume 'chat-42'",
+      );
     });
 
     test(

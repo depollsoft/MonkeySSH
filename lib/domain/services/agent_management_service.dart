@@ -4185,12 +4185,19 @@ bool _isRejectedProbeSnapshot(
   return false;
 }
 
-String _windowsRejectedPathCheck(AgentRuntimeDefinition definition) {
-  if (definition.rejectedResolvedPathSubstrings.isEmpty) return '';
+String _windowsCandidateResolution(AgentRuntimeDefinition definition) {
+  if (definition.rejectedResolvedPathSubstrings.isEmpty) {
+    return r'$__flCommand=Get-Command $__flName -ErrorAction SilentlyContinue | Select-Object -First 1;'
+        r'if($null -eq $__flCommand){continue};';
+  }
   final needles = definition.rejectedResolvedPathSubstrings
       .map(powerShellSingleQuote)
       .join(',');
-  return r'$__flProbePath=$__flCommand.Source;'
+  return r'$__flCommand=$null;'
+      r'foreach($__flCand in @(Get-Command -Name $__flName -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)){'
+      r'if($null -eq $__flCand){continue};'
+      r'$__flProbePath=$__flCand.Source;'
+      r'if([string]::IsNullOrWhiteSpace($__flProbePath)){continue};'
       r'try{$__flCur=[IO.Path]::GetFullPath($__flProbePath);'
       r'for($__flHop=0;$__flHop -lt 16;$__flHop++){'
       r'$__flIt=Get-Item -LiteralPath $__flCur -Force;'
@@ -4201,36 +4208,48 @@ String _windowsRejectedPathCheck(AgentRuntimeDefinition definition) {
       r'$__flSkip=$false;'
       'foreach(\$__flBad in @($needles)){'
       r'if($__flProbePath.IndexOf($__flBad,[StringComparison]::OrdinalIgnoreCase) -ge 0){$__flSkip=$true;break}};'
-      r'if($__flSkip){continue};';
+      r'if($__flSkip){continue};'
+      r'$__flCommand=$__flCand;break};'
+      r'if($null -eq $__flCommand){continue};';
 }
 
-String _posixRejectedPathCheck(AgentRuntimeDefinition definition) {
-  if (definition.rejectedResolvedPathSubstrings.isEmpty) return '';
+String _posixCandidateResolution(AgentRuntimeDefinition definition) {
   final posixPatterns = definition.rejectedResolvedPathSubstrings
       .where((entry) => !entry.contains(r'\'))
       .map((entry) => '*$entry*')
       .toList(growable: false);
-  if (posixPatterns.isEmpty) return '';
+  if (posixPatterns.isEmpty) {
+    return r'resolved=$(command -v "$candidate" 2>/dev/null || true); '
+        r'[ -z "$resolved" ] && continue; ';
+  }
   final casePatterns = posixPatterns.join('|');
-  return r'__fl_real="$resolved"; __fl_hops=0; '
+  return 'resolved=; '
+      r'if [ -n "$PATH" ]; then '
+      r'__fl_dirs="$PATH:"; '
+      r'while [ -n "$__fl_dirs" ]; do '
+      r'__fl_dir=${__fl_dirs%%:*}; __fl_dirs=${__fl_dirs#*:}; '
+      r'[ -z "$__fl_dir" ] && __fl_dir=.; '
+      r'__fl_cand="${__fl_dir%/}/$candidate"; '
+      r'[ -f "$__fl_cand" ] && [ -x "$__fl_cand" ] || continue; '
+      r'__fl_real="$__fl_cand"; __fl_hops=0; '
       r'while [ -L "$__fl_real" ] && [ "$__fl_hops" -lt 16 ]; do '
       r'__fl_link=$(readlink "$__fl_real" 2>/dev/null) || break; '
       r'case "$__fl_link" in /*) __fl_real="$__fl_link";; *) __fl_real="${__fl_real%/*}/$__fl_link";; esac; '
       r'__fl_hops=$((__fl_hops + 1)); done; '
-      'case "\$resolved:\$__fl_real" in $casePatterns) continue;; esac; ';
+      'case "\$__fl_cand:\$__fl_real" in $casePatterns) continue;; esac; '
+      r'resolved="$__fl_cand"; break; '
+      'done; fi; '
+      r'[ -z "$resolved" ] && continue; ';
 }
 
 String _buildWindowsProbeBody(AgentRuntimeDefinition definition) {
   final quotedNames = definition.executableNames
       .map(powerShellSingleQuote)
       .join(',');
-  final rejectedCheck = _windowsRejectedPathCheck(definition);
   return [
     '\$__flNames=@($quotedNames);',
     r'foreach($__flName in $__flNames){',
-    r'$__flCommand=Get-Command $__flName -ErrorAction SilentlyContinue | Select-Object -First 1;',
-    r'if($null -eq $__flCommand){continue};',
-    if (rejectedCheck.isNotEmpty) rejectedCheck,
+    _windowsCandidateResolution(definition),
     '[void]\$__flOut.AppendLine(${powerShellSingleQuote(_pathMarker)} + \$__flCommand.Source);',
     if (definition.kind == AgentRuntimeKind.cli) ...[
       r'''$__flScript = '& ' + (ConvertTo-AgentLiteral $__flCommand.Source) + ' ' ''',
@@ -4301,11 +4320,9 @@ String _buildPosixProbeBody(
       ? 'version_output=\$(__fl_agent_version node -e ${shellEscapePosix(_agentPackageVersionScript)} "\$resolved" ${shellEscapePosix(definition.packageName!)} 2>/dev/null); '
             'printf ${shellEscapePosix('$_versionMarker%s\\n')} "\$version_output"; '
       : '';
-  final rejectedCheck = _posixRejectedPathCheck(definition);
+  final candidateResolution = _posixCandidateResolution(definition);
   return 'for candidate in $candidates; do '
-      r'resolved=$(command -v "$candidate" 2>/dev/null || true); '
-      r'[ -z "$resolved" ] && continue; '
-      '$rejectedCheck'
+      '$candidateResolution'
       'printf ${shellEscapePosix('$_pathMarker%s\\n')} "\$resolved"; '
       '$versionProbe'
       'break; done';
