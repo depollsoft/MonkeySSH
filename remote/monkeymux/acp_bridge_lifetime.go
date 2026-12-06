@@ -132,9 +132,10 @@ func probeAcpBridgeLifetime(socket string) acpBridgeLifetime {
 	return acpBridgeLifetimeFree
 }
 
-// removeAcpBridgeResidue deletes the socket and lifetime file a bridge that
-// is known to have exited left behind.
+// removeAcpBridgeResidue deletes the socket, lifetime file, and browser shim
+// directory a bridge that is known to have exited left behind.
 func removeAcpBridgeResidue(socket string) {
 	_ = os.Remove(socket)
 	_ = os.Remove(acpBridgeLifetimePath(socket))
+	_ = os.RemoveAll(acpBridgeBrowserDirForSocket(socket))
 }
