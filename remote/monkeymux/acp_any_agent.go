@@ -582,12 +582,14 @@ func (a *anyAgentRouter) newSession(frame anyFrame) {
 		return
 	}
 	a.saveMeta(session)
+	session.emit.Lock()
 	a.mu.Lock()
 	options := a.configOptionsLocked(session)
 	session.announced = true
 	a.mu.Unlock()
 	a.client.respond(frame.ID, map[string]any{"sessionId": id, "configOptions": options}, nil)
-	a.emitCommands(session)
+	a.emitCommandsEmitting(session)
+	session.emit.Unlock()
 	go a.probe(session)
 }
 
@@ -643,8 +645,8 @@ func (a *anyAgentRouter) loadSession(frame anyFrame) {
 		})
 	}
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	a.emitCommandsEmitting(session)
 	session.emit.Unlock()
-	a.emitCommands(session)
 	if restored {
 		// The agent the chat was left on is the likeliest to be asked next.
 		go func() {
@@ -703,8 +705,8 @@ func (a *anyAgentRouter) adoptSession(frame anyFrame, id string, agent string, n
 		})
 	}
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	a.emitCommandsEmitting(session)
 	session.emit.Unlock()
-	a.emitCommands(session)
 	go a.probe(session)
 }
 
@@ -982,13 +984,15 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		}
 	}
 	close(backend.ready)
-	a.emitConfig(session)
+	session.emit.Lock()
+	a.emitConfigEmitting(session)
 	a.mu.Lock()
-	current := session.current == backend.agent.ID
+	current := session.current == backend.agent.ID && session.backends[backend.agent.ID] == backend
 	a.mu.Unlock()
 	if current {
-		a.emitCommands(session)
+		a.emitCommandsEmitting(session)
 	}
+	session.emit.Unlock()
 }
 
 // openStored has the agent open a session of its own it had before.
@@ -1558,6 +1562,12 @@ func (a *anyAgentRouter) configOptionsLocked(session *anySession) []json.RawMess
 }
 
 func (a *anyAgentRouter) emitConfig(session *anySession) {
+	session.emit.Lock()
+	defer session.emit.Unlock()
+	a.emitConfigEmitting(session)
+}
+
+func (a *anyAgentRouter) emitConfigEmitting(session *anySession) {
 	a.mu.Lock()
 	announced := session.announced
 	options := a.configOptionsLocked(session)
@@ -1570,9 +1580,9 @@ func (a *anyAgentRouter) emitConfig(session *anySession) {
 	}
 }
 
-// emitCommands shows the selected agent's commands and what it last said
-// about itself.
-func (a *anyAgentRouter) emitCommands(session *anySession) {
+// emitCommandsEmitting shows the selected agent's commands and what it last
+// said about itself. Callers must hold session.emit.
+func (a *anyAgentRouter) emitCommandsEmitting(session *anySession) {
 	a.mu.Lock()
 	announced := session.announced
 	commands := json.RawMessage("[]")
@@ -1604,12 +1614,17 @@ func (a *anyAgentRouter) emitCommands(session *anySession) {
 // showStatus keeps a frame in which the agent describes itself and shows it
 // if the agent is the selected one.
 func (a *anyAgentRouter) showStatus(session *anySession, backend *anyBackend, kind string, frame []byte) {
+	session.emit.Lock()
+	defer session.emit.Unlock()
 	a.mu.Lock()
-	if backend.status == nil {
-		backend.status = map[string][]byte{}
+	active := session.backends[backend.agent.ID] == backend
+	if active {
+		if backend.status == nil {
+			backend.status = map[string][]byte{}
+		}
+		backend.status[kind] = frame
 	}
-	backend.status[kind] = frame
-	show := session.announced && session.current == backend.agent.ID
+	show := active && session.announced && session.current == backend.agent.ID
 	a.mu.Unlock()
 	if show {
 		_ = a.client.writeRaw(frame)
@@ -1679,9 +1694,11 @@ func (a *anyAgentRouter) setConfigOption(frame anyFrame) {
 	var value string
 	_ = json.Unmarshal(params.Value, &value)
 	agent, model, _ := strings.Cut(value, "/")
+	session.emit.Lock()
 	a.mu.Lock()
 	if _, ok := a.agentLocked(agent); !ok {
 		a.mu.Unlock()
+		session.emit.Unlock()
 		a.client.respond(frame.ID, nil, anyError(-32602, "That model is not available on this machine."))
 		return
 	}
@@ -1690,19 +1707,20 @@ func (a *anyAgentRouter) setConfigOption(frame anyFrame) {
 	session.picked[agent] = model
 	a.models.LastAgent, a.models.LastModel = agent, model
 	backend := session.backends[agent]
-	if previous := session.backends[agent]; previous != nil {
-		previous.lastUsed = time.Now()
+	if backend != nil {
+		backend.lastUsed = time.Now()
 	}
 	options := a.configOptionsLocked(session)
 	a.mu.Unlock()
 	// The picker answers at once. The agent starts, or changes model,
 	// behind it, and a prompt sent meanwhile waits for that.
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	if switched {
+		a.emitCommandsEmitting(session)
+	}
+	session.emit.Unlock()
 	go a.store.updateModels(func(cache *anyModelCache) { cache.LastAgent, cache.LastModel = agent, model })
 	go a.saveMeta(session)
-	if switched {
-		a.emitCommands(session)
-	}
 	go func() {
 		if backend == nil {
 			// Starting applies the picked model.
@@ -1753,10 +1771,12 @@ func (a *anyAgentRouter) setAgentOption(session *anySession, frame anyFrame, id 
 		a.client.respond(frame.ID, nil, failure)
 		return
 	}
+	session.emit.Lock()
 	a.mu.Lock()
 	options := a.configOptionsLocked(session)
 	a.mu.Unlock()
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	session.emit.Unlock()
 }
 
 func (b *anyBackend) setMode(mode string) {
@@ -2214,8 +2234,6 @@ func (a *anyAgentRouter) backendRequest(session *anySession, backend *anyBackend
 func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend, frame anyFrame, raw []byte) {
 	a.mu.Lock()
 	own, replay := backend.sessionID, backend.replay
-	current := session.current == backend.agent.ID
-	announced := session.announced
 	a.mu.Unlock()
 	if frame.Method == "$/cancel_request" {
 		var params struct {
@@ -2268,44 +2286,68 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	switch params.Update.Kind {
 	case "config_option_update":
 		a.mu.Lock()
-		backend.applyConfigOptions(params.Update.ConfigOptions)
-		store := a.rememberModelsLocked(backend)
+		active := session.backends[backend.agent.ID] == backend
+		var store func()
+		if active {
+			backend.applyConfigOptions(params.Update.ConfigOptions)
+			store = a.rememberModelsLocked(backend)
+		}
 		a.mu.Unlock()
-		store()
-		a.emitConfig(session)
-	case "current_mode_update":
-		a.mu.Lock()
-		backend.setMode(params.Update.Mode)
-		a.mu.Unlock()
-		if current {
+		if active {
+			store()
 			a.emitConfig(session)
 		}
-	case "available_commands_update":
+	case "current_mode_update":
+		session.emit.Lock()
 		a.mu.Lock()
-		backend.commands = params.Update.Commands
+		active := session.backends[backend.agent.ID] == backend
+		if active {
+			backend.setMode(params.Update.Mode)
+		}
+		current := active && session.current == backend.agent.ID
 		a.mu.Unlock()
 		if current {
-			a.emitCommands(session)
+			a.emitConfigEmitting(session)
 		}
+		session.emit.Unlock()
+	case "available_commands_update":
+		session.emit.Lock()
+		a.mu.Lock()
+		active := session.backends[backend.agent.ID] == backend
+		if active {
+			backend.commands = params.Update.Commands
+		}
+		current := active && session.current == backend.agent.ID
+		a.mu.Unlock()
+		if current {
+			a.emitCommandsEmitting(session)
+		}
+		session.emit.Unlock()
 	case "usage_update":
 		a.showStatus(session, backend, params.Update.Kind, shown)
 	case "session_info_update":
+		save := false
+		session.emit.Lock()
+		a.mu.Lock()
+		current := session.current == backend.agent.ID && session.backends[backend.agent.ID] == backend
+		keep := true
 		if title := params.Update.Title; title != nil {
 			// An agent that names a conversation after its first prompt
 			// would name this one after the router's note.
-			a.mu.Lock()
-			keep := current && session.title == "" && !strings.HasPrefix(*title, "[MonkeySSH:")
+			keep = current && session.title == "" && !strings.HasPrefix(*title, "[MonkeySSH:")
 			if keep {
 				session.title = *title
+				save = true
 			}
-			a.mu.Unlock()
-			if !keep {
-				return
-			}
-			go a.saveMeta(session)
 		}
-		if current && announced {
+		show := keep && current && session.announced
+		a.mu.Unlock()
+		if show {
 			_ = a.client.writeRaw(shown)
+		}
+		session.emit.Unlock()
+		if save {
+			go a.saveMeta(session)
 		}
 	case "user_message_chunk":
 		// An agent's echo of a prompt. The client shows what it sent, and
