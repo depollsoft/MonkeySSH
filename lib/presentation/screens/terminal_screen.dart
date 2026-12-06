@@ -968,6 +968,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _isNativeSelectionMode = false;
   bool _shellCompletionsEnabled = false;
   int? _connectionId;
+  int _connectGeneration = 0;
   double? _pinchBaseFontSize;
   double? _pinchFontSize;
   double? _lastPinchScale;
@@ -3946,9 +3947,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool showProgressDialog = false,
   }) async {
     if (!mounted) return;
+    final connectGeneration = ++_connectGeneration;
+    bool isCurrentConnect() =>
+        mounted &&
+        !_connectionCancelled &&
+        !_sessionEndedCleanly &&
+        connectGeneration == _connectGeneration;
 
     // Clean up any previous connection state before reconnecting.
     await _releaseShellStreams(awaitCancel: true);
+    if (!mounted || connectGeneration != _connectGeneration) return;
     _hideShellCompletionPopup();
     _clearOwnedTerminalCallbacks(dropHeldInput: true);
     _shell = null;
@@ -3964,117 +3972,140 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     _sessionsNotifier = ref.read(activeSessionsProvider.notifier);
     _unconfirmedNotificationReuseConnectionId = null;
+
+    Future<bool> openReusedSession(SshSession reusedSession) async {
+      _connectionId = reusedSession.connectionId;
+      if (widget.openedFromNotification && !_retriedNotificationReconnect) {
+        _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
+      }
+      await _sessionsNotifier!.syncBackgroundStatus();
+      if (!isCurrentConnect() ||
+          (_connectionId != null &&
+              _connectionId != reusedSession.connectionId)) {
+        return true;
+      }
+      final opened = await _openShell(reusedSession);
+      if (opened ||
+          !isCurrentConnect() ||
+          (_connectionId != null &&
+              _connectionId != reusedSession.connectionId)) {
+        return true;
+      }
+      // The reused session closed before opening completed (for example from
+      // a resume liveness probe); preserve any native target and open a fresh
+      // connection instead of leaving the screen disconnected.
+      _unconfirmedNotificationReuseConnectionId = null;
+      _rememberMonkeyMuxReconnectTarget(reusedSession);
+      _preserveNativeTargetForReconnect(fallbackToActive: true);
+      _nativeAcpWindowRequestGeneration++;
+      _nativeAcpLaunchGeneration++;
+      _cancelNativeAcpWindowOpen(abandon: true);
+      _connectionId = null;
+      if (_sessionsNotifier!.getSession(reusedSession.connectionId) != null) {
+        await _disconnectConnection(reusedSession.connectionId);
+        if (!isCurrentConnect()) {
+          return true;
+        }
+      }
+      setState(() {
+        _clearTmuxState();
+        _nativeAcpLaunchState = null;
+        _isConnecting = true;
+        _error = null;
+      });
+      return false;
+    }
+
     var shouldForceNew = forceNew;
     if (preferredConnectionId != null) {
-      _connectionId = preferredConnectionId;
       final existingSession = _sessionsNotifier!.getSession(
         preferredConnectionId,
       );
       if (existingSession != null && !existingSession.isClosing) {
-        if (widget.openedFromNotification && !_retriedNotificationReconnect) {
-          _unconfirmedNotificationReuseConnectionId =
-              existingSession.connectionId;
-        }
-        await _sessionsNotifier!.syncBackgroundStatus();
-        final opened = await _openShell(existingSession);
-        if (opened ||
-            !mounted ||
-            _connectionCancelled ||
-            _sessionEndedCleanly) {
+        if (await openReusedSession(existingSession)) {
           return;
         }
-        // The reused session closed before opening completed (for example from
-        // a resume liveness probe); preserve any native target and open a fresh
-        // connection instead of leaving the screen disconnected.
-        _unconfirmedNotificationReuseConnectionId = null;
-        _rememberMonkeyMuxReconnectTarget(existingSession);
-        _preserveNativeTargetForReconnect(fallbackToActive: true);
-        _nativeAcpWindowRequestGeneration++;
-        _nativeAcpLaunchGeneration++;
-        _cancelNativeAcpWindowOpen(abandon: true);
-        _connectionId = null;
-        if (_sessionsNotifier!.getSession(existingSession.connectionId) !=
-            null) {
-          await _disconnectConnection(existingSession.connectionId);
-          if (!mounted || _connectionCancelled) {
-            return;
-          }
-        }
-        setState(() {
-          _clearTmuxState();
-          _nativeAcpLaunchState = null;
-          _isConnecting = true;
-          _error = null;
-        });
       }
       shouldForceNew = true;
     }
 
-    final monetizationState =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    while (true) {
+      final monetizationState =
+          ref.read(monetizationStateProvider).asData?.value ??
+          ref.read(monetizationServiceProvider).currentState;
 
-    if (!mounted) return;
-    if (_holdsLinkPortForwards) {
-      _sessionsNotifier!.holdAutomaticForwardingUntilStarted(widget.hostId);
-    }
-    final result = showProgressDialog && _host != null
-        ? await connectToHostWithProgressDialog(
-            context,
-            ref,
-            _host!,
-            forceNew: shouldForceNew,
-          )
-        : await _sessionsNotifier!.connect(
-            widget.hostId,
-            forceNew: shouldForceNew,
-            useHostThemeOverrides: monetizationState.allowsFeature(
-              MonetizationFeature.hostSpecificThemes,
-            ),
-          );
-
-    if (!mounted) return;
-
-    if (!result.success || result.connectionId == null) {
-      setState(() {
-        _isConnecting = false;
-        _connectionCancelled = result.cancelled;
-        _error =
-            result.error ??
-            (result.cancelled ? 'Connection cancelled' : 'Connection failed');
-      });
-      return;
-    }
-
-    _connectionId = result.connectionId;
-    final session = _sessionsNotifier!.getSession(_connectionId!);
-    if (session == null) {
-      setState(() {
-        _isConnecting = false;
-        _error = 'Session not found';
-      });
-      _syncTerminalWakeLock(SshConnectionState.disconnected);
-      return;
-    }
-
-    if (_connectionCancelled) {
-      // The user cancelled while the attempt was still warming up, before a
-      // cancellation token existed. Drop the session instead of opening it.
-      final establishedConnectionId = _connectionId;
-      _connectionId = null;
-      if (establishedConnectionId != null && !result.reusedConnection) {
-        await _disconnectConnection(establishedConnectionId);
+      if (!mounted || !isCurrentConnect()) return;
+      if (_holdsLinkPortForwards) {
+        _sessionsNotifier!.holdAutomaticForwardingUntilStarted(widget.hostId);
       }
-      if (!mounted) return;
-      setState(() {
-        _isConnecting = false;
-        _error = 'Connection cancelled';
-      });
-      _syncTerminalWakeLock(SshConnectionState.disconnected);
+      final result = showProgressDialog && _host != null
+          ? await connectToHostWithProgressDialog(
+              context,
+              ref,
+              _host!,
+              forceNew: shouldForceNew,
+            )
+          : await _sessionsNotifier!.connect(
+              widget.hostId,
+              forceNew: shouldForceNew,
+              useHostThemeOverrides: monetizationState.allowsFeature(
+                MonetizationFeature.hostSpecificThemes,
+              ),
+            );
+
+      if (!mounted || connectGeneration != _connectGeneration) return;
+
+      if (!result.success || result.connectionId == null) {
+        setState(() {
+          _isConnecting = false;
+          _connectionCancelled = result.cancelled;
+          _error =
+              result.error ??
+              (result.cancelled ? 'Connection cancelled' : 'Connection failed');
+        });
+        return;
+      }
+
+      final session = _sessionsNotifier!.getSession(result.connectionId!);
+      if (session == null) {
+        _connectionId = result.connectionId;
+        setState(() {
+          _isConnecting = false;
+          _error = 'Session not found';
+        });
+        _syncTerminalWakeLock(SshConnectionState.disconnected);
+        return;
+      }
+
+      if (_connectionCancelled) {
+        // The user cancelled while the attempt was still warming up, before a
+        // cancellation token existed. Drop the session instead of opening it.
+        final establishedConnectionId = result.connectionId;
+        _connectionId = null;
+        if (establishedConnectionId != null && !result.reusedConnection) {
+          await _disconnectConnection(establishedConnectionId);
+        }
+        if (!mounted || connectGeneration != _connectGeneration) return;
+        setState(() {
+          _isConnecting = false;
+          _error = 'Connection cancelled';
+        });
+        _syncTerminalWakeLock(SshConnectionState.disconnected);
+        return;
+      }
+
+      if (result.reusedConnection && !shouldForceNew) {
+        if (await openReusedSession(session)) {
+          return;
+        }
+        shouldForceNew = true;
+        continue;
+      }
+
+      _connectionId = result.connectionId;
+      await _openShell(session);
       return;
     }
-
-    await _openShell(session);
   }
 
   Future<bool> _openShell(SshSession session) async {
@@ -8239,11 +8270,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final wasMonkeyMuxSession =
             session.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
         final hadNativeLaunch = _nativeAcpLaunchState != null;
+        var cancelledUnconfirmedNativeLaunch = false;
         // A run that only ever errored proves nothing either way, so hide the
         // unproven bar without tearing down a possibly-live attach.
         setState(() {
           if (hadDetectionFailure) {
-            _hideUnconfirmedTmuxBar(session: session);
+            cancelledUnconfirmedNativeLaunch = _hideUnconfirmedTmuxBar();
           } else {
             _clearTmuxState();
             if (muxBackend == RemoteMuxBackend.monkeyMux &&
@@ -8255,7 +8287,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             }
           }
         });
-        if (!hadDetectionFailure &&
+        if (cancelledUnconfirmedNativeLaunch) {
+          _resumeTerminalParsing(session);
+        } else if (!hadDetectionFailure &&
             muxBackend == RemoteMuxBackend.monkeyMux &&
             wasMonkeyMuxSession) {
           if (_activeNativeAcpSessionKey != null) {
@@ -8305,7 +8339,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mayPreserveExistingTmuxState) {
         // This path is always inconclusive: the probe threw rather than
         // reporting that nothing is attached.
-        setState(() => _hideUnconfirmedTmuxBar(session: session));
+        var cancelledUnconfirmedNativeLaunch = false;
+        setState(() {
+          cancelledUnconfirmedNativeLaunch = _hideUnconfirmedTmuxBar();
+        });
+        if (cancelledUnconfirmedNativeLaunch) {
+          _resumeTerminalParsing(session);
+        }
       }
       return false;
     }
@@ -8318,7 +8358,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// must go because ownership is unproven, but a MonkeyMux attach may well be
   /// live, and [_clearTmuxState] would reset its viewport/host-resize state and
   /// forget the session name needed to re-detect it.
-  void _hideUnconfirmedTmuxBar({SshSession? session}) {
+  ///
+  /// Returns true when an in-flight native launch was cancelled with no active
+  /// native chat key, so the caller can resume terminal parsing after
+  /// [setState] completes.
+  bool _hideUnconfirmedTmuxBar() {
     _clearPublishedMuxWindowSnapshot();
     _stopTmuxForegroundVerification();
     _isTmuxActive = false;
@@ -8331,11 +8375,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _nativeAcpLaunchGeneration++;
       _cancelNativeAcpWindowOpen(abandon: true);
       _nativeAcpLaunchState = null;
-      final activeSession = session ?? _observedSession ?? _activeSession();
-      if (activeSession != null) {
-        _resumeTerminalParsing(activeSession);
-      }
+      return true;
     }
+    return false;
   }
 
   /// Records that an ownership-scoped probe proved this SSH connection owns the
@@ -12350,6 +12392,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   Future<void> _disconnect() async {
+    _connectGeneration++;
     final connectionId = _connectionId;
     _connectionId = null;
     _unconfirmedNotificationReuseConnectionId = null;
@@ -12418,6 +12461,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_isConnecting) {
       return;
     }
+    _connectGeneration++;
     _unconfirmedNotificationReuseConnectionId = null;
     _preserveNativeTargetForReconnect(fallbackToActive: true);
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
