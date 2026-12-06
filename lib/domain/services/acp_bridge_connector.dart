@@ -66,6 +66,7 @@ final class AcpBridgeSession {
     required this.transportStates,
     required this.transportErrors,
     required Future<void> Function() onClose,
+    Stream<Uri>? authBrowserUrls,
     bool Function()? skippedHistoricalReplay,
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
@@ -75,7 +76,8 @@ final class AcpBridgeSession {
     bool Function({bool resetAttempts})? reconnectNow,
     void Function({required bool background})? setBackgroundIngest,
     this.beginHistoryLoad,
-  }) : _onClose = onClose,
+  }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
+       _onClose = onClose,
        _supportsAgentHandoff = supportsAgentHandoff,
        _isTransportConnected = isTransportConnected,
        _reconnectNow = reconnectNow,
@@ -96,6 +98,10 @@ final class AcpBridgeSession {
 
   /// Typed bridge/transport errors, kept separate from ACP payloads.
   final Stream<MonkeyMuxAcpBridgeException> transportErrors;
+
+  /// Validated `http(s)` sign-in URLs intercepted from the remote agent during
+  /// active authentication requests. Never replayed or logged.
+  final Stream<Uri> authBrowserUrls;
 
   final bool Function()? _skippedHistoricalReplay;
   final int Function()? _lastDeliveredSequence;
@@ -351,6 +357,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       readStatus: () => transport.readStatus(timeout: defaultRequestTimeout),
       transportStates: transport.states,
       transportErrors: transport.errors,
+      authBrowserUrls: transport.authBrowserUrls,
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
       promptDelivery: transport.promptDelivery,

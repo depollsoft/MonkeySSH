@@ -18,6 +18,7 @@ import '../models/acp_timeline.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_auth_browser_service.dart';
 import 'acp_device_label.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_transport.dart';
@@ -53,8 +54,17 @@ const _backgroundWireInputByteBudget = 128 * 1024;
 /// Flow credit a background history load on a worker returns per pause. It
 /// bounds how fast the server sends, and so how much this isolate decrypts.
 const _backgroundHistoryCreditBytes = 32 * 1024;
+
+/// Bridge capability advertising live `open_url` browser-redirect frames.
+const monkeyMuxAcpOpenUrlCapability = 'open_url';
+
+/// OSC payload prefix emitted by the interactive sign-in terminal's browser
+/// shim (`\x1b]777;monkeyssh-auth-url;<nonce>;<url>\x07`).
+const acpSignInBrowserOscPrefix = '777;monkeyssh-auth-url;';
+
 final _commandHashPattern = RegExp(r'^[a-f0-9]{64}$');
 final _environmentNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+final _browserNoncePattern = RegExp(r'^[A-Za-z0-9_-]{16,128}$');
 
 /// Provides persistent MonkeyMux ACP bridge lifecycle operations.
 final monkeyMuxAcpBridgeServiceProvider = Provider<MonkeyMuxAcpBridgeService>(
@@ -112,6 +122,7 @@ String buildMonkeyMuxAcpProviderCommand(
     // detection can find an npm/fnm/asdf command that the provider process
     // immediately fails to resolve.
     powerShellProfilePathPreamble,
+    _windowsBrowserShimPreamble,
     if (hasCwd)
       'Set-Location -LiteralPath ${powerShellSingleQuote(cwd)} -ErrorAction SilentlyContinue;',
     for (final entry in environment.entries)
@@ -132,6 +143,7 @@ String buildMonkeyMuxAcpProviderCommand(
   final command = isWindows
       ? buildCompactWindowsPowerShellCommand(windowsScript)
       : '$remoteProfileSourcingPrefix'
+            '$_browserShimPreamble'
             '${hasCwd ? 'cd -- ${shellEscapePosix(cwd)} 2>/dev/null; ' : ''}'
             '$_terminalProgramPreamble'
             '${environment.entries.map((entry) => 'export ${entry.key}=${shellEscapePosix(entry.value)}; ').join()}'
@@ -189,10 +201,28 @@ String? acpWindowsCustomLaunchProblem({
 /// method's arguments appended and its environment applied on top. POSIX
 /// hosts run it under the same shell MonkeyMux uses for the provider: the
 /// user's `$SHELL` when it is a POSIX shell, otherwise `/bin/sh`.
+///
+/// When [browserNonce] is supplied, wraps the login with a temporary private
+/// `$BROWSER`/`open`/`xdg-open` shim that emits a nonce-authenticated OSC
+/// sequence to the controlling PTY so sign-in URLs open on the user's device
+/// instead of on the remote host, and cleans up the shim directory on exit.
 String buildAcpTerminalAuthCommand(
   AcpTerminalAuthLaunch launch, {
   required bool isWindows,
+  String? browserNonce,
 }) {
+  if (browserNonce != null && !_browserNoncePattern.hasMatch(browserNonce)) {
+    throw const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
+      'The browser sign-in nonce is invalid.',
+    );
+  }
+  if (isWindows && browserNonce != null) {
+    return _buildWindowsTerminalAuthCommandWithBrowserShim(
+      launch,
+      browserNonce: browserNonce,
+    );
+  }
   final providerCommand = buildMonkeyMuxAcpProviderCommand(
     launch.argv,
     isWindows: isWindows,
@@ -201,10 +231,128 @@ String buildAcpTerminalAuthCommand(
     workingDirectory: launch.workingDirectory,
   );
   if (isWindows) return providerCommand;
+  final script = browserNonce == null
+      ? providerCommand
+      : _wrapPosixTerminalAuthWithBrowserShim(
+          providerCommand,
+          browserNonce: browserNonce,
+        );
   return buildMonkeyMuxAcpPosixShellCommand(
-    providerCommand,
+    script,
     scriptName: 'monkeyssh-sign-in',
   );
+}
+
+String _wrapPosixTerminalAuthWithBrowserShim(
+  String providerCommand, {
+  required String browserNonce,
+}) =>
+    '''
+__flAuthShimDir=\$(mktemp -d "\${TMPDIR:-/tmp}/monkeyssh-auth.XXXXXX" 2>/dev/null || true)
+if [ -n "\$__flAuthShimDir" ] && [ -d "\$__flAuthShimDir" ]; then
+  chmod 700 "\$__flAuthShimDir" 2>/dev/null || true
+  cat <<'__MONKEYSSH_BROWSER_EOF__' > "\$__flAuthShimDir/monkeyssh-browser"
+#!/bin/sh
+__end=0
+__skip=0
+for __a do
+  if [ "\$__skip" = 1 ]; then __skip=0; continue; fi
+  if [ "\$__end" = 0 ]; then
+    case "\$__a" in
+      --) __end=1; continue ;;
+      --args) break ;;
+      -a|-b|-h|-o|-i|--env|--stdin|--stdout|--stderr) __skip=1; continue ;;
+      -*) continue ;;
+    esac
+  fi
+  case "\$__a" in
+    http://*|https://*|HTTP://*|HTTPS://*)
+      if [ -w /dev/tty ]; then
+        printf '\\033]$acpSignInBrowserOscPrefix$browserNonce;%s\\007' "\$__a" > /dev/tty 2>/dev/null && exit 0
+      fi
+      printf '\\033]$acpSignInBrowserOscPrefix$browserNonce;%s\\007' "\$__a"
+      exit 0
+      ;;
+  esac
+done
+exit 1
+__MONKEYSSH_BROWSER_EOF__
+  chmod 700 "\$__flAuthShimDir/monkeyssh-browser" 2>/dev/null || true
+  for __n in open xdg-open sensible-browser x-www-browser gnome-open kde-open kde-open5 exo-open; do
+    ln -sf "\$__flAuthShimDir/monkeyssh-browser" "\$__flAuthShimDir/\$__n" 2>/dev/null || true
+  done
+  export MONKEYMUX_ACP_BROWSER_DIR="\$__flAuthShimDir"
+  export MONKEYMUX_ACP_BROWSER_BIN="\$__flAuthShimDir/monkeyssh-browser"
+  export PATH="\$__flAuthShimDir:\$PATH"
+  export BROWSER="\$__flAuthShimDir/monkeyssh-browser"
+fi
+trap '[ -n "\$__flAuthShimDir" ] && rm -rf -- "\$__flAuthShimDir" 2>/dev/null' EXIT INT TERM HUP
+( $providerCommand )
+__flStatus=\$?
+[ -n "\$__flAuthShimDir" ] && rm -rf -- "\$__flAuthShimDir" 2>/dev/null || true
+exit "\$__flStatus"''';
+
+String _buildWindowsTerminalAuthCommandWithBrowserShim(
+  AcpTerminalAuthLaunch launch, {
+  required String browserNonce,
+}) {
+  // Validate arguments/environment via the standard builder first.
+  buildMonkeyMuxAcpProviderCommand(
+    launch.argv,
+    isWindows: true,
+    providerId: launch.providerId,
+    environment: launch.environment,
+    workingDirectory: launch.workingDirectory,
+  );
+  final builtinProvider = acpBuiltinProviderForId(launch.providerId);
+  final defaultEnvironment =
+      builtinProvider?.defaultLaunchEnvironment ?? const <String, String>{};
+  final cwd = launch.workingDirectory.trim();
+  final hasCwd = cwd.isNotEmpty;
+  final shimPs1 =
+      'foreach(\$a in \$args){\r\n'
+      '  if(\$a -match \'^https?://\'){\r\n'
+      '    [Console]::Write([char]27+\']$acpSignInBrowserOscPrefix$browserNonce;\'+\$a+[char]7)\r\n'
+      '    exit 0\r\n'
+      '  }\r\n'
+      '}\r\n'
+      'exit 1\r\n';
+  const shimBat =
+      '@echo off\r\n'
+      'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass '
+      '-File "%~dp0monkeyssh-browser.ps1" %*\r\n';
+  final windowsScript = [
+    "\$__flAuthShimDir=Join-Path ([IO.Path]::GetTempPath()) ('monkeyssh-auth-$browserNonce');",
+    r'New-Item -ItemType Directory -Path $__flAuthShimDir -Force | Out-Null;',
+    r"$__flAuthShimPs1=Join-Path $__flAuthShimDir 'monkeyssh-browser.ps1';",
+    '[IO.File]::WriteAllText(\$__flAuthShimPs1,${powerShellSingleQuote(shimPs1)},[Text.Encoding]::ASCII);',
+    r"$__flAuthShimBin=Join-Path $__flAuthShimDir 'monkeyssh-browser.cmd';",
+    '[IO.File]::WriteAllText(\$__flAuthShimBin,${powerShellSingleQuote(shimBat)},[Text.Encoding]::ASCII);',
+    r'$env:MONKEYMUX_ACP_BROWSER_DIR=$__flAuthShimDir;',
+    r'$env:MONKEYMUX_ACP_BROWSER_BIN=$__flAuthShimBin;',
+    r'$env:BROWSER=$__flAuthShimBin;',
+    'try{',
+    powerShellProfilePathPreamble,
+    _windowsBrowserShimPreamble,
+    if (hasCwd)
+      'Set-Location -LiteralPath ${powerShellSingleQuote(cwd)} -ErrorAction SilentlyContinue;',
+    for (final entry in launch.environment.entries)
+      '\$env:${entry.key}=${powerShellSingleQuote(entry.value)};',
+    for (final MapEntry(:key, :value) in defaultEnvironment.entries)
+      'if(\$null -eq \$env:$key){ \$env:$key=${powerShellSingleQuote(value)} };',
+    r"$ErrorActionPreference='Stop';",
+    ?builtinProvider?.windowsLaunchPreamble,
+    _windowsTerminalProgramPreamble,
+    '\$__flAcpExe=${powerShellSingleQuote(launch.argv.first)};',
+    r'$__flAcpArgs=@(',
+    launch.argv.skip(1).map(powerShellSingleQuote).join(','),
+    ');',
+    r'& $__flAcpExe @__flAcpArgs;',
+    r'$__flCode=$LASTEXITCODE;',
+    r'}finally{Remove-Item -LiteralPath $__flAuthShimDir -Recurse -Force -ErrorAction SilentlyContinue}',
+    r'if($null -ne $__flCode){exit $__flCode}',
+  ].join();
+  return buildCompactWindowsPowerShellCommand(windowsScript);
 }
 
 /// Runs a POSIX [providerCommand] from [buildMonkeyMuxAcpProviderCommand]
@@ -312,6 +460,18 @@ List<String> decodeMonkeyMuxLoginShellSafeCommand(String command) {
         token,
   ];
 }
+
+// Re-assert MonkeyMux's per-bridge browser shim ahead of any PATH or BROWSER
+// edits made by user login profiles (including macOS path_helper in
+// /etc/zprofile, which moves /usr/bin ahead of inherited PATH entries).
+const _browserShimPreamble =
+    r'[ -n "${MONKEYMUX_ACP_BROWSER_DIR-}" ] && export PATH="$MONKEYMUX_ACP_BROWSER_DIR:$PATH"; '
+    r'[ -n "${MONKEYMUX_ACP_BROWSER_BIN-}" ] && export BROWSER="$MONKEYMUX_ACP_BROWSER_BIN"; ';
+const _windowsBrowserShimPreamble =
+    r'if(-not [string]::IsNullOrEmpty($env:MONKEYMUX_ACP_BROWSER_DIR)){ '
+    r'$env:PATH="$env:MONKEYMUX_ACP_BROWSER_DIR;$env:PATH" }; '
+    r'if(-not [string]::IsNullOrEmpty($env:MONKEYMUX_ACP_BROWSER_BIN)){ '
+    r'$env:BROWSER=$env:MONKEYMUX_ACP_BROWSER_BIN };';
 
 // Shells started by MonkeyMux over SSH usually have no TERM_PROGRAM. Some
 // adapters stall without one: agy-acp drives agy through its own PTY, and agy
@@ -1180,7 +1340,10 @@ final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
 
 /// Reconnecting MonkeyMux bridge transport with byte and decoded ACP input.
 final class MonkeyMuxAcpTransport
-    implements AcpDecodedTransport, AcpDecodedOutputTransport {
+    implements
+        AcpDecodedTransport,
+        AcpDecodedOutputTransport,
+        AcpAuthBrowserTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
     required MonkeyMuxService? monkeyMux,
@@ -1254,6 +1417,7 @@ final class MonkeyMuxAcpTransport
   final _errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast(
     sync: true,
   );
+  final _authBrowserUrls = StreamController<Uri>.broadcast(sync: true);
   final _wireFrame = BytesBuilder(copy: false);
   // `counted` bytes hold flow credit that is returned as they are scanned.
   final _wireInputChunks =
@@ -1428,6 +1592,9 @@ final class MonkeyMuxAcpTransport
   /// Whether the bridge's last hello advertised the agent handoff tools.
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
+
+  @override
+  Stream<Uri> get authBrowserUrls => _authBrowserUrls.stream;
 
   /// Waits for a status response queued after the attachment's buffered replay.
   /// This also works when overflow omitted the advertised final sequence.
@@ -1678,6 +1845,7 @@ final class MonkeyMuxAcpTransport
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
           kAcpBackgroundWorkBridgeCapability,
+          monkeyMuxAcpOpenUrlCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,
@@ -2383,6 +2551,8 @@ final class MonkeyMuxAcpTransport
           _handleBridgeError(message);
         case 'lease':
           _handleLease(message);
+        case 'open_url':
+          _handleOpenUrl(message);
         default:
           _failTerminal(
             const MonkeyMuxAcpBridgeException(
@@ -3357,6 +3527,15 @@ final class MonkeyMuxAcpTransport
     if (!_incoming.isClosed) unawaited(_incoming.close());
     if (!_errors.isClosed) unawaited(_errors.close());
     if (!_states.isClosed) unawaited(_states.close());
+    if (!_authBrowserUrls.isClosed) unawaited(_authBrowserUrls.close());
+  }
+
+  void _handleOpenUrl(Map<String, Object?> message) {
+    final rawUrl = message['url'];
+    if (rawUrl is! String) return;
+    final uri = parseSafeAcpAuthUri(rawUrl);
+    if (uri == null || _authBrowserUrls.isClosed) return;
+    _authBrowserUrls.add(uri);
   }
 
   void _emitState(
