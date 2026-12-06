@@ -8,8 +8,12 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
+import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
@@ -19,6 +23,7 @@ import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
@@ -5737,6 +5742,295 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
                 : null,
           );
         }
+      },
+      skip: Platform.isWindows,
+    );
+
+    test('readUsage streams incremental lines over MonkeyMux when run-command-stream-v1 is supported', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      final session = _remoteSession(client, connectionId: 926)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
+      final monkeyMux = _MockMonkeyMuxService();
+      final releaseSecond = Completer<void>();
+      final firstDelivered = Completer<void>();
+      when(() => monkeyMux.supportsRunCommandStream(session, 'main'))
+          .thenAnswer((_) async => true);
+      when(
+        () => monkeyMux.runStreamingClientCommand(
+          session,
+          'main',
+          any(),
+          priority: any(named: 'priority'),
+          stdin: any(named: 'stdin'),
+          timeout: any(named: 'timeout'),
+          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+          stdoutOnly: any(named: 'stdoutOnly'),
+          onStdoutChunk: any(named: 'onStdoutChunk'),
+          onStderrChunk: any(named: 'onStderrChunk'),
+        ),
+      ).thenAnswer((invocation) async {
+        final onStdout =
+            invocation.namedArguments[#onStdoutChunk] as void Function(String)?;
+        const firstLine =
+            '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":20}]}\n';
+        const secondLine =
+            '__monkeyssh_usage__={"id":"codex","status":"available","windows":[{"label":"Weekly","usedPercent":40}]}\n';
+        onStdout?.call(firstLine);
+        await releaseSecond.future;
+        onStdout?.call(secondLine);
+        return const TerminalClientCommandResult(
+          output: '$firstLine$secondLine',
+          exitCode: 0,
+        );
+      });
+
+      final service = _unlockedManagementService(
+        _MockDiscovery(),
+        monkeyMux: monkeyMux,
+      );
+      final claude = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions.singleWhere(
+          (d) => d.id == 'cli:claude',
+        ),
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0.0',
+        executablePath: '/usr/local/bin/claude',
+      );
+      final codex = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions.singleWhere(
+          (d) => d.id == 'cli:codex',
+        ),
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '0.50.0',
+        executablePath: '/usr/local/bin/codex',
+      );
+      final partialUpdates = <Map<String, AgentUsage>>[];
+      final pending = service.readUsage(
+        session,
+        [claude, codex],
+        onUpdate: (partial) {
+          partialUpdates.add(partial);
+          if (partial.containsKey('cli:claude') &&
+              !firstDelivered.isCompleted) {
+            firstDelivered.complete();
+          }
+        },
+      );
+      await firstDelivered.future;
+      expect(
+        partialUpdates.last['cli:claude']?.status,
+        AgentUsageStatus.available,
+      );
+      expect(partialUpdates.last.containsKey('cli:codex'), isFalse);
+      releaseSecond.complete();
+      final usage = await pending;
+      expect(usage['cli:claude']?.status, AgentUsageStatus.available);
+      expect(usage['cli:codex']?.status, AgentUsageStatus.available);
+      verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+    });
+
+    test('local HTTP latest cache and ownership cache skip Phase 2 on repeat checks and fail closed under custom npm', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      final session = _remoteSession(client, connectionId: 927, hostId: 51);
+      final commands = <String>[];
+      var customNpmMarker = '0';
+      final claudeDef = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:claude',
+      );
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final command = invocation.positionalArguments.first as String;
+        commands.add(command);
+        if (command.contains('__monkeyssh_agent_path__')) {
+          return _execOutput(
+            '__monkeyssh_agent_env_path__=/usr/local/bin:/usr/bin:/bin\n'
+            '__monkeyssh_agent_platform__=darwin_arm64\n'
+            '__monkeyssh_agent_npm_custom__=$customNpmMarker\n'
+            '__monkeyssh_agent_runtime__=${claudeDef.id}\n'
+            '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+            '__monkeyssh_agent_version__=2.0.0\n'
+            '__monkeyssh_agent_runtime_end__\n',
+          );
+        }
+        return _execOutput(
+          '__monkeyssh_agent_runtime__=${claudeDef.id}\n'
+          '__monkeyssh_agent_source__=npm global\n'
+          '__monkeyssh_agent_installed__=2.0.0\n'
+          '${customNpmMarker == '1' ? '__monkeyssh_agent_latest__=2.9.0\n' : ''}'
+          '__monkeyssh_agent_runtime_end__\n',
+        );
+      });
+
+      final httpRequests = <Uri>[];
+      final mockHttp = MockClient((request) async {
+        httpRequests.add(request.url);
+        return http.Response('{"version":"2.5.0"}', 200);
+      });
+      addTearDown(mockHttp.close);
+
+      final service = AgentManagementService(
+        _MockDiscovery(),
+        httpClient: mockHttp,
+        canManageAgents: () async => true,
+      );
+
+      // First probe: Phase 1 + local HTTP latest + local-only Phase 2 (no remote curl/npm view).
+      final first = await service.refreshAll(session);
+      final firstClaude = first.singleWhere(
+        (r) => r.definition.id == 'cli:claude',
+      );
+      expect(firstClaude.status, AgentRuntimeStatus.updateAvailable);
+      expect(firstClaude.installedVersion, '2.0.0');
+      expect(firstClaude.latestVersion, '2.5.0');
+      expect(firstClaude.detectionSource, 'npm global');
+      expect(commands, hasLength(2));
+      expect(commands[1], isNot(contains('curl -fsSL')));
+      expect(commands[1], isNot(contains('npm view')));
+      expect(httpRequests, hasLength(1));
+
+      // Second probe on unchanged binary: skips Phase 2 and hits HTTP cache (1 SSH call, 0 new HTTP).
+      final second = await service.refreshAll(session);
+      expect(
+        second
+            .singleWhere((r) => r.definition.id == 'cli:claude')
+            .latestVersion,
+        '2.5.0',
+      );
+      expect(commands, hasLength(3));
+      expect(httpRequests, hasLength(1));
+
+      // Explicit invalidation clears ownership + bypasses latest cache; custom npm=1
+      // must never query public registry.npmjs.org locally.
+      customNpmMarker = '1';
+      service.invalidateResolvedPath(session);
+      final third = await service.refreshAll(session);
+      final thirdClaude = third.singleWhere(
+        (r) => r.definition.id == 'cli:claude',
+      );
+      expect(thirdClaude.latestVersion, '2.9.0');
+      expect(commands, hasLength(5));
+      expect(httpRequests, hasLength(1));
+    });
+
+    test('persists host snapshots to SettingsService across service restarts while keeping quotas session-bound', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final settings = SettingsService(db);
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      final session1 = _remoteSession(client, connectionId: 930, hostId: 88);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.first as String;
+            if (command.contains('__monkeyssh_agent_path__')) {
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:claude\n'
+                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+                '__monkeyssh_agent_version__=2.1.0\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            return _execOutput(
+              '__monkeyssh_agent_runtime__=cli:claude\n'
+              '__monkeyssh_agent_source__=npm global\n'
+              '__monkeyssh_agent_latest__=2.2.0\n'
+              '__monkeyssh_agent_runtime_end__\n',
+            );
+          });
+
+      final service1 = AgentManagementService(
+        _MockDiscovery(),
+        settings: settings,
+        canManageAgents: () async => true,
+      );
+      await service1.ensureDiskCacheLoaded();
+      await service1.refreshAll(session1);
+      await pumpEventQueue();
+
+      // Simulate app restart with a fresh service and new connectionId to same hostId.
+      final service2 = AgentManagementService(
+        _MockDiscovery(),
+        settings: settings,
+        canManageAgents: () async => true,
+      );
+      await service2.ensureDiskCacheLoaded();
+      final session2 = _remoteSession(client, connectionId: 931, hostId: 88);
+      final hydrated = service2.cachedState(session2);
+      expect(hydrated, isNotNull);
+      final claude = hydrated!.runtimes.singleWhere(
+        (r) => r.definition.id == 'cli:claude',
+      );
+      expect(claude.status, AgentRuntimeStatus.updateAvailable);
+      expect(claude.installedVersion, '2.1.0');
+      expect(claude.latestVersion, '2.2.0');
+      expect(claude.executablePath, '/usr/local/bin/claude');
+      expect(hydrated.usage, isEmpty);
+    });
+
+    test(
+      'POSIX batch probe streams fast agents before slow agents exit',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'monkeyssh-stream-batch-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        final bin = Directory('${root.path}/bin')..createSync(recursive: true);
+        final gate = File('${root.path}/release-slow');
+        final fastBin = File('${bin.path}/fast-cli')
+          ..writeAsStringSync('#!/bin/sh\necho "1.0.0"\n');
+        final slowBin = File('${bin.path}/slow-cli')
+          ..writeAsStringSync(
+            '#!/bin/sh\n'
+            'while [ ! -f "${gate.path}" ]; do sleep 0.02; done\n'
+            'echo "2.0.0"\n',
+          );
+        await Process.run('chmod', ['+x', fastBin.path, slowBin.path]);
+
+        const fastDef = AgentRuntimeDefinition(
+          id: 'cli:fast',
+          label: 'Fast',
+          kind: AgentRuntimeKind.cli,
+          executableNames: ['fast-cli'],
+        );
+        const slowDef = AgentRuntimeDefinition(
+          id: 'cli:slow',
+          label: 'Slow',
+          kind: AgentRuntimeKind.cli,
+          executableNames: ['slow-cli'],
+        );
+
+        final command = buildAgentBatchProbeCommand(
+          const [slowDef, fastDef],
+          windows: false,
+          resolvedPath: '${bin.path}:/usr/bin:/bin',
+        );
+        final process = await Process.start('sh', ['-c', command]);
+        final fastSeen = Completer<void>();
+        final buffer = StringBuffer();
+        final sub = process.stdout.transform(utf8.decoder).listen((chunk) {
+          buffer.write(chunk);
+          final parsed = parseAgentBatchProbeOutput(buffer.toString());
+          if (parsed.containsKey('cli:fast') && !fastSeen.isCompleted) {
+            fastSeen.complete();
+          }
+        });
+        addTearDown(sub.cancel);
+
+        // Fast agent must arrive while slow agent is still blocked on the gate.
+        await fastSeen.future.timeout(const Duration(seconds: 3));
+        expect(
+          parseAgentBatchProbeOutput(buffer.toString()).containsKey('cli:slow'),
+          isFalse,
+        );
+        gate.writeAsStringSync('go');
+        expect(await process.exitCode.timeout(const Duration(seconds: 5)), 0);
+        final all = parseAgentBatchProbeOutput(buffer.toString());
+        expect(all['cli:fast']?.versionOutput, '1.0.0');
+        expect(all['cli:slow']?.versionOutput, '2.0.0');
       },
       skip: Platform.isWindows,
     );
