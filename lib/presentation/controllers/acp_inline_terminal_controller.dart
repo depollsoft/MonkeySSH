@@ -417,6 +417,38 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Number of leading terminal rows that hold output once the command has
+  /// settled, or `null` while it is starting or running.
+  ///
+  /// Also `null` when the output may not start at the top row of the viewport
+  /// (rows scrolled into scrollback, or the alternate screen is still active),
+  /// so the card keeps its full viewport. Rows that only hold spaces with the
+  /// default background count as empty.
+  int? get settledOutputRows {
+    if (isActive) return null;
+    final buffer = terminal.buffer;
+    if (terminal.isUsingAltBuffer || buffer.scrollBack > 0) return null;
+    final lines = buffer.lines;
+    final rows = lines.length < terminal.viewHeight
+        ? lines.length
+        : terminal.viewHeight;
+    for (var row = rows - 1; row >= 0; row--) {
+      if (_rowHasOutput(lines[row])) return row + 1;
+    }
+    return 0;
+  }
+
+  static bool _rowHasOutput(BufferLine line) {
+    if (line.getText().trim().isNotEmpty) return true;
+    for (var column = 0; column < line.length; column++) {
+      if ((line.getBackground(column) & CellColor.typeMask) !=
+          CellColor.normal) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Extracts a plain-text copy of the current terminal buffer, joining
   /// soft-wrapped rows and trimming trailing empty lines.
   String plainTextSnapshot() {
