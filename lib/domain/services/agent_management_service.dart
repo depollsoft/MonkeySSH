@@ -3608,22 +3608,11 @@ String buildAgentBatchProbeCommand(
     ..write(
       r'__fl_probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/monkeyssh-agent.XXXXXX") || exit 1; ',
     )
-    ..write(
-      '__fl_emit() { '
-      '__fl_i=0; '
-      r'while ! mkdir "$__fl_probe_dir/.lock" 2>/dev/null; do '
-      r'__fl_i=$((__fl_i + 1)); [ "$__fl_i" -ge 500 ] && break; '
-      'sleep 0.01 2>/dev/null || true; '
-      'done; '
-      r'cat "$1"; '
-      r'rmdir "$__fl_probe_dir/.lock" 2>/dev/null || true; '
-      '}; ',
-    )
-    ..write('__fl_probe_pids=; ');
+    ..write('{ ');
   for (var index = 0; index < definitions.length; index += 1) {
     final definition = definitions[index];
     command
-      ..write('( { printf ${shellEscapePosix('$_runtimeMarker%s\\n')} ')
+      ..write('( ( printf ${shellEscapePosix('$_runtimeMarker%s\\n')} ')
       ..write('${shellEscapePosix(definition.id)}; ')
       ..write(
         _buildPosixProbeBody(
@@ -3631,14 +3620,17 @@ String buildAgentBatchProbeCommand(
           preferVersionCommand: preferVersionCommand,
         ),
       )
-      ..write('; printf ${shellEscapePosix('$_runtimeEndMarker\\n')}; } ')
+      ..write('; printf ${shellEscapePosix('$_runtimeEndMarker\\n')}; ) ')
       ..write('> "\$__fl_probe_dir/$index" 2>&1; ')
-      ..write('__fl_emit "\$__fl_probe_dir/$index" ) & ')
-      ..write('__fl_probe_pids="\$__fl_probe_pids \$!"; ');
+      ..write('printf "$index\\n" ) & ');
   }
   command.write(
-    r'for __fl_pid in $__fl_probe_pids; do wait "$__fl_pid" 2>/dev/null || true; done; '
-    r'rm -rf "$__fl_probe_dir"; ',
+    'wait 2>/dev/null || true; } | '
+    'while IFS= read -r __fl_idx; do '
+    r'case "$__fl_idx" in ""|*[!0-9]*) continue;; esac; '
+    r'[ -f "$__fl_probe_dir/$__fl_idx" ] && cat -- "$__fl_probe_dir/$__fl_idx"; '
+    'done; '
+    r'rm -rf -- "$__fl_probe_dir"; ',
   );
   return '${_posixPathPrefix(resolvedPath)}sh -c ${shellEscapePosix(command.toString())}';
 }

@@ -6043,6 +6043,116 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       skip: Platform.isWindows,
     );
 
+    test('POSIX parallel discovery serializes records without interleaving under stdout backpressure', () async {
+      final root = Directory.systemTemp.createTempSync(
+        'monkeyssh_agent_serialize_',
+      );
+      addTearDown(() => root.deleteSync(recursive: true));
+      final bin = Directory('${root.path}/bin')..createSync();
+      final definitions = <AgentRuntimeDefinition>[];
+      final expectedVersions = <String, String>{};
+      // 12 KB per worker x 8 workers = 96 KB > default 64 KB OS pipe buffer,
+      // forcing stdout backpressure while all workers finish concurrently.
+      final padding = 'x' * 12000;
+      for (var i = 0; i < 8; i += 1) {
+        final id = 'cli:worker$i';
+        final name = 'worker-$i-cli';
+        final version = '1.0.$i-$padding';
+        expectedVersions[id] = version;
+        final script = File('${bin.path}/$name')
+          ..writeAsStringSync('#!/bin/sh\nprintf "%s\\n" "$version"\n');
+        await Process.run('chmod', ['+x', script.path]);
+        definitions.add(
+          AgentRuntimeDefinition(
+            id: id,
+            label: 'Worker $i',
+            kind: AgentRuntimeKind.cli,
+            executableNames: [name],
+          ),
+        );
+      }
+
+      final command = buildAgentBatchProbeCommand(
+        definitions,
+        windows: false,
+        resolvedPath: '${bin.path}:/usr/bin:/bin',
+      );
+      expect(command, isNot(contains('__fl_emit')));
+      expect(command, isNot(contains('.lock')));
+
+      for (final shell in [
+        '/bin/sh',
+        'bash',
+        if (File('/bin/zsh').existsSync()) '/bin/zsh',
+      ]) {
+        final process = await Process.start(shell, ['-c', command]);
+        final done = Completer<String>();
+        final buffer = StringBuffer();
+        var pausedOnce = false;
+        late final StreamSubscription<String> sub;
+        sub = process.stdout
+            .transform(utf8.decoder)
+            .listen(
+              (chunk) {
+                buffer.write(chunk);
+                if (!pausedOnce) {
+                  pausedOnce = true;
+                  sub.pause(
+                    Future<void>.delayed(const Duration(milliseconds: 250)),
+                  );
+                }
+              },
+              onDone: () => done.complete(buffer.toString()),
+              onError: done.completeError,
+            );
+        addTearDown(sub.cancel);
+
+        expect(
+          await process.exitCode.timeout(const Duration(seconds: 10)),
+          0,
+          reason: 'shell=$shell',
+        );
+        final output = await done.future.timeout(const Duration(seconds: 5));
+
+        // Verify strict non-interleaved record framing line by line.
+        String? activeId;
+        final seenIds = <String>{};
+        for (final line in const LineSplitter().convert(output)) {
+          if (line.startsWith('__monkeyssh_agent_runtime__=')) {
+            expect(
+              activeId,
+              isNull,
+              reason:
+                  'shell=$shell interleaved record start before previous end',
+            );
+            activeId = line.substring('__monkeyssh_agent_runtime__='.length);
+            expect(seenIds.add(activeId), isTrue, reason: 'shell=$shell');
+          } else if (line == '__monkeyssh_agent_runtime_end__') {
+            expect(activeId, isNotNull, reason: 'shell=$shell');
+            activeId = null;
+          } else if (line.startsWith('__monkeyssh_agent_version__=')) {
+            expect(activeId, isNotNull, reason: 'shell=$shell');
+            expect(
+              line.substring('__monkeyssh_agent_version__='.length).trim(),
+              expectedVersions[activeId],
+              reason: 'shell=$shell id=$activeId',
+            );
+          }
+        }
+        expect(activeId, isNull, reason: 'shell=$shell');
+        expect(seenIds, expectedVersions.keys.toSet(), reason: 'shell=$shell');
+
+        final parsed = parseAgentBatchProbeOutput(output);
+        for (final entry in expectedVersions.entries) {
+          expect(
+            parsed[entry.key]?.versionOutput,
+            entry.value,
+            reason: 'shell=$shell id=${entry.key}',
+          );
+        }
+      }
+    }, skip: Platform.isWindows);
+
     test('Windows batch probe emits npm custom marker with a PowerShell subexpression', () {
       final script = decodeEncodedPowerShell(
         buildAgentBatchProbeCommand([
