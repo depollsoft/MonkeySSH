@@ -2364,7 +2364,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
       alignmentOffset: const Offset(0, TerminalMenuStyles.cascadeGap),
       style: TerminalMenuStyles.overflowMenuStyle(
         context,
-        minimumSize: const Size(170, 0),
+        minWidth: 170,
       ).copyWith(alignment: AlignmentDirectional.bottomEnd),
       menuChildren: [
         TextFieldTapRegion(
