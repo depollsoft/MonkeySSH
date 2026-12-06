@@ -399,12 +399,59 @@ test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non
     fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
       'https://auth.x.ai::session': {key: 'token-1'},
     }));
+    let cliTimeout = null;
+    let fetchTimeout = null;
     const fromLegacy = await grok('/opt/grok/bin/grok', undefined, {
-      run: async () => { throw new Error('unavailable'); },
-      fetch: async () => ({config: {creditUsagePercent: 64}}),
+      run: async (_exe, _args, _parse, timeoutMs) => {
+        cliTimeout = timeoutMs;
+        throw new Error('unavailable');
+      },
+      fetch: async (_url, options) => {
+        fetchTimeout = options.timeoutMs;
+        return {config: {creditUsagePercent: 64}};
+      },
     });
     assert.equal(fromLegacy.windows[0].label, 'Included credits');
     assert.equal(fromLegacy.windows[0].usedPercent, 64);
+    assert.ok(cliTimeout > 0 && cliTimeout <= 6000, `expected bounded CLI timeout, got ${cliTimeout}`);
+    assert.ok(fetchTimeout > 0 && fetchTimeout <= 8000, `expected bounded fallback timeout, got ${fetchTimeout}`);
+    assert.ok(cliTimeout + fetchTimeout <= 14000, `expected shared timeout budget <= 14s, got ${cliTimeout} + ${fetchTimeout}`);
+
+    // Fallback receives only the remaining shared budget after a slow CLI probe.
+    let slowFetchTimeout = null;
+    const fromSlowFallback = await grok('/opt/grok/bin/grok', undefined, {
+      timeoutMs: 1200,
+      cliTimeoutMs: 600,
+      run: async () => {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        throw new Error('unavailable');
+      },
+      fetch: async (_url, options) => {
+        slowFetchTimeout = options.timeoutMs;
+        return {config: {creditUsagePercent: 25}};
+      },
+    });
+    assert.equal(fromSlowFallback.windows[0].usedPercent, 25);
+    assert.ok(slowFetchTimeout > 250 && slowFetchTimeout <= 1100, `expected remaining budget, got ${slowFetchTimeout}`);
+
+    // Exhausting the shared budget during the CLI attempt skips the fallback fetch.
+    let fetchCalled = false;
+    await assert.rejects(
+      grok('/opt/grok/bin/grok', undefined, {
+        timeoutMs: 300,
+        cliTimeoutMs: 300,
+        run: async () => {
+          await new Promise(resolve => setTimeout(resolve, 80));
+          throw new Error('unavailable');
+        },
+        fetch: async () => {
+          fetchCalled = true;
+          return {config: {creditUsagePercent: 10}};
+        },
+      }),
+      /timeout/,
+    );
+    assert.equal(fetchCalled, false);
   } finally {
     prevHome == null ? delete process.env.GROK_HOME : process.env.GROK_HOME = prevHome;
     fs.rmSync(dir, {recursive: true, force: true});

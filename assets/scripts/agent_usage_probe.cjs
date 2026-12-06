@@ -405,22 +405,43 @@ function grokUsage(data) {
   }
   return {windows};
 }
-async function grok(executable = '', env = undefined, {run = runJson, fetch = requestJson} = {}) {
+async function grok(
+  executable = '',
+  env = undefined,
+  {
+    run = runJson,
+    fetch = requestJson,
+    timeoutMs = 14000,
+    cliTimeoutMs,
+  } = {},
+) {
+  const totalBudget = Math.max(100, timeoutMs);
+  const deadline = Date.now() + totalBudget;
   if (executable) {
-    try {
-      const result = grokUsage(await run(
-        executable, ['--no-auto-update', 'usage', '--json'], JSON.parse, 12000, env));
-      if (result.windows.length || result.status) return result;
-    } catch (error) {
-      if (error?.message === 'rateLimited') throw error;
+    // Cap the CLI probe so a hang still leaves time for the legacy billing
+    // fallback and remote shell startup within the outer 18s command timeout.
+    const cliCap = cliTimeoutMs ?? Math.min(6000, Math.floor(totalBudget / 2));
+    const cliBudget = Math.min(cliCap, deadline - Date.now());
+    if (cliBudget >= 100) {
+      try {
+        const result = grokUsage(await run(
+          executable, ['--no-auto-update', 'usage', '--json'], JSON.parse, cliBudget, env));
+        if (result.windows.length || result.status) return result;
+      } catch (error) {
+        if (error?.message === 'rateLimited') throw error;
+      }
     }
   }
   const data = readJson(path.join(process.env.GROK_HOME || path.join(os.homedir(), '.grok'), 'auth.json'));
   const scope = Object.keys(data).find(x => x.startsWith('https://auth.x.ai::')) || 'https://accounts.x.ai/sign-in';
   const token = data[scope]?.key;
   if (!token) throw new Error(data['xai::api_key'] ? 'notReported' : 'signInRequired');
+  const remaining = deadline - Date.now();
+  if (remaining <= 250) throw new Error('timeout');
   return grokUsage(await fetch('https://cli-chat-proxy.grok.com/v1/billing?format=credits', {
-    token, headers: {'x-xai-token-auth': 'xai-grok-cli'},
+    token,
+    headers: {'x-xai-token-auth': 'xai-grok-cli'},
+    timeoutMs: Math.min(8000, remaining),
   }));
 }
 function cursorUsage(data) {
