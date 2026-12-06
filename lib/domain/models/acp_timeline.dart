@@ -2160,12 +2160,18 @@ class AcpTimelineBuilder {
 
   /// Stops matching echoes once the provider declines a steer.
   void forgetSteerEcho(String messageId) {
+    _forgetSteerEcho(messageId, enforceLimits: true);
+  }
+
+  void _forgetSteerEcho(String messageId, {required bool enforceLimits}) {
     _promptEchoes.remove(messageId);
     if (_ambiguousEchoes.remove(messageId) != null &&
         _ambiguousEchoes.length == 1 &&
         _promptEchoes.containsKey(_ambiguousEchoes.keys.single)) {
       _commitEcho(_ambiguousEchoes.entries.single);
-      _enforceLimits();
+      if (enforceLimits) {
+        _enforceLimits();
+      }
     }
   }
 
@@ -3703,17 +3709,17 @@ class AcpTimelineBuilder {
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
+      _totalBytes -= approximateTimelineEntryBytes(dropped);
+      _overflowed = true;
+      droppedThisCall = true;
       if (dropped is AcpMessageEntry) {
         if (dropped.messageId case final id?) {
-          forgetSteerEcho(id);
+          _forgetSteerEcho(id, enforceLimits: false);
           _forgetEchoedRemoteUserMessageIds(id);
         }
       } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
         _markChildEvicted(dropped.id);
       }
-      _totalBytes -= approximateTimelineEntryBytes(dropped);
-      _overflowed = true;
-      droppedThisCall = true;
     }
     if (droppedThisCall) {
       _rebuildIndexes();

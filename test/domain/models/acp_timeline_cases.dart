@@ -2663,6 +2663,153 @@ void registerDomainModelsAcpTimelineTests() {
           lessThanOrEqualTo(limits.maxTotalBytes),
         );
       });
+
+      test('preserves recent replies fitting the byte budget when evicting an identical prompt with a partial ambiguous echo', () {
+        final promptText = 'repeat-${'p' * 260}';
+        final reply1Text = 'reply-1-${'r' * 160}';
+        final reply2Text = 'reply-2-${'s' * 160}';
+        final reply3Text = 'reply-3-${'t' * 110}';
+
+        final promptBytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.user,
+            order: 0,
+            messageId: 'local-user-1',
+            content: [AcpTextContent(promptText)],
+          ),
+        );
+        final reply1Bytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 1,
+            messageId: 'reply-1',
+            content: [AcpTextContent(reply1Text)],
+          ),
+        );
+        final reply2Bytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 2,
+            messageId: 'reply-2',
+            content: [AcpTextContent(reply2Text)],
+          ),
+        );
+        final reply3Bytes = approximateTimelineEntryBytes(
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 3,
+            messageId: 'reply-3',
+            content: [AcpTextContent(reply3Text)],
+          ),
+        );
+
+        // Budget fits both identical prompts in `_promptEchoes`, fits
+        // (original + reply1 + reply2), and fits (reply2 + reply3 + steer),
+        // but NOT (original + reply1 + reply2 + reply3) and NOT
+        // (original + reply3 + steer) if original's bytes were not subtracted
+        // before recursive limit enforcement.
+        final maxTotalBytes = promptBytes + reply1Bytes + reply2Bytes + 16;
+        expect(promptBytes * 2, lessThanOrEqualTo(maxTotalBytes));
+        expect(
+          promptBytes + reply1Bytes + reply2Bytes + reply3Bytes,
+          greaterThan(maxTotalBytes),
+        );
+        expect(
+          reply2Bytes + reply3Bytes + promptBytes,
+          lessThanOrEqualTo(maxTotalBytes),
+        );
+        expect(reply3Bytes + promptBytes * 2, greaterThan(maxTotalBytes));
+
+        final builder = AcpTimelineBuilder(
+          limits: AcpTimelineLimits(
+            maxEntryBytes: 1024,
+            maxTotalBytes: maxTotalBytes,
+          ),
+        );
+        final originalId = builder.appendLocalUserPrompt([
+          AcpTextContent(promptText),
+        ]);
+        final steeredId = builder.appendLocalUserPrompt([
+          AcpTextContent(promptText),
+        ], queued: true);
+        builder
+          ..expectSteerEcho(steeredId, [AcpTextContent(promptText)])
+          // Partial chunk matches both original and steered prompts, leaving
+          // both in `_ambiguousEchoes`.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'srv-partial',
+              'content': {'type': 'text', 'text': 'repeat-'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'reply-1',
+              'content': {'type': 'text', 'text': reply1Text},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'reply-2',
+              'content': {'type': 'text', 'text': reply2Text},
+            }),
+          );
+        expect(builder.snapshot().queuedPrompts.map((e) => e.messageId), [
+          steeredId,
+        ]);
+
+        // Appending reply-3 exceeds the byte budget, evicting originalId and
+        // committing steeredId from `_ambiguousEchoes`. With originalId's
+        // bytes subtracted before echo cleanup, only reply-1 is evicted and
+        // both reply-2 and reply-3 survive alongside steeredId.
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'reply-3',
+              'content': {'type': 'text', 'text': reply3Text},
+            }),
+          )
+          // Finishing the partial echo suppresses cleanly without duplicating.
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'srv-partial',
+              'content': {'type': 'text', 'text': 'p' * 260},
+            }),
+          );
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.overflowed, isTrue);
+        expect(snapshot.queuedPrompts, isEmpty);
+        final messages = snapshot.entries
+            .whereType<AcpMessageEntry>()
+            .map(
+              (entry) => (
+                entry.role,
+                entry.messageId,
+                entry.content
+                    .whereType<AcpTextContent>()
+                    .map((b) => b.text)
+                    .join(),
+              ),
+            )
+            .toList();
+        expect(messages, [
+          (AcpMessageRole.agent, 'reply-2', reply2Text),
+          (AcpMessageRole.agent, 'reply-3', reply3Text),
+          (AcpMessageRole.user, steeredId, promptText),
+        ]);
+        expect(originalId, isNot(steeredId));
+        final retainedBytes = snapshot.entries.fold<int>(
+          0,
+          (sum, entry) => sum + approximateTimelineEntryBytes(entry),
+        );
+        expect(retainedBytes, lessThanOrEqualTo(maxTotalBytes));
+      });
     });
   });
 }
