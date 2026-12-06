@@ -1,7 +1,7 @@
 # Upstream source
 
-Vendored from the `dartssh2` 4.2.0 archive on pub.dev
-(sha256 `ea87fd9d8ef39556d9f9302fde82a7002d3e326fccf247ff4399c907f521dbda`,
+Vendored from the `dartssh2` 4.3.0 archive on pub.dev
+(sha256 `46ed08b006a0d941d96f120a2448b7cea0015db3e04544f3822bcf3720104174`,
 https://github.com/vicajilau/dartssh2). See `README.md` for the patch, which is
 limited to `SSHAgentChannel` in `lib/src/ssh_agent.dart`, three additions in
 `lib/src/ssh_channel.dart`, and in `lib/src/ssh_client.dart` the agent
@@ -15,4 +15,4 @@ archive as the base) so the patches carry over. 4.2.0 added
 `SSHTransportTestHooks` for upstream's own tests; the accessors for
 `_localCipherKey`, `_remoteCipherKey`, `_localIV`, `_remoteIV` and
 `_nonceForSequence` are left out here because the AES-GCM path in this copy
-does not have those members.
+uses `FastAesGcm` for nonce derivation and portable fallback.
