@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -121,6 +122,8 @@ type anyBackend struct {
 	// discard marks an agent stopped because the conversation started
 	// afresh: its own session is not gone back to.
 	discard  bool
+	started  bool
+	stopped  bool
 	turns    int
 	used     bool
 	lastUsed time.Time
@@ -582,12 +585,14 @@ func (a *anyAgentRouter) newSession(frame anyFrame) {
 		return
 	}
 	a.saveMeta(session)
+	session.emit.Lock()
 	a.mu.Lock()
 	options := a.configOptionsLocked(session)
 	session.announced = true
 	a.mu.Unlock()
 	a.client.respond(frame.ID, map[string]any{"sessionId": id, "configOptions": options}, nil)
-	a.emitCommands(session)
+	a.emitCommandsEmitting(session)
+	session.emit.Unlock()
 	go a.probe(session)
 }
 
@@ -643,8 +648,8 @@ func (a *anyAgentRouter) loadSession(frame anyFrame) {
 		})
 	}
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	a.emitCommandsEmitting(session)
 	session.emit.Unlock()
-	a.emitCommands(session)
 	if restored {
 		// The agent the chat was left on is the likeliest to be asked next.
 		go func() {
@@ -703,8 +708,8 @@ func (a *anyAgentRouter) adoptSession(frame anyFrame, id string, agent string, n
 		})
 	}
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	a.emitCommandsEmitting(session)
 	session.emit.Unlock()
-	a.emitCommands(session)
 	go a.probe(session)
 }
 
@@ -790,6 +795,10 @@ func (a *anyAgentRouter) backend(session *anySession, agentID string) (*anyBacke
 	return backend, nil
 }
 
+func (a *anyAgentRouter) backendActiveLocked(session *anySession, backend *anyBackend) bool {
+	return a.sessions[session.id] == session && session.backends[backend.agent.ID] == backend
+}
+
 func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) {
 	label := backend.agent.Label
 	// taking says the agent is started to take over a conversation. That
@@ -797,11 +806,15 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	taking := false
 	fail := func(failure *anyRPCError) {
 		a.mu.Lock()
-		if session.backends[backend.agent.ID] == backend {
+		active := a.backendActiveLocked(session, backend)
+		if active {
+			if backend.joined && backend.sessionID != "" && !backend.discard {
+				session.resume[backend.agent.ID] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
+			}
 			delete(session.backends, backend.agent.ID)
 		}
 		store := func() {}
-		if !taking {
+		if active && !taking {
 			// The models it listed before still say what it offers once
 			// it starts again.
 			entry := a.models.Agents[backend.agent.ID]
@@ -815,6 +828,19 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 			backend.process.stop()
 		}
 		close(backend.ready)
+		if active {
+			a.emitConfig(session)
+		}
+	}
+	retiredError := func() *anyRPCError {
+		return anyError(-32000, "%s was replaced before it finished starting.", label)
+	}
+	a.mu.Lock()
+	active := a.backendActiveLocked(session, backend)
+	a.mu.Unlock()
+	if !active {
+		fail(retiredError())
+		return
 	}
 	process, err := a.launch(backend.agent, session.cwd)
 	if err != nil {
@@ -834,6 +860,11 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	ctx, cancel := context.WithTimeout(context.Background(), anyAgentStartWait)
 	defer cancel()
 	a.mu.Lock()
+	if !a.backendActiveLocked(session, backend) {
+		a.mu.Unlock()
+		fail(retiredError())
+		return
+	}
 	initialize := anyBackendInitializeParams(a.initialize)
 	a.mu.Unlock()
 	result, failure := backend.conn.call(ctx, "initialize", initialize)
@@ -884,6 +915,11 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	canResume := anySupports(initialized.Capabilities.Session["resume"])
 
 	a.mu.Lock()
+	if !a.backendActiveLocked(session, backend) {
+		a.mu.Unlock()
+		fail(retiredError())
+		return
+	}
 	adopt := session.adopt
 	if adopt != nil && adopt.agent == backend.agent.ID {
 		session.adopt = nil
@@ -901,7 +937,7 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 			fail(anyError(-32000, "%s cannot load an earlier conversation, so another agent cannot go on with this one.", label))
 			return
 		}
-		result, failure = a.openStored(ctx, backend, setup, adopt.native, "session/load", anyReplayShow)
+		result, failure = a.openStored(ctx, session, backend, setup, adopt.native, "session/load", anyReplayShow)
 		if failure != nil {
 			fail(anyError(-32000, "%s could not load this conversation: %s", label, failure.Message))
 			return
@@ -914,12 +950,16 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		if canResume {
 			method, replay = "session/resume", anyReplayNone
 		}
-		result, failure = a.openStored(ctx, backend, setup, stored.SessionID, method, replay)
+		result, failure = a.openStored(ctx, session, backend, setup, stored.SessionID, method, replay)
 		opened = failure == nil
 	}
 	if opened {
 		a.mu.Lock()
-		backend.applySetup(result)
+		if !a.backendActiveLocked(session, backend) {
+			a.mu.Unlock()
+			fail(retiredError())
+			return
+		}
 		backend.joined = true
 		backend.seen = stored.Seen
 		if adopt != nil {
@@ -946,10 +986,14 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 				SessionID string `json:"sessionId"`
 			}
 			_ = json.Unmarshal(result, &created)
+			session.emit.Lock()
 			a.mu.Lock()
 			backend.sessionID = created.SessionID
-			backend.applySetup(result)
+			if a.backendActiveLocked(session, backend) {
+				backend.applySetup(result)
+			}
 			a.mu.Unlock()
+			session.emit.Unlock()
 		})
 	}
 	if failure != nil {
@@ -967,6 +1011,16 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		fail(anyError(-32000, "%s did not open a session.", label))
 		return
 	}
+	if !a.backendActiveLocked(session, backend) {
+		a.mu.Unlock()
+		fail(retiredError())
+		return
+	}
+	if backend.stopped || backend.conn.closed() {
+		a.mu.Unlock()
+		fail(anyError(-32000, "%s stopped before it was ready.", label))
+		return
+	}
 	backend.lastUsed = time.Now()
 	picked := session.picked[backend.agent.ID]
 	store := a.rememberModelsLocked(backend)
@@ -975,25 +1029,46 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 	if picked != "" {
 		// A model that is gone is not an error here: the agent's own
 		// default is shown instead.
-		if a.setModel(backend, picked) != nil {
+		if setErr := a.setModel(session, backend, picked); setErr != nil && setErr != errAnyAgentStopped {
 			a.mu.Lock()
-			delete(session.picked, backend.agent.ID)
+			if a.backendActiveLocked(session, backend) && !backend.stopped && !backend.conn.closed() && session.picked[backend.agent.ID] == picked {
+				delete(session.picked, backend.agent.ID)
+			}
 			a.mu.Unlock()
 		}
 	}
-	close(backend.ready)
-	a.emitConfig(session)
 	a.mu.Lock()
-	current := session.current == backend.agent.ID
-	a.mu.Unlock()
-	if current {
-		a.emitCommands(session)
+	if !a.backendActiveLocked(session, backend) {
+		a.mu.Unlock()
+		fail(retiredError())
+		return
 	}
+	if backend.stopped || backend.conn.closed() {
+		a.mu.Unlock()
+		fail(anyError(-32000, "%s stopped before it was ready.", label))
+		return
+	}
+	backend.started = true
+	a.mu.Unlock()
+	close(backend.ready)
+	session.emit.Lock()
+	a.mu.Lock()
+	active = a.backendActiveLocked(session, backend)
+	current := active && session.current == backend.agent.ID
+	a.mu.Unlock()
+	if active {
+		a.emitConfigEmitting(session)
+	}
+	if current {
+		a.emitCommandsEmitting(session)
+	}
+	session.emit.Unlock()
 }
 
 // openStored has the agent open a session of its own it had before.
 func (a *anyAgentRouter) openStored(
 	ctx context.Context,
+	session *anySession,
 	backend *anyBackend,
 	setup map[string]json.RawMessage,
 	native string,
@@ -1006,10 +1081,15 @@ func (a *anyAgentRouter) openStored(
 	backend.sessionID, backend.replay = native, replay
 	a.mu.Unlock()
 	// What the agent sends after its answer is new, not a replay.
-	return backend.conn.callFirst(ctx, method, params, func(json.RawMessage) {
+	return backend.conn.callFirst(ctx, method, params, func(result json.RawMessage) {
+		session.emit.Lock()
 		a.mu.Lock()
 		backend.replay = anyReplayNone
+		if a.backendActiveLocked(session, backend) {
+			backend.applySetup(result)
+		}
 		a.mu.Unlock()
+		session.emit.Unlock()
 	})
 }
 
@@ -1271,14 +1351,23 @@ func (a *anyAgentRouter) rememberModelsLocked(backend *anyBackend) func() {
 func (a *anyAgentRouter) rememberLocked(agent string, entry anyAgentModels) func() {
 	a.models.Agents[agent] = entry
 	return func() {
-		a.store.updateModels(func(cache *anyModelCache) { cache.Agents[agent] = entry })
+		a.store.updateModels(func(cache *anyModelCache) {
+			a.mu.Lock()
+			latest, ok := a.models.Agents[agent]
+			a.mu.Unlock()
+			if ok {
+				cache.Agents[agent] = latest
+			}
+		})
 	}
 }
 
 // backendStopped tidies up after an agent's process ended.
 func (a *anyAgentRouter) backendStopped(session *anySession, backend *anyBackend) {
 	a.mu.Lock()
-	if session.backends[backend.agent.ID] == backend {
+	backend.stopped = true
+	active := backend.started && a.backendActiveLocked(session, backend)
+	if active {
 		delete(session.backends, backend.agent.ID)
 		if backend.joined && backend.sessionID != "" && !backend.discard {
 			session.resume[backend.agent.ID] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
@@ -1297,7 +1386,7 @@ func (a *anyAgentRouter) backendStopped(session *anySession, backend *anyBackend
 	for _, id := range withdrawn {
 		a.client.notify("$/cancel_request", map[string]string{"requestId": id})
 	}
-	if announced {
+	if active && announced {
 		a.emitConfig(session)
 	}
 }
@@ -1440,9 +1529,9 @@ func anyUsableMcpServers(raw json.RawMessage, http bool, sse bool) json.RawMessa
 }
 
 // setModel selects one of the agent's own models.
-func (a *anyAgentRouter) setModel(backend *anyBackend, model string) *anyRPCError {
+func (a *anyAgentRouter) setModel(session *anySession, backend *anyBackend, model string) *anyRPCError {
 	a.mu.Lock()
-	option, current, session := backend.modelOption, backend.currentModel, backend.sessionID
+	option, current, own := backend.modelOption, backend.currentModel, backend.sessionID
 	listed := len(backend.models) > 0
 	a.mu.Unlock()
 	if model == "" || model == current || !listed {
@@ -1451,34 +1540,50 @@ func (a *anyAgentRouter) setModel(backend *anyBackend, model string) *anyRPCErro
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if option == "" {
-		_, failure := backend.conn.call(ctx, "session/set_model",
-			map[string]string{"sessionId": session, "modelId": model})
-		if failure == nil {
+		_, failure := backend.conn.callFirst(ctx, "session/set_model",
+			map[string]string{"sessionId": own, "modelId": model},
+			func(json.RawMessage) {
+				session.emit.Lock()
+				a.mu.Lock()
+				if a.backendActiveLocked(session, backend) {
+					backend.currentModel = model
+				}
+				a.mu.Unlock()
+				session.emit.Unlock()
+			})
+		return failure
+	}
+	_, failure := backend.conn.callFirst(ctx, "session/set_config_option",
+		map[string]string{"sessionId": own, "configId": option, "value": model},
+		func(result json.RawMessage) {
+			var store func()
+			session.emit.Lock()
 			a.mu.Lock()
-			backend.currentModel = model
+			if a.backendActiveLocked(session, backend) {
+				applied := a.applyOptionsResultLocked(backend, result)
+				backend.currentModel = model
+				if applied {
+					store = a.rememberModelsLocked(backend)
+				}
+			}
 			a.mu.Unlock()
-		}
-		return failure
-	}
-	result, failure := backend.conn.call(ctx, "session/set_config_option",
-		map[string]string{"sessionId": session, "configId": option, "value": model})
-	if failure != nil {
-		return failure
-	}
-	a.mu.Lock()
-	a.applyOptionsResultLocked(backend, result)
-	backend.currentModel = model
-	a.mu.Unlock()
-	return nil
+			session.emit.Unlock()
+			if store != nil {
+				store()
+			}
+		})
+	return failure
 }
 
-func (a *anyAgentRouter) applyOptionsResultLocked(backend *anyBackend, result json.RawMessage) {
+func (a *anyAgentRouter) applyOptionsResultLocked(backend *anyBackend, result json.RawMessage) bool {
 	var answer struct {
 		ConfigOptions []json.RawMessage `json:"configOptions"`
 	}
 	if json.Unmarshal(result, &answer) == nil && answer.ConfigOptions != nil {
 		backend.applyConfigOptions(answer.ConfigOptions)
+		return true
 	}
+	return false
 }
 
 // ------------------------------------------------------- what clients see
@@ -1558,6 +1663,12 @@ func (a *anyAgentRouter) configOptionsLocked(session *anySession) []json.RawMess
 }
 
 func (a *anyAgentRouter) emitConfig(session *anySession) {
+	session.emit.Lock()
+	defer session.emit.Unlock()
+	a.emitConfigEmitting(session)
+}
+
+func (a *anyAgentRouter) emitConfigEmitting(session *anySession) {
 	a.mu.Lock()
 	announced := session.announced
 	options := a.configOptionsLocked(session)
@@ -1570,9 +1681,9 @@ func (a *anyAgentRouter) emitConfig(session *anySession) {
 	}
 }
 
-// emitCommands shows the selected agent's commands and what it last said
-// about itself.
-func (a *anyAgentRouter) emitCommands(session *anySession) {
+// emitCommandsEmitting shows the selected agent's commands and what it last
+// said about itself. Callers must hold session.emit.
+func (a *anyAgentRouter) emitCommandsEmitting(session *anySession) {
 	a.mu.Lock()
 	announced := session.announced
 	commands := json.RawMessage("[]")
@@ -1604,12 +1715,17 @@ func (a *anyAgentRouter) emitCommands(session *anySession) {
 // showStatus keeps a frame in which the agent describes itself and shows it
 // if the agent is the selected one.
 func (a *anyAgentRouter) showStatus(session *anySession, backend *anyBackend, kind string, frame []byte) {
+	session.emit.Lock()
+	defer session.emit.Unlock()
 	a.mu.Lock()
-	if backend.status == nil {
-		backend.status = map[string][]byte{}
+	active := a.backendActiveLocked(session, backend)
+	if active {
+		if backend.status == nil {
+			backend.status = map[string][]byte{}
+		}
+		backend.status[kind] = frame
 	}
-	backend.status[kind] = frame
-	show := session.announced && session.current == backend.agent.ID
+	show := active && session.announced && session.current == backend.agent.ID
 	a.mu.Unlock()
 	if show {
 		_ = a.client.writeRaw(frame)
@@ -1679,9 +1795,11 @@ func (a *anyAgentRouter) setConfigOption(frame anyFrame) {
 	var value string
 	_ = json.Unmarshal(params.Value, &value)
 	agent, model, _ := strings.Cut(value, "/")
+	session.emit.Lock()
 	a.mu.Lock()
 	if _, ok := a.agentLocked(agent); !ok {
 		a.mu.Unlock()
+		session.emit.Unlock()
 		a.client.respond(frame.ID, nil, anyError(-32602, "That model is not available on this machine."))
 		return
 	}
@@ -1690,19 +1808,20 @@ func (a *anyAgentRouter) setConfigOption(frame anyFrame) {
 	session.picked[agent] = model
 	a.models.LastAgent, a.models.LastModel = agent, model
 	backend := session.backends[agent]
-	if previous := session.backends[agent]; previous != nil {
-		previous.lastUsed = time.Now()
+	if backend != nil {
+		backend.lastUsed = time.Now()
 	}
 	options := a.configOptionsLocked(session)
 	a.mu.Unlock()
 	// The picker answers at once. The agent starts, or changes model,
 	// behind it, and a prompt sent meanwhile waits for that.
 	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+	if switched {
+		a.emitCommandsEmitting(session)
+	}
+	session.emit.Unlock()
 	go a.store.updateModels(func(cache *anyModelCache) { cache.LastAgent, cache.LastModel = agent, model })
 	go a.saveMeta(session)
-	if switched {
-		a.emitCommands(session)
-	}
 	go func() {
 		if backend == nil {
 			// Starting applies the picked model.
@@ -1710,8 +1829,15 @@ func (a *anyAgentRouter) setConfigOption(frame anyFrame) {
 			return
 		}
 		<-backend.ready
-		if backend.failure == nil && a.setModel(backend, model) == nil {
-			a.emitConfig(session)
+		if backend.failure == nil && a.setModel(session, backend, model) == nil {
+			session.emit.Lock()
+			a.mu.Lock()
+			active := a.backendActiveLocked(session, backend)
+			a.mu.Unlock()
+			if active {
+				a.emitConfigEmitting(session)
+			}
+			session.emit.Unlock()
 		}
 	}()
 }
@@ -1728,35 +1854,47 @@ func (a *anyAgentRouter) setAgentOption(session *anySession, frame anyFrame, id 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	var responded atomic.Bool
 	if id == anyAgentModeOption {
 		var mode string
 		_ = json.Unmarshal(value, &mode)
-		_, failure = backend.conn.call(ctx, "session/set_mode",
-			map[string]string{"sessionId": backend.sessionID, "modeId": mode})
-		if failure == nil {
-			a.mu.Lock()
-			backend.setMode(mode)
-			a.mu.Unlock()
-		}
+		_, failure = backend.conn.callFirst(ctx, "session/set_mode",
+			map[string]string{"sessionId": backend.sessionID, "modeId": mode},
+			func(json.RawMessage) {
+				session.emit.Lock()
+				a.mu.Lock()
+				if a.backendActiveLocked(session, backend) {
+					backend.setMode(mode)
+				}
+				options := a.configOptionsLocked(session)
+				a.mu.Unlock()
+				responded.Store(true)
+				a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+				session.emit.Unlock()
+			})
 	} else {
-		var result json.RawMessage
-		result, failure = backend.conn.call(ctx, "session/set_config_option", map[string]any{
+		_, failure = backend.conn.callFirst(ctx, "session/set_config_option", map[string]any{
 			"sessionId": backend.sessionID, "configId": id, "value": value,
-		})
-		if failure == nil {
+		}, func(result json.RawMessage) {
+			var store func()
+			session.emit.Lock()
 			a.mu.Lock()
-			a.applyOptionsResultLocked(backend, result)
+			if a.backendActiveLocked(session, backend) && a.applyOptionsResultLocked(backend, result) {
+				store = a.rememberModelsLocked(backend)
+			}
+			options := a.configOptionsLocked(session)
 			a.mu.Unlock()
-		}
+			responded.Store(true)
+			a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
+			session.emit.Unlock()
+			if store != nil {
+				store()
+			}
+		})
 	}
-	if failure != nil {
+	if failure != nil && !responded.Load() {
 		a.client.respond(frame.ID, nil, failure)
-		return
 	}
-	a.mu.Lock()
-	options := a.configOptionsLocked(session)
-	a.mu.Unlock()
-	a.client.respond(frame.ID, map[string]any{"configOptions": options}, nil)
 }
 
 func (b *anyBackend) setMode(mode string) {
@@ -2015,7 +2153,7 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	a.mu.Lock()
 	picked := session.picked[agent]
 	a.mu.Unlock()
-	if failure := a.setModel(backend, picked); failure != nil {
+	if failure := a.setModel(session, backend, picked); failure != nil {
 		a.client.respond(frame.ID, nil, anyError(-32000,
 			"%s could not switch to that model: %s", backend.agent.Label, failure.Message))
 		return
@@ -2214,8 +2352,6 @@ func (a *anyAgentRouter) backendRequest(session *anySession, backend *anyBackend
 func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend, frame anyFrame, raw []byte) {
 	a.mu.Lock()
 	own, replay := backend.sessionID, backend.replay
-	current := session.current == backend.agent.ID
-	announced := session.announced
 	a.mu.Unlock()
 	if frame.Method == "$/cancel_request" {
 		var params struct {
@@ -2267,45 +2403,73 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	}
 	switch params.Update.Kind {
 	case "config_option_update":
+		session.emit.Lock()
 		a.mu.Lock()
-		backend.applyConfigOptions(params.Update.ConfigOptions)
-		store := a.rememberModelsLocked(backend)
+		active := a.backendActiveLocked(session, backend)
+		var store func()
+		if active {
+			backend.applyConfigOptions(params.Update.ConfigOptions)
+			store = a.rememberModelsLocked(backend)
+		}
 		a.mu.Unlock()
-		store()
-		a.emitConfig(session)
+		if active {
+			a.emitConfigEmitting(session)
+		}
+		session.emit.Unlock()
+		if store != nil {
+			store()
+		}
 	case "current_mode_update":
+		session.emit.Lock()
 		a.mu.Lock()
-		backend.setMode(params.Update.Mode)
+		active := a.backendActiveLocked(session, backend)
+		if active {
+			backend.setMode(params.Update.Mode)
+		}
+		current := active && session.current == backend.agent.ID
 		a.mu.Unlock()
 		if current {
-			a.emitConfig(session)
+			a.emitConfigEmitting(session)
 		}
+		session.emit.Unlock()
 	case "available_commands_update":
+		session.emit.Lock()
 		a.mu.Lock()
-		backend.commands = params.Update.Commands
+		active := a.backendActiveLocked(session, backend)
+		if active {
+			backend.commands = params.Update.Commands
+		}
+		current := active && session.current == backend.agent.ID
 		a.mu.Unlock()
 		if current {
-			a.emitCommands(session)
+			a.emitCommandsEmitting(session)
 		}
+		session.emit.Unlock()
 	case "usage_update":
 		a.showStatus(session, backend, params.Update.Kind, shown)
 	case "session_info_update":
+		save := false
+		session.emit.Lock()
+		a.mu.Lock()
+		current := a.backendActiveLocked(session, backend) && session.current == backend.agent.ID
+		keep := true
 		if title := params.Update.Title; title != nil {
 			// An agent that names a conversation after its first prompt
 			// would name this one after the router's note.
-			a.mu.Lock()
-			keep := current && session.title == "" && !strings.HasPrefix(*title, "[MonkeySSH:")
+			keep = current && session.title == "" && !strings.HasPrefix(*title, "[MonkeySSH:")
 			if keep {
 				session.title = *title
+				save = true
 			}
-			a.mu.Unlock()
-			if !keep {
-				return
-			}
-			go a.saveMeta(session)
 		}
-		if current && announced {
+		show := keep && current && session.announced
+		a.mu.Unlock()
+		if show {
 			_ = a.client.writeRaw(shown)
+		}
+		session.emit.Unlock()
+		if save {
+			go a.saveMeta(session)
 		}
 	case "user_message_chunk":
 		// An agent's echo of a prompt. The client shows what it sent, and
