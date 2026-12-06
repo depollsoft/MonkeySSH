@@ -1008,6 +1008,53 @@ test('OpenCode 2 asks its own server for the active Console sign-in once', async
   assert.deepEqual(failed.notices, [{provider: 'OpenCode', status: 'unavailable'}]);
 });
 
+test('version hints optimize OpenCode and only reject old Antigravity builds early', async t => {
+  const {antigravityCli, openCodeAccounts} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const openCodeCalls = [];
+  const runOpenCode = async (executable, args) => {
+    openCodeCalls.push([executable, ...args]);
+    throw new Error('unavailable');
+  };
+  // OpenCode 1 hint skips both `auth export` and `--version`.
+  assert.equal(await openCodeAccounts('/opt/opencode', runOpenCode, '1.9.4'), null);
+  assert.deepEqual(openCodeCalls, []);
+  // OpenCode 2 hint skips `--version` after a failed `auth export`.
+  await assert.rejects(openCodeAccounts('/opt/opencode', runOpenCode, '2.1.0'), /unavailable/);
+  assert.deepEqual(openCodeCalls, [['/opt/opencode', 'auth', 'export', '--standalone']]);
+
+  t.mock.method(require('node:child_process'), 'spawn', () => {
+    throw new Error('spawn must not be called when live --version rejects headless /usage');
+  });
+
+  // Antigravity below 1.1.11 skips `--version` and returns null immediately.
+  let agyVersionCalled = false;
+  assert.equal(
+    await antigravityCli('/opt/agy', async () => {
+      agyVersionCalled = true;
+      return '1.5.0';
+    }, Date.now() + 5000, 1000, undefined, '1.1.10'),
+    null,
+  );
+  assert.equal(agyVersionCalled, false);
+
+  // Normalized desktop-launcher hints (e.g. `1.107.0`) and stale positive hints
+  // must still validate raw live `--version` output and never spawn `-p /usage`.
+  for (const [hint, liveOutput] of [
+    ['1.107.0', '1.107.0\nabcdef1234567890\narm64'],
+    ['1.5.14', '1.1.10\n'],
+  ]) {
+    const versionCalls = [];
+    assert.equal(
+      await antigravityCli('/opt/agy', async (executable, args) => {
+        versionCalls.push([executable, ...args]);
+        return liveOutput;
+      }, Date.now() + 5000, 1000, undefined, hint),
+      null,
+    );
+    assert.deepEqual(versionCalls, [['/opt/agy', '--version']]);
+  }
+});
+
 // Isolated subprocess and loopback tests that do not mutate process-global
 // environment variables, os.homedir, or child_process.spawn.
 describe('isolated subprocess and loopback probes', {concurrency: true}, () => {

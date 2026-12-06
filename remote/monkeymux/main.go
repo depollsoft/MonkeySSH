@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.291"
+	monkeyMuxVersion                  = "0.1.292"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -93,9 +93,11 @@ const (
 	detachedProcessMetadataInterval   = 5 * time.Second
 	agentSessionTitleRefreshInterval  = 2 * time.Second
 	runCommandOutputMaxBytes          = 8 * 1024 * 1024
+	runCommandStreamChunkMaxBytes     = 64 * 1024
 	runCommandTimeout                 = 20 * time.Second
 	maxRunCommandTimeout              = 120 * time.Second
 	runCommandOptionsCapability       = "run-command-options-v1"
+	runCommandStreamCapability        = "run-command-stream-v1"
 	runCommandWindowsRawCmdCapability = "run-command-windows-raw-cmd-v1"
 	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
@@ -387,6 +389,7 @@ var capabilities = []string{
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
 	runCommandOptionsCapability,
+	runCommandStreamCapability,
 	runCommandWindowsRawCmdCapability,
 }
 
@@ -706,10 +709,13 @@ type controlMessage struct {
 	Bytes    int    `json:"bytes,omitempty"`
 
 	// Stdin, TimeoutMs, and KeepPartialOutput configure run_command
-	// (run-command-options-v1).
+	// (run-command-options-v1). StreamOutput and StdoutOnly enable incremental
+	// command_chunk frames (run-command-stream-v1).
 	Stdin             string `json:"stdin,omitempty"`
 	TimeoutMs         int    `json:"timeoutMs,omitempty"`
 	KeepPartialOutput bool   `json:"keepPartialOutput,omitempty"`
+	StreamOutput      bool   `json:"streamOutput,omitempty"`
+	StdoutOnly        bool   `json:"stdoutOnly,omitempty"`
 }
 
 type controlResponse struct {
@@ -9349,9 +9355,9 @@ func (c *controlClient) send(response controlResponse) {
 }
 
 func encodeControlFrame(response controlResponse) (controlFrame, bool) {
-	if response.Type == "acp_stream_data" {
-		// Relayed agent output is often markup. HTML escaping would turn each
-		// <, > and & into six bytes and inflate the stream's queued window.
+	if response.Type == "acp_stream_data" || response.Type == "command_chunk" {
+		// Relayed agent and command output can contain markup or JSON.
+		// Disabling HTML escaping avoids expanding <, > and & into six bytes.
 		var buffer bytes.Buffer
 		encoder := json.NewEncoder(&buffer)
 		encoder.SetEscapeHTML(false)
@@ -9642,6 +9648,9 @@ type runCommandOptions struct {
 	stdin             string
 	timeout           time.Duration
 	keepPartialOutput bool
+	stream            bool
+	stdoutOnly        bool
+	onChunk           func(stream string, data string)
 }
 
 func resolveRunCommandTimeout(timeoutMs int) time.Duration {
@@ -9661,6 +9670,23 @@ func (c *controlClient) runShellCommandAsync(s *muxServer, request controlMessag
 		stdin:             request.Stdin,
 		timeout:           resolveRunCommandTimeout(request.TimeoutMs),
 		keepPartialOutput: request.KeepPartialOutput,
+		stream:            request.StreamOutput,
+		stdoutOnly:        request.StdoutOnly,
+	}
+	if request.StreamOutput {
+		opts.onChunk = func(stream string, data string) {
+			if data == "" {
+				return
+			}
+			c.send(controlResponse{
+				ID:      request.ID,
+				Type:    "command_chunk",
+				Status:  "ok",
+				Session: s.session,
+				Data:    data,
+				Stream:  stream,
+			})
+		}
 	}
 	go func() {
 		output, exitCode, timedOut, err := c.runShellCommandWithOptions(s, commandKey, request.Command, opts)
@@ -9986,7 +10012,7 @@ func (s *muxServer) runShellCommandContextWithOptions(
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	output := newBoundedCommandOutput(runCommandOutputMaxBytes, cancel)
+	output := newBoundedCommandOutput(runCommandOutputMaxBytes, cancel, !opts.stream)
 	cmd := newRunCommand(command)
 	cmd.WaitDelay = 250 * time.Millisecond
 	if cwd != "" {
@@ -9996,8 +10022,25 @@ func (s *muxServer) runShellCommandContextWithOptions(
 	if opts.stdin != "" {
 		cmd.Stdin = strings.NewReader(opts.stdin)
 	}
-	cmd.Stdout = output
-	cmd.Stderr = output
+	var stdoutWriter *streamingCommandWriter
+	var stderrWriter *streamingCommandWriter
+	if opts.stream && opts.onChunk != nil {
+		stdoutWriter = newStreamingCommandWriter(output, "stdout", opts.onChunk)
+		cmd.Stdout = stdoutWriter
+		if opts.stdoutOnly {
+			cmd.Stderr = io.Discard
+		} else {
+			stderrWriter = newStreamingCommandWriter(output, "stderr", opts.onChunk)
+			cmd.Stderr = stderrWriter
+		}
+	} else {
+		cmd.Stdout = output
+		if opts.stdoutOnly {
+			cmd.Stderr = io.Discard
+		} else {
+			cmd.Stderr = output
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return "", 0, false, err
 	}
@@ -10013,6 +10056,12 @@ func (s *muxServer) runShellCommandContextWithOptions(
 	case <-ctx.Done():
 		killCommandProcessGroup(cmd)
 		err = <-waitCh
+	}
+	if stdoutWriter != nil {
+		stdoutWriter.Flush()
+	}
+	if stderrWriter != nil {
+		stderrWriter.Flush()
 	}
 
 	if output.exceeded() {
@@ -10041,6 +10090,8 @@ func (s *muxServer) runShellCommandContextWithOptions(
 type boundedCommandOutput struct {
 	mu        sync.Mutex
 	buffer    bytes.Buffer
+	retain    bool
+	written   int
 	limit     int
 	cancel    context.CancelFunc
 	overLimit bool
@@ -10049,21 +10100,24 @@ type boundedCommandOutput struct {
 func newBoundedCommandOutput(
 	limit int,
 	cancel context.CancelFunc,
+	retain bool,
 ) *boundedCommandOutput {
-	return &boundedCommandOutput{limit: limit, cancel: cancel}
+	return &boundedCommandOutput{limit: limit, cancel: cancel, retain: retain}
 }
 
-func (o *boundedCommandOutput) Write(p []byte) (int, error) {
+func (o *boundedCommandOutput) reserve(p []byte) []byte {
 	o.mu.Lock()
-	remaining := o.limit - o.buffer.Len()
+	remaining := o.limit - o.written
+	acceptedLen := 0
 	if remaining > 0 {
-		if remaining > len(p) {
-			remaining = len(p)
+		acceptedLen = min(remaining, len(p))
+		o.written += acceptedLen
+		if o.retain {
+			_, _ = o.buffer.Write(p[:acceptedLen])
 		}
-		_, _ = o.buffer.Write(p[:remaining])
 	}
-	exceededNow := len(p) > remaining && !o.overLimit
-	if len(p) > remaining {
+	exceededNow := len(p) > acceptedLen && !o.overLimit
+	if len(p) > acceptedLen {
 		o.overLimit = true
 	}
 	cancel := o.cancel
@@ -10072,6 +10126,11 @@ func (o *boundedCommandOutput) Write(p []byte) (int, error) {
 	if exceededNow && cancel != nil {
 		cancel()
 	}
+	return p[:acceptedLen]
+}
+
+func (o *boundedCommandOutput) Write(p []byte) (int, error) {
+	o.reserve(p)
 	return len(p), nil
 }
 
@@ -10079,6 +10138,98 @@ func (o *boundedCommandOutput) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.buffer.String()
+}
+
+type streamingCommandWriter struct {
+	mu      sync.Mutex
+	output  *boundedCommandOutput
+	stream  string
+	onChunk func(stream string, data string)
+	pending []byte
+}
+
+func newStreamingCommandWriter(
+	output *boundedCommandOutput,
+	stream string,
+	onChunk func(stream string, data string),
+) *streamingCommandWriter {
+	return &streamingCommandWriter{
+		output:  output,
+		stream:  stream,
+		onChunk: onChunk,
+	}
+}
+
+func (w *streamingCommandWriter) Write(p []byte) (int, error) {
+	accepted := w.output.reserve(p)
+	if len(accepted) == 0 {
+		return len(p), nil
+	}
+	var chunks []string
+	w.mu.Lock()
+	w.pending = append(w.pending, accepted...)
+	cut := completeUTF8PrefixLength(w.pending)
+	if cut > 0 {
+		chunks = splitUTF8Chunks(w.pending[:cut], runCommandStreamChunkMaxBytes)
+		remaining := len(w.pending) - cut
+		copy(w.pending, w.pending[cut:])
+		w.pending = w.pending[:remaining]
+	}
+	w.mu.Unlock()
+	for _, chunk := range chunks {
+		w.onChunk(w.stream, chunk)
+	}
+	return len(p), nil
+}
+
+func (w *streamingCommandWriter) Flush() {
+	w.mu.Lock()
+	if len(w.pending) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	chunks := splitUTF8Chunks(w.pending, runCommandStreamChunkMaxBytes)
+	w.pending = w.pending[:0]
+	w.mu.Unlock()
+	for _, chunk := range chunks {
+		w.onChunk(w.stream, chunk)
+	}
+}
+
+func completeUTF8PrefixLength(data []byte) int {
+	n := len(data)
+	// Walk back past at most 3 trailing bytes to check for a truncated multi-byte
+	// UTF-8 sequence so streaming chunks never split a valid rune across frames.
+	for back := 1; back <= 3 && back <= n; back++ {
+		start := n - back
+		if utf8.RuneStart(data[start]) {
+			if !utf8.FullRune(data[start:]) {
+				return start
+			}
+			return n
+		}
+	}
+	return n
+}
+
+func splitUTF8Chunks(data []byte, maxBytes int) []string {
+	var chunks []string
+	for len(data) > 0 {
+		if len(data) <= maxBytes {
+			chunks = append(chunks, string(data))
+			break
+		}
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(data[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			cut = maxBytes
+		}
+		chunks = append(chunks, string(data[:cut]))
+		data = data[cut:]
+	}
+	return chunks
 }
 
 func (o *boundedCommandOutput) exceeded() bool {
