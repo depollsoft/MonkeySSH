@@ -14117,6 +14117,229 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
+      testWidgets(
+        'disconnect while a queued native chat switch waits behind an opening '
+        'chat restores the queued chat on reconnect',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
+          final windowEvents =
+              StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(windowEvents.close);
+          const bridgeA = '1111aaaa2222bbbb3333cccc4444dddd';
+          const bridgeB = '5555eeee6666ffff7777aaaa8888bbbb';
+          final keyA = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: bridgeA,
+            acpSessionId: 'queued-chat-a',
+          );
+          final keyB = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: bridgeB,
+            acpSessionId: 'queued-chat-b',
+          );
+          final sessionA = fakeAcpSession(key: keyA, title: 'Chat A');
+          final sessionB = fakeAcpSession(key: keyB, title: 'Chat B');
+          final acpManager = FakeAcpSessionManager(
+            sessions: [sessionA, sessionB],
+          );
+          addTearDown(acpManager.dispose);
+
+          final reconnectClient = _MockSshClient();
+          final reconnectShell = _MockShellChannel();
+          final reconnectDone = Completer<void>();
+          final reconnectStdout = StreamController<Uint8List>.broadcast();
+          addTearDown(reconnectStdout.close);
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
+              .thenAnswer((_) async => shellChannel);
+          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
+              .thenAnswer((_) async => reconnectShell);
+          when(() => reconnectShell.stdout)
+              .thenAnswer((_) => reconnectStdout.stream);
+          when(() => reconnectShell.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => reconnectShell.done)
+              .thenAnswer((_) => reconnectDone.future);
+          when(() => reconnectShell.write(any())).thenAnswer((_) {});
+          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
+              .thenAnswer((_) {});
+          when(reconnectShell.close).thenAnswer((_) {});
+          final reconnectSession = SshSession(
+            connectionId: session.connectionId + 1,
+            hostId: host.id,
+            client: reconnectClient,
+            config: session.config,
+          );
+          final activeSessions = _TestActiveSessionsNotifier(
+            session,
+            reconnectSession: reconnectSession,
+          )..disconnectedConnectionIds.add(reconnectSession.connectionId);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          const shellWindow = TmuxWindow(
+            index: 0,
+            id: '@1',
+            name: 'zsh',
+            isActive: true,
+            currentPath: '/work/MonkeySSH',
+          );
+          const windowA = TmuxWindow(
+            index: 1,
+            id: '@2',
+            name: 'Chat A',
+            isActive: false,
+            nativeAcpBridgeId: bridgeA,
+            nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+            currentPath: '/work/MonkeySSH',
+          );
+          const windowB = TmuxWindow(
+            index: 2,
+            id: '@3',
+            name: 'Chat B',
+            isActive: false,
+            nativeAcpBridgeId: bridgeB,
+            nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+            currentPath: '/work/MonkeySSH',
+          );
+          const initialWindows = [shellWindow, windowA, windowB];
+          final openAStarted = Completer<void>();
+          final openAGate = Completer<void>();
+          when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+          when(() => monkeyMuxService.clearCache(any()))
+              .thenAnswer((_) async {});
+          for (final testSession in <SshSession>[session, reconnectSession]) {
+            when(
+              () => monkeyMuxInstallerService.ensureInstalled(
+                testSession,
+                priority: any(named: 'priority'),
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).thenAnswer(
+              (_) async => const MonkeyMuxInstallation(
+                executablePath: '/tmp/monkeymux',
+                platform: 'darwin-arm64',
+                version: '0.1.279',
+              ),
+            );
+            when(
+              () => monkeyMuxService.hasForegroundClientOrThrow(
+                testSession,
+                'work',
+              ),
+            ).thenAnswer((_) async => true);
+          }
+          var reconnectSelectedIndex = 0;
+          List<TmuxWindow> reconnectWindows() => <TmuxWindow>[
+            shellWindow.copyWith(isActive: reconnectSelectedIndex == 0),
+            windowA.copyWith(isActive: reconnectSelectedIndex == 1),
+            windowB.copyWith(isActive: reconnectSelectedIndex == 2),
+          ];
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => initialWindows);
+          when(() => monkeyMuxService.listWindows(reconnectSession, 'work'))
+              .thenAnswer((_) async => reconnectWindows());
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+          when(() => tmuxService.prefetchInstalledAgentTools(reconnectSession))
+              .thenAnswer((_) async {});
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => windowEvents.stream);
+          when(
+            () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
+          ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              1,
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {
+            if (!openAStarted.isCompleted) openAStarted.complete();
+            await openAGate.future;
+          });
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              2,
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((_) async {});
+          when(
+            () => monkeyMuxService.selectWindow(
+              reconnectSession,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((invocation) async {
+            reconnectSelectedIndex = invocation.positionalArguments[2] as int;
+          });
+
+          await pumpScreen(
+            tester,
+            activeSessions: activeSessions,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+            overrides: [
+              monkeyMuxInstallerServiceProvider.overrideWithValue(
+                monkeyMuxInstallerService,
+              ),
+            ],
+          );
+          await _settle(tester);
+
+          // Open the MonkeyMux window bar and tap Chat A, which stays pending.
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Chat A'));
+          await openAStarted.future;
+          await tester.pump();
+
+          // While Chat A is still unsettled, re-open the bar and queue Chat B.
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Chat B'));
+          await tester.pump();
+
+          // Disconnect before Chat A finishes settling, then release its gate.
+          await activeSessions.disconnect(session.connectionId);
+          openAGate.complete();
+          await _settle(tester);
+
+          expect(find.text('Disconnected'), findsOneWidget);
+
+          await tester.tap(find.text('Reconnect'));
+          await _settle(tester);
+
+          expect(find.text('Disconnected'), findsNothing);
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          expect(
+            tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .bridgeId,
+            bridgeB,
+          );
+        },
+      );
+
       testWidgets('notification reuse with no terminal does not start a second '
           'reconnect if shell closes during port forwards', (tester) async {
         final tmuxService = _MockTmuxService();

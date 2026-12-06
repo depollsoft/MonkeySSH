@@ -1058,11 +1058,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   String? _autoOpenedNativeAcpBridgeId;
   NativeAcpWindowPreloader? _nativeAcpWindowPreloader;
   String? _openingNativeAcpBridgeId;
-  String? _openingNativeAcpProviderId;
   String? _openingNativeAcpSessionId;
   String? _openingNativeAcpSessionRef;
   int? _openingNativeAcpRequestGeneration;
   int? _openingNativeAcpNavigationGeneration;
+  ({
+    String bridgeId,
+    String providerId,
+    String? sessionId,
+    String? sessionRef,
+    int requestGeneration,
+    int navigationGeneration,
+  })?
+  _pendingNativeAcpOpenTarget;
   int? _unconfirmedNotificationReuseConnectionId;
   bool _retriedNotificationReconnect = false;
   String? _nativeAcpReconnectOwnedKeyValue;
@@ -10277,6 +10285,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         requestGeneration != _nativeAcpWindowRequestGeneration) {
       return Future<void>.value();
     }
+    _pendingNativeAcpOpenTarget = (
+      bridgeId: bridgeId,
+      providerId: providerId,
+      sessionId: requestedSessionId,
+      sessionRef: requestedSessionRef,
+      requestGeneration: requestedGeneration,
+      navigationGeneration: requestedNavigationGeneration,
+    );
     if (opening != null) {
       final settledOpening = opening.then<void>(
         (_) {},
@@ -10304,6 +10320,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             navigationGeneration: requestedNavigationGeneration,
           );
         } finally {
+          if (_pendingNativeAcpOpenTarget?.requestGeneration ==
+              requestedGeneration) {
+            _pendingNativeAcpOpenTarget = null;
+          }
           if (tracksNavigation) {
             _nativeAcpPendingNavigationGenerations.remove(
               requestedNavigationGeneration,
@@ -10317,7 +10337,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final completer = Completer<void>();
     final cancellation = Completer<void>();
     _openingNativeAcpBridgeId = bridgeId;
-    _openingNativeAcpProviderId = providerId;
     _openingNativeAcpSessionId = requestedSessionId;
     _openingNativeAcpSessionRef = requestedSessionRef;
     _openingNativeAcpRequestGeneration = requestedGeneration;
@@ -10366,11 +10385,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (identical(_openingNativeAcpWindow, completer.future)) {
           _openingNativeAcpWindow = null;
           _openingNativeAcpBridgeId = null;
-          _openingNativeAcpProviderId = null;
           _openingNativeAcpSessionId = null;
           _openingNativeAcpSessionRef = null;
           _openingNativeAcpRequestGeneration = null;
           _openingNativeAcpNavigationGeneration = null;
+        }
+        if (_pendingNativeAcpOpenTarget?.requestGeneration ==
+            requestedGeneration) {
+          _pendingNativeAcpOpenTarget = null;
         }
         if (identical(_nativeAcpWindowCancellation, cancellation)) {
           _nativeAcpWindowCancellation = null;
@@ -10386,21 +10408,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _pendingInitialNativeAcpBridgeId != null) {
       return;
     }
-    final bridgeId = _openingNativeAcpBridgeId;
-    if (bridgeId != null) {
-      final providerId = _openingNativeAcpProviderId;
-      final sessionId = _openingNativeAcpSessionId;
-      if (providerId != null && sessionId != null && sessionId.isNotEmpty) {
+    final pendingTarget = _pendingNativeAcpOpenTarget;
+    if (pendingTarget != null &&
+        pendingTarget.requestGeneration == _nativeAcpWindowRequestGeneration &&
+        pendingTarget.navigationGeneration == _nativeAcpNavigationGeneration) {
+      final sessionId = pendingTarget.sessionId;
+      if (sessionId != null && sessionId.isNotEmpty) {
         _pendingInitialNativeAcpSessionKey = AcpSessionKey.of(
           hostId: widget.hostId,
-          providerId: providerId,
-          bridgeId: bridgeId,
+          providerId: pendingTarget.providerId,
+          bridgeId: pendingTarget.bridgeId,
           acpSessionId: sessionId,
         );
         return;
       }
-      _pendingInitialNativeAcpBridgeId = bridgeId;
-      _pendingInitialNativeAcpSessionRef = _openingNativeAcpSessionRef;
+      _pendingInitialNativeAcpBridgeId = pendingTarget.bridgeId;
+      _pendingInitialNativeAcpSessionRef = pendingTarget.sessionRef;
       return;
     }
     if (!fallbackToActive) {
@@ -10420,11 +10443,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (abandon) {
       _openingNativeAcpWindow = null;
       _openingNativeAcpBridgeId = null;
-      _openingNativeAcpProviderId = null;
       _openingNativeAcpSessionId = null;
       _openingNativeAcpSessionRef = null;
       _openingNativeAcpRequestGeneration = null;
       _openingNativeAcpNavigationGeneration = null;
+      _pendingNativeAcpOpenTarget = null;
       _nativeAcpWindowCancellation = null;
     }
   }
