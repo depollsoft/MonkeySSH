@@ -123,6 +123,11 @@ abstract final class SettingKeys {
   /// imported.
   static const socksBrowserStores = 'socks_browser_stores';
 
+  /// Cached agent runtime probe snapshots keyed by host ID so Agent Management
+  /// opens immediately after reconnects and restarts while refreshing in the
+  /// background. Device-local only; never exported or imported.
+  static const agentRuntimeSnapshots = 'agent_runtime_snapshots';
+
   /// Each host's SFTP browser sort and hidden-file choices, by host id.
   static const sftpBrowserViews = 'sftp_browser_views';
 

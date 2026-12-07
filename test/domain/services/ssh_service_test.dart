@@ -7775,6 +7775,50 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(fakeSshService.getSession(liveId), isNotNull);
       expect(fakeSshService.getSession(deadId), isNull);
     });
+
+    test('waitForResumeLivenessProbe awaits only matching host or connection probes', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final targetResult = await notifier.connect(51, forceNew: true);
+      final otherResult = await notifier.connect(52, forceNew: true);
+      final targetId = targetResult.connectionId!;
+      final otherId = otherResult.connectionId!;
+
+      final targetClient =
+          fakeSshService.getSession(targetId)!.client as MockSshClient;
+      final otherClient =
+          fakeSshService.getSession(otherId)!.client as MockSshClient;
+      when(() => targetClient.isClosed).thenReturn(false);
+      when(() => otherClient.isClosed).thenReturn(false);
+
+      final targetPing = Completer<void>();
+      final otherPing = Completer<void>();
+      when(targetClient.ping).thenAnswer((_) => targetPing.future);
+      when(otherClient.ping).thenAnswer((_) => otherPing.future);
+
+      final probe = notifier.probeActiveSessionsOnResume();
+
+      var targetWaitCompleted = false;
+      final targetWait = notifier
+          .waitForResumeLivenessProbe(hostId: 51, connectionId: targetId)
+          .then((_) => targetWaitCompleted = true);
+      var unrelatedWaitCompleted = false;
+      final unrelatedWait = notifier
+          .waitForResumeLivenessProbe(hostId: 99)
+          .then((_) => unrelatedWaitCompleted = true);
+
+      await Future<void>.delayed(Duration.zero);
+      expect(unrelatedWaitCompleted, isTrue);
+      expect(targetWaitCompleted, isFalse);
+
+      // Completing target host's ping unblocks its waiter even while another
+      // host's probe is still pending.
+      targetPing.complete();
+      await targetWait;
+      expect(targetWaitCompleted, isTrue);
+
+      otherPing.complete();
+      await Future.wait([probe, unrelatedWait]);
+    });
   });
 
   group('SshService', () {

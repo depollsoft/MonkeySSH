@@ -10,6 +10,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/services/acp_auth_browser_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 
 import '../helpers/mocks.dart';
@@ -234,5 +236,179 @@ void registerWidgetAcpSignInTerminalTests() {
       await tester.pump(const Duration(milliseconds: 400));
       expect(result, isFalse);
     });
+
+    test('AcpSignInBrowserOscFilter extracts split frames and rejects wrong nonces', () {
+      const nonce = 'fedcba9876543210fedcba9876543210';
+      final filter = AcpSignInBrowserOscFilter(nonce);
+      final urls = <Uri>[];
+
+      const fullFrame =
+          'before \x1b]$acpSignInBrowserOscPrefix$nonce;https://accounts.x.ai/oauth2/device?user_code=OK-1\x07 after';
+      final visible = StringBuffer();
+      for (var i = 0; i < fullFrame.length; i += 7) {
+        final end = (i + 7).clamp(0, fullFrame.length);
+        visible.write(
+          filter.process(fullFrame.substring(i, end), onUrl: urls.add),
+        );
+      }
+      visible.write(filter.flush());
+
+      expect(visible.toString(), 'before  after');
+      expect(urls, [
+        Uri.parse('https://accounts.x.ai/oauth2/device?user_code=OK-1'),
+      ]);
+
+      // Wrong nonce or unsafe scheme must never trigger onUrl.
+      urls.clear();
+      filter.process(
+        '\x1b]${acpSignInBrowserOscPrefix}wrongnonce000000;https://evil.example/x\x07'
+        '\x1b]$acpSignInBrowserOscPrefix$nonce;javascript:alert(1)\x1b\\',
+        onUrl: urls.add,
+      );
+      expect(urls, isEmpty);
+    });
+
+    testWidgets(
+      'intercepted browser-open OSC auto-opens on device via browserSession',
+      (tester) async {
+        const nonce = '0123456789abcdef0123456789abcdef';
+        final launched = <Uri>[];
+        final browserSession = AcpAuthBrowserSession(
+          urlLauncher: (uri, {required mode}) async {
+            launched.add(uri);
+            return true;
+          },
+          platform: TargetPlatform.iOS,
+        );
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              browserNonce: nonce,
+              createBrowserSession: () => browserSession,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        process.emit(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;'
+          'https://accounts.x.ai/oauth2/device?user_code=AUTO-1\x07',
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(launched, [
+          Uri.parse('https://accounts.x.ai/oauth2/device?user_code=AUTO-1'),
+        ]);
+        expect(
+          find.text('https://accounts.x.ai/oauth2/device?user_code=AUTO-1'),
+          findsOneWidget,
+        );
+        process.exit.complete(0);
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'Run again closes the previous browser session and uses a fresh one',
+      (tester) async {
+        const nonce = '0123456789abcdef0123456789abcdef';
+        final processes = <_FakeSignInProcess>[];
+        final sessions = <AcpAuthBrowserSession>[];
+        final launchedBySession = <List<Uri>>[];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              browserNonce: nonce,
+              createBrowserSession: () {
+                final launched = <Uri>[];
+                launchedBySession.add(launched);
+                final session = AcpAuthBrowserSession(
+                  urlLauncher: (uri, {required mode}) async {
+                    launched.add(uri);
+                    return true;
+                  },
+                  platform: TargetPlatform.iOS,
+                );
+                sessions.add(session);
+                return session;
+              },
+              start: ({required columns, required rows}) async {
+                final process = _FakeSignInProcess();
+                processes.add(process);
+                return process;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(processes, hasLength(1));
+        expect(sessions, hasLength(1));
+        processes.first.emit(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;'
+          'https://accounts.x.ai/oauth2/device?user_code=TRY-1\x07',
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(launchedBySession.first, [
+          Uri.parse('https://accounts.x.ai/oauth2/device?user_code=TRY-1'),
+        ]);
+
+        // Simulate the 10-minute safety timer permanently closing session 1
+        // before attempt 1 fails and the user taps Run again.
+        await sessions.first.close();
+        expect(sessions.first.isClosed, isTrue);
+        processes.first.exit.complete(1);
+        await tester.pump();
+
+        await tester.tap(find.widgetWithText(TextButton, 'Run again'));
+        await tester.pump();
+        await tester.pump();
+
+        expect(processes, hasLength(2));
+        expect(sessions, hasLength(2));
+        expect(sessions[1].isClosed, isFalse);
+
+        const retryUrl = 'https://accounts.x.ai/oauth2/device?user_code=TRY-2';
+        processes[1].emit(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;$retryUrl\x07',
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(launchedBySession[1], [Uri.parse(retryUrl)]);
+
+        // Manual Open button also uses the fresh session.
+        await tester.tap(find.widgetWithText(TextButton, 'Open'));
+        await tester.pump();
+        await tester.pump();
+        expect(launchedBySession[1], [
+          Uri.parse(retryUrl),
+          Uri.parse(retryUrl),
+        ]);
+
+        // Retrying while the prior session is still open closes it first.
+        processes[1].exit.complete(1);
+        await tester.pump();
+        await tester.tap(find.widgetWithText(TextButton, 'Run again'));
+        await tester.pump();
+        await tester.pump();
+
+        expect(sessions[1].isClosed, isTrue);
+        expect(sessions, hasLength(3));
+        expect(sessions[2].isClosed, isFalse);
+
+        processes[2].exit.complete(0);
+        await tester.pump();
+        expect(sessions[2].isClosed, isTrue);
+      },
+    );
   });
 }

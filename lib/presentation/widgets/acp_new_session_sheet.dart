@@ -194,6 +194,7 @@ AcpSessionLaunchDefaults resolveAcpSessionLaunchDefaults({
           : acpProviderIdForAgentLaunchTool(preset.tool, providers)) ??
       lastSelectedProviderId ??
       recentProviderId ??
+      providers.firstWhereOrNull((provider) => !provider.isDeprecated)?.id ??
       providers.firstOrNull?.id;
 
   String? nonEmpty(String? value) {
@@ -732,26 +733,60 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) =>
       confirmAcpMonkeyMuxInstall(context, request);
 
+  Future<void> _openHostTerminal() async {
+    final hostId = _hostId;
+    if (hostId == null || !mounted) return;
+    final router = GoRouter.of(context);
+    Navigator.of(context).pop();
+    router.go(buildTmuxAlertHomeLocation());
+    unawaited(router.push<void>('/terminal/$hostId'));
+  }
+
+  String _providerDisplayLabel(String providerId) {
+    final providers = ref.read(acpProvidersProvider).asData?.value;
+    final matched = providers?.where((p) => p.id == providerId).firstOrNull;
+    if (matched != null) return matched.label;
+    return acpBuiltinProviderForId(providerId)?.label ?? 'this agent';
+  }
+
   Future<void> _openTerminalForAuth(
     String providerId, {
     AcpSessionErrorKind? errorKind,
+    AcpSessionKey? failedKey,
   }) async {
     final hostId = _hostId;
     if (hostId == null) {
       return;
     }
-    await copyAcpTerminalAuthCommand(
+    final cwd = _cwd.text.trim().isEmpty ? '~' : _cwd.text.trim();
+    final signedIn = await runAcpProviderTerminalSignIn(
       context,
       ref,
-      providerId: providerId,
       hostId: hostId,
+      providerId: providerId,
+      providerLabel: _providerDisplayLabel(providerId),
+      workingDirectory: cwd,
       errorKind: errorKind,
     );
     if (!mounted) return;
-    final router = GoRouter.of(context);
-    Navigator.of(context).pop();
-    router.go(buildTmuxAlertHomeLocation());
-    unawaited(router.push<void>('/terminal/$hostId'));
+    if (signedIn == null) {
+      await _openHostTerminal();
+      return;
+    }
+    if (signedIn) {
+      if (failedKey != null && _selectedRecent != null) {
+        await ref.read(acpSessionManagerProvider).stopUnusedBridge(failedKey);
+        if (!mounted) return;
+      }
+      await _start(afterSignIn: true);
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _error = errorKind == AcpSessionErrorKind.keychainLocked
+          ? 'Keychain unlock didn’t finish. Start the session to try again.'
+          : 'Sign-in didn’t finish. Start the session to try again.';
+    });
   }
 
   Future<AcpAuthenticationChoice?> _chooseAuthentication(
@@ -848,7 +883,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       );
       if (!mounted || launch == null) return null;
       if (launch.terminal) {
-        await _openTerminalForAuth(providerId);
+        await _openHostTerminal();
         return null;
       }
       launchCommandOverride = launch.override;
@@ -1105,9 +1140,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                 ? 'Sign-in didn’t finish. Start the session to try again.'
                 : error.message;
           });
-        case AcpSessionLaunchFailed(:final error):
-          await _handleFailure(error);
-          if (mounted) {
+        case AcpSessionLaunchFailed(:final key, :final error):
+          await _handleFailure(error, failedKey: key);
+          if (mounted && _busy) {
             setState(() => _busy = false);
           }
         case AcpSessionLaunchBlocked():
@@ -1129,23 +1164,38 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     }
   }
 
-  Future<void> _handleFailure(AcpSessionError error) async {
+  Future<void> _handleFailure(
+    AcpSessionError error, {
+    AcpSessionKey? failedKey,
+  }) async {
     final providerId = _providerId;
     switch (error.kind) {
       case AcpSessionErrorKind.keychainLocked:
         if (providerId != null) {
-          await _showAuthRequired(providerId, keychainLocked: true);
+          await _showAuthRequired(
+            providerId,
+            keychainLocked: true,
+            failedKey: failedKey,
+          );
         }
       case AcpSessionErrorKind.authenticationRequired:
         if (providerId != null && _providerCommandRequested) {
-          await _openTerminalForAuth(providerId, errorKind: error.kind);
+          await _openTerminalForAuth(
+            providerId,
+            errorKind: error.kind,
+            failedKey: failedKey,
+          );
         } else if (_authChooserShown) {
           // The agent's own methods were offered; don't stack a second prompt.
           setState(
             () => _error = 'Sign in to the agent to start this session.',
           );
         } else if (providerId != null) {
-          await _showAuthRequired(providerId, keychainLocked: false);
+          await _showAuthRequired(
+            providerId,
+            keychainLocked: false,
+            failedKey: failedKey,
+          );
         }
       default:
         setState(() => _error = error.message);
@@ -1155,7 +1205,13 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<void> _showAuthRequired(
     String providerId, {
     required bool keychainLocked,
+    AcpSessionKey? failedKey,
   }) async {
+    final errorKind = keychainLocked
+        ? AcpSessionErrorKind.keychainLocked
+        : AcpSessionErrorKind.authenticationRequired;
+    final hasCommand =
+        acpTerminalAuthCommandFor(providerId, errorKind: errorKind) != null;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1164,10 +1220,20 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ),
         content: Text(
           keychainLocked
-              ? 'This agent’s credentials are in the locked Mac login '
-                    'keychain. Open a terminal and enter the Mac password '
-                    'there, then start the session again. MonkeySSH never '
-                    'reads or stores the password.'
+              ? hasCommand
+                    ? 'This agent’s credentials are in the locked Mac login '
+                          'keychain. Run the unlock command in a terminal and '
+                          'enter the Mac password there. MonkeySSH never '
+                          'reads or stores the password.'
+                    : 'This agent’s credentials are in the locked Mac login '
+                          'keychain. Open a terminal and enter the Mac '
+                          'password there, then start the session again. '
+                          'MonkeySSH never reads or stores the password.'
+              : hasCommand
+              ? 'This agent needs you to sign in first. Complete its sign-in '
+                    'flow in an interactive terminal, then this session will '
+                    'start automatically. MonkeySSH never stores third-party '
+                    'credentials.'
               : 'This agent needs you to sign in first. Open a terminal to '
                     'complete its sign-in flow, then start the session again. '
                     'MonkeySSH never stores third-party credentials.',
@@ -1179,7 +1245,13 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Open Terminal'),
+            child: Text(
+              !hasCommand
+                  ? 'Open Terminal'
+                  : keychainLocked
+                  ? 'Unlock keychain'
+                  : 'Sign in in terminal',
+            ),
           ),
         ],
       ),
@@ -1187,9 +1259,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     if ((confirmed ?? false) && mounted) {
       await _openTerminalForAuth(
         providerId,
-        errorKind: keychainLocked
-            ? AcpSessionErrorKind.keychainLocked
-            : AcpSessionErrorKind.authenticationRequired,
+        errorKind: errorKind,
+        failedKey: failedKey,
       );
     }
   }
@@ -1656,10 +1727,17 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   static const _primaryProviderCount = 4;
 
   Widget _buildProviderPicker(List<AcpProvider> providers) {
+    final selectable = [
+      for (final provider in providers)
+        if (!provider.isDeprecated || provider.id == _providerId) provider,
+    ];
+    final selectedProvider = selectable.firstWhereOrNull(
+      (provider) => provider.id == _providerId,
+    );
     final visible = <AcpProvider>[];
     final overflow = <AcpProvider>[];
-    for (var i = 0; i < providers.length; i++) {
-      final provider = providers[i];
+    for (var i = 0; i < selectable.length; i++) {
+      final provider = selectable[i];
       if (_showAllProviders ||
           i < _primaryProviderCount ||
           provider.id == _providerId ||
@@ -1698,8 +1776,19 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
               ),
           ],
         ),
+        if (selectedProvider?.deprecationNotice case final notice?)
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
+            child: Text(
+              notice,
+              key: const ValueKey('acp-provider-deprecation-notice'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         if (overflow.isNotEmpty ||
-            (_showAllProviders && providers.length > _primaryProviderCount))
+            (_showAllProviders && selectable.length > _primaryProviderCount))
           Padding(
             padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
             child: TextButton.icon(

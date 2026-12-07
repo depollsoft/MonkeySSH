@@ -66,17 +66,21 @@ final class AcpBridgeSession {
     required this.transportStates,
     required this.transportErrors,
     required Future<void> Function() onClose,
+    Stream<Uri>? authBrowserUrls,
     bool Function()? skippedHistoricalReplay,
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     Future<void> Function()? waitForReplay,
     bool Function()? supportsAgentHandoff,
+    bool Function()? supportsPrivateAuthUrlPolling,
     bool Function()? isTransportConnected,
     bool Function({bool resetAttempts})? reconnectNow,
     void Function({required bool background})? setBackgroundIngest,
     this.beginHistoryLoad,
-  }) : _onClose = onClose,
+  }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
+       _onClose = onClose,
        _supportsAgentHandoff = supportsAgentHandoff,
+       _supportsPrivateAuthUrlPolling = supportsPrivateAuthUrlPolling,
        _isTransportConnected = isTransportConnected,
        _reconnectNow = reconnectNow,
        _skippedHistoricalReplay = skippedHistoricalReplay,
@@ -97,17 +101,28 @@ final class AcpBridgeSession {
   /// Typed bridge/transport errors, kept separate from ACP payloads.
   final Stream<MonkeyMuxAcpBridgeException> transportErrors;
 
+  /// Validated `http(s)` sign-in URLs intercepted from the remote agent during
+  /// active authentication requests. Never replayed or logged.
+  final Stream<Uri> authBrowserUrls;
+
   final bool Function()? _skippedHistoricalReplay;
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final Future<void> Function()? _waitForReplay;
   final bool Function()? _supportsAgentHandoff;
+  final bool Function()? _supportsPrivateAuthUrlPolling;
   final bool Function()? _isTransportConnected;
   final bool Function({bool resetAttempts})? _reconnectNow;
 
   /// Whether the bridge can serve the agent handoff tools to a session set
   /// up over this attachment. Known once the bridge has said hello.
   bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
+
+  /// Whether sensitive auth-URL polling responses (such as `_x.ai/auth/get_url`)
+  /// are delivered privately without entering bridge replay. Defaults to `true`
+  /// for direct transports without a replay buffer.
+  bool get supportsPrivateAuthUrlPolling =>
+      _supportsPrivateAuthUrlPolling?.call() ?? true;
 
   /// Whether the underlying bridge transport currently has a live handshake.
   bool get isTransportConnected => _isTransportConnected?.call() ?? false;
@@ -351,12 +366,15 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       readStatus: () => transport.readStatus(timeout: defaultRequestTimeout),
       transportStates: transport.states,
       transportErrors: transport.errors,
+      authBrowserUrls: transport.authBrowserUrls,
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
       promptDelivery: transport.promptDelivery,
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
       supportsAgentHandoff: () => transport.supportsAgentHandoff,
+      supportsPrivateAuthUrlPolling: () =>
+          transport.supportsPrivateAuthUrlPolling,
       isTransportConnected: () => transport.isConnected,
       reconnectNow: transport.reconnectNow,
       setBackgroundIngest: ({required background}) =>

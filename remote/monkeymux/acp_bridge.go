@@ -136,6 +136,9 @@ type acpWireMessage struct {
 	// Input frames the bridge took on the connection the hello's
 	// PreviousClientID names, in a hello.
 	PreviousAcceptedInputs *uint64 `json:"previousAcceptedInputs,omitempty"`
+	// Browser-open interception fields; see acp_browser.go.
+	URL   string `json:"url,omitempty"`
+	Token string `json:"token,omitempty"`
 }
 
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
@@ -219,6 +222,7 @@ type acpBridgeClient struct {
 	token          string
 	leaseAware     bool
 	backgroundWork bool
+	openURLAware   bool
 	lastSeen       time.Time
 	acceptedInputs uint64
 	ackedSequence  uint64
@@ -290,22 +294,24 @@ type acpBridge struct {
 	pendingMcpRequests map[string]json.RawMessage
 	// claimedRequests holds provider requests whose answer is being written
 	// to the provider, and whether the provider cancelled one meanwhile.
-	claimedRequests      map[string]bool
-	cancelledRequests    map[string]struct{}
-	cancelledOrder       []string
-	inFlightTurns        map[string]struct{}
-	subagents            map[string]acpSubagentActivity
-	background           acpBackgroundTracker
-	loadingSessions      map[string]string // request ID to session/load root
-	transcript           acpTranscriptState
-	sessionSetupRequests map[string]string
-	setTitleRequests     map[string]acpSetTitleRequest
-	stagedLoadTitles     map[string]map[string]acpStagedTitle
-	sessionTitles        map[string]string
-	sessionTitleSeq      map[string]uint64
-	sessionTitleOrder    []string
-	initializeRequestIDs map[string]struct{}
-	initializeResult     json.RawMessage
+	claimedRequests        map[string]bool
+	cancelledRequests      map[string]struct{}
+	cancelledOrder         []string
+	inFlightTurns          map[string]struct{}
+	inFlightAuthRequests   map[string]struct{}
+	privateResponseClients map[string]string
+	subagents              map[string]acpSubagentActivity
+	background             acpBackgroundTracker
+	loadingSessions        map[string]string // request ID to session/load root
+	transcript             acpTranscriptState
+	sessionSetupRequests   map[string]string
+	setTitleRequests       map[string]acpSetTitleRequest
+	stagedLoadTitles       map[string]map[string]acpStagedTitle
+	sessionTitles          map[string]string
+	sessionTitleSeq        map[string]uint64
+	sessionTitleOrder      []string
+	initializeRequestIDs   map[string]struct{}
+	initializeResult       json.RawMessage
 	// replayReaders counts attach writers still draining a replay snapshot;
 	// while any is active, trimming must not rewrite the shared event array.
 	replayReaders        int
@@ -320,6 +326,8 @@ type acpBridge struct {
 	beforePublishVisible func(acpWireMessage)
 	push                 acpBridgePushSignals
 	socketPath           string
+	browserToken         string
+	browserShimDir       string
 	mcpUi                *mcpUiBridgeState
 	handoff              *handoffBridgeState
 	// Requests the bridge sent to the provider itself; see acp_bridge_host.go.
@@ -382,6 +390,8 @@ func acpCommand(args []string) {
 		acpGCCommand()
 	case "serve":
 		acpServeCommand(args[1:])
+	case "open-url":
+		acpOpenURLCommand(args[1:])
 	default:
 		acpUsageAndExit()
 	}
@@ -890,14 +900,32 @@ func newAcpBridge(
 		}
 	}
 	cmd.Dir = expandedCwd
-	cmd.Env = withForwardedAgentSocket(slices.Clone(os.Environ()))
+	cmdEnv := withForwardedAgentSocket(slices.Clone(os.Environ()))
+	var browserToken, browserShimDir string
+	if socketPath, sockErr := acpSocketPath(id); sockErr == nil {
+		if token, tokErr := newAcpBrowserToken(); tokErr == nil {
+			if shimDir, browserBin, shimErr := prepareAcpBrowserShims(socketPath, token, cmdEnv); shimErr == nil {
+				browserToken = token
+				browserShimDir = shimDir
+				cmdEnv = withAcpBrowserEnvironment(cmdEnv, shimDir, browserBin)
+			}
+		}
+	}
+	cleanupBrowserShimOnErr := func() {
+		if browserShimDir != "" {
+			_ = os.RemoveAll(browserShimDir)
+		}
+	}
+	cmd.Env = cmdEnv
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanupBrowserShimOnErr()
 		return nil, err
 	}
 	stdout, stdoutWriter, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
+		cleanupBrowserShimOnErr()
 		return nil, err
 	}
 	stderrSink, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
@@ -905,6 +933,7 @@ func newAcpBridge(
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stdoutWriter.Close()
+		cleanupBrowserShimOnErr()
 		return nil, err
 	}
 	cmd.Stdout = stdoutWriter
@@ -916,6 +945,7 @@ func newAcpBridge(
 		_ = stdout.Close()
 		_ = stdoutWriter.Close()
 		_ = stderrSink.Close()
+		cleanupBrowserShimOnErr()
 		return nil, err
 	}
 	// Cmd.Wait closes descriptors created by StdoutPipe, which can discard
@@ -926,25 +956,29 @@ func newAcpBridge(
 	now := time.Now()
 	hash := sha256.Sum256([]byte(command))
 	bridge := &acpBridge{
-		id:                   id,
-		providerID:           providerID,
-		provider:             provider,
-		commandHash:          hex.EncodeToString(hash[:]),
-		cwd:                  expandedCwd,
-		cmd:                  cmd,
-		stdin:                stdin,
-		state:                "running",
-		startedAt:            now,
-		lastActivity:         now,
-		clients:              map[string]*acpBridgeClient{},
-		pendingRequests:      map[string]struct{}{},
-		inFlightTurns:        map[string]struct{}{},
-		sessionSetupRequests: map[string]string{},
-		providerDone:         make(chan struct{}),
-		providerReapReady:    make(chan struct{}),
-		providerOutput:       stdout,
-		providerOutputDone:   make(chan struct{}),
-		done:                 make(chan struct{}),
+		id:                     id,
+		providerID:             providerID,
+		provider:               provider,
+		commandHash:            hex.EncodeToString(hash[:]),
+		cwd:                    expandedCwd,
+		cmd:                    cmd,
+		stdin:                  stdin,
+		state:                  "running",
+		startedAt:              now,
+		lastActivity:           now,
+		clients:                map[string]*acpBridgeClient{},
+		pendingRequests:        map[string]struct{}{},
+		inFlightTurns:          map[string]struct{}{},
+		inFlightAuthRequests:   map[string]struct{}{},
+		privateResponseClients: map[string]string{},
+		sessionSetupRequests:   map[string]string{},
+		browserToken:           browserToken,
+		browserShimDir:         browserShimDir,
+		providerDone:           make(chan struct{}),
+		providerReapReady:      make(chan struct{}),
+		providerOutput:         stdout,
+		providerOutputDone:     make(chan struct{}),
+		done:                   make(chan struct{}),
 	}
 	go func() {
 		defer stdout.Close()
@@ -1075,6 +1109,8 @@ func (b *acpBridge) waitForProvider() {
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
+	b.inFlightAuthRequests = map[string]struct{}{}
+	b.privateResponseClients = map[string]string{}
 	b.push.clearActiveTurnsLocked()
 	b.forgetSubagentsLocked()
 	b.forgetBackgroundWorkLocked()
@@ -1628,12 +1664,28 @@ func acpSessionID(raw json.RawMessage) string {
 // returns. Only a successful setup response commits the session identity;
 // failed writes release all registrations.
 func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
+	return b.trackClientRequestFromClient("", envelope)
+}
+
+func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEnvelope) (string, bool) {
 	if len(envelope.ID) == 0 || len(envelope.Method) == 0 {
 		return "", false
 	}
 	id := acpRequestKey(envelope.ID)
 	b.mu.Lock()
 	b.inFlightTurns[id] = struct{}{}
+	if isAcpAuthMethod(envelope.method) {
+		if b.inFlightAuthRequests == nil {
+			b.inFlightAuthRequests = map[string]struct{}{}
+		}
+		b.inFlightAuthRequests[id] = struct{}{}
+	}
+	if isAcpPrivateResponseMethod(envelope.method) {
+		if b.privateResponseClients == nil {
+			b.privateResponseClients = map[string]string{}
+		}
+		b.privateResponseClients[id] = clientID
+	}
 	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
@@ -1672,6 +1724,8 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
+	delete(b.inFlightAuthRequests, id)
+	delete(b.privateResponseClients, id)
 	delete(b.sessionSetupRequests, id)
 	delete(b.setTitleRequests, id)
 	delete(b.stagedLoadTitles, id)
@@ -2225,11 +2279,17 @@ func (b *acpBridge) publish(
 	}
 	var failedMcpUiEntries []*mcpUiServerEntry
 	var hostWaiter chan acpEnvelope
+	privateClientID, isPrivateResponse := "", false
 	if providerResponseID != "" {
 		if hostWaiter = b.hostWaiters[providerResponseID]; hostWaiter != nil {
 			delete(b.hostWaiters, providerResponseID)
 		}
 		delete(b.inFlightTurns, providerResponseID)
+		delete(b.inFlightAuthRequests, providerResponseID)
+		privateClientID, isPrivateResponse = b.privateResponseClients[providerResponseID]
+		if isPrivateResponse {
+			delete(b.privateResponseClients, providerResponseID)
+		}
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
 		b.finishLoadingSessionLocked(providerResponseID)
 		if b.isAcpV2Locked() && !acpResultHasStopReason(envelope.Result) {
@@ -2285,6 +2345,43 @@ func (b *acpBridge) publish(
 			}
 			delete(b.stagedLoadTitles, providerResponseID)
 		}
+	}
+	if isPrivateResponse {
+		b.lastActivity = time.Now()
+		privateMessage := acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     eventType,
+			BridgeID: b.id,
+			Data:     data,
+		}
+		var detachedClient *acpBridgeClient
+		var detachedMcpResponses []json.RawMessage
+		if privateClientID != "" {
+			if client, ok := b.clients[privateClientID]; ok {
+				if !tryEnqueueAcpClient(client, privateMessage) {
+					b.rememberAcceptedInputsLocked(client)
+					delete(b.clients, privateClientID)
+					if b.writerClientID == privateClientID {
+						b.writerClientID = ""
+					}
+					detachedClient = client
+					if len(b.clients) == 0 {
+						detachedMcpResponses = b.failPendingMcpRequestsLocked()
+					}
+				}
+			}
+		}
+		b.mu.Unlock()
+		if hostWaiter != nil {
+			hostWaiter <- envelope
+		}
+		if detachedClient != nil {
+			detachedClient.cancel()
+		}
+		for _, response := range detachedMcpResponses {
+			_ = b.queueProviderInput(response, nil)
+		}
+		return true
 	}
 	b.nextSequence++
 	message := acpWireMessage{
@@ -2551,6 +2648,10 @@ func (b *acpBridge) handleConnection(conn net.Conn) {
 		b.handleHandoffConnection(conn, reader, first)
 		return
 	}
+	if first.Type == acpOpenURLFrameType {
+		b.handleOpenURLConnection(conn, first)
+		return
+	}
 	if first.Type != "hello" || first.Version != acpBridgeProtocolVersion ||
 		(first.BridgeID != "" && first.BridgeID != b.id) {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -2614,6 +2715,7 @@ func (b *acpBridge) handleAttach(
 		token:          lease.token,
 		leaseAware:     lease.aware,
 		backgroundWork: slices.Contains(hello.Capabilities, acpBackgroundWorkCapability),
+		openURLAware:   slices.Contains(hello.Capabilities, acpOpenURLCapability),
 		lastSeen:       now,
 		displaced:      make(chan struct{}),
 	}
@@ -2852,7 +2954,7 @@ func (b *acpBridge) handleAttach(
 				continue
 			case acpClaimForward:
 			}
-			if err := b.forwardInput(message.Data, envelope); err != nil {
+			if err := b.forwardInputFromClient(clientID, message.Data, envelope); err != nil {
 				b.refuseClientInput(client)
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,
@@ -2883,6 +2985,14 @@ func (b *acpBridge) handleAttach(
 // and rewriting a session setup's MCP servers on the way. A frame the provider
 // did not take leaves nothing behind.
 func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) error {
+	return b.forwardInputFromClient("", data, envelope)
+}
+
+func (b *acpBridge) forwardInputFromClient(
+	clientID string,
+	data json.RawMessage,
+	envelope acpEnvelope,
+) error {
 	if route := b.takeHostRoute(envelope); route != nil {
 		// The answer belongs to another bridge's provider.
 		route(data)
@@ -2891,7 +3001,7 @@ func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) err
 	}
 	providerData := data
 	var rollbackMcpServers func()
-	requestID, trackedRequest := b.trackClientRequest(envelope)
+	requestID, trackedRequest := b.trackClientRequestFromClient(clientID, envelope)
 	if isAcpSessionSetupMethod(envelope.method) {
 		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
 			b.rewriteHandoffMcpServers(data, requestID),
@@ -2911,7 +3021,32 @@ func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) err
 		return err
 	}
 	b.observeClientMessage(envelope)
+	if len(envelope.ID) == 0 && bytes.Contains(data, []byte(acpCancelRequestMethod)) {
+		if cancelledID := parseAcpCancelRequestID(data); cancelledID != "" {
+			b.mu.Lock()
+			delete(b.inFlightAuthRequests, cancelledID)
+			b.mu.Unlock()
+		}
+	}
 	return nil
+}
+
+func parseAcpCancelRequestID(raw json.RawMessage) string {
+	var frame struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(raw, &frame) != nil || frame.Method != acpCancelRequestMethod {
+		return ""
+	}
+	var params struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(frame.Params, &params) != nil || len(params.RequestID) == 0 ||
+		string(params.RequestID) == "null" {
+		return ""
+	}
+	return acpRequestKey(params.RequestID)
 }
 
 func replayModeForAttach(
@@ -3402,6 +3537,7 @@ func (b *acpBridge) stop() {
 		b.mu.Unlock()
 		b.closeProviderInput()
 		b.stopProviderProcess()
+		b.cleanupBrowserShims()
 		close(b.done)
 		for _, client := range clients {
 			client.cancel()
@@ -3537,6 +3673,22 @@ func gcAcpArtifactsWithSocketIdentity(runDir string, identify func(string) (sock
 			}
 			continue
 		}
+		if id, ok := strings.CutSuffix(rest, acpBrowserDirSuffix); ok {
+			dirPath := filepath.Join(runDir, name)
+			socket := filepath.Join(runDir, "monkeymux-acp-"+id+".sock")
+			if _, err := os.Lstat(socket); validAcpBridgeID(id) && errors.Is(err, os.ErrNotExist) {
+				switch probeAcpBridgeLifetime(socket) {
+				case acpBridgeLifetimeFree:
+					_ = os.RemoveAll(dirPath)
+				case acpBridgeLifetimeAbsent:
+					if info, statErr := os.Stat(dirPath); statErr == nil &&
+						time.Since(info.ModTime()) >= time.Minute {
+						_ = os.RemoveAll(dirPath)
+					}
+				}
+			}
+			continue
+		}
 		id, ok := strings.CutSuffix(rest, ".sock")
 		if !ok {
 			continue
@@ -3556,8 +3708,10 @@ func gcAcpArtifactsWithSocketIdentity(runDir string, identify func(string) (sock
 			case acpBridgeLifetimeFree:
 				removeSocketPathIfUnchanged(path, identity)
 				_ = os.Remove(acpBridgeLifetimePath(path))
+				_ = os.RemoveAll(acpBridgeBrowserDirForSocket(path))
 			case acpBridgeLifetimeAbsent:
 				removeSocketPathIfUnchanged(path, identity)
+				_ = os.RemoveAll(acpBridgeBrowserDirForSocket(path))
 			}
 			// A held lifetime lock is a live bridge whose accept queue is
 			// full; an unknown one proves nothing. Keep the socket either way.

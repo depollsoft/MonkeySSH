@@ -77,6 +77,7 @@ WINDOWS_GATING_INPUTS = {
     'test/domain/services/domain_services_bundle_6_test.dart',
     'test/domain/services/muse_code_cases.dart',
     'test/domain/services/official_agent_installers_cases.dart',
+    'test/domain/services/ssh_transport_perf_cases.dart',
     'test/domain/services/windows_remote_powershell_cases.dart',
     'test/helpers/powershell_test_helpers.dart',
     'test/scripts/agent_usage_windows_test.cjs',

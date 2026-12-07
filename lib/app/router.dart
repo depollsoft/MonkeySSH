@@ -179,6 +179,8 @@ final routerProvider = Provider<GoRouter>((ref) {
               initialTmuxWindowRequiresVisibleSession:
                   state.uri.queryParameters['notificationTap'] != null ||
                   linkTap != null,
+              openedFromNotification:
+                  state.uri.queryParameters['notificationTap'] != null,
               openedFromLink: linkTap != null,
               startPresetAgent: startPresetAgent,
               initiallyExpandTmuxWindows: initiallyExpandTmuxWindows,

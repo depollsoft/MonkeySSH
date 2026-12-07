@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/kex/kex_dh.dart';
+import 'package:dartssh2/src/kex/kex_mlkem768x25519.dart';
 import 'package:dartssh2/src/kex/kex_nist.dart';
 import 'package:dartssh2/src/kex/kex_x25519.dart';
 import 'package:dartssh2/src/message/msg_debug.dart';
@@ -27,6 +28,7 @@ import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
 import 'package:dartssh2/src/utils/list.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/utils/ssh_compression.dart';
+import 'package:dartssh2/src/utils/windows_aes_gcm.dart';
 import 'package:dartssh2/src/message/msg_ext_info.dart';
 import 'package:dartssh2/src/message/msg_kex.dart';
 import 'package:dartssh2/src/message/msg_kex_dh.dart';
@@ -272,9 +274,11 @@ class SSHTransport {
   /// [_verifiedHostkeyFingerprint] on rekey.
   SSHHostkeyType? _verifiedHostkeyType;
 
-  /// Shared secret derived from the key exchange process. Kept to derive the
-  /// cipher IV, cipher key and MAC key.
-  BigInt? _sharedSecret;
+  /// Shared secret derived from the key exchange process, encoded as the
+  /// exchange hash takes it: an mpint, or a string for the hybrid
+  /// post-quantum exchanges. Kept to derive the cipher IV, cipher key and MAC
+  /// key.
+  Uint8List? _sharedSecret;
 
   /// A [BlockCipher] to encrypt data sent to the other side.
   BlockCipher? _encryptCipher;
@@ -293,6 +297,12 @@ class SSHTransport {
 
   /// Reusable AES-GCM context for packets received from the other side.
   FastAesGcm? _remoteAesGcm;
+
+  /// Raw AES-GCM key for Windows CNG acceleration on outbound packets.
+  Uint8List? _localCipherKey;
+
+  /// Raw AES-GCM key for Windows CNG acceleration on inbound packets.
+  Uint8List? _remoteCipherKey;
 
   /// A [Mac] used to authenticate data sent to the other side.
   Mac? _localMac;
@@ -552,8 +562,9 @@ class SSHTransport {
 
   /// Sends a packet encrypted using AEAD (e.g. AES-GCM).
   ///
-  /// Constructs the packet length and padding directly in the final output
-  /// buffer and encrypts in place with [FastAesGcm] to avoid extra copies.
+  /// Uses Windows CNG acceleration when available; otherwise constructs the
+  /// packet length and padding directly in the final output buffer and encrypts
+  /// in place with [FastAesGcm] to avoid extra copies.
   void _sendAeadPacket(Uint8List data, SSHCipherType cipherType) {
     final paddingLength =
         _alignedPaddingLength(data.length, cipherType.blockSize);
@@ -567,17 +578,29 @@ class SSHTransport {
     // RFC 4253 §6 requires the padding to consist of random bytes.
     fillRandomBytes(packet, 5 + data.length, paddingLength);
 
-    _localAesGcm!.encryptInto(
-      sequence: _localAeadPacketCount++,
-      aad: packet,
-      aadOffset: 0,
-      aadLength: 4,
-      plaintext: packet,
-      plaintextOffset: 4,
-      plaintextLength: packetLength,
-      output: packet,
-      outputOffset: 4,
+    final sequence = _localAeadPacketCount++;
+    final accelerated = tryWindowsAesGcm(
+      key: _localCipherKey!,
+      nonce: _localAesGcm!.prepareNonce(sequence),
+      aad: Uint8List.sublistView(packet, 0, 4),
+      input: Uint8List.sublistView(packet, 4, 4 + packetLength),
+      forEncryption: true,
     );
+    if (accelerated != null) {
+      packet.setRange(4, 4 + packetLength + tagLength, accelerated);
+    } else {
+      _localAesGcm!.encryptInto(
+        sequence: sequence,
+        aad: packet,
+        aadOffset: 0,
+        aadLength: 4,
+        plaintext: packet,
+        plaintextOffset: 4,
+        plaintextLength: packetLength,
+        output: packet,
+        outputOffset: 4,
+      );
+    }
 
     socket.sink.add(packet);
   }
@@ -1123,15 +1146,24 @@ class SSHTransport {
 
     late Uint8List plaintext;
     try {
-      plaintext = _remoteAesGcm!.decrypt(
-        sequence: _remoteAeadPacketCount++,
-        aad: frame,
-        aadOffset: 0,
-        aadLength: 4,
-        ciphertextAndTag: frame,
-        ciphertextOffset: 4,
-        ciphertextAndTagLength: packetLength + tagLength,
+      final sequence = _remoteAeadPacketCount++;
+      final accelerated = tryWindowsAesGcm(
+        key: _remoteCipherKey!,
+        nonce: _remoteAesGcm!.prepareNonce(sequence),
+        aad: Uint8List.sublistView(frame, 0, 4),
+        input: Uint8List.sublistView(frame, 4, totalLength),
+        forEncryption: false,
       );
+      plaintext = accelerated ??
+          _remoteAesGcm!.decrypt(
+            sequence: sequence,
+            aad: frame,
+            aadOffset: 0,
+            aadLength: 4,
+            ciphertextAndTag: frame,
+            ciphertextOffset: 4,
+            ciphertextAndTagLength: packetLength + tagLength,
+          );
     } on InvalidCipherTextException {
       _buffer.skip(totalLength);
       throw SSHPacketError('AEAD authentication failed');
@@ -1269,6 +1301,7 @@ class SSHTransport {
       _localMacType = null;
       _localChaChaCipher = chachaCipher;
       _localAesGcm = null;
+      _localCipherKey = null;
       _encryptCipher = null;
       _localMac = null;
       _localAeadPacketCount = 0;
@@ -1289,6 +1322,7 @@ class SSHTransport {
       _localMacType = null;
       _localChaChaCipher = null;
       _localAesGcm = FastAesGcm(cipherKey, iv);
+      _localCipherKey = cipherKey;
       _encryptCipher = null;
       _localMac = null;
       _localAeadPacketCount = 0;
@@ -1314,6 +1348,7 @@ class SSHTransport {
     _localMacType = macType;
     _localChaChaCipher = null;
     _localAesGcm = null;
+    _localCipherKey = null;
     _encryptCipher = encryptCipher;
     _localMac = mac;
     _localAeadPacketCount = 0;
@@ -1349,6 +1384,7 @@ class SSHTransport {
       _remoteMacType = null;
       _remoteChaChaCipher = chachaCipher;
       _remoteAesGcm = null;
+      _remoteCipherKey = null;
       _decryptCipher = null;
       _remoteMac = null;
       _remoteAeadPacketCount = 0;
@@ -1369,6 +1405,7 @@ class SSHTransport {
       _remoteMacType = null;
       _remoteChaChaCipher = null;
       _remoteAesGcm = FastAesGcm(cipherKey, iv);
+      _remoteCipherKey = cipherKey;
       _decryptCipher = null;
       _remoteMac = null;
       _remoteAeadPacketCount = 0;
@@ -1394,6 +1431,7 @@ class SSHTransport {
     _remoteMacType = macType;
     _remoteChaChaCipher = null;
     _remoteAesGcm = null;
+    _remoteCipherKey = null;
     _decryptCipher = decryptCipher;
     _remoteMac = mac;
     _remoteAeadPacketCount = 0;
@@ -1403,7 +1441,7 @@ class SSHTransport {
   Uint8List _deriveKey(SSHDeriveKeyType keyType, int keySize) {
     return SSHKexUtils.deriveKey(
       digest: _kexType!.createDigest(),
-      sharedSecret: _sharedSecret!,
+      encodedSecret: _sharedSecret!,
       exchangeHash: _exchangeHash!,
       keyType: keyType,
       sessionId: sessionId!,
@@ -1549,6 +1587,8 @@ class SSHTransport {
     if (kex is SSHKexDH) {
       message = SSH_Message_KexDH_Init(e: kex.e);
     } else if (kex is SSHKexECDH) {
+      message = SSH_Message_KexECDH_Init(kex.publicKey);
+    } else if (kex is SSHKexHybrid) {
       message = SSH_Message_KexECDH_Init(kex.publicKey);
     } else {
       throw StateError('No key exchange algorithm negotiated');
@@ -1877,6 +1917,12 @@ class SSHTransport {
       case SSHKexType.x25519Rfc:
         _kex = SSHKexX25519();
         break;
+      // ML-KEM-768 key generation and decapsulation take a few milliseconds
+      // on the VM (about 12 ms compiled to JavaScript), too little to be
+      // worth an isolate, for the same reason as X25519 above.
+      case SSHKexType.mlkem768x25519:
+        _kex = SSHKexMLKem768X25519();
+        break;
       case SSHKexType.nistp256:
         _kex = SSHKexNist.p256();
         break;
@@ -1936,7 +1982,7 @@ class SSHTransport {
     late Uint8List hostSignature;
     late Uint8List serverKexKey;
     late Uint8List clientKexKey;
-    late BigInt sharedSecret;
+    late Uint8List sharedSecret;
 
     if (kex is SSHKexDH) {
       final message = kexType.isGroupExchange
@@ -1947,7 +1993,9 @@ class SSHTransport {
       hostSignature = message.signature;
       serverKexKey = encodeBigInt(message.f);
       clientKexKey = encodeBigInt(kex.e);
-      sharedSecret = await kex.computeSecretAsync(message.f);
+      sharedSecret = SSHKexUtils.encodeMpintSecret(
+        await kex.computeSecretAsync(message.f),
+      );
     } else if (kex is SSHKexECDH) {
       final message = SSH_Message_KexECDH_Reply.decode(payload);
       printTrace?.call('<- $socket: $message');
@@ -1955,7 +2003,20 @@ class SSHTransport {
       hostSignature = message.signature;
       serverKexKey = message.ecdhPublicKey;
       clientKexKey = kex.publicKey;
-      sharedSecret = kex.computeSecret(message.ecdhPublicKey);
+      sharedSecret = SSHKexUtils.encodeMpintSecret(
+        kex.computeSecret(message.ecdhPublicKey),
+      );
+    } else if (kex is SSHKexHybrid) {
+      // Same reply as ECDH; ecdhPublicKey carries S_REPLY.
+      final message = SSH_Message_KexECDH_Reply.decode(payload);
+      printTrace?.call('<- $socket: $message');
+      hostkey = message.hostPublicKey;
+      hostSignature = message.signature;
+      serverKexKey = message.ecdhPublicKey;
+      clientKexKey = kex.publicKey;
+      sharedSecret = SSHKexUtils.encodeStringSecret(
+        kex.computeSecret(message.ecdhPublicKey),
+      );
     } else {
       throw UnimplementedError('$kex');
     }
@@ -1970,7 +2031,7 @@ class SSHTransport {
       hostKey: hostkey,
       clientPublicKey: clientKexKey,
       serverPublicKey: serverKexKey,
-      sharedSecret: sharedSecret,
+      encodedSecret: sharedSecret,
     );
 
     if (!disableHostkeyVerification) {
@@ -2239,7 +2300,8 @@ class SSHTransportTestHooks {
   Uint8List? get verifiedHostkeyFingerprint =>
       _transport._verifiedHostkeyFingerprint;
 
-  set sharedSecret(BigInt? value) => _transport._sharedSecret = value;
+  set sharedSecret(BigInt? value) => _transport._sharedSecret =
+      value == null ? null : SSHKexUtils.encodeMpintSecret(value);
 
   BlockCipher? get encryptCipher => _transport._encryptCipher;
   set encryptCipher(BlockCipher? value) => _transport._encryptCipher = value;

@@ -11,6 +11,7 @@ import 'app_review_demo_service_cases.dart';
 import 'command_output_marker_reader_cases.dart';
 import 'host_setup_checklist_service_cases.dart';
 import 'kitty_clipboard_service_cases.dart';
+import 'ml_kem_kat_cases.dart';
 import 'muse_code_cases.dart';
 import 'port_forward_runtime_service_cases.dart';
 import 'remote_file_edit_session_cases.dart';
@@ -34,6 +35,7 @@ void main() {
   registerDomainServicesCommandOutputMarkerReaderTests();
   registerDomainServicesHostSetupChecklistServiceTests();
   registerDomainServicesKittyClipboardServiceTests();
+  registerDomainServicesMlKemKatTests();
   registerDomainServicesMuseCodeTests();
   registerDomainServicesPortForwardRuntimeServiceTests();
   registerDomainServicesRemoteFileEditSessionTests();

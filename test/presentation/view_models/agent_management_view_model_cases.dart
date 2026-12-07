@@ -728,5 +728,465 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       expect(providerRefreshes, providerRefreshesBefore);
       expect(failures, hasLength(1));
     });
+
+    test('cached open refreshes in the background without locking and lets user actions supersede it', () async {
+      final cachedUsage = {
+        runtimes.first.definition.id: const AgentUsage(
+          status: AgentUsageStatus.available,
+        ),
+      };
+      final backgroundRefresh = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: runtimes, usage: cachedUsage));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => backgroundRefresh.future);
+
+      model.initialize();
+      await pumpEventQueue();
+
+      expect(model.refreshing, isFalse);
+      expect(model.backgroundRefreshing, isTrue);
+      expect(model.isRefreshing, isTrue);
+
+      final target = runtimes.first;
+      final verified = AgentRuntimeInfo(
+        definition: target.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.0',
+        executablePath: target.executablePath,
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          target.definition,
+          update: true,
+          current: target,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'updated',
+          verifiedRuntime: verified,
+        ),
+      );
+
+      await model.runAction(target);
+      expect(model.runtimes.first.installedVersion, '1.1.0');
+      expect(model.backgroundRefreshing, isFalse);
+
+      // Stale background refresh completing later must not clobber the action.
+      backgroundRefresh.complete(runtimes);
+      await pumpEventQueue();
+      expect(model.runtimes.first.installedVersion, '1.1.0');
+    });
+
+    test(
+      'hydrates from disk cache and applies progressive discovery updates',
+      () async {
+        final diskLoaded = Completer<void>();
+        final progressController = StreamController<List<AgentRuntimeInfo>>();
+        addTearDown(progressController.close);
+        final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
+        var hydrated = false;
+        when(() => service.cachedState(session)).thenAnswer(
+          (_) => hydrated ? (runtimes: runtimes, usage: const {}) : null,
+        );
+        when(() => service.ensureDiskCacheLoaded()).thenAnswer((_) async {
+          await diskLoaded.future;
+          hydrated = true;
+        });
+        when(() => service.watchDiscoveryProgress(session))
+            .thenAnswer((_) => progressController.stream);
+        when(
+          () => service.refreshAll(
+            session,
+            onDiscovered: any(named: 'onDiscovered'),
+          ),
+        ).thenAnswer((_) => pendingRefresh.future);
+
+        model.initialize();
+        expect(
+          model.runtimes.every((r) => r.status == AgentRuntimeStatus.checking),
+          isTrue,
+        );
+
+        diskLoaded.complete();
+        await pumpEventQueue();
+        expect(model.runtimes, runtimes);
+        expect(model.refreshing, isFalse);
+        expect(model.backgroundRefreshing, isTrue);
+
+        final partial = [
+          AgentRuntimeInfo(
+            definition: runtimes.first.definition,
+            status: AgentRuntimeStatus.installed,
+            installedVersion: '2.0.0',
+            executablePath: '/usr/local/bin/claude',
+          ),
+          for (final rest in runtimes.skip(1))
+            AgentRuntimeInfo(
+              definition: rest.definition,
+              status: AgentRuntimeStatus.checking,
+            ),
+        ];
+        progressController.add(partial);
+        await pumpEventQueue();
+        expect(model.runtimes.first.installedVersion, '2.0.0');
+        // Unresolved checking slots preserve already-hydrated cached rows.
+        expect(model.runtimes[1], runtimes[1]);
+
+        pendingRefresh.complete(runtimes);
+        await pumpEventQueue();
+      },
+    );
+
+    test('merges persisted snapshot into unresolved slots when progress arrives before disk hydration', () async {
+      final threeRuntimes = [
+        for (final definition in agentCliRuntimeDefinitions.take(3))
+          AgentRuntimeInfo(
+            definition: definition,
+            status: AgentRuntimeStatus.updateAvailable,
+            installedVersion: '1.0',
+            latestVersion: '2.0',
+            managedByPackageManager: true,
+          ),
+      ];
+      final diskLoaded = Completer<void>();
+      final progressController = StreamController<List<AgentRuntimeInfo>>();
+      addTearDown(progressController.close);
+      final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
+      var hydrated = false;
+      when(() => service.cachedState(session)).thenAnswer(
+        (_) => hydrated ? (runtimes: threeRuntimes, usage: const {}) : null,
+      );
+      when(() => service.ensureDiskCacheLoaded()).thenAnswer((_) async {
+        await diskLoaded.future;
+        hydrated = true;
+      });
+      when(() => service.watchDiscoveryProgress(session))
+          .thenAnswer((_) => progressController.stream);
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pendingRefresh.future);
+
+      model.initialize();
+      await pumpEventQueue();
+      expect(model.refreshing, isTrue);
+      expect(model.backgroundRefreshing, isFalse);
+
+      // Fast installed and absent agents stream before disk hydration completes.
+      final discoveredFirst = AgentRuntimeInfo(
+        definition: threeRuntimes[0].definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0.0',
+        executablePath: '/usr/local/bin/claude',
+      );
+      final discoveredSecond = AgentRuntimeInfo(
+        definition: threeRuntimes[1].definition,
+        status: AgentRuntimeStatus.notInstalled,
+      );
+      progressController.add([
+        discoveredFirst,
+        discoveredSecond,
+        AgentRuntimeInfo(
+          definition: threeRuntimes[2].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ]);
+      await pumpEventQueue();
+      expect(model.runtimes[0], discoveredFirst);
+      expect(model.runtimes[1], discoveredSecond);
+      expect(model.runtimes[2].status, AgentRuntimeStatus.checking);
+      expect(model.refreshing, isTrue);
+
+      // Disk hydration fills the unresolved slot without clobbering the
+      // discovered rows, and unlocks controls by switching to background refresh.
+      diskLoaded.complete();
+      await pumpEventQueue();
+      expect(model.runtimes[0], discoveredFirst);
+      expect(model.runtimes[1], discoveredSecond);
+      expect(model.runtimes[2], threeRuntimes[2]);
+      expect(model.refreshing, isFalse);
+      expect(model.backgroundRefreshing, isTrue);
+
+      pendingRefresh.complete(threeRuntimes);
+      await pumpEventQueue();
+    });
+
+    test('re-runs usage when discovery finds a newer version at the same executable path', () async {
+      final opencodeDef = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:opencode',
+      );
+      final cachedV1 = [
+        AgentRuntimeInfo(
+          definition: opencodeDef,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '1.2.0',
+          executablePath: '/usr/local/bin/opencode',
+        ),
+      ];
+      final discoveredV2 = [
+        AgentRuntimeInfo(
+          definition: opencodeDef,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0.0',
+          executablePath: '/usr/local/bin/opencode',
+        ),
+      ];
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: cachedV1, usage: const {}));
+      final metadata = Completer<List<AgentRuntimeInfo>>();
+      final readVersions = <String?>[];
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).thenAnswer((invocation) async {
+        final passed =
+            invocation.positionalArguments[1] as List<AgentRuntimeInfo>;
+        readVersions.add(passed.single.installedVersion);
+        return {
+          opencodeDef.id: const AgentUsage(status: AgentUsageStatus.available),
+        };
+      });
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((invocation) async {
+        (invocation.namedArguments[#onDiscovered]
+            as void Function(List<AgentRuntimeInfo>))(discoveredV2);
+        return metadata.future;
+      });
+
+      model.initialize();
+      await pumpEventQueue();
+      metadata.complete(discoveredV2);
+      await pumpEventQueue();
+
+      expect(readVersions, ['1.2.0', '2.0.0']);
+    });
+
+    test('resumes background discovery when runAction verifies in place while checking rows remain', () async {
+      final partialCached = [
+        runtimes.first,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ];
+      final firstRefresh = Completer<List<AgentRuntimeInfo>>();
+      final resumedRefresh = Completer<List<AgentRuntimeInfo>>();
+      var refreshCalls = 0;
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: partialCached, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) {
+        refreshCalls++;
+        return refreshCalls == 1 ? firstRefresh.future : resumedRefresh.future;
+      });
+
+      model.initialize();
+      await pumpEventQueue();
+      expect(refreshCalls, 1);
+      expect(model.backgroundRefreshing, isTrue);
+
+      final verified = AgentRuntimeInfo(
+        definition: runtimes.first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.0',
+        executablePath: runtimes.first.executablePath,
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          runtimes.first.definition,
+          update: true,
+          current: runtimes.first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'updated',
+          verifiedRuntime: verified,
+        ),
+      );
+
+      await model.runAction(runtimes.first);
+      await pumpEventQueue();
+
+      expect(model.runtimes.first, verified);
+      expect(refreshCalls, 2);
+      expect(model.busy, isFalse);
+      expect(model.refreshing, isFalse);
+      expect(model.backgroundRefreshing, isTrue);
+
+      // Stale first refresh completing must be ignored.
+      firstRefresh.complete(runtimes);
+      await pumpEventQueue();
+      expect(model.runtimes.first, verified);
+      expect(model.runtimes[1].status, AgentRuntimeStatus.checking);
+
+      // Resumed refresh resolves the remaining checking row.
+      final resolved = [
+        verified,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.notInstalled,
+        ),
+      ];
+      resumedRefresh.complete(resolved);
+      await pumpEventQueue();
+
+      expect(model.runtimes, resolved);
+      expect(model.backgroundRefreshing, isFalse);
+    });
+
+    test('resumes background discovery when updateAll or recheck finishes with checking rows remaining', () async {
+      final partialCached = [
+        runtimes.first,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ];
+      final firstRefresh = Completer<List<AgentRuntimeInfo>>();
+      final afterUpdateAll = Completer<List<AgentRuntimeInfo>>();
+      final afterRecheck = Completer<List<AgentRuntimeInfo>>();
+      var refreshCalls = 0;
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: partialCached, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) {
+        refreshCalls++;
+        return switch (refreshCalls) {
+          1 => firstRefresh.future,
+          2 => afterUpdateAll.future,
+          _ => afterRecheck.future,
+        };
+      });
+
+      model.initialize();
+      await pumpEventQueue();
+      expect(refreshCalls, 1);
+
+      final verified = AgentRuntimeInfo(
+        definition: runtimes.first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.0',
+        executablePath: runtimes.first.executablePath,
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          runtimes.first.definition,
+          update: true,
+          current: runtimes.first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'updated',
+          verifiedRuntime: verified,
+        ),
+      );
+
+      await model.updateAll();
+      await pumpEventQueue();
+      expect(refreshCalls, 2);
+      expect(model.backgroundRefreshing, isTrue);
+
+      // Supersede the resumed refresh with recheck before it completes.
+      final rechecked = AgentRuntimeInfo(
+        definition: runtimes.first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '1.1.1',
+        executablePath: runtimes.first.executablePath,
+        managedByPackageManager: true,
+      );
+      when(() => service.inspect(session, runtimes.first.definition))
+          .thenAnswer((_) async => rechecked);
+
+      await model.recheck(verified);
+      await pumpEventQueue();
+      expect(refreshCalls, 3);
+      expect(model.backgroundRefreshing, isTrue);
+      expect(model.runtimes.first, rechecked);
+
+      final resolved = [
+        rechecked,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.notInstalled,
+        ),
+      ];
+      afterRecheck.complete(resolved);
+      await pumpEventQueue();
+
+      expect(model.runtimes, resolved);
+      expect(model.backgroundRefreshing, isFalse);
+    });
+
+    test('failed refresh converts unresolved checking rows to failed while preserving known rows', () async {
+      final partialCached = [
+        runtimes.first,
+        AgentRuntimeInfo(
+          definition: runtimes[1].definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+      ];
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: partialCached, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer(
+        (_) async => [
+          for (final runtime in partialCached)
+            AgentRuntimeInfo(
+              definition: runtime.definition,
+              status: AgentRuntimeStatus.failed,
+              message: 'Host offline.',
+            ),
+        ],
+      );
+
+      model.initialize();
+      await pumpEventQueue();
+
+      expect(model.refreshError, 'Host offline.');
+      expect(model.runtimes.first, runtimes.first);
+      expect(model.runtimes[1].status, AgentRuntimeStatus.failed);
+      expect(model.runtimes[1].message, 'Host offline.');
+      expect(model.isRefreshing, isFalse);
+    });
   });
 }

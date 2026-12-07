@@ -83,15 +83,62 @@ List<AcpAuthMethod> displayableAcpAuthMethods(
   ),
 );
 
+/// Details of a sign-in URL redirected from a remote agent to this device's
+/// browser during an active `agent` authentication flow.
+///
+/// Sign-in URLs and device codes are displayed to the user only and are never
+/// logged or persisted.
+@immutable
+final class AcpAuthBrowserLaunch {
+  /// Creates a browser-launch notification for the sign-in sheet.
+  const AcpAuthBrowserLaunch({
+    required this.uri,
+    required this.launched,
+    required this.hasLoopbackTarget,
+    required this.loopbackForwarded,
+    required this.loopbackBindFailed,
+    required this.usedInAppBrowser,
+    required this.reopen,
+    this.userCode,
+  });
+
+  /// Validated `http(s)` sign-in URL to open on this device.
+  final Uri uri;
+
+  /// Whether the automatic launch attempt succeeded.
+  final bool launched;
+
+  /// Whether the URL references a remote loopback OAuth callback port.
+  final bool hasLoopbackTarget;
+
+  /// Whether an ephemeral SSH local tunnel is forwarding the callback port.
+  final bool loopbackForwarded;
+
+  /// Whether binding the local callback port failed.
+  final bool loopbackBindFailed;
+
+  /// Whether the URL opened in an in-app browser sheet on mobile.
+  final bool usedInAppBrowser;
+
+  /// Optional one-time device confirmation code extracted from the flow.
+  final String? userCode;
+
+  /// Re-opens [uri] on this device using the active browser sign-in session.
+  final Future<bool> Function() reopen;
+}
+
 /// Runs an `agent` method's `authenticate` request on the live connection.
 ///
 /// Completes with `null` on success or a safe, displayable error. It never
 /// throws, so a caller may stop waiting (cancel) without leaving an unhandled
 /// asynchronous error behind. Cancelling [cancellation] also tells the agent,
-/// with `$/cancel_request`, to stop its login flow.
+/// with `$/cancel_request`, to stop its login flow. When the agent triggers a
+/// sign-in URL, [onBrowserLaunch] reports the device-side browser launch so
+/// the UI can offer manual reopen/copy actions and display any device code.
 typedef AcpAgentAuthenticator = Future<AcpSessionError?> Function(
   AcpAuthMethod method, {
   AcpRequestCancellation? cancellation,
+  void Function(AcpAuthBrowserLaunch launch)? onBrowserLaunch,
 });
 
 /// Asks the UI how to satisfy an agent's authentication requirement while a

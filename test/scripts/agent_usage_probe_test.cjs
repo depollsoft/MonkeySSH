@@ -326,7 +326,7 @@ test('RPC rejects a closed process without a response', async t => {
   await assert.rejects(rpc('agent', [], 'account/get', false, false), /unavailable/);
 });
 
-const {grokUsage, cursorUsage, antigravityUsage, openclawUsage, codexOAuthUsage,
+const {grok, grokUsage, cursorUsage, antigravityUsage, openclawUsage, codexOAuthUsage,
   copilotOAuthUsage, openrouterUsage, nousUsage, multiProvider, configuredAccounts} = require('../../assets/scripts/agent_usage_probe.cjs');
 
 test('Grok prefers current credits and keeps on-demand and prepaid separate', () => {
@@ -346,6 +346,116 @@ test('Grok prefers current credits and keeps on-demand and prepaid separate', ()
   assert.equal(legacy.usedPercent, 20);
   assert.equal(legacy.used, 20);
   assert.equal(legacy.limit, 100);
+});
+
+test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non-reported statuses', async () => {
+  const weekly = grokUsage({
+    status: 'ok',
+    planUsage: {
+      period: 'weekly',
+      usedPercent: 37.5,
+      resetsAtMs: 1800000000000,
+      onDemand: {type: 'limited', usedCents: 1250, limitCents: 5000},
+    },
+  });
+  assert.deepEqual(weekly.windows, [
+    {label: 'Weekly limit', usedPercent: 37.5, resetsAt: '2027-01-15T08:00:00.000Z'},
+    {label: 'On-demand spending', used: 12.5, limit: 50, unit: 'USD',
+      resetsAt: '2027-01-15T08:00:00.000Z', usedPercent: 25},
+  ]);
+
+  const monthly = grokUsage({
+    status: 'ok',
+    plan: {period: 'monthly', usedPercent: 18, resetsAtMs: 1800000000000},
+    onDemand: {type: 'unlimited', usedCents: 300},
+  });
+  assert.deepEqual(monthly.windows, [
+    {label: 'Monthly limit', usedPercent: 18, resetsAt: '2027-01-15T08:00:00.000Z'},
+  ]);
+
+  for (const status of ['managedByTeam', 'apiKey', 'modelEndpoint', 'selfMetered', 'noBillingData']) {
+    assert.deepEqual(grokUsage({status}), {windows: [], status: 'notReported'});
+  }
+
+  // Prefers `grok --no-auto-update usage --json` when available.
+  let cliArgs = null;
+  const fromCli = await grok('/opt/grok/bin/grok', undefined, {
+    run: async (_exe, args) => {
+      cliArgs = args;
+      return {status: 'ok', period: 'weekly', usedPercent: 15, resetsAtMs: 1800000000000};
+    },
+    fetch: async () => { throw new Error('should not call legacy endpoint'); },
+  });
+  assert.deepEqual(cliArgs, ['--no-auto-update', 'usage', '--json']);
+  assert.equal(fromCli.windows[0].label, 'Weekly limit');
+  assert.equal(fromCli.windows[0].usedPercent, 15);
+
+  // Falls back to legacy ~/.grok/auth.json + billing proxy for Grok 1.x.
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-legacy-usage-'));
+  const prevHome = process.env.GROK_HOME;
+  try {
+    process.env.GROK_HOME = dir;
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+      'https://auth.x.ai::session': {key: 'token-1'},
+    }));
+    let cliTimeout = null;
+    let fetchTimeout = null;
+    const fromLegacy = await grok('/opt/grok/bin/grok', undefined, {
+      run: async (_exe, _args, _parse, timeoutMs) => {
+        cliTimeout = timeoutMs;
+        throw new Error('unavailable');
+      },
+      fetch: async (_url, options) => {
+        fetchTimeout = options.timeoutMs;
+        return {config: {creditUsagePercent: 64}};
+      },
+    });
+    assert.equal(fromLegacy.windows[0].label, 'Included credits');
+    assert.equal(fromLegacy.windows[0].usedPercent, 64);
+    assert.ok(cliTimeout > 0 && cliTimeout <= 6000, `expected bounded CLI timeout, got ${cliTimeout}`);
+    assert.ok(fetchTimeout > 0 && fetchTimeout <= 8000, `expected bounded fallback timeout, got ${fetchTimeout}`);
+    assert.ok(cliTimeout + fetchTimeout <= 14000, `expected shared timeout budget <= 14s, got ${cliTimeout} + ${fetchTimeout}`);
+
+    // Fallback receives only the remaining shared budget after a slow CLI probe.
+    let slowFetchTimeout = null;
+    const fromSlowFallback = await grok('/opt/grok/bin/grok', undefined, {
+      timeoutMs: 1200,
+      cliTimeoutMs: 600,
+      run: async () => {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        throw new Error('unavailable');
+      },
+      fetch: async (_url, options) => {
+        slowFetchTimeout = options.timeoutMs;
+        return {config: {creditUsagePercent: 25}};
+      },
+    });
+    assert.equal(fromSlowFallback.windows[0].usedPercent, 25);
+    assert.ok(slowFetchTimeout > 250 && slowFetchTimeout <= 1100, `expected remaining budget, got ${slowFetchTimeout}`);
+
+    // Exhausting the shared budget during the CLI attempt skips the fallback fetch.
+    let fetchCalled = false;
+    await assert.rejects(
+      grok('/opt/grok/bin/grok', undefined, {
+        timeoutMs: 300,
+        cliTimeoutMs: 300,
+        run: async () => {
+          await new Promise(resolve => setTimeout(resolve, 80));
+          throw new Error('unavailable');
+        },
+        fetch: async () => {
+          fetchCalled = true;
+          return {config: {creditUsagePercent: 10}};
+        },
+      }),
+      /timeout/,
+    );
+    assert.equal(fetchCalled, false);
+  } finally {
+    prevHome == null ? delete process.env.GROK_HOME : process.env.GROK_HOME = prevHome;
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
 });
 
 test('Cursor reports a restriction without inventing a percentage', () => {
@@ -1006,6 +1116,53 @@ test('OpenCode 2 asks its own server for the active Console sign-in once', async
   const failed = await multiProvider('opencode', accounts.slice(0, 1),
     openCodeReader('/opt/opencode', true, async () => { throw new Error('unavailable'); }));
   assert.deepEqual(failed.notices, [{provider: 'OpenCode', status: 'unavailable'}]);
+});
+
+test('version hints optimize OpenCode and only reject old Antigravity builds early', async t => {
+  const {antigravityCli, openCodeAccounts} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const openCodeCalls = [];
+  const runOpenCode = async (executable, args) => {
+    openCodeCalls.push([executable, ...args]);
+    throw new Error('unavailable');
+  };
+  // OpenCode 1 hint skips both `auth export` and `--version`.
+  assert.equal(await openCodeAccounts('/opt/opencode', runOpenCode, '1.9.4'), null);
+  assert.deepEqual(openCodeCalls, []);
+  // OpenCode 2 hint skips `--version` after a failed `auth export`.
+  await assert.rejects(openCodeAccounts('/opt/opencode', runOpenCode, '2.1.0'), /unavailable/);
+  assert.deepEqual(openCodeCalls, [['/opt/opencode', 'auth', 'export', '--standalone']]);
+
+  t.mock.method(require('node:child_process'), 'spawn', () => {
+    throw new Error('spawn must not be called when live --version rejects headless /usage');
+  });
+
+  // Antigravity below 1.1.11 skips `--version` and returns null immediately.
+  let agyVersionCalled = false;
+  assert.equal(
+    await antigravityCli('/opt/agy', async () => {
+      agyVersionCalled = true;
+      return '1.5.0';
+    }, Date.now() + 5000, 1000, undefined, '1.1.10'),
+    null,
+  );
+  assert.equal(agyVersionCalled, false);
+
+  // Normalized desktop-launcher hints (e.g. `1.107.0`) and stale positive hints
+  // must still validate raw live `--version` output and never spawn `-p /usage`.
+  for (const [hint, liveOutput] of [
+    ['1.107.0', '1.107.0\nabcdef1234567890\narm64'],
+    ['1.5.14', '1.1.10\n'],
+  ]) {
+    const versionCalls = [];
+    assert.equal(
+      await antigravityCli('/opt/agy', async (executable, args) => {
+        versionCalls.push([executable, ...args]);
+        return liveOutput;
+      }, Date.now() + 5000, 1000, undefined, hint),
+      null,
+    );
+    assert.deepEqual(versionCalls, [['/opt/agy', '--version']]);
+  }
 });
 
 // Isolated subprocess and loopback tests that do not mutate process-global

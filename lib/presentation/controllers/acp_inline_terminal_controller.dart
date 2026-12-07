@@ -336,7 +336,11 @@ class AcpInlineTerminalSession extends ChangeNotifier {
   int _parseBacklogChars = 0;
   int _parseBacklogOffset = 0;
   bool _outputPausedForBackpressure = false;
+  bool _settledResizeNotifyScheduled = false;
+  final _scratchCell = CellData.empty();
 
+  static const int _decorationFlags =
+      CellAttr.underline | CellAttr.strikethrough | CellAttr.overline;
   static const int _parseSliceMaxChars = 16 * 1024;
   static const int _parseFrameBudgetMicros = 4000;
   static const int _backpressureHighWaterChars = 128 * 1024;
@@ -417,6 +421,59 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Number of leading terminal rows that hold output once the command has
+  /// settled, or `null` while it is starting or running.
+  ///
+  /// Also `null` when the output may not start at the top row of the viewport
+  /// (rows scrolled into scrollback, or the alternate screen is still active)
+  /// or holds images, placed or still decoding, which are not cells, so the
+  /// card keeps its full viewport. A row counts as empty when nothing in it
+  /// paints: no text, no background color or inverse video, and no line
+  /// decoration.
+  int? get settledOutputRows {
+    if (isActive) return null;
+    final buffer = terminal.buffer;
+    if (terminal.isUsingAltBuffer ||
+        buffer.scrollBack > 0 ||
+        buffer.graphics.hasPlacements) {
+      return null;
+    }
+    final lines = buffer.lines;
+    // An image still decoding has no placement yet, only an anchor in its row.
+    for (var row = 0; row < lines.length; row++) {
+      if (buffer.graphics
+          .physicalPlacementAnchorsInLine(lines[row])
+          .isNotEmpty) {
+        return null;
+      }
+    }
+    final rows = lines.length < terminal.viewHeight
+        ? lines.length
+        : terminal.viewHeight;
+    for (var row = rows - 1; row >= 0; row--) {
+      if (_rowHasOutput(lines[row])) return row + 1;
+    }
+    return 0;
+  }
+
+  bool _rowHasOutput(BufferLine line) {
+    if (line.getText().trim().isNotEmpty) return true;
+    final cell = _scratchCell;
+    for (var column = 0; column < line.length; column++) {
+      line.getCellData(column, cell);
+      if ((cell.background & CellColor.typeMask) != CellColor.normal ||
+          cell.flags & CellAttr.inverse != 0) {
+        return true;
+      }
+      // Underline, strikethrough and overline draw across written spaces.
+      if (cell.flags & _decorationFlags != 0 &&
+          cell.content & CellContent.codepointMask != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Extracts a plain-text copy of the current terminal buffer, joining
   /// soft-wrapped rows and trimming trailing empty lines.
   String plainTextSnapshot() {
@@ -467,6 +524,16 @@ class AcpInlineTerminalSession extends ChangeNotifier {
       return;
     }
     _process?.resize(_columns, _rows);
+    if (!isActive && !_settledResizeNotifyScheduled) {
+      // A resize can reflow settled output onto more or fewer rows. onResize
+      // runs during layout and before the buffers reflow, so tell listeners
+      // afterwards to refit the card.
+      _settledResizeNotifyScheduled = true;
+      scheduleMicrotask(() {
+        _settledResizeNotifyScheduled = false;
+        if (!_disposed && !isActive) notifyListeners();
+      });
+    }
   }
 
   void _sendText(String text) {

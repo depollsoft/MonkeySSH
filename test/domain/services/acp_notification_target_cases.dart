@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -219,6 +220,42 @@ void registerAcpNotificationTargetTests() {
         ],
         listWindows: (_, _) async => [bridgeWindow],
       );
+      expect(result, 2);
+    });
+
+    test('skips sessions that have started closing', () async {
+      final closingClient = MockSshClient();
+      when(closingClient.close).thenAnswer((_) async {});
+      final closingSession =
+          SshSession(
+              client: closingClient,
+              connectionId: 1,
+              hostId: 7,
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'test',
+              ),
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'workspace-1'
+            ..activeNativeAcpSessionKey = target;
+      final closeFuture = closingSession.close();
+
+      final liveSession = connection(2);
+      final queried = <int>[];
+      final result = await resolveAcpNotificationConnection(
+        target: target,
+        sessions: [closingSession, liveSession],
+        listWindows: (session, _) async {
+          queried.add(session.connectionId);
+          return [window];
+        },
+      );
+      await closeFuture;
+
+      expect(closingSession.isClosing, isTrue);
+      expect(queried, [2]);
       expect(result, 2);
     });
   });
