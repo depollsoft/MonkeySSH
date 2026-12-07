@@ -1199,11 +1199,24 @@ func anyBackendIsCopilot(agentID, agentName string) bool {
 	}
 }
 
+var anyUserMessageSeq atomic.Uint64
+
 type anyProvisionalSteer struct {
-	seq      int
-	frames   [][]byte
-	toClient bool
-	accepted bool
+	seq       int
+	messageID string
+	frames    [][]byte
+	toClient  bool
+	accepted  bool
+}
+
+type anyFlushedSteer struct {
+	messageID  string
+	startFrame int
+	frameCount int
+}
+
+func isAnyPreAdmissionError(err *anyRPCError) bool {
+	return err != nil && (err.Code == -32600 || err.Code == -32601 || err.Code == -32602)
 }
 
 // anyConcurrentTurn tracks overlapping v1 session/prompt RPCs for backends
@@ -1221,6 +1234,7 @@ type anyConcurrentTurn struct {
 	failure       *anyRPCError
 	provisional   []anyProvisionalSteer
 	publishedSeqs []int
+	flushed       map[int]anyFlushedSteer
 }
 
 func (t *anyConcurrentTurn) markStartedLocked(ok bool) {
@@ -1882,9 +1896,9 @@ func (a *anyAgentRouter) publishBatch(session *anySession, frames [][]byte, via 
 	a.publishBatchLocked(session, frames, via, toClient)
 }
 
-func (a *anyAgentRouter) publishBatchLocked(session *anySession, frames [][]byte, via *anyBackend, toClient bool) {
+func (a *anyAgentRouter) publishBatchLocked(session *anySession, frames [][]byte, via *anyBackend, toClient bool) int {
 	if len(frames) == 0 {
-		return
+		return 0
 	}
 	for _, frame := range frames {
 		if toClient {
@@ -1893,10 +1907,12 @@ func (a *anyAgentRouter) publishBatchLocked(session *anySession, frames [][]byte
 		a.store.appendUpdate(session.id, frame)
 	}
 	a.mu.Lock()
+	startFrame := session.items.frames
 	for _, frame := range frames {
 		session.items.add(frame, session.id, via)
 	}
 	a.mu.Unlock()
+	return startFrame
 }
 
 func (a *anyAgentRouter) flushProvisionalSteers(session *anySession, backend *anyBackend) {
@@ -1911,7 +1927,19 @@ func (a *anyAgentRouter) flushProvisionalSteers(session *anySession, backend *an
 	entries := turn.takeAllProvisionalLocked()
 	a.mu.Unlock()
 	for _, entry := range entries {
-		a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
+		startFrame := a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
+		if !entry.accepted {
+			a.mu.Lock()
+			if turn.flushed == nil {
+				turn.flushed = map[int]anyFlushedSteer{}
+			}
+			turn.flushed[entry.seq] = anyFlushedSteer{
+				messageID:  entry.messageID,
+				startFrame: startFrame,
+				frameCount: len(entry.frames),
+			}
+			a.mu.Unlock()
+		}
 	}
 }
 
@@ -1920,13 +1948,36 @@ func (a *anyAgentRouter) settleProvisionalSteer(
 	backend *anyBackend,
 	turn *anyConcurrentTurn,
 	seq int,
-	accepted bool,
+	rpcErr *anyRPCError,
 ) {
 	session.emit.Lock()
 	defer session.emit.Unlock()
 	a.mu.Lock()
-	entries := turn.settleProvisionalLocked(seq, accepted)
+	var retract *anyFlushedSteer
+	if rpcErr == nil {
+		delete(turn.flushed, seq)
+	} else if flushed, ok := turn.flushed[seq]; ok {
+		delete(turn.flushed, seq)
+		if isAnyPreAdmissionError(rpcErr) {
+			copyFlushed := flushed
+			retract = &copyFlushed
+			turn.publishedSeqs = slices.DeleteFunc(turn.publishedSeqs, func(s int) bool { return s == seq })
+			for otherSeq, other := range turn.flushed {
+				if other.startFrame > flushed.startFrame {
+					other.startFrame -= flushed.frameCount
+					turn.flushed[otherSeq] = other
+				}
+			}
+		}
+	}
+	entries := turn.settleProvisionalLocked(seq, rpcErr == nil)
 	a.mu.Unlock()
+	if retract != nil {
+		a.store.removeMessage(session.id, retract.messageID)
+		a.mu.Lock()
+		session.items.removeUserMessage(retract.messageID, retract.startFrame, retract.frameCount)
+		a.mu.Unlock()
+	}
 	for _, entry := range entries {
 		a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
 	}
@@ -2365,7 +2416,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	}
 
 	stamp := time.Now().UnixNano()
-	messageID := fmt.Sprintf("monkeymux-any-user-%d", stamp)
+	messageID := fmt.Sprintf("monkeymux-any-user-%d-%d", stamp, anyUserMessageSeq.Add(1))
 	stored := make([][]byte, 0, len(blocks))
 	for _, block := range blocks {
 		stored = append(stored, anyUpdateFrame(session.id, "user_message_chunk", messageID, block))
@@ -2396,13 +2447,14 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 		turn.nextSeq++
 		turn.inFlight++
 		turn.provisional = append(turn.provisional, anyProvisionalSteer{
-			seq:    seq,
-			frames: stored,
+			seq:       seq,
+			messageID: messageID,
+			frames:    stored,
 		})
 		reserved = true
 		return nil
 	}, func(reply anyFrame) {
-		a.settleProvisionalSteer(session, backend, turn, seq, reply.Error == nil)
+		a.settleProvisionalSteer(session, backend, turn, seq, reply.Error)
 	}, func() {
 		if backend.process != nil {
 			go backend.process.stop()
@@ -2411,7 +2463,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	late := failure == errAnyLateResponded && handle != nil
 	if failure != nil && !late {
 		if reserved {
-			a.settleProvisionalSteer(session, backend, turn, seq, false)
+			a.settleProvisionalSteer(session, backend, turn, seq, failure)
 			a.mu.Lock()
 			turn.cancelReservationLocked()
 			a.mu.Unlock()
@@ -2458,7 +2510,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	}
 
 	result, rpcErr := handle.wait()
-	a.settleProvisionalSteer(session, backend, turn, seq, rpcErr == nil)
+	a.settleProvisionalSteer(session, backend, turn, seq, rpcErr)
 	a.mu.Lock()
 	turn.finishLocked(seq, result, rpcErr)
 	a.mu.Unlock()

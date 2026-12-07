@@ -44,6 +44,9 @@ type anyTestAgent struct {
 	// promptBurstAfterError, when non-empty, is emitted as an agent_message_chunk
 	// in the same write immediately after a promptErrors response with no delay.
 	promptBurstAfterError string
+	// promptBurstBeforeError, when non-empty on a gated promptErrors call, is
+	// emitted as an agent_message_chunk before waiting on the gate to reply.
+	promptBurstBeforeError string
 	// promptStarted receives a signal when a prompt arrives, when non-nil.
 	promptStarted chan struct{}
 	// permissionSent receives a signal when ask sends session/request_permission.
@@ -255,6 +258,7 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				}
 				noOutput := promptIndex < len(a.promptNoOutput) && a.promptNoOutput[promptIndex]
 				burstAfterError := a.promptBurstAfterError
+				burstBeforeError := a.promptBurstBeforeError
 				permissionSent := a.permissionSent
 				blockInput := a.blockInputAfterPrompt
 				a.mu.Unlock()
@@ -271,6 +275,9 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 								case promptStarted <- struct{}{}:
 								default:
 								}
+							}
+							if burstBeforeError != "" {
+								update(session, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}`, burstBeforeError))
 							}
 							<-holdPrompt
 							write(`{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"busy"}}`, id, promptErrCode)
@@ -1650,6 +1657,111 @@ func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
 			t.Fatalf("rejected steer leaked into handoff history:\n%s", gotBeta)
 		}
 		if !strings.Contains(gotBeta, "original turn output after rejection") {
+			t.Fatalf("original turn output missing from handoff history:\n%s", gotBeta)
+		}
+	})
+
+	t.Run("flushed steer retracts from session log and handoff on pre-admission rejection", func(t *testing.T) {
+		dir := t.TempDir()
+		gateP1 := make(chan struct{})
+		gateS1 := make(chan struct{})
+		started := make(chan struct{}, 2)
+		copilot := &anyTestAgent{
+			id:                     "copilot",
+			setup:                  anyTestAlphaSetup,
+			initExtra:              `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
+			promptGates:            []chan struct{}{gateP1, gateS1},
+			promptErrors:           []int{0, -32602},
+			promptBurstBeforeError: "original output before rejection",
+			promptStarted:          started,
+		}
+		beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+		rig := newAnyTestRig(t, dir, copilot, beta)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, createdResult.SessionID)
+		<-started
+
+		rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"rejected after output"}]}}`, createdResult.SessionID)
+		anyTestContains(t, string(rig.answer("st1").Result), `"outcome":"injected"`)
+		<-started
+
+		// Wait until the original-turn chunk reaches the client, confirming
+		// flushProvisionalSteers already published S1 to store and items.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			select {
+			case frame := <-rig.frames:
+				if strings.Contains(string(frame.Params), "original output before rejection") {
+					goto flushed
+				}
+			case <-time.After(time.Until(deadline)):
+				t.Fatal("timed out waiting for original output before rejection")
+			}
+		}
+	flushed:
+
+		// Reject S1 with -32602 (pre-admission protocol error), then let P1 finish.
+		close(gateS1)
+		session := rig.router.sessions[createdResult.SessionID]
+		rig.router.mu.Lock()
+		turn := session.turn.concurrentTurn
+		rig.router.mu.Unlock()
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rig.router.mu.Lock()
+			inFlight := turn.inFlight
+			rig.router.mu.Unlock()
+			if inFlight == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(gateP1)
+		p1Answer := rig.answer("p1")
+		if p1Answer.Error == nil || p1Answer.Error.Code != -32602 {
+			t.Fatalf("p1 answer = %+v, want -32602 error surfacing rejected steer", p1Answer)
+		}
+
+		// Verify the rejected steer was retracted from the persisted session log
+		// and in-memory item count stays aligned with stored frames.
+		updates, err := rig.router.store.updates(createdResult.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var storedText strings.Builder
+		for _, u := range updates {
+			storedText.Write(u)
+			storedText.WriteByte('\n')
+		}
+		if strings.Contains(storedText.String(), "rejected after output") {
+			t.Fatalf("rejected steer survived in persisted session log:\n%s", storedText.String())
+		}
+		if !strings.Contains(storedText.String(), "original output before rejection") {
+			t.Fatalf("original turn output missing from persisted session log:\n%s", storedText.String())
+		}
+		rig.router.mu.Lock()
+		inMemoryFrames := session.items.frames
+		rig.router.mu.Unlock()
+		if inMemoryFrames != len(updates) {
+			t.Fatalf("session.items.frames = %d, stored updates = %d", inMemoryFrames, len(updates))
+		}
+
+		// Switch to beta and verify the rejected steer is absent from handoff history.
+		rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"beta/b1"}`, createdResult.SessionID, anyAgentModelOption))
+		rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"continue"}]}`, createdResult.SessionID))
+		beta.mu.Lock()
+		gotBeta := strings.Join(beta.prompts, "\n")
+		beta.mu.Unlock()
+		if strings.Contains(gotBeta, "rejected after output") {
+			t.Fatalf("rejected steer leaked into handoff history:\n%s", gotBeta)
+		}
+		if !strings.Contains(gotBeta, "original output before rejection") {
 			t.Fatalf("original turn output missing from handoff history:\n%s", gotBeta)
 		}
 	})

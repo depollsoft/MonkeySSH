@@ -6104,6 +6104,102 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(local.state.byKeyValue(key.value)!.error, isNotNull);
       });
 
+      test('concurrent steer -32603 rejection before output in one read rolls back without failing original turn', () async {
+        final server = _FakeAcpServer()..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        final first = local.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        final firstId = server.takeNextHeldPromptId();
+
+        String? steerId;
+        final steerFuture = local.prompt(key, const [
+          AcpTextContent('rejected before burst'),
+        ], onQueued: (id) => steerId = id);
+        await _pump();
+        final steerError = expectLater(
+          steerFuture,
+          throwsA(
+            allOf(
+              isA<AcpRemoteException>(),
+              isNot(isA<AcpPromptFailedMidTurnException>()),
+            ),
+          ),
+        );
+        expect(
+          await local.steerQueuedPrompt(key, steerId!),
+          AcpSteeringOutcome.injected,
+        );
+        final steerRpcId = server.takeNextHeldPromptId();
+
+        // Deliver the steer's -32603 rejection and the original prompt's
+        // subsequent output in a single transport read.
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': steerRpcId,
+            'error': {'code': -32603, 'message': 'rejected before output'},
+          },
+          {
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+              'sessionId': key.acpSessionId,
+              'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {
+                  'type': 'text',
+                  'text': 'original output after error',
+                },
+              },
+            },
+          },
+        ]);
+        await steerError;
+        await _pump();
+
+        final midState = local.state.byKeyValue(key.value)!;
+        expect(midState.promptStatus, AcpPromptStatus.streaming);
+        expect(midState.error, isNull);
+        expect(
+          midState.timeline.entries
+              .whereType<AcpMessageEntry>()
+              .where((e) => e.role == AcpMessageRole.user)
+              .map((e) => (e.content.single as AcpTextContent).text)
+              .toList(),
+          ['first'],
+        );
+        expect(
+          midState.timeline.entries
+              .whereType<AcpMessageEntry>()
+              .where((e) => e.role == AcpMessageRole.agent)
+              .map((e) => (e.content.single as AcpTextContent).text)
+              .join(),
+          contains('original output after error'),
+        );
+
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': firstId,
+            'result': {'stopReason': 'end_turn'},
+          },
+        ]);
+        expect((await first).stopReason, AcpStopReason.endTurn);
+        await _pump();
+        final finalState = local.state.byKeyValue(key.value)!;
+        expect(finalState.promptStatus, AcpPromptStatus.idle);
+        expect(finalState.lastStopReason, AcpStopReason.endTurn);
+        expect(finalState.error, isNull);
+      });
+
       test('Copilot concurrent steer reserves position before write completes and settles detached turns cleanly', () async {
         final initialServer = _FakeAcpServer()..holdPrompts = true;
         final reattachedServer = _FakeAcpServer()..holdPrompts = true;

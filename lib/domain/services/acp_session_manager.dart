@@ -8234,6 +8234,19 @@ class _SessionController {
     _state = _state.copyWith(liveTools: tools..[id] = next);
   }
 
+  bool _isRootOutputNotification(AcpSessionNotification notification) {
+    final update = notification.update;
+    return notification.sessionId == _key.acpSessionId &&
+        (update is AcpToolCallUpdate ||
+            update is AcpToolCallContentChunkUpdate ||
+            update is AcpTerminalUpdate ||
+            update is AcpTerminalOutputChunkUpdate ||
+            update.kind == 'agent_message_chunk' ||
+            update.kind == 'agent_thought_chunk' ||
+            update.kind == 'agent_message' ||
+            update.kind == 'agent_thought');
+  }
+
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     // Judged on arrival: publication may be held for other reasons, such as
     // reattaching to a running turn, while its new output is still live.
@@ -8241,6 +8254,9 @@ class _SessionController {
         _loadingTimelineBuilder != null ||
         _isActivelyLoadingSession) {
       _historicalNotifications[notification] = true;
+    }
+    if (_isRootOutputNotification(notification)) {
+      _rootOutputRevision++;
     }
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
@@ -8509,17 +8525,6 @@ class _SessionController {
     bool toTimeline = true,
   }) {
     final update = notification.update;
-    if (notification.sessionId == _key.acpSessionId &&
-        (update is AcpToolCallUpdate ||
-            update is AcpToolCallContentChunkUpdate ||
-            update is AcpTerminalUpdate ||
-            update is AcpTerminalOutputChunkUpdate ||
-            update.kind == 'agent_message_chunk' ||
-            update.kind == 'agent_thought_chunk' ||
-            update.kind == 'agent_message' ||
-            update.kind == 'agent_thought')) {
-      _rootOutputRevision++;
-    }
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
@@ -9249,6 +9254,7 @@ class _SessionController {
     final outputAtDispatch = _rootOutputRevision;
     var sent = false;
     Object? requestId;
+    int? outputAtError;
     final dispatched = Completer<bool>();
 
     final rpcFuture = steerAttachment.client.prompt(
@@ -9273,6 +9279,9 @@ class _SessionController {
           dispatched.complete(true);
         }
       },
+      onErrorReceived: (_) {
+        outputAtError ??= _rootOutputRevision;
+      },
     );
 
     unawaited(
@@ -9283,6 +9292,7 @@ class _SessionController {
         queued: queued,
         steerAttachment: steerAttachment,
         outputAtDispatch: outputAtDispatch,
+        getOutputAtError: () => outputAtError,
         wasSent: () => sent,
         getRequestId: () => requestId,
         dispatched: dispatched,
@@ -9302,6 +9312,7 @@ class _SessionController {
     required _QueuedAcpPrompt queued,
     required _BridgeAttachment steerAttachment,
     required int outputAtDispatch,
+    required int? Function() getOutputAtError,
     required bool Function() wasSent,
     required Object? Function() getRequestId,
     required Completer<bool> dispatched,
@@ -9372,6 +9383,7 @@ class _SessionController {
         stackTrace,
         sent: true,
         outputAtDispatch: outputAtDispatch,
+        outputAtError: getOutputAtError(),
         requestId: getRequestId(),
         turn: turn,
         seq: seq,
@@ -9386,6 +9398,7 @@ class _SessionController {
     StackTrace stackTrace, {
     required bool sent,
     required int outputAtDispatch,
+    int? outputAtError,
     Object? requestId,
     _ConcurrentV1Turn? turn,
     int seq = 0,
@@ -9464,7 +9477,7 @@ class _SessionController {
     final preAdmission =
         !sent ||
         (error is AcpRemoteException &&
-            (_rootOutputRevision == outputAtDispatch ||
+            ((outputAtError ?? _rootOutputRevision) == outputAtDispatch ||
                 (isConcurrentSteer &&
                     (error.code == -32600 ||
                         error.code == -32601 ||
@@ -10380,6 +10393,7 @@ class _SessionController {
         final promptAttachment = attachment;
         var sent = false;
         Object? requestId;
+        int? outputAtError;
         final v2Turn = promptAttachment.client.isV2
             ? _PendingV2Turn(
                 attachment: promptAttachment,
@@ -10454,6 +10468,7 @@ class _SessionController {
               }
             },
             onErrorReceived: (error) {
+              outputAtError ??= _rootOutputRevision;
               if (v2Turn != null) {
                 if (identical(_pendingV2Turn, v2Turn)) {
                   _pendingV2Turn = null;
@@ -10526,6 +10541,7 @@ class _SessionController {
             stackTrace,
             sent: sent,
             outputAtDispatch: outputAtDispatch,
+            outputAtError: outputAtError,
             requestId: requestId,
             turn: v1Turn,
             seq: v1Seq,

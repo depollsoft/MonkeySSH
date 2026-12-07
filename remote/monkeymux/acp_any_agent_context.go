@@ -195,6 +195,41 @@ func (t *anyItems) add(frame []byte, session string, via *anyBackend) {
 	last.text.WriteString(text)
 }
 
+// removeUserMessage retracts a previously appended user message occupying
+// frameCount contiguous frames starting at startFrame, shifting later cursors
+// down so in-memory items match the rewritten session log.
+func (t *anyItems) removeUserMessage(messageID string, startFrame int, frameCount int) {
+	if frameCount <= 0 {
+		return
+	}
+	kept := t.items[:0]
+	for _, item := range t.items {
+		if item.kind == anyItemUser && item.message == messageID {
+			continue
+		}
+		if item.frame >= startFrame+frameCount {
+			item.frame -= frameCount
+		} else if item.frame > startFrame {
+			item.frame = startFrame
+		}
+		if item.kind == anyItemAgent && len(kept) > 0 {
+			prev := kept[len(kept)-1]
+			if prev.kind == anyItemAgent && prev.byline == item.byline && prev.via == item.via {
+				prev.text.WriteString(item.text.String())
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	t.items = kept
+	t.frames = max(0, t.frames-frameCount)
+	if t.boundary >= startFrame+frameCount {
+		t.boundary -= frameCount
+	} else if t.boundary > startFrame {
+		t.boundary = startFrame
+	}
+}
+
 // notice takes a line the router wrote into the conversation.
 func (t *anyItems) notice(line string, at int) {
 	line = strings.TrimSpace(line)
