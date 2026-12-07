@@ -104,8 +104,8 @@ class _TerminalOverflowSubmenuButtonState
       );
       // SubmenuButton starts the submenu its padding above the row.
       final top = bounds.row.top - padding;
-      // A point clear of the edge, as for the width.
-      lift = (top + height + 1 - bounds.screen.bottom).clamp(
+      const margin = TerminalMenuStyles.screenMargin;
+      lift = (top + height + margin - bounds.screen.bottom).clamp(
         0,
         math.max(0, top - bounds.screen.top),
       );

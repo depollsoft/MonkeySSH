@@ -4543,7 +4543,12 @@ void registerTerminalScreenTests({required int partIndex}) {
               // move up to clear the keyboard.
               expect(panel.top, lessThanOrEqualTo(row.top));
               expect(panel.bottom, greaterThanOrEqualTo(row.bottom));
-              expect(panel.bottom, lessThanOrEqualTo(844 - keyboardInset));
+              expect(
+                panel.bottom,
+                lessThanOrEqualTo(
+                  844 - keyboardInset - TerminalMenuStyles.screenMargin,
+                ),
+              );
               // The row stays filled and its arrow points at the submenu.
               expect(
                 tester
