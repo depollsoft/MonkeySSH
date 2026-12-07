@@ -52,6 +52,7 @@ type orchestratorClient struct {
 	defaultSession string
 	windowID       string
 	windowToken    string
+	bridgeID       string
 	nextReqID      atomic.Uint64
 }
 
@@ -84,6 +85,9 @@ func (c *orchestratorClient) callTool(
 	tool string,
 	rawArgs json.RawMessage,
 ) orchestratorToolOutcome {
+	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
 	switch tool {
 	case "list_sessions":
 		return c.toolListSessions(ctx, rawArgs)
@@ -169,15 +173,24 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 
 func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Context) error {
 	if c.defaultSocket == "" && c.defaultSession == "" {
+		if !isOrchestratorMcpEnabledForSocket("", osEnvironSlice()) {
+			return errors.New(orchestratorMcpDisabledErrMsg)
+		}
 		return nil
 	}
 	_, socket, err := c.resolveTargetSession("")
-	if err != nil || socket == "" {
-		return nil
+	if err != nil {
+		return err
+	}
+	if socket == "" {
+		return errors.New("MonkeyMux home session socket is unavailable")
+	}
+	if !isOrchestratorMcpEnabledForSocket(socket, osEnvironSlice()) {
+		return errors.New(orchestratorMcpDisabledErrMsg)
 	}
 	if _, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
 		Type: "orchestrator_status",
-	}); err != nil && strings.Contains(err.Error(), orchestratorMcpDisabledErrMsg) {
+	}); err != nil {
 		return err
 	}
 	return nil
@@ -188,11 +201,6 @@ func (c *orchestratorClient) controlRoundTrip(
 	requestedSession string,
 	request controlMessage,
 ) (controlResponse, error) {
-	if trimmed := strings.TrimSpace(requestedSession); trimmed != "" && trimmed != c.defaultSession {
-		if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
-			return controlResponse{}, err
-		}
-	}
 	sessionName, socket, err := c.resolveTargetSession(requestedSession)
 	if err != nil {
 		return controlResponse{}, err
@@ -224,19 +232,56 @@ func (c *orchestratorClient) controlRoundTripSocket(
 	}
 	_ = conn.SetDeadline(deadline)
 
-	reqID := fmt.Sprintf("orch-%d", c.nextReqID.Add(1))
-	request.ID = reqID
-	request.Orchestrator = true
 	encoder := json.NewEncoder(conn)
 	if err := encoder.Encode(controlMessage{Role: "control"}); err != nil {
-		return controlResponse{}, err
-	}
-	if err := encoder.Encode(request); err != nil {
 		return controlResponse{}, err
 	}
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 64*1024), controlMaxFrameBytes)
+
+	// Require the target daemon's hello handshake to advertise
+	// orchestrator-mcp-v1 BEFORE transmitting any command, so an older daemon
+	// that ignores the orchestrator policy flag cannot execute mutations.
+	var hello controlResponse
+	sawHello := false
+	for scanner.Scan() {
+		var resp controlResponse
+		if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+			continue
+		}
+		if resp.Type == "hello" {
+			hello = resp
+			sawHello = true
+			break
+		}
+		if resp.Status == "error" || resp.Type == "error" {
+			return resp, errors.New(firstNonEmptyString(resp.Error, "MonkeyMux control error"))
+		}
+	}
+	if !sawHello {
+		if ctx.Err() != nil {
+			return controlResponse{}, ctx.Err()
+		}
+		if err := scanner.Err(); err != nil {
+			return controlResponse{}, err
+		}
+		return controlResponse{}, errors.New("MonkeyMux closed the control connection before handshake")
+	}
+	if !slices.Contains(hello.Capabilities, orchestratorMcpCapability) {
+		if sessionName != "" {
+			return controlResponse{}, fmt.Errorf("MonkeyMux session %q does not support workspace orchestration; upgrade MonkeyMux", sessionName)
+		}
+		return controlResponse{}, errors.New("MonkeyMux session does not support workspace orchestration; upgrade MonkeyMux")
+	}
+
+	reqID := fmt.Sprintf("orch-%d", c.nextReqID.Add(1))
+	request.ID = reqID
+	request.Orchestrator = true
+	if err := encoder.Encode(request); err != nil {
+		return controlResponse{}, err
+	}
+
 	for scanner.Scan() {
 		var resp controlResponse
 		if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
@@ -323,24 +368,78 @@ type orchestratorWindowInfo struct {
 	Preview            string                  `json:"preview,omitempty"`
 }
 
+func (c *orchestratorClient) isHomeSession(requestedSession string) bool {
+	trimmed := strings.TrimSpace(requestedSession)
+	return trimmed == "" || trimmed == c.defaultSession
+}
+
+func (c *orchestratorClient) resolveCallerWindowID(
+	requestedSession string,
+	windows []windowSnapshot,
+	serverCallerID string,
+) string {
+	if !c.isHomeSession(requestedSession) {
+		return ""
+	}
+	// Native ACP callers identify themselves by stable bridge ID so helper
+	// upgrades that renumber windows still resolve `self` accurately.
+	if c.bridgeID != "" {
+		for _, w := range windows {
+			if w.NativeAcpBridgeID == c.bridgeID {
+				return w.ID
+			}
+		}
+		return ""
+	}
+	if serverCallerID != "" {
+		return serverCallerID
+	}
+	return c.windowID
+}
+
 func (c *orchestratorClient) fetchWindows(
 	ctx context.Context,
 	requestedSession string,
 ) (session string, windows []windowSnapshot, callerWindowID string, err error) {
-	req := controlMessage{Type: "list_windows"}
-	// Only send WindowToken when querying the caller's own session.
-	if requestedSession == "" || requestedSession == c.defaultSession {
-		req.WindowToken = c.windowToken
-	}
-	resp, err := c.controlRoundTrip(ctx, requestedSession, req)
+	sessionName, socket, err := c.resolveTargetSession(requestedSession)
 	if err != nil {
 		return "", nil, "", err
 	}
-	caller := resp.CallerWindowID
-	if caller == "" && (requestedSession == "" || requestedSession == c.defaultSession) {
-		caller = c.windowID
+	return c.fetchWindowsAtSocket(ctx, requestedSession, sessionName, socket)
+}
+
+func (c *orchestratorClient) fetchWindowsAtSocket(
+	ctx context.Context,
+	requestedSession string,
+	sessionName string,
+	socket string,
+) (session string, windows []windowSnapshot, callerWindowID string, err error) {
+	req := controlMessage{Type: "list_windows"}
+	// Only send WindowToken when querying the caller's own session.
+	if c.isHomeSession(requestedSession) {
+		req.WindowToken = c.windowToken
 	}
+	resp, err := c.controlRoundTripSocket(ctx, socket, sessionName, req)
+	if err != nil {
+		return "", nil, "", err
+	}
+	caller := c.resolveCallerWindowID(requestedSession, resp.Windows, resp.CallerWindowID)
 	return resp.Session, resp.Windows, caller, nil
+}
+
+func classifyOrchestratorWindowLive(
+	ctx context.Context,
+	w windowSnapshot,
+	callerWindowID string,
+	now time.Time,
+) orchestratorWindowInfo {
+	var acpInfo *acpBridgeInfo
+	if w.NativeAcpBridgeID != "" {
+		if status, err := acpBridgeStatusContext(ctx, w.NativeAcpBridgeID); err == nil {
+			acpInfo = &status
+		}
+	}
+	return classifyOrchestratorWindow(w, acpInfo, callerWindowID, now)
 }
 
 func (c *orchestratorClient) buildWindowInfos(
@@ -358,13 +457,7 @@ func (c *orchestratorClient) buildWindowInfos(
 		wg.Add(1)
 		go func(idx int, snap windowSnapshot) {
 			defer wg.Done()
-			var acpInfo *acpBridgeInfo
-			if snap.NativeAcpBridgeID != "" {
-				if status, err := acpBridgeStatus(snap.NativeAcpBridgeID); err == nil {
-					acpInfo = &status
-				}
-			}
-			info := classifyOrchestratorWindow(snap, acpInfo, callerWindowID, now)
+			info := classifyOrchestratorWindowLive(ctx, snap, callerWindowID, now)
 			if includePreview {
 				info.Preview = c.fetchWindowPreview(ctx, session, snap, previewLines)
 			}
@@ -768,13 +861,15 @@ func buildOrchestratorAgentLaunch(
 	if chosen == "" {
 		return "", nil, "", fmt.Errorf("agent %q is not installed on PATH on this machine", tool)
 	}
-	parts := []string{chosen}
-	if yolo && desc.launch.permissionFlags != "" {
-		parts = append(parts, desc.launch.permissionFlags)
+	// Reuse agentLaunchCommand and agentLaunchEnvironment so Unix YOLO
+	// variables like OPENCODE_PERMISSION stay scoped to the agent command
+	// instead of leaking into holdAgentWindowCommand's fallback shell.
+	base := agentLaunchCommand(tool, yolo, chosen)
+	if base == "" {
+		return "", nil, "", fmt.Errorf("unable to build launch command for agent %q", tool)
 	}
-	if yolo && desc.launch.yoloEnvKey != "" && desc.launch.yoloEnvValue != "" {
-		extraEnv = append(extraEnv, desc.launch.yoloEnvKey+"="+desc.launch.yoloEnvValue)
-	}
+	extraEnv = agentLaunchEnvironment(tool, yolo)
+	parts := []string{base}
 	for _, arg := range agentArgs {
 		if strings.ContainsRune(arg, 0) {
 			return "", nil, "", errors.New("agent_args must not contain NUL bytes")
@@ -842,9 +937,6 @@ func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.
 	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
 	sessions, err := orchestratorListSessions()
 	if err != nil {
 		return orchestratorErrorOutcome("failed to list MonkeyMux sessions: %v", err)
@@ -855,14 +947,28 @@ func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.
 	now := orchestratorNow()
 	summaries := make([]orchestratorSessionSummary, 0, len(sessions))
 	for _, s := range sessions {
+		// Authorize each target session through the orchestrator control path
+		// so older daemons or sessions with orchestration disabled are never
+		// exposed in discovery.
+		_, windows, _, err := c.fetchWindows(ctx, s.name)
+		if err != nil {
+			continue
+		}
 		activeLabel := ""
 		blockedCount := 0
 		workingCount := 0
-		for _, w := range s.windows {
+		lastActive := s.lastActive
+		for _, w := range windows {
+			if w.LastActivityEpochSeconds > lastActive {
+				lastActive = w.LastActivityEpochSeconds
+			}
 			if w.Active {
 				activeLabel = fmt.Sprintf("%s (%s)", w.ID, firstNonEmptyString(w.Name, w.PaneTitle, w.CurrentCommand))
 			}
-			info := classifyOrchestratorWindow(w, nil, "", now)
+			info := classifyOrchestratorWindowLive(ctx, w, "", now)
+			if info.LastActivityUnix > lastActive {
+				lastActive = info.LastActivityUnix
+			}
 			switch info.Status {
 			case "blocked":
 				blockedCount++
@@ -871,16 +977,16 @@ func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.
 			}
 		}
 		var idleSec int64
-		if s.lastActive > 0 {
-			idleSec = max(now.Unix()-s.lastActive, 0)
+		if lastActive > 0 {
+			idleSec = max(now.Unix()-lastActive, 0)
 		}
 		summaries = append(summaries, orchestratorSessionSummary{
 			Session:      s.name,
 			Current:      c.defaultSession != "" && s.name == c.defaultSession,
-			WindowCount:  len(s.windows),
+			WindowCount:  len(windows),
 			AttachCount:  s.attachCount,
 			ActiveWindow: activeLabel,
-			LastActivity: s.lastActive,
+			LastActivity: lastActive,
 			IdleSeconds:  idleSec,
 			BlockedCount: blockedCount,
 			WorkingCount: workingCount,
@@ -894,6 +1000,107 @@ func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.
 		payload["availableAgents"] = listAvailableOrchestratorAgents()
 	}
 	return orchestratorJSONOutcome(payload)
+}
+
+type orchestratorLaunchRequest struct {
+	Name            string
+	Cwd             string
+	Agent           string
+	AgentArgs       []string
+	Yolo            bool
+	Command         string
+	Args            []string
+	Env             map[string]string
+	Prompt          string
+	OrchestratorMCP *bool
+}
+
+type preparedOrchestratorLaunch struct {
+	windowName        string
+	command           string
+	args              []string
+	envList           []string
+	expectedAgentTool string
+}
+
+func prepareOrchestratorLaunchSpec(req orchestratorLaunchRequest) (preparedOrchestratorLaunch, error) {
+	modes := 0
+	if strings.TrimSpace(req.Agent) != "" {
+		modes++
+	}
+	if strings.TrimSpace(req.Command) != "" {
+		modes++
+	}
+	if len(req.Args) > 0 {
+		modes++
+	}
+	if modes > 1 {
+		return preparedOrchestratorLaunch{}, errors.New("specify at most one of `agent`, `command`, or `args`")
+	}
+	if len(req.Prompt) > orchestratorMaxPromptTextBytes {
+		return preparedOrchestratorLaunch{}, errors.New("prompt exceeds size limit")
+	}
+
+	spec := preparedOrchestratorLaunch{
+		windowName: strings.TrimSpace(req.Name),
+		command:    strings.TrimSpace(req.Command),
+		args:       req.Args,
+	}
+	var extraEnv []string
+	if strings.TrimSpace(req.Agent) != "" {
+		var err error
+		spec.command, extraEnv, spec.expectedAgentTool, err = buildOrchestratorAgentLaunch(req.Agent, req.AgentArgs, req.Yolo)
+		if err != nil {
+			return preparedOrchestratorLaunch{}, err
+		}
+		if spec.windowName == "" {
+			spec.windowName = spec.expectedAgentTool
+		}
+	}
+	envList, err := buildOrchestratorEnvList(req.Env, req.OrchestratorMCP, extraEnv)
+	if err != nil {
+		return preparedOrchestratorLaunch{}, err
+	}
+	spec.envList = envList
+	return spec, nil
+}
+
+// createSessionWithInitialWindow atomically creates a new MonkeyMux session
+// under the session lock, returning created=false with errSessionAlreadyExists
+// if another caller already created the session.
+func (c *orchestratorClient) createSessionWithInitialWindow(
+	ctx context.Context,
+	session string,
+	rawCwd string,
+	spec preparedOrchestratorLaunch,
+) (created bool, resolvedSession string, windows []windowSnapshot, err error) {
+	if err := validateSessionName(session); err != nil {
+		return false, "", nil, err
+	}
+	cwd, err := resolveOrchestratorCwd(rawCwd, c.callerFallbackCwd(ctx, ""))
+	if err != nil {
+		return false, "", nil, err
+	}
+	created, err = ensureServerCreateOnly(
+		session,
+		createWindowOptions{
+			name:    spec.windowName,
+			cwd:     cwd,
+			command: spec.command,
+			args:    spec.args,
+			env:     spec.envList,
+		},
+		defaultColumns,
+		defaultRows,
+	)
+	if err != nil {
+		return false, "", nil, err
+	}
+	resolvedSession, windows, _, err = c.fetchWindows(ctx, session)
+	if err != nil {
+		return created, session, nil, err
+	}
+	return created, resolvedSession, windows, nil
 }
 
 func (c *orchestratorClient) toolCreateSession(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
@@ -913,82 +1120,36 @@ func (c *orchestratorClient) toolCreateSession(ctx context.Context, rawArgs json
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
 	session := strings.TrimSpace(args.Session)
-	if err := validateSessionName(session); err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	if _, err := queryRunningServerStatus(session); err == nil {
-		return orchestratorErrorOutcome("session %q already exists", session)
-	}
-	modes := 0
-	if strings.TrimSpace(args.Agent) != "" {
-		modes++
-	}
-	if strings.TrimSpace(args.Command) != "" {
-		modes++
-	}
-	if len(args.Args) > 0 {
-		modes++
-	}
-	if modes > 1 {
-		return orchestratorErrorOutcome("specify at most one of `agent`, `command`, or `args`")
-	}
-	if len(args.Prompt) > orchestratorMaxPromptTextBytes {
-		return orchestratorErrorOutcome("prompt exceeds size limit")
-	}
-
-	command := strings.TrimSpace(args.Command)
-	windowName := strings.TrimSpace(args.Name)
-	var extraEnv []string
-	if strings.TrimSpace(args.Agent) != "" {
-		var defaultName string
-		var err error
-		command, extraEnv, defaultName, err = buildOrchestratorAgentLaunch(args.Agent, args.AgentArgs, args.Yolo)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
-		}
-		if windowName == "" {
-			windowName = defaultName
-		}
-	}
-	envList, err := buildOrchestratorEnvList(args.Env, args.OrchestratorMCP, extraEnv)
+	spec, err := prepareOrchestratorLaunchSpec(orchestratorLaunchRequest{
+		Name:            args.Name,
+		Cwd:             args.Cwd,
+		Agent:           args.Agent,
+		AgentArgs:       args.AgentArgs,
+		Yolo:            args.Yolo,
+		Command:         args.Command,
+		Args:            args.Args,
+		Env:             args.Env,
+		Prompt:          args.Prompt,
+		OrchestratorMCP: args.OrchestratorMCP,
+	})
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
-	fallbackCwd := c.callerFallbackCwd(ctx, "")
-	cwd, err := resolveOrchestratorCwd(args.Cwd, fallbackCwd)
+	_, resolvedSession, windows, err := c.createSessionWithInitialWindow(ctx, session, args.Cwd, spec)
 	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-
-	if err := ensureServer(
-		session,
-		createWindowOptions{
-			name:    windowName,
-			cwd:     cwd,
-			command: command,
-			args:    args.Args,
-			env:     envList,
-		},
-		serverUpdatePolicyNever,
-		false,
-		defaultColumns,
-		defaultRows,
-		false,
-	); err != nil {
+		if errors.Is(err, errSessionAlreadyExists) {
+			return orchestratorErrorOutcome("session %q already exists", session)
+		}
 		return orchestratorErrorOutcome("failed to create session %q: %v", session, err)
 	}
-	_, windows, _, _ := c.fetchWindows(ctx, session)
 	result := map[string]any{
 		"created": true,
-		"session": session,
+		"session": firstNonEmptyString(resolvedSession, session),
 		"windows": c.buildWindowInfos(ctx, windows, "", false, 0, session),
 	}
 	if args.Prompt != "" && len(windows) > 0 {
-		if err := c.deliverInitialPrompt(ctx, session, windows[0].ID, args.Prompt); err != nil {
+		if err := c.deliverInitialPrompt(ctx, session, windows[0].ID, spec.expectedAgentTool, args.Prompt); err != nil {
 			result["promptSent"] = false
 			result["promptError"] = err.Error()
 		} else {
@@ -1005,9 +1166,6 @@ func (c *orchestratorClient) toolKillSession(ctx context.Context, rawArgs json.R
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
-	}
-	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
-		return orchestratorErrorOutcome("%v", err)
 	}
 	session := strings.TrimSpace(args.Session)
 	if err := validateSessionName(session); err != nil {
@@ -1045,9 +1203,6 @@ func waitForSocketExit(socket string, timeout time.Duration) bool {
 }
 
 func (c *orchestratorClient) toolListAvailableAgents(ctx context.Context) orchestratorToolOutcome {
-	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
 	return orchestratorJSONOutcome(map[string]any{
 		"agents": listAvailableOrchestratorAgents(),
 	})
@@ -1120,38 +1275,18 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	modes := 0
-	if strings.TrimSpace(args.Agent) != "" {
-		modes++
-	}
-	if strings.TrimSpace(args.Command) != "" {
-		modes++
-	}
-	if len(args.Args) > 0 {
-		modes++
-	}
-	if modes > 1 {
-		return orchestratorErrorOutcome("specify at most one of `agent`, `command`, or `args`")
-	}
-	if len(args.Prompt) > orchestratorMaxPromptTextBytes {
-		return orchestratorErrorOutcome("prompt exceeds size limit")
-	}
-
-	command := strings.TrimSpace(args.Command)
-	windowName := strings.TrimSpace(args.Name)
-	var extraEnv []string
-	if strings.TrimSpace(args.Agent) != "" {
-		var defaultName string
-		var err error
-		command, extraEnv, defaultName, err = buildOrchestratorAgentLaunch(args.Agent, args.AgentArgs, args.Yolo)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
-		}
-		if windowName == "" {
-			windowName = defaultName
-		}
-	}
-	envList, err := buildOrchestratorEnvList(args.Env, args.OrchestratorMCP, extraEnv)
+	spec, err := prepareOrchestratorLaunchSpec(orchestratorLaunchRequest{
+		Name:            args.Name,
+		Cwd:             args.Cwd,
+		Agent:           args.Agent,
+		AgentArgs:       args.AgentArgs,
+		Yolo:            args.Yolo,
+		Command:         args.Command,
+		Args:            args.Args,
+		Env:             args.Env,
+		Prompt:          args.Prompt,
+		OrchestratorMCP: args.OrchestratorMCP,
+	})
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -1162,45 +1297,24 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	}
 
 	// Optionally bootstrap a missing target session when create_session is set.
+	// If another caller already created the session concurrently, fall through
+	// and open a fresh window in that session instead of hijacking windows[0].
 	targetSession := strings.TrimSpace(args.Session)
 	if args.CreateSession && targetSession != "" {
-		if err := validateSessionName(targetSession); err != nil {
-			return orchestratorErrorOutcome("%v", err)
-		}
-		if _, err := queryRunningServerStatus(targetSession); err != nil {
-			cwd, cwdErr := resolveOrchestratorCwd(args.Cwd, c.callerFallbackCwd(ctx, ""))
-			if cwdErr != nil {
-				return orchestratorErrorOutcome("%v", cwdErr)
+		created, session, windows, createErr := c.createSessionWithInitialWindow(ctx, targetSession, args.Cwd, spec)
+		switch {
+		case createErr == nil && created:
+			if len(windows) == 0 {
+				return orchestratorErrorOutcome("created session %q, but server reported no initial window", targetSession)
 			}
-			if err := ensureServer(
-				targetSession,
-				createWindowOptions{
-					name:    windowName,
-					cwd:     cwd,
-					command: command,
-					args:    args.Args,
-					env:     envList,
-				},
-				serverUpdatePolicyNever,
-				false,
-				defaultColumns,
-				defaultRows,
-				false,
-			); err != nil {
-				return orchestratorErrorOutcome("failed to start session %q: %v", targetSession, err)
-			}
-			session, windows, _, err := c.fetchWindows(ctx, targetSession)
-			if err != nil || len(windows) == 0 {
-				return orchestratorErrorOutcome("created session %q, but failed to read initial window: %v", targetSession, err)
-			}
-			created := windows[0]
+			initial := windows[0]
 			result := map[string]any{
 				"session":        session,
 				"sessionCreated": true,
-				"window":         classifyOrchestratorWindow(created, nil, "", orchestratorNow()),
+				"window":         classifyOrchestratorWindowLive(ctx, initial, "", orchestratorNow()),
 			}
 			if args.Prompt != "" {
-				if sendErr := c.deliverInitialPrompt(ctx, targetSession, created.ID, args.Prompt); sendErr != nil {
+				if sendErr := c.deliverInitialPrompt(ctx, targetSession, initial.ID, spec.expectedAgentTool, args.Prompt); sendErr != nil {
 					result["promptSent"] = false
 					result["promptError"] = sendErr.Error()
 				} else {
@@ -1208,6 +1322,10 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 				}
 			}
 			return orchestratorJSONOutcome(result)
+		case errors.Is(createErr, errSessionAlreadyExists):
+			// Session already exists; proceed to create a new window inside it.
+		default:
+			return orchestratorErrorOutcome("failed to start session %q: %v", targetSession, createErr)
 		}
 	}
 
@@ -1218,11 +1336,11 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	}
 	resp, err := c.controlRoundTrip(ctx, targetSession, controlMessage{
 		Type:       "create_window",
-		Name:       windowName,
+		Name:       spec.windowName,
 		Cwd:        cwd,
-		Command:    command,
-		Args:       args.Args,
-		Env:        envList,
+		Command:    spec.command,
+		Args:       spec.args,
+		Env:        spec.envList,
 		Background: background,
 	})
 	if err != nil {
@@ -1234,7 +1352,7 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	promptSent := false
 	promptErr := ""
 	if args.Prompt != "" {
-		if err := c.deliverInitialPrompt(ctx, targetSession, resp.Window.ID, args.Prompt); err != nil {
+		if err := c.deliverInitialPrompt(ctx, targetSession, resp.Window.ID, spec.expectedAgentTool, args.Prompt); err != nil {
 			promptErr = err.Error()
 		} else {
 			promptSent = true
@@ -1242,7 +1360,7 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	}
 	result := map[string]any{
 		"session": resp.Session,
-		"window":  classifyOrchestratorWindow(*resp.Window, nil, "", orchestratorNow()),
+		"window":  classifyOrchestratorWindowLive(ctx, *resp.Window, "", orchestratorNow()),
 	}
 	if args.Prompt != "" {
 		result["promptSent"] = promptSent
@@ -1253,18 +1371,33 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	return orchestratorJSONOutcome(result)
 }
 
+const agentWindowExitNoticePrefix = "[MonkeySSH] Agent exited ("
+
+func windowShowsAgentExitFallback(lines []string) bool {
+	for _, line := range lines {
+		if strings.Contains(line, agentWindowExitNoticePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // deliverInitialPrompt waits briefly for a newly created window to emit its
 // first output and settle before injecting an initial prompt, so shells and
-// TUIs do not drop early bytes during startup.
+// TUIs do not drop early bytes during startup. For explicit `agent` launches,
+// it verifies the intended agent (not MonkeyMux's recovery shell) owns the
+// window before submitting input.
 func (c *orchestratorClient) deliverInitialPrompt(
 	ctx context.Context,
 	session string,
 	windowID string,
+	expectedAgentTool string,
 	text string,
 ) error {
 	deadline := time.Now().Add(orchestratorBootWaitMax)
 	var lastWritten int64
 	var sawOutputAt time.Time
+	ready := false
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for time.Now().Before(deadline) {
@@ -1277,8 +1410,12 @@ func (c *orchestratorClient) deliverInitialPrompt(
 		if err != nil {
 			return err
 		}
+		if expectedAgentTool != "" && resp.WindowContent != nil && windowShowsAgentExitFallback(resp.WindowContent.Lines) {
+			return fmt.Errorf("agent %q exited during startup; window left open without sending initial prompt", expectedAgentTool)
+		}
 		if resp.Window != nil && resp.Window.ProgramStatusReporter &&
 			resp.Window.ProgramStatus != nil && resp.Window.ProgramStatus.State == "idle" {
+			ready = true
 			break
 		}
 		if resp.WindowContent != nil {
@@ -1288,7 +1425,17 @@ func (c *orchestratorClient) deliverInitialPrompt(
 					sawOutputAt = time.Now()
 				}
 			} else if lastWritten > 0 && time.Since(sawOutputAt) >= orchestratorBootSettle {
-				break
+				if expectedAgentTool == "" {
+					ready = true
+					break
+				}
+				// Confirm a non-shell process owns the pane before injecting an
+				// agent prompt so a failed launch that fell back to an
+				// interactive shell never executes the prompt as shell input.
+				if resp.Window != nil && resp.Window.CurrentCommand != "" && !isShellCommandName(resp.Window.CurrentCommand) {
+					ready = true
+					break
+				}
 			}
 		}
 		select {
@@ -1296,6 +1443,9 @@ func (c *orchestratorClient) deliverInitialPrompt(
 			return ctx.Err()
 		case <-ticker.C:
 		}
+	}
+	if expectedAgentTool != "" && !ready {
+		return fmt.Errorf("agent %q did not become ready before timeout; window left open without sending initial prompt", expectedAgentTool)
 	}
 	_, err := c.injectTerminalPrompt(ctx, session, windowID, text, true, nil)
 	return err
@@ -1338,7 +1488,7 @@ func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.
 	var active *orchestratorWindowInfo
 	for _, w := range windows {
 		if w.Active {
-			info := classifyOrchestratorWindow(w, nil, callerID, orchestratorNow())
+			info := classifyOrchestratorWindowLive(ctx, w, callerID, orchestratorNow())
 			active = &info
 			break
 		}
@@ -1383,7 +1533,7 @@ func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.
 	}
 	var info *orchestratorWindowInfo
 	if resp.Window != nil {
-		classified := classifyOrchestratorWindow(*resp.Window, nil, callerID, orchestratorNow())
+		classified := classifyOrchestratorWindowLive(ctx, *resp.Window, callerID, orchestratorNow())
 		info = &classified
 	}
 	return orchestratorJSONOutcome(map[string]any{
@@ -1496,11 +1646,10 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 	}
 
 	resp, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
-		Type:              "read_window",
-		WindowID:          resolved.ID,
-		Lines:             lines,
-		IncludeScrollback: &includeScrollback,
-		ScreenOnly:        args.ScreenOnly,
+		Type:       "read_window",
+		WindowID:   resolved.ID,
+		Lines:      lines,
+		ScreenOnly: !includeScrollback,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to read window %s: %v", resolved.ID, err)
@@ -1567,33 +1716,25 @@ func (c *orchestratorClient) injectTerminalPrompt(
 		sanitized = strings.ReplaceAll(sanitized, "\x9b201~", "")
 		payload = "\x1b[200~" + sanitized + "\x1b[201~"
 	}
-	if payload != "" {
-		if _, err := c.controlRoundTrip(ctx, session, controlMessage{
-			Type:           "inject_input",
-			WindowID:       windowID,
-			Data:           payload,
-			BracketedPaste: usePaste,
-		}); err != nil {
-			return usePaste, err
-		}
+	if payload == "" && !submit {
+		return usePaste, nil
 	}
-	if submit {
-		if usePaste && orchestratorPasteDelay > 0 {
-			timer := time.NewTimer(orchestratorPasteDelay)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return usePaste, ctx.Err()
-			}
-		}
-		if _, err := c.controlRoundTrip(ctx, session, controlMessage{
-			Type:     "inject_input",
-			WindowID: windowID,
-			Data:     "\r",
-		}); err != nil {
-			return usePaste, err
-		}
+	delayMs := 0
+	if submit && usePaste && orchestratorPasteDelay > 0 {
+		delayMs = max(int(orchestratorPasteDelay/time.Millisecond), 1)
+	}
+	// Send payload, paste delay, and Enter as one server-serialized inject_input
+	// transaction so concurrent send_prompt calls from any process cannot
+	// interleave payloads before submission.
+	if _, err := c.controlRoundTrip(ctx, session, controlMessage{
+		Type:           "inject_input",
+		WindowID:       windowID,
+		Data:           payload,
+		BracketedPaste: usePaste,
+		Submit:         submit,
+		SubmitDelayMs:  delayMs,
+	}); err != nil {
+		return usePaste, err
 	}
 	return usePaste, nil
 }
@@ -1963,6 +2104,19 @@ func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs jso
 	return orchestratorJSONOutcome(res)
 }
 
+func isConfirmedSessionTermination(socket string, err error) bool {
+	if err == nil || strings.TrimSpace(socket) == "" {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || isStaleUnixSocketError(err) {
+		return true
+	}
+	if _, statErr := os.Lstat(socket); errors.Is(statErr, os.ErrNotExist) {
+		return true
+	}
+	return false
+}
+
 func (c *orchestratorClient) waitForWindowsInternal(
 	ctx context.Context,
 	requestedSession string,
@@ -1977,6 +2131,10 @@ func (c *orchestratorClient) waitForWindowsInternal(
 	initialWritten *int64,
 ) orchestratorWaitResult {
 	start := time.Now()
+	deadline := start.Add(time.Duration(timeoutSec * float64(time.Second)))
+	waitCtx, cancelWait := context.WithDeadline(ctx, deadline)
+	defer cancelWait()
+
 	var compiled *regexp.Regexp
 	if condition == "pattern" && pattern != "" {
 		compiled, _ = regexp.Compile(pattern)
@@ -1993,12 +2151,40 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		notifCount     int
 	}
 	baselines := make(map[string]*windowBaseline, len(targetIDs))
-	sessionName := requestedSession
+	sessionName, resolvedSocket, resolveErr := c.resolveTargetSession(requestedSession)
+	if sessionName == "" {
+		sessionName = strings.TrimSpace(requestedSession)
+	}
+
+	closedMatches := func() ([]orchestratorWaitMatch, bool) {
+		matches := make([]orchestratorWaitMatch, 0, len(targetIDs))
+		matchedCount := 0
+		for _, id := range targetIDs {
+			name := ""
+			if base := baselines[id]; base != nil {
+				name = base.name
+			}
+			matched := condition == "closed" || condition == "idle_or_blocked" || condition == "changed"
+			reason := ""
+			if matched {
+				reason = "closed"
+				matchedCount++
+			}
+			matches = append(matches, orchestratorWaitMatch{
+				WindowID: id,
+				Name:     name,
+				Matched:  matched,
+				Reason:   reason,
+			})
+		}
+		done := (mode == "any" && matchedCount > 0) || (mode == "all" && matchedCount == len(targetIDs))
+		return matches, done
+	}
 
 	readWindowMeta := func(id string, snap windowSnapshot) (written int64, text string, acpInfo *acpBridgeInfo) {
 		if snap.NativeAcpBridgeID != "" {
 			if condition == "pattern" {
-				if tr, err := acpBridgeTranscript(ctx, snap.NativeAcpBridgeID, 40, 16000); err == nil {
+				if tr, err := acpBridgeTranscript(waitCtx, snap.NativeAcpBridgeID, 40, 16000); err == nil {
 					acpInfo = &tr.Bridge
 					var b strings.Builder
 					for _, item := range tr.Items {
@@ -2009,33 +2195,44 @@ func (c *orchestratorClient) waitForWindowsInternal(
 					}
 					text = b.String()
 				}
-			} else if st, err := acpBridgeStatus(snap.NativeAcpBridgeID); err == nil {
+			} else if st, err := acpBridgeStatusContext(waitCtx, snap.NativeAcpBridgeID); err == nil {
 				acpInfo = &st
 			}
-			return 0, text, acpInfo
+			if acpInfo != nil {
+				written = int64(acpInfo.NextSequence)
+			}
+			return written, text, acpInfo
 		}
 		needText := condition == "pattern"
 		lines := 1
 		if needText {
 			lines = 200
 		}
-		if resp, err := c.controlRoundTrip(ctx, requestedSession, controlMessage{
-			Type:       "read_window",
-			WindowID:   id,
-			Lines:      lines,
-			ScreenOnly: !needText,
-		}); err == nil && resp.WindowContent != nil {
-			written = resp.WindowContent.WrittenBytes
-			if needText {
-				text = strings.Join(resp.WindowContent.Lines, "\n")
+		if resolvedSocket != "" {
+			if resp, err := c.controlRoundTripSocket(waitCtx, resolvedSocket, sessionName, controlMessage{
+				Type:       "read_window",
+				WindowID:   id,
+				Lines:      lines,
+				ScreenOnly: !needText,
+			}); err == nil && resp.WindowContent != nil {
+				written = resp.WindowContent.WrittenBytes
+				if needText {
+					text = strings.Join(resp.WindowContent.Lines, "\n")
+				}
 			}
 		}
 		return written, text, nil
 	}
 
 	evaluate := func(initPass bool) ([]orchestratorWaitMatch, bool) {
-		sess, windows, callerID, err := c.fetchWindows(ctx, requestedSession)
+		if resolveErr != nil || resolvedSocket == "" {
+			return nil, false
+		}
+		sess, windows, callerID, err := c.fetchWindowsAtSocket(waitCtx, requestedSession, sessionName, resolvedSocket)
 		if err != nil {
+			if isConfirmedSessionTermination(resolvedSocket, err) {
+				return closedMatches()
+			}
 			return nil, false
 		}
 		if sess != "" {
@@ -2182,7 +2379,6 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		return matches, done
 	}
 
-	deadline := start.Add(time.Duration(timeoutSec * float64(time.Second)))
 	matches, done := evaluate(true)
 	timedOut := false
 
@@ -2190,23 +2386,27 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		ticker := time.NewTicker(orchestratorWaitPoll)
 		defer ticker.Stop()
 		for !done {
-			if time.Now().After(deadline) {
+			if waitCtx.Err() != nil {
 				timedOut = true
 				break
 			}
 			select {
-			case <-ctx.Done():
+			case <-waitCtx.Done():
 				timedOut = true
 				done = true
 			case <-ticker.C:
-				matches, done = evaluate(false)
+				nextMatches, nextDone := evaluate(false)
+				if nextMatches != nil {
+					matches = nextMatches
+				}
+				done = nextDone
 			}
 		}
 	}
 
-	if includePreview {
+	if includePreview && waitCtx.Err() == nil {
 		for i := range matches {
-			if matches[i].Window == nil {
+			if matches[i].Window == nil || waitCtx.Err() != nil {
 				continue
 			}
 			w := windowSnapshot{
@@ -2216,7 +2416,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 			if matches[i].Window.Acp != nil {
 				w.NativeAcpBridgeID = matches[i].Window.Acp.BridgeID
 			}
-			matches[i].Window.Preview = c.fetchWindowPreview(ctx, requestedSession, w, orchestratorDefaultPreviewLines)
+			matches[i].Window.Preview = c.fetchWindowPreview(waitCtx, requestedSession, w, orchestratorDefaultPreviewLines)
 		}
 	}
 

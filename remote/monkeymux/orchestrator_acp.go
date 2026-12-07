@@ -83,17 +83,77 @@ func (b *acpBridge) setOrchestratorMcpEnabled(enabled bool) {
 func (b *acpBridge) isOrchestratorMcpEnabled() bool {
 	b.mu.Lock()
 	override := b.orchestratorMcp
+	sock := b.muxSocket
 	b.mu.Unlock()
 	if override != nil {
 		return *override
 	}
-	return orchestratorMcpEnabled(osEnvironSlice())
+	return isOrchestratorMcpEnabledForSocket(sock, osEnvironSlice())
 }
 
-func (b *acpBridge) orchestratorContext() (session, socket, windowID string) {
+func (b *acpBridge) orchestratorContext() (session, socket, windowID, bridgeID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.muxSession, b.muxSocket, b.muxWindowID
+	return b.muxSession, b.muxSocket, b.muxWindowID, b.id
+}
+
+func acpCapabilityFlagEnabled(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" || string(trimmed) == "false" {
+		return false
+	}
+	if string(trimmed) == "true" {
+		return true
+	}
+	// ACP capabilities may also be advertised as a non-null JSON object.
+	if trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		return json.Unmarshal(trimmed, &obj) == nil
+	}
+	return false
+}
+
+// acpInitializeSupportsStdioMcp matches AcpAgentCapabilities in the app:
+// ACP v1 defaults stdio MCP to true unless explicitly disabled, whereas ACP v2
+// requires capabilities.session.mcp.stdio to be advertised explicitly.
+func acpInitializeSupportsStdioMcp(raw json.RawMessage) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return true
+	}
+	if isAcpV2InitializeResult(raw) {
+		var parsed struct {
+			Capabilities struct {
+				Session struct {
+					Mcp map[string]json.RawMessage `json:"mcp"`
+				} `json:"session"`
+			} `json:"capabilities"`
+		}
+		if json.Unmarshal(raw, &parsed) != nil || parsed.Capabilities.Session.Mcp == nil {
+			return false
+		}
+		rawStdio, ok := parsed.Capabilities.Session.Mcp["stdio"]
+		return ok && acpCapabilityFlagEnabled(rawStdio)
+	}
+	var parsed struct {
+		AgentCapabilities struct {
+			McpCapabilities map[string]json.RawMessage `json:"mcpCapabilities"`
+		} `json:"agentCapabilities"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || parsed.AgentCapabilities.McpCapabilities == nil {
+		return true
+	}
+	rawStdio, ok := parsed.AgentCapabilities.McpCapabilities["stdio"]
+	if !ok {
+		return true
+	}
+	return acpCapabilityFlagEnabled(rawStdio)
+}
+
+func (b *acpBridge) supportsStdioMcp() bool {
+	b.mu.Lock()
+	initResult := b.initializeResult
+	b.mu.Unlock()
+	return acpInitializeSupportsStdioMcp(initResult)
 }
 
 // offersOrchestratorMcp reports whether this bridge should automatically expose
@@ -101,7 +161,7 @@ func (b *acpBridge) orchestratorContext() (session, socket, windowID string) {
 // bridges stay excluded so hidden subagents do not manipulate workspace windows
 // unexpectedly.
 func (b *acpBridge) offersOrchestratorMcp() bool {
-	if !b.isOrchestratorMcpEnabled() {
+	if !b.isOrchestratorMcpEnabled() || !b.supportsStdioMcp() {
 		return false
 	}
 	b.mu.Lock()
@@ -138,8 +198,8 @@ func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMes
 			return raw
 		}
 	}
-	session, socket, windowID := b.orchestratorContext()
-	exe, exeArgs, err := orchestratorMcpCommandSpec(socket, session, windowID, "")
+	session, socket, windowID, bridgeID := b.orchestratorContext()
+	exe, exeArgs, err := orchestratorMcpCommandSpec(socket, session, windowID, "", bridgeID)
 	if err != nil {
 		return raw
 	}
@@ -218,34 +278,82 @@ func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message a
 	})
 }
 
+type extractedOrchestratorTranscriptItem struct {
+	item      acpOrchestratorTranscriptItem
+	messageID string
+	isDelta   bool
+}
+
 func (b *acpBridge) orchestratorTranscriptSnapshot(maxEntries, maxChars int) acpOrchestratorTranscriptResponse {
 	b.mu.Lock()
 	info := b.snapshotLocked()
-	items := make([]acpOrchestratorTranscriptItem, 0, len(b.transcript.entries))
+	type trackedItem struct {
+		item      acpOrchestratorTranscriptItem
+		messageID string
+		isDelta   bool
+	}
+	type msgKey struct {
+		role      string
+		sessionID string
+		messageID string
+	}
+	tracked := make([]trackedItem, 0, len(b.transcript.entries))
+	byMessageID := map[msgKey]int{}
 	for _, entry := range b.transcript.entries {
 		if b.stagedLoadLocked(entry) != nil {
 			continue
 		}
-		item, ok := extractOrchestratorTranscriptItem(entry)
+		extracted, ok := extractOrchestratorTranscriptItem(entry)
 		if !ok {
 			continue
 		}
-		// Coalesce consecutive streaming chunks of the same role/kind/session.
-		if n := len(items); n > 0 &&
-			items[n-1].Role == item.Role &&
-			items[n-1].Kind == item.Kind &&
-			items[n-1].SessionID == item.SessionID &&
-			(item.Kind == "message") {
-			if items[n-1].Text != "" && item.Text != "" {
-				items[n-1].Text += item.Text
-			} else if item.Text != "" {
-				items[n-1].Text = item.Text
+		if extracted.item.Kind == "message" {
+			if extracted.messageID != "" {
+				key := msgKey{
+					role:      extracted.item.Role,
+					sessionID: extracted.item.SessionID,
+					messageID: extracted.messageID,
+				}
+				if idx, exists := byMessageID[key]; exists {
+					if extracted.isDelta {
+						tracked[idx].item.Text += extracted.item.Text
+					} else {
+						// Whole-message ACP v2 updates replace earlier snapshots
+						// for the same messageId in place.
+						tracked[idx].item.Text = extracted.item.Text
+						tracked[idx].isDelta = false
+					}
+					continue
+				}
+				byMessageID[key] = len(tracked)
+				tracked = append(tracked, trackedItem(extracted))
+				continue
 			}
-			continue
+			// Coalesce consecutive streaming chunks without messageId only when
+			// both the prior and new item are untagged deltas of the same role/session.
+			if extracted.isDelta {
+				if n := len(tracked); n > 0 &&
+					tracked[n-1].isDelta &&
+					tracked[n-1].messageID == "" &&
+					tracked[n-1].item.Kind == "message" &&
+					tracked[n-1].item.Role == extracted.item.Role &&
+					tracked[n-1].item.SessionID == extracted.item.SessionID {
+					tracked[n-1].item.Text += extracted.item.Text
+					continue
+				}
+			}
 		}
-		items = append(items, item)
+		tracked = append(tracked, trackedItem(extracted))
 	}
 	b.mu.Unlock()
+
+	items := make([]acpOrchestratorTranscriptItem, 0, len(tracked))
+	for _, t := range tracked {
+		if t.item.Kind == "message" && strings.TrimSpace(t.item.Text) == "" {
+			continue
+		}
+		items = append(items, t.item)
+	}
 
 	truncated := false
 	if len(items) > maxEntries {
@@ -282,44 +390,83 @@ func (b *acpBridge) orchestratorTranscriptSnapshot(maxEntries, maxChars int) acp
 	}
 }
 
-func extractOrchestratorTranscriptItem(entry *acpTranscriptEntry) (acpOrchestratorTranscriptItem, bool) {
+func extractAcpEntryMessageID(entry *acpTranscriptEntry) string {
 	if entry == nil {
-		return acpOrchestratorTranscriptItem{}, false
+		return ""
+	}
+	if entry.chunk != nil {
+		return acpNormalizeMessageID(entry.chunk.update["messageId"])
+	}
+	var envelope struct {
+		Params struct {
+			Update map[string]json.RawMessage `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(entry.data, &envelope) != nil {
+		return ""
+	}
+	return acpNormalizeMessageID(envelope.Params.Update["messageId"])
+}
+
+func extractOrchestratorTranscriptItem(entry *acpTranscriptEntry) (extractedOrchestratorTranscriptItem, bool) {
+	if entry == nil {
+		return extractedOrchestratorTranscriptItem{}, false
 	}
 	if entry.prompt {
 		text := firstNonEmptyString(extractAcpEntryText(entry), extractAcpPromptText(entry.data))
 		if strings.TrimSpace(text) == "" {
-			return acpOrchestratorTranscriptItem{}, false
+			return extractedOrchestratorTranscriptItem{}, false
 		}
-		return acpOrchestratorTranscriptItem{
-			Role:      "user",
-			Kind:      "message",
-			SessionID: entry.sessionID,
-			Text:      text,
+		return extractedOrchestratorTranscriptItem{
+			item: acpOrchestratorTranscriptItem{
+				Role:      "user",
+				Kind:      "message",
+				SessionID: entry.sessionID,
+				Text:      text,
+			},
+			isDelta: false,
 		}, true
 	}
 	switch entry.kind {
 	case "user_message_chunk", "user_message":
 		text := extractAcpEntryText(entry)
-		if strings.TrimSpace(text) == "" {
-			return acpOrchestratorTranscriptItem{}, false
+		messageID := extractAcpEntryMessageID(entry)
+		isDelta := entry.kind == "user_message_chunk"
+		if isDelta && text == "" {
+			return extractedOrchestratorTranscriptItem{}, false
 		}
-		return acpOrchestratorTranscriptItem{
-			Role:      "user",
-			Kind:      "message",
-			SessionID: entry.sessionID,
-			Text:      text,
+		if !isDelta && strings.TrimSpace(text) == "" && messageID == "" {
+			return extractedOrchestratorTranscriptItem{}, false
+		}
+		return extractedOrchestratorTranscriptItem{
+			item: acpOrchestratorTranscriptItem{
+				Role:      "user",
+				Kind:      "message",
+				SessionID: entry.sessionID,
+				Text:      text,
+			},
+			messageID: messageID,
+			isDelta:   isDelta,
 		}, true
 	case "agent_message_chunk", "agent_message":
 		text := extractAcpEntryText(entry)
-		if strings.TrimSpace(text) == "" {
-			return acpOrchestratorTranscriptItem{}, false
+		messageID := extractAcpEntryMessageID(entry)
+		isDelta := entry.kind == "agent_message_chunk"
+		if isDelta && text == "" {
+			return extractedOrchestratorTranscriptItem{}, false
 		}
-		return acpOrchestratorTranscriptItem{
-			Role:      "assistant",
-			Kind:      "message",
-			SessionID: entry.sessionID,
-			Text:      text,
+		if !isDelta && strings.TrimSpace(text) == "" && messageID == "" {
+			return extractedOrchestratorTranscriptItem{}, false
+		}
+		return extractedOrchestratorTranscriptItem{
+			item: acpOrchestratorTranscriptItem{
+				Role:      "assistant",
+				Kind:      "message",
+				SessionID: entry.sessionID,
+				Text:      text,
+			},
+			messageID: messageID,
+			isDelta:   isDelta,
 		}, true
 	case "tool_call", "tool_call_update":
 		var envelope struct {
@@ -332,22 +479,24 @@ func extractOrchestratorTranscriptItem(entry *acpTranscriptEntry) (acpOrchestrat
 			} `json:"params"`
 		}
 		if json.Unmarshal(entry.data, &envelope) != nil {
-			return acpOrchestratorTranscriptItem{}, false
+			return extractedOrchestratorTranscriptItem{}, false
 		}
 		title := strings.TrimSpace(envelope.Params.Update.Title)
 		status := strings.TrimSpace(envelope.Params.Update.Status)
 		if title == "" && status == "" {
-			return acpOrchestratorTranscriptItem{}, false
+			return extractedOrchestratorTranscriptItem{}, false
 		}
 		if title == "" {
 			title = strings.TrimSpace(envelope.Params.Update.Kind)
 		}
-		return acpOrchestratorTranscriptItem{
-			Role:      "tool",
-			Kind:      entry.kind,
-			SessionID: entry.sessionID,
-			Title:     title,
-			Status:    status,
+		return extractedOrchestratorTranscriptItem{
+			item: acpOrchestratorTranscriptItem{
+				Role:      "tool",
+				Kind:      entry.kind,
+				SessionID: entry.sessionID,
+				Title:     title,
+				Status:    status,
+			},
 		}, true
 	case "plan":
 		var envelope struct {
@@ -361,7 +510,7 @@ func extractOrchestratorTranscriptItem(entry *acpTranscriptEntry) (acpOrchestrat
 			} `json:"params"`
 		}
 		if json.Unmarshal(entry.data, &envelope) != nil || len(envelope.Params.Update.Entries) == 0 {
-			return acpOrchestratorTranscriptItem{}, false
+			return extractedOrchestratorTranscriptItem{}, false
 		}
 		var b strings.Builder
 		for i, planEntry := range envelope.Params.Update.Entries {
@@ -377,14 +526,16 @@ func extractOrchestratorTranscriptItem(entry *acpTranscriptEntry) (acpOrchestrat
 			b.WriteString("] ")
 			b.WriteString(strings.TrimSpace(planEntry.Content))
 		}
-		return acpOrchestratorTranscriptItem{
-			Role:      "assistant",
-			Kind:      "plan",
-			SessionID: entry.sessionID,
-			Text:      b.String(),
+		return extractedOrchestratorTranscriptItem{
+			item: acpOrchestratorTranscriptItem{
+				Role:      "assistant",
+				Kind:      "plan",
+				SessionID: entry.sessionID,
+				Text:      b.String(),
+			},
 		}, true
 	default:
-		return acpOrchestratorTranscriptItem{}, false
+		return extractedOrchestratorTranscriptItem{}, false
 	}
 }
 
@@ -529,12 +680,15 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 			case <-ctx.Done():
 			}
 		}()
-		res, err := b.hostPromptInternal(ctx, sessionID, req.Text, nil, func() {
+		res, err := b.hostPromptInternal(ctx, sessionID, req.Text, b.isOrchestratorMcpEnabled, func() {
 			select {
 			case dispatched <- struct{}{}:
 			default:
 			}
 		})
+		if errors.Is(err, errAcpHostPromptAborted) {
+			err = errors.New(orchestratorMcpDisabledErrMsg)
+		}
 		done <- promptOutcome{res: res, err: err}
 	}()
 
@@ -690,15 +844,22 @@ func acpBridgeOrchestratorCall(
 	if !validAcpBridgeID(bridgeID) {
 		return nil, errors.New("invalid ACP bridge id")
 	}
-	conn, err := dialAcpBridge(bridgeID)
+	conn, err := dialAcpBridgeContext(ctx, bridgeID)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
+	var deadline time.Time
 	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
+		deadline = time.Now().Add(timeout)
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok && (deadline.IsZero() || ctxDeadline.Before(deadline)) {
+		deadline = ctxDeadline
+	}
+	if !deadline.IsZero() {
+		_ = conn.SetDeadline(deadline)
 	}
 	var raw json.RawMessage
 	if payload != nil {
@@ -773,6 +934,9 @@ func acpBridgePrompt(
 	var resp acpOrchestratorPromptResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return acpOrchestratorPromptResponse{}, err
+	}
+	if resp.Status == "error" {
+		return resp, errors.New(firstNonEmptyString(resp.Error, "ACP prompt failed"))
 	}
 	return resp, nil
 }

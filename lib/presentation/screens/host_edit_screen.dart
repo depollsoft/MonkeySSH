@@ -24,9 +24,7 @@ import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/app_permission_service.dart';
-import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/monetization_service.dart';
-import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../../domain/services/port_forward_runtime_service.dart';
 import '../../domain/services/secure_transfer_service.dart';
@@ -947,19 +945,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     }
   }
 
-  Future<void> _applySavedOrchestratorMcp(
-    int hostId, {
-    required bool enabled,
-  }) async {
-    final sshService = ref.read(sshServiceProvider);
-    final monkeyMux = ref.read(monkeyMuxServiceProvider);
-    await syncHostOrchestratorMcpToConnectedSessions(
-      sessions: sshService.getSessionsForHost(hostId),
-      monkeyMux: monkeyMux,
-      enabled: enabled,
-    );
-  }
-
   HostStartupMode _resolveStartupMode({
     required Host host,
     required AgentLaunchPreset? preset,
@@ -1655,7 +1640,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       );
 
       final draft = _currentDraft();
-      final savedHostId = await ref
+      await ref
           .read(hostEditViewModelProvider(widget.hostId).notifier)
           .save(
             HostEditSaveRequest(
@@ -1665,14 +1650,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             ),
           );
       unawaited(_applySavedAutomaticPortForwarding());
-      if (widget.hostId != null) {
-        unawaited(
-          _applySavedOrchestratorMcp(
-            savedHostId,
-            enabled: draft.agentFeatures.agentOrchestrator,
-          ),
-        );
-      }
       if (widget.hostId == null) {
         unawaited(
           ref

@@ -67,6 +67,7 @@ import '../../domain/services/clipboard_content_service.dart';
 import '../../domain/services/device_debug_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
+import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/host_notification_prefs_reader.dart';
 import '../../domain/services/kitty_clipboard_service.dart';
@@ -1206,6 +1207,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   _terminalThemeSettingsSubscription;
   late final ProviderSubscription<ThemeMode> _themeModeSubscription;
   late final ProviderSubscription<bool> _shellCompletionsSubscription;
+  late final ProviderSubscription<Object?> _acpHandoffSubscription;
   Timer? _localClipboardSyncTimer;
   Timer? _remoteClipboardSyncTimer;
   Timer? _promptOutputImeResetTimer;
@@ -2187,9 +2189,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _monkeyMuxService = ref.read(monkeyMuxServiceProvider);
     _muxSessionEndHolds = ref.read(muxSessionEndHoldsProvider);
     _monkeyMuxInstallerService = ref.read(monkeyMuxInstallerServiceProvider);
-    // Reading the service registers it, so chats started from here get the
-    // handoff tools when the setting is on.
-    ref.read(acpHandoffServiceProvider);
+    // Subscribing registers the service and prevents Riverpod 3 from pausing
+    // its host-feature listener while the terminal is open, so live chats learn
+    // immediately when a host's handoff setting changes.
+    _acpHandoffSubscription = ref.listenManual<Object?>(
+      acpHandoffServiceProvider,
+      (_, _) {},
+    );
     _uploadProgressListenable = Listenable.merge([
       _pasteUploadProgress,
       _monkeyMuxInstallerService.uploadProgress,
@@ -6489,6 +6495,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session.terminalTheme ?? _resolveEffectiveTerminalTheme(),
       );
       final viewportCellSize = _localTerminalViewportCellSize();
+      final orchestratorMcp =
+          monkeyMuxVersionSupportsOrchestratorMcp(prepared.installation.version)
+          ? (await ref.read(hostAgentFeaturesReaderProvider)(host.id))
+                .agentOrchestrator
+          : null;
+      if (!mounted) {
+        return null;
+      }
       return (
         command: buildMonkeyMuxAttachCommand(
           executablePath: prepared.installation.executablePath,
@@ -6503,12 +6517,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           terminalCapabilityReports: buildTerminalCapabilityHintReports(),
           serverUpdatePolicy: prepared.updatePolicy,
           startInYoloMode: _startClisInYoloMode,
-          orchestratorMcp:
-              monkeyMuxVersionSupportsOrchestratorMcp(
-                prepared.installation.version,
-              )
-              ? host.agentOrchestrator
-              : null,
+          orchestratorMcp: orchestratorMcp,
           windows: prepared.installation.isWindows,
         ),
         backend: RemoteMuxBackend.monkeyMux,
@@ -7328,6 +7337,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session.terminalTheme ?? _resolveEffectiveTerminalTheme(),
       );
       final viewportCellSize = _localTerminalViewportCellSize();
+      final orchestratorMcp =
+          monkeyMuxVersionSupportsOrchestratorMcp(installation.version)
+          ? (await ref.read(hostAgentFeaturesReaderProvider)(host.id))
+                .agentOrchestrator
+          : null;
+      if (!mounted) {
+        return null;
+      }
       attachCommand = buildMonkeyMuxAttachCommand(
         executablePath: installation.executablePath,
         sessionName: sessionName,
@@ -7345,10 +7362,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         terminalCapabilityReports: buildTerminalCapabilityHintReports(),
         serverUpdatePolicy: updatePolicy,
         startInYoloMode: _startClisInYoloMode,
-        orchestratorMcp:
-            monkeyMuxVersionSupportsOrchestratorMcp(installation.version)
-            ? host.agentOrchestrator
-            : null,
+        orchestratorMcp: orchestratorMcp,
         windows: installation.isWindows,
       );
     } on Object catch (error) {
@@ -12539,6 +12553,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalThemeSettingsSubscription.close();
     _themeModeSubscription.close();
     _shellCompletionsSubscription.close();
+    _acpHandoffSubscription.close();
     _agentUpdateCheckTimer?.cancel();
 
     _cancelTerminalThemeRefreshTimers();

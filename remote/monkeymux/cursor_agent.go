@@ -2,10 +2,8 @@ package main
 
 import (
 	"cmp"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,24 +86,9 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	plugin := "monkeymux-cursor-plugin"
-	mcpCmd, mcpArgs, hasMcp := ctx.orchestratorMcpCommand()
-	var mcpPayload []byte
-	if hasMcp {
-		mcpDoc := map[string]any{
-			"mcpServers": map[string]any{
-				orchestratorMcpServerName: map[string]any{
-					"command": mcpCmd,
-					"args":    mcpArgs,
-				},
-			},
-		}
-		mcpPayload, err = json.Marshal(mcpDoc)
-		if err != nil {
-			return nil, nil, err
-		}
-		digest := sha256.Sum256(mcpPayload)
-		plugin = fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8])
+	plugin, mcpPayload, hasMcp, err := ctx.cursorOrchestratorMcpPayload()
+	if err != nil {
+		return nil, nil, err
 	}
 	hooks := map[string]any{"version": 1, "hooks": map[string]any{"sessionStart": []any{map[string]any{
 		"command": ctx.hookCommand, "timeout": 5,

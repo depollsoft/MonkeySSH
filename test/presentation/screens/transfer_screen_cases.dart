@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/transfer_screen.dart';
 import 'package:monkeyssh/presentation/widgets/file_picker_helpers.dart';
@@ -347,5 +348,109 @@ void registerPresentationScreensTransferScreenTests() {
         expect(container.read(authStateProvider), AuthState.locked);
       },
     );
+
+    group('single-host import confirmation disclosure', () {
+      testWidgets(
+        'discloses enabled agent handoff and workspace orchestrator with warning',
+        (tester) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: Builder(
+                  builder: (buildContext) {
+                    context = buildContext;
+                    return const SizedBox();
+                  },
+                ),
+              ),
+            ),
+          );
+
+          final payload = TransferPayload(
+            type: TransferPayloadType.host,
+            schemaVersion: 1,
+            createdAt: DateTime.utc(2026),
+            data: const {
+              'host': {
+                'label': 'Shared box',
+                'hostname': 'shared.example.com',
+                'port': 22,
+                'username': 'deploy',
+                'agentHandoff': true,
+                'agentOrchestrator': true,
+              },
+            },
+          );
+
+          final future = showTransferPayloadImportConfirmationDialog(
+            context: context,
+            payload: payload,
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('Agent handoff: Enabled'), findsOneWidget);
+          expect(find.text('Workspace orchestrator: Enabled'), findsOneWidget);
+          expect(
+            find.textContaining('enables remote agent automation'),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
+          expect(await future, isFalse);
+        },
+      );
+
+      testWidgets(
+        'omits remote automation disclosure when host flags are disabled',
+        (tester) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: Builder(
+                  builder: (buildContext) {
+                    context = buildContext;
+                    return const SizedBox();
+                  },
+                ),
+              ),
+            ),
+          );
+
+          final payload = TransferPayload(
+            type: TransferPayloadType.host,
+            schemaVersion: 1,
+            createdAt: DateTime.utc(2026),
+            data: const {
+              'host': {
+                'label': 'Plain box',
+                'hostname': 'plain.example.com',
+                'port': 22,
+                'username': 'deploy',
+                'agentHandoff': false,
+                'agentOrchestrator': false,
+              },
+            },
+          );
+
+          final future = showTransferPayloadImportConfirmationDialog(
+            context: context,
+            payload: payload,
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('Agent handoff: Enabled'), findsNothing);
+          expect(find.text('Workspace orchestrator: Enabled'), findsNothing);
+          expect(
+            find.textContaining('enables remote agent automation'),
+            findsNothing,
+          );
+
+          await tester.tap(find.text('Import'));
+          await tester.pumpAndSettle();
+          expect(await future, isTrue);
+        },
+      );
+    });
   });
 }

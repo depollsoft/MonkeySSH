@@ -412,18 +412,81 @@ func (b *acpBridge) hostNotify(method string, params any) error {
 	return b.forwardInput(data, parseAcpEnvelope(data))
 }
 
+func (b *acpBridge) hostSessionBusyLocked(sessionID string) bool {
+	return b.push.promptInFlightLocked(sessionID) ||
+		b.hostTurns[sessionID] != nil ||
+		len(b.loadingSessions) > 0 ||
+		len(b.sessionSetupRequests) > 0
+}
+
+func (b *acpBridge) hostPromptSlot(sessionID string) chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.hostPromptLocks == nil {
+		b.hostPromptLocks = map[string]chan struct{}{}
+	}
+	slot := b.hostPromptLocks[sessionID]
+	if slot == nil {
+		slot = make(chan struct{}, 1)
+		b.hostPromptLocks[sessionID] = slot
+	}
+	return slot
+}
+
+func (b *acpBridge) acquireHostPromptSlot(
+	ctx context.Context,
+	sessionID string,
+	beforeSend func() bool,
+) (func(), error) {
+	slot := b.hostPromptSlot(sessionID)
+	if beforeSend != nil && !beforeSend() {
+		return nil, errAcpHostPromptAborted
+	}
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	default:
+	}
+	ticker := time.NewTicker(acpHostIdlePoll)
+	defer ticker.Stop()
+	for {
+		if beforeSend != nil && !beforeSend() {
+			return nil, errAcpHostPromptAborted
+		}
+		select {
+		case slot <- struct{}{}:
+			return func() { <-slot }, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-b.done:
+			return nil, errAcpHostProviderGone
+		case <-ticker.C:
+		}
+	}
+}
+
 // waitHostIdle waits until the bridge may prompt sessionID: no prompt of that
 // session and no session setup is in flight, and with a client attached that
 // has been so for acpHostQuietPeriod.
 func (b *acpBridge) waitHostIdle(ctx context.Context, sessionID string) error {
+	return b.waitHostIdleWithGate(ctx, sessionID, nil)
+}
+
+func (b *acpBridge) waitHostIdleWithGate(
+	ctx context.Context,
+	sessionID string,
+	beforeSend func() bool,
+) error {
 	var idleSince time.Time
 	ticker := time.NewTicker(acpHostIdlePoll)
 	defer ticker.Stop()
 	for {
+		if beforeSend != nil && !beforeSend() {
+			return errAcpHostPromptAborted
+		}
 		b.mu.Lock()
 		running := b.state == "running"
-		busy := b.push.promptInFlightLocked(sessionID) ||
-			len(b.loadingSessions) > 0 || len(b.sessionSetupRequests) > 0
+		busy := b.hostSessionBusyLocked(sessionID)
 		attached := len(b.clients) > 0
 		b.mu.Unlock()
 		switch {
@@ -497,12 +560,12 @@ func (b *acpBridge) hostPromptInternal(
 	beforeSend func() bool,
 	afterSend func(),
 ) (acpHostTurnResult, error) {
-	if err := b.waitHostIdle(ctx, sessionID); err != nil {
+	releaseSlot, err := b.acquireHostPromptSlot(ctx, sessionID, beforeSend)
+	if err != nil {
 		return acpHostTurnResult{}, err
 	}
-	if beforeSend != nil && !beforeSend() {
-		return acpHostTurnResult{}, errAcpHostPromptAborted
-	}
+	defer releaseSlot()
+
 	prompt := []map[string]string{{"type": "text", "text": text}}
 	notice, noticeErr := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -510,29 +573,46 @@ func (b *acpBridge) hostPromptInternal(
 		"params":  map[string]any{"sessionId": sessionID, "prompt": prompt},
 	})
 	turn := &acpHostTurn{idle: make(chan acpStateUpdate, 1)}
-	b.mu.Lock()
-	if b.state != "running" {
+	var rawID json.RawMessage
+	var key string
+	var waiter chan acpEnvelope
+	var clients []*acpBridgeClient
+	for {
+		if err := b.waitHostIdleWithGate(ctx, sessionID, beforeSend); err != nil {
+			return acpHostTurnResult{}, err
+		}
+		if beforeSend != nil && !beforeSend() {
+			return acpHostTurnResult{}, errAcpHostPromptAborted
+		}
+		b.mu.Lock()
+		if b.state != "running" {
+			b.mu.Unlock()
+			return acpHostTurnResult{}, errAcpHostProviderGone
+		}
+		if b.hostSessionBusyLocked(sessionID) {
+			b.mu.Unlock()
+			continue
+		}
+		b.hostNextID++
+		encodedID, _ := json.Marshal(fmt.Sprintf("monkeymux-host-%d", b.hostNextID))
+		rawID = json.RawMessage(encodedID)
+		key = acpRequestKey(rawID)
+		waiter = make(chan acpEnvelope, 1)
+		if b.hostWaiters == nil {
+			b.hostWaiters = map[string]chan acpEnvelope{}
+		}
+		b.hostWaiters[key] = waiter
+		if b.hostTurns == nil {
+			b.hostTurns = map[string]*acpHostTurn{}
+		}
+		b.hostTurns[sessionID] = turn
+		clients = make([]*acpBridgeClient, 0, len(b.clients))
+		for _, client := range b.clients {
+			clients = append(clients, client)
+		}
 		b.mu.Unlock()
-		return acpHostTurnResult{}, errAcpHostProviderGone
+		break
 	}
-	b.hostNextID++
-	encodedID, _ := json.Marshal(fmt.Sprintf("monkeymux-host-%d", b.hostNextID))
-	rawID := json.RawMessage(encodedID)
-	key := acpRequestKey(rawID)
-	waiter := make(chan acpEnvelope, 1)
-	if b.hostWaiters == nil {
-		b.hostWaiters = map[string]chan acpEnvelope{}
-	}
-	b.hostWaiters[key] = waiter
-	if b.hostTurns == nil {
-		b.hostTurns = map[string]*acpHostTurn{}
-	}
-	b.hostTurns[sessionID] = turn
-	clients := make([]*acpBridgeClient, 0, len(b.clients))
-	for _, client := range b.clients {
-		clients = append(clients, client)
-	}
-	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
 		if b.hostTurns[sessionID] == turn {

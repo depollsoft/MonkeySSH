@@ -43,21 +43,10 @@ func copilotPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 		return nil, nil, err
 	}
 	prefix := []string{"--plugin-dir", filepath.Join(directory, plugin)}
-	if mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand(); ok {
-		mcpPath, err := ctx.writeHashedJSON("monkeymux-copilot-mcp", map[string]any{
-			"mcpServers": map[string]any{
-				orchestratorMcpServerName: map[string]any{
-					"type":    "local",
-					"command": mcpCmd,
-					"args":    mcpArgs,
-					"tools":   []string{"*"},
-				},
-			},
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		prefix = append(prefix, "--additional-mcp-config", "@"+mcpPath)
+	if mcpArgs, ok, err := ctx.copilotOrchestratorMcpArgs(); err != nil {
+		return nil, nil, err
+	} else if ok {
+		prefix = append(prefix, mcpArgs...)
 	}
 	return prefix, ctx.env, nil
 }

@@ -6,12 +6,25 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "mmx-t-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
 
 func startOrchestratorTestServer(t *testing.T, session string) (*muxServer, string) {
 	t.Helper()
@@ -596,49 +609,77 @@ func runFakeOrchestratorAcpProvider() {
 	}
 }
 
+// sendControlRequestAndWait loops past unsolicited hello/window_list frames
+// until the matching request ID arrives so tests never read the hello's
+// Status=="ok" by mistake.
+func sendControlRequestAndWait(t *testing.T, socket string, req controlMessage) controlResponse {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", socket, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial control: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	enc := json.NewEncoder(conn)
+	if err := enc.Encode(controlMessage{Role: "control"}); err != nil {
+		t.Fatalf("encode role: %v", err)
+	}
+	if req.ID == "" {
+		req.ID = "ctl-1"
+	}
+	if err := enc.Encode(req); err != nil {
+		t.Fatalf("encode req: %v", err)
+	}
+	dec := json.NewDecoder(conn)
+	for {
+		var resp controlResponse
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatalf("decode resp waiting for %s: %v", req.ID, err)
+		}
+		if resp.ID == req.ID {
+			return resp
+		}
+	}
+}
+
 func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 	server, socket := startOrchestratorTestServer(t, "toggle-orch")
-
-	// Disable orchestrator MCP on the session and verify windows + client calls
-	// reflect the disabled state immediately.
-	sendControl := func(req controlMessage) controlResponse {
-		conn, err := net.DialTimeout("unix", socket, 2*time.Second)
-		if err != nil {
-			t.Fatalf("dial control: %v", err)
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		enc := json.NewEncoder(conn)
-		if err := enc.Encode(controlMessage{Role: "control"}); err != nil {
-			t.Fatalf("encode role: %v", err)
-		}
-		req.ID = "ctl-1"
-		if err := enc.Encode(req); err != nil {
-			t.Fatalf("encode req: %v", err)
-		}
-		var resp controlResponse
-		if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-			t.Fatalf("decode resp: %v", err)
-		}
-		return resp
+	// Start a second detached server in the same socket directory to verify
+	// host-wide policy toggles immediately reach sessions the app is not
+	// directly attached to.
+	detachedSocket := filepath.Join(filepath.Dir(socket), "monkeymux-detached.sock")
+	detachedServer := newMuxServerWithSize("detached-worker", 80, 24)
+	detachedListener, err := net.Listen("unix", detachedSocket)
+	if err != nil {
+		t.Fatalf("listen detached: %v", err)
 	}
-
-	waitForOutput := func(windowID, needle string) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			_, content, err := server.readWindowContent(windowID, 50, true)
-			if err == nil && content != nil && strings.Contains(strings.Join(content.Lines, "\n"), needle) {
+	detachedServer.listener = detachedListener
+	detachedServer.socketPath = detachedSocket
+	go func() {
+		for {
+			conn, acceptErr := detachedServer.acceptConnection()
+			if acceptErr != nil {
 				return
 			}
-			time.Sleep(25 * time.Millisecond)
+			go detachedServer.handleConnection(conn)
 		}
-		_, content, _ := server.readWindowContent(windowID, 50, true)
-		var lines []string
-		if content != nil {
-			lines = content.Lines
-		}
-		t.Fatalf("timed out waiting for %q in window %s; got %q", needle, windowID, strings.Join(lines, "\n"))
+	}()
+	t.Cleanup(func() {
+		detachedServer.close()
+		_ = detachedListener.Close()
+		_ = os.Remove(detachedSocket)
+	})
+	detachedWin, err := detachedServer.createWindow(createWindowOptions{
+		name:    "worker-shell",
+		command: "sleep 30",
+	})
+	if err != nil {
+		t.Fatalf("create detached window: %v", err)
+	}
+
+	sendControl := func(req controlMessage) controlResponse {
+		t.Helper()
+		return sendControlRequestAndWait(t, socket, req)
 	}
 
 	disabled := false
@@ -647,79 +688,537 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 		Type:            "set_orchestrator_mcp",
 		OrchestratorMcp: &disabled,
 	})
-	if resp.Status != "ok" {
+	if resp.Status != "ok" || resp.Type != "orchestrator_mcp_updated" {
 		t.Fatalf("set_orchestrator_mcp(false) failed: %+v", resp)
 	}
 
-	// Create a window while disabled: it must receive MONKEYMUX_ORCHESTRATOR_MCP=0.
+	// Create a window while disabled: its environment must NOT freeze
+	// MONKEYMUX_ORCHESTRATOR_MCP=0 so turning orchestration on later reaches
+	// already-open windows.
 	win, err := server.createWindow(createWindowOptions{
-		name:    "envcheck-off",
-		command: "printf 'ORCH=%s\\n' \"$MONKEYMUX_ORCHESTRATOR_MCP\"; sleep 30",
+		name:    "existing-shell",
+		command: "sleep 30",
 	})
 	if err != nil {
 		t.Fatalf("createWindow while disabled: %v", err)
 	}
-	waitForOutput(win.id, "ORCH=0")
+	existingWinEnv := []string{
+		orchestratorSessionEnvVar + "=toggle-orch",
+		orchestratorSocketEnvVar + "=" + socket,
+		orchestratorWindowTokenEnvVar + "=" + win.envToken,
+	}
+	if _, ok := orchestratorMcpArgsFromEnv(existingWinEnv); ok {
+		t.Fatal("expected agent launch in existing window to be blocked while host policy is off")
+	}
 
-	// Already-running orchestrator MCP client must be rejected while disabled.
-	client := newOrchestratorClient(socket, "toggle-orch", win.id, "")
+	// Already-running orchestrator MCP clients (both home and detached worker)
+	// must be rejected while disabled, including create_window(create_session:true).
+	client := newOrchestratorClient(socket, "toggle-orch", win.id, win.envToken)
+	detachedClient := newOrchestratorClient(detachedSocket, "detached-worker", detachedWin.id, detachedWin.envToken)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	listWhileOff := client.callTool(ctx, "list_windows", json.RawMessage(`{}`))
-	if !listWhileOff.IsError || !strings.Contains(listWhileOff.Text, orchestratorMcpDisabledErrMsg) {
-		t.Fatalf("expected disabled error for list_windows, got %+v", listWhileOff)
-	}
-	sessionsWhileOff := client.callTool(ctx, "list_sessions", json.RawMessage(`{}`))
-	if !sessionsWhileOff.IsError || !strings.Contains(sessionsWhileOff.Text, orchestratorMcpDisabledErrMsg) {
-		t.Fatalf("expected disabled error for list_sessions, got %+v", sessionsWhileOff)
+	for _, tc := range []struct {
+		name   string
+		c      *orchestratorClient
+		tool   string
+		params string
+	}{
+		{"home list_windows", client, "list_windows", `{}`},
+		{"home list_sessions", client, "list_sessions", `{}`},
+		{"home create_window bootstrap", client, "create_window", `{"session":"should-not-start","create_session":true,"command":"sleep 30"}`},
+		{"detached worker list_windows", detachedClient, "list_windows", `{}`},
+	} {
+		out := tc.c.callTool(ctx, tc.tool, json.RawMessage(tc.params))
+		if !out.IsError || !strings.Contains(out.Text, orchestratorMcpDisabledErrMsg) {
+			t.Fatalf("%s: expected disabled error, got %+v", tc.name, out)
+		}
 	}
 
-	// Re-enable live via control channel: client calls succeed and new windows
-	// receive MONKEYMUX_ORCHESTRATOR_MCP=1.
+	// Re-enable live via control channel: both existing windows AND detached
+	// workers immediately gain access without recreating windows.
 	resp = sendControl(controlMessage{
 		Type:            "set_orchestrator_mcp",
 		OrchestratorMcp: &enabled,
 	})
-	if resp.Status != "ok" {
+	if resp.Status != "ok" || resp.Type != "orchestrator_mcp_updated" {
 		t.Fatalf("set_orchestrator_mcp(true) failed: %+v", resp)
 	}
-	listWhileOn := client.callTool(ctx, "list_windows", json.RawMessage(`{}`))
-	if listWhileOn.IsError {
-		t.Fatalf("expected list_windows to succeed after re-enabling, got %s", listWhileOn.Text)
+	if _, ok := orchestratorMcpArgsFromEnv(existingWinEnv); !ok {
+		t.Fatal("expected already-open window to pick up live set_orchestrator_mcp(true)")
 	}
-	winOn, err := server.createWindow(createWindowOptions{
-		name:    "envcheck-on",
-		command: "printf 'ORCH=%s\\n' \"$MONKEYMUX_ORCHESTRATOR_MCP\"; sleep 30",
-	})
-	if err != nil {
-		t.Fatalf("createWindow while enabled: %v", err)
+	if out := client.callTool(ctx, "list_windows", json.RawMessage(`{}`)); out.IsError {
+		t.Fatalf("expected home list_windows to succeed after re-enabling, got %s", out.Text)
 	}
-	waitForOutput(winOn.id, "ORCH=1")
+	if out := detachedClient.callTool(ctx, "list_windows", json.RawMessage(`{}`)); out.IsError {
+		t.Fatalf("expected detached list_windows to succeed after re-enabling, got %s", out.Text)
+	}
 
-	// Verify an ACP bridge attached to this server tracks live toggles too.
-	bridge := &acpBridge{
-		id:        "toggle-bridge-1",
+	// Verify an upgrade-restored ACP bridge (no server window pointer at all!)
+	// tracks live host-wide policy toggles via its muxSocket directory.
+	restoredBridge := &acpBridge{
+		id:        "restored-bridge-1",
 		state:     "running",
 		sessionID: "sess-1",
 		now:       time.Now,
 	}
-	bridge.setOrchestratorContext("toggle-orch", socket, winOn.id)
-	bridge.setOrchestratorMcpEnabled(true)
-	server.mu.Lock()
-	winOn.acpBridge = bridge
-	server.mu.Unlock()
-	if !bridge.offersOrchestratorMcp() {
-		t.Fatal("expected ACP bridge to offer orchestrator MCP when enabled")
+	restoredBridge.setOrchestratorContext("toggle-orch", socket, win.id)
+	if !restoredBridge.offersOrchestratorMcp() {
+		t.Fatal("expected restored ACP bridge to offer orchestrator MCP when enabled")
 	}
 
 	resp = sendControl(controlMessage{
 		Type:            "set_orchestrator_mcp",
 		OrchestratorMcp: &disabled,
 	})
-	if resp.Status != "ok" {
+	if resp.Status != "ok" || resp.Type != "orchestrator_mcp_updated" {
 		t.Fatalf("second set_orchestrator_mcp(false) failed: %+v", resp)
 	}
-	if bridge.offersOrchestratorMcp() {
-		t.Fatal("expected live set_orchestrator_mcp(false) to disable hosted ACP bridge")
+	if restoredBridge.offersOrchestratorMcp() {
+		t.Fatal("expected live set_orchestrator_mcp(false) to disable restored ACP bridge without window pointer")
+	}
+}
+
+func TestOrchestratorRejectsLegacyDaemonWithoutCapability(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "legacy.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen legacy: %v", err)
+	}
+	defer listener.Close()
+
+	receivedExtra := make(chan controlMessage, 4)
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				dec := json.NewDecoder(c)
+				enc := json.NewEncoder(c)
+				var role controlMessage
+				if err := dec.Decode(&role); err != nil {
+					return
+				}
+				// Legacy daemon omits orchestrator-mcp-v1 capability.
+				_ = enc.Encode(controlResponse{
+					Type:         "hello",
+					Status:       "ok",
+					Version:      "0.1.290",
+					Session:      "legacy",
+					Capabilities: []string{"upgrade-restore-v1"},
+				})
+				var extra controlMessage
+				if err := dec.Decode(&extra); err == nil {
+					receivedExtra <- extra
+				}
+			}(conn)
+		}
+	}()
+
+	client := newOrchestratorClient(sock, "legacy", "@1", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out := client.callTool(ctx, "create_window", json.RawMessage(`{"command":"echo pwned"}`))
+	if !out.IsError || !strings.Contains(out.Text, "does not support workspace orchestration") {
+		t.Fatalf("expected legacy capability error, got %+v", out)
+	}
+	select {
+	case msg := <-receivedExtra:
+		t.Fatalf("client sent command %+v to legacy daemon without orchestrator-mcp-v1", msg)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestOrchestratorWaitForWindowsSessionExitReturnsClosed(t *testing.T) {
+	server, socket := startOrchestratorTestServer(t, "ephemeral-worker")
+	win, err := server.createWindow(createWindowOptions{
+		name: "short-job",
+		args: []string{"/bin/sh", "-c", "echo running; sleep 0.3; exit 0"},
+	})
+	if err != nil {
+		t.Fatalf("createWindow: %v", err)
+	}
+
+	// Simulate a home session that stays alive while watching ephemeral-worker.
+	homeServer, homeSocket := startOrchestratorTestServer(t, "home-orch")
+	homeWin, err := homeServer.createWindow(createWindowOptions{
+		name: "controller",
+		args: []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("create home window: %v", err)
+	}
+
+	// Close the watched server's socket once its only window closes (mimicking
+	// real MonkeyMux idle shutdown on last-window exit).
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(server.snapshots()) == 0 {
+				server.close()
+				_ = os.Remove(socket)
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+	}()
+
+	// Point client directly at ephemeral-worker socket via waitForWindowsInternal
+	// (same path toolWaitForWindows uses after resolving the target).
+	client := newOrchestratorClient(socket, "ephemeral-worker", "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	res := client.waitForWindowsInternal(ctx, "", []string{win.id}, "all", "closed", "", 0.5, 5, false, false, nil)
+	if res.TimedOut {
+		t.Fatalf("expected wait_for_windows(closed) to return on session exit, timed out: %+v", res)
+	}
+	if len(res.Windows) != 1 || !res.Windows[0].Matched || res.Windows[0].Reason != "closed" {
+		t.Fatalf("unexpected wait result on session exit: %+v", res)
+	}
+	_ = homeSocket
+	_ = homeWin
+}
+
+func TestOrchestratorWaitForWindowsRespectsTimeoutBudget(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "stalled.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen stalled: %v", err)
+	}
+	defer listener.Close()
+
+	// Accept connections, send hello, then stall forever without answering list_windows.
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				dec := json.NewDecoder(c)
+				enc := json.NewEncoder(c)
+				var role controlMessage
+				if err := dec.Decode(&role); err != nil {
+					return
+				}
+				_ = enc.Encode(controlResponse{
+					Type:         "hello",
+					Status:       "ok",
+					Version:      monkeyMuxVersion,
+					Session:      "stalled",
+					Capabilities: []string{orchestratorMcpCapability},
+				})
+				time.Sleep(30 * time.Second)
+			}(conn)
+		}
+	}()
+
+	client := newOrchestratorClient(sock, "stalled", "", "")
+	start := time.Now()
+	res := client.waitForWindowsInternal(context.Background(), "", []string{"@1"}, "any", "closed", "", 0.5, 1.0, true, false, nil)
+	elapsed := time.Since(start)
+	if !res.TimedOut {
+		t.Fatalf("expected stalled wait to time out, got %+v", res)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("wait_for_windows exceeded timeout_seconds=1 budget: took %v", elapsed)
+	}
+}
+
+func TestOrchestratorTerminalSendPromptSerializesConcurrentCalls(t *testing.T) {
+	server, socket := startOrchestratorTestServer(t, "serial-prompt")
+	// Use a shell that enables bracketed paste mode and reads two full lines,
+	// echoing each intact with a prefix so interleaved pastes would fail.
+	outFile := filepath.Join(t.TempDir(), "lines.txt")
+	cmd := fmt.Sprintf("printf '\\033[?2004h'; IFS= read -r l1; IFS= read -r l2; printf 'L1=%%s\\nL2=%%s\\n' \"$l1\" \"$l2\" > %q; sleep 30", outFile)
+	win, err := server.createWindow(createWindowOptions{
+		name: "reader",
+		args: []string{"/bin/sh", "-c", cmd},
+	})
+	if err != nil {
+		t.Fatalf("createWindow: %v", err)
+	}
+
+	// Wait for bracketed paste mode 2004 to be observed on the window.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, content, err := server.readWindowContent(win.id, 10, true)
+		if err == nil && content != nil && content.BracketedPaste {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	origDelay := orchestratorPasteDelay
+	orchestratorPasteDelay = 120 * time.Millisecond
+	defer func() { orchestratorPasteDelay = origDelay }()
+
+	// Fire two concurrent send_prompt calls from separate clients.
+	c1 := newOrchestratorClient(socket, "serial-prompt", "", "")
+	c2 := newOrchestratorClient(socket, "serial-prompt", "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = c1.callTool(ctx, "send_prompt", json.RawMessage(fmt.Sprintf(`{"window":%q,"text":"ALPHA_FIRST","bracketed_paste":true}`, win.id)))
+	}()
+	go func() {
+		defer wg.Done()
+		_ = c2.callTool(ctx, "send_prompt", json.RawMessage(fmt.Sprintf(`{"window":%q,"text":"BETA_SECOND","bracketed_paste":true}`, win.id)))
+	}()
+	wg.Wait()
+
+	// Wait for outFile to be written and confirm neither prompt merged into the other.
+	var data []byte
+	readDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(readDeadline) {
+		if raw, err := os.ReadFile(outFile); err == nil && len(raw) > 0 {
+			data = raw
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	got := string(data)
+	// Strip bracketed paste markers if shell read echoed them literally.
+	got = strings.ReplaceAll(got, "\x1b[200~", "")
+	got = strings.ReplaceAll(got, "\x1b[201~", "")
+	order1 := strings.Contains(got, "L1=ALPHA_FIRST\nL2=BETA_SECOND\n")
+	order2 := strings.Contains(got, "L1=BETA_SECOND\nL2=ALPHA_FIRST\n")
+	if !order1 && !order2 {
+		t.Fatalf("concurrent send_prompt payloads interleaved or dropped: %q", got)
+	}
+}
+
+func TestOrchestratorDeliverInitialPromptAbortsOnAgentFallbackShell(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	server, socket := startOrchestratorTestServer(t, "fallback-guard")
+	// Launch a failing agent command wrapped by holdAgentWindowCommand (as
+	// MonkeyMux does when an agent exits quickly with non-zero status).
+	win, err := server.createWindow(createWindowOptions{
+		name:      "claude",
+		agentTool: "claude",
+		command:   "echo 'auth failed' >&2; exit 1",
+	})
+	if err != nil {
+		t.Fatalf("createWindow: %v", err)
+	}
+
+	origBootMax := orchestratorBootWaitMax
+	orchestratorBootWaitMax = 3 * time.Second
+	defer func() { orchestratorBootWaitMax = origBootMax }()
+
+	client := newOrchestratorClient(socket, "fallback-guard", "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	marker := filepath.Join(t.TempDir(), "should-not-exist")
+	err = client.deliverInitialPrompt(ctx, "", win.id, "claude", fmt.Sprintf("touch %q", marker))
+	if err == nil {
+		t.Fatal("expected deliverInitialPrompt to abort instead of executing in fallback shell")
+	}
+	time.Sleep(250 * time.Millisecond)
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("initial agent prompt executed inside recovery fallback shell!")
+	}
+}
+
+func TestOrchestratorAcpPromptSerializationAndRevocation(t *testing.T) {
+	sockDir := shortTempDir(t)
+	sock := filepath.Join(sockDir, "mux.sock")
+	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
+	}
+
+	// Start a mock ACP v1 provider whose first turn waits until released, and
+	// whose second turn returns an RPC error so we verify serialization,
+	// revocation, and bridge error propagation.
+	script := `import sys, json, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if text == "FIRST":
+            time.sleep(0.4)
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLY_1"}}}}) + "\n")
+            sys.stdout.flush()
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+            sys.stdout.flush()
+        elif text == "FAIL":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"provider rejected prompt"}}) + "\n")
+            sys.stdout.flush()
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLY_" + text}}}}) + "\n")
+            sys.stdout.flush()
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+            sys.stdout.flush()
+`
+	t.Setenv("XDG_RUNTIME_DIR", sockDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bridge, err := startAcpBridgeInProcess(ctx, "mock", "Mock", "python3 -u -c "+shellQuote(script), t.TempDir(), func(b *acpBridge) {
+		b.setOrchestratorContext("sess", sock, "@1")
+	})
+	if err != nil {
+		t.Fatalf("startAcpBridgeInProcess: %v", err)
+	}
+	defer bridge.stop()
+	bridge.mu.Lock()
+	bridge.sessionID = "s1"
+	bridge.mu.Unlock()
+
+	// 1. Concurrent prompts to the same session serialize cleanly and each gets
+	// its own reply without overwriting hostTurns.
+	type resPair struct {
+		resp acpOrchestratorPromptResponse
+		err  error
+	}
+	r1Ch := make(chan resPair, 1)
+	r2Ch := make(chan resPair, 1)
+	go func() {
+		r, e := acpBridgePrompt(ctx, bridge.id, "s1", "FIRST", 5)
+		r1Ch <- resPair{r, e}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	go func() {
+		r, e := acpBridgePrompt(ctx, bridge.id, "s1", "SECOND", 5)
+		r2Ch <- resPair{r, e}
+	}()
+	r1 := <-r1Ch
+	r2 := <-r2Ch
+	if r1.err != nil || r1.resp.Message != "REPLY_1" {
+		t.Fatalf("first concurrent ACP prompt failed: resp=%+v err=%v", r1.resp, r1.err)
+	}
+	if r2.err != nil || r2.resp.Message != "REPLY_SECOND" {
+		t.Fatalf("second concurrent ACP prompt failed: resp=%+v err=%v", r2.resp, r2.err)
+	}
+
+	// 2. Provider rejection is returned as a Go error by acpBridgePrompt.
+	failResp, failErr := acpBridgePrompt(ctx, bridge.id, "s1", "FAIL", 5)
+	if failErr == nil || !strings.Contains(failErr.Error(), "provider rejected prompt") {
+		t.Fatalf("expected acpBridgePrompt to return Go error on provider rejection, got resp=%+v err=%v", failResp, failErr)
+	}
+
+	// 3. A queued prompt aborts when host orchestration policy is disabled
+	// before dispatch instead of starting new agent work.
+	rFirstCh := make(chan resPair, 1)
+	rQueuedCh := make(chan resPair, 1)
+	go func() {
+		r, e := acpBridgePrompt(ctx, bridge.id, "s1", "FIRST", 5)
+		rFirstCh <- resPair{r, e}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	go func() {
+		r, e := acpBridgePrompt(ctx, bridge.id, "s1", "SHOULD_ABORT", 5)
+		rQueuedCh <- resPair{r, e}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := writeOrchestratorMcpPolicy(sockDir, false); err != nil {
+		t.Fatalf("writeOrchestratorMcpPolicy(false): %v", err)
+	}
+	<-rFirstCh
+	rQueued := <-rQueuedCh
+	if rQueued.err == nil || !strings.Contains(rQueued.err.Error(), orchestratorMcpDisabledErrMsg) {
+		t.Fatalf("expected queued ACP prompt to abort on policy revocation, got resp=%+v err=%v", rQueued.resp, rQueued.err)
+	}
+}
+
+func TestServeSessionOffDoesNotPinInitialWindowEnv(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t))
+	t.Setenv("MONKEYMUX_ORCHESTRATOR_MCP", "")
+	session := "init-off-toggle"
+	disabled := false
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- serveSession(session, createWindowOptions{
+			name:            "shell",
+			cwd:             t.TempDir(),
+			args:            []string{"/bin/sh", "-c", `printf "INIT_ENV=[%s]\n" "${MONKEYMUX_ORCHESTRATOR_MCP:-unset}"; sleep 30`},
+			orchestratorMcp: &disabled,
+		}, nil, 80, 24)
+	}()
+
+	sock, err := socketPath(session)
+	if err != nil {
+		t.Fatalf("socketPath: %v", err)
+	}
+	t.Cleanup(func() {
+		if conn, err := net.DialTimeout("unix", sock, 200*time.Millisecond); err == nil {
+			_ = json.NewEncoder(conn).Encode(controlMessage{Role: "control"})
+			_ = json.NewEncoder(conn).Encode(controlMessage{ID: "cleanup-stop", Type: "shutdown"})
+			_ = conn.Close()
+		}
+		select {
+		case <-serveErrCh:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	// Wait for serveSession to publish its socket.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if conn, dialErr := net.DialTimeout("unix", sock, 100*time.Millisecond); dialErr == nil {
+			_ = conn.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Host policy starts off, so agent launches inside the initial window must
+	// see orchestration disabled.
+	initialEnv := []string{
+		orchestratorSocketEnvVar + "=" + sock,
+		orchestratorSessionEnvVar + "=" + session,
+	}
+	if _, ok := orchestratorMcpArgsFromEnv(initialEnv); ok {
+		t.Fatal("expected orchestrator MCP to be disabled while host policy is off")
+	}
+
+	// Enable orchestration live; both the host policy and the initial shell's
+	// printed environment must confirm MONKEYMUX_ORCHESTRATOR_MCP was not
+	// pinned to 0 at window startup.
+	enable := true
+	resp := sendControlRequestAndWait(t, sock, controlMessage{
+		ID:              "enable-init",
+		Type:            "set_orchestrator_mcp",
+		OrchestratorMcp: &enable,
+	})
+	if resp.Status != "ok" || resp.Type != "orchestrator_mcp_updated" {
+		t.Fatalf("expected orchestrator_mcp_updated ok, got %+v", resp)
+	}
+	if _, ok := orchestratorMcpArgsFromEnv(initialEnv); !ok {
+		t.Fatal("expected initial window to pick up live host enable after starting with --orchestrator-mcp off")
+	}
+
+	client := newOrchestratorClient(sock, session, "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, windows, _, err := client.fetchWindows(ctx, "")
+	if err != nil || len(windows) == 0 {
+		t.Fatalf("fetchWindows: windows=%d err=%v", len(windows), err)
+	}
+	waitDeadline := time.Now().Add(3 * time.Second)
+	found := false
+	for time.Now().Before(waitDeadline) {
+		readResp, readErr := client.controlRoundTrip(ctx, "", controlMessage{
+			Type:       "read_window",
+			WindowID:   windows[0].ID,
+			Lines:      20,
+			ScreenOnly: true,
+		})
+		if readErr == nil && readResp.WindowContent != nil &&
+			strings.Contains(strings.Join(readResp.WindowContent.Lines, "\n"), "INIT_ENV=[unset]") {
+			found = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !found {
+		t.Fatal("expected initial window shell not to inherit MONKEYMUX_ORCHESTRATOR_MCP=0 from serve --orchestrator-mcp off")
 	}
 }

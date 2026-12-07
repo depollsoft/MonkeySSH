@@ -9,23 +9,18 @@ import 'ssh_service.dart';
 
 /// Reads a saved host's agent feature flags on demand.
 ///
-/// Missing hosts return default (disabled) flags. Failed reads fall back to
-/// the last good read, or disabled when none exists, so a transient database
-/// error never turns on remote host automation.
+/// Missing hosts and failed reads return default (disabled) flags so a
+/// transient database error never reuses an earlier grant or enables remote
+/// host automation.
 final hostAgentFeaturesReaderProvider =
     Provider<Future<HostAgentFeatures> Function(int hostId)>((ref) {
       final repository = ref.watch(hostRepositoryProvider);
-      final lastRead = <int, HostAgentFeatures>{};
       return (hostId) async {
         try {
-          final features = await repository.getAgentFeatures(hostId);
-          if (features == null) {
-            lastRead.remove(hostId);
-            return const HostAgentFeatures();
-          }
-          return lastRead[hostId] = features;
+          return await repository.getAgentFeatures(hostId) ??
+              const HostAgentFeatures();
         } on Object {
-          return lastRead[hostId] ?? const HostAgentFeatures();
+          return const HostAgentFeatures();
         }
       };
     });
@@ -42,6 +37,42 @@ final allHostAgentFeaturesProvider =
     StreamProvider<Map<int, HostAgentFeatures>>(
       (ref) => ref.watch(hostRepositoryProvider).watchAllAgentFeatures(),
     );
+
+/// Keeps connected MonkeyMux hosts in sync when a host's workspace orchestrator
+/// setting changes (through Host Edit or backup import).
+///
+/// Read once at app startup so changes propagate even before any native chat is
+/// opened, and only pushes `set_orchestrator_mcp` when a host's
+/// `agentOrchestrator` value actually flips.
+final hostOrchestratorSyncProvider = Provider<void>((ref) {
+  final sshService = ref.watch(sshServiceProvider);
+  final monkeyMux = ref.watch(monkeyMuxServiceProvider);
+  var latestByHost = ref.read(allHostAgentFeaturesProvider).asData?.value;
+  ref.listen<AsyncValue<Map<int, HostAgentFeatures>>>(
+    allHostAgentFeaturesProvider,
+    (previous, next) {
+      final nextMap = next.asData?.value;
+      if (nextMap == null) return;
+      final prevMap = previous?.asData?.value ?? latestByHost;
+      latestByHost = nextMap;
+      if (prevMap == null) return;
+      final hostIds = {...prevMap.keys, ...nextMap.keys};
+      for (final hostId in hostIds) {
+        final wasOrchestrator = prevMap[hostId]?.agentOrchestrator ?? false;
+        final isOrchestrator = nextMap[hostId]?.agentOrchestrator ?? false;
+        if (wasOrchestrator != isOrchestrator) {
+          unawaited(
+            syncHostOrchestratorMcpToConnectedSessions(
+              sessions: sshService.getSessionsForHost(hostId),
+              monkeyMux: monkeyMux,
+              enabled: isOrchestrator,
+            ),
+          );
+        }
+      }
+    },
+  );
+});
 
 /// Pushes an updated per-host orchestrator setting to every currently open
 /// MonkeyMux session in [sessions].

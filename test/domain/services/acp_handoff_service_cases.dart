@@ -1,8 +1,13 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
@@ -10,13 +15,19 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
+import '../../helpers/mocks.dart';
 
 class _Agents implements AcpHandoffAgents {
   final calls = <({int hostId, bool yolo})>[];
@@ -466,5 +477,103 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(configs(wireOf(key2)).length, host2ConfigsBefore);
       },
     );
+
+    test('hostAgentFeaturesReaderProvider fails closed on database read error '
+        'instead of reusing a prior grant', () async {
+      final mockRepo = MockHostRepository();
+      var shouldThrow = false;
+      when(() => mockRepo.getAgentFeatures(7)).thenAnswer((_) async {
+        if (shouldThrow) {
+          throw StateError('db temporarily unavailable');
+        }
+        return const HostAgentFeatures(
+          agentHandoff: true,
+          agentOrchestrator: true,
+        );
+      });
+
+      final container = ProviderContainer(
+        overrides: [hostRepositoryProvider.overrideWithValue(mockRepo)],
+      );
+      addTearDown(container.dispose);
+
+      final readFeatures = container.read(hostAgentFeaturesReaderProvider);
+      final first = await readFeatures(7);
+      expect(first.agentHandoff, isTrue);
+      expect(first.agentOrchestrator, isTrue);
+
+      shouldThrow = true;
+      final failed = await readFeatures(7);
+      expect(failed.agentHandoff, isFalse);
+      expect(failed.agentOrchestrator, isFalse);
+    });
+
+    test('hostOrchestratorSyncProvider pushes updates only when '
+        'agentOrchestrator changes', () async {
+      final controller = StreamController<Map<int, HostAgentFeatures>>();
+      addTearDown(controller.close);
+
+      final mockRepo = MockHostRepository();
+      when(mockRepo.watchAllAgentFeatures).thenAnswer((_) => controller.stream);
+
+      final mockSsh = MockSshService();
+      final mockSession = MockSshSession();
+      when(() => mockSession.isClosing).thenReturn(false);
+      when(() => mockSession.remoteMuxBackend)
+          .thenReturn(RemoteMuxBackend.monkeyMux);
+      when(() => mockSession.remoteMuxSessionName).thenReturn('work');
+      when(() => mockSsh.getSessionsForHost(1)).thenReturn([mockSession]);
+      when(() => mockSsh.getSessionsForHost(2)).thenReturn(const []);
+
+      final mockMux = MockMonkeyMuxService();
+      when(
+        () => mockMux.setOrchestratorMcp(
+          mockSession,
+          'work',
+          enabled: any(named: 'enabled'),
+        ),
+      ).thenAnswer((_) async {});
+
+      final container = ProviderContainer(
+        overrides: [
+          hostRepositoryProvider.overrideWithValue(mockRepo),
+          sshServiceProvider.overrideWithValue(mockSsh),
+          monkeyMuxServiceProvider.overrideWithValue(mockMux),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final sub = container.listen<void>(
+        hostOrchestratorSyncProvider,
+        (_, _) {},
+      );
+      addTearDown(sub.close);
+
+      // Initial emission establishes baseline without pushing.
+      controller.add(const {1: HostAgentFeatures()});
+      await _pump();
+      verifyZeroInteractions(mockMux);
+
+      // Handoff-only change must NOT push set_orchestrator_mcp.
+      controller.add(const {1: HostAgentFeatures(agentHandoff: true)});
+      await _pump();
+      verifyZeroInteractions(mockMux);
+
+      // Enabling orchestrator pushes once with enabled: true.
+      controller.add(const {
+        1: HostAgentFeatures(agentHandoff: true, agentOrchestrator: true),
+      });
+      await _pump();
+      verify(
+        () => mockMux.setOrchestratorMcp(mockSession, 'work', enabled: true),
+      ).called(1);
+
+      // Disabling orchestrator pushes once with enabled: false.
+      controller.add(const {1: HostAgentFeatures(agentHandoff: true)});
+      await _pump();
+      verify(
+        () => mockMux.setOrchestratorMcp(mockSession, 'work', enabled: false),
+      ).called(1);
+    });
   });
 }

@@ -333,11 +333,14 @@ wrapped terminal agent launches:
   when only one exists.
 - **Opt-in / per-host control.** MonkeySSH configures this per host (off by
   default) via `monkeymux attach --orchestrator-mcp on|off` and live
-  `set_orchestrator_mcp` control updates. Turning it off on a running session
-  immediately blocks orchestrator tool calls from already-running `monkeymux
-  mcp` processes as well as new windows and native ACP bridges. Standalone CLI
+  `set_orchestrator_mcp` control updates, persisted in the host's runtime
+  directory (`orchestrator-mcp-policy.json`). Toggling it on or off takes
+  effect immediately across all sessions on that host (including detached
+  sessions, already-open terminal windows, already-running `monkeymux mcp`
+  processes, and live or upgrade-restored native ACP bridges). Standalone CLI
   users can also set `MONKEYMUX_ORCHESTRATOR_MCP=0` in the environment or pass
-  `orchestrator_mcp: false` to `create_window` / `create_session`.
+  `orchestrator_mcp: false` to `create_window` / `create_session` for leaf
+  workers.
 
 Tools exposed by `monkeymux mcp`:
 

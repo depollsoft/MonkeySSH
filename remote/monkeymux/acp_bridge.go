@@ -329,6 +329,7 @@ type acpBridge struct {
 	hostNextID               uint64
 	hostWaiters              map[string]chan acpEnvelope
 	hostTurns                map[string]*acpHostTurn
+	hostPromptLocks          map[string]chan struct{}
 	hostAutoApprove          bool
 	hostAutoApproveBySession map[string]bool
 	// hostRelay, on a bridge another bridge drives, is given each frame its
@@ -3466,11 +3467,37 @@ func acpSocketPath(id string) (string, error) {
 }
 
 func dialAcpBridge(id string) (net.Conn, error) {
+	return dialAcpBridgeContext(context.Background(), id)
+}
+
+func dialAcpBridgeContext(ctx context.Context, id string) (net.Conn, error) {
 	path, err := acpSocketPath(id)
 	if err != nil {
 		return nil, err
 	}
-	return net.DialTimeout("unix", path, acpRequestTimeout)
+	dialer := net.Dialer{Timeout: acpRequestTimeout}
+	return dialer.DialContext(ctx, "unix", path)
+}
+
+func acpBridgeStatusContext(ctx context.Context, id string) (acpBridgeInfo, error) {
+	conn, err := dialAcpBridgeContext(ctx, id)
+	if err != nil {
+		return acpBridgeInfo{}, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	timeout := acpRequestTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return acpBridgeInfo{}, context.DeadlineExceeded
+		}
+		if remaining < timeout {
+			timeout = remaining
+		}
+	}
+	return acpBridgeStatusFromConnWithTimeout(conn, timeout)
 }
 
 func listAcpBridgeIDs() ([]string, error) {

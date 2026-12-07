@@ -329,13 +329,14 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		t.Fatalf("expected opt-out claude args to omit --mcp-config: %q", disabledClaude.args)
 	}
 
-	// Windows helper injects MCP configs cleanly across all 5 wrapped tools.
+	// Windows helper injects MCP configs cleanly across all 5 wrapped tools
+	// without injecting unrelated Claude --settings overrides.
 	for _, tool := range []string{"claude", "copilot", "codex", "opencode", "cursor-agent"} {
 		winArgs, winEnv, changed := prepareWindowsOrchestratorMcpLaunch(tool, []string{"prompt"}, env, exe)
 		if !changed {
 			t.Fatalf("prepareWindowsOrchestratorMcpLaunch(%q) did not inject", tool)
 		}
-		if tool == "claude" && (len(winArgs) < 5 || winArgs[0] != "--mcp-config" || winArgs[2] != "--settings" || winArgs[4] != "prompt") {
+		if tool == "claude" && (len(winArgs) != 4 || winArgs[0] != "--mcp-config" || winArgs[2] != "--" || winArgs[3] != "prompt") {
 			t.Fatalf("windows claude args = %q", winArgs)
 		}
 		if tool == "opencode" {
@@ -343,6 +344,11 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 				t.Fatalf("windows opencode missing OPENCODE_CONFIG_CONTENT")
 			}
 		}
+	}
+	// Windows Claude with leading flag omits unnecessary "--".
+	winClaudeFlagArgs, _, changed := prepareWindowsOrchestratorMcpLaunch("claude", []string{"--resume", "abc"}, env, exe)
+	if !changed || len(winClaudeFlagArgs) != 4 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--resume" {
+		t.Fatalf("windows claude flag args = %q", winClaudeFlagArgs)
 	}
 }
 
@@ -353,14 +359,17 @@ func TestOrchestratorAcpMcpInjection(t *testing.T) {
 		orchestratorMcpCommandSpec = origSpec
 		osEnvironSlice = origEnv
 	}()
-	orchestratorMcpCommandSpec = func(socketPath, session, windowID, windowToken string) (string, []string, error) {
-		return "/opt/monkeymux", buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken), nil
+	orchestratorMcpCommandSpec = func(socketPath, session, windowID, windowToken, bridgeID string) (string, []string, error) {
+		return "/opt/monkeymux", buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridgeID), nil
 	}
 	osEnvironSlice = func() []string { return nil }
 
+	sockDir := t.TempDir()
+	sock := filepath.Join(sockDir, "mux.sock")
 	bridge := &acpBridge{
+		id:          "bridge-abc",
 		muxSession:  "main",
-		muxSocket:   "/tmp/mux.sock",
+		muxSocket:   sock,
 		muxWindowID: "@4",
 	}
 	raw := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
@@ -380,20 +389,78 @@ func TestOrchestratorAcpMcpInjection(t *testing.T) {
 	if !isOrchestratorMcpServer(parsed.Params.McpServers[0]) {
 		t.Fatalf("isOrchestratorMcpServer returned false for injected entry: %s", rewritten)
 	}
+	if !strings.Contains(string(rewritten), `"--bridge-id","bridge-abc"`) {
+		t.Fatalf("expected injected server to embed --bridge-id, got %s", rewritten)
+	}
 	// Duplicate prevention: injecting again must not add a second entry.
 	second := bridge.injectOrchestratorMcpServer(rewritten)
 	if string(second) != string(rewritten) {
 		t.Fatalf("expected duplicate injection to be a no-op, got %s", second)
 	}
 
+	// Unrelated user stdio MCP server whose args[0] == "mcp" must NOT match
+	// isOrchestratorMcpServer so its UI proxy stays intact.
+	unrelated := map[string]json.RawMessage{
+		"name":    json.RawMessage(`"user-tool"`),
+		"command": json.RawMessage(`"/usr/local/bin/user-tool"`),
+		"args":    json.RawMessage(`["mcp","--serve"]`),
+	}
+	if isOrchestratorMcpServer(unrelated) {
+		t.Fatal("unrelated user MCP server with args[0]==mcp must not be treated as MonkeyMux orchestrator")
+	}
+	sameNameOtherBin := map[string]json.RawMessage{
+		"name":    json.RawMessage(`"monkeymux"`),
+		"command": json.RawMessage(`"/usr/local/bin/other-binary"`),
+		"args":    json.RawMessage(`["mcp"]`),
+	}
+	if isOrchestratorMcpServer(sameNameOtherBin) {
+		t.Fatal("non-monkeymux binary must not match isOrchestratorMcpServer")
+	}
+
+	// ACP v2 without capabilities.session.mcp.stdio must NOT inject stdio MCP.
+	v2NoStdio := &acpBridge{
+		id:               "bridge-v2-no-stdio",
+		muxSession:       "main",
+		muxSocket:        sock,
+		muxWindowID:      "@5",
+		initializeResult: json.RawMessage(`{"info":{"name":"v2-agent"},"capabilities":{"session":{"mcp":{"http":true}}}}`),
+	}
+	if got := v2NoStdio.injectOrchestratorMcpServer(raw); string(got) != string(raw) {
+		t.Fatalf("ACP v2 without stdio capability should not inject stdio MCP: %s", got)
+	}
+
+	// ACP v2 advertising capabilities.session.mcp.stdio: true injects with type: "stdio".
+	v2Stdio := &acpBridge{
+		id:               "bridge-v2-stdio",
+		muxSession:       "main",
+		muxSocket:        sock,
+		muxWindowID:      "@6",
+		initializeResult: json.RawMessage(`{"info":{"name":"v2-agent"},"capabilities":{"session":{"mcp":{"stdio":true}}}}`),
+	}
+	gotV2 := v2Stdio.injectOrchestratorMcpServer(raw)
+	if !strings.Contains(string(gotV2), `"type":"stdio"`) || !strings.Contains(string(gotV2), `"name":"monkeymux"`) {
+		t.Fatalf("ACP v2 with stdio:true should inject typed stdio MCP: %s", gotV2)
+	}
+
 	// Delegated handoff child bridges do not receive orchestrator tools.
 	childBridge := &acpBridge{
 		muxSession:    "main",
-		muxSocket:     "/tmp/mux.sock",
+		muxSocket:     sock,
 		handoffParent: "parent-bridge",
 	}
 	if got := childBridge.injectOrchestratorMcpServer(raw); string(got) != string(raw) {
 		t.Fatalf("handoff child bridge should not inject orchestrator MCP: %s", got)
+	}
+
+	// Host policy file controls injection dynamically.
+	if err := writeOrchestratorMcpPolicy(sockDir, false); err != nil {
+		t.Fatalf("writeOrchestratorMcpPolicy(false): %v", err)
+	}
+	if got := bridge.injectOrchestratorMcpServer(raw); string(got) != string(raw) {
+		t.Fatalf("disabled host policy should block ACP injection: %s", got)
+	}
+	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
 	}
 
 	// Opt-out via MONKEYMUX_ORCHESTRATOR_MCP=0 disables ACP injection.
@@ -536,6 +603,134 @@ func TestOrchestratorAcpTranscriptExtraction(t *testing.T) {
 		snap.Items[1].Role != "tool" || snap.Items[1].Title != "bash: go test" ||
 		snap.Items[2].Role != "assistant" || snap.Items[2].Text != "All 42 tests passed." {
 		t.Fatalf("unexpected transcript items: %+v", snap.Items)
+	}
+
+	// ACP v2 repeated whole-message snapshots for the same messageId must
+	// replace earlier drafts in place, and distinct messageIds stay separate.
+	bV2 := &acpBridge{
+		id:        "0123456789abcdef0123456789abcde0",
+		state:     "running",
+		sessionID: "sess-v2",
+		now:       time.Now,
+	}
+	bV2.transcript.entries = []*acpTranscriptEntry{
+		{
+			sessionID: "sess-v2",
+			kind:      "agent_message",
+			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"agent_message","messageId":"m1","content":[{"type":"text","text":"First draft"}]}}}`),
+		},
+		{
+			sessionID: "sess-v2",
+			kind:      "agent_message",
+			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"agent_message","messageId":"m1","content":[{"type":"text","text":"Final v2 answer"}]}}}`),
+		},
+		{
+			sessionID: "sess-v2",
+			kind:      "agent_message",
+			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"agent_message","messageId":"m2","content":[{"type":"text","text":"Second message"}]}}}`),
+		},
+	}
+	v2Snap := bV2.orchestratorTranscriptSnapshot(10, 4096)
+	if len(v2Snap.Items) != 2 {
+		t.Fatalf("expected 2 distinct v2 messages, got %+v", v2Snap.Items)
+	}
+	if v2Snap.Items[0].Text != "Final v2 answer" || v2Snap.Items[1].Text != "Second message" {
+		t.Fatalf("unexpected v2 transcript replacement: %+v", v2Snap.Items)
+	}
+}
+
+func TestBoundReadWindowControlResponseRespectsFrameLimit(t *testing.T) {
+	t.Parallel()
+	// 1,000 rows of 200 '&' characters expand to >1.2 MiB when JSON-escaped as \u0026.
+	row := strings.Repeat("&", 200)
+	lines := make([]string, 1000)
+	for i := range lines {
+		lines[i] = row
+	}
+	lines[999] = "TAIL-MARKER-" + strings.Repeat("&", 180)
+	resp := controlResponse{
+		ID:      "orch-1",
+		Type:    "window_content",
+		Status:  "ok",
+		Session: "work",
+		Window:  &windowSnapshot{ID: "@1", Name: "heavy"},
+		WindowContent: &windowContentSnapshot{
+			Lines:      lines,
+			TotalLines: len(lines),
+			Width:      200,
+			Height:     40,
+		},
+	}
+	const limit = controlMaxFrameBytes - 4096
+	bounded := boundReadWindowControlResponse(resp, limit)
+	encoded, err := json.Marshal(bounded)
+	if err != nil {
+		t.Fatalf("marshal bounded response: %v", err)
+	}
+	if len(encoded) > limit {
+		t.Fatalf("bounded response size %d exceeds limit %d", len(encoded), limit)
+	}
+	if !bounded.WindowContent.Truncated {
+		t.Fatal("expected bounded response to mark WindowContent.Truncated = true")
+	}
+	if len(bounded.WindowContent.Lines) == 0 || !strings.HasPrefix(bounded.WindowContent.Lines[len(bounded.WindowContent.Lines)-1], "TAIL-MARKER-") {
+		t.Fatalf("expected bounded tail to retain newest line, got %d lines", len(bounded.WindowContent.Lines))
+	}
+}
+
+func TestResolveOrchestratorMcpClientConfigDiscardsStaleEnvForOtherSession(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{
+		orchestratorSocketEnvVar:      "/tmp/orig.sock",
+		orchestratorSessionEnvVar:     "orig",
+		orchestratorWindowIDEnvVar:    "@1",
+		orchestratorWindowTokenEnvVar: "secret-tok",
+	}
+	getenv := func(k string) string { return env[k] }
+
+	// Explicit --session targeting another session discards inherited socket/window/token.
+	sock, sess, win, tok, bridge := resolveOrchestratorMcpClientConfig("", "worker", "", "", "", getenv)
+	if sess != "worker" || sock != "" || win != "" || tok != "" || bridge != "" {
+		t.Fatalf("different --session inherited stale env: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
+	}
+	// Explicit overrides are still preserved.
+	sock, sess, win, tok, bridge = resolveOrchestratorMcpClientConfig("/tmp/worker.sock", "worker", "@9", "", "br-1", getenv)
+	if sock != "/tmp/worker.sock" || sess != "worker" || win != "@9" || tok != "" || bridge != "br-1" {
+		t.Fatalf("explicit overrides lost: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
+	}
+	// Matching --session (or omitted) inherits ambient identity.
+	sock, sess, win, tok, _ = resolveOrchestratorMcpClientConfig("", "orig", "", "", "", getenv)
+	if sock != "/tmp/orig.sock" || sess != "orig" || win != "@1" || tok != "secret-tok" {
+		t.Fatalf("same session did not inherit env: sock=%q sess=%q win=%q tok=%q", sock, sess, win, tok)
+	}
+}
+
+func TestOrchestratorCallerIdentityNormalizationAndBridgeID(t *testing.T) {
+	t.Parallel()
+	windows := []windowSnapshot{
+		{ID: "@1", Index: 0, Name: "shell"},
+		{ID: "@2", Index: 1, Name: "chat", NativeAcpBridgeID: "bridge-surviving"},
+	}
+
+	// Whitespace-padded session still counts as home session.
+	termClient := newOrchestratorClient("/tmp/work.sock", "work", "@1", "tok")
+	if !termClient.isHomeSession(" work ") {
+		t.Fatal("expected padded home session to match defaultSession")
+	}
+	if termClient.resolveCallerWindowID(" work ", windows, "@1") != "@1" {
+		t.Fatal("expected caller window ID to resolve for padded home session")
+	}
+
+	// Native ACP caller resolves by stable bridgeID even if numeric windowID changed.
+	nativeClient := newOrchestratorClient("/tmp/work.sock", "work", "@99", "")
+	nativeClient.bridgeID = "bridge-surviving"
+	if got := nativeClient.resolveCallerWindowID("", windows, ""); got != "@2" {
+		t.Fatalf("expected bridgeID caller resolution to return @2 (ignoring stale @99), got %q", got)
+	}
+	// If bridge is no longer in the window list, do not misattribute stale @99.
+	nativeClient.bridgeID = "bridge-gone"
+	if got := nativeClient.resolveCallerWindowID("", windows, ""); got != "" {
+		t.Fatalf("expected missing bridgeID not to fall back to stale windowID, got %q", got)
 	}
 }
 

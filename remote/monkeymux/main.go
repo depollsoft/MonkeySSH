@@ -388,9 +388,6 @@ var capabilities = []string{
 	acpControlStreamCapability,
 	runCommandOptionsCapability,
 	runCommandWindowsRawCmdCapability,
-	"window-rename",
-	"window-read",
-	"window-create-background",
 	orchestratorMcpCapability,
 }
 
@@ -400,6 +397,7 @@ var (
 	errRunCommandOutputLimit        = errors.New("command output limit exceeded")
 	errRunCommandTimeout            = errors.New("command timed out")
 	errServerClosed                 = errors.New("server is closed")
+	errSessionAlreadyExists         = errors.New("session already exists")
 	errServerUpdateNoSnapshot       = errors.New("MonkeyMux update could not snapshot the running workspace; the existing helper was kept")
 	errServerUpdateNativeAcpHandoff = errors.New("MonkeyMux update could not preserve the running native agent windows; the existing helper was kept")
 	errServerUpdateStillAlive       = errors.New("MonkeyMux update could not stop the running workspace; the existing helper was kept")
@@ -721,11 +719,12 @@ type controlMessage struct {
 	Background bool     `json:"background,omitempty"`
 	Env        []string `json:"env,omitempty"`
 
-	// Read-window and orchestrator caller identification fields.
-	Lines             int    `json:"lines,omitempty"`
-	IncludeScrollback *bool  `json:"includeScrollback,omitempty"`
-	ScreenOnly        bool   `json:"screenOnly,omitempty"`
-	WindowToken       string `json:"windowToken,omitempty"`
+	// Read-window, atomic terminal submission, and orchestrator fields.
+	Lines         int    `json:"lines,omitempty"`
+	ScreenOnly    bool   `json:"screenOnly,omitempty"`
+	Submit        bool   `json:"submit,omitempty"`
+	SubmitDelayMs int    `json:"submitDelayMs,omitempty"`
+	WindowToken   string `json:"windowToken,omitempty"`
 	// Orchestrator marks requests sent by `monkeymux mcp`; OrchestratorMcp
 	// explicitly turns workspace orchestrator MCP on or off.
 	Orchestrator    bool  `json:"orchestrator,omitempty"`
@@ -933,9 +932,10 @@ type muxServer struct {
 	// keyboardModesUsed records that a window switched the terminal's
 	// keyboard encoding, so replays restore each window's own encoding.
 	keyboardModesUsed bool
-	// orchestratorMcpEnabled controls whether this session exposes MonkeyMux
-	// orchestrator MCP tools to windows and ACP bridges. Guarded by mu.
-	orchestratorMcpEnabled bool
+	// orchestratorMcpOverride is an in-memory fallback used only when the
+	// server has no bound socketPath (unit tests). On real servers the policy
+	// file beside socketPath is the single source of truth.
+	orchestratorMcpOverride *bool
 	// pendingResizeSyntheticRedraw preserves, across a viewport-transition
 	// deferral, whether a deferred forced redraw needs the synthetic one-cell
 	// resize dance (e.g. a theme change, whose SIGWINCH at an unchanged size
@@ -1039,7 +1039,6 @@ type muxWindow struct {
 	nativeAgentTitle          nativeAgentSessionTitle
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
-	acpBridge                 *acpBridge
 	foregroundPid             int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
@@ -2392,9 +2391,50 @@ func ensureServer(
 	height int,
 	existingOnly bool,
 ) error {
+	_, err := ensureServerWithCreateOnly(
+		session,
+		initialWindow,
+		updatePolicy,
+		startInYoloMode,
+		width,
+		height,
+		existingOnly,
+		false,
+	)
+	return err
+}
+
+func ensureServerCreateOnly(
+	session string,
+	initialWindow createWindowOptions,
+	width int,
+	height int,
+) (bool, error) {
+	return ensureServerWithCreateOnly(
+		session,
+		initialWindow,
+		serverUpdatePolicyNever,
+		false,
+		width,
+		height,
+		false,
+		true,
+	)
+}
+
+func ensureServerWithCreateOnly(
+	session string,
+	initialWindow createWindowOptions,
+	updatePolicy string,
+	startInYoloMode bool,
+	width int,
+	height int,
+	existingOnly bool,
+	createOnly bool,
+) (bool, error) {
 	unlock, err := acquireSessionLock(session)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlock()
 
@@ -2402,6 +2442,9 @@ func ensureServer(
 	status, statusErr := queryRunningServerStatusWithRetry(session)
 	switch {
 	case statusErr == nil:
+		if createOnly {
+			return false, errSessionAlreadyExists
+		}
 		outcome, err := prepareRunningServerReplacement(
 			session,
 			status,
@@ -2409,11 +2452,11 @@ func ensureServer(
 			startInYoloMode,
 		)
 		if err != nil || outcome == nil {
-			return err
+			return false, err
 		}
 		replacement = outcome
 	case existingOnly:
-		return fmt.Errorf("MonkeyMux session %q is not running", session)
+		return false, fmt.Errorf("MonkeyMux session %q is not running", session)
 	default:
 		owner, ownership := sessionServerOwner(session)
 		if ownership != pidOwnershipGone {
@@ -2421,6 +2464,9 @@ func ensureServer(
 			// answering. Stealing the path would orphan those windows forever and
 			// surface a brand-new one-window workspace to MonkeySSH.
 			if recovered, recoverErr := queryRunningServerStatusWithRetry(session); recoverErr == nil {
+				if createOnly {
+					return false, errSessionAlreadyExists
+				}
 				outcome, err := prepareRunningServerReplacement(
 					session,
 					recovered,
@@ -2428,11 +2474,11 @@ func ensureServer(
 					startInYoloMode,
 				)
 				if err != nil || outcome == nil {
-					return err
+					return false, err
 				}
 				replacement = outcome
 			} else {
-				return fmt.Errorf(
+				return false, fmt.Errorf(
 					"MonkeyMux session %q is running (%s) but not accepting connections",
 					session,
 					describeSessionOwner(owner, ownership),
@@ -2443,22 +2489,25 @@ func ensureServer(
 
 	socket, err := socketPath(session)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Final ownership check immediately before unlinking the path. On Windows
 	// AF_UNIX, removing a live socket steals the name while the old process and
 	// all of its ConPTY windows keep running unreachable.
 	if current, err := queryRunningServerStatus(session); err == nil {
+		if createOnly {
+			return false, errSessionAlreadyExists
+		}
 		var currentPID pidRecord
 		if updatePolicy == serverUpdatePolicyForce && replacement != nil {
 			currentPID, _ = sessionServerOwner(session)
 		}
 		keep, err := keepRespondingServerBeforeReplacement(current, currentPID, replacement, updatePolicy)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if keep {
-			return nil
+			return false, nil
 		}
 	}
 	if replacement != nil && replacement.legacyHandoff {
@@ -2472,7 +2521,7 @@ func ensureServer(
 
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return false, err
 	}
 	serveArgs := []string{
 		"serve",
@@ -2505,7 +2554,7 @@ func ensureServer(
 	if restore != nil && len(restore.Windows) > 0 {
 		path, err := writeRestoreFile(session, restore)
 		if err != nil {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"monkeymux: could not write restore snapshot for session %q: %w",
 				session,
 				err,
@@ -2530,7 +2579,7 @@ func ensureServer(
 		if len(initialWindow.args) > 0 {
 			encodedArgs, err := json.Marshal(initialWindow.args)
 			if err != nil {
-				return err
+				return false, err
 			}
 			serveArgs = append(
 				serveArgs,
@@ -2541,7 +2590,7 @@ func ensureServer(
 		if len(initialWindow.env) > 0 {
 			envPath, err := writeInitialEnvFile(session, initialWindow.env)
 			if err != nil {
-				return fmt.Errorf(
+				return false, fmt.Errorf(
 					"monkeymux: could not write initial environment for session %q: %w",
 					session,
 					err,
@@ -2601,7 +2650,7 @@ func ensureServer(
 		break
 	}
 	if startErr != nil {
-		return startErr
+		return false, startErr
 	}
 	startedPID := 0
 	if cmd.Process != nil {
@@ -2620,11 +2669,11 @@ func ensureServer(
 				previousPID.confirmedOwner(session) {
 				terminateProcessID(previousPID.pid, confirmedServerProcess(previousPID, session))
 			}
-			return nil
+			return true, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return fmt.Errorf("monkeymux server did not start for session %q", session)
+	return false, fmt.Errorf("monkeymux server did not start for session %q", session)
 }
 
 // prepareRunningServerReplacement decides whether a running helper should be
@@ -4914,9 +4963,6 @@ func serveSession(
 	_ = os.Chmod(socket, 0o600)
 
 	server := newMuxServerWithSize(session, width, height)
-	if initialWindow.orchestratorMcp != nil {
-		server.setOrchestratorMcpEnabled(*initialWindow.orchestratorMcp)
-	}
 	if validCellPixelSize(initialWindow.cellWidth, initialWindow.cellHeight) {
 		server.cellWidthPx = initialWindow.cellWidth
 		server.cellHeightPx = initialWindow.cellHeight
@@ -4926,6 +4972,15 @@ func serveSession(
 	server.listener = listener
 	server.socketPath = socket
 	server.socketIdentity = identity
+	if initialWindow.orchestratorMcp != nil {
+		server.setOrchestratorMcpEnabled(*initialWindow.orchestratorMcp)
+		// Clear the server-level policy flag before creating the initial
+		// window so starting a server with `--orchestrator-mcp off` does not
+		// bake a permanent per-window MONKEYMUX_ORCHESTRATOR_MCP=0 opt-out
+		// into the initial shell's environment; live host toggles then reach
+		// agents launched later from that shell.
+		initialWindow.orchestratorMcp = nil
+	}
 	if err := server.restoreOrCreateInitialWindow(restore, initialWindow); err != nil {
 		return err
 	}
@@ -4962,35 +5017,44 @@ func newMuxServerWithSize(session string, width int, height int) *muxServer {
 		height = defaultRows
 	}
 	return &muxServer{
-		session:                session,
-		width:                  width,
-		height:                 height,
-		publishedWidth:         width,
-		publishedHeight:        height,
-		orchestratorMcpEnabled: orchestratorMcpEnabled(osEnvironSlice()),
-		attachClients:          map[net.Conn]*attachClient{},
-		controls:               map[*controlClient]struct{}{},
+		session:         session,
+		width:           width,
+		height:          height,
+		publishedWidth:  width,
+		publishedHeight: height,
+		attachClients:   map[net.Conn]*attachClient{},
+		controls:        map[*controlClient]struct{}{},
 	}
 }
 
 func (s *muxServer) isOrchestratorMcpEnabled() bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.orchestratorMcpEnabled
+	sock := s.socketPath
+	override := s.orchestratorMcpOverride
+	s.mu.Unlock()
+	if sock != "" {
+		if dir, err := orchestratorPolicyDirForSocket(sock); err == nil {
+			if enabled, exists := readOrchestratorMcpPolicy(dir); exists {
+				return enabled
+			}
+		}
+	}
+	if override != nil {
+		return *override
+	}
+	return orchestratorMcpEnabled(osEnvironSlice())
 }
 
 func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) {
+	v := enabled
 	s.mu.Lock()
-	s.orchestratorMcpEnabled = enabled
-	bridges := make([]*acpBridge, 0, len(s.windows))
-	for _, window := range s.windows {
-		if window != nil && window.acpBridge != nil {
-			bridges = append(bridges, window.acpBridge)
-		}
-	}
+	sock := s.socketPath
+	s.orchestratorMcpOverride = &v
 	s.mu.Unlock()
-	for _, bridge := range bridges {
-		bridge.setOrchestratorMcpEnabled(enabled)
+	if sock != "" {
+		if dir, err := orchestratorPolicyDirForSocket(sock); err == nil {
+			_ = writeOrchestratorMcpPolicy(dir, enabled)
+		}
 	}
 }
 
@@ -5512,7 +5576,6 @@ type createWindowOptions struct {
 	cellHeight                int
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
-	acpBridge                 *acpBridge
 	orchestratorMcp           *bool
 	cursorVisible             bool
 	cursorVisibilityKnown     bool
@@ -5657,7 +5720,6 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	sessionName := s.session
 	serverSocketPath := s.socketPath
-	serverOrchestratorEnabled := s.orchestratorMcpEnabled
 	s.pendingWindowStarts.Add(1)
 	s.pendingWindowStartCount++
 	cols, rows := s.publishedWidth, s.publishedHeight
@@ -5670,27 +5732,18 @@ func (s *muxServer) createWindowWithStarter(
 		orchestratorWindowIDEnvVar,
 		orchestratorWindowTokenEnvVar,
 	)
-	explicitOrchestratorEnv := false
 	for _, entry := range options.env {
 		if key, value, ok := strings.Cut(entry, "="); ok && key != "" {
-			if key == orchestratorMcpEnableEnvVar {
-				explicitOrchestratorEnv = true
-			}
 			env = withAgentLaunchEnvironment(env, key, value)
 		}
 	}
-	if options.orchestratorMcp != nil {
-		if *options.orchestratorMcp {
-			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "1")
-		} else {
-			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "0")
-		}
-	} else if !explicitOrchestratorEnv {
-		if serverOrchestratorEnabled {
-			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "1")
-		} else {
-			env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "0")
-		}
+	// Only write MONKEYMUX_ORCHESTRATOR_MCP into a window's environment for an
+	// explicit per-window override (such as leaf workers opting out with
+	// orchestrator_mcp=false). Ordinary windows consult the host policy file
+	// dynamically at agent launch time, so live host toggles reach existing
+	// shells without restarting windows.
+	if options.orchestratorMcp != nil && !*options.orchestratorMcp {
+		env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "0")
 	}
 	if sessionName != "" {
 		env = withAgentLaunchEnvironment(env, orchestratorSessionEnvVar, sessionName)
@@ -5764,7 +5817,6 @@ func (s *muxServer) createWindowWithStarter(
 		agentSessionIdentityExact: options.agentSessionIdentityExact,
 		nativeAcpBridgeID:         options.nativeAcpBridgeID,
 		nativeAcpProviderID:       options.nativeAcpProviderID,
-		acpBridge:                 options.acpBridge,
 		foregroundPid:             proc.Pid(),
 		foregroundCommand:         filepath.Base(cmd.Path),
 		foregroundCommandPid:      proc.Pid(),
@@ -5967,6 +6019,8 @@ func (q *windowReplyQueue) take() [][]byte {
 type windowInjectedInput struct {
 	data           []byte
 	bracketedPaste bool
+	submit         bool
+	submitDelay    time.Duration
 	onDone         func(error)
 }
 
@@ -6064,6 +6118,17 @@ func (s *muxServer) enqueueWindowInjectedInput(
 	bracketedPaste bool,
 	onDone func(error),
 ) error {
+	return s.enqueueWindowInjectedInputWithSubmit(windowID, data, bracketedPaste, false, 0, onDone)
+}
+
+func (s *muxServer) enqueueWindowInjectedInputWithSubmit(
+	windowID string,
+	data []byte,
+	bracketedPaste bool,
+	submit bool,
+	submitDelay time.Duration,
+	onDone func(error),
+) error {
 	s.mu.Lock()
 	window := s.windowByIDLocked(windowID)
 	if window == nil || window.closed {
@@ -6090,6 +6155,8 @@ func (s *muxServer) enqueueWindowInjectedInput(
 	q.pending = append(q.pending, windowInjectedInput{
 		data:           copied,
 		bracketedPaste: bracketedPaste,
+		submit:         submit,
+		submitDelay:    submitDelay,
 		onDone:         onDone,
 	})
 	q.pendingBytes += len(copied)
@@ -6119,7 +6186,16 @@ func (s *muxServer) drainWindowInjectedInput(window *muxWindow) {
 		}
 		q.pendingBytes -= len(item.data)
 		q.mu.Unlock()
-		err := s.writeWindowInput(window.id, item.data, item.bracketedPaste)
+		var err error
+		if len(item.data) > 0 {
+			err = s.writeWindowInput(window.id, item.data, item.bracketedPaste)
+		}
+		if err == nil && item.submit {
+			if item.submitDelay > 0 {
+				time.Sleep(item.submitDelay)
+			}
+			err = s.writeWindowInput(window.id, []byte("\r"), false)
+		}
 		if item.onDone != nil {
 			item.onDone(err)
 		}
@@ -9317,22 +9393,20 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				id = s.activeWindowID()
 			}
 			includeScrollback := !request.ScreenOnly
-			if request.IncludeScrollback != nil {
-				includeScrollback = *request.IncludeScrollback && !request.ScreenOnly
-			}
 			snapshot, content, err := s.readWindowContent(id, request.Lines, includeScrollback)
 			if err != nil {
 				client.sendError(request, err)
 				return
 			}
-			client.send(controlResponse{
+			resp := boundReadWindowControlResponse(controlResponse{
 				ID:            request.ID,
 				Type:          "window_content",
 				Status:        "ok",
 				Session:       s.session,
 				Window:        ptrWindowSnapshot(snapshot),
 				WindowContent: content,
-			})
+			}, controlMaxFrameBytes-4096)
+			client.send(resp)
 		}
 		if client != nil && client.conn != nil {
 			go respond()
@@ -9542,11 +9616,14 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if id == "" {
 			id = s.activeWindowID()
 		}
+		submitDelay := time.Duration(min(max(request.SubmitDelayMs, 0), 5000)) * time.Millisecond
 		if client != nil && client.conn != nil {
-			if err := s.enqueueWindowInjectedInput(
+			if err := s.enqueueWindowInjectedInputWithSubmit(
 				id,
 				[]byte(request.Data),
 				request.BracketedPaste,
+				request.Submit,
+				submitDelay,
 				func(err error) {
 					if err != nil {
 						client.sendError(request, err)
@@ -9560,10 +9637,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			return
 		}
 		done := make(chan error, 1)
-		if err := s.enqueueWindowInjectedInput(
+		if err := s.enqueueWindowInjectedInputWithSubmit(
 			id,
 			[]byte(request.Data),
 			request.BracketedPaste,
+			request.Submit,
+			submitDelay,
 			func(err error) { done <- err },
 		); err != nil {
 			client.sendError(request, err)
@@ -9929,10 +10008,9 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 		s.mu.Lock()
 		muxSession := s.session
 		muxSocket := s.socketPath
-		orchestratorEnabled := s.orchestratorMcpEnabled
 		s.mu.Unlock()
 		if request.OrchestratorMcp != nil {
-			orchestratorEnabled = *request.OrchestratorMcp
+			s.setOrchestratorMcpEnabled(*request.OrchestratorMcp)
 		}
 		bridge, err := startAcpBridgeInProcess(
 			ctx,
@@ -9943,7 +10021,6 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			func(bridge *acpBridge) {
 				offerAgentHandoff(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
-				bridge.setOrchestratorMcpEnabled(orchestratorEnabled)
 			},
 		)
 		if err != nil {
@@ -9963,7 +10040,6 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			args:                windowArgs,
 			nativeAcpBridgeID:   bridgeID,
 			nativeAcpProviderID: request.ProviderID,
-			acpBridge:           bridge,
 		})
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)
@@ -9971,11 +10047,6 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			return
 		}
 		bridge.setOrchestratorContext(muxSession, muxSocket, window.id)
-		if request.OrchestratorMcp == nil {
-			// Sync once more in case set_orchestrator_mcp arrived while the
-			// bridge was starting before window registration.
-			bridge.setOrchestratorMcpEnabled(s.isOrchestratorMcpEnabled())
-		}
 		frame, err := json.Marshal(acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
 			Type:     "started",

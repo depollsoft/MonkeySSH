@@ -31,6 +31,7 @@ const (
 	orchestratorWindowIDEnvVar    = "MONKEYMUX_WINDOW_ID"
 	orchestratorWindowTokenEnvVar = "MONKEYMUX_WINDOW_TOKEN"
 	orchestratorMcpEnableEnvVar   = "MONKEYMUX_ORCHESTRATOR_MCP"
+	orchestratorMcpPolicyFileName = "orchestrator-mcp-policy.json"
 	orchestratorMcpDisabledErrMsg = "MonkeyMux workspace orchestrator is disabled for this session"
 
 	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
@@ -43,12 +44,12 @@ var (
 
 	// orchestratorMcpCommandSpec returns the executable and argv for launching
 	// the built-in MonkeyMux orchestrator MCP server. Tests may override it.
-	orchestratorMcpCommandSpec = func(socketPath, session, windowID, windowToken string) (string, []string, error) {
+	orchestratorMcpCommandSpec = func(socketPath, session, windowID, windowToken, bridgeID string) (string, []string, error) {
 		exe, err := os.Executable()
 		if err != nil {
 			return "", nil, err
 		}
-		return exe, buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken), nil
+		return exe, buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridgeID), nil
 	}
 )
 
@@ -228,6 +229,124 @@ func (s *muxServer) readWindowContent(
 	return snap, content, nil
 }
 
+// boundReadWindowControlResponse ensures the serialized control response fits
+// within maxBytes (below controlMaxFrameBytes) even after JSON escaping of
+// control characters and HTML-escaped runes such as '&', keeping the tail of
+// the output and marking WindowContent.Truncated when trimmed.
+func boundReadWindowControlResponse(resp controlResponse, maxBytes int) controlResponse {
+	if resp.WindowContent == nil || maxBytes <= 0 {
+		return resp
+	}
+	if data, err := json.Marshal(resp); err == nil && len(data) <= maxBytes {
+		return resp
+	}
+	contentCopy := *resp.WindowContent
+	resp.WindowContent = &contentCopy
+	contentCopy.Truncated = true
+	lines := contentCopy.Lines
+	if len(lines) == 0 {
+		return resp
+	}
+	// Binary search the longest tail suffix of lines whose full serialized
+	// controlResponse fits within maxBytes.
+	lo, hi := 0, len(lines)
+	best := len(lines)
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		contentCopy.Lines = lines[mid:]
+		data, err := json.Marshal(resp)
+		if err == nil && len(data) <= maxBytes {
+			best = mid
+			hi = mid - 1
+		} else {
+			lo = mid + 1
+		}
+	}
+	if best < len(lines) {
+		kept := make([]string, len(lines)-best)
+		copy(kept, lines[best:])
+		contentCopy.Lines = kept
+		return resp
+	}
+	// Even a single trailing line exceeded maxBytes; trim its UTF-8 suffix
+	// until the full serialized control response fits.
+	last := lines[len(lines)-1]
+	lo, hi = 0, len(last)
+	bestLen := 0
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		contentCopy.Lines = []string{trimUTF8Suffix(last, mid)}
+		data, err := json.Marshal(resp)
+		if err == nil && len(data) <= maxBytes {
+			bestLen = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if bestLen > 0 {
+		contentCopy.Lines = []string{trimUTF8Suffix(last, bestLen)}
+	} else {
+		contentCopy.Lines = nil
+	}
+	return resp
+}
+
+type orchestratorMcpPolicyFile struct {
+	Enabled bool `json:"enabled"`
+}
+
+func orchestratorPolicyDirForSocket(socketPath string) (string, error) {
+	if trimmed := strings.TrimSpace(socketPath); trimmed != "" {
+		return filepath.Dir(trimmed), nil
+	}
+	return runtimeDirectory()
+}
+
+func readOrchestratorMcpPolicy(dir string) (enabled bool, exists bool) {
+	if strings.TrimSpace(dir) == "" {
+		return false, false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, orchestratorMcpPolicyFileName))
+	if err != nil {
+		return false, false
+	}
+	var policy orchestratorMcpPolicyFile
+	if json.Unmarshal(data, &policy) != nil {
+		return false, false
+	}
+	return policy.Enabled, true
+}
+
+func writeOrchestratorMcpPolicy(dir string, enabled bool) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("missing policy directory")
+	}
+	data, err := json.Marshal(orchestratorMcpPolicyFile{Enabled: enabled})
+	if err != nil {
+		return err
+	}
+	_, err = writeAgentLaunchFile(dir, orchestratorMcpPolicyFileName, string(data)+"\n")
+	return err
+}
+
+// isOrchestratorMcpEnabledForSocket resolves the effective orchestrator MCP
+// policy for socketPath: an explicit MONKEYMUX_ORCHESTRATOR_MCP=0 opt-out in
+// env wins first (used for leaf worker windows), then the host-wide policy
+// file beside socketPath (or in runtimeDirectory), and finally the process
+// environment default (enabled unless explicitly disabled).
+func isOrchestratorMcpEnabledForSocket(socketPath string, env []string) bool {
+	if !orchestratorMcpEnabled(env) {
+		return false
+	}
+	if dir, err := orchestratorPolicyDirForSocket(socketPath); err == nil {
+		if enabled, exists := readOrchestratorMcpPolicy(dir); exists {
+			return enabled
+		}
+	}
+	return true
+}
+
 func trimUTF8Prefix(value string, maxBytes int) string {
 	if maxBytes <= 0 || len(value) <= maxBytes {
 		if maxBytes <= 0 {
@@ -307,7 +426,7 @@ func orchestratorMcpFlagValue(enabled bool) string {
 	return "off"
 }
 
-func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken string) []string {
+func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridgeID string) []string {
 	args := []string{orchestratorMcpSubcommand}
 	if socketPath = strings.TrimSpace(socketPath); socketPath != "" {
 		args = append(args, "--socket", socketPath)
@@ -321,16 +440,17 @@ func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken string)
 	if windowToken = strings.TrimSpace(windowToken); windowToken != "" {
 		args = append(args, "--window-token", windowToken)
 	}
+	if bridgeID = strings.TrimSpace(bridgeID); bridgeID != "" {
+		args = append(args, "--bridge-id", bridgeID)
+	}
 	return args
 }
 
 // orchestratorMcpArgsFromEnv returns the `monkeymux mcp ...` arguments for an
 // agent launching inside a MonkeyMux window. Returns ok=false when outside a
-// MonkeyMux session or when disabled via MONKEYMUX_ORCHESTRATOR_MCP=0.
+// MonkeyMux session, when disabled via MONKEYMUX_ORCHESTRATOR_MCP=0, or when
+// disabled in the host's runtime policy file.
 func orchestratorMcpArgsFromEnv(env []string) ([]string, bool) {
-	if !orchestratorMcpEnabled(env) {
-		return nil, false
-	}
 	socketPath, _ := envLookupValue(env, orchestratorSocketEnvVar)
 	session, _ := envLookupValue(env, orchestratorSessionEnvVar)
 	windowID, _ := envLookupValue(env, orchestratorWindowIDEnvVar)
@@ -342,18 +462,55 @@ func orchestratorMcpArgsFromEnv(env []string) ([]string, bool) {
 	if socketPath == "" && session == "" {
 		return nil, false
 	}
-	return buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken), true
+	if !isOrchestratorMcpEnabledForSocket(socketPath, env) {
+		return nil, false
+	}
+	return buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, ""), true
+}
+
+func isOrchestratorMcpCommand(command string) bool {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(command))
+	if base == "monkeymux" || base == "monkeymux.exe" {
+		return true
+	}
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		return false
+	}
+	if filepath.Clean(command) == filepath.Clean(self) {
+		return true
+	}
+	cmdInfo, cmdErr := os.Stat(command)
+	selfInfo, selfErr := os.Stat(self)
+	if cmdErr == nil && selfErr == nil && os.SameFile(cmdInfo, selfInfo) {
+		return true
+	}
+	return false
 }
 
 // isOrchestratorMcpServer reports whether an ACP mcpServers entry is
 // MonkeyMux's built-in orchestrator MCP server, which the MCP UI proxy leaves
-// untouched.
+// untouched. It verifies name, transport, executable, and subcommand so
+// unrelated user stdio servers whose first argument happens to be "mcp" still
+// receive UI proxying.
 func isOrchestratorMcpServer(fields map[string]json.RawMessage) bool {
 	if rawType, ok := fields["type"]; ok {
 		var serverType string
 		if json.Unmarshal(rawType, &serverType) == nil && serverType != "" && serverType != "stdio" {
 			return false
 		}
+	}
+	var name string
+	if json.Unmarshal(fields["name"], &name) != nil || !strings.EqualFold(strings.TrimSpace(name), orchestratorMcpServerName) {
+		return false
+	}
+	var command string
+	if json.Unmarshal(fields["command"], &command) != nil || !isOrchestratorMcpCommand(command) {
+		return false
 	}
 	var args []string
 	if json.Unmarshal(fields["args"], &args) != nil || len(args) == 0 {
@@ -443,66 +600,133 @@ func withOpenCodeOrchestratorMcpEnv(env []string, command string, args []string)
 	return withAgentLaunchEnvironment(env, "OPENCODE_CONFIG_CONTENT", string(encoded)), nil
 }
 
+func (ctx *agentLaunchContext) claudeOrchestratorMcpConfigPath() (string, bool, error) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return "", false, nil
+	}
+	mcpPath, err := ctx.writeHashedJSON("monkeymux-claude-mcp", map[string]any{
+		"mcpServers": map[string]any{
+			orchestratorMcpServerName: map[string]any{
+				"type":    "stdio",
+				"command": mcpCmd,
+				"args":    mcpArgs,
+			},
+		},
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return mcpPath, true, nil
+}
+
+func (ctx *agentLaunchContext) copilotOrchestratorMcpArgs() ([]string, bool, error) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return nil, false, nil
+	}
+	mcpPath, err := ctx.writeHashedJSON("monkeymux-copilot-mcp", map[string]any{
+		"mcpServers": map[string]any{
+			orchestratorMcpServerName: map[string]any{
+				"type":    "local",
+				"command": mcpCmd,
+				"args":    mcpArgs,
+				"tools":   []string{"*"},
+			},
+		},
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return []string{"--additional-mcp-config", "@" + mcpPath}, true, nil
+}
+
+func (ctx *agentLaunchContext) codexOrchestratorMcpArgs() ([]string, bool) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return nil, false
+	}
+	return []string{"-c", codexOrchestratorMcpConfig(mcpCmd, mcpArgs)}, true
+}
+
+func (ctx *agentLaunchContext) cursorOrchestratorMcpPayload() (plugin string, payload []byte, hasMcp bool, err error) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return "monkeymux-cursor-plugin", nil, false, nil
+	}
+	payload, err = json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			orchestratorMcpServerName: map[string]any{
+				"command": mcpCmd,
+				"args":    mcpArgs,
+			},
+		},
+	})
+	if err != nil {
+		return "", nil, false, err
+	}
+	digest := sha256.Sum256(payload)
+	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, true, nil
+}
+
 // prepareWindowsOrchestratorMcpLaunch injects only the portable orchestrator
 // MCP configuration for wrapped agent launches on Windows (where Unix identity
-// hook scripts are not used).
+// hook scripts are not used), sharing the per-tool config builders with Unix.
 func prepareWindowsOrchestratorMcpLaunch(
 	tool string,
 	args []string,
 	env []string,
 	executable string,
 ) ([]string, []string, bool) {
-	mcpArgs, ok := orchestratorMcpArgsFromEnv(env)
-	if !ok || executable == "" {
-		return args, env, false
-	}
 	ctx := &agentLaunchContext{
 		tool:       tool,
 		executable: executable,
 		env:        env,
 	}
+	if _, _, ok := ctx.orchestratorMcpCommand(); !ok {
+		return args, env, false
+	}
 	switch tool {
 	case "claude":
-		mcpPath, err := ctx.writeHashedJSON("monkeymux-claude-mcp", map[string]any{
-			"mcpServers": map[string]any{
-				orchestratorMcpServerName: map[string]any{
-					"type":    "stdio",
-					"command": executable,
-					"args":    mcpArgs,
-				},
-			},
-		})
-		if err != nil {
+		mcpPath, ok, err := ctx.claudeOrchestratorMcpConfigPath()
+		if err != nil || !ok {
 			return args, env, false
 		}
-		settingsPath, err := ctx.writeJSON("monkeymux-claude-win-settings.json", map[string]any{
-			"wheelScrollAccelerationEnabled": false,
-		})
-		if err != nil {
-			return args, env, false
+		// Commander's --mcp-config option is variadic: terminate it before a
+		// leading positional prompt without injecting unrelated --settings.
+		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			return append([]string{"--mcp-config", mcpPath}, args...), env, true
 		}
-		// Place --settings after --mcp-config so Commander's variadic
-		// --mcp-config option never consumes a positional prompt argument.
-		return append([]string{"--mcp-config", mcpPath, "--settings", settingsPath}, args...), env, true
+		hasFlag := slices.ContainsFunc(args, func(arg string) bool { return strings.HasPrefix(arg, "-") })
+		if !hasFlag {
+			return append([]string{"--mcp-config", mcpPath, "--"}, args...), env, true
+		}
+		if sep := slices.Index(args, "--"); sep >= 0 {
+			out := make([]string, 0, len(args)+2)
+			out = append(out, args[:sep]...)
+			out = append(out, "--mcp-config", mcpPath)
+			out = append(out, args[sep:]...)
+			return out, env, true
+		}
+		return append(append([]string(nil), args...), "--mcp-config", mcpPath), env, true
 	case "copilot":
-		mcpPath, err := ctx.writeHashedJSON("monkeymux-copilot-mcp", map[string]any{
-			"mcpServers": map[string]any{
-				orchestratorMcpServerName: map[string]any{
-					"type":    "local",
-					"command": executable,
-					"args":    mcpArgs,
-					"tools":   []string{"*"},
-				},
-			},
-		})
-		if err != nil {
+		prefix, ok, err := ctx.copilotOrchestratorMcpArgs()
+		if err != nil || !ok {
 			return args, env, false
 		}
-		return append([]string{"--additional-mcp-config", "@" + mcpPath}, args...), env, true
+		return append(prefix, args...), env, true
 	case "codex":
-		return append([]string{"-c", codexOrchestratorMcpConfig(executable, mcpArgs)}, args...), env, true
+		prefix, ok := ctx.codexOrchestratorMcpArgs()
+		if !ok {
+			return args, env, false
+		}
+		return append(prefix, args...), env, true
 	case "opencode":
-		merged, err := withOpenCodeOrchestratorMcpEnv(env, executable, mcpArgs)
+		mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+		if !ok {
+			return args, env, false
+		}
+		merged, err := withOpenCodeOrchestratorMcpEnv(env, mcpCmd, mcpArgs)
 		if err != nil {
 			return args, env, false
 		}
@@ -512,19 +736,10 @@ func prepareWindowsOrchestratorMcpLaunch(
 		if err != nil {
 			return args, env, false
 		}
-		mcpPayload, err := json.Marshal(map[string]any{
-			"mcpServers": map[string]any{
-				orchestratorMcpServerName: map[string]any{
-					"command": executable,
-					"args":    mcpArgs,
-				},
-			},
-		})
-		if err != nil {
+		plugin, mcpPayload, hasMcp, err := ctx.cursorOrchestratorMcpPayload()
+		if err != nil || !hasMcp {
 			return args, env, false
 		}
-		digest := sha256.Sum256(mcpPayload)
-		plugin := fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8])
 		if _, err := ctx.writeJSON(filepath.Join(plugin, ".cursor-plugin", "plugin.json"), map[string]string{"name": "monkeymux-identity", "version": "1.0.0"}); err != nil {
 			return args, env, false
 		}
@@ -1100,22 +1315,54 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	},
 }
 
+func resolveOrchestratorMcpClientConfig(
+	explicitSocket string,
+	explicitSession string,
+	explicitWindow string,
+	explicitToken string,
+	explicitBridgeID string,
+	getenv func(string) string,
+) (socket, session, windowID, windowToken, bridgeID string) {
+	explicitSocket = strings.TrimSpace(explicitSocket)
+	explicitSession = strings.TrimSpace(explicitSession)
+	explicitWindow = strings.TrimSpace(explicitWindow)
+	explicitToken = strings.TrimSpace(explicitToken)
+	explicitBridgeID = strings.TrimSpace(explicitBridgeID)
+	envSession := strings.TrimSpace(getenv(orchestratorSessionEnvVar))
+	// Only inherit ambient session/socket/window identity from the environment
+	// when --session was omitted or matches the caller's own session.
+	inheritEnv := explicitSession == "" || (envSession != "" && explicitSession == envSession)
+	if !inheritEnv {
+		return explicitSocket, explicitSession, explicitWindow, explicitToken, explicitBridgeID
+	}
+	return firstNonEmptyString(explicitSocket, strings.TrimSpace(getenv(orchestratorSocketEnvVar))),
+		firstNonEmptyString(explicitSession, envSession),
+		firstNonEmptyString(explicitWindow, strings.TrimSpace(getenv(orchestratorWindowIDEnvVar))),
+		firstNonEmptyString(explicitToken, strings.TrimSpace(getenv(orchestratorWindowTokenEnvVar))),
+		explicitBridgeID
+}
+
 func orchestratorMcpCommand(args []string) {
 	fs := flag.NewFlagSet(orchestratorMcpSubcommand, flag.ExitOnError)
 	socket := fs.String("socket", "", "MonkeyMux session socket path")
 	session := fs.String("session", "", "MonkeyMux session name")
 	windowID := fs.String("window", "", "Caller window ID")
 	windowToken := fs.String("window-token", "", "Caller window identity token")
+	bridgeID := fs.String("bridge-id", "", "Caller native ACP bridge ID")
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
 		os.Exit(2)
 	}
-	client := newOrchestratorClient(
-		firstNonEmptyString(strings.TrimSpace(*socket), strings.TrimSpace(os.Getenv(orchestratorSocketEnvVar))),
-		firstNonEmptyString(strings.TrimSpace(*session), strings.TrimSpace(os.Getenv(orchestratorSessionEnvVar))),
-		firstNonEmptyString(strings.TrimSpace(*windowID), strings.TrimSpace(os.Getenv(orchestratorWindowIDEnvVar))),
-		firstNonEmptyString(strings.TrimSpace(*windowToken), strings.TrimSpace(os.Getenv(orchestratorWindowTokenEnvVar))),
+	sock, sess, win, tok, bridge := resolveOrchestratorMcpClientConfig(
+		*socket,
+		*session,
+		*windowID,
+		*windowToken,
+		*bridgeID,
+		os.Getenv,
 	)
+	client := newOrchestratorClient(sock, sess, win, tok)
+	client.bridgeID = bridge
 	if err := runOrchestratorMcpServer(os.Stdin, os.Stdout, client.callTool); err != nil {
 		os.Exit(1)
 	}

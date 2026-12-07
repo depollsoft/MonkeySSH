@@ -178,8 +178,8 @@ final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
       return readHostFeatures(hostId).then((features) => features.agentHandoff);
     },
   );
-  // Chats and MonkeyMux workspaces learn at once when a host's agent settings
-  // change (through Host Edit or backup import).
+  // Chats learn at once when a host's agent handoff setting changes (through
+  // Host Edit or backup import).
   ref
     ..listen<AsyncValue<Map<int, HostAgentFeatures>>>(
       allHostAgentFeaturesProvider,
@@ -198,17 +198,6 @@ final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
           final isHandoff = nextMap[hostId]?.agentHandoff ?? false;
           if (wasHandoff != isHandoff) {
             service.settingChanged(hostId: hostId);
-          }
-          final wasOrchestrator = prevMap[hostId]?.agentOrchestrator ?? false;
-          final isOrchestrator = nextMap[hostId]?.agentOrchestrator ?? false;
-          if (wasOrchestrator != isOrchestrator) {
-            unawaited(
-              syncHostOrchestratorMcpToConnectedSessions(
-                sessions: sshService.getSessionsForHost(hostId),
-                monkeyMux: monkeyMux,
-                enabled: isOrchestrator,
-              ),
-            );
           }
         }
       },
