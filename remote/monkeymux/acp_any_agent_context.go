@@ -202,6 +202,12 @@ func (t *anyItems) removeUserMessage(messageID string, startFrame int, frameCoun
 	if frameCount <= 0 {
 		return
 	}
+	nextBoundary := t.boundary
+	if nextBoundary >= startFrame+frameCount {
+		nextBoundary -= frameCount
+	} else if nextBoundary > startFrame {
+		nextBoundary = startFrame
+	}
 	kept := t.items[:0]
 	for _, item := range t.items {
 		if item.kind == anyItemUser && item.message == messageID {
@@ -214,7 +220,8 @@ func (t *anyItems) removeUserMessage(messageID string, startFrame int, frameCoun
 		}
 		if item.kind == anyItemAgent && len(kept) > 0 {
 			prev := kept[len(kept)-1]
-			if prev.kind == anyItemAgent && prev.byline == item.byline && prev.via == item.via {
+			if prev.kind == anyItemAgent && prev.byline == item.byline && prev.via == item.via &&
+				(prev.frame < nextBoundary) == (item.frame < nextBoundary) {
 				prev.text.WriteString(item.text.String())
 				continue
 			}
@@ -223,11 +230,7 @@ func (t *anyItems) removeUserMessage(messageID string, startFrame int, frameCoun
 	}
 	t.items = kept
 	t.frames = max(0, t.frames-frameCount)
-	if t.boundary >= startFrame+frameCount {
-		t.boundary -= frameCount
-	} else if t.boundary > startFrame {
-		t.boundary = startFrame
-	}
+	t.boundary = nextBoundary
 }
 
 // notice takes a line the router wrote into the conversation.

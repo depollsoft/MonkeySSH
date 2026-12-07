@@ -1724,8 +1724,8 @@ func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
 		}
 		close(gateP1)
 		p1Answer := rig.answer("p1")
-		if p1Answer.Error == nil || p1Answer.Error.Code != -32602 {
-			t.Fatalf("p1 answer = %+v, want -32602 error surfacing rejected steer", p1Answer)
+		if p1Answer.Error != nil {
+			t.Fatalf("p1 answer = %+v, want original prompt success preserved on pre-admission steer error", p1Answer)
 		}
 
 		// Verify the rejected steer was retracted from the persisted session log
@@ -1768,13 +1768,15 @@ func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
 
 	t.Run("response-only steers publish in dispatch order when completing in reverse", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			s1Err       int
-			wantS1      bool
-			wantP1Error bool
+			name      string
+			s1Err     int
+			s2Err     int
+			wantS1    bool
+			wantP1Err int
 		}{
 			{name: "both succeed", wantS1: true},
 			{name: "earlier fails after later succeeds", s1Err: -32603, wantS1: false},
+			{name: "later cancelled behind provisional steer stays persisted", s2Err: -32800, wantS1: true, wantP1Err: -32800},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
@@ -1787,7 +1789,7 @@ func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
 					setup:          anyTestAlphaSetup,
 					initExtra:      `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
 					promptGates:    []chan struct{}{gateP1, gateS1, gateS2},
-					promptErrors:   []int{0, tc.s1Err, 0},
+					promptErrors:   []int{0, tc.s1Err, tc.s2Err},
 					promptNoOutput: []bool{true, true, true},
 					promptStarted:  started,
 				}
@@ -1831,8 +1833,25 @@ func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
 				close(gateS1)
 				close(gateP1)
 				p1Resp := rig.answer("p1")
-				if p1Resp.Error != nil {
-					t.Fatalf("p1 answer = %+v, want S2 success as latest outcome", p1Resp)
+				if tc.wantP1Err == 0 {
+					if p1Resp.Error != nil {
+						t.Fatalf("p1 answer = %+v, want S2 success as latest outcome", p1Resp)
+					}
+				} else if p1Resp.Error == nil || p1Resp.Error.Code != tc.wantP1Err {
+					t.Fatalf("p1 answer = %+v, want error code %d", p1Resp, tc.wantP1Err)
+				}
+
+				updates, err := rig.router.store.updates(createdResult.SessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var storedText strings.Builder
+				for _, u := range updates {
+					storedText.Write(u)
+					storedText.WriteByte('\n')
+				}
+				if !strings.Contains(storedText.String(), "steer two") {
+					t.Fatalf("steer two missing from persisted session log:\n%s", storedText.String())
 				}
 
 				rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"beta/b1"}`, createdResult.SessionID, anyAgentModelOption))
@@ -1853,6 +1872,25 @@ func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
 					t.Fatalf("rejected steer one leaked into handoff history:\n%s", gotBeta)
 				}
 			})
+		}
+	})
+
+	t.Run("removeUserMessage keeps agent entries separate across New context boundary", func(t *testing.T) {
+		var items anyItems
+		backendA := &anyBackend{}
+		backendB := &anyBackend{}
+		items.add(anyNoticeFrame("s1", anyNoticeAnswering+"Alpha"), "s1", backendA)
+		items.add(anyUpdateFrame("s1", "agent_message_chunk", "", anyTextBlock("before reset")), "s1", backendA)
+		items.add(anyNoticeFrame("s1", anyNoticeFresh), "s1", nil)
+		startFrame := items.frames
+		items.add(anyUpdateFrame("s1", "user_message_chunk", "steer-retract", anyTextBlock("rejected steer")), "s1", backendA)
+		items.add(anyUpdateFrame("s1", "agent_message_chunk", "", anyTextBlock("after reset")), "s1", backendA)
+
+		items.removeUserMessage("steer-retract", startFrame, 1)
+
+		missed := items.missed(backendB)
+		if len(missed) != 1 || missed[0].item.text.String() != "after reset" {
+			t.Fatalf("missed after boundary retraction = %+v, want single post-reset item", missed)
 		}
 	})
 

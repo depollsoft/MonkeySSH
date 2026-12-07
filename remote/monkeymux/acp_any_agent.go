@@ -1303,7 +1303,7 @@ func (t *anyConcurrentTurn) settleProvisionalLocked(seq int, accepted bool) []an
 }
 
 func (t *anyConcurrentTurn) finishLocked(seq int, result json.RawMessage, failure *anyRPCError) {
-	if !t.hasResult || seq >= t.resultSeq {
+	if !(seq > 0 && isAnyPreAdmissionError(failure)) && (!t.hasResult || seq >= t.resultSeq) {
 		t.hasResult = true
 		t.resultSeq = seq
 		t.result = result
@@ -1953,16 +1953,18 @@ func (a *anyAgentRouter) settleProvisionalSteer(
 	turn *anyConcurrentTurn,
 	seq int,
 	rpcErr *anyRPCError,
+	delivered bool,
 ) {
+	admitted := delivered && (rpcErr == nil || rpcErr.Code == -32800)
 	session.emit.Lock()
 	defer session.emit.Unlock()
 	a.mu.Lock()
 	var retract *anyFlushedSteer
-	if rpcErr == nil {
+	if admitted {
 		delete(turn.flushed, seq)
 	} else if flushed, ok := turn.flushed[seq]; ok {
 		delete(turn.flushed, seq)
-		if isAnyPreAdmissionError(rpcErr) {
+		if !delivered || isAnyPreAdmissionError(rpcErr) {
 			copyFlushed := flushed
 			retract = &copyFlushed
 			turn.publishedSeqs = slices.DeleteFunc(turn.publishedSeqs, func(s int) bool { return s == seq })
@@ -1974,7 +1976,7 @@ func (a *anyAgentRouter) settleProvisionalSteer(
 			}
 		}
 	}
-	entries := turn.settleProvisionalLocked(seq, rpcErr == nil)
+	entries := turn.settleProvisionalLocked(seq, admitted)
 	a.mu.Unlock()
 	if retract != nil {
 		a.store.removeMessage(session.id, retract.messageID)
@@ -2456,7 +2458,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 		reserved = true
 		return nil
 	}, func(reply anyFrame) {
-		a.settleProvisionalSteer(session, backend, turn, seq, reply.Error)
+		a.settleProvisionalSteer(session, backend, turn, seq, reply.Error, true)
 	}, func() {
 		if backend.process != nil {
 			go backend.process.stop()
@@ -2465,7 +2467,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	late := failure == errAnyLateResponded && handle != nil
 	if failure != nil && !late {
 		if reserved {
-			a.settleProvisionalSteer(session, backend, turn, seq, failure)
+			a.settleProvisionalSteer(session, backend, turn, seq, failure, false)
 			a.mu.Lock()
 			turn.cancelReservationLocked()
 			a.mu.Unlock()
@@ -2512,7 +2514,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	}
 
 	result, rpcErr := handle.wait()
-	a.settleProvisionalSteer(session, backend, turn, seq, rpcErr)
+	a.settleProvisionalSteer(session, backend, turn, seq, rpcErr, true)
 	a.mu.Lock()
 	turn.finishLocked(seq, result, rpcErr)
 	a.mu.Unlock()
