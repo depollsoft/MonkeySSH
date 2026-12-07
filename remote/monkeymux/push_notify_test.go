@@ -1018,3 +1018,42 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 		t.Fatal("combined sibling completions attributed to a single chat")
 	}
 }
+
+func TestPushHoldsTurnCompletionWhileConcurrentPromptIsInFlight(t *testing.T) {
+	bridge := newTestAcpBridge()
+	params := json.RawMessage(`{"sessionId":"s1"}`)
+
+	bridge.mu.Lock()
+	bridge.push.trackClientRequestLocked(acpPromptMethod, "1", params)
+	bridge.push.trackClientRequestLocked(acpPromptMethod, "2", params)
+	bridge.push.observeProviderResponseLocked("1", nil)
+	if bridge.push.completedTurns != 0 {
+		bridge.mu.Unlock()
+		t.Fatalf("completedTurns after first prompt = %d, want 0 while steer is in flight", bridge.push.completedTurns)
+	}
+	bridge.push.observeProviderResponseLocked("2", nil)
+	if bridge.push.completedTurns != 1 {
+		bridge.mu.Unlock()
+		t.Fatalf("completedTurns after steer finished = %d, want 1", bridge.push.completedTurns)
+	}
+
+	// If a concurrent steer fails to write and is untracked after the first
+	// prompt already settled, the held turn completes on untrack.
+	bridge.push.trackClientRequestLocked(acpPromptMethod, "3", params)
+	bridge.push.trackClientRequestLocked(acpPromptMethod, "4", params)
+	bridge.push.observeProviderResponseLocked("3", nil)
+	if bridge.push.completedTurns != 1 {
+		bridge.mu.Unlock()
+		t.Fatalf("completedTurns while prompt 4 tracked = %d, want 1", bridge.push.completedTurns)
+	}
+	bridge.mu.Unlock()
+
+	bridge.untrackClientRequest("4")
+
+	bridge.mu.Lock()
+	completed := bridge.push.completedTurns
+	bridge.mu.Unlock()
+	if completed != 2 {
+		t.Fatalf("completedTurns after untrackClientRequest = %d, want 2", completed)
+	}
+}

@@ -829,6 +829,7 @@ final class AcpClient {
     String? idempotencyKey,
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
+    void Function(AcpRequestId requestId)? onRequestId,
     void Function()? onSent,
     void Function(AcpPromptResult result)? onResponseReceived,
     void Function(Object error)? onErrorReceived,
@@ -847,6 +848,7 @@ final class AcpClient {
       // Provider/transport shutdown and explicit cancel already terminate it,
       // so the generic short control-request deadline is a false timeout here.
       noTimeout: timeout == null,
+      onRequestId: onRequestId,
       onWriteStarted: onSent,
       onResult: onResponseReceived == null && onErrorReceived == null
           ? null

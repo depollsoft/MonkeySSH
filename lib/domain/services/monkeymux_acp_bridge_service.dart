@@ -1528,9 +1528,9 @@ final class MonkeyMuxAcpTransport
 
   final _pendingInputFrames = Queue<_InputFrame>();
   var _pendingInputBytes = 0;
-  // The newest prompt written per session, so a lost lease can tell whether
-  // the bridge accepted it. Each session has at most one prompt in flight.
-  final _sentPrompts = <String, _SentPrompt>{};
+  // Unanswered prompts written on this transport keyed by JSON-RPC request ID,
+  // so a lost lease can tell which overlapping prompts the bridge accepted.
+  final _sentPrompts = <Object, _SentPrompt>{};
   var _evictedSentPrompts = false;
   var _lastWriterGeneration = 0;
   // The bridge's id for the last writer connection whose hello arrived. The
@@ -1539,6 +1539,7 @@ final class MonkeyMuxAcpTransport
   String? _lastWriterClientId;
   var _channelInputCount = 0;
   Map<String, AcpInputDelivery>? _promptDeliveries;
+  Map<Object, AcpInputDelivery>? _promptDeliveriesByRequestId;
   final _pendingReplayFrames = Queue<AcpDecodedFrame>();
 
   _AcpBridgeChannel? _channel;
@@ -3006,7 +3007,7 @@ final class MonkeyMuxAcpTransport
   void _forgetAnsweredPrompt(Map<Object?, Object?> data) {
     final id = data['id'];
     if (id == null || data.containsKey('method')) return;
-    _sentPrompts.removeWhere((_, sent) => sent.requestId == id);
+    _sentPrompts.remove(id);
   }
 
   void _handlePending(Map<String, Object?> message, AcpDecodedFrame? output) {
@@ -3166,12 +3167,21 @@ final class MonkeyMuxAcpTransport
     );
   }
 
-  /// Whether the unanswered prompt for [sessionId] reached the agent, once
-  /// this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere].
+  /// Whether the unanswered prompt for [sessionId] (or specific JSON-RPC
+  /// [requestId] when overlapping prompts are in flight) reached the agent,
+  /// once this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere].
   ///
   /// A prompt the transport never received counts as not sent, including one
   /// sent after an earlier prompt of the session was answered.
-  AcpInputDelivery promptDelivery(String sessionId) {
+  AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) {
+    if (requestId != null) {
+      final byRequest = _promptDeliveriesByRequestId;
+      if (byRequest == null) return AcpInputDelivery.unknown;
+      return byRequest[requestId] ??
+          (_evictedSentPrompts
+              ? AcpInputDelivery.unknown
+              : AcpInputDelivery.notSent);
+    }
     final deliveries = _promptDeliveries;
     if (deliveries == null) return AcpInputDelivery.unknown;
     return deliveries[sessionId] ??
@@ -3199,7 +3209,9 @@ final class MonkeyMuxAcpTransport
     _failStatusWait(
       const AcpTransportClosedException('The input lease was lost.'),
     );
-    _promptDeliveries = _settlePromptDeliveries(acceptedInputs);
+    final settled = _settlePromptDeliveries(acceptedInputs);
+    _promptDeliveries = settled.bySession;
+    _promptDeliveriesByRequestId = settled.byRequestId;
     final remoteWriter = _parseRemoteWriter(writer, leaseLost: leaseLost);
     _emitState(MonkeyMuxAcpTransportStatus.heldElsewhere, writer: remoteWriter);
     _diagnostics.info(
@@ -3237,15 +3249,15 @@ final class MonkeyMuxAcpTransport
   /// connection, reported in the next hello.
   void _settleDroppedChannel(int? acceptedInputs) {
     if (acceptedInputs == null) return;
-    for (final sessionId in _sentPrompts.keys.toList(growable: false)) {
-      final sent = _sentPrompts[sessionId]!;
+    for (final requestId in _sentPrompts.keys.toList(growable: false)) {
+      final sent = _sentPrompts[requestId]!;
       if (sent.generation != _lastWriterGeneration || sent.settled != null) {
         continue;
       }
-      _sentPrompts[sessionId] = (
+      _sentPrompts[requestId] = (
         generation: sent.generation,
         index: sent.index,
-        requestId: sent.requestId,
+        sessionId: sent.sessionId,
         settled: sent.index < acceptedInputs
             ? AcpInputDelivery.delivered
             : AcpInputDelivery.notSent,
@@ -3253,10 +3265,15 @@ final class MonkeyMuxAcpTransport
     }
   }
 
-  Map<String, AcpInputDelivery> _settlePromptDeliveries(int? acceptedInputs) {
-    final deliveries = <String, AcpInputDelivery>{};
-    for (final MapEntry(key: sessionId, value: sent) in _sentPrompts.entries) {
-      deliveries[sessionId] =
+  ({
+    Map<String, AcpInputDelivery> bySession,
+    Map<Object, AcpInputDelivery> byRequestId,
+  })
+  _settlePromptDeliveries(int? acceptedInputs) {
+    final bySession = <String, AcpInputDelivery>{};
+    final byRequestId = <Object, AcpInputDelivery>{};
+    for (final MapEntry(key: requestId, value: sent) in _sentPrompts.entries) {
+      final delivery =
           sent.settled ??
           (sent.generation == _generation && acceptedInputs != null
               ? (sent.index < acceptedInputs
@@ -3264,13 +3281,16 @@ final class MonkeyMuxAcpTransport
                     : AcpInputDelivery.notSent)
               // Written to a channel that dropped before its fate was known.
               : AcpInputDelivery.unknown);
+      byRequestId[requestId] = delivery;
+      bySession[sent.sessionId] = delivery;
     }
     for (final frame in _pendingInputFrames) {
-      if (frame.prompt case (:final sessionId, requestId: _)?) {
-        deliveries[sessionId] = AcpInputDelivery.notSent;
+      if (frame.prompt case (:final sessionId, :final requestId)?) {
+        byRequestId[requestId] = AcpInputDelivery.notSent;
+        bySession[sessionId] = AcpInputDelivery.notSent;
       }
     }
-    return deliveries;
+    return (bySession: bySession, byRequestId: byRequestId);
   }
 
   void _startHeartbeat() {
@@ -3463,11 +3483,11 @@ final class MonkeyMuxAcpTransport
       }
       if (frame.prompt case (:final sessionId, :final requestId)?) {
         _sentPrompts
-          ..remove(sessionId)
-          ..[sessionId] = (
+          ..remove(requestId)
+          ..[requestId] = (
             generation: _generation,
             index: _channelInputCount,
-            requestId: requestId,
+            sessionId: sessionId,
             settled: null,
           );
         if (_sentPrompts.length > _maxSentPromptSessions) {
@@ -3812,13 +3832,12 @@ typedef _InputFrame = ({
   ({String sessionId, Object requestId})? prompt,
 });
 
-/// The newest unanswered prompt of a session, request [requestId] written as
-/// input frame [index] of channel [generation], and its fate once a later
-/// hello settled it.
+/// An unanswered prompt for [sessionId] written as input frame [index] of
+/// channel [generation], and its fate once a later hello settled it.
 typedef _SentPrompt = ({
   int generation,
   int index,
-  Object requestId,
+  String sessionId,
   AcpInputDelivery? settled,
 });
 

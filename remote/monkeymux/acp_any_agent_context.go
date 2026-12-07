@@ -181,18 +181,56 @@ func (t *anyItems) add(frame []byte, session string, via *anyBackend) {
 		last = t.items[len(t.items)-1]
 	}
 	switch {
-	case user && (last == nil || last.kind != anyItemUser || last.message != update.MessageID):
+	case user && (last == nil || last.kind != anyItemUser || last.message != update.MessageID || last.frame < t.boundary):
 		last = &anyItem{kind: anyItemUser, message: update.MessageID, via: via, frame: at}
 		t.items = append(t.items, last)
 		// A plan belongs to the turn it was made in.
 		t.plan = nil
-	case !user && (last == nil || last.kind != anyItemAgent || last.byline != t.byline):
+	case !user && (last == nil || last.kind != anyItemAgent || last.byline != t.byline || last.frame < t.boundary):
 		last = &anyItem{kind: anyItemAgent, byline: t.byline, via: via, frame: at}
 		t.items = append(t.items, last)
 	case user:
 		last.text.WriteString("\n\n")
 	}
 	last.text.WriteString(text)
+}
+
+// removeUserMessage retracts a previously appended user message occupying
+// frameCount contiguous frames starting at startFrame, shifting later cursors
+// down so in-memory items match the rewritten session log.
+func (t *anyItems) removeUserMessage(messageID string, startFrame int, frameCount int) {
+	if frameCount <= 0 {
+		return
+	}
+	nextBoundary := t.boundary
+	if nextBoundary >= startFrame+frameCount {
+		nextBoundary -= frameCount
+	} else if nextBoundary > startFrame {
+		nextBoundary = startFrame
+	}
+	kept := t.items[:0]
+	for _, item := range t.items {
+		if item.kind == anyItemUser && item.message == messageID {
+			continue
+		}
+		if item.frame >= startFrame+frameCount {
+			item.frame -= frameCount
+		} else if item.frame > startFrame {
+			item.frame = startFrame
+		}
+		if item.kind == anyItemAgent && len(kept) > 0 {
+			prev := kept[len(kept)-1]
+			if prev.kind == anyItemAgent && prev.byline == item.byline && prev.via == item.via &&
+				(prev.frame < nextBoundary) == (item.frame < nextBoundary) {
+				prev.text.WriteString(item.text.String())
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	t.items = kept
+	t.frames = max(0, t.frames-frameCount)
+	t.boundary = nextBoundary
 }
 
 // notice takes a line the router wrote into the conversation.

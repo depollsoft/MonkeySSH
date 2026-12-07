@@ -32,8 +32,25 @@ type anyTestAgent struct {
 	initExtra string
 	// holdPrompt pauses prompt responses until closed, when non-nil.
 	holdPrompt chan struct{}
+	// promptGates, when indexed by 0-based prompt arrival, pauses each prompt
+	// individually until closed (taking precedence over holdPrompt).
+	promptGates []chan struct{}
+	// promptStopReasons overrides the stopReason for each prompt by 0-based index.
+	promptStopReasons []string
+	// promptErrors, when non-zero for a 0-based prompt index, returns that JSON-RPC error.
+	promptErrors []int
+	// promptNoOutput skips agent_message_chunk updates for a 0-based prompt index.
+	promptNoOutput []bool
+	// promptBurstAfterError, when non-empty, is emitted as an agent_message_chunk
+	// in the same write immediately after a promptErrors response with no delay.
+	promptBurstAfterError string
+	// promptBurstBeforeError, when non-empty on a gated promptErrors call, is
+	// emitted as an agent_message_chunk before waiting on the gate to reply.
+	promptBurstBeforeError string
 	// promptStarted receives a signal when a prompt arrives, when non-nil.
 	promptStarted chan struct{}
+	// permissionSent receives a signal when ask sends session/request_permission.
+	permissionSent chan struct{}
 	// steerOutcome overrides the default "injected" steering outcome.
 	steerOutcome string
 	// steerReceived receives a signal when _session/steering arrives, when non-nil.
@@ -65,6 +82,7 @@ type anyTestAgent struct {
 	// refuse makes the agent refuse that many prompts.
 	refuse   int
 	starts   int
+	cancels  int
 	prompts  []string
 	steers   []string
 	steerRaw []string
@@ -208,12 +226,17 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				scheduleDescribe(session)
 			case "session/set_config_option", "session/set_model":
 				write(`{"jsonrpc":"2.0","id":%s,"result":{}}`, message.ID)
+			case "session/cancel":
+				a.mu.Lock()
+				a.cancels++
+				a.mu.Unlock()
 			case "session/prompt":
 				var texts []string
 				for _, block := range message.Params.Prompt {
 					texts = append(texts, block.Text)
 				}
 				a.mu.Lock()
+				promptIndex := len(a.prompts)
 				a.prompts = append(a.prompts, strings.Join(texts, "\n<block>\n"))
 				answer := cmp.Or(a.answer, fmt.Sprintf("%s answer %d", a.id, len(a.prompts)))
 				refused := a.refuse > 0
@@ -222,11 +245,60 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				}
 				promptStarted := a.promptStarted
 				holdPrompt := a.holdPrompt
+				if promptIndex < len(a.promptGates) {
+					holdPrompt = a.promptGates[promptIndex]
+				}
+				stopReason := "end_turn"
+				if promptIndex < len(a.promptStopReasons) && a.promptStopReasons[promptIndex] != "" {
+					stopReason = a.promptStopReasons[promptIndex]
+				}
+				promptErrCode := 0
+				if promptIndex < len(a.promptErrors) {
+					promptErrCode = a.promptErrors[promptIndex]
+				}
+				noOutput := promptIndex < len(a.promptNoOutput) && a.promptNoOutput[promptIndex]
+				burstAfterError := a.promptBurstAfterError
+				burstBeforeError := a.promptBurstBeforeError
+				permissionSent := a.permissionSent
 				blockInput := a.blockInputAfterPrompt
 				a.mu.Unlock()
 				id, session := message.ID, session
 				if refused {
 					write(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Overloaded"}}`, id)
+					continue
+				}
+				if promptErrCode != 0 {
+					if holdPrompt != nil {
+						go func() {
+							if promptStarted != nil {
+								select {
+								case promptStarted <- struct{}{}:
+								default:
+								}
+							}
+							if burstBeforeError != "" {
+								update(session, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}`, burstBeforeError))
+							}
+							<-holdPrompt
+							write(`{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"busy"}}`, id, promptErrCode)
+						}()
+						continue
+					}
+					if promptStarted != nil {
+						select {
+						case promptStarted <- struct{}{}:
+						default:
+						}
+					}
+					if burstAfterError != "" {
+						write(
+							`{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"busy"}}`+"\n"+
+								`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}}}`,
+							id, promptErrCode, session, burstAfterError,
+						)
+						continue
+					}
+					write(`{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"busy"}}`, id, promptErrCode)
 					continue
 				}
 				go func() {
@@ -236,19 +308,29 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 						default:
 						}
 					}
-					if holdPrompt != nil {
+					if a.ask && promptIndex == 0 {
+						write(`{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":%q,"options":[]}}`, session)
+						if permissionSent != nil {
+							select {
+							case permissionSent <- struct{}{}:
+							default:
+							}
+						}
+						if holdPrompt != nil {
+							<-holdPrompt
+						}
+						answer += " after " + <-replies
+					} else if holdPrompt != nil {
 						<-holdPrompt
 					}
-					if a.ask {
-						write(`{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":%q,"options":[]}}`, session)
-						answer += " after " + <-replies
+					if !noOutput {
+						update(session, `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}`)
+						for _, body := range a.work {
+							update(session, body)
+						}
+						update(session, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}`, answer))
 					}
-					update(session, `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}`)
-					for _, body := range a.work {
-						update(session, body)
-					}
-					update(session, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}`, answer))
-					write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, id)
+					write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":%q}}`, id, stopReason)
 				}()
 				if blockInput != nil {
 					<-blockInput
@@ -299,6 +381,7 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 // anyTestRig drives a router the way a bridge does.
 type anyTestRig struct {
 	t      *testing.T
+	router *anyAgentRouter
 	in     io.WriteCloser
 	frames chan anyFrame
 	next   int
@@ -336,7 +419,7 @@ func newAnyTestRig(t *testing.T, dir string, agents ...*anyTestAgent) *anyTestRi
 		_ = outWrite.Close()
 		close(done)
 	}()
-	rig := &anyTestRig{t: t, in: inWrite, frames: make(chan anyFrame, 256)}
+	rig := &anyTestRig{t: t, router: router, in: inWrite, frames: make(chan anyFrame, 256)}
 	go func() {
 		reader := bufio.NewReader(outRead)
 		for {
@@ -1293,7 +1376,7 @@ func TestAnyAgentSteeringDeclinesUnsupportedAndLegacyBackends(t *testing.T) {
 		name      string
 		initExtra string
 	}{
-		{"unsupported", `,"agentInfo":{"name":"Copilot","version":"1.0.121"}`},
+		{"unsupported", `,"agentInfo":{"name":"Pi","version":"1.0.0"}`},
 		{"legacy codex", `,"agentInfo":{"name":"@agentclientprotocol/codex-acp","version":"2.3.9"},"_meta":{"steering":{"supported":true}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1334,6 +1417,655 @@ func TestAnyAgentSteeringDeclinesUnsupportedAndLegacyBackends(t *testing.T) {
 			rig.answer("p1")
 		})
 	}
+}
+
+func TestAnyAgentConcurrentPromptSteeringForCopilotAndAntigravity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		agentID   string
+		initExtra string
+		// steerFirst settles S1 before P1 to verify out-of-order settlement.
+		steerFirst bool
+	}{
+		{
+			name:      "copilot settles P1 then S1",
+			agentID:   "copilot",
+			initExtra: `,"agentInfo":{"name":"github-copilot","version":"1.0.121"}`,
+		},
+		{
+			name:       "antigravity settles S1 then P1",
+			agentID:    "antigravity",
+			initExtra:  `,"agentInfo":{"name":"Antigravity ACP Server","version":"1.0.0"}`,
+			steerFirst: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			gate1 := make(chan struct{})
+			gate2 := make(chan struct{})
+			started := make(chan struct{}, 2)
+			agent := &anyTestAgent{
+				id:                tc.agentID,
+				setup:             anyTestAlphaSetup,
+				initExtra:         tc.initExtra,
+				promptGates:       []chan struct{}{gate1, gate2},
+				promptStopReasons: []string{"cancelled", "end_turn"},
+				promptStarted:     started,
+			}
+			rig := newAnyTestRig(t, dir, agent)
+			created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+			var createdResult struct {
+				SessionID string `json:"sessionId"`
+			}
+			if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+				t.Fatal(err)
+			}
+
+			rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"initial work"}]}}`, createdResult.SessionID)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("agent did not receive initial prompt")
+			}
+
+			rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"focus on tests"}]}}`, createdResult.SessionID)
+			steerAnswer := rig.answer("st1")
+			anyTestContains(t, string(steerAnswer.Result), `"outcome":"injected"`)
+
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("agent did not receive concurrent steer session/prompt")
+			}
+
+			if tc.steerFirst {
+				close(gate2)
+				time.Sleep(20 * time.Millisecond)
+				close(gate1)
+			} else {
+				close(gate1)
+				time.Sleep(20 * time.Millisecond)
+				close(gate2)
+			}
+			promptAnswer := rig.answer("p1")
+			anyTestContains(t, string(promptAnswer.Result), `"stopReason":"end_turn"`)
+
+			agent.mu.Lock()
+			gotCancels := agent.cancels
+			gotPrompts := slices.Clone(agent.prompts)
+			gotSteers := len(agent.steers)
+			agent.mu.Unlock()
+			if gotCancels != 0 {
+				t.Fatalf("backend received %d session/cancel notifications, want 0", gotCancels)
+			}
+			if gotSteers != 0 {
+				t.Fatalf("backend received %d _session/steering requests, want 0", gotSteers)
+			}
+			if !slices.Equal(gotPrompts, []string{"initial work", "focus on tests"}) {
+				t.Fatalf("backend prompts = %v, want [initial work, focus on tests]", gotPrompts)
+			}
+		})
+	}
+}
+
+func TestAnyAgentAntigravityDeclinesSteerDuringPendingPermission(t *testing.T) {
+	dir := t.TempDir()
+	hold := make(chan struct{})
+	started := make(chan struct{}, 2)
+	permSent := make(chan struct{}, 1)
+	agy := &anyTestAgent{
+		id:             "antigravity",
+		setup:          anyTestAlphaSetup,
+		initExtra:      `,"agentInfo":{"name":"Antigravity ACP Server","version":"1.0.0"}`,
+		ask:            true,
+		holdPrompt:     hold,
+		promptStarted:  started,
+		permissionSent: permSent,
+	}
+	rig := newAnyTestRig(t, dir, agy)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"run tool"}]}}`, createdResult.SessionID)
+	select {
+	case <-permSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("antigravity did not send permission request")
+	}
+	// Wait until the router has forwarded the permission request (so a.routes holds it).
+	var permID json.RawMessage
+	deadline := time.After(5 * time.Second)
+	for len(permID) == 0 {
+		select {
+		case frame := <-rig.frames:
+			if frame.Method == "session/request_permission" {
+				permID = frame.ID
+			}
+		case <-deadline:
+			t.Fatal("client did not receive routed permission request")
+		}
+	}
+
+	rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"wait"}]}}`, createdResult.SessionID)
+	steerAnswer := rig.answer("st1")
+	anyTestContains(t, string(steerAnswer.Result), `"outcome":"promptRequired"`, `"reason":"pendingRequest"`)
+	if strings.Contains(string(steerAnswer.Result), `"unsupported"`) {
+		t.Fatalf("unexpected unsupported reason: %s", steerAnswer.Result)
+	}
+
+	// Answer the permission request and release the turn.
+	rig.send(`{"jsonrpc":"2.0","id":%s,"result":{"outcome":"approved"}}`, permID)
+	close(hold)
+	rig.answer("p1")
+
+	agy.mu.Lock()
+	gotPrompts := slices.Clone(agy.prompts)
+	gotCancels := agy.cancels
+	agy.mu.Unlock()
+	if len(gotPrompts) != 1 || gotCancels != 0 {
+		t.Fatalf("prompts=%v cancels=%d, want 1 prompt and 0 cancels", gotPrompts, gotCancels)
+	}
+}
+
+func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
+	t.Run("blocked write cancels and unblocks stop", func(t *testing.T) {
+		dir := t.TempDir()
+		holdPrompt := make(chan struct{})
+		started := make(chan struct{}, 1)
+		blockInput := make(chan struct{})
+		t.Cleanup(func() { close(blockInput) })
+		copilot := &anyTestAgent{
+			id:                    "copilot",
+			setup:                 anyTestAlphaSetup,
+			initExtra:             `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
+			holdPrompt:            holdPrompt,
+			promptStarted:         started,
+			blockInputAfterPrompt: blockInput,
+		}
+		rig := newAnyTestRig(t, dir, copilot)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"work"}]}}`, createdResult.SessionID)
+		<-started
+
+		savedWait := anyAgentSteerWait
+		anyAgentSteerWait = 60 * time.Millisecond
+		t.Cleanup(func() { anyAgentSteerWait = savedWait })
+		rig.send(`{"jsonrpc":"2.0","id":"st-blocked","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"blocked"}]}}`, createdResult.SessionID)
+		resp := rig.answer("st-blocked")
+		if resp.Error == nil || resp.Error.Code != -32800 {
+			t.Fatalf("blocked-write steer = %+v, want error code -32800", resp)
+		}
+		// Sending session/cancel afterwards must not hang on writeSem.
+		rig.send(`{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":%q}}`, createdResult.SessionID)
+		close(holdPrompt)
+		rig.answer("p1")
+	})
+
+	t.Run("rejected steer surfaces error and stays out of handoff", func(t *testing.T) {
+		dir := t.TempDir()
+		gate1 := make(chan struct{})
+		started := make(chan struct{}, 2)
+		agy := &anyTestAgent{
+			id:                    "antigravity",
+			setup:                 anyTestAlphaSetup,
+			initExtra:             `,"agentInfo":{"name":"Antigravity ACP Server","version":"1.0.0"}`,
+			promptGates:           []chan struct{}{gate1},
+			promptErrors:          []int{0, -32603},
+			promptBurstAfterError: "original turn output after rejection",
+			promptStarted:         started,
+		}
+		beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+		rig := newAnyTestRig(t, dir, agy, beta)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, createdResult.SessionID)
+		<-started
+
+		rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"rejected instruction"}]}}`, createdResult.SessionID)
+		anyTestContains(t, string(rig.answer("st1").Result), `"outcome":"injected"`)
+		<-started // steer reached backend and emitted -32603 + output burst in one write
+
+		close(gate1)
+		p1Answer := rig.answer("p1")
+		if p1Answer.Error == nil || p1Answer.Error.Code != -32603 {
+			t.Fatalf("p1 answer = %+v, want -32603 error surfacing rejected steer", p1Answer)
+		}
+
+		// Switch to beta and verify the rejected steer is not in handoff history.
+		rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"beta/b1"}`, createdResult.SessionID, anyAgentModelOption))
+		rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"continue"}]}`, createdResult.SessionID))
+		beta.mu.Lock()
+		gotBeta := strings.Join(beta.prompts, "\n")
+		beta.mu.Unlock()
+		if strings.Contains(gotBeta, "rejected instruction") {
+			t.Fatalf("rejected steer leaked into handoff history:\n%s", gotBeta)
+		}
+		if !strings.Contains(gotBeta, "original turn output after rejection") {
+			t.Fatalf("original turn output missing from handoff history:\n%s", gotBeta)
+		}
+	})
+
+	t.Run("flushed steer retracts from session log and handoff on pre-admission rejection", func(t *testing.T) {
+		dir := t.TempDir()
+		gateP1 := make(chan struct{})
+		gateS1 := make(chan struct{})
+		started := make(chan struct{}, 2)
+		copilot := &anyTestAgent{
+			id:                     "copilot",
+			setup:                  anyTestAlphaSetup,
+			initExtra:              `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
+			promptGates:            []chan struct{}{gateP1, gateS1},
+			promptErrors:           []int{0, -32602},
+			promptBurstBeforeError: "original output before rejection",
+			promptStarted:          started,
+		}
+		beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+		rig := newAnyTestRig(t, dir, copilot, beta)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, createdResult.SessionID)
+		<-started
+
+		rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"rejected after output"}]}}`, createdResult.SessionID)
+		anyTestContains(t, string(rig.answer("st1").Result), `"outcome":"injected"`)
+		<-started
+
+		// Wait until the original-turn chunk reaches the client, confirming
+		// flushProvisionalSteers already published S1 to store and items.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			select {
+			case frame := <-rig.frames:
+				if strings.Contains(string(frame.Params), "original output before rejection") {
+					goto flushed
+				}
+			case <-time.After(time.Until(deadline)):
+				t.Fatal("timed out waiting for original output before rejection")
+			}
+		}
+	flushed:
+
+		// Reject S1 with -32602 (pre-admission protocol error), then let P1 finish.
+		close(gateS1)
+		session := rig.router.sessions[createdResult.SessionID]
+		rig.router.mu.Lock()
+		turn := session.turn.concurrentTurn
+		rig.router.mu.Unlock()
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rig.router.mu.Lock()
+			inFlight := turn.inFlight
+			rig.router.mu.Unlock()
+			if inFlight == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(gateP1)
+		p1Answer := rig.answer("p1")
+		if p1Answer.Error != nil {
+			t.Fatalf("p1 answer = %+v, want original prompt success preserved on pre-admission steer error", p1Answer)
+		}
+
+		// Verify the rejected steer was retracted from the persisted session log
+		// and in-memory item count stays aligned with stored frames.
+		updates, err := rig.router.store.updates(createdResult.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var storedText strings.Builder
+		for _, u := range updates {
+			storedText.Write(u)
+			storedText.WriteByte('\n')
+		}
+		if strings.Contains(storedText.String(), "rejected after output") {
+			t.Fatalf("rejected steer survived in persisted session log:\n%s", storedText.String())
+		}
+		if !strings.Contains(storedText.String(), "original output before rejection") {
+			t.Fatalf("original turn output missing from persisted session log:\n%s", storedText.String())
+		}
+		rig.router.mu.Lock()
+		inMemoryFrames := session.items.frames
+		rig.router.mu.Unlock()
+		if inMemoryFrames != len(updates) {
+			t.Fatalf("session.items.frames = %d, stored updates = %d", inMemoryFrames, len(updates))
+		}
+
+		// Switch to beta and verify the rejected steer is absent from handoff history.
+		rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"beta/b1"}`, createdResult.SessionID, anyAgentModelOption))
+		rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"continue"}]}`, createdResult.SessionID))
+		beta.mu.Lock()
+		gotBeta := strings.Join(beta.prompts, "\n")
+		beta.mu.Unlock()
+		if strings.Contains(gotBeta, "rejected after output") {
+			t.Fatalf("rejected steer leaked into handoff history:\n%s", gotBeta)
+		}
+		if !strings.Contains(gotBeta, "original output before rejection") {
+			t.Fatalf("original turn output missing from handoff history:\n%s", gotBeta)
+		}
+	})
+
+	t.Run("response-only steers publish in dispatch order when completing in reverse", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			s1Err     int
+			s2Err     int
+			wantS1    bool
+			wantP1Err int
+		}{
+			{name: "both succeed", wantS1: true},
+			{name: "earlier fails after later succeeds", s1Err: -32603, wantS1: false},
+			{name: "later cancelled behind provisional steer stays persisted", s2Err: -32800, wantS1: true, wantP1Err: -32800},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				gateP1 := make(chan struct{})
+				gateS1 := make(chan struct{})
+				gateS2 := make(chan struct{})
+				started := make(chan struct{}, 3)
+				copilot := &anyTestAgent{
+					id:             "copilot",
+					setup:          anyTestAlphaSetup,
+					initExtra:      `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
+					promptGates:    []chan struct{}{gateP1, gateS1, gateS2},
+					promptErrors:   []int{0, tc.s1Err, tc.s2Err},
+					promptNoOutput: []bool{true, true, true},
+					promptStarted:  started,
+				}
+				beta := &anyTestAgent{id: "beta", setup: anyTestBetaSetup}
+				rig := newAnyTestRig(t, dir, copilot, beta)
+				created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+				var createdResult struct {
+					SessionID string `json:"sessionId"`
+				}
+				if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+					t.Fatal(err)
+				}
+				rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, createdResult.SessionID)
+				<-started
+
+				rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"steer one"}]}}`, createdResult.SessionID)
+				anyTestContains(t, string(rig.answer("st1").Result), `"outcome":"injected"`)
+				<-started
+
+				rig.send(`{"jsonrpc":"2.0","id":"st2","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"steer two"}]}}`, createdResult.SessionID)
+				anyTestContains(t, string(rig.answer("st2").Result), `"outcome":"injected"`)
+				<-started
+
+				session := rig.router.sessions[createdResult.SessionID]
+				rig.router.mu.Lock()
+				turn := session.turn.concurrentTurn
+				rig.router.mu.Unlock()
+
+				// Release S2 before S1 and wait for S2's settlement before releasing S1.
+				close(gateS2)
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					rig.router.mu.Lock()
+					inFlight := turn.inFlight
+					rig.router.mu.Unlock()
+					if inFlight == 2 {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				close(gateS1)
+				close(gateP1)
+				p1Resp := rig.answer("p1")
+				if tc.wantP1Err == 0 {
+					if p1Resp.Error != nil {
+						t.Fatalf("p1 answer = %+v, want S2 success as latest outcome", p1Resp)
+					}
+				} else if p1Resp.Error == nil || p1Resp.Error.Code != tc.wantP1Err {
+					t.Fatalf("p1 answer = %+v, want error code %d", p1Resp, tc.wantP1Err)
+				}
+
+				updates, err := rig.router.store.updates(createdResult.SessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var storedText strings.Builder
+				for _, u := range updates {
+					storedText.Write(u)
+					storedText.WriteByte('\n')
+				}
+				if !strings.Contains(storedText.String(), "steer two") {
+					t.Fatalf("steer two missing from persisted session log:\n%s", storedText.String())
+				}
+
+				rig.request("session/set_config_option", fmt.Sprintf(`{"sessionId":%q,"configId":%q,"value":"beta/b1"}`, createdResult.SessionID, anyAgentModelOption))
+				rig.request("session/prompt", fmt.Sprintf(`{"sessionId":%q,"prompt":[{"type":"text","text":"continue"}]}`, createdResult.SessionID))
+				beta.mu.Lock()
+				gotBeta := strings.Join(beta.prompts, "\n")
+				beta.mu.Unlock()
+				idxS1 := strings.Index(gotBeta, "steer one")
+				idxS2 := strings.Index(gotBeta, "steer two")
+				if idxS2 < 0 {
+					t.Fatalf("steer two missing from handoff history:\n%s", gotBeta)
+				}
+				if tc.wantS1 {
+					if idxS1 < 0 || idxS1 >= idxS2 {
+						t.Fatalf("want steer one before steer two in handoff history (idxS1=%d idxS2=%d):\n%s", idxS1, idxS2, gotBeta)
+					}
+				} else if idxS1 >= 0 {
+					t.Fatalf("rejected steer one leaked into handoff history:\n%s", gotBeta)
+				}
+			})
+		}
+	})
+
+	t.Run("removeUserMessage keeps agent entries separate across New context boundary", func(t *testing.T) {
+		var items anyItems
+		backendA := &anyBackend{}
+		backendB := &anyBackend{}
+		items.add(anyNoticeFrame("s1", anyNoticeAnswering+"Alpha"), "s1", backendA)
+		items.add(anyUpdateFrame("s1", "agent_message_chunk", "", anyTextBlock("before reset")), "s1", backendA)
+		items.add(anyNoticeFrame("s1", anyNoticeFresh), "s1", nil)
+		startFrame := items.frames
+		items.add(anyUpdateFrame("s1", "user_message_chunk", "steer-retract", anyTextBlock("rejected steer")), "s1", backendA)
+		items.add(anyUpdateFrame("s1", "agent_message_chunk", "", anyTextBlock("after reset")), "s1", backendA)
+
+		items.removeUserMessage("steer-retract", startFrame, 1)
+
+		missed := items.missed(backendB)
+		if len(missed) != 1 || missed[0].item.text.String() != "after reset" {
+			t.Fatalf("missed after boundary retraction = %+v, want single post-reset item", missed)
+		}
+	})
+
+	t.Run("reused steer request ID stays cancellable after prior steer finishes", func(t *testing.T) {
+		dir := t.TempDir()
+		gateP1 := make(chan struct{})
+		gateS1 := make(chan struct{})
+		started := make(chan struct{}, 2)
+		copilot := &anyTestAgent{
+			id:            "copilot",
+			setup:         anyTestAlphaSetup,
+			initExtra:     `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
+			promptGates:   []chan struct{}{gateP1, gateS1},
+			promptStarted: started,
+		}
+		rig := newAnyTestRig(t, dir, copilot)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, createdResult.SessionID)
+		<-started
+
+		rig.send(`{"jsonrpc":"2.0","id":"steer-reuse","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"steer one"}]}}`, createdResult.SessionID)
+		anyTestContains(t, string(rig.answer("steer-reuse").Result), `"outcome":"injected"`)
+		<-started
+
+		session := rig.router.sessions[createdResult.SessionID]
+		rig.router.mu.Lock()
+		backend := session.turn
+		turn := backend.concurrentTurn
+		rig.router.mu.Unlock()
+
+		// Pause S2 before it writes by holding writeSem, then reuse the same ID.
+		<-backend.conn.writeSem
+		defer func() {
+			select {
+			case backend.conn.writeSem <- struct{}{}:
+			default:
+			}
+		}()
+		rig.send(`{"jsonrpc":"2.0","id":"steer-reuse","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"steer two"}]}}`, createdResult.SessionID)
+		key := acpRequestKey(json.RawMessage(`"steer-reuse"`))
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rig.router.mu.Lock()
+			registered := rig.router.steers[key] != nil
+			rig.router.mu.Unlock()
+			if registered {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Finish S1 so its worker exits and runs its deferred endSteer.
+		close(gateS1)
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rig.router.mu.Lock()
+			inFlight := turn.inFlight
+			rig.router.mu.Unlock()
+			if inFlight == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// $/cancel_request for the reused ID must still cancel S2.
+		rig.send(`{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"steer-reuse"}}`)
+		s2Resp := rig.answer("steer-reuse")
+		if s2Resp.Error == nil || s2Resp.Error.Code != -32800 {
+			t.Fatalf("reused-ID steer answer = %+v, want -32800", s2Resp)
+		}
+		backend.conn.writeSem <- struct{}{}
+		close(gateP1)
+		rig.answer("p1")
+	})
+
+	t.Run("stop cannot be overtaken by earlier steer", func(t *testing.T) {
+		dir := t.TempDir()
+		gate1 := make(chan struct{})
+		started := make(chan struct{}, 2)
+		copilot := &anyTestAgent{
+			id:            "copilot",
+			setup:         anyTestAlphaSetup,
+			initExtra:     `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
+			promptGates:   []chan struct{}{gate1},
+			promptStarted: started,
+		}
+		rig := newAnyTestRig(t, dir, copilot)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, createdResult.SessionID)
+		<-started
+
+		// Hold writeSem briefly while sending steer followed immediately by Stop
+		// so the client reader processes Stop before steer writes.
+		session := rig.router.sessions[createdResult.SessionID]
+		rig.router.mu.Lock()
+		backend := session.turn
+		rig.router.mu.Unlock()
+		<-backend.conn.writeSem
+		rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"after stop"}]}}`, createdResult.SessionID)
+		rig.send(`{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":%q}}`, createdResult.SessionID)
+		// Wait until session.cancelled increments on the reader goroutine, then release writeSem.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rig.router.mu.Lock()
+			cancelled := session.cancelled
+			rig.router.mu.Unlock()
+			if cancelled > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		backend.conn.writeSem <- struct{}{}
+
+		stResp := rig.answer("st1")
+		if stResp.Error == nil || stResp.Error.Code != -32800 {
+			t.Fatalf("steer overtaken by stop = %+v, want -32800", stResp)
+		}
+		close(gate1)
+		rig.answer("p1")
+
+		copilot.mu.Lock()
+		gotPrompts := slices.Clone(copilot.prompts)
+		copilot.mu.Unlock()
+		if !slices.Equal(gotPrompts, []string{"first"}) {
+			t.Fatalf("backend prompts = %v, want only [first] after Stop", gotPrompts)
+		}
+	})
+
+	t.Run("fresh command clear returns promptRequired", func(t *testing.T) {
+		dir := t.TempDir()
+		gate1 := make(chan struct{})
+		started := make(chan struct{}, 2)
+		copilot := &anyTestAgent{
+			id:            "copilot",
+			setup:         anyTestAlphaSetup,
+			initExtra:     `,"agentInfo":{"name":"copilot-cli","version":"1.0.0"}`,
+			promptGates:   []chan struct{}{gate1},
+			promptStarted: started,
+		}
+		rig := newAnyTestRig(t, dir, copilot)
+		created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+		var createdResult struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+			t.Fatal(err)
+		}
+		rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"work"}]}}`, createdResult.SessionID)
+		<-started
+
+		rig.send(`{"jsonrpc":"2.0","id":"st-clear","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"/clear"}]}}`, createdResult.SessionID)
+		resp := rig.answer("st-clear")
+		anyTestContains(t, string(resp.Result), `"outcome":"promptRequired"`, `"reason":"freshCommand"`)
+		close(gate1)
+		rig.answer("p1")
+
+		copilot.mu.Lock()
+		gotPrompts := slices.Clone(copilot.prompts)
+		copilot.mu.Unlock()
+		if !slices.Equal(gotPrompts, []string{"work"}) {
+			t.Fatalf("backend prompts = %v, want only [work]", gotPrompts)
+		}
+	})
 }
 
 func TestAnyAgentSteeringHonorsCancelAndTimeout(t *testing.T) {
@@ -1705,6 +2437,23 @@ func TestAnyItemsAdvanceSeenStopsAtOtherAgentsItem(t *testing.T) {
 	missed := items.missed(beta)
 	if len(missed) != 1 || missed[0].item.body(anyToolOutputBytes) != "alpha late steer" {
 		t.Fatalf("beta missed = %d items, want only alpha late steer", len(missed))
+	}
+}
+
+func TestAnyItemsDoesNotMergeAcrossFreshBoundary(t *testing.T) {
+	alpha := &anyBackend{agent: handoffAgent{ID: "alpha", Label: "Alpha"}}
+	beta := &anyBackend{agent: handoffAgent{ID: "beta", Label: "Beta"}}
+	var items anyItems
+	items.add(anyUpdateFrame("s", "user_message_chunk", "same-id", anyTextBlock("/clear")), "s", alpha)
+	items.add(anyNoticeFrame("s", anyNoticeFresh), "s", nil)
+	items.add(anyUpdateFrame("s", "user_message_chunk", "same-id", anyTextBlock("second question")), "s", alpha)
+
+	missed := items.missed(beta)
+	if len(missed) != 1 || missed[0].item.body(anyToolOutputBytes) != "second question" {
+		t.Fatalf("beta missed = %d items, want post-boundary second question", len(missed))
+	}
+	if a, b := nextAnyUserMessageID(), nextAnyUserMessageID(); a == b {
+		t.Fatalf("consecutive user message IDs collided: %q", a)
 	}
 }
 

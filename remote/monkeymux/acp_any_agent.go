@@ -91,14 +91,17 @@ type anyBackend struct {
 	failure *anyRPCError
 
 	// The rest is guarded by the router's mutex.
-	sessionID    string
-	image, audio bool
-	embedded     bool
-	mcpHTTP      bool
-	mcpSSE       bool
-	steering     bool
-	models       []anyModel
-	currentModel string
+	sessionID             string
+	image, audio          bool
+	embedded              bool
+	mcpHTTP               bool
+	mcpSSE                bool
+	steering              bool
+	isAntigravity         bool
+	concurrentPromptSteer bool
+	concurrentTurn        *anyConcurrentTurn
+	models                []anyModel
+	currentModel          string
 	// modelOption is the id of the agent's own model option, or "" when it
 	// lists models the older way or not at all.
 	modelOption string
@@ -184,6 +187,10 @@ type anyRoute struct {
 	id      json.RawMessage
 }
 
+type anySteerEntry struct {
+	cancel context.CancelFunc
+}
+
 type anyAgentRouter struct {
 	client *anyConn
 	store  *anyStore
@@ -199,7 +206,7 @@ type anyAgentRouter struct {
 	routes    map[string]anyRoute
 	nextRoute int
 	// steers tracks cancellable in-flight client steering requests by request key.
-	steers map[string]context.CancelFunc
+	steers map[string]*anySteerEntry
 	models anyModelCache
 	probes chan struct{}
 }
@@ -212,7 +219,7 @@ func newAnyAgentRouter(out io.Writer, store *anyStore, launch anyBackendLauncher
 		configured: make(chan struct{}),
 		sessions:   map[string]*anySession{},
 		routes:     map[string]anyRoute{},
-		steers:     map[string]context.CancelFunc{},
+		steers:     map[string]*anySteerEntry{},
 		models:     store.loadModels(),
 		probes:     make(chan struct{}, 2),
 	}
@@ -369,8 +376,9 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 	case "session/prompt":
 		go a.prompt(frame)
 	case "_session/steering":
-		ctx, cancel := a.beginSteer(frame.ID)
-		go a.steer(ctx, cancel, frame)
+		ctx, entry := a.beginSteer(frame.ID)
+		snap := a.snapshotSteer(frame.Params)
+		go a.steer(ctx, entry, frame, snap)
 	case "session/set_config_option":
 		a.setConfigOption(frame)
 	default:
@@ -460,11 +468,11 @@ func (a *anyAgentRouter) clientNotify(frame anyFrame, raw []byte) {
 		}
 		key := acpRequestKey(params.RequestID)
 		a.mu.Lock()
-		cancel := a.steers[key]
+		entry := a.steers[key]
 		delete(a.steers, key)
 		a.mu.Unlock()
-		if cancel != nil {
-			cancel()
+		if entry != nil {
+			entry.cancel()
 		}
 	}
 }
@@ -905,6 +913,9 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		initialized.AgentInfo.Name,
 		initialized.AgentInfo.Version,
 	)
+	backend.isAntigravity = anyBackendIsAntigravity(backend.agent.ID, initialized.AgentInfo.Name)
+	backend.concurrentPromptSteer = !backend.steering &&
+		(backend.isAntigravity || anyBackendIsCopilot(backend.agent.ID, initialized.AgentInfo.Name))
 
 	setup := map[string]json.RawMessage{}
 	for key, value := range session.setup {
@@ -1160,6 +1171,148 @@ func anyBackendSupportsSteering(meta, capMeta json.RawMessage, agentName, agentV
 		return true
 	}
 	return anyVersionAtLeast(agentVersion, minimum)
+}
+
+func anyBackendIsAntigravity(agentID, agentName string) bool {
+	if agentID == "antigravity" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(agentName)) {
+	case "antigravity", "antigravity acp server", "antigravity-acp",
+		"antigravity-cli", "google-antigravity", "google antigravity", "agy":
+		return true
+	default:
+		return false
+	}
+}
+
+func anyBackendIsCopilot(agentID, agentName string) bool {
+	if agentID == "copilot" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(agentName)) {
+	case "copilot", "copilot-cli", "github-copilot", "github-copilot-cli",
+		"github copilot", "github copilot cli", "@github/copilot", "@github/copilot-cli":
+		return true
+	default:
+		return false
+	}
+}
+
+var anyMessageSeq atomic.Uint64
+
+func nextAnyUserMessageID() string {
+	return fmt.Sprintf("monkeymux-any-user-%d-%d", time.Now().UnixNano(), anyMessageSeq.Add(1))
+}
+
+type anyProvisionalSteer struct {
+	seq       int
+	messageID string
+	frames    [][]byte
+	toClient  bool
+	accepted  bool
+}
+
+type anyFlushedSteer struct {
+	messageID  string
+	startFrame int
+	frameCount int
+}
+
+func isAnyPreAdmissionError(err *anyRPCError) bool {
+	return err != nil && (err.Code == -32600 || err.Code == -32601 || err.Code == -32602)
+}
+
+// anyConcurrentTurn tracks overlapping v1 session/prompt RPCs for backends
+// (Copilot CLI, Antigravity) that steer via concurrent session/prompt rather
+// than _session/steering or session/cancel. Guarded by anyAgentRouter.mu.
+type anyConcurrentTurn struct {
+	inFlight      int
+	nextSeq       int
+	started       chan struct{}
+	startedOK     bool
+	done          chan struct{}
+	hasResult     bool
+	resultSeq     int
+	result        json.RawMessage
+	failure       *anyRPCError
+	provisional   []anyProvisionalSteer
+	publishedSeqs []int
+	flushed       map[int]anyFlushedSteer
+}
+
+func (t *anyConcurrentTurn) markStartedLocked(ok bool) {
+	select {
+	case <-t.started:
+		return
+	default:
+		t.startedOK = ok
+		close(t.started)
+	}
+}
+
+func (t *anyConcurrentTurn) cancelReservationLocked() {
+	t.inFlight--
+	if t.inFlight == 0 {
+		close(t.done)
+	}
+}
+
+func (t *anyConcurrentTurn) dropProvisionalLocked(seq int) {
+	kept := t.provisional[:0]
+	for _, entry := range t.provisional {
+		if entry.seq != seq {
+			kept = append(kept, entry)
+		}
+	}
+	t.provisional = kept
+}
+
+func (t *anyConcurrentTurn) takeAllProvisionalLocked() []anyProvisionalSteer {
+	entries := t.provisional
+	t.provisional = nil
+	for _, entry := range entries {
+		t.publishedSeqs = append(t.publishedSeqs, entry.seq)
+	}
+	return entries
+}
+
+func (t *anyConcurrentTurn) settleProvisionalLocked(seq int, accepted bool) []anyProvisionalSteer {
+	if accepted {
+		for i := range t.provisional {
+			if t.provisional[i].seq == seq {
+				t.provisional[i].accepted = true
+				break
+			}
+		}
+	} else {
+		t.dropProvisionalLocked(seq)
+	}
+	n := 0
+	for n < len(t.provisional) && t.provisional[n].accepted {
+		t.publishedSeqs = append(t.publishedSeqs, t.provisional[n].seq)
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	ready := make([]anyProvisionalSteer, n)
+	copy(ready, t.provisional[:n])
+	t.provisional = t.provisional[n:]
+	return ready
+}
+
+func (t *anyConcurrentTurn) finishLocked(seq int, result json.RawMessage, failure *anyRPCError) {
+	if !(seq > 0 && isAnyPreAdmissionError(failure)) && (!t.hasResult || seq >= t.resultSeq) {
+		t.hasResult = true
+		t.resultSeq = seq
+		t.result = result
+		t.failure = failure
+	}
+	t.inFlight--
+	if t.inFlight == 0 {
+		close(t.done)
+	}
 }
 
 type anySemver struct {
@@ -1744,6 +1897,13 @@ func (a *anyAgentRouter) publishBatch(session *anySession, frames [][]byte, via 
 	}
 	session.emit.Lock()
 	defer session.emit.Unlock()
+	a.publishBatchLocked(session, frames, via, toClient)
+}
+
+func (a *anyAgentRouter) publishBatchLocked(session *anySession, frames [][]byte, via *anyBackend, toClient bool) int {
+	if len(frames) == 0 {
+		return 0
+	}
 	for _, frame := range frames {
 		if toClient {
 			_ = a.client.writeRaw(frame)
@@ -1751,10 +1911,82 @@ func (a *anyAgentRouter) publishBatch(session *anySession, frames [][]byte, via 
 		a.store.appendUpdate(session.id, frame)
 	}
 	a.mu.Lock()
+	startFrame := session.items.frames
 	for _, frame := range frames {
 		session.items.add(frame, session.id, via)
 	}
 	a.mu.Unlock()
+	return startFrame
+}
+
+func (a *anyAgentRouter) flushProvisionalSteers(session *anySession, backend *anyBackend) {
+	session.emit.Lock()
+	defer session.emit.Unlock()
+	a.mu.Lock()
+	turn := backend.concurrentTurn
+	if turn == nil || len(turn.provisional) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	entries := turn.takeAllProvisionalLocked()
+	a.mu.Unlock()
+	for _, entry := range entries {
+		startFrame := a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
+		if !entry.accepted {
+			a.mu.Lock()
+			if turn.flushed == nil {
+				turn.flushed = map[int]anyFlushedSteer{}
+			}
+			turn.flushed[entry.seq] = anyFlushedSteer{
+				messageID:  entry.messageID,
+				startFrame: startFrame,
+				frameCount: len(entry.frames),
+			}
+			a.mu.Unlock()
+		}
+	}
+}
+
+func (a *anyAgentRouter) settleProvisionalSteer(
+	session *anySession,
+	backend *anyBackend,
+	turn *anyConcurrentTurn,
+	seq int,
+	rpcErr *anyRPCError,
+	delivered bool,
+) {
+	admitted := delivered && (rpcErr == nil || rpcErr.Code == -32800)
+	session.emit.Lock()
+	defer session.emit.Unlock()
+	a.mu.Lock()
+	var retract *anyFlushedSteer
+	if admitted {
+		delete(turn.flushed, seq)
+	} else if flushed, ok := turn.flushed[seq]; ok {
+		delete(turn.flushed, seq)
+		if !delivered || isAnyPreAdmissionError(rpcErr) {
+			copyFlushed := flushed
+			retract = &copyFlushed
+			turn.publishedSeqs = slices.DeleteFunc(turn.publishedSeqs, func(s int) bool { return s == seq })
+			for otherSeq, other := range turn.flushed {
+				if other.startFrame > flushed.startFrame {
+					other.startFrame -= flushed.frameCount
+					turn.flushed[otherSeq] = other
+				}
+			}
+		}
+	}
+	entries := turn.settleProvisionalLocked(seq, admitted)
+	a.mu.Unlock()
+	if retract != nil {
+		a.store.removeMessage(session.id, retract.messageID)
+		a.mu.Lock()
+		session.items.removeUserMessage(retract.messageID, retract.startFrame, retract.frameCount)
+		a.mu.Unlock()
+	}
+	for _, entry := range entries {
+		a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
+	}
 }
 
 // anyUpdateFrame is a message chunk of the router's own. Its message id
@@ -1974,29 +2206,63 @@ func (a *anyAgentRouter) leaveTurn(session *anySession, backend *anyBackend) {
 	a.mu.Unlock()
 }
 
-func (a *anyAgentRouter) beginSteer(id json.RawMessage) (context.Context, context.CancelFunc) {
+func (a *anyAgentRouter) beginSteer(id json.RawMessage) (context.Context, *anySteerEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), anyAgentSteerWait)
+	entry := &anySteerEntry{cancel: cancel}
 	key := acpRequestKey(id)
 	a.mu.Lock()
 	if a.steers == nil {
-		a.steers = map[string]context.CancelFunc{}
+		a.steers = map[string]*anySteerEntry{}
 	}
-	a.steers[key] = cancel
+	a.steers[key] = entry
 	a.mu.Unlock()
-	return ctx, cancel
+	return ctx, entry
 }
 
-func (a *anyAgentRouter) endSteer(id json.RawMessage, cancel context.CancelFunc) {
+func (a *anyAgentRouter) endSteer(id json.RawMessage, entry *anySteerEntry) {
 	key := acpRequestKey(id)
 	a.mu.Lock()
-	delete(a.steers, key)
+	if a.steers[key] == entry {
+		delete(a.steers, key)
+	}
 	a.mu.Unlock()
-	cancel()
+	entry.cancel()
 }
 
-func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, frame anyFrame) {
-	defer a.endSteer(frame.ID, cancel)
-	session := a.session(frame.Params)
+type anySteerSnapshot struct {
+	session   *anySession
+	backend   *anyBackend
+	turn      *anyConcurrentTurn
+	cancelGen int
+}
+
+// snapshotSteer captures the active turn and cancellation generation on the
+// client-reader goroutine before the steer worker starts, so a subsequent
+// session/cancel cannot be overtaken by an earlier steer.
+func (a *anyAgentRouter) snapshotSteer(params json.RawMessage) anySteerSnapshot {
+	id := acpSessionID(params)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	session := a.sessions[id]
+	if session == nil {
+		return anySteerSnapshot{}
+	}
+	backend := session.turn
+	var turn *anyConcurrentTurn
+	if backend != nil {
+		turn = backend.concurrentTurn
+	}
+	return anySteerSnapshot{
+		session:   session,
+		backend:   backend,
+		turn:      turn,
+		cancelGen: session.cancelled,
+	}
+}
+
+func (a *anyAgentRouter) steer(ctx context.Context, entry *anySteerEntry, frame anyFrame, snap anySteerSnapshot) {
+	defer a.endSteer(frame.ID, entry)
+	session := snap.session
 	if session == nil {
 		a.client.respond(frame.ID, nil, anyError(-32602, "Unknown session."))
 		return
@@ -2011,17 +2277,28 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		_ = json.Unmarshal(rawPrompt, &blocks)
 	}
 	a.mu.Lock()
-	backend := session.turn
-	if backend == nil || backend.sessionID == "" {
+	if session.cancelled != snap.cancelGen {
+		a.mu.Unlock()
+		a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+		return
+	}
+	backend := snap.backend
+	if backend == nil || session.turn != backend || backend.sessionID == "" {
 		a.mu.Unlock()
 		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
 		return
 	}
-	if !backend.steering {
+	if !backend.steering && !backend.concurrentPromptSteer {
 		a.mu.Unlock()
 		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "unsupported"}, nil)
 		return
 	}
+	concurrentSteer := backend.concurrentPromptSteer
+	turn := snap.turn
+	if turn == nil {
+		turn = backend.concurrentTurn
+	}
+	cancelGen := snap.cancelGen
 	nativeSessionID := backend.sessionID
 	sent := anyUsableBlocks(blocks, backend)
 	a.mu.Unlock()
@@ -2031,12 +2308,16 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		return
 	}
 
+	if concurrentSteer {
+		a.steerConcurrentPrompt(ctx, entry, frame, session, backend, turn, cancelGen, nativeSessionID, blocks, sent)
+		return
+	}
+
 	params["sessionId"], _ = json.Marshal(nativeSessionID)
 	params["prompt"], _ = json.Marshal(sent)
 	params["_meta"] = anySteeringMeta(params["_meta"])
 
-	stamp := time.Now().UnixNano()
-	messageID := fmt.Sprintf("monkeymux-any-user-%d", stamp)
+	messageID := nextAnyUserMessageID()
 	stored := make([][]byte, 0, len(blocks))
 	storedBytes := 0
 	for _, block := range blocks {
@@ -2097,6 +2378,148 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 	a.client.respond(frame.ID, result, nil)
 }
 
+func (a *anyAgentRouter) backendHasPendingRouteLocked(backend *anyBackend) bool {
+	for _, route := range a.routes {
+		if route.backend == backend {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *anyAgentRouter) steerConcurrentPrompt(
+	ctx context.Context,
+	entry *anySteerEntry,
+	frame anyFrame,
+	session *anySession,
+	backend *anyBackend,
+	turn *anyConcurrentTurn,
+	cancelGen int,
+	nativeSessionID string,
+	blocks []json.RawMessage,
+	sent []json.RawMessage,
+) {
+	if len(blocks) > 0 {
+		if match := anySlashCommand.FindStringSubmatch(anyBlockText(blocks[0])); match != nil &&
+			slices.Contains(anyFreshCommands, strings.ToLower(match[1])) {
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "freshCommand"}, nil)
+			return
+		}
+	}
+	if turn == nil {
+		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+		return
+	}
+	select {
+	case <-turn.started:
+	case <-ctx.Done():
+		a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+		return
+	case <-backend.conn.done:
+		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
+		return
+	}
+
+	messageID := nextAnyUserMessageID()
+	stored := make([][]byte, 0, len(blocks))
+	for _, block := range blocks {
+		stored = append(stored, anyUpdateFrame(session.id, "user_message_chunk", messageID, block))
+	}
+	promptParams := map[string]any{
+		"sessionId": nativeSessionID,
+		"prompt":    sent,
+	}
+
+	var seq int
+	var reserved bool
+	var declineReason string
+	handle, failure := backend.conn.startCall(ctx, "session/prompt", promptParams, func() *anyRPCError {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if session.cancelled != cancelGen {
+			return anyError(-32800, "Steering acknowledgement was cancelled or timed out.")
+		}
+		if session.turn != backend || backend.concurrentTurn != turn || !turn.startedOK || turn.inFlight <= 0 {
+			declineReason = "noRunningTurn"
+			return anyError(-32000, "No running turn.")
+		}
+		if backend.isAntigravity && a.backendHasPendingRouteLocked(backend) {
+			declineReason = "pendingRequest"
+			return anyError(-32000, "Pending request.")
+		}
+		seq = turn.nextSeq
+		turn.nextSeq++
+		turn.inFlight++
+		turn.provisional = append(turn.provisional, anyProvisionalSteer{
+			seq:       seq,
+			messageID: messageID,
+			frames:    stored,
+		})
+		reserved = true
+		return nil
+	}, func(reply anyFrame) {
+		a.settleProvisionalSteer(session, backend, turn, seq, reply.Error, true)
+	}, func() {
+		if backend.process != nil {
+			go backend.process.stop()
+		}
+	})
+	late := failure == errAnyLateResponded && handle != nil
+	if failure != nil && !late {
+		if reserved {
+			a.settleProvisionalSteer(session, backend, turn, seq, failure, false)
+			a.mu.Lock()
+			turn.cancelReservationLocked()
+			a.mu.Unlock()
+		}
+		if declineReason != "" {
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": declineReason}, nil)
+			return
+		}
+		if ctx.Err() != nil || failure.Code == -32800 {
+			a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+			return
+		}
+		if failure == errAnyAgentStopped {
+			a.client.respond(frame.ID, nil, anyError(-32800, "The agent stopped before confirming steering."))
+			return
+		}
+		a.client.respond(frame.ID, nil, failure)
+		return
+	}
+
+	a.endSteer(frame.ID, entry)
+	if late {
+		session.emit.Lock()
+		a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+		a.mu.Lock()
+		marked := false
+		for i := range turn.provisional {
+			if turn.provisional[i].seq == seq {
+				turn.provisional[i].toClient = true
+				marked = true
+				break
+			}
+		}
+		alreadyPublished := !marked && slices.Contains(turn.publishedSeqs, seq)
+		a.mu.Unlock()
+		if alreadyPublished {
+			for _, f := range stored {
+				_ = a.client.writeRaw(f)
+			}
+		}
+		session.emit.Unlock()
+	} else {
+		a.client.respond(frame.ID, map[string]any{"outcome": "injected"}, nil)
+	}
+
+	result, rpcErr := handle.wait()
+	a.settleProvisionalSteer(session, backend, turn, seq, rpcErr, true)
+	a.mu.Lock()
+	turn.finishLocked(seq, result, rpcErr)
+	a.mu.Unlock()
+}
+
 func anySteeringMeta(raw json.RawMessage) json.RawMessage {
 	var meta map[string]any
 	if len(raw) > 0 {
@@ -2150,6 +2573,30 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 		return
 	}
 	defer a.leaveTurn(session, backend)
+	var concurrentTurn *anyConcurrentTurn
+	if backend.concurrentPromptSteer {
+		a.mu.Lock()
+		if backend.concurrentTurn == nil {
+			concurrentTurn = &anyConcurrentTurn{
+				inFlight: 1,
+				nextSeq:  1,
+				started:  make(chan struct{}),
+				done:     make(chan struct{}),
+			}
+			backend.concurrentTurn = concurrentTurn
+		}
+		a.mu.Unlock()
+		if concurrentTurn != nil {
+			defer func() {
+				a.mu.Lock()
+				if backend.concurrentTurn == concurrentTurn {
+					backend.concurrentTurn = nil
+				}
+				concurrentTurn.markStartedLocked(false)
+				a.mu.Unlock()
+			}()
+		}
+	}
 	a.mu.Lock()
 	picked := session.picked[agent]
 	a.mu.Unlock()
@@ -2210,10 +2657,10 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 
 	// The client shows what the user sent itself; the stored copy is for
 	// history loads and for the agents that join later.
-	stamp := time.Now().UnixNano()
+	messageID := nextAnyUserMessageID()
 	for _, block := range blocks {
 		a.publish(session, anyUpdateFrame(session.id, "user_message_chunk",
-			fmt.Sprintf("monkeymux-any-user-%d", stamp), block), backend, false)
+			messageID, block), backend, false)
 	}
 	if own {
 		a.startAfresh(session, nil)
@@ -2242,7 +2689,26 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	params["prompt"], _ = json.Marshal(sent)
 	params["sessionId"], _ = json.Marshal(backend.sessionID)
 
-	result, failure := backend.conn.call(context.Background(), "session/prompt", params)
+	var result json.RawMessage
+	if concurrentTurn != nil {
+		handle, startErr := backend.conn.startCall(context.Background(), "session/prompt", params, nil, nil, nil)
+		a.mu.Lock()
+		concurrentTurn.markStartedLocked(startErr == nil)
+		a.mu.Unlock()
+		failure = startErr
+		if failure == nil {
+			result, failure = handle.wait()
+		}
+		a.mu.Lock()
+		concurrentTurn.finishLocked(0, result, failure)
+		a.mu.Unlock()
+		<-concurrentTurn.done
+		a.mu.Lock()
+		result, failure = concurrentTurn.result, concurrentTurn.failure
+		a.mu.Unlock()
+	} else {
+		result, failure = backend.conn.call(context.Background(), "session/prompt", params)
+	}
 	a.mu.Lock()
 	if failure == nil || session.items.wroteSince(backend, sentAt) {
 		backend.joined = true
@@ -2305,7 +2771,8 @@ func (a *anyAgentRouter) startAfresh(session *anySession, keep *anyBackend) {
 // anyNoticeFrame is a line of the router's own in the conversation.
 func anyNoticeFrame(session string, line string) []byte {
 	return anyUpdateFrame(session, "agent_message_chunk",
-		fmt.Sprintf("monkeymux-any-byline-%d", time.Now().UnixNano()), anyTextBlock(anyNoticeHeader+line))
+		fmt.Sprintf("monkeymux-any-byline-%d-%d", time.Now().UnixNano(), anyMessageSeq.Add(1)),
+		anyTextBlock(anyNoticeHeader+line))
 }
 
 // anyUsableBlocks replaces what the agent cannot read with a line saying so.
@@ -2397,6 +2864,7 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	if params.SessionID != own {
 		// A subagent of the agent: part of the conversation as it is.
 		if replay != anyReplayDrop {
+			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 		return
@@ -2480,6 +2948,7 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		}
 	default:
 		if replay != anyReplayDrop {
+			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 	}
