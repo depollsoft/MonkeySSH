@@ -532,7 +532,7 @@ final class AcpAuthBrowserSession {
           ),
           address: InternetAddress.loopbackIPv6,
           v6Only: true,
-          remoteHosts: const ['::1', '127.0.0.1'],
+          remoteHosts: const ['::1'],
         ),
       ];
     }

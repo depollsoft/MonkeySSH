@@ -963,6 +963,131 @@ void main() {
         hasLength(1),
       );
     });
+
+    test('keeps explicit [::1] callback restricted to remote ::1 without IPv4 fallback', () async {
+      ServerSocket probe;
+      try {
+        probe = await ServerSocket.bind(
+          InternetAddress.loopbackIPv6,
+          0,
+          v6Only: true,
+        );
+      } on SocketException {
+        return;
+      }
+      final callbackPort = probe.port;
+      await probe.close();
+
+      final attemptedRemoteHosts = <String>[];
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (remoteHost, remotePort) async {
+          expect(remotePort, callbackPort);
+          attemptedRemoteHosts.add(remoteHost);
+          if (remoteHost == '::1') {
+            throw const SocketException('IPv6 remote not listening');
+          }
+          return _FakeForwardChannel();
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+
+      final authUri = Uri.parse(
+        'https://auth.example.com/authorize'
+        '?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A$callbackPort%2Fcb',
+      );
+
+      final result = await session.openUrl(authUri);
+      expect(result.loopbackForwarded, isTrue);
+      expect(result.loopbackBindFailed, isFalse);
+      expect(result.usedInAppBrowser, isTrue);
+
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv6,
+        callbackPort,
+      );
+      addTearDown(socket.destroy);
+      final received = StringBuffer();
+      try {
+        socket.write(
+          'GET /cb?code=secret-code&state=secret-state HTTP/1.1\r\n'
+          'Host: [::1]\r\n\r\n',
+        );
+        await socket.flush();
+        await for (final chunk in utf8.decoder.bind(socket)) {
+          received.write(chunk);
+        }
+      } on SocketException {
+        // Server-side destroy on failed ::1 connect can reset the peer.
+      }
+      expect(received.toString(), isEmpty);
+      expect(attemptedRemoteHosts, ['::1']);
+    });
+
+    test('reuses explicit [::1] listener when overlapping localhost target is added', () async {
+      ServerSocket probe;
+      try {
+        probe = await ServerSocket.bind(
+          InternetAddress.loopbackIPv6,
+          0,
+          v6Only: true,
+        );
+      } on SocketException {
+        return;
+      }
+      final callbackPort = probe.port;
+      await probe.close();
+
+      final bindCalls = <InternetAddress>[];
+      final attemptedRemoteHosts = <String>[];
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (remoteHost, remotePort) async {
+          expect(remotePort, callbackPort);
+          attemptedRemoteHosts.add(remoteHost);
+          if (remoteHost == '::1') {
+            throw const SocketException('IPv6 remote not listening');
+          }
+          return _FakeForwardChannel();
+        },
+        bindServerSocket: (address, port, {bool v6Only = false}) {
+          bindCalls.add(address);
+          return ServerSocket.bind(address, port, v6Only: v6Only);
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+
+      final authUri = Uri.parse(
+        'https://auth.example.com/authorize'
+        '?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A$callbackPort%2Fcb'
+        '&fallback=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+      );
+
+      final result = await session.openUrl(authUri);
+      expect(result.loopbackForwarded, isTrue);
+      expect(result.loopbackBindFailed, isFalse);
+      expect(result.usedInAppBrowser, isTrue);
+      expect(
+        bindCalls.where((address) => address == InternetAddress.loopbackIPv6),
+        hasLength(1),
+      );
+      expect(
+        bindCalls.where((address) => address == InternetAddress.loopbackIPv4),
+        hasLength(1),
+      );
+
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv6,
+        callbackPort,
+      );
+      socket.write('GET /cb?code=v4fallback HTTP/1.1\r\n\r\n');
+      await socket.flush();
+      final response = await utf8.decoder.bind(socket).join();
+      expect(response, contains('200 OK'));
+      expect(attemptedRemoteHosts, ['::1', '127.0.0.1']);
+    });
   });
 
   group('AcpSessionManager device browser redirection', () {
