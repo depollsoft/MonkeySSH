@@ -60,6 +60,7 @@ type acpTranscriptState struct {
 type acpTranscriptPrompt struct {
 	sessionID         string
 	output            bool
+	concurrentSteer   bool
 	concurrentV2Steer bool
 }
 
@@ -222,7 +223,7 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		// admission does not mean the rejected steer ran.
 		if !succeeded &&
 			((b.isAcpV2Locked() && (acpPromptRunError(response.Error) || prompt.concurrentV2Steer)) ||
-				acpPromptPreAdmissionError(response.Error) ||
+				(prompt.concurrentSteer && acpPromptPreAdmissionError(response.Error)) ||
 				(!prompt.output && !acpPromptRunError(response.Error))) {
 			b.forgetTranscriptRequestLocked(id)
 			return
@@ -659,6 +660,7 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		}
 		b.transcript.prompts[id] = &acpTranscriptPrompt{
 			sessionID:         prompt.SessionID,
+			concurrentSteer:   concurrentSteer,
 			concurrentV2Steer: concurrentV2Steer,
 		}
 	}

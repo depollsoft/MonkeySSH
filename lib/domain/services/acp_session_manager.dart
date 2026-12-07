@@ -4754,7 +4754,7 @@ final class _ConcurrentV1Turn {
     required this.attachment,
     required this.sessionId,
     this.detachedOrigin = false,
-  });
+  }) : _remoteActive = detachedOrigin;
 
   final _BridgeAttachment attachment;
   final String sessionId;
@@ -4762,6 +4762,7 @@ final class _ConcurrentV1Turn {
   final Set<int> activeSeqs = <int>{};
   final Completer<void> allSettled = Completer<void>();
 
+  bool _remoteActive;
   int _nextSeq = 0;
   int _outcomeSeq = 0;
   AcpPromptResult? finalResult;
@@ -4796,15 +4797,24 @@ final class _ConcurrentV1Turn {
     }
   }
 
+  void markRemoteIdle() {
+    _remoteActive = false;
+    _completeIfSettled();
+  }
+
   bool finish(int seq) {
     activeSeqs.remove(seq);
-    if (activeSeqs.isEmpty) {
-      if (!allSettled.isCompleted) {
-        allSettled.complete();
-      }
-      return true;
+    return _completeIfSettled();
+  }
+
+  bool _completeIfSettled() {
+    if (_remoteActive || activeSeqs.isNotEmpty) {
+      return false;
     }
-    return false;
+    if (!allSettled.isCompleted) {
+      allSettled.complete();
+    }
+    return true;
   }
 }
 
@@ -9575,11 +9585,12 @@ class _SessionController {
     Completer<void> drainDone,
   ) async {
     try {
-      await turn.allSettled.future;
       if (_detachedTurnInFlight && !_disposed) {
         final idle = _detachedTurnIdleCompleter ??= Completer<void>();
         await idle.future;
       }
+      turn.markRemoteIdle();
+      await turn.allSettled.future;
       if (_detachedTurnRefreshesSetup) {
         await _refreshDetachedSetupIfPending(turn.attachment);
       }
@@ -9588,9 +9599,9 @@ class _SessionController {
       if (identical(_concurrentV1Turn, turn)) {
         _concurrentV1Turn = null;
       }
-      _activePrompt = null;
-      _promptActive = false;
       if (identical(_promptDrainDone, drainDone)) {
+        _activePrompt = null;
+        _promptActive = false;
         _promptDrainDone = null;
       }
       if (!drainDone.isCompleted) {

@@ -187,6 +187,10 @@ type anyRoute struct {
 	id      json.RawMessage
 }
 
+type anySteerEntry struct {
+	cancel context.CancelFunc
+}
+
 type anyAgentRouter struct {
 	client *anyConn
 	store  *anyStore
@@ -202,7 +206,7 @@ type anyAgentRouter struct {
 	routes    map[string]anyRoute
 	nextRoute int
 	// steers tracks cancellable in-flight client steering requests by request key.
-	steers map[string]context.CancelFunc
+	steers map[string]*anySteerEntry
 	models anyModelCache
 	probes chan struct{}
 }
@@ -215,7 +219,7 @@ func newAnyAgentRouter(out io.Writer, store *anyStore, launch anyBackendLauncher
 		configured: make(chan struct{}),
 		sessions:   map[string]*anySession{},
 		routes:     map[string]anyRoute{},
-		steers:     map[string]context.CancelFunc{},
+		steers:     map[string]*anySteerEntry{},
 		models:     store.loadModels(),
 		probes:     make(chan struct{}, 2),
 	}
@@ -372,9 +376,9 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 	case "session/prompt":
 		go a.prompt(frame)
 	case "_session/steering":
-		ctx, cancel := a.beginSteer(frame.ID)
+		ctx, entry := a.beginSteer(frame.ID)
 		snap := a.snapshotSteer(frame.Params)
-		go a.steer(ctx, cancel, frame, snap)
+		go a.steer(ctx, entry, frame, snap)
 	case "session/set_config_option":
 		a.setConfigOption(frame)
 	default:
@@ -464,11 +468,11 @@ func (a *anyAgentRouter) clientNotify(frame anyFrame, raw []byte) {
 		}
 		key := acpRequestKey(params.RequestID)
 		a.mu.Lock()
-		cancel := a.steers[key]
+		entry := a.steers[key]
 		delete(a.steers, key)
 		a.mu.Unlock()
-		if cancel != nil {
-			cancel()
+		if entry != nil {
+			entry.cancel()
 		}
 	}
 }
@@ -1199,22 +1203,24 @@ type anyProvisionalSteer struct {
 	seq      int
 	frames   [][]byte
 	toClient bool
+	accepted bool
 }
 
 // anyConcurrentTurn tracks overlapping v1 session/prompt RPCs for backends
 // (Copilot CLI, Antigravity) that steer via concurrent session/prompt rather
 // than _session/steering or session/cancel. Guarded by anyAgentRouter.mu.
 type anyConcurrentTurn struct {
-	inFlight    int
-	nextSeq     int
-	started     chan struct{}
-	startedOK   bool
-	done        chan struct{}
-	hasResult   bool
-	resultSeq   int
-	result      json.RawMessage
-	failure     *anyRPCError
-	provisional []anyProvisionalSteer
+	inFlight      int
+	nextSeq       int
+	started       chan struct{}
+	startedOK     bool
+	done          chan struct{}
+	hasResult     bool
+	resultSeq     int
+	result        json.RawMessage
+	failure       *anyRPCError
+	provisional   []anyProvisionalSteer
+	publishedSeqs []int
 }
 
 func (t *anyConcurrentTurn) markStartedLocked(ok bool) {
@@ -1244,14 +1250,38 @@ func (t *anyConcurrentTurn) dropProvisionalLocked(seq int) {
 	t.provisional = kept
 }
 
-func (t *anyConcurrentTurn) takeProvisionalLocked(seq int) (anyProvisionalSteer, bool) {
-	for i, entry := range t.provisional {
-		if entry.seq == seq {
-			t.provisional = append(t.provisional[:i], t.provisional[i+1:]...)
-			return entry, true
-		}
+func (t *anyConcurrentTurn) takeAllProvisionalLocked() []anyProvisionalSteer {
+	entries := t.provisional
+	t.provisional = nil
+	for _, entry := range entries {
+		t.publishedSeqs = append(t.publishedSeqs, entry.seq)
 	}
-	return anyProvisionalSteer{}, false
+	return entries
+}
+
+func (t *anyConcurrentTurn) settleProvisionalLocked(seq int, accepted bool) []anyProvisionalSteer {
+	if accepted {
+		for i := range t.provisional {
+			if t.provisional[i].seq == seq {
+				t.provisional[i].accepted = true
+				break
+			}
+		}
+	} else {
+		t.dropProvisionalLocked(seq)
+	}
+	n := 0
+	for n < len(t.provisional) && t.provisional[n].accepted {
+		t.publishedSeqs = append(t.publishedSeqs, t.provisional[n].seq)
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	ready := make([]anyProvisionalSteer, n)
+	copy(ready, t.provisional[:n])
+	t.provisional = t.provisional[n:]
+	return ready
 }
 
 func (t *anyConcurrentTurn) finishLocked(seq int, result json.RawMessage, failure *anyRPCError) {
@@ -1878,21 +1908,26 @@ func (a *anyAgentRouter) flushProvisionalSteers(session *anySession, backend *an
 		a.mu.Unlock()
 		return
 	}
-	entries := turn.provisional
-	turn.provisional = nil
+	entries := turn.takeAllProvisionalLocked()
 	a.mu.Unlock()
 	for _, entry := range entries {
 		a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
 	}
 }
 
-func (a *anyAgentRouter) flushProvisionalSteer(session *anySession, backend *anyBackend, turn *anyConcurrentTurn, seq int) {
+func (a *anyAgentRouter) settleProvisionalSteer(
+	session *anySession,
+	backend *anyBackend,
+	turn *anyConcurrentTurn,
+	seq int,
+	accepted bool,
+) {
 	session.emit.Lock()
 	defer session.emit.Unlock()
 	a.mu.Lock()
-	entry, ok := turn.takeProvisionalLocked(seq)
+	entries := turn.settleProvisionalLocked(seq, accepted)
 	a.mu.Unlock()
-	if ok {
+	for _, entry := range entries {
 		a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
 	}
 }
@@ -2114,24 +2149,27 @@ func (a *anyAgentRouter) leaveTurn(session *anySession, backend *anyBackend) {
 	a.mu.Unlock()
 }
 
-func (a *anyAgentRouter) beginSteer(id json.RawMessage) (context.Context, context.CancelFunc) {
+func (a *anyAgentRouter) beginSteer(id json.RawMessage) (context.Context, *anySteerEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), anyAgentSteerWait)
+	entry := &anySteerEntry{cancel: cancel}
 	key := acpRequestKey(id)
 	a.mu.Lock()
 	if a.steers == nil {
-		a.steers = map[string]context.CancelFunc{}
+		a.steers = map[string]*anySteerEntry{}
 	}
-	a.steers[key] = cancel
+	a.steers[key] = entry
 	a.mu.Unlock()
-	return ctx, cancel
+	return ctx, entry
 }
 
-func (a *anyAgentRouter) endSteer(id json.RawMessage, cancel context.CancelFunc) {
+func (a *anyAgentRouter) endSteer(id json.RawMessage, entry *anySteerEntry) {
 	key := acpRequestKey(id)
 	a.mu.Lock()
-	delete(a.steers, key)
+	if a.steers[key] == entry {
+		delete(a.steers, key)
+	}
 	a.mu.Unlock()
-	cancel()
+	entry.cancel()
 }
 
 type anySteerSnapshot struct {
@@ -2165,8 +2203,8 @@ func (a *anyAgentRouter) snapshotSteer(params json.RawMessage) anySteerSnapshot 
 	}
 }
 
-func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, frame anyFrame, snap anySteerSnapshot) {
-	defer a.endSteer(frame.ID, cancel)
+func (a *anyAgentRouter) steer(ctx context.Context, entry *anySteerEntry, frame anyFrame, snap anySteerSnapshot) {
+	defer a.endSteer(frame.ID, entry)
 	session := snap.session
 	if session == nil {
 		a.client.respond(frame.ID, nil, anyError(-32602, "Unknown session."))
@@ -2214,7 +2252,7 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 	}
 
 	if concurrentSteer {
-		a.steerConcurrentPrompt(ctx, cancel, frame, session, backend, turn, cancelGen, nativeSessionID, blocks, sent)
+		a.steerConcurrentPrompt(ctx, entry, frame, session, backend, turn, cancelGen, nativeSessionID, blocks, sent)
 		return
 	}
 
@@ -2295,7 +2333,7 @@ func (a *anyAgentRouter) backendHasPendingRouteLocked(backend *anyBackend) bool 
 
 func (a *anyAgentRouter) steerConcurrentPrompt(
 	ctx context.Context,
-	cancel context.CancelFunc,
+	entry *anySteerEntry,
 	frame anyFrame,
 	session *anySession,
 	backend *anyBackend,
@@ -2363,6 +2401,8 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 		})
 		reserved = true
 		return nil
+	}, func(reply anyFrame) {
+		a.settleProvisionalSteer(session, backend, turn, seq, reply.Error == nil)
 	}, func() {
 		if backend.process != nil {
 			go backend.process.stop()
@@ -2371,8 +2411,8 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	late := failure == errAnyLateResponded && handle != nil
 	if failure != nil && !late {
 		if reserved {
+			a.settleProvisionalSteer(session, backend, turn, seq, false)
 			a.mu.Lock()
-			turn.dropProvisionalLocked(seq)
 			turn.cancelReservationLocked()
 			a.mu.Unlock()
 		}
@@ -2392,7 +2432,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 		return
 	}
 
-	a.endSteer(frame.ID, cancel)
+	a.endSteer(frame.ID, entry)
 	if late {
 		session.emit.Lock()
 		a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
@@ -2405,8 +2445,9 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 				break
 			}
 		}
+		alreadyPublished := !marked && slices.Contains(turn.publishedSeqs, seq)
 		a.mu.Unlock()
-		if !marked {
+		if alreadyPublished {
 			for _, f := range stored {
 				_ = a.client.writeRaw(f)
 			}
@@ -2417,13 +2458,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	}
 
 	result, rpcErr := handle.wait()
-	if rpcErr == nil {
-		a.flushProvisionalSteer(session, backend, turn, seq)
-	} else {
-		a.mu.Lock()
-		turn.dropProvisionalLocked(seq)
-		a.mu.Unlock()
-	}
+	a.settleProvisionalSteer(session, backend, turn, seq, rpcErr == nil)
 	a.mu.Lock()
 	turn.finishLocked(seq, result, rpcErr)
 	a.mu.Unlock()
@@ -2600,7 +2635,7 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 
 	var result json.RawMessage
 	if concurrentTurn != nil {
-		handle, startErr := backend.conn.startCall(context.Background(), "session/prompt", params, nil, nil)
+		handle, startErr := backend.conn.startCall(context.Background(), "session/prompt", params, nil, nil, nil)
 		a.mu.Lock()
 		concurrentTurn.markStartedLocked(startErr == nil)
 		a.mu.Unlock()

@@ -64,6 +64,9 @@ type anyPending struct {
 	// before any frame that follows the answer is handed over. late is true
 	// when the caller already stopped waiting (cancelled or timed out).
 	first func(result json.RawMessage, late bool)
+	// onReply, when set, runs synchronously on the reading goroutine for both
+	// result and error responses before any later frame is processed.
+	onReply func(frame anyFrame)
 	// bytes is the payload budget held while this entry stays as a late callback.
 	bytes int
 }
@@ -194,6 +197,7 @@ func (c *anyConn) startCall(
 	method string,
 	params any,
 	beforeWrite func() *anyRPCError,
+	onReply func(frame anyFrame),
 	onBlockedWrite func(),
 ) (*anyCallHandle, *anyRPCError) {
 	if ctx.Err() != nil {
@@ -231,7 +235,7 @@ func (c *anyConn) startCall(
 	c.next++
 	id := fmt.Sprintf("monkeymux-any-%d", c.next)
 	reply := make(chan anyFrame, 1)
-	c.pending[id] = anyPending{reply: reply}
+	c.pending[id] = anyPending{reply: reply, onReply: onReply}
 	c.mu.Unlock()
 
 	forget := func() {
@@ -567,9 +571,12 @@ func (c *anyConn) read(
 						delete(c.pending, id)
 						c.mu.Unlock()
 					}
-					if waiting.reply != nil || waiting.first != nil {
+					if waiting.reply != nil || waiting.first != nil || waiting.onReply != nil {
 						if waiting.first != nil && frame.Error == nil {
 							waiting.first(frame.Result, waiting.reply == nil)
+						}
+						if waiting.onReply != nil {
+							waiting.onReply(frame)
 						}
 						if waiting.reply != nil {
 							waiting.reply <- frame

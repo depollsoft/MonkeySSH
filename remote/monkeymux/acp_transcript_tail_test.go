@@ -1037,3 +1037,16 @@ func TestAcpTranscriptConcurrentV1SteerKeepsEchoesAndHandlesRejections(t *testin
 		transcriptTestUpdate{"agent_message_chunk", " partial"},
 	)
 }
+
+func TestAcpTranscriptOriginalPromptWithOutputSurvivesProtocolError(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "already ran"))
+	// An aggregated steer -32602 error returned on the original prompt's
+	// response must not delete the executed original prompt.
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid steer"}}`)
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "original"},
+		transcriptTestUpdate{"agent_message_chunk", "already ran"},
+	)
+}

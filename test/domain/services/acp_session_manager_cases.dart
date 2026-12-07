@@ -6200,6 +6200,36 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpPromptStatus.streaming,
         );
 
+        // A rejected steer after reattachment must leave detached-turn
+        // ownership open so subsequent steers still inject while P1 runs.
+        String? rejectedDetachedSteerId;
+        final rejectedDetachedSteer = local.prompt(key, const [
+          AcpTextContent('rejected detached steer'),
+        ], onQueued: (id) => rejectedDetachedSteerId = id);
+        final rejectedDetachedErr = expectLater(
+          rejectedDetachedSteer,
+          throwsA(isA<AcpRemoteException>()),
+        );
+        await _pump();
+        expect(
+          await local.steerQueuedPrompt(key, rejectedDetachedSteerId!),
+          AcpSteeringOutcome.injected,
+        );
+        final rejectedDetachedRpc = reattachedServer.takeNextHeldPromptId();
+        reattachedServer.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': rejectedDetachedRpc,
+            'error': {'code': -32602, 'message': 'Invalid params'},
+          },
+        ]);
+        await rejectedDetachedErr;
+        await _pump();
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
         String? detachedSteerId;
         final detachedSteer = local.prompt(key, const [
           AcpTextContent('steer detached'),
@@ -6255,7 +6285,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         expect(finalizedStopReason, AcpStopReason.maxTokens);
         expect(finalizedOutputTokens, 20);
-        expect(reattachedServer.promptInputs, hasLength(2));
+        expect(reattachedServer.promptInputs, hasLength(3));
         reattachedServer.completeNextPrompt();
         expect((await queuedAfter).stopReason, AcpStopReason.endTurn);
         await _pump();
