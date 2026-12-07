@@ -119,6 +119,13 @@ func isAcpAuthMethod(method string) bool {
 	return method == "authenticate" || method == "auth/login"
 }
 
+// isAcpPrivateResponseMethod reports whether provider responses to method
+// contain ephemeral authentication URLs or device codes that must be delivered
+// only to the requesting client as unsequenced frames and excluded from replay.
+func isAcpPrivateResponseMethod(method string) bool {
+	return method == "_x.ai/auth/get_url"
+}
+
 func prepareAcpBrowserShims(
 	socketPath string,
 	token string,

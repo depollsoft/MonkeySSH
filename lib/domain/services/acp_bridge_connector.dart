@@ -72,6 +72,7 @@ final class AcpBridgeSession {
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     Future<void> Function()? waitForReplay,
     bool Function()? supportsAgentHandoff,
+    bool Function()? supportsPrivateAuthUrlPolling,
     bool Function()? isTransportConnected,
     bool Function({bool resetAttempts})? reconnectNow,
     void Function({required bool background})? setBackgroundIngest,
@@ -79,6 +80,7 @@ final class AcpBridgeSession {
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
        _onClose = onClose,
        _supportsAgentHandoff = supportsAgentHandoff,
+       _supportsPrivateAuthUrlPolling = supportsPrivateAuthUrlPolling,
        _isTransportConnected = isTransportConnected,
        _reconnectNow = reconnectNow,
        _skippedHistoricalReplay = skippedHistoricalReplay,
@@ -108,12 +110,19 @@ final class AcpBridgeSession {
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final Future<void> Function()? _waitForReplay;
   final bool Function()? _supportsAgentHandoff;
+  final bool Function()? _supportsPrivateAuthUrlPolling;
   final bool Function()? _isTransportConnected;
   final bool Function({bool resetAttempts})? _reconnectNow;
 
   /// Whether the bridge can serve the agent handoff tools to a session set
   /// up over this attachment. Known once the bridge has said hello.
   bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
+
+  /// Whether sensitive auth-URL polling responses (such as `_x.ai/auth/get_url`)
+  /// are delivered privately without entering bridge replay. Defaults to `true`
+  /// for direct transports without a replay buffer.
+  bool get supportsPrivateAuthUrlPolling =>
+      _supportsPrivateAuthUrlPolling?.call() ?? true;
 
   /// Whether the underlying bridge transport currently has a live handshake.
   bool get isTransportConnected => _isTransportConnected?.call() ?? false;
@@ -364,6 +373,8 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
       supportsAgentHandoff: () => transport.supportsAgentHandoff,
+      supportsPrivateAuthUrlPolling: () =>
+          transport.supportsPrivateAuthUrlPolling,
       isTransportConnected: () => transport.isConnected,
       reconnectNow: transport.reconnectNow,
       setBackgroundIngest: ({required background}) =>

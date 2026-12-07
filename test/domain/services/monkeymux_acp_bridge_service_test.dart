@@ -856,6 +856,37 @@ void main() {
         expect(received, [
           Uri.parse('https://accounts.x.ai/oauth2/device?user_code=TEST-0001'),
         ]);
+        expect(transport.supportsPrivateAuthUrlPolling, isFalse);
+
+        late _TestChannel openUrlCapChannel;
+        openUrlCapChannel = _TestChannel(
+          onWrite: (value) {
+            if (_decodeFrame(utf8.encode(value))['type'] != 'hello') return;
+            openUrlCapChannel.addText(
+              _frame({
+                'version': 1,
+                'type': 'hello',
+                'bridgeId': _bridgeId,
+                'clientId': _otherBridgeId,
+                'canSend': true,
+                'capabilities': [monkeyMuxAcpOpenUrlCapability],
+                'bridge': _metadata(),
+              }),
+            );
+          },
+        );
+        final capClient = MockSshClient();
+        when(() => capClient.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => openUrlCapChannel.session);
+        final capTransport = _bridgeService(diagnostics: diagnostics).connect(
+          sessionProvider: () async => _sshSession(capClient),
+          bridgeId: _bridgeId,
+          providerId: 'grok-build',
+          reconnectBackoff: const [],
+        );
+        addTearDown(capTransport.close);
+        await _waitUntil(() => capTransport.isConnected);
+        expect(capTransport.supportsPrivateAuthUrlPolling, isTrue);
       },
     );
   });

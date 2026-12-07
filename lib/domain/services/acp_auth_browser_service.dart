@@ -150,8 +150,13 @@ abstract interface class AcpAuthForwardChannel {
   /// Sends [data] to the remote loopback listener.
   void add(List<int> data);
 
-  /// Closes the remote channel.
-  Future<void> close();
+  /// Half-closes only the upload direction so the remote loopback listener
+  /// still has a chance to send its HTTP callback response over [stream].
+  Future<void> closeWrite();
+
+  /// Force-destroys the remote channel immediately in both directions without
+  /// waiting for the remote peer to close.
+  void destroy();
 }
 
 /// Opens a forwarded TCP connection to [remoteHost]:[remotePort] on the remote
@@ -221,7 +226,10 @@ final class _SshAuthForwardChannel implements AcpAuthForwardChannel {
   }
 
   @override
-  Future<void> close() => _channel.close();
+  Future<void> closeWrite() => _channel.sink.close();
+
+  @override
+  void destroy() => _channel.destroy();
 }
 
 /// Manages device browser launches and ephemeral loopback OAuth callback
@@ -260,6 +268,8 @@ final class AcpAuthBrowserSession {
       <String, List<ServerSocket>>{};
   final Set<Future<void>> _activeRelays = <Future<void>>{};
   final Set<Socket> _activeSockets = <Socket>{};
+  final Set<AcpAuthForwardChannel> _activeRemotes = <AcpAuthForwardChannel>{};
+  final Completer<void> _forceStop = Completer<void>();
   Timer? _safetyTimer;
   var _openedInAppBrowser = false;
   var _closed = false;
@@ -319,8 +329,20 @@ final class AcpAuthBrowserSession {
       } on Object {
         launched = false;
       }
+      if (_closed) {
+        if (usedInApp) {
+          await _dismissInAppBrowser();
+        }
+        return AcpAuthBrowserOpenResult(
+          launched: false,
+          hasLoopbackTarget: targets.isNotEmpty,
+          loopbackForwarded: false,
+          loopbackBindFailed: loopbackBindFailed,
+          usedInAppBrowser: false,
+        );
+      }
     }
-    if (!launched) {
+    if (!launched && !_closed) {
       try {
         launched = await _urlLauncher(
           safeUri,
@@ -331,7 +353,11 @@ final class AcpAuthBrowserSession {
       }
     }
     if (usedInApp) {
-      _openedInAppBrowser = true;
+      if (_closed) {
+        await _dismissInAppBrowser();
+      } else {
+        _openedInAppBrowser = true;
+      }
     }
     DiagnosticsLogService.instance.info(
       'acp.auth',
@@ -444,68 +470,146 @@ final class AcpAuthBrowserSession {
         target.host,
     ];
     for (final remoteHost in candidates) {
-      try {
-        remote = await connector(remoteHost, target.port);
-        break;
-      } on Object {
-        // Try fallback loopback family if primary refused.
-      }
+      if (_forceStop.isCompleted) break;
+      final connecting = connector(remoteHost, target.port)
+          .then<AcpAuthForwardChannel?>((channel) {
+            if (_forceStop.isCompleted) {
+              try {
+                channel.destroy();
+              } on Object {
+                // Already destroyed.
+              }
+              return null;
+            }
+            return channel;
+          }, onError: (Object _) => null);
+      remote = await Future.any<AcpAuthForwardChannel?>([
+        connecting,
+        _forceStop.future.then((_) => null),
+      ]);
+      if (remote != null || _forceStop.isCompleted) break;
     }
     if (remote == null) {
       localSocket.destroy();
       return;
     }
 
+    final activeRemote = remote;
+    _activeRemotes.add(activeRemote);
     final done = Completer<void>();
     StreamSubscription<Uint8List>? localSub;
     StreamSubscription<List<int>>? remoteSub;
+    Future<void>? uploadClose;
+    Future<void>? downloadClose;
+    var localDone = false;
+    var remoteDone = false;
+    var aborted = false;
 
-    void finish() {
+    void abort() {
+      aborted = true;
       if (!done.isCompleted) done.complete();
     }
 
-    localSub = localSocket.listen(
-      (data) {
-        try {
-          remote!.add(data);
-        } on Object {
-          finish();
-        }
-      },
-      onDone: finish,
-      onError: (Object _) => finish(),
-      cancelOnError: true,
-    );
-    remoteSub = remote.stream.listen(
-      (data) {
-        try {
-          localSocket.add(data);
-        } on Object {
-          finish();
-        }
-      },
-      onDone: finish,
-      onError: (Object _) => finish(),
-      cancelOnError: true,
-    );
+    void checkBothDone() {
+      if (localDone && remoteDone && !done.isCompleted) {
+        done.complete();
+      }
+    }
 
-    await done.future;
-    await localSub.cancel();
-    await remoteSub.cancel();
+    unawaited(_forceStop.future.then((_) => abort()));
+
     try {
-      await localSocket.flush();
-    } on Object {
-      // Peer already closed.
+      localSub = localSocket.listen(
+        (data) {
+          try {
+            activeRemote.add(data);
+          } on Object {
+            abort();
+          }
+        },
+        onDone: () {
+          localDone = true;
+          // Local TCP EOF may be a write-side half-close while the browser
+          // still waits for the HTTP callback response: close only the upload
+          // direction and keep reading from the remote channel.
+          uploadClose = Future<void>.sync(activeRemote.closeWrite)
+              .catchError((Object _) {
+                abort();
+              });
+          checkBothDone();
+        },
+        onError: (Object _) => abort(),
+        cancelOnError: true,
+      );
+      remoteSub = activeRemote.stream.listen(
+        (data) {
+          try {
+            localSocket.add(data);
+          } on Object {
+            abort();
+          }
+        },
+        onDone: () {
+          remoteDone = true;
+          // Flush and half-close the local write side so the browser receives
+          // the full HTTP callback response and sees EOF on its read side.
+          downloadClose = Future<void>.sync(localSocket.close)
+              .catchError((Object _) {
+                abort();
+              });
+          checkBothDone();
+        },
+        onError: (Object _) => abort(),
+        cancelOnError: true,
+      );
+
+      await done.future;
+
+      if (aborted || _forceStop.isCompleted) {
+        localSocket.destroy();
+        try {
+          activeRemote.destroy();
+        } on Object {
+          // Channel already destroyed.
+        }
+        unawaited(localSub.cancel().catchError((Object _) {}));
+        unawaited(remoteSub.cancel().catchError((Object _) {}));
+      } else {
+        await localSub.cancel();
+        await remoteSub.cancel();
+        final pendingCloses = <Future<void>>[?uploadClose, ?downloadClose];
+        if (pendingCloses.isNotEmpty) {
+          await Future.any<void>([
+            Future.wait(pendingCloses).catchError((Object _) => const <void>[]),
+            _forceStop.future,
+          ]);
+        }
+        if (downloadClose == null && !_forceStop.isCompleted) {
+          try {
+            await Future.any<void>([localSocket.close(), _forceStop.future]);
+          } on Object {
+            localSocket.destroy();
+          }
+        }
+        if (_forceStop.isCompleted) {
+          localSocket.destroy();
+        }
+      }
+    } finally {
+      _activeRemotes.remove(activeRemote);
+      try {
+        activeRemote.destroy();
+      } on Object {
+        // Channel already destroyed.
+      }
     }
+  }
+
+  Future<void> _dismissInAppBrowser() async {
     try {
-      await localSocket.close();
+      await _closeInAppBrowser();
     } on Object {
-      localSocket.destroy();
-    }
-    try {
-      await remote.close();
-    } on Object {
-      // Channel already closed.
+      // Platform may not support programmatic dismissal or it already closed.
     }
   }
 
@@ -532,24 +636,31 @@ final class AcpAuthBrowserSession {
 
     if (_openedInAppBrowser) {
       _openedInAppBrowser = false;
-      try {
-        await _closeInAppBrowser();
-      } on Object {
-        // Platform may not support programmatic dismissal or it already closed.
-      }
+      await _dismissInAppBrowser();
     }
 
     if (_activeRelays.isNotEmpty) {
       try {
         await Future.wait(_activeRelays.toList()).timeout(drain);
       } on Object {
-        // Drain timed out; tear down remaining sockets below.
+        // Drain timed out; force-destroy remaining endpoints below.
       }
+    }
+    if (!_forceStop.isCompleted) {
+      _forceStop.complete();
     }
     for (final socket in _activeSockets.toList()) {
       socket.destroy();
     }
     _activeSockets.clear();
+    for (final remote in _activeRemotes.toList()) {
+      try {
+        remote.destroy();
+      } on Object {
+        // Channel already destroyed.
+      }
+    }
+    _activeRemotes.clear();
   }
 }
 

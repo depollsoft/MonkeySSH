@@ -1593,6 +1593,11 @@ final class MonkeyMuxAcpTransport
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
 
+  /// Whether the bridge's last hello advertised `open_url` (and therefore
+  /// delivers sensitive auth-URL polling responses privately without replay).
+  bool get supportsPrivateAuthUrlPolling => _supportsPrivateAuthUrlPolling;
+  var _supportsPrivateAuthUrlPolling = false;
+
   @override
   Stream<Uri> get authBrowserUrls => _authBrowserUrls.stream;
 
@@ -2592,6 +2597,9 @@ final class MonkeyMuxAcpTransport
     _supportsAgentHandoff =
         capabilities is List &&
         capabilities.contains(kAcpAgentHandoffCapability);
+    _supportsPrivateAuthUrlPolling =
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpOpenUrlCapability);
     _settleDroppedChannel(
       _readNonNegativeInt(message['previousAcceptedInputs']),
     );

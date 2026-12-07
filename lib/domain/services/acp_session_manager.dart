@@ -4541,6 +4541,8 @@ class _BridgeAttachment {
   AcpInitializeResult? get initialization => _initialization;
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
+  bool get supportsPrivateAuthUrlPolling =>
+      _session.supportsPrivateAuthUrlPolling;
   bool get isTransportConnected => _session.isTransportConnected;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
   bool reconnectNow({bool resetAttempts = false}) =>
@@ -6484,12 +6486,13 @@ class _SessionController {
     });
 
     final shouldPollGrokAuthUrl =
-        _key.providerId == acpGrokBuildProvider.id ||
-        method.id == 'grok.com' ||
-        (_knownInitialization?.agentCapabilities.meta.keys.any(
-              (key) => key.startsWith('x.ai/'),
-            ) ??
-            false);
+        attachment.supportsPrivateAuthUrlPolling &&
+        (_key.providerId == acpGrokBuildProvider.id ||
+            method.id == 'grok.com' ||
+            (_knownInitialization?.agentCapabilities.meta.keys.any(
+                  (key) => key.startsWith('x.ai/'),
+                ) ??
+                false));
     final pollStop = Completer<void>();
     AcpRequestCancellation? activePollCancel;
     void stopPolling() {

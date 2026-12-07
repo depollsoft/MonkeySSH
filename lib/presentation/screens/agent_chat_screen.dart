@@ -675,6 +675,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
 
     var providerCommandRequested = false;
+    AcpTerminalAuthLaunch? terminalSignIn;
+    AcpSessionErrorKind? providerAuthErrorKind;
     try {
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
@@ -693,55 +695,65 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           );
         },
       );
-      if (mounted &&
-          providerCommandRequested &&
-          result is AcpSessionLaunchFailed) {
-        await _openTerminalForAuth(
-          errorKind: result.error.kind,
-          retrySetup: true,
-        );
-        return;
+      if (mounted && result is AcpSessionLaunchFailed) {
+        if (result.terminalAuthentication case final signIn?) {
+          terminalSignIn = signIn;
+        } else if (providerCommandRequested) {
+          providerAuthErrorKind = result.error.kind;
+        }
       }
-      // A new start that fails after its chat opened is shown by that chat;
-      // when it is not on screen, a notice says so, as for any launch.
-      if ((result, restarted) case (
-        AcpSessionLaunchFailed(),
-        final AcpSessionKey key,
-      )) {
-        notifyNativeAcpSetupFailed(
-          openChats: _openChats,
-          manager: manager,
-          key: key,
-          show: () {
-            if (openEmbedded != null && mounted) {
-              openEmbedded(key);
-              return;
-            }
-            unawaited(
-              router?.push<void>(
-                buildAgentChatLocation(
-                  hostId: key.hostId,
-                  providerId: key.providerId,
-                  bridgeId: key.bridgeId,
-                  acpSessionId: key.acpSessionId,
+      if (terminalSignIn == null && providerAuthErrorKind == null) {
+        // A new start that fails after its chat opened is shown by that chat;
+        // when it is not on screen, a notice says so, as for any launch.
+        if ((result, restarted) case (
+          AcpSessionLaunchFailed(),
+          final AcpSessionKey key,
+        )) {
+          notifyNativeAcpSetupFailed(
+            openChats: _openChats,
+            manager: manager,
+            key: key,
+            show: () {
+              if (openEmbedded != null && mounted) {
+                openEmbedded(key);
+                return;
+              }
+              unawaited(
+                router?.push<void>(
+                  buildAgentChatLocation(
+                    hostId: key.hostId,
+                    providerId: key.providerId,
+                    bridgeId: key.bridgeId,
+                    acpSessionId: key.acpSessionId,
+                  ),
                 ),
-              ),
-            );
-          },
-        );
-      }
-      if (!mounted) return;
-      // A failure before the new session existed leaves this view on the
-      // old failure; say what stopped the new start.
-      if (result case AcpSessionLaunchFailed(:final error)
-          when _key == failedKey) {
-        _showSnack(error.message);
+              );
+            },
+          );
+        }
+        if (mounted) {
+          // A failure before the new session existed leaves this view on the
+          // old failure; say what stopped the new start.
+          if (result case AcpSessionLaunchFailed(:final error)
+              when _key == failedKey) {
+            _showSnack(error.message);
+          }
+        }
       }
     } on Object catch (error) {
       if (error is! Exception) rethrow;
       if (mounted) _showSnack('Could not start the agent. Try again.');
     } finally {
       if (mounted) setState(() => _retryingSetup = false);
+    }
+    if (!mounted) return;
+    if (terminalSignIn != null) {
+      await _signInAndRetry(terminalSignIn);
+    } else if (providerAuthErrorKind != null) {
+      await _openTerminalForAuth(
+        errorKind: providerAuthErrorKind,
+        retrySetup: true,
+      );
     }
   }
 

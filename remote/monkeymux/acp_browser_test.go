@@ -335,3 +335,178 @@ func TestAcpBridgeOpenURLRequiresClientCapability(t *testing.T) {
 		t.Fatal("expected open_url to be rejected when attached client lacks open_url capability")
 	}
 }
+
+func TestAcpBridgePrivateAuthPollResponseStaysOutOfReplayAndOtherClients(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain socket bridge flow runs on !windows")
+	}
+	runDir := shortUnixSocketDir(t)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	id, err := newAcpBridgeID()
+	if err != nil {
+		t.Fatalf("newAcpBridgeID: %v", err)
+	}
+	// Reply to `_x.ai/auth/get_url` with a sensitive auth_url/short_code, and
+	// reply normally to every other JSON-RPC request.
+	providerCmd := `sh -c 'while IFS= read -r line; do
+		case "$line" in
+			*"_x.ai/auth/get_url"*)
+				printf "%s\n" "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"auth_url\":\"https://accounts.x.ai/oauth2/device?user_code=SECRET12\",\"short_code\":\"SECRET12\"}}"
+				;;
+			*)
+				printf "%s\n" "{\"jsonrpc\":\"2.0\",\"id\":43,\"result\":{\"ok\":true}}"
+				;;
+		esac
+	done'`
+	bridge, err := newAcpBridge(id, "builtin:grok-build", "Grok", providerCmd, ".")
+	if err != nil {
+		t.Fatalf("newAcpBridge: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = serveAcpBridge(bridge)
+	}()
+	t.Cleanup(func() {
+		bridge.stop()
+		<-serveDone
+	})
+
+	dial := func() (net.Conn, *bufio.Reader) {
+		var conn net.Conn
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			conn, err = dialAcpBridge(id)
+			if err == nil {
+				return conn, bufio.NewReader(conn)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("dialAcpBridge: %v", err)
+		return nil, nil
+	}
+
+	// Client A: writer that polls `_x.ai/auth/get_url`.
+	connA, readerA := dial()
+	defer connA.Close()
+	if err := writeAcpWireFrame(connA, acpWireMessage{
+		Version:      acpBridgeProtocolVersion,
+		Type:         "hello",
+		BridgeID:     id,
+		Capabilities: []string{acpWriterLeaseCapability, acpOpenURLCapability},
+		ClientToken:  "client-a-writer-token-012345",
+	}); err != nil {
+		t.Fatalf("write hello A: %v", err)
+	}
+	helloA, err := readAcpWireFrame(readerA)
+	if err != nil || !helloA.CanSend {
+		t.Fatalf("read hello A: err=%v canSend=%v", err, helloA.CanSend)
+	}
+
+	// Client B: second attached observer (legacy non-lease attach).
+	connB, readerB := dial()
+	defer connB.Close()
+	if err := writeAcpWireFrame(connB, acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     "hello",
+		BridgeID: id,
+	}); err != nil {
+		t.Fatalf("write hello B: %v", err)
+	}
+	if _, err := readAcpWireFrame(readerB); err != nil {
+		t.Fatalf("read hello B: %v", err)
+	}
+
+	// Send sensitive poll followed by a normal request.
+	if err := writeAcpWireFrame(connA, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    "input",
+		Data:    json.RawMessage(`{"jsonrpc":"2.0","id":42,"method":"_x.ai/auth/get_url","params":{}}`),
+	}); err != nil {
+		t.Fatalf("write auth poll: %v", err)
+	}
+	pollResp, err := readAcpWireFrame(readerA)
+	if err != nil {
+		t.Fatalf("read private poll response on A: %v", err)
+	}
+	if pollResp.Type != "output" || pollResp.Sequence != 0 {
+		t.Fatalf("expected unsequenced output frame for private poll, got type=%q seq=%d", pollResp.Type, pollResp.Sequence)
+	}
+	if !strings.Contains(string(pollResp.Data), "SECRET12") {
+		t.Fatalf("expected poll response on A to contain SECRET12, got %s", string(pollResp.Data))
+	}
+
+	// Also verify a delayed response for an already-detached requester is dropped.
+	bridge.mu.Lock()
+	bridge.privateResponseClients[acpRequestKey(json.RawMessage(`99`))] = "detached-client"
+	bridge.mu.Unlock()
+	bridge.publish(
+		"output",
+		json.RawMessage(`{"jsonrpc":"2.0","id":99,"result":{"auth_url":"https://accounts.x.ai/oauth2/device?user_code=DROPPED99","short_code":"DROPPED99"}}`),
+		"",
+		nil,
+	)
+
+	// Send a normal request; its response must be seq=1 and the first output B sees.
+	if err := writeAcpWireFrame(connA, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    "input",
+		Data:    json.RawMessage(`{"jsonrpc":"2.0","id":43,"method":"session/list","params":{}}`),
+	}); err != nil {
+		t.Fatalf("write normal request: %v", err)
+	}
+	normalA, err := readAcpWireFrame(readerA)
+	if err != nil {
+		t.Fatalf("read normal response on A: %v", err)
+	}
+	if normalA.Sequence != 1 || !strings.Contains(string(normalA.Data), `"id":43`) {
+		t.Fatalf("expected normal response on A with seq=1 id=43, got seq=%d data=%s", normalA.Sequence, string(normalA.Data))
+	}
+
+	normalB, err := readAcpWireFrame(readerB)
+	if err != nil {
+		t.Fatalf("read response on B: %v", err)
+	}
+	if normalB.Sequence != 1 || !strings.Contains(string(normalB.Data), `"id":43`) {
+		t.Fatalf("expected B to skip private responses and receive seq=1 id=43, got seq=%d data=%s", normalB.Sequence, string(normalB.Data))
+	}
+
+	// Verify replay has no trace of either private auth payload.
+	bridge.mu.Lock()
+	for _, ev := range bridge.replay {
+		body := string(ev.message.Data)
+		if strings.Contains(body, "SECRET12") || strings.Contains(body, "DROPPED99") {
+			bridge.mu.Unlock()
+			t.Fatalf("private auth polling response leaked into bridge replay: %s", body)
+		}
+	}
+	if bridge.nextSequence != 1 {
+		seq := bridge.nextSequence
+		bridge.mu.Unlock()
+		t.Fatalf("expected nextSequence=1, got %d", seq)
+	}
+	bridge.mu.Unlock()
+
+	// Client C attaching later must only replay the normal response.
+	connC, readerC := dial()
+	defer connC.Close()
+	if err := writeAcpWireFrame(connC, acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     "hello",
+		BridgeID: id,
+		LastAck:  0,
+	}); err != nil {
+		t.Fatalf("write hello C: %v", err)
+	}
+	if _, err := readAcpWireFrame(readerC); err != nil {
+		t.Fatalf("read hello C: %v", err)
+	}
+	replayedC, err := readAcpWireFrame(readerC)
+	if err != nil {
+		t.Fatalf("read replay on C: %v", err)
+	}
+	if replayedC.Sequence != 1 || !strings.Contains(string(replayedC.Data), `"id":43`) {
+		t.Fatalf("expected C to replay only seq=1 id=43, got seq=%d data=%s", replayedC.Sequence, string(replayedC.Data))
+	}
+}

@@ -10059,29 +10059,41 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // Once its chat opened, the chat shows a failed setup and can start it
       // again; this only follows the session or points at its chat.
       if (publishedKey case final published?) {
-        if (mounted &&
-            providerCommandRequested &&
-            result is AcpSessionLaunchFailed) {
-          final signedIn = await runAcpProviderTerminalSignIn(
-            context,
-            ref,
-            hostId: session.hostId,
-            providerId: providerId,
-            providerLabel: providerLabel,
-            workingDirectory: cwd,
-            errorKind: result.error.kind,
-            session: session,
-          );
+        if (mounted && result is AcpSessionLaunchFailed) {
+          final terminalSignIn = result.terminalAuthentication;
+          bool? signedIn;
+          if (terminalSignIn != null) {
+            signedIn = await runAcpTerminalSignIn(
+              context,
+              ref,
+              terminalSignIn,
+              session: session,
+            );
+          } else if (providerCommandRequested) {
+            signedIn = await runAcpProviderTerminalSignIn(
+              context,
+              ref,
+              hostId: session.hostId,
+              providerId: providerId,
+              providerLabel: providerLabel,
+              workingDirectory: cwd,
+              errorKind: result.error.kind,
+              session: session,
+            );
+          }
           if (signedIn == true && mounted) {
             await manager.stopUnusedBridge(published);
             if (!mounted) return;
+            var retriedKey = published;
             final retried = await manager.retrySetup(
               published,
               chooseAuthentication: acpAuthenticationChooser(context),
-              onSessionPublished: (next) =>
-                  _adoptNativeAcpSessionKey(published, next),
+              onSessionPublished: (next) {
+                _adoptNativeAcpSessionKey(retriedKey, next);
+                retriedKey = next;
+              },
             );
-            settle(published, retried);
+            settle(retriedKey, retried);
             return;
           }
         }
