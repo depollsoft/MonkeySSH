@@ -1222,3 +1222,424 @@ func TestServeSessionOffDoesNotPinInitialWindowEnv(t *testing.T) {
 		t.Fatal("expected initial window shell not to inherit MONKEYMUX_ORCHESTRATOR_MCP=0 from serve --orchestrator-mcp off")
 	}
 }
+
+func TestOrchestratorAcpPeerCancellationDropsQueuedPrompt(t *testing.T) {
+	sockDir := shortTempDir(t)
+	sock := filepath.Join(sockDir, "mux.sock")
+	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
+	}
+	logFile := filepath.Join(t.TempDir(), "prompts.log")
+	script := fmt.Sprintf(`import sys, json, time
+log_path = %q
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    if msg.get("method") == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        with open(log_path, "a") as f:
+            f.write(text + "\n")
+        if text == "SLOW_FIRST":
+            time.sleep(0.5)
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DONE_" + text}}}}) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+`, logFile)
+	t.Setenv("XDG_RUNTIME_DIR", sockDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bridge, err := startAcpBridgeInProcess(ctx, "mock", "Mock", "python3 -u -c "+shellQuote(script), t.TempDir(), func(b *acpBridge) {
+		b.setOrchestratorContext("sess", sock, "@1")
+	})
+	if err != nil {
+		t.Fatalf("startAcpBridgeInProcess: %v", err)
+	}
+	defer bridge.stop()
+	bridge.mu.Lock()
+	bridge.sessionID = "s1"
+	bridge.mu.Unlock()
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, e := acpBridgePrompt(ctx, bridge.id, "s1", "SLOW_FIRST", 5)
+		firstDone <- e
+	}()
+	time.Sleep(80 * time.Millisecond)
+
+	// Start a waiting prompt that queues behind SLOW_FIRST, then cancel its ctx
+	// (closing the client connection) before SLOW_FIRST finishes.
+	cancelCtx, cancelWaiting := context.WithCancel(ctx)
+	waitingDone := make(chan error, 1)
+	go func() {
+		_, e := acpBridgePrompt(cancelCtx, bridge.id, "s1", "CANCELLED_QUEUED", 5)
+		waitingDone <- e
+	}()
+	time.Sleep(80 * time.Millisecond)
+	cancelWaiting()
+	if waitErr := <-waitingDone; waitErr == nil {
+		t.Fatal("expected cancelled waiting prompt to return error")
+	}
+
+	// Queue an intentionally async prompt (waitSeconds=0); it MUST still run
+	// after SLOW_FIRST completes even though its call returned immediately.
+	asyncResp, asyncErr := acpBridgePrompt(ctx, bridge.id, "s1", "ASYNC_KEPT", 0)
+	if asyncErr != nil || (asyncResp.Status != "queued" && asyncResp.Status != "sent" && asyncResp.Status != "completed") {
+		t.Fatalf("async queued prompt failed: resp=%+v err=%v", asyncResp, asyncErr)
+	}
+
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first prompt failed: %v", err)
+	}
+	// Wait until ASYNC_KEPT appears in the provider log.
+	deadline := time.Now().Add(4 * time.Second)
+	var seen string
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(logFile); err == nil {
+			seen = string(raw)
+			if strings.Contains(seen, "ASYNC_KEPT") {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(seen, "ASYNC_KEPT") {
+		t.Fatalf("expected async prompt to execute after first turn, log=%q", seen)
+	}
+	if strings.Contains(seen, "CANCELLED_QUEUED") {
+		t.Fatalf("cancelled waiting prompt must NOT execute after peer disconnected, log=%q", seen)
+	}
+}
+
+func TestOrchestratorNativeAcpCreateConfigureWatchAndHelloPolicySync(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	server, socket := startOrchestratorTestServer(t, "acp-orch-full")
+	sockDir := filepath.Dir(socket)
+
+	// Mock ACP provider supporting initialize, session/new, session/set_model,
+	// session/set_mode, and session/prompt.
+	mockProviderScript := `import sys, json
+cur_model = "model-a"
+cur_mode = "ask"
+mcp_seen = []
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"stdio":True}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        mcp_seen = params.get("mcpServers") or []
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "sessionId":"acp-s1",
+            "models":{"currentModelId":cur_model,"availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}]},
+            "modes":{"currentModeId":cur_mode,"availableModes":[{"id":"ask","name":"Ask"},{"id":"code","name":"Code"}]}
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_model":
+        cur_model = params.get("modelId", cur_model)
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"currentModelId":cur_model}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_mode":
+        cur_mode = params.get("modeId", cur_mode)
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"currentModeId":cur_mode}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        reply = f"ECHO[{cur_model}/{cur_mode}|mcp={len(mcp_seen)}]: {text}"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}}) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+`
+	origOverride := orchestratorAcpLaunchOverride
+	orchestratorAcpLaunchOverride = func(tool string, yolo bool, extraArgs []string, env map[string]string) (string, string, string, bool, error) {
+		return "builtin:mock-" + tool, "Mock " + tool, "python3 -u -c " + shellQuote(mockProviderScript), true, nil
+	}
+	defer func() { orchestratorAcpLaunchOverride = origOverride }()
+
+	client := newOrchestratorClient(socket, "acp-orch-full", "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Create a native ACP window with model/mode selection and an initial prompt.
+	createOut := client.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "acp-worker",
+		"model": "Model B",
+		"mode": "code",
+		"orchestrator_mcp": false,
+		"prompt": "hello native"
+	}`))
+	if createOut.IsError {
+		t.Fatalf("create_window(kind=acp) failed: %s", createOut.Text)
+	}
+	var created struct {
+		Window struct {
+			ID   string `json:"id"`
+			Kind string `json:"kind"`
+			Acp  *struct {
+				BridgeID string `json:"bridgeId"`
+				Model    string `json:"model"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+		SessionID  string `json:"sessionId"`
+		PromptSent bool   `json:"promptSent"`
+	}
+	if err := json.Unmarshal([]byte(createOut.Text), &created); err != nil {
+		t.Fatalf("unmarshal create_window(acp): %v (%s)", err, createOut.Text)
+	}
+	if created.Window.Kind != "native_acp" || created.SessionID != "acp-s1" || !created.PromptSent {
+		t.Fatalf("unexpected native ACP create result: %s", createOut.Text)
+	}
+	if created.Window.Acp == nil || created.Window.Acp.Model != "model-b" || created.Window.Acp.Mode != "code" {
+		t.Fatalf("expected initial model-b/code applied, got %+v", created.Window.Acp)
+	}
+
+	// Wait for the initial prompt turn to settle and verify leaf worker got mcp=0.
+	waitOut := client.callTool(ctx, "wait_for_windows", json.RawMessage(fmt.Sprintf(`{"windows":[%q],"condition":"idle","timeout_seconds":5}`, created.Window.ID)))
+	if waitOut.IsError {
+		t.Fatalf("wait_for_windows failed: %s", waitOut.Text)
+	}
+	readOut := client.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"pattern":"ECHO"}`, created.Window.ID)))
+	if readOut.IsError {
+		t.Fatalf("read_window(acp) failed: %s", readOut.Text)
+	}
+	var readResp struct {
+		Cursor     string                          `json:"cursor"`
+		MatchCount int                             `json:"matchCount"`
+		Transcript []acpOrchestratorTranscriptItem `json:"transcript"`
+	}
+	if err := json.Unmarshal([]byte(readOut.Text), &readResp); err != nil {
+		t.Fatalf("unmarshal read_window(acp): %v", err)
+	}
+	if readResp.MatchCount != 1 || len(readResp.Transcript) != 1 || !strings.Contains(readResp.Transcript[0].Text, "ECHO[model-b/code|mcp=0]: hello native") {
+		t.Fatalf("unexpected filtered ACP transcript: %s", readOut.Text)
+	}
+
+	// Incremental read with unchanged cursor returns unchanged=true and empty transcript.
+	incOut := client.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"since_cursor":%q}`, created.Window.ID, readResp.Cursor)))
+	if incOut.IsError || !strings.Contains(incOut.Text, `"unchanged": true`) {
+		t.Fatalf("expected unchanged incremental ACP read, got %s", incOut.Text)
+	}
+
+	// 2. Reconfigure model/mode on the running native ACP window via configure_window.
+	cfgOut := client.callTool(ctx, "configure_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"model":"model-a","mode":"ask"}`, created.Window.ID)))
+	if cfgOut.IsError || !strings.Contains(cfgOut.Text, `"model": "model-a"`) || !strings.Contains(cfgOut.Text, `"mode": "ask"`) {
+		t.Fatalf("configure_window failed: %s", cfgOut.Text)
+	}
+
+	// 3. Test async watch_windows waking an orchestrator native ACP bridge.
+	orchCreateOut := client.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "acp-orchestrator"
+	}`))
+	if orchCreateOut.IsError {
+		t.Fatalf("create orchestrator ACP window failed: %s", orchCreateOut.Text)
+	}
+	var orchCreated struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(orchCreateOut.Text), &orchCreated)
+	orchClient := newOrchestratorClient(socket, "acp-orch-full", orchCreated.Window.ID, "")
+	orchClient.bridgeID = orchCreated.Window.Acp.BridgeID
+
+	// Create a short-lived terminal worker that prints a marker after 200ms.
+	termWin, err := server.createWindow(createWindowOptions{
+		name: "quick-worker",
+		args: []string{"/bin/sh", "-c", "sleep 0.25; echo WATCH_MARKER_OK; sleep 10"},
+	})
+	if err != nil {
+		t.Fatalf("createWindow quick-worker: %v", err)
+	}
+	watchOut := orchClient.callTool(ctx, "watch_windows", json.RawMessage(fmt.Sprintf(`{
+		"windows": [%q],
+		"condition": "pattern",
+		"pattern": "WATCH_MARKER_OK",
+		"timeout_seconds": 10
+	}`, termWin.id)))
+	if watchOut.IsError || !strings.Contains(watchOut.Text, `"status": "watching"`) {
+		t.Fatalf("watch_windows start failed: %s", watchOut.Text)
+	}
+
+	// Poll the orchestrator ACP window's transcript until the watch wakes it.
+	wakeDeadline := time.Now().Add(6 * time.Second)
+	woke := false
+	for time.Now().Before(wakeDeadline) {
+		tr, trErr := acpBridgeTranscript(ctx, orchClient.bridgeID, 20, 4096)
+		if trErr == nil {
+			for _, item := range tr.Items {
+				if strings.HasPrefix(item.Text, "[MonkeySSH: this message is from MonkeySSH, not the user.]\n\n") &&
+					strings.Contains(item.Text, "[MonkeyMux watch w1 triggered") &&
+					strings.Contains(item.Text, termWin.id) {
+					woke = true
+					break
+				}
+			}
+		}
+		if woke {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !woke {
+		t.Fatal("expected watch_windows to wake the caller native ACP chat via hostPromptInternal")
+	}
+
+	// 4. Direct bridge attach hello with orchestratorMcp=false syncs the host
+	// policy file immediately without needing a terminal session attach.
+	conn, err := dialAcpBridgeContext(ctx, orchClient.bridgeID)
+	if err != nil {
+		t.Fatalf("dialAcpBridgeContext: %v", err)
+	}
+	off := false
+	if err := writeAcpWireFrame(conn, acpWireMessage{
+		Version:         acpBridgeProtocolVersion,
+		Type:            "hello",
+		BridgeID:        orchClient.bridgeID,
+		OrchestratorMcp: &off,
+	}); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write hello: %v", err)
+	}
+	if _, err := readAcpWireFrame(bufio.NewReader(conn)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("read hello reply: %v", err)
+	}
+	_ = conn.Close()
+	if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || enabled {
+		t.Fatalf("expected bridge hello orchestratorMcp=false to update host policy file, got enabled=%v ok=%v", enabled, ok)
+	}
+}
+
+func TestOrchestratorNotifyUserRecentSessionsResizeAndIncrementalRead(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	server, socket := startOrchestratorTestServer(t, "orch-extras")
+
+	// Wire test push endpoint and register one device on the server.
+	endpoint := newPushTestEndpoint(t)
+	notifier := newPushNotifier()
+	notifier.endpoint = endpoint.server.URL
+	notifier.sleep = func(time.Duration) {}
+	server.push = notifier
+	t.Cleanup(notifier.inflight.Wait)
+
+	device := newPushTestDevice(t, 1)
+	regResp := server.pushControlResponse(controlMessage{
+		ID:   "reg-1",
+		Type: "push_register",
+		Push: &pushControlRequest{
+			DeviceID:  device.record.DeviceID,
+			Ticket:    device.record.Ticket,
+			PublicKey: device.record.PublicKey,
+			HostRef:   device.record.HostRef,
+		},
+	})
+	if regResp.Status != "ok" || regResp.Type != "push_registered" {
+		t.Fatalf("push_register failed: %+v", regResp)
+	}
+
+	client := newOrchestratorClient(socket, "orch-extras", "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. notify_user delivers an E2EE push notification.
+	notifyOut := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"All workers finished cleanly","kind":"finished"}`))
+	if notifyOut.IsError {
+		t.Fatalf("notify_user failed: %s", notifyOut.Text)
+	}
+	if !strings.Contains(notifyOut.Text, `"deliveredDevices": 1`) || !strings.Contains(notifyOut.Text, `"status": "sent"`) {
+		t.Fatalf("unexpected notify_user response: %s", notifyOut.Text)
+	}
+	if got := endpoint.received(); len(got) != 1 || got[0].Kind != pushKindFinished || got[0].Payload == "" {
+		t.Fatalf("unexpected push endpoint payloads: %+v", got)
+	}
+
+	// 2. list_recent_sessions uses recentSessionsProvider cleanly and sorts newest first.
+	origRecent := orchestratorRecentSessionsForTool
+	workDir := t.TempDir()
+	orchestratorRecentSessionsForTool = func(tool string) func(string) []recentAgentSession {
+		if tool == "claude" {
+			return func(dir string) []recentAgentSession {
+				return []recentAgentSession{
+					{id: "older-id", directory: dir, updatedAt: time.Unix(1000, 0)},
+					{id: "newer-id", directory: dir, updatedAt: time.Unix(2000, 0)},
+				}
+			}
+		}
+		return nil
+	}
+	defer func() { orchestratorRecentSessionsForTool = origRecent }()
+
+	recentOut := client.callTool(ctx, "list_recent_sessions", json.RawMessage(fmt.Sprintf(`{"agent":"claude","cwd":%q,"limit":5}`, workDir)))
+	if recentOut.IsError {
+		t.Fatalf("list_recent_sessions failed: %s", recentOut.Text)
+	}
+	var recentResp struct {
+		Sessions []orchestratorRecentSessionItem `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(recentOut.Text), &recentResp); err != nil {
+		t.Fatalf("unmarshal list_recent_sessions: %v", err)
+	}
+	if len(recentResp.Sessions) != 2 || recentResp.Sessions[0].SessionID != "newer-id" || recentResp.Sessions[1].SessionID != "older-id" {
+		t.Fatalf("unexpected recent sessions ordering: %+v", recentResp.Sessions)
+	}
+
+	// 3. resize_window resizes a detached terminal window cleanly, and read_window
+	// supports incremental cursor + regex pattern filtering with context lines.
+	win, err := server.createWindow(createWindowOptions{
+		name: "resize-target",
+		args: []string{"/bin/sh", "-c", "printf 'line-one\\nERR: boom\\nline-three\\n'; sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("createWindow: %v", err)
+	}
+	resizeOut := client.callTool(ctx, "resize_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"cols":150,"rows":45}`, win.id)))
+	if resizeOut.IsError {
+		t.Fatalf("resize_window failed: %s", resizeOut.Text)
+	}
+
+	// Wait for the window output to render.
+	deadline := time.Now().Add(3 * time.Second)
+	var firstRead struct {
+		Cursor     string `json:"cursor"`
+		Width      int    `json:"width"`
+		Height     int    `json:"height"`
+		Screen     string `json:"screen"`
+		MatchCount int    `json:"matchCount"`
+	}
+	for time.Now().Before(deadline) {
+		out := client.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"pattern":"ERR:","context_lines":1}`, win.id)))
+		if !out.IsError {
+			_ = json.Unmarshal([]byte(out.Text), &firstRead)
+			if firstRead.MatchCount == 1 {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if firstRead.Width != 150 || firstRead.Height != 45 {
+		t.Fatalf("expected resized viewport 150x45, got %dx%d", firstRead.Width, firstRead.Height)
+	}
+	if firstRead.MatchCount != 1 || !strings.Contains(firstRead.Screen, "line-one") || !strings.Contains(firstRead.Screen, "ERR: boom") || !strings.Contains(firstRead.Screen, "line-three") {
+		t.Fatalf("unexpected pattern+context read: %+v", firstRead)
+	}
+
+	// Passing the returned cursor back when nothing changed returns unchanged=true.
+	secondOut := client.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"since_cursor":%q}`, win.id, firstRead.Cursor)))
+	if secondOut.IsError || !strings.Contains(secondOut.Text, `"unchanged": true`) {
+		t.Fatalf("expected unchanged terminal read, got %s", secondOut.Text)
+	}
+}

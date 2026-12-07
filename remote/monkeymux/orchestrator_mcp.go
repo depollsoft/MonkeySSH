@@ -911,9 +911,18 @@ type orchestratorToolOutcome struct {
 
 const orchestratorMcpInstructions = "MonkeyMux is the terminal multiplexer and agent workspace running on this machine. " +
 	"Use these tools to act as an orchestrator: inspect MonkeyMux sessions and windows, see live agent progress " +
-	"(working, blocked on permission/input, done, error, or idle), launch coding agents or shells in new windows, " +
-	"switch or rename or close windows, read terminal screens or native ACP transcripts, inject prompts or keys, " +
-	"broadcast prompts across windows, and wait for windows to finish or ask for input. " +
+	"(working, blocked on permission/input, done, error, or idle), launch coding agents or shells in terminal or " +
+	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
+	"models and modes, read terminal screens or native ACP transcripts (incrementally with `cursor`/`since_cursor` " +
+	"or filtered with `pattern`), inject prompts or keys, broadcast prompts across windows, wait or register async " +
+	"watches (`watch_windows`) for native ACP wakeups, and alert the user's devices with `notify_user`. " +
+	"If MonkeySSH Agent Handoff (`monkeyssh` tools) is also available, use `monkeymux` for visible, persistent " +
+	"workspace windows and sessions the user can open, inspect, or take over (both terminal TUIs and native ACP " +
+	"chats), and use `monkeyssh` handoff for short-lived, self-contained background subtasks inside your own chat. " +
+	"Prefer `create_window` with `kind: \"acp\"` for supported agents when you want structured chat UI, model/mode " +
+	"control, and deterministic prompt delivery; use `kind: \"terminal\"` for TUI sessions or shell commands. " +
+	"Pending permission and elicitation prompts on native ACP windows are human-only: inspect them in `read_window` " +
+	"and alert the user with `notify_user` if needed. " +
 	"By default tools target the current MonkeyMux session (omit `session`), and `create_window` opens new windows " +
 	"in the background (`background: true`) so you do not disrupt the user's active view unless you set `background: false` " +
 	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`)."
@@ -985,6 +994,14 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 				"type":        "boolean",
 				"description": "When launching `agent`, include its auto-approve permission flags.",
 			},
+			"resume_session": map[string]any{
+				"type":        "string",
+				"description": "Optional prior agent session ID (from `list_recent_sessions`) to resume when launching `agent`.",
+			},
+			"continue_last": map[string]any{
+				"type":        "boolean",
+				"description": "Resume the agent's most recent conversation in `cwd` (mutually exclusive with `resume_session`).",
+			},
 			"command": map[string]any{
 				"type":        "string",
 				"description": "Optional shell command to run in the initial window (mutually exclusive with `agent` and `args`).",
@@ -999,9 +1016,27 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 				"additionalProperties": map[string]any{"type": "string"},
 				"description":          "Optional environment variables to set in the initial window.",
 			},
+			"cols": map[string]any{
+				"type":        "integer",
+				"minimum":     40,
+				"maximum":     400,
+				"description": "Initial detached terminal width in columns (default 140).",
+			},
+			"rows": map[string]any{
+				"type":        "integer",
+				"minimum":     12,
+				"maximum":     200,
+				"description": "Initial detached terminal height in rows (default 42).",
+			},
 			"prompt": map[string]any{
 				"type":        "string",
 				"description": "Optional initial prompt or command to inject once the initial window starts.",
+			},
+			"boot_timeout_seconds": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     60,
+				"description": "Maximum seconds to wait for a terminal window or agent TUI to settle before injecting `prompt` (default 15).",
 			},
 			"orchestrator_mcp": map[string]any{
 				"type":        "boolean",
@@ -1028,17 +1063,40 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	{
 		Name:  "list_available_agents",
 		Title: "List available coding agents",
-		Description: "List every coding agent CLI MonkeyMux supports, whether it is installed on PATH " +
-			"on this machine, its resolved binary path, its autonomous flags, and whether MonkeyMux " +
-			"auto-injects orchestrator MCP tools into it.",
+		Description: "List every coding agent MonkeyMux supports, whether its terminal CLI and native ACP " +
+			"provider are installed on PATH on this machine, its permission flags, whether terminal " +
+			"launches auto-inject orchestrator MCP tools, and whether session discovery/resume is supported.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{}),
+	},
+	{
+		Name:  "list_recent_sessions",
+		Title: "List recent agent sessions",
+		Description: "Discover recent coding agent sessions stored on this machine (Claude, Copilot, Codex, " +
+			"OpenCode, Antigravity, Cursor Agent, Muse, and Pi) so you can resume one with `create_window`.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"agent": map[string]any{
+				"type":        "string",
+				"description": "Optional agent ID to filter by (omit to query all agents that support session discovery).",
+			},
+			"cwd": map[string]any{
+				"type":        "string",
+				"description": "Working directory to search recent sessions for (defaults to your current window's cwd).",
+			},
+			"limit": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     100,
+				"description": "Maximum number of sessions to return, newest first (default 20).",
+			},
+		}),
 	},
 	{
 		Name:  "list_windows",
 		Title: "List windows and agent progress",
 		Description: "List all windows in a MonkeyMux session with live progress status (working, " +
-			"blocked on permission/input/auth, done, error, idle, or exited), agent identity, working " +
-			"directory, notifications, and optional screen/transcript previews.",
+			"blocked on permission/input/auth, done, error, idle, or exited), agent identity, live ACP " +
+			"model/mode/subagents and pending approval details, working directory, notifications, and " +
+			"optional screen/transcript previews.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
 			"session": orchestratorSessionParamSchema,
 			"include_preview": map[string]any{
@@ -1056,14 +1114,20 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	{
 		Name:  "create_window",
 		Title: "Create a window or launch an agent",
-		Description: "Create a new window in a MonkeyMux session running a shell, command, or coding " +
-			"agent. Opens in the background by default so the user's active window is not interrupted. " +
-			"Optionally injects an initial `prompt` once the window starts.",
+		Description: "Create a new terminal or native ACP chat window in a MonkeyMux session running a " +
+			"shell, command, or coding agent. Opens in the background by default so the user's active " +
+			"window is not interrupted. Set `kind: \"acp\"` with `agent` to launch a native ACP chat " +
+			"window with structured UI, model/mode selection, and deterministic prompt delivery.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
 			"session": orchestratorSessionParamSchema,
 			"create_session": map[string]any{
 				"type":        "boolean",
 				"description": "If true and `session` is not running yet, start it first.",
+			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"terminal", "acp"},
+				"description": "Window kind: \"terminal\" (default PTY window) or \"acp\" (native MonkeySSH ACP chat window; requires `agent`).",
 			},
 			"name": map[string]any{
 				"type":        "string",
@@ -1084,25 +1148,67 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, pass its auto-approve permission flags.",
+				"description": "When launching `agent`, pass its auto-approve permission flags when supported.",
+			},
+			"resume_session": map[string]any{
+				"type":        "string",
+				"description": "Optional prior agent session ID (from `list_recent_sessions`) to resume when launching `agent`.",
+			},
+			"continue_last": map[string]any{
+				"type":        "boolean",
+				"description": "Resume the agent's most recent conversation in `cwd` on terminal launches (mutually exclusive with `resume_session`).",
+			},
+			"model": map[string]any{
+				"type":        "string",
+				"description": "For `kind: \"acp\"`, optional model ID or display name to select after session setup.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"description": "For `kind: \"acp\"`, optional ACP mode ID or display name (e.g. \"plan\", \"code\", \"ask\").",
+			},
+			"thought_level": map[string]any{
+				"type":        "string",
+				"description": "For `kind: \"acp\"`, optional reasoning/thinking effort level.",
+			},
+			"config_options": map[string]any{
+				"type":        "object",
+				"description": "For `kind: \"acp\"`, optional map of additional ACP session config options to string or boolean values.",
 			},
 			"command": map[string]any{
 				"type":        "string",
-				"description": "Optional shell command to run (mutually exclusive with `agent` and `args`).",
+				"description": "Optional shell command to run in a terminal window (mutually exclusive with `agent` and `args`).",
 			},
 			"args": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Optional direct executable argv to run (mutually exclusive with `agent` and `command`).",
+				"description": "Optional direct executable argv to run in a terminal window (mutually exclusive with `agent` and `command`).",
 			},
 			"env": map[string]any{
 				"type":                 "object",
 				"additionalProperties": map[string]any{"type": "string"},
 				"description":          "Optional environment variables to set in the new window.",
 			},
+			"cols": map[string]any{
+				"type":        "integer",
+				"minimum":     40,
+				"maximum":     400,
+				"description": "Initial detached session width in columns when `create_session` starts a new session (default 140).",
+			},
+			"rows": map[string]any{
+				"type":        "integer",
+				"minimum":     12,
+				"maximum":     200,
+				"description": "Initial detached session height in rows when `create_session` starts a new session (default 42).",
+			},
 			"prompt": map[string]any{
 				"type":        "string",
-				"description": "Optional initial prompt or command to inject after the new window starts up.",
+				"description": "Optional initial prompt or command to send once the window is ready.",
+			},
+			"boot_timeout_seconds": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     60,
+				"description": "Maximum seconds to wait for a terminal window or agent TUI to settle before injecting `prompt` (default 15).",
 			},
 			"background": map[string]any{
 				"type":        "boolean",
@@ -1111,6 +1217,55 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"orchestrator_mcp": map[string]any{
 				"type":        "boolean",
 				"description": "Whether a launched agent receives MonkeyMux orchestrator MCP tools (default true). Set false for a leaf worker.",
+			},
+		}),
+	},
+	{
+		Name:  "configure_window",
+		Title: "Configure a native ACP window",
+		Description: "Switch the model, mode, thought level, or ACP config options of a running native " +
+			"ACP chat window. Call `read_window` first to inspect available options.",
+		InputSchema: orchestratorObjectSchema([]string{"window"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"model": map[string]any{
+				"type":        "string",
+				"description": "Model ID or display name to select.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"description": "Mode ID or display name to select (e.g. \"plan\", \"code\", \"ask\").",
+			},
+			"thought_level": map[string]any{
+				"type":        "string",
+				"description": "Reasoning/thinking effort level to select.",
+			},
+			"config_options": map[string]any{
+				"type":        "object",
+				"description": "Map of ACP session config option IDs or names to string or boolean values.",
+			},
+		}),
+	},
+	{
+		Name:  "resize_window",
+		Title: "Resize a detached session or background window",
+		Description: "Resize the PTY viewport (columns and rows) of a detached MonkeyMux session or " +
+			"a background terminal window. Refuses to override the active window's viewport while an " +
+			"interactive client is attached.",
+		InputSchema: orchestratorObjectSchema([]string{"cols", "rows"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"cols": map[string]any{
+				"type":        "integer",
+				"minimum":     20,
+				"maximum":     500,
+				"description": "New width in columns (20..500).",
+			},
+			"rows": map[string]any{
+				"type":        "integer",
+				"minimum":     5,
+				"maximum":     250,
+				"description": "New height in rows (5..250).",
 			},
 		}),
 	},
@@ -1159,8 +1314,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Name:  "read_window",
 		Title: "Read window output and status",
 		Description: "Read a window's current plain-text terminal screen and scrollback (or a native " +
-			"ACP window's live bridge status and recent conversation transcript), together with its " +
-			"live progress state, cursor position, and notifications.",
+			"ACP window's live bridge status, recent transcript, pending permission/input prompt details, " +
+			"available models/modes/config options, and active subagents). Returns a `cursor` that you " +
+			"can pass back as `since_cursor` for incremental polling, and supports regex filtering via `pattern`.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
 			"session": orchestratorSessionParamSchema,
 			"window":  orchestratorWindowParamSchema,
@@ -1183,6 +1339,20 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 				"minimum":     256,
 				"maximum":     100000,
 				"description": "Maximum characters of screen or transcript text to return (default 24000).",
+			},
+			"since_cursor": map[string]any{
+				"type":        "string",
+				"description": "Cursor returned by an earlier `read_window` call. When unchanged, returns `unchanged: true` with empty output; on native ACP windows, returns only new/updated transcript items.",
+			},
+			"pattern": map[string]any{
+				"type":        "string",
+				"description": "Optional Go regular expression to filter returned terminal lines or ACP transcript items.",
+			},
+			"context_lines": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     5,
+				"description": "Number of surrounding context lines around each terminal `pattern` match (default 0).",
 			},
 		}),
 	},
@@ -1310,6 +1480,86 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"include_preview": map[string]any{
 				"type":        "boolean",
 				"description": "Include screen or transcript tail previews in the returned statuses (default true).",
+			},
+		}),
+	},
+	{
+		Name:  "watch_windows",
+		Title: "Register a non-blocking window watch",
+		Description: "For native ACP orchestrators, register a non-blocking background watch on one or " +
+			"more windows and return immediately. When the watch triggers (or times out), MonkeyMux wakes " +
+			"your chat automatically with a status summary (and optionally pushes a mobile notification). " +
+			"Use `action: \"list\"` or `action: \"cancel\"` to inspect or cancel active watches.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"action": map[string]any{
+				"type":        "string",
+				"enum":        []string{"start", "list", "cancel"},
+				"description": "Watch action: \"start\" (default), \"list\", or \"cancel\".",
+			},
+			"watch_id": map[string]any{
+				"type":        "string",
+				"description": "Watch ID to cancel when `action` is \"cancel\" (or \"*\" to cancel all watches).",
+			},
+			"session": orchestratorSessionParamSchema,
+			"windows": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Window IDs, indices, or names to watch when `action` is \"start\". Omit to watch all windows except your own.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"enum":        []string{"any", "all"},
+				"description": "Trigger when \"any\" (default) or \"all\" watched windows satisfy `condition`.",
+			},
+			"condition": map[string]any{
+				"type":        "string",
+				"enum":        []string{"idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed"},
+				"description": "Condition to watch for (default \"idle_or_blocked\").",
+			},
+			"pattern": map[string]any{
+				"type":        "string",
+				"description": "Go regular expression when `condition` is \"pattern\".",
+			},
+			"quiet_seconds": map[string]any{
+				"type":        "number",
+				"minimum":     0.5,
+				"maximum":     30,
+				"description": "Seconds of output silence before a non-OSC-7501 terminal window counts as idle (default 2.0).",
+			},
+			"timeout_seconds": map[string]any{
+				"type":        "number",
+				"minimum":     5,
+				"maximum":     3600,
+				"description": "Maximum seconds to keep the watch active before waking with `timedOut: true` (default 600).",
+			},
+			"notify_user": map[string]any{
+				"type":        "boolean",
+				"description": "Also send an encrypted push notification to registered MonkeySSH devices when this watch triggers.",
+			},
+		}),
+	},
+	{
+		Name:  "notify_user",
+		Title: "Send a push notification to the user",
+		Description: "Send an encrypted push notification through MonkeyMux to the user's registered " +
+			"MonkeySSH mobile/desktop devices, linking directly to the target window or session. Respects " +
+			"the user's registered devices, notification category preferences, active view suppression, and " +
+			"hourly rate limits.",
+		InputSchema: orchestratorObjectSchema([]string{"message"}, map[string]any{
+			"message": map[string]any{
+				"type":        "string",
+				"description": "Short notification summary shown on the user's device (clipped cleanly to 64 characters).",
+			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"alert", "finished", "input"},
+				"description": "Notification urgency/category: \"alert\" (default), \"finished\" (batch/work completed), or \"input\" (needs a decision or approval).",
+			},
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"force": map[string]any{
+				"type":        "boolean",
+				"description": "Deliver even if a device appears to be currently viewing the target window (still obeys opt-in preferences and rate limits).",
 			},
 		}),
 	},

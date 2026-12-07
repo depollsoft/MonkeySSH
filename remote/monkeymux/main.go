@@ -726,9 +726,12 @@ type controlMessage struct {
 	SubmitDelayMs int    `json:"submitDelayMs,omitempty"`
 	WindowToken   string `json:"windowToken,omitempty"`
 	// Orchestrator marks requests sent by `monkeymux mcp`; OrchestratorMcp
-	// explicitly turns workspace orchestrator MCP on or off.
-	Orchestrator    bool  `json:"orchestrator,omitempty"`
-	OrchestratorMcp *bool `json:"orchestratorMcp,omitempty"`
+	// explicitly turns workspace orchestrator MCP on or off host-wide;
+	// WindowOrchestratorMcp opts a single spawned native ACP window out of
+	// receiving the orchestrator MCP server without changing host policy.
+	Orchestrator          bool  `json:"orchestrator,omitempty"`
+	OrchestratorMcp       *bool `json:"orchestratorMcp,omitempty"`
+	WindowOrchestratorMcp *bool `json:"windowOrchestratorMcp,omitempty"`
 }
 
 type controlResponse struct {
@@ -9509,6 +9512,23 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			request.Redraw,
 		)
 		client.send(controlResponse{ID: request.ID, Type: "resized", Status: "ok"})
+	case "resize_window":
+		if request.Width < 20 || request.Width > 500 || request.Height < 5 || request.Height > 250 {
+			client.sendError(request, errors.New("terminal size out of range (cols 20..500, rows 5..250)"))
+			return
+		}
+		snap, err := s.resizeOrchestratorWindow(request.WindowID, request.Width, request.Height)
+		if err != nil {
+			client.sendError(request, err)
+			return
+		}
+		client.send(controlResponse{
+			ID:      request.ID,
+			Type:    "window_resized",
+			Status:  "ok",
+			Session: s.session,
+			Window:  snap,
+		})
 	case "cell_size":
 		if !validCellPixelSize(request.CellWidth, request.CellHeight) {
 			client.sendError(request, errors.New("invalid cell size"))
@@ -9698,7 +9718,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 	case "shutdown":
 		client.send(controlResponse{ID: request.ID, Type: "shutdown", Status: "ok"})
 		go s.close()
-	case "push_register", "push_unregister", "push_presence", "push_test":
+	case "push_register", "push_unregister", "push_presence", "push_test", "push_orchestrator_notify":
 		s.handlePushControl(client, request)
 	default:
 		client.sendError(request, fmt.Errorf("unsupported command %q", request.Type))
@@ -10009,7 +10029,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 		muxSession := s.session
 		muxSocket := s.socketPath
 		s.mu.Unlock()
-		if request.OrchestratorMcp != nil {
+		if !request.Orchestrator && request.OrchestratorMcp != nil {
 			s.setOrchestratorMcpEnabled(*request.OrchestratorMcp)
 		}
 		bridge, err := startAcpBridgeInProcess(
@@ -10021,6 +10041,9 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			func(bridge *acpBridge) {
 				offerAgentHandoff(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				if request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp {
+					bridge.setDisableChildOrchestratorMcp(true)
+				}
 			},
 		)
 		if err != nil {
@@ -10034,10 +10057,15 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			c.sendError(request, errors.New("unable to create native agent window"))
 			return
 		}
+		windowName := strings.TrimSpace(request.Name)
+		if windowName == "" {
+			windowName = request.Provider
+		}
 		window, err := s.createWindow(createWindowOptions{
-			name:                request.Provider,
+			name:                windowName,
 			cwd:                 request.Cwd,
 			args:                windowArgs,
+			background:          request.Background,
 			nativeAcpBridgeID:   bridgeID,
 			nativeAcpProviderID: request.ProviderID,
 		})
@@ -11027,6 +11055,71 @@ func (s *muxServer) refreshPendingViewportResize() {
 func (s *muxServer) resizeActiveLocked(width int, height int) {
 	window := s.windowByIDLocked(s.activeID)
 	s.resizeWindowLocked(window, width, height)
+}
+
+func (s *muxServer) resizeOrchestratorWindow(
+	windowID string,
+	width int,
+	height int,
+) (*windowSnapshot, error) {
+	s.resizeMu.Lock()
+	defer s.resizeMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetID := strings.TrimSpace(windowID)
+	hasClients := len(s.attachClients) > 0
+	if hasClients {
+		if targetID == "" || targetID == s.activeID {
+			return nil, errors.New("cannot resize the active window while an interactive client is attached; resize a detached session or background window instead")
+		}
+		window := s.windowByIDLocked(targetID)
+		if window == nil || window.closed {
+			return nil, fmt.Errorf("window %q not found", targetID)
+		}
+		if window.nativeAcpBridgeID != "" {
+			return nil, fmt.Errorf("window %q is a native ACP chat and has no terminal grid to resize", targetID)
+		}
+		s.resizeWindowLocked(window, width, height)
+		snap := s.snapshotLocked(window)
+		return &snap, nil
+	}
+
+	if targetID != "" {
+		window := s.windowByIDLocked(targetID)
+		if window == nil || window.closed {
+			return nil, fmt.Errorf("window %q not found", targetID)
+		}
+		if window.nativeAcpBridgeID != "" {
+			return nil, fmt.Errorf("window %q is a native ACP chat and has no terminal grid to resize", targetID)
+		}
+		if targetID == s.activeID {
+			s.width = width
+			s.height = height
+			s.publishedWidth = width
+			s.publishedHeight = height
+		}
+		s.resizeWindowLocked(window, width, height)
+		snap := s.snapshotLocked(window)
+		return &snap, nil
+	}
+
+	s.width = width
+	s.height = height
+	s.publishedWidth = width
+	s.publishedHeight = height
+	var activeSnap *windowSnapshot
+	for _, window := range s.windows {
+		if window == nil || window.closed || window.nativeAcpBridgeID != "" {
+			continue
+		}
+		s.resizeWindowLocked(window, width, height)
+		if window.id == s.activeID {
+			snap := s.snapshotLocked(window)
+			activeSnap = &snap
+		}
+	}
+	return activeSnap, nil
 }
 
 func (s *muxServer) resizeWindowLocked(window *muxWindow, width int, height int) {

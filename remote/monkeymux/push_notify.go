@@ -268,6 +268,10 @@ type pushControlRequest struct {
 	Alerts  bool     `json:"alerts,omitempty"`
 	Notices *bool    `json:"notices,omitempty"`
 	Bridges []string `json:"bridges,omitempty"`
+	// Kind, Message, and Force are used by push_orchestrator_notify.
+	Kind    string `json:"kind,omitempty"`
+	Message string `json:"message,omitempty"`
+	Force   bool   `json:"force,omitempty"`
 }
 
 // pushControlResult carries push fields on a control response.
@@ -276,7 +280,12 @@ type pushControlResult struct {
 	// Events echoes, on push_registered, the categories the registration
 	// will receive. Helpers before 0.1.233 ignore the request's events and
 	// echo nothing, which tells the app they cannot filter.
-	Events *[]string `json:"events,omitempty"`
+	Events            *[]string `json:"events,omitempty"`
+	RegisteredDevices int       `json:"registeredDevices,omitempty"`
+	DeliveredDevices  int       `json:"deliveredDevices,omitempty"`
+	SkippedAttending  int       `json:"skippedAttending,omitempty"`
+	SkippedPreference int       `json:"skippedPreference,omitempty"`
+	RateLimited       int       `json:"rateLimited,omitempty"`
 }
 
 // pushPresence is what one device last told this server about itself.
@@ -503,7 +512,7 @@ func (s *muxServer) pushNotifier() *pushNotifier {
 
 // handlePushControl answers the push_* control operations.
 func (s *muxServer) handlePushControl(client *controlClient, request controlMessage) {
-	if request.Type == "push_test" {
+	if request.Type == "push_test" || request.Type == "push_orchestrator_notify" {
 		go func() { client.send(s.pushControlResponse(request)) }()
 		return
 	}
@@ -584,8 +593,157 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 			Status: "ok",
 			Push:   &pushControlResult{Result: result},
 		}
+	case "push_orchestrator_notify":
+		return s.sendOrchestratorPushNotify(request)
 	default:
 		return fail(errors.New("unsupported push command"))
+	}
+}
+
+func cleanOrchestratorPushMessage(value string) string {
+	fields := strings.FieldsFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+	joined := strings.Join(fields, " ")
+	if runes := []rune(joined); len(runes) > pushTitleMaxRunes {
+		return strings.TrimRightFunc(string(runes[:pushTitleMaxRunes-1]), unicode.IsSpace) + "…"
+	}
+	return joined
+}
+
+func (s *muxServer) sendOrchestratorPushNotify(request controlMessage) controlResponse {
+	fail := func(err error) controlResponse {
+		return controlResponse{ID: request.ID, Type: "error", Status: "error", Error: err.Error()}
+	}
+	if !s.isOrchestratorMcpEnabled() {
+		return fail(errors.New(orchestratorMcpDisabledErrMsg))
+	}
+	push := request.Push
+	if push == nil {
+		push = &pushControlRequest{}
+	}
+	kind := strings.ToLower(strings.TrimSpace(push.Kind))
+	if kind == "" {
+		kind = pushKindAlert
+	}
+	var alerts pushAlertCategories
+	switch kind {
+	case pushKindAlert:
+		alerts = pushAlertNotice
+	case pushKindFinished, pushKindInput:
+	default:
+		return fail(errors.New("notify kind must be \"alert\", \"finished\", or \"input\""))
+	}
+
+	windowID := strings.TrimSpace(request.WindowID)
+	s.mu.Lock()
+	if windowID == "" {
+		windowID = s.activeID
+	}
+	window := s.windowByIDLocked(windowID)
+	var agent string
+	var fallbackTitle string
+	var chat pushNativeChat
+	if window != nil && !window.closed {
+		agent = pushAgentName(window.agentToolLocked())
+		fallbackTitle = pushWindowTitleLocked(window, agent)
+		if window.nativeAcpBridgeID != "" {
+			chat.BridgeID = window.nativeAcpBridgeID
+		}
+	}
+	sessionName := s.session
+	s.mu.Unlock()
+	if chat.BridgeID != "" {
+		if info, err := pushBridgeStatus(chat.BridgeID); err == nil && info.SessionID != "" {
+			chat.SessionRef = acpPushSessionIDRef(info.SessionID)
+		}
+	}
+
+	title := cleanOrchestratorPushMessage(push.Message)
+	if title == "" {
+		title = fallbackTitle
+	}
+
+	notifier := s.pushNotifier()
+	devices, salt := notifier.store.snapshotFor(sessionName)
+	uniqueDevices := pushDevicesByID(devices)
+	res := &pushControlResult{
+		RegisteredDevices: len(uniqueDevices),
+	}
+	if len(uniqueDevices) == 0 {
+		res.Result = pushResultNotRegistered
+		return controlResponse{
+			ID:      request.ID,
+			Type:    "push_orchestrator_notified",
+			Status:  "ok",
+			Session: sessionName,
+			Push:    res,
+		}
+	}
+
+	view := s.pushView(notifier.presenceClientIDs())
+	now := notifier.now()
+	admitted := make([]pushDeviceRecord, 0, len(uniqueDevices))
+	notifier.mu.Lock()
+	for _, device := range uniqueDevices {
+		if !device.wantsEvent(kind, alerts) {
+			res.SkippedPreference++
+			continue
+		}
+		if !push.Force && windowID != "" && notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) {
+			res.SkippedAttending++
+			continue
+		}
+		key := pushCoalesceKey{deviceID: device.DeviceID, windowID: windowID, kind: kind}
+		if refused := notifier.admitLocked(key, now, false); refused != "" {
+			res.RateLimited++
+			continue
+		}
+		admitted = append(admitted, device)
+	}
+	notifier.mu.Unlock()
+
+	for _, device := range admitted {
+		job, err := buildPushJob(
+			device,
+			salt,
+			sessionName,
+			windowID,
+			chat,
+			agent,
+			title,
+			kind,
+			alerts,
+			kind == pushKindInput,
+			now,
+		)
+		if err != nil {
+			continue
+		}
+		job.admittedAt = now
+		if notifier.deliverWithRetries(job, nil) == pushResultSent {
+			res.DeliveredDevices++
+		}
+	}
+
+	switch {
+	case res.DeliveredDevices > 0:
+		res.Result = pushResultSent
+	case res.RateLimited > 0:
+		res.Result = pushResultRateLimited
+	case res.SkippedAttending > 0:
+		res.Result = "skipped_attending"
+	case res.SkippedPreference > 0:
+		res.Result = "skipped_preference"
+	default:
+		res.Result = pushResultFailed
+	}
+	return controlResponse{
+		ID:      request.ID,
+		Type:    "push_orchestrator_notified",
+		Status:  "ok",
+		Session: sessionName,
+		Push:    res,
 	}
 }
 

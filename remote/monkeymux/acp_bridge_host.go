@@ -560,7 +560,21 @@ func (b *acpBridge) hostPromptInternal(
 	beforeSend func() bool,
 	afterSend func(),
 ) (acpHostTurnResult, error) {
-	releaseSlot, err := b.acquireHostPromptSlot(ctx, sessionID, beforeSend)
+	return b.hostPromptWithDispatchContext(ctx, ctx, sessionID, text, beforeSend, afterSend)
+}
+
+func (b *acpBridge) hostPromptWithDispatchContext(
+	dispatchCtx context.Context,
+	turnCtx context.Context,
+	sessionID string,
+	text string,
+	beforeSend func() bool,
+	afterSend func(),
+) (acpHostTurnResult, error) {
+	if dispatchCtx == nil {
+		dispatchCtx = turnCtx
+	}
+	releaseSlot, err := b.acquireHostPromptSlot(dispatchCtx, sessionID, beforeSend)
 	if err != nil {
 		return acpHostTurnResult{}, err
 	}
@@ -578,8 +592,11 @@ func (b *acpBridge) hostPromptInternal(
 	var waiter chan acpEnvelope
 	var clients []*acpBridgeClient
 	for {
-		if err := b.waitHostIdleWithGate(ctx, sessionID, beforeSend); err != nil {
+		if err := b.waitHostIdleWithGate(dispatchCtx, sessionID, beforeSend); err != nil {
 			return acpHostTurnResult{}, err
+		}
+		if dispatchCtx.Err() != nil {
+			return acpHostTurnResult{}, dispatchCtx.Err()
 		}
 		if beforeSend != nil && !beforeSend() {
 			return acpHostTurnResult{}, errAcpHostPromptAborted
@@ -650,7 +667,7 @@ func (b *acpBridge) hostPromptInternal(
 	if afterSend != nil {
 		afterSend()
 	}
-	result, err := b.hostAwait(ctx, key, waiter)
+	result, err := b.hostAwait(turnCtx, key, waiter)
 	if err != nil {
 		b.mu.Lock()
 		message := turn.message()
@@ -662,7 +679,7 @@ func (b *acpBridge) hostPromptInternal(
 	}
 	_ = json.Unmarshal(result, &outcome)
 	if outcome.StopReason == "" && b.isAcpV2() {
-		update, idleErr := b.hostAwaitIdle(ctx, turn.idle)
+		update, idleErr := b.hostAwaitIdle(turnCtx, turn.idle)
 		b.mu.Lock()
 		message := turn.message()
 		b.mu.Unlock()

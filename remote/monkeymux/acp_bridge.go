@@ -136,6 +136,10 @@ type acpWireMessage struct {
 	// Input frames the bridge took on the connection the hello's
 	// PreviousClientID names, in a hello.
 	PreviousAcceptedInputs *uint64 `json:"previousAcceptedInputs,omitempty"`
+	// OrchestratorMcp optionally carries the host's per-host workspace
+	// orchestrator setting in an attach hello so reconnecting clients sync the
+	// host-wide policy even when no terminal session is opened.
+	OrchestratorMcp *bool `json:"orchestratorMcp,omitempty"`
 }
 
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
@@ -358,12 +362,17 @@ type acpBridge struct {
 	// MonkeyMux workspace that owns it so session setups can inject the
 	// MonkeyMux orchestrator MCP server. orchestratorMcp overrides the process
 	// environment when set by the hosting server. Guarded by mu.
-	muxSession      string
-	muxSocket       string
-	muxWindowID     string
-	orchestratorMcp *bool
-	stopOnce        sync.Once
-	done            chan struct{}
+	muxSession                  string
+	muxSocket                   string
+	muxWindowID                 string
+	orchestratorMcp             *bool
+	disableChildOrchestratorMcp bool
+	sessionOptions              map[string]handoffSessionOptions
+	optionsSeq                  uint64
+	optionsUpdateCh             chan struct{}
+	orchestratorWatches         *orchestratorWatchState
+	stopOnce                    sync.Once
+	done                        chan struct{}
 }
 
 func (b *acpBridge) maxPendingReplayBytes() int {
@@ -2280,10 +2289,13 @@ func (b *acpBridge) publish(
 				resultSessionID = acpSessionID(envelope.Result)
 				b.confirmChildRootLocked(requestedSessionID)
 				b.confirmChildRootLocked(resultSessionID)
-				if resultSessionID != "" {
-					b.sessionID = resultSessionID
-				} else if validAcpSessionID(requestedSessionID) {
-					b.sessionID = requestedSessionID
+				effectiveSessionID := resultSessionID
+				if effectiveSessionID == "" && validAcpSessionID(requestedSessionID) {
+					effectiveSessionID = requestedSessionID
+				}
+				if effectiveSessionID != "" {
+					b.sessionID = effectiveSessionID
+					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
 				}
 			}
 			b.completeHandoffSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
@@ -2359,6 +2371,12 @@ func (b *acpBridge) publish(
 				} else {
 					b.setSessionTitleLocked(transcriptSession, title, message.Sequence)
 				}
+			}
+		}
+		if !b.childInLoadLocked(transcriptSession) {
+			switch transcriptKind {
+			case "current_model_update", "current_mode_update", "config_option_update":
+				b.observeSessionOptionsUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
 			}
 		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
@@ -2602,6 +2620,12 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		b.handleOrchestratorPromptCommand(conn, message)
 	case acpOrchestratorCancelCommand:
 		b.handleOrchestratorCancelCommand(conn, message)
+	case acpOrchestratorConfigureCommand:
+		b.handleOrchestratorConfigureCommand(conn, message)
+	case acpOrchestratorInitSessionCommand:
+		b.handleOrchestratorInitSessionCommand(conn, message)
+	case acpOrchestratorWatchCommand:
+		b.handleOrchestratorWatchCommand(conn, message)
 	case "stop":
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
@@ -2648,6 +2672,15 @@ func (b *acpBridge) handleAttach(
 		b.mu.Unlock()
 		return
 	}
+	var syncPolicySocket string
+	if hello.OrchestratorMcp != nil {
+		if b.muxSocket != "" {
+			syncPolicySocket = b.muxSocket
+		} else {
+			v := *hello.OrchestratorMcp
+			b.orchestratorMcp = &v
+		}
+	}
 	var displaced *acpBridgeClient
 	freshAttachRequired := b.resumeNeedsFreshAttachLocked(hello, lease)
 	if !freshAttachRequired {
@@ -2671,6 +2704,11 @@ func (b *acpBridge) handleAttach(
 		}
 		linger := b.leaseLingerDuration()
 		b.mu.Unlock()
+		if syncPolicySocket != "" && hello.OrchestratorMcp != nil {
+			if dir, err := orchestratorPolicyDirForSocket(syncPolicySocket); err == nil {
+				_ = writeOrchestratorMcpPolicy(dir, *hello.OrchestratorMcp)
+			}
+		}
 		answerLeaseProbe(conn, reader, probe, linger)
 		return
 	}
@@ -2795,6 +2833,11 @@ func (b *acpBridge) handleAttach(
 	}
 	b.clients[clientID] = client
 	b.mu.Unlock()
+	if syncPolicySocket != "" && hello.OrchestratorMcp != nil {
+		if dir, err := orchestratorPolicyDirForSocket(syncPolicySocket); err == nil {
+			_ = writeOrchestratorMcpPolicy(dir, *hello.OrchestratorMcp)
+		}
+	}
 	if disconnect != nil {
 		disconnect.cancel()
 	}
@@ -3428,6 +3471,7 @@ func (b *acpBridge) stop() {
 		b.mu.Unlock()
 		b.closeProviderInput()
 		b.stopProviderProcess()
+		b.stopOrchestratorWatches()
 		close(b.done)
 		for _, client := range clients {
 			client.cancel()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 func TestTerminalScreenPlainTextLines(t *testing.T) {
@@ -705,6 +707,195 @@ func TestResolveOrchestratorMcpClientConfigDiscardsStaleEnvForOtherSession(t *te
 	}
 }
 
+func TestOrchestratorAcpTranscriptTitleTruncationBudget(t *testing.T) {
+	t.Parallel()
+	b := &acpBridge{
+		id:        "0123456789abcdef0123456789abcde1",
+		state:     "running",
+		sessionID: "sess-title",
+		now:       time.Now,
+	}
+	longCmd := "bash: " + strings.Repeat("a", 4096)
+	b.transcript.entries = []*acpTranscriptEntry{
+		{
+			sequence:  1,
+			serial:    0,
+			sessionID: "sess-title",
+			kind:      "tool_call",
+			data:      json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-title","update":{"sessionUpdate":"tool_call","title":%q,"status":"in_progress"}}}`, longCmd)),
+		},
+	}
+	b.nextSequence = 1
+	b.transcript.serial = 1
+
+	snap := b.orchestratorTranscriptSnapshot(10, 256)
+	if !snap.Truncated {
+		t.Fatal("expected oversized tool-call title snapshot to report Truncated=true")
+	}
+	if len(snap.Items) != 1 {
+		t.Fatalf("expected 1 kept item, got %d", len(snap.Items))
+	}
+	gotLen := len(snap.Items[0].Title) + len(snap.Items[0].Text)
+	if gotLen > 256-32 {
+		t.Fatalf("tool-call item exceeded remaining budget: title+text=%d > %d", gotLen, 256-32)
+	}
+	if !strings.HasPrefix(snap.Items[0].Title, "bash: aaa") {
+		t.Fatalf("expected title prefix preserved, got %q", snap.Items[0].Title)
+	}
+}
+
+func TestOrchestratorAcpPendingOptionsSubagentsAndIncrementalCursor(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	assoc := acpChildAssociation{Parent: "sess-rich"}
+	assoc.Update.Child = "child-1"
+	assoc.Update.Title = json.RawMessage(`"Codebase Researcher"`)
+	assoc.Update.Description = json.RawMessage(`"Scanning tests"`)
+	assoc.Update.State = json.RawMessage(`{"state":"running"}`)
+	b := &acpBridge{
+		id:                "0123456789abcdef0123456789abcde2",
+		state:             "running",
+		sessionID:         "sess-rich",
+		now:               func() time.Time { return now },
+		pendingRequests:   map[string]struct{}{"perm-1": {}, "elic-2": {}},
+		subagents:         map[string]acpSubagentActivity{"child-1": {root: "sess-rich", lastSeen: now}},
+		childAssociations: []acpChildAssociation{assoc},
+		replay: []acpReplayEvent{
+			{
+				pendingID: "perm-1",
+				message: acpWireMessage{
+					Type: "output",
+					Data: json.RawMessage(`{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sess-rich","toolCall":{"toolCallId":"tc-1","title":"Run rm -rf /tmp/foo","kind":"execute","rawInput":{"command":"rm -rf /tmp/foo"}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`),
+				},
+			},
+			{
+				pendingID: "elic-2",
+				message: acpWireMessage{
+					Type: "output",
+					Data: json.RawMessage(`{"jsonrpc":"2.0","id":"elic-2","method":"elicitation/create","params":{"sessionId":"sess-rich","mode":"form","message":"Which environment should I deploy to?","requestedSchema":{"type":"object","required":["env"],"properties":{"env":{"type":"string","title":"Environment","description":"staging or prod"}}}}}`),
+				},
+			},
+		},
+	}
+	b.mu.Lock()
+	b.observeSessionOptionsSetupLocked("sess-rich", json.RawMessage(`{"sessionId":"sess-rich","models":{"currentModelId":"sonnet","availableModels":[{"modelId":"sonnet","name":"Sonnet"},{"modelId":"opus","name":"Opus"}]},"modes":{"currentModeId":"code","availableModes":[{"id":"plan","name":"Plan"},{"id":"code","name":"Code"}]}}`))
+	b.observeSessionOptionsUpdateLocked("sess-rich", "current_model_update", json.RawMessage(`{"sessionId":"sess-rich","update":{"sessionUpdate":"current_model_update","currentModelId":"opus"}}`))
+	b.mu.Unlock()
+
+	b.transcript.entries = []*acpTranscriptEntry{
+		{
+			sequence:  1,
+			serial:    0,
+			sessionID: "sess-rich",
+			kind:      "agent_message",
+			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-rich","update":{"sessionUpdate":"agent_message","messageId":"m1","content":[{"type":"text","text":"First turn"}]}}}`),
+		},
+	}
+	b.nextSequence = 1
+	b.transcript.serial = 1
+
+	snap := b.orchestratorTranscriptSnapshot(10, 4096)
+	if len(snap.PendingRequests) != 2 {
+		t.Fatalf("expected 2 pending requests, got %+v", snap.PendingRequests)
+	}
+	if snap.PendingRequests[0].Kind != "permission" || snap.PendingRequests[0].Title != "Run rm -rf /tmp/foo" || !strings.Contains(snap.PendingRequests[0].Summary, "command: rm -rf /tmp/foo") || len(snap.PendingRequests[0].Options) != 2 {
+		t.Fatalf("unexpected permission detail: %+v", snap.PendingRequests[0])
+	}
+	if snap.PendingRequests[1].Kind != "input" || snap.PendingRequests[1].Message != "Which environment should I deploy to?" || len(snap.PendingRequests[1].Fields) != 1 || !snap.PendingRequests[1].Fields[0].Required {
+		t.Fatalf("unexpected elicitation detail: %+v", snap.PendingRequests[1])
+	}
+	if snap.Options == nil || snap.Options.Model != "opus" || snap.Options.Mode != "code" || len(snap.Options.AvailableModels) != 2 {
+		t.Fatalf("unexpected options snapshot: %+v", snap.Options)
+	}
+	if len(snap.Subagents) != 1 || !snap.Subagents[0].Active || snap.Subagents[0].Title != "Codebase Researcher" {
+		t.Fatalf("unexpected subagents snapshot: %+v", snap.Subagents)
+	}
+
+	// Incremental read with unchanged cursor returns 0 items.
+	incEmpty := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{
+		HasSince:    true,
+		SinceSeq:    snap.LastSeq,
+		SinceSerial: snap.LastSerial,
+	}, 10, 4096)
+	if len(incEmpty.Items) != 0 {
+		t.Fatalf("expected 0 incremental items when unchanged, got %+v", incEmpty.Items)
+	}
+
+	// Appending a second message returns only the new item.
+	b.transcript.entries = append(b.transcript.entries, &acpTranscriptEntry{
+		sequence:  2,
+		serial:    1,
+		sessionID: "sess-rich",
+		kind:      "agent_message",
+		data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-rich","update":{"sessionUpdate":"agent_message","messageId":"m2","content":[{"type":"text","text":"Second turn"}]}}}`),
+	})
+	b.nextSequence = 2
+	b.transcript.serial = 2
+	incNew := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{
+		HasSince:    true,
+		SinceSeq:    snap.LastSeq,
+		SinceSerial: snap.LastSerial,
+	}, 10, 4096)
+	if len(incNew.Items) != 1 || incNew.Items[0].Text != "Second turn" {
+		t.Fatalf("expected only second turn from incremental read, got %+v", incNew.Items)
+	}
+}
+
+func TestBuildOrchestratorAgentLaunchResumeContinueAndWarnings(t *testing.T) {
+	origLookPath := orchestratorLookPath
+	orchestratorLookPath = func(file string) (string, error) {
+		switch file {
+		case "claude", "opencode", "pi", "hermes":
+			return "/usr/local/bin/" + file, nil
+		default:
+			return "", os.ErrNotExist
+		}
+	}
+	defer func() { orchestratorLookPath = origLookPath }()
+
+	// Resume specific session on Claude.
+	cmd, _, tool, warnings, err := buildOrchestratorAgentLaunch("claude", nil, true, "sess-123", false, nil)
+	if err != nil {
+		t.Fatalf("claude resume launch: %v", err)
+	}
+	if tool != "claude" || !strings.Contains(cmd, "--resume") || !strings.Contains(cmd, "sess-123") || !strings.Contains(cmd, "--dangerously-skip-permissions") {
+		t.Fatalf("unexpected claude resume command: %q", cmd)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("expected no warnings for wrapped claude with yolo, got %v", warnings)
+	}
+
+	// Continue last on OpenCode (which declares continueArgs in agentRegistry).
+	cmdCont, _, _, _, err := buildOrchestratorAgentLaunch("opencode", nil, false, "", true, nil)
+	if err != nil || !strings.Contains(cmdCont, "--continue") {
+		t.Fatalf("opencode continue launch = (%q, %v)", cmdCont, err)
+	}
+
+	// Passing both resume_session and continue_last fails.
+	if _, _, _, _, err := buildOrchestratorAgentLaunch("claude", nil, false, "sess-123", true, nil); err == nil {
+		t.Fatal("expected error when both resume_session and continue_last are set")
+	}
+
+	// Yolo on pi emits a warning because pi defines no CLI permission flags,
+	// and non-wrapped terminal launch also warns about MCP injection.
+	_, _, _, piWarnings, err := buildOrchestratorAgentLaunch("pi", nil, true, "", false, nil)
+	if err != nil {
+		t.Fatalf("pi launch: %v", err)
+	}
+	joined := strings.Join(piWarnings, " | ")
+	if !strings.Contains(joined, "no CLI auto-approve flag") || !strings.Contains(joined, "does not auto-inject") {
+		t.Fatalf("expected yolo and auto-inject warnings for pi, got %v", piWarnings)
+	}
+
+	// Detached viewport defaults to 140x42 and clamps out-of-range sizes.
+	if cols, rows := resolveOrchestratorViewportSize(0, 0); cols != 140 || rows != 42 {
+		t.Fatalf("default viewport = %dx%d, want 140x42", cols, rows)
+	}
+	if cols, rows := resolveOrchestratorViewportSize(10, 500); cols != 40 || rows != 200 {
+		t.Fatalf("clamped viewport = %dx%d, want 40x200", cols, rows)
+	}
+}
+
 func TestOrchestratorCallerIdentityNormalizationAndBridgeID(t *testing.T) {
 	t.Parallel()
 	windows := []windowSnapshot{
@@ -790,5 +981,55 @@ func TestParseOrchestratorMcpFlag(t *testing.T) {
 	}
 	if _, err := parseOrchestratorMcpFlag("maybe"); err == nil {
 		t.Fatal("expected error for invalid --orchestrator-mcp value")
+	}
+}
+
+func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
+	t.Parallel()
+	// Reject invalid env keys (shell injection protection).
+	for _, badKey := range []string{"", "1BAD", "FOO;id", "FOO BAR", "A-B"} {
+		if _, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/agent"}, map[string]string{badKey: "1"}); err == nil {
+			t.Fatalf("expected error for invalid env key %q", badKey)
+		}
+	}
+
+	posixCmd, err := buildOrchestratorAcpShellCommandForOS(
+		"linux",
+		[]string{"/usr/bin/opencode", "acp", "--note", "it's ok"},
+		map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`},
+	)
+	if err != nil {
+		t.Fatalf("posix command error: %v", err)
+	}
+	if !strings.Contains(posixCmd, `OPENCODE_PERMISSION='{"*":"allow"}'`) ||
+		!strings.Contains(posixCmd, `exec '/usr/bin/opencode' 'acp' '--note'`) {
+		t.Fatalf("unexpected posix command: %q", posixCmd)
+	}
+
+	winCmd, err := buildOrchestratorAcpShellCommandForOS(
+		"windows",
+		[]string{`C:\Program Files\Agent\agent.exe`, "--flag", "a&b | c'd"},
+		map[string]string{"NO_BROWSER": "1"},
+	)
+	if err != nil {
+		t.Fatalf("windows command error: %v", err)
+	}
+	const prefix = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "
+	if !strings.HasPrefix(winCmd, prefix) {
+		t.Fatalf("windows command missing EncodedCommand prefix: %q", winCmd)
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(winCmd, prefix))
+	if err != nil || len(raw)%2 != 0 {
+		t.Fatalf("invalid UTF-16LE base64 payload: err=%v len=%d", err, len(raw))
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
+	}
+	decoded := string(utf16.Decode(units))
+	if !strings.Contains(decoded, "$env:NO_BROWSER='1';") ||
+		!strings.Contains(decoded, `& 'C:\Program Files\Agent\agent.exe' '--flag' 'a&b | c''d';`) ||
+		!strings.Contains(decoded, "$LASTEXITCODE") {
+		t.Fatalf("unexpected decoded Windows PowerShell script: %q", decoded)
 	}
 }

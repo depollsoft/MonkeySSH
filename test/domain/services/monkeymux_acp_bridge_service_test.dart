@@ -3794,6 +3794,60 @@ touch "$HOME/installed"
     expect(wrapped['data'], containsPair('method', 'prompt'));
   });
 
+  test('sends fresh orchestratorMcp in attach hello and fails closed on errors', () async {
+    final client = MockSshClient();
+    final hellos = <Map<String, dynamic>>[];
+    final channels = <_TestChannel>[];
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          late _TestChannel channel;
+          channel = _TestChannel(
+            onWrite: (value) {
+              final decoded = _decodeFrame(utf8.encode(value));
+              if (decoded['type'] != 'hello') return;
+              hellos.add(decoded);
+              channel.addText(
+                _frame({
+                  'version': 1,
+                  'type': 'hello',
+                  'bridgeId': _bridgeId,
+                  'clientId': _otherBridgeId,
+                  'canSend': true,
+                  'bridge': _metadata(),
+                }),
+              );
+            },
+          );
+          channels.add(channel);
+          return channel.session;
+        });
+
+    var readFlag = () async => true;
+    final transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(client),
+      bridgeId: _bridgeId,
+      providerId: 'copilot',
+      orchestratorMcpProvider: () => readFlag(),
+      reconnectBackoff: const [Duration(milliseconds: 10)],
+    );
+    addTearDown(transport.close);
+
+    await _waitUntil(() => hellos.length == 1);
+    expect(hellos[0]['orchestratorMcp'], isTrue);
+
+    // Simulate policy toggled off before reconnect.
+    readFlag = () async => false;
+    await channels.last.stdout.close();
+    await _waitUntil(() => hellos.length == 2);
+    expect(hellos[1]['orchestratorMcp'], isFalse);
+
+    // Simulate storage read error before reconnect -> must fail closed (false).
+    readFlag = () async => throw StateError('db unavailable');
+    await channels.last.stdout.close();
+    await _waitUntil(() => hellos.length == 3);
+    expect(hellos[2]['orchestratorMcp'], isFalse);
+  });
+
   test('input written during reconnect flushes after reattach', () async {
     final client = MockSshClient();
     final channels = <_TestChannel>[];

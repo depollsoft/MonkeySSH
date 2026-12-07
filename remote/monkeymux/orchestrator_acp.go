@@ -3,28 +3,41 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
+	"slices"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	acpOrchestratorTranscriptCommand = "orchestrator_transcript"
-	acpOrchestratorPromptCommand     = "orchestrator_prompt"
-	acpOrchestratorCancelCommand     = "orchestrator_cancel"
+	acpOrchestratorTranscriptCommand  = "orchestrator_transcript"
+	acpOrchestratorPromptCommand      = "orchestrator_prompt"
+	acpOrchestratorCancelCommand      = "orchestrator_cancel"
+	acpOrchestratorConfigureCommand   = "orchestrator_configure"
+	acpOrchestratorInitSessionCommand = "orchestrator_init_session"
+	acpOrchestratorWatchCommand       = "orchestrator_watch"
 
 	orchestratorAcpMaxTranscriptEntries = 200
 	orchestratorAcpMaxTranscriptChars   = 64 * 1024
 	orchestratorAcpMaxPromptWaitSeconds = 60
 	orchestratorAcpMaxPromptBytes       = 256 * 1024
+	orchestratorAcpMaxPendingSummary    = 512
 )
 
 type acpOrchestratorTranscriptRequest struct {
-	MaxEntries int `json:"maxEntries,omitempty"`
-	MaxChars   int `json:"maxChars,omitempty"`
+	MaxEntries   int    `json:"maxEntries,omitempty"`
+	MaxChars     int    `json:"maxChars,omitempty"`
+	SinceSeq     uint64 `json:"sinceSeq,omitempty"`
+	SinceSerial  uint64 `json:"sinceSerial,omitempty"`
+	HasSince     bool   `json:"hasSince,omitempty"`
+	MetadataOnly bool   `json:"metadataOnly,omitempty"`
 }
 
 type acpOrchestratorTranscriptItem struct {
@@ -34,12 +47,81 @@ type acpOrchestratorTranscriptItem struct {
 	Title     string `json:"title,omitempty"`
 	Status    string `json:"status,omitempty"`
 	Text      string `json:"text,omitempty"`
+	Seq       uint64 `json:"seq,omitempty"`
+}
+
+type orchestratorAcpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+type orchestratorAcpElicitationField struct {
+	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+type orchestratorAcpPendingRequest struct {
+	RequestID  string                            `json:"requestId"`
+	Kind       string                            `json:"kind"` // "permission" or "input"
+	SessionID  string                            `json:"sessionId,omitempty"`
+	ToolCallID string                            `json:"toolCallId,omitempty"`
+	Title      string                            `json:"title,omitempty"`
+	ToolKind   string                            `json:"toolKind,omitempty"`
+	Summary    string                            `json:"summary,omitempty"`
+	Options    []orchestratorAcpPermissionOption `json:"options,omitempty"`
+	Message    string                            `json:"message,omitempty"`
+	Mode       string                            `json:"mode,omitempty"`
+	URL        string                            `json:"url,omitempty"`
+	Fields     []orchestratorAcpElicitationField `json:"fields,omitempty"`
+}
+
+type orchestratorAcpOptionChoice struct {
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	Group string `json:"group,omitempty"`
+}
+
+type orchestratorAcpConfigOptionInfo struct {
+	ID           string                        `json:"id"`
+	Name         string                        `json:"name,omitempty"`
+	Category     string                        `json:"category,omitempty"`
+	Kind         string                        `json:"kind"` // "select" or "boolean"
+	CurrentValue any                           `json:"currentValue,omitempty"`
+	Options      []orchestratorAcpOptionChoice `json:"options,omitempty"`
+}
+
+type orchestratorAcpOptionsSnapshot struct {
+	Model                  string                            `json:"model,omitempty"`
+	AvailableModels        []orchestratorAcpOptionChoice     `json:"availableModels,omitempty"`
+	Mode                   string                            `json:"mode,omitempty"`
+	AvailableModes         []orchestratorAcpOptionChoice     `json:"availableModes,omitempty"`
+	ThoughtLevel           string                            `json:"thoughtLevel,omitempty"`
+	AvailableThoughtLevels []orchestratorAcpOptionChoice     `json:"availableThoughtLevels,omitempty"`
+	ConfigOptions          []orchestratorAcpConfigOptionInfo `json:"configOptions,omitempty"`
+}
+
+type orchestratorAcpSubagentInfo struct {
+	SessionID   string `json:"sessionId"`
+	ParentID    string `json:"parentSessionId,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	State       string `json:"state,omitempty"`
+	Active      bool   `json:"active"`
 }
 
 type acpOrchestratorTranscriptResponse struct {
-	Bridge    acpBridgeInfo                   `json:"bridge"`
-	Items     []acpOrchestratorTranscriptItem `json:"items,omitempty"`
-	Truncated bool                            `json:"truncated,omitempty"`
+	Bridge          acpBridgeInfo                   `json:"bridge"`
+	Items           []acpOrchestratorTranscriptItem `json:"items,omitempty"`
+	Truncated       bool                            `json:"truncated,omitempty"`
+	LastSeq         uint64                          `json:"lastSeq,omitempty"`
+	LastSerial      uint64                          `json:"lastSerial,omitempty"`
+	PendingRequests []orchestratorAcpPendingRequest `json:"pendingRequests,omitempty"`
+	Options         *orchestratorAcpOptionsSnapshot `json:"options,omitempty"`
+	Subagents       []orchestratorAcpSubagentInfo   `json:"subagents,omitempty"`
 }
 
 type acpOrchestratorPromptRequest struct {
@@ -77,6 +159,12 @@ func (b *acpBridge) setOrchestratorMcpEnabled(enabled bool) {
 	v := enabled
 	b.mu.Lock()
 	b.orchestratorMcp = &v
+	b.mu.Unlock()
+}
+
+func (b *acpBridge) setDisableChildOrchestratorMcp(disabled bool) {
+	b.mu.Lock()
+	b.disableChildOrchestratorMcp = disabled
 	b.mu.Unlock()
 }
 
@@ -166,7 +254,7 @@ func (b *acpBridge) offersOrchestratorMcp() bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.handoffParent == "" && (b.muxSession != "" || b.muxSocket != "")
+	return !b.disableChildOrchestratorMcp && b.handoffParent == "" && (b.muxSession != "" || b.muxSocket != "")
 }
 
 // injectOrchestratorMcpServer adds the built-in "monkeymux" stdio MCP server
@@ -248,11 +336,15 @@ func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message a
 		_ = json.Unmarshal(message.Data, &req)
 	}
 	maxEntries := req.MaxEntries
-	if maxEntries <= 0 {
-		maxEntries = 40
-	}
-	if maxEntries > orchestratorAcpMaxTranscriptEntries {
-		maxEntries = orchestratorAcpMaxTranscriptEntries
+	if !req.MetadataOnly {
+		if maxEntries <= 0 {
+			maxEntries = 40
+		}
+		if maxEntries > orchestratorAcpMaxTranscriptEntries {
+			maxEntries = orchestratorAcpMaxTranscriptEntries
+		}
+	} else {
+		maxEntries = 0
 	}
 	maxChars := req.MaxChars
 	if maxChars <= 0 {
@@ -261,7 +353,7 @@ func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message a
 	if maxChars > orchestratorAcpMaxTranscriptChars {
 		maxChars = orchestratorAcpMaxTranscriptChars
 	}
-	resp := b.orchestratorTranscriptSnapshot(maxEntries, maxChars)
+	resp := b.orchestratorTranscriptSnapshotWithOptions(req, maxEntries, maxChars)
 	data, err := json.Marshal(resp)
 	if err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -282,76 +374,163 @@ type extractedOrchestratorTranscriptItem struct {
 	item      acpOrchestratorTranscriptItem
 	messageID string
 	isDelta   bool
+	seq       uint64
+	serial    uint64
+}
+
+// truncateOrchestratorTranscriptItem caps both Title and Text against the same
+// remaining byte budget so oversized tool-call titles cannot escape max_chars.
+func truncateOrchestratorTranscriptItem(item *acpOrchestratorTranscriptItem, limit int) {
+	if limit <= 0 {
+		item.Title = ""
+		item.Text = ""
+		return
+	}
+	if len(item.Title)+len(item.Text) <= limit {
+		return
+	}
+	if item.Text == "" {
+		item.Title = trimUTF8Prefix(item.Title, limit)
+		return
+	}
+	if item.Title == "" {
+		item.Text = trimUTF8Suffix(item.Text, limit)
+		return
+	}
+	titleBudget := max(limit/3, limit-len(item.Text))
+	if titleBudget > limit {
+		titleBudget = limit
+	}
+	if len(item.Title) > titleBudget {
+		item.Title = trimUTF8Prefix(item.Title, titleBudget)
+	}
+	textBudget := limit - len(item.Title)
+	if len(item.Text) > textBudget {
+		item.Text = trimUTF8Suffix(item.Text, textBudget)
+	}
 }
 
 func (b *acpBridge) orchestratorTranscriptSnapshot(maxEntries, maxChars int) acpOrchestratorTranscriptResponse {
+	return b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, maxEntries, maxChars)
+}
+
+func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
+	req acpOrchestratorTranscriptRequest,
+	maxEntries int,
+	maxChars int,
+) acpOrchestratorTranscriptResponse {
 	b.mu.Lock()
 	info := b.snapshotLocked()
+	lastSeq := b.nextSequence
+	lastSerial := b.transcript.serial
+	pendingRequests := b.extractOrchestratorPendingRequestsLocked()
+	optionsSnap := b.snapshotOrchestratorOptionsLocked(info.SessionID)
+	subagents := b.snapshotOrchestratorSubagentsLocked(b.clock())
+
 	type trackedItem struct {
 		item      acpOrchestratorTranscriptItem
 		messageID string
 		isDelta   bool
+		seq       uint64
+		serial    uint64
 	}
 	type msgKey struct {
 		role      string
 		sessionID string
 		messageID string
 	}
-	tracked := make([]trackedItem, 0, len(b.transcript.entries))
-	byMessageID := map[msgKey]int{}
-	for _, entry := range b.transcript.entries {
-		if b.stagedLoadLocked(entry) != nil {
-			continue
-		}
-		extracted, ok := extractOrchestratorTranscriptItem(entry)
-		if !ok {
-			continue
-		}
-		if extracted.item.Kind == "message" {
-			if extracted.messageID != "" {
-				key := msgKey{
-					role:      extracted.item.Role,
-					sessionID: extracted.item.SessionID,
-					messageID: extracted.messageID,
-				}
-				if idx, exists := byMessageID[key]; exists {
-					if extracted.isDelta {
-						tracked[idx].item.Text += extracted.item.Text
-					} else {
-						// Whole-message ACP v2 updates replace earlier snapshots
-						// for the same messageId in place.
-						tracked[idx].item.Text = extracted.item.Text
-						tracked[idx].isDelta = false
-					}
-					continue
-				}
-				byMessageID[key] = len(tracked)
-				tracked = append(tracked, trackedItem(extracted))
+	var tracked []trackedItem
+	if !req.MetadataOnly {
+		tracked = make([]trackedItem, 0, len(b.transcript.entries))
+		byMessageID := map[msgKey]int{}
+		for _, entry := range b.transcript.entries {
+			if b.stagedLoadLocked(entry) != nil {
 				continue
 			}
-			// Coalesce consecutive streaming chunks without messageId only when
-			// both the prior and new item are untagged deltas of the same role/session.
-			if extracted.isDelta {
-				if n := len(tracked); n > 0 &&
-					tracked[n-1].isDelta &&
-					tracked[n-1].messageID == "" &&
-					tracked[n-1].item.Kind == "message" &&
-					tracked[n-1].item.Role == extracted.item.Role &&
-					tracked[n-1].item.SessionID == extracted.item.SessionID {
-					tracked[n-1].item.Text += extracted.item.Text
+			extracted, ok := extractOrchestratorTranscriptItem(entry)
+			if !ok {
+				continue
+			}
+			extracted.seq = entry.sequence
+			extracted.serial = entry.serial
+			if extracted.item.Kind == "message" {
+				if extracted.messageID != "" {
+					key := msgKey{
+						role:      extracted.item.Role,
+						sessionID: extracted.item.SessionID,
+						messageID: extracted.messageID,
+					}
+					if idx, exists := byMessageID[key]; exists {
+						if extracted.isDelta {
+							tracked[idx].item.Text += extracted.item.Text
+						} else {
+							// Whole-message ACP v2 updates replace earlier snapshots
+							// for the same messageId in place.
+							tracked[idx].item.Text = extracted.item.Text
+							tracked[idx].isDelta = false
+						}
+						if extracted.seq > tracked[idx].seq {
+							tracked[idx].seq = extracted.seq
+						}
+						if extracted.serial > tracked[idx].serial {
+							tracked[idx].serial = extracted.serial
+						}
+						continue
+					}
+					byMessageID[key] = len(tracked)
+					tracked = append(tracked, trackedItem(extracted))
 					continue
 				}
+				// Coalesce consecutive streaming chunks without messageId only when
+				// both the prior and new item are untagged deltas of the same role/session.
+				if extracted.isDelta {
+					if n := len(tracked); n > 0 &&
+						tracked[n-1].isDelta &&
+						tracked[n-1].messageID == "" &&
+						tracked[n-1].item.Kind == "message" &&
+						tracked[n-1].item.Role == extracted.item.Role &&
+						tracked[n-1].item.SessionID == extracted.item.SessionID {
+						tracked[n-1].item.Text += extracted.item.Text
+						if extracted.seq > tracked[n-1].seq {
+							tracked[n-1].seq = extracted.seq
+						}
+						if extracted.serial > tracked[n-1].serial {
+							tracked[n-1].serial = extracted.serial
+						}
+						continue
+					}
+				}
 			}
+			tracked = append(tracked, trackedItem(extracted))
 		}
-		tracked = append(tracked, trackedItem(extracted))
 	}
 	b.mu.Unlock()
+
+	if req.MetadataOnly {
+		return acpOrchestratorTranscriptResponse{
+			Bridge:          info,
+			LastSeq:         lastSeq,
+			LastSerial:      lastSerial,
+			PendingRequests: pendingRequests,
+			Options:         optionsSnap,
+			Subagents:       subagents,
+		}
+	}
 
 	items := make([]acpOrchestratorTranscriptItem, 0, len(tracked))
 	for _, t := range tracked {
 		if t.item.Kind == "message" && strings.TrimSpace(t.item.Text) == "" {
 			continue
 		}
+		if req.HasSince {
+			// Include items either newly added since the previous snapshot
+			// (serial >= sinceSerial) or updated by later streamed chunks
+			// (seq > sinceSeq).
+			if t.seq <= req.SinceSeq && t.serial < req.SinceSerial {
+				continue
+			}
+		}
+		t.item.Seq = t.seq
 		items = append(items, t.item)
 	}
 
@@ -367,10 +546,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshot(maxEntries, maxChars int) acp
 		itemLen := len(item.Text) + len(item.Title) + 32
 		if totalChars+itemLen > maxChars {
 			if len(kept) == 0 && maxChars > 64 {
-				limit := maxChars - 32
-				if len(item.Text) > limit {
-					item.Text = trimUTF8Suffix(item.Text, limit)
-				}
+				truncateOrchestratorTranscriptItem(&item, maxChars-32)
 				kept = append(kept, item)
 			}
 			truncated = true
@@ -384,10 +560,337 @@ func (b *acpBridge) orchestratorTranscriptSnapshot(maxEntries, maxChars int) acp
 		kept[i], kept[j] = kept[j], kept[i]
 	}
 	return acpOrchestratorTranscriptResponse{
-		Bridge:    info,
-		Items:     kept,
-		Truncated: truncated,
+		Bridge:          info,
+		Items:           kept,
+		Truncated:       truncated,
+		LastSeq:         lastSeq,
+		LastSerial:      lastSerial,
+		PendingRequests: pendingRequests,
+		Options:         optionsSnap,
+		Subagents:       subagents,
 	}
+}
+
+func (b *acpBridge) observeSessionOptionsSetupLocked(sessionID string, rawResult json.RawMessage) {
+	if sessionID == "" || len(rawResult) == 0 {
+		return
+	}
+	parsed := parseHandoffSessionOptions(rawResult)
+	if !parsed.hasAny() {
+		return
+	}
+	if b.sessionOptions == nil {
+		b.sessionOptions = map[string]handoffSessionOptions{}
+	}
+	b.sessionOptions[sessionID] = parsed
+	b.bumpOptionsUpdateLocked()
+}
+
+func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, params json.RawMessage) {
+	if sessionID == "" {
+		sessionID = b.sessionID
+	}
+	if sessionID == "" {
+		return
+	}
+	var notification struct {
+		Update struct {
+			CurrentModelID string            `json:"currentModelId"`
+			ModelID        string            `json:"modelId"`
+			CurrentModeID  string            `json:"currentModeId"`
+			ModeID         string            `json:"modeId"`
+			ConfigOptions  []json.RawMessage `json:"configOptions"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &notification) != nil {
+		return
+	}
+	if b.sessionOptions == nil {
+		b.sessionOptions = map[string]handoffSessionOptions{}
+	}
+	opts := b.sessionOptions[sessionID]
+	changed := false
+	switch kind {
+	case "current_model_update":
+		reported := strings.TrimSpace(cmp.Or(notification.Update.CurrentModelID, notification.Update.ModelID))
+		if reported != "" {
+			opts.hasLegacyModels = true
+			opts.legacyModel = reported
+			if spec := opts.modelSpec(); spec.optionID != "" {
+				opts.setSelectCurrent(spec.optionID, reported)
+			}
+			changed = true
+		}
+	case "current_mode_update":
+		reported := strings.TrimSpace(cmp.Or(notification.Update.CurrentModeID, notification.Update.ModeID))
+		if reported != "" {
+			opts.hasLegacyModes = true
+			opts.legacyMode = reported
+			if spec := opts.modeSpec(); spec.optionID != "" {
+				opts.setSelectCurrent(spec.optionID, reported)
+			}
+			changed = true
+		}
+	case "config_option_update":
+		if len(notification.Update.ConfigOptions) > 0 {
+			opts.mergeConfigOptions(notification.Update.ConfigOptions)
+			changed = true
+		}
+	}
+	if changed {
+		b.sessionOptions[sessionID] = opts
+		b.bumpOptionsUpdateLocked()
+	}
+}
+
+func (b *acpBridge) bumpOptionsUpdateLocked() {
+	b.optionsSeq++
+	if b.optionsUpdateCh != nil {
+		close(b.optionsUpdateCh)
+		b.optionsUpdateCh = nil
+	}
+}
+
+func toOrchestratorOptionChoices(options []handoffModelOption) []orchestratorAcpOptionChoice {
+	if len(options) == 0 {
+		return nil
+	}
+	out := make([]orchestratorAcpOptionChoice, 0, len(options))
+	for _, opt := range options {
+		out = append(out, orchestratorAcpOptionChoice{
+			ID:    opt.id,
+			Name:  opt.name,
+			Group: opt.groupName,
+		})
+	}
+	return out
+}
+
+func (b *acpBridge) snapshotOrchestratorOptionsLocked(sessionID string) *orchestratorAcpOptionsSnapshot {
+	if len(b.sessionOptions) == 0 {
+		return nil
+	}
+	opts, ok := b.sessionOptions[sessionID]
+	if !ok {
+		opts, ok = b.sessionOptions[b.sessionID]
+	}
+	if !ok || !opts.hasAny() {
+		return nil
+	}
+	modelSpec := opts.modelSpec()
+	modeSpec := opts.modeSpec()
+	thoughtSpec := opts.thoughtLevelSpec()
+	snap := &orchestratorAcpOptionsSnapshot{
+		Model:                  modelSpec.current,
+		AvailableModels:        toOrchestratorOptionChoices(modelSpec.options),
+		Mode:                   modeSpec.current,
+		AvailableModes:         toOrchestratorOptionChoices(modeSpec.options),
+		ThoughtLevel:           thoughtSpec.current,
+		AvailableThoughtLevels: toOrchestratorOptionChoices(thoughtSpec.options),
+	}
+	if len(opts.configOptions) > 0 {
+		snap.ConfigOptions = make([]orchestratorAcpConfigOptionInfo, 0, len(opts.configOptions))
+		for _, opt := range opts.configOptions {
+			entry := orchestratorAcpConfigOptionInfo{
+				ID:       opt.id,
+				Name:     opt.name,
+				Category: opt.category,
+				Kind:     opt.kind,
+				Options:  toOrchestratorOptionChoices(opt.options),
+			}
+			if opt.kind == "boolean" && opt.hasBool {
+				entry.CurrentValue = opt.currentBool
+			} else if opt.currentStr != "" {
+				entry.CurrentValue = opt.currentStr
+			}
+			snap.ConfigOptions = append(snap.ConfigOptions, entry)
+		}
+	}
+	return snap
+}
+
+func (b *acpBridge) snapshotOrchestratorSubagentsLocked(now time.Time) []orchestratorAcpSubagentInfo {
+	if len(b.childAssociations) == 0 && len(b.subagents) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]orchestratorAcpSubagentInfo, 0, len(b.childAssociations))
+	for _, rawChild := range b.childAssociations {
+		child := b.primedChildLocked(rawChild, now)
+		id := child.Update.Child
+		if id == "" {
+			continue
+		}
+		seen[id] = struct{}{}
+		state := acpSubagentStateName(child.Update.State)
+		activity, tracked := b.subagents[id]
+		active := tracked && b.subagentActiveLocked(activity, now)
+		var title, desc string
+		if len(child.Update.Title) > 0 {
+			_ = json.Unmarshal(child.Update.Title, &title)
+		}
+		if len(child.Update.Description) > 0 {
+			_ = json.Unmarshal(child.Update.Description, &desc)
+		}
+		out = append(out, orchestratorAcpSubagentInfo{
+			SessionID:   id,
+			ParentID:    child.Parent,
+			Title:       strings.TrimSpace(title),
+			Description: strings.TrimSpace(desc),
+			State:       state,
+			Active:      active,
+		})
+	}
+	for id, activity := range b.subagents {
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		active := b.subagentActiveLocked(activity, now)
+		state := "unknown"
+		if active {
+			state = "running"
+		}
+		out = append(out, orchestratorAcpSubagentInfo{
+			SessionID: id,
+			ParentID:  activity.root,
+			State:     state,
+			Active:    active,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Active != out[j].Active {
+			return out[i].Active
+		}
+		return out[i].SessionID < out[j].SessionID
+	})
+	return out
+}
+
+func (b *acpBridge) extractOrchestratorPendingRequestsLocked() []orchestratorAcpPendingRequest {
+	if len(b.pendingRequests) == 0 {
+		return nil
+	}
+	out := make([]orchestratorAcpPendingRequest, 0, len(b.pendingRequests))
+	for _, event := range b.replay {
+		if event.pendingID == "" || event.message.Type != "output" {
+			continue
+		}
+		if _, pending := b.pendingRequests[event.pendingID]; !pending {
+			continue
+		}
+		if parsed, ok := parseOrchestratorPendingRequest(event.pendingID, event.message.Data); ok {
+			out = append(out, parsed)
+		}
+	}
+	return out
+}
+
+func parseOrchestratorPendingRequest(requestID string, raw json.RawMessage) (orchestratorAcpPendingRequest, bool) {
+	envelope := parseAcpEnvelope(raw)
+	switch envelope.method {
+	case acpPermissionRequestMethod:
+		var params struct {
+			SessionID string `json:"sessionId"`
+			ToolCall  struct {
+				ToolCallID string          `json:"toolCallId"`
+				Title      string          `json:"title"`
+				Kind       string          `json:"kind"`
+				RawInput   json.RawMessage `json:"rawInput"`
+			} `json:"toolCall"`
+			Options []struct {
+				OptionID string `json:"optionId"`
+				Name     string `json:"name"`
+				Kind     string `json:"kind"`
+			} `json:"options"`
+		}
+		if json.Unmarshal(envelope.Params, &params) != nil {
+			return orchestratorAcpPendingRequest{
+				RequestID: requestID,
+				Kind:      "permission",
+			}, true
+		}
+		opts := make([]orchestratorAcpPermissionOption, 0, len(params.Options))
+		for _, opt := range params.Options {
+			opts = append(opts, orchestratorAcpPermissionOption{
+				OptionID: strings.TrimSpace(opt.OptionID),
+				Name:     strings.TrimSpace(opt.Name),
+				Kind:     strings.TrimSpace(opt.Kind),
+			})
+		}
+		return orchestratorAcpPendingRequest{
+			RequestID:  requestID,
+			Kind:       "permission",
+			SessionID:  strings.TrimSpace(params.SessionID),
+			ToolCallID: strings.TrimSpace(params.ToolCall.ToolCallID),
+			Title:      trimUTF8Prefix(strings.TrimSpace(params.ToolCall.Title), 256),
+			ToolKind:   strings.TrimSpace(params.ToolCall.Kind),
+			Summary:    summarizeAcpRawInput(params.ToolCall.RawInput),
+			Options:    opts,
+		}, true
+	case acpElicitationMethod:
+		var params struct {
+			SessionID       string `json:"sessionId"`
+			Message         string `json:"message"`
+			Mode            string `json:"mode"`
+			URL             string `json:"url"`
+			RequestedSchema struct {
+				Required   []string `json:"required"`
+				Properties map[string]struct {
+					Type        string `json:"type"`
+					Title       string `json:"title"`
+					Description string `json:"description"`
+				} `json:"properties"`
+			} `json:"requestedSchema"`
+		}
+		if json.Unmarshal(envelope.Params, &params) != nil {
+			return orchestratorAcpPendingRequest{
+				RequestID: requestID,
+				Kind:      "input",
+			}, true
+		}
+		fields := make([]orchestratorAcpElicitationField, 0, len(params.RequestedSchema.Properties))
+		for name, prop := range params.RequestedSchema.Properties {
+			fields = append(fields, orchestratorAcpElicitationField{
+				Name:        name,
+				Type:        prop.Type,
+				Title:       trimUTF8Prefix(strings.TrimSpace(prop.Title), 128),
+				Description: trimUTF8Prefix(strings.TrimSpace(prop.Description), 256),
+				Required:    slices.Contains(params.RequestedSchema.Required, name),
+			})
+		}
+		sort.Slice(fields, func(i, j int) bool { return fields[i].Name < fields[j].Name })
+		return orchestratorAcpPendingRequest{
+			RequestID: requestID,
+			Kind:      "input",
+			SessionID: strings.TrimSpace(params.SessionID),
+			Message:   trimUTF8Prefix(strings.TrimSpace(params.Message), orchestratorAcpMaxPendingSummary),
+			Mode:      strings.TrimSpace(params.Mode),
+			URL:       trimUTF8Prefix(strings.TrimSpace(params.URL), 256),
+			Fields:    fields,
+		}, true
+	default:
+		return orchestratorAcpPendingRequest{}, false
+	}
+}
+
+func summarizeAcpRawInput(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(trimmed, &obj) == nil {
+		for _, key := range []string{"command", "cmd", "path", "file_path", "filePath", "url", "query", "description"} {
+			if val, ok := obj[key].(string); ok && strings.TrimSpace(val) != "" {
+				return trimUTF8Prefix(fmt.Sprintf("%s: %s", key, strings.TrimSpace(val)), orchestratorAcpMaxPendingSummary)
+			}
+		}
+	}
+	compact := strings.Join(strings.Fields(string(trimmed)), " ")
+	if compact == "{}" || compact == "[]" {
+		return ""
+	}
+	return trimUTF8Prefix(compact, orchestratorAcpMaxPendingSummary)
 }
 
 func extractAcpEntryMessageID(entry *acpTranscriptEntry) string {
@@ -668,25 +1171,32 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 		res acpHostTurnResult
 		err error
 	}
-	dispatched := make(chan struct{}, 1)
+	dispatched := make(chan struct{})
+	var dispatchedFlag atomic.Bool
+	var peerCancelled atomic.Bool
+	dispatchCtx, cancelDispatch := context.WithCancel(context.Background())
+	turnCtx, cancelTurn := context.WithCancel(context.Background())
 	done := make(chan promptOutcome, 1)
 	go func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		defer cancelDispatch()
+		defer cancelTurn()
 		go func() {
 			select {
 			case <-b.done:
-				cancel()
-			case <-ctx.Done():
+				cancelDispatch()
+				cancelTurn()
+			case <-turnCtx.Done():
 			}
 		}()
-		res, err := b.hostPromptInternal(ctx, sessionID, req.Text, b.isOrchestratorMcpEnabled, func() {
-			select {
-			case dispatched <- struct{}{}:
-			default:
+		beforeSend := func() bool {
+			return !peerCancelled.Load() && b.isOrchestratorMcpEnabled()
+		}
+		res, err := b.hostPromptWithDispatchContext(dispatchCtx, turnCtx, sessionID, req.Text, beforeSend, func() {
+			if dispatchedFlag.CompareAndSwap(false, true) {
+				close(dispatched)
 			}
 		})
-		if errors.Is(err, errAcpHostPromptAborted) {
+		if errors.Is(err, errAcpHostPromptAborted) && !peerCancelled.Load() {
 			err = errors.New(orchestratorMcpDisabledErrMsg)
 		}
 		done <- promptOutcome{res: res, err: err}
@@ -759,11 +1269,19 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 				}
 			}
 		case <-timer.C:
+			status := "queued"
+			if dispatchedFlag.Load() {
+				status = "running"
+			}
 			resp = acpOrchestratorPromptResponse{
-				Status:    "running",
+				Status:    status,
 				SessionID: sessionID,
 			}
 		case <-peerClosed:
+			// Cancel pending dispatch if the prompt has not started yet, while
+			// leaving any already-dispatched turn untouched.
+			peerCancelled.Store(true)
+			cancelDispatch()
 			return
 		}
 	}
@@ -892,11 +1410,22 @@ func acpBridgeTranscript(
 	maxEntries int,
 	maxChars int,
 ) (acpOrchestratorTranscriptResponse, error) {
+	return acpBridgeTranscriptWithRequest(ctx, bridgeID, acpOrchestratorTranscriptRequest{
+		MaxEntries: maxEntries,
+		MaxChars:   maxChars,
+	})
+}
+
+func acpBridgeTranscriptWithRequest(
+	ctx context.Context,
+	bridgeID string,
+	req acpOrchestratorTranscriptRequest,
+) (acpOrchestratorTranscriptResponse, error) {
 	raw, err := acpBridgeOrchestratorCall(
 		ctx,
 		bridgeID,
 		acpOrchestratorTranscriptCommand,
-		acpOrchestratorTranscriptRequest{MaxEntries: maxEntries, MaxChars: maxChars},
+		req,
 		5*time.Second,
 	)
 	if err != nil {

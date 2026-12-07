@@ -332,38 +332,52 @@ wrapped terminal agent launches:
   `--session`, and `--window` flags, and falls back to the sole running session
   when only one exists.
 - **Opt-in / per-host control.** MonkeySSH configures this per host (off by
-  default) via `monkeymux attach --orchestrator-mcp on|off` and live
-  `set_orchestrator_mcp` control updates, persisted in the host's runtime
-  directory (`orchestrator-mcp-policy.json`). Toggling it on or off takes
-  effect immediately across all sessions on that host (including detached
-  sessions, already-open terminal windows, already-running `monkeymux mcp`
-  processes, and live or upgrade-restored native ACP bridges). Standalone CLI
-  users can also set `MONKEYMUX_ORCHESTRATOR_MCP=0` in the environment or pass
+  default) via `monkeymux attach --orchestrator-mcp on|off`, ACP attach `hello`
+  handshakes (`orchestratorMcp`), and live `set_orchestrator_mcp` control
+  updates, persisted in the host's runtime directory
+  (`orchestrator-mcp-policy.json`). Toggling it on or off takes effect
+  immediately across all sessions on that host (including detached sessions,
+  already-open terminal windows, already-running `monkeymux mcp` processes, and
+  live or upgrade-restored native ACP bridges). Standalone CLI users can also
+  set `MONKEYMUX_ORCHESTRATOR_MCP=0` in the environment or pass
   `orchestrator_mcp: false` to `create_window` / `create_session` for leaf
-  workers.
+  workers (terminal or native ACP).
 
 Tools exposed by `monkeymux mcp`:
 
-- `list_sessions`, `create_session`, `kill_session` for session management.
-- `list_available_agents` to check which coding agents are installed on `PATH`.
+- `list_sessions`, `create_session`, `kill_session` for session management
+  (including optional `cols`/`rows` detached viewport sizing).
+- `list_available_agents` to check installed coding agents, their terminal and
+  native ACP capabilities, auto-MCP injection, and YOLO support, plus
+  `list_recent_sessions` to discover recent resumable sessions on the host.
 - `list_windows` for unified per-window progress across terminal windows (OSC
   7501 program status, OSC 9;4 progress, background notifications, idle time)
-  and native ACP windows (in-flight turns, active subagents, pending
-  permissions/questions), plus optional output previews.
-- `create_window` to open a shell, command, or coding agent window (in the
-  background by default so the active window stays undisturbed, with optional
-  `yolo`, `env`, `cwd`, and initial `prompt`).
-- `select_window`, `rename_window`, `close_window` (closing the caller's own
-  window requires `allow_self: true`).
-- `read_window` for plain-text terminal screen and scrollback or native ACP
-  status and recent transcript items.
+  and native ACP windows (in-flight turns, active subagents with names/states,
+  current model/mode/config options, and pending permission/elicitation prompt
+  details), plus optional output previews.
+- `create_window` to open a terminal window (`kind: "terminal"`, default) or
+  initialized native ACP window (`kind: "acp"`), in the background by default,
+  with optional `yolo`, `resume_session` / `continue_last`, `model`, `mode`,
+  `thought_level`, `config_options`, `cols`/`rows`, `env`, `cwd`,
+  `orchestrator_mcp`, and initial `prompt`.
+- `configure_window` (switch `model`, `mode`, `thought_level`, or
+  `config_options` on a live native ACP window), `resize_window` (set explicit
+  terminal `cols`/`rows`), `select_window`, `rename_window`, and `close_window`
+  (closing the caller's own window requires `allow_self: true`).
+- `read_window` for plain-text terminal screen/scrollback or native ACP
+  status, options, subagents, pending requests, and transcript items, with
+  incremental `since_cursor` deltas and regex `pattern` filtering.
 - `send_prompt` (auto-frames bracketed paste on terminals with DEC mode 2004
   enabled, or sends `hostPrompt` on native ACP windows, with optional
   `wait_seconds`), `send_keys` (named keys, control shortcuts, or `session/cancel`
   on native ACP windows), and `broadcast_prompt`.
-- `wait_for_windows` to wait for `any` or `all` target windows to settle idle,
-  block on a permission or question, match a regex pattern, emit new activity,
-  or close.
+- `wait_for_windows` (blocking wait for `any` or `all` target windows to settle
+  idle, block on a permission or question, match a regex pattern, emit new
+  activity, or close), `watch_windows` (asynchronous background watch for
+  native ACP orchestrators that wakes the calling chat with a MonkeySSH host
+  prompt when matched or timed out), and `notify_user` (explicit E2EE push
+  notification to registered MonkeySSH devices, respecting per-device
+  preferences, attendance suppression, and rate budgets).
 
 ### Any-agent chat
 

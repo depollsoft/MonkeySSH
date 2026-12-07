@@ -346,6 +346,9 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       sessionProvider: () => _sessionResolver(hostId),
       bridgeId: bridgeId,
       providerId: providerId,
+      orchestratorMcpProvider: _agentFeaturesReader == null
+          ? null
+          : () async => (await _agentFeaturesReader(hostId)).agentOrchestrator,
       lastAcknowledgedSequence: lastAcknowledgedSequence,
       takeOver: takeOver,
     );

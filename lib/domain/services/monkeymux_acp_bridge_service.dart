@@ -979,6 +979,7 @@ final class MonkeyMuxAcpBridgeService {
     required Future<SshSession> Function() sessionProvider,
     required String bridgeId,
     required String providerId,
+    Future<bool?> Function()? orchestratorMcpProvider,
     List<Duration> reconnectBackoff = const [
       Duration(milliseconds: 200),
       Duration(milliseconds: 500),
@@ -1009,6 +1010,7 @@ final class MonkeyMuxAcpBridgeService {
       sessionProvider: sessionProvider,
       bridgeId: bridgeId,
       providerHash: _providerHash(providerId),
+      orchestratorMcpProvider: orchestratorMcpProvider,
       diagnostics: _diagnostics,
       reconnectBackoff: reconnectBackoff,
       handshakeTimeout: handshakeTimeout,
@@ -1191,6 +1193,7 @@ final class MonkeyMuxAcpTransport
     required Future<SshSession> Function() sessionProvider,
     required String bridgeId,
     required String providerHash,
+    required Future<bool?> Function()? orchestratorMcpProvider,
     required DiagnosticsLogger diagnostics,
     required List<Duration> reconnectBackoff,
     required Duration handshakeTimeout,
@@ -1206,6 +1209,7 @@ final class MonkeyMuxAcpTransport
        _sessionProvider = sessionProvider,
        _bridgeId = bridgeId,
        _providerHash = providerHash,
+       _orchestratorMcpProvider = orchestratorMcpProvider,
        _diagnostics = diagnostics,
        _reconnectBackoff = List.unmodifiable(reconnectBackoff),
        _handshakeTimeout = handshakeTimeout,
@@ -1235,6 +1239,7 @@ final class MonkeyMuxAcpTransport
   final Future<SshSession> Function() _sessionProvider;
   final String _bridgeId;
   final String _providerHash;
+  final Future<bool?> Function()? _orchestratorMcpProvider;
   final DiagnosticsLogger _diagnostics;
   final List<Duration> _reconnectBackoff;
   final Duration _handshakeTimeout;
@@ -1599,6 +1604,18 @@ final class MonkeyMuxAcpTransport
   @override
   Future<void> close() => _closeFuture ??= _closeLocal();
 
+  Future<bool?> _readOrchestratorMcpFlag() async {
+    final provider = _orchestratorMcpProvider;
+    if (provider == null) return null;
+    try {
+      return await provider();
+    } on Object {
+      // Fail closed when reading the per-host workspace orchestrator flag
+      // fails so a reconnect never leaves orchestration enabled unexpectedly.
+      return false;
+    }
+  }
+
   Future<void> _openChannel() async {
     if (_closed || _terminalFailure) return;
     final generation = ++_generation;
@@ -1614,6 +1631,8 @@ final class MonkeyMuxAcpTransport
         session,
         priority: SshExecPriority.normal,
       );
+      if (_closed || _terminalFailure || generation != _generation) return;
+      final orchestratorMcp = await _readOrchestratorMcpFlag();
       if (_closed || _terminalFailure || generation != _generation) return;
       channel = await _openMonkeyMuxChannel(
         session,
@@ -1688,6 +1707,7 @@ final class MonkeyMuxAcpTransport
         'clientToken': _clientToken,
         if (_takeOverRequested) 'takeover': true,
         'previousClientId': ?_lastWriterClientId,
+        'orchestratorMcp': ?orchestratorMcp,
       });
       // The bridge may act on this hello even if its reply is lost, so a
       // reconnect asks again only through a deliberate take over.
