@@ -602,6 +602,136 @@ void main() {
         await rebound.close();
       }
     });
+
+    test('reports port conflict and releases partial listener when one localhost family is occupied', () async {
+      final eaddrinuse = Platform.isWindows
+          ? 10048
+          : (Platform.isMacOS || Platform.isIOS ? 48 : 98);
+
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final callbackPort = probe.port;
+      await probe.close();
+
+      var simulateV6Conflict = true;
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        bindServerSocket: (address, port, {bool v6Only = false}) async {
+          if (simulateV6Conflict && address == InternetAddress.loopbackIPv6) {
+            throw SocketException(
+              'Address already in use',
+              osError: OSError('Address already in use', eaddrinuse),
+            );
+          }
+          return ServerSocket.bind(address, port, v6Only: v6Only);
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+
+      final authUri = Uri.parse(
+        'https://auth.example.com/authorize'
+        '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+      );
+      final conflictResult = await session.openUrl(authUri);
+      expect(conflictResult.launched, isTrue);
+      expect(conflictResult.hasLoopbackTarget, isTrue);
+      expect(conflictResult.loopbackForwarded, isFalse);
+      expect(conflictResult.loopbackBindFailed, isTrue);
+      expect(conflictResult.usedInAppBrowser, isFalse);
+      expect(session.hasActiveLoopbackForward, isFalse);
+
+      // The partially bound IPv4 listener must have been released so the
+      // port is not left occupied and retrying after freeing IPv6 succeeds.
+      final probeAgain = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        callbackPort,
+      );
+      await probeAgain.close();
+
+      simulateV6Conflict = false;
+      final retryResult = await session.openUrl(authUri);
+      expect(retryResult.launched, isTrue);
+      expect(retryResult.loopbackForwarded, isTrue);
+      expect(retryResult.loopbackBindFailed, isFalse);
+      expect(session.hasActiveLoopbackForward, isTrue);
+    });
+
+    test('reports port conflict when IPv4 is occupied on localhost without binding IPv6', () async {
+      final ipv4Blocker = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(ipv4Blocker.close);
+      final callbackPort = ipv4Blocker.port;
+
+      final attemptedAddresses = <InternetAddress>[];
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        bindServerSocket: (address, port, {bool v6Only = false}) {
+          attemptedAddresses.add(address);
+          return ServerSocket.bind(address, port, v6Only: v6Only);
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.macOS,
+      );
+      addTearDown(session.close);
+
+      final authUri = Uri.parse(
+        'https://auth.example.com/authorize'
+        '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+      );
+      final result = await session.openUrl(authUri);
+      expect(result.loopbackForwarded, isFalse);
+      expect(result.loopbackBindFailed, isTrue);
+      expect(session.hasActiveLoopbackForward, isFalse);
+      expect(attemptedAddresses, [InternetAddress.loopbackIPv4]);
+    });
+
+    test(
+      'succeeds on localhost when IPv6 loopback is unavailable on this host',
+      () async {
+        final unavailableCodes = Platform.isWindows
+            ? const [10047, 10049]
+            : (Platform.isMacOS || Platform.isIOS
+                  ? const [47, 49]
+                  : const [97, 99]);
+
+        for (final code in unavailableCodes) {
+          final probe = await ServerSocket.bind(
+            InternetAddress.loopbackIPv4,
+            0,
+          );
+          final callbackPort = probe.port;
+          await probe.close();
+
+          final session = AcpAuthBrowserSession(
+            remoteConnector: (_, _) async => _FakeForwardChannel(),
+            bindServerSocket: (address, port, {bool v6Only = false}) {
+              if (address == InternetAddress.loopbackIPv6) {
+                throw SocketException(
+                  'IPv6 unavailable',
+                  osError: OSError('IPv6 unavailable', code),
+                );
+              }
+              return ServerSocket.bind(address, port, v6Only: v6Only);
+            },
+            urlLauncher: (_, {required mode}) async => true,
+            platform: TargetPlatform.macOS,
+          );
+
+          final authUri = Uri.parse(
+            'https://auth.example.com/authorize'
+            '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+          );
+          final result = await session.openUrl(authUri);
+          expect(result.loopbackForwarded, isTrue);
+          expect(result.loopbackBindFailed, isFalse);
+          expect(session.hasActiveLoopbackForward, isTrue);
+          await session.close();
+        }
+      },
+    );
   });
 
   group('AcpSessionManager device browser redirection', () {

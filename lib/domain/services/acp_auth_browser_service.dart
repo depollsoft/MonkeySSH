@@ -23,6 +23,31 @@ const acpAuthMaxUrlLength = 8192;
 const _maxLoopbackTargetsPerUrl = 4;
 const _maxQueryDecodeDepth = 2;
 
+/// Returns true only when [error] is an OS socket error indicating that the
+/// requested loopback address family is unavailable on this host (as opposed
+/// to a port conflict like `EADDRINUSE` or permission failure like `EACCES`).
+bool _isAddressFamilyUnavailableError(Object error) {
+  if (error is! SocketException) return false;
+  final code = error.osError?.errorCode;
+  if (code == null || code == OSError.noErrorCode) return false;
+  if (Platform.isMacOS || Platform.isIOS) {
+    // Darwin: EPROTONOSUPPORT (43), EPFNOSUPPORT (46), EAFNOSUPPORT (47),
+    // EADDRNOTAVAIL (49).
+    return code == 43 || code == 46 || code == 47 || code == 49;
+  }
+  if (Platform.isLinux || Platform.isAndroid) {
+    // Linux/Android: EPROTONOSUPPORT (93), EPFNOSUPPORT (96),
+    // EAFNOSUPPORT (97), EADDRNOTAVAIL (99).
+    return code == 93 || code == 96 || code == 97 || code == 99;
+  }
+  if (Platform.isWindows) {
+    // Winsock: WSAEPROTONOSUPPORT (10043), WSAEPFNOSUPPORT (10046),
+    // WSAEAFNOSUPPORT (10047), WSAEADDRNOTAVAIL (10049).
+    return code == 10043 || code == 10046 || code == 10047 || code == 10049;
+  }
+  return false;
+}
+
 /// Parses [raw] as a safe `http(s)` sign-in address with a non-empty host,
 /// no embedded userinfo, no control/whitespace characters, and bounded length.
 Uri? parseSafeAcpAuthUri(String raw) {
@@ -320,7 +345,7 @@ final class AcpAuthBrowserSession {
 
     final isMobile =
         _platform == TargetPlatform.iOS || _platform == TargetPlatform.android;
-    final preferInApp = loopbackForwarded && isMobile;
+    final preferInApp = loopbackForwarded && !loopbackBindFailed && isMobile;
     var launched = false;
     var usedInApp = false;
     if (preferInApp) {
@@ -398,6 +423,16 @@ final class AcpAuthBrowserSession {
     return binding;
   }
 
+  Future<void> _closeSockets(List<ServerSocket> sockets) async {
+    for (final socket in sockets) {
+      try {
+        await socket.close();
+      } on Object {
+        // Already closed.
+      }
+    }
+  }
+
   Future<bool> _bindLoopbackForward(
     String key,
     AcpAuthLoopbackTarget target,
@@ -419,9 +454,7 @@ final class AcpAuthBrowserSession {
     final boundSockets = <ServerSocket>[];
     for (final (address, v6Only) in bindAddresses) {
       if (_closed) {
-        for (final existing in boundSockets) {
-          await existing.close();
-        }
+        await _closeSockets(boundSockets);
         return false;
       }
       try {
@@ -431,17 +464,37 @@ final class AcpAuthBrowserSession {
           v6Only: v6Only,
         );
         if (_closed) {
-          await server.close();
-          for (final existing in boundSockets) {
-            await existing.close();
-          }
+          await _closeSockets([server, ...boundSockets]);
           return false;
         }
         boundSockets.add(server);
-      } on Object {
-        // For `localhost`, IPv6 loopback may be unavailable on some hosts;
-        // keep going if IPv4 succeeded.
+      } on Object catch (error) {
+        if (target.isLocalhostName && _isAddressFamilyUnavailableError(error)) {
+          // For `localhost`, tolerate an unavailable address family (such as
+          // hosts with IPv6 loopback disabled) as long as the other family
+          // binds cleanly.
+          continue;
+        }
+        // Any other failure (such as EADDRINUSE on either IPv4 or IPv6) means
+        // an unrelated local service may receive the callback; tear down any
+        // partial listener so the port-conflict warning appears and retries
+        // can bind cleanly once the port is freed.
+        await _closeSockets(boundSockets);
+        DiagnosticsLogService.instance.warning(
+          'acp.auth',
+          'loopback_forward_bind_failed',
+          fields: {
+            'addressFamily': address.type.name,
+            'partialConflict': boundSockets.isNotEmpty,
+            'errorType': error.runtimeType.toString(),
+          },
+        );
+        return false;
       }
+    }
+    if (_closed) {
+      await _closeSockets(boundSockets);
+      return false;
     }
     if (boundSockets.isEmpty) {
       DiagnosticsLogService.instance.warning(

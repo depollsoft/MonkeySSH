@@ -589,8 +589,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
                       ),
                     ],
                   ),
-                ],
-                if (browser.loopbackForwarded) ...[
+                ] else if (browser.loopbackForwarded) ...[
                   const SizedBox(height: FluttyTheme.spacingXs),
                   Text(
                     'Local sign-in callback is forwarded over SSH. Keep '
