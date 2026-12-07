@@ -275,6 +275,9 @@ final class AcpAuthBrowserSession {
   var _openedInAppBrowser = false;
   var _closed = false;
 
+  /// Whether this session has been closed.
+  bool get isClosed => _closed;
+
   /// Whether at least one ephemeral loopback callback tunnel is currently live.
   bool get hasActiveLoopbackForward => _listeners.isNotEmpty;
 

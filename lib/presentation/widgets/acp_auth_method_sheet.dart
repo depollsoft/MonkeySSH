@@ -186,12 +186,12 @@ Future<bool> runAcpTerminalSignIn(
     return false;
   }
   if (!context.mounted) return false;
-  final browserSession = AcpAuthBrowserSession(sshSession: activeSession);
   return showAcpSignInTerminal(
     context,
     launch: launch,
     browserNonce: browserNonce,
-    browserSession: browserSession,
+    createBrowserSession: () =>
+        AcpAuthBrowserSession(sshSession: activeSession),
     start: ({required columns, required rows}) => startAcpSignInOverSsh(
       activeSession,
       command,

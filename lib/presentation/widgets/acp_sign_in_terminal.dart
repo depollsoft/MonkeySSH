@@ -53,6 +53,9 @@ typedef AcpSignInProcessStarter = Future<AcpSignInProcess> Function({
   required int rows,
 });
 
+/// Creates an [AcpAuthBrowserSession] for a single sign-in terminal attempt.
+typedef AcpSignInBrowserSessionFactory = AcpAuthBrowserSession Function();
+
 /// Opens [command] over [session] as an interactive PTY exec channel.
 ///
 /// Interactive channels are long-lived, so they bypass the short-command exec
@@ -139,15 +142,16 @@ final class _SshSignInProcess implements AcpSignInProcess {
 /// Shows the sign-in terminal for [launch] and resolves to `true` only when
 /// the login exited with status zero.
 ///
-/// When [browserNonce] and [browserSession] are provided, remote `$BROWSER` /
-/// `open` / `xdg-open` invocations inside the sign-in PTY are intercepted and
-/// opened directly on this device with automatic SSH loopback forwarding.
+/// When [browserNonce] and [createBrowserSession] are provided, remote
+/// `$BROWSER` / `open` / `xdg-open` invocations inside the sign-in PTY are
+/// intercepted and opened directly on this device with automatic SSH loopback
+/// forwarding. A fresh browser session is created for each terminal attempt.
 Future<bool> showAcpSignInTerminal(
   BuildContext context, {
   required AcpTerminalAuthLaunch launch,
   required AcpSignInProcessStarter start,
   String? browserNonce,
-  AcpAuthBrowserSession? browserSession,
+  AcpSignInBrowserSessionFactory? createBrowserSession,
 }) async {
   final succeeded = await Navigator.of(context).push<bool>(
     MaterialPageRoute<bool>(
@@ -156,7 +160,7 @@ Future<bool> showAcpSignInTerminal(
         launch: launch,
         start: start,
         browserNonce: browserNonce,
-        browserSession: browserSession,
+        createBrowserSession: createBrowserSession,
       ),
     ),
   );
@@ -289,7 +293,7 @@ class AcpSignInTerminalScreen extends StatefulWidget {
     required this.launch,
     required this.start,
     this.browserNonce,
-    this.browserSession,
+    this.createBrowserSession,
     super.key,
   });
 
@@ -303,9 +307,10 @@ class AcpSignInTerminalScreen extends StatefulWidget {
   /// the remote `$BROWSER`/`open`/`xdg-open` shim.
   final String? browserNonce;
 
-  /// Optional browser sign-in session providing device browser launches and
-  /// automatic SSH loopback forwarding for OAuth callbacks.
-  final AcpAuthBrowserSession? browserSession;
+  /// Optional factory creating a fresh browser sign-in session for each
+  /// terminal attempt, providing device browser launches and automatic SSH
+  /// loopback forwarding for OAuth callbacks.
+  final AcpSignInBrowserSessionFactory? createBrowserSession;
 
   @override
   State<AcpSignInTerminalScreen> createState() =>
@@ -326,6 +331,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   final _toolbar = KeyboardToolbarController();
   ByteConversionSink? _decodeSink;
   AcpSignInProcess? _process;
+  AcpAuthBrowserSession? _browserSession;
   StreamSubscription<List<int>>? _outputSubscription;
   var _phase = _SignInPhase.starting;
   var _attempt = 0;
@@ -350,10 +356,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   void dispose() {
     _closed = true;
     _stopProcess();
-    final browserSession = widget.browserSession;
-    if (browserSession != null) {
-      unawaited(browserSession.close());
-    }
+    _closeBrowserSession();
     _terminalFocus.dispose();
     _toolbar.dispose();
     super.dispose();
@@ -368,16 +371,34 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _process = null;
   }
 
+  void _closeBrowserSession({
+    Duration drain = const Duration(milliseconds: 1500),
+  }) {
+    final session = _browserSession;
+    _browserSession = null;
+    if (session != null) {
+      unawaited(session.close(drain: drain));
+    }
+  }
+
   Future<void> _run() async {
     if (_closed) return;
     final attempt = ++_attempt;
     _stopProcess();
+    final previousBrowserSession = _browserSession;
+    _browserSession = null;
     _browserOscFilter = AcpSignInBrowserOscFilter(widget.browserNonce);
     _autoOpenedUrls.clear();
+    _linkScanCarry = '';
     setState(() {
       _phase = _SignInPhase.starting;
       _exitStatus = null;
+      _link = null;
     });
+    if (previousBrowserSession != null) {
+      await previousBrowserSession.close(drain: Duration.zero);
+    }
+    if (_closed || attempt != _attempt) return;
     final AcpSignInProcess process;
     try {
       process = await widget.start(
@@ -398,6 +419,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       process.close();
       return;
     }
+    _browserSession = widget.createBrowserSession?.call();
     _process = process;
     _decodeSink = const Utf8Decoder(allowMalformed: true)
         .startChunkedConversion(_TerminalWriterSink(_onDecodedOutput));
@@ -416,7 +438,9 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       fields: {'succeeded': status == 0, 'hasStatus': status != null},
     );
     if (status == 0) {
+      _closed = true;
       _stopProcess();
+      _closeBrowserSession();
       Navigator.of(context).pop(true);
       return;
     }
@@ -457,7 +481,12 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _openBrowserUri(Uri uri) {
-    final browserSession = widget.browserSession;
+    if (_closed) return;
+    var browserSession = _browserSession;
+    if (browserSession == null || browserSession.isClosed) {
+      browserSession = widget.createBrowserSession?.call();
+      _browserSession = browserSession;
+    }
     if (browserSession != null) {
       unawaited(browserSession.openUrl(uri));
       return;
@@ -513,8 +542,10 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
 
   void _cancel() {
     // Cancellation is a failed sign-in; end the remote login right away.
+    _closed = true;
     _attempt++;
     _stopProcess();
+    _closeBrowserSession(drain: Duration.zero);
     Navigator.of(context).pop(false);
   }
 
