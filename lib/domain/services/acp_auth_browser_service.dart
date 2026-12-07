@@ -109,6 +109,25 @@ final class AcpAuthLoopbackTarget {
   int get hashCode => Object.hash(host, port, isLocalhostName, isIpv6);
 }
 
+String _canonicalLoopbackHost(
+  String normalizedHost, {
+  required bool isLocalhostName,
+  required bool isIpv6,
+}) {
+  if (isLocalhostName) return 'localhost';
+  if (isIpv6) return '::1';
+  final parsed = InternetAddress.tryParse(normalizedHost);
+  if (parsed != null) return parsed.address;
+  final parts = normalizedHost.split('.');
+  if (parts.length == 4) {
+    final octets = parts.map(int.tryParse).toList(growable: false);
+    if (octets.every((v) => v != null && v >= 0 && v <= 255)) {
+      return octets.join('.');
+    }
+  }
+  return normalizedHost;
+}
+
 /// Extracts remote loopback callback endpoints from [uri] and its query
 /// parameters (for example OAuth `redirect_uri=http://127.0.0.1:1455/callback`
 /// or `redirect_uri=http://localhost:58367/callback`).
@@ -128,7 +147,11 @@ List<AcpAuthLoopbackTarget> extractAcpAuthLoopbackTargets(Uri uri) {
     final isLocalhostName =
         normalizedHost == 'localhost' || normalizedHost.endsWith('.localhost');
     final isIpv6 = normalizedHost == '::1';
-    final canonicalHost = isLocalhostName ? 'localhost' : normalizedHost;
+    final canonicalHost = _canonicalLoopbackHost(
+      normalizedHost,
+      isLocalhostName: isLocalhostName,
+      isIpv6: isIpv6,
+    );
     final key = '$canonicalHost:${candidate.port}';
     if (!seen.add(key)) return;
     targets.add(
@@ -257,6 +280,51 @@ final class _SshAuthForwardChannel implements AcpAuthForwardChannel {
   void destroy() => _channel.destroy();
 }
 
+typedef _LoopbackBindSpec = ({
+  String endpointKey,
+  InternetAddress address,
+  bool v6Only,
+  List<String> remoteHosts,
+});
+
+final class _ActiveLoopbackListener {
+  _ActiveLoopbackListener({
+    required this.endpointKey,
+    required this.socket,
+    required this.port,
+    required List<String> remoteHosts,
+  }) : remoteHosts = List<String>.of(remoteHosts);
+
+  final String endpointKey;
+  final ServerSocket socket;
+  final int port;
+  final List<String> remoteHosts;
+
+  bool isCompatibleWith(List<String> requestedRemoteHosts) {
+    final existingSet = remoteHosts.toSet();
+    final requestedSet = requestedRemoteHosts.toSet();
+    return existingSet.containsAll(requestedSet) ||
+        requestedSet.containsAll(existingSet);
+  }
+
+  void addRemoteHosts(Iterable<String> hosts) {
+    for (final host in hosts) {
+      if (!remoteHosts.contains(host)) {
+        remoteHosts.add(host);
+      }
+    }
+  }
+}
+
+String _loopbackEndpointKey(InternetAddress address, int port) =>
+    address.type == InternetAddressType.IPv6
+    ? '[${address.address}]:$port'
+    : '${address.address}:$port';
+
+String _loopbackTargetKey(AcpAuthLoopbackTarget target) => target.isIpv6
+    ? '[${target.host}]:${target.port}'
+    : '${target.host}:${target.port}';
+
 /// Manages device browser launches and ephemeral loopback OAuth callback
 /// tunnels for a single sign-in flow.
 final class AcpAuthBrowserSession {
@@ -289,9 +357,10 @@ final class AcpAuthBrowserSession {
   final TargetPlatform _platform;
   final Duration _timeout;
 
-  final Map<String, List<ServerSocket>> _listeners =
-      <String, List<ServerSocket>>{};
-  final Map<String, Future<bool>> _inFlightBindings = <String, Future<bool>>{};
+  final Map<String, _ActiveLoopbackListener> _listeners =
+      <String, _ActiveLoopbackListener>{};
+  final Set<String> _boundTargets = <String>{};
+  final Map<int, Completer<void>> _portBindLocks = <int, Completer<void>>{};
   final Set<Future<void>> _activeRelays = <Future<void>>{};
   final Set<Socket> _activeSockets = <Socket>{};
   final Set<AcpAuthForwardChannel> _activeRemotes = <AcpAuthForwardChannel>{};
@@ -408,19 +477,76 @@ final class AcpAuthBrowserSession {
     );
   }
 
-  Future<bool> _ensureLoopbackForward(AcpAuthLoopbackTarget target) {
-    final key = '${target.host}:${target.port}';
-    if (_listeners.containsKey(key)) return Future<bool>.value(true);
-    final existing = _inFlightBindings[key];
-    if (existing != null) return existing;
-    late final Future<bool> binding;
-    binding = _bindLoopbackForward(key, target).whenComplete(() {
-      if (identical(_inFlightBindings[key], binding)) {
-        _inFlightBindings.remove(key);
+  Future<bool> _ensureLoopbackForward(AcpAuthLoopbackTarget target) async {
+    if (_closed) return false;
+    final targetKey = _loopbackTargetKey(target);
+    if (_boundTargets.contains(targetKey)) return true;
+
+    final previous = _portBindLocks[target.port];
+    final gate = Completer<void>();
+    _portBindLocks[target.port] = gate;
+    try {
+      if (previous != null) {
+        await previous.future;
       }
-    });
-    _inFlightBindings[key] = binding;
-    return binding;
+      if (_closed) return false;
+      if (_boundTargets.contains(targetKey)) return true;
+      return await _bindLoopbackForward(targetKey, target);
+    } finally {
+      gate.complete();
+      if (identical(_portBindLocks[target.port], gate)) {
+        _portBindLocks.remove(target.port);
+      }
+    }
+  }
+
+  List<_LoopbackBindSpec> _bindSpecsForTarget(AcpAuthLoopbackTarget target) {
+    if (target.isLocalhostName) {
+      return <_LoopbackBindSpec>[
+        (
+          endpointKey: _loopbackEndpointKey(
+            InternetAddress.loopbackIPv4,
+            target.port,
+          ),
+          address: InternetAddress.loopbackIPv4,
+          v6Only: false,
+          remoteHosts: const ['127.0.0.1', '::1'],
+        ),
+        (
+          endpointKey: _loopbackEndpointKey(
+            InternetAddress.loopbackIPv6,
+            target.port,
+          ),
+          address: InternetAddress.loopbackIPv6,
+          v6Only: true,
+          remoteHosts: const ['::1', '127.0.0.1'],
+        ),
+      ];
+    }
+    if (target.isIpv6) {
+      return <_LoopbackBindSpec>[
+        (
+          endpointKey: _loopbackEndpointKey(
+            InternetAddress.loopbackIPv6,
+            target.port,
+          ),
+          address: InternetAddress.loopbackIPv6,
+          v6Only: true,
+          remoteHosts: const ['::1', '127.0.0.1'],
+        ),
+      ];
+    }
+    final parsed = InternetAddress.tryParse(target.host);
+    final address = parsed ?? InternetAddress.loopbackIPv4;
+    final remoteHost = parsed?.address ?? target.host;
+    return <_LoopbackBindSpec>[
+      (
+        endpointKey: _loopbackEndpointKey(address, target.port),
+        address: address,
+        v6Only: false,
+        remoteHosts: <String>[remoteHost],
+      ),
+    ];
   }
 
   Future<void> _closeSockets(List<ServerSocket> sockets) async {
@@ -434,40 +560,61 @@ final class AcpAuthBrowserSession {
   }
 
   Future<bool> _bindLoopbackForward(
-    String key,
+    String targetKey,
     AcpAuthLoopbackTarget target,
   ) async {
     if (_closed) return false;
-    final bindAddresses = <(InternetAddress, bool)>[
-      if (target.isLocalhostName) ...[
-        (InternetAddress.loopbackIPv4, false),
-        (InternetAddress.loopbackIPv6, true),
-      ] else if (target.isIpv6)
-        (InternetAddress.loopbackIPv6, true)
-      else
-        (
-          InternetAddress.tryParse(target.host) ?? InternetAddress.loopbackIPv4,
-          false,
-        ),
-    ];
+    final specs = _bindSpecsForTarget(target);
+    final reused = <(_ActiveLoopbackListener, List<String>)>[];
+    final newlyBound = <_ActiveLoopbackListener>[];
 
-    final boundSockets = <ServerSocket>[];
-    for (final (address, v6Only) in bindAddresses) {
+    Future<void> releaseNewlyBound() =>
+        _closeSockets(newlyBound.map((entry) => entry.socket).toList());
+
+    for (final spec in specs) {
       if (_closed) {
-        await _closeSockets(boundSockets);
+        await releaseNewlyBound();
+        return false;
+      }
+      final existing = _listeners[spec.endpointKey];
+      if (existing != null) {
+        if (existing.isCompatibleWith(spec.remoteHosts)) {
+          reused.add((existing, spec.remoteHosts));
+          continue;
+        }
+        await releaseNewlyBound();
+        DiagnosticsLogService.instance.warning(
+          'acp.auth',
+          'loopback_forward_bind_failed',
+          fields: {
+            'addressFamily': spec.address.type.name,
+            'partialConflict': newlyBound.isNotEmpty || reused.isNotEmpty,
+            'incompatibleListener': true,
+          },
+        );
         return false;
       }
       try {
         final server = await _bindServerSocket(
-          address,
+          spec.address,
           target.port,
-          v6Only: v6Only,
+          v6Only: spec.v6Only,
         );
         if (_closed) {
-          await _closeSockets([server, ...boundSockets]);
+          await _closeSockets([
+            server,
+            ...newlyBound.map((entry) => entry.socket),
+          ]);
           return false;
         }
-        boundSockets.add(server);
+        newlyBound.add(
+          _ActiveLoopbackListener(
+            endpointKey: spec.endpointKey,
+            socket: server,
+            port: target.port,
+            remoteHosts: spec.remoteHosts,
+          ),
+        );
       } on Object catch (error) {
         if (target.isLocalhostName && _isAddressFamilyUnavailableError(error)) {
           // For `localhost`, tolerate an unavailable address family (such as
@@ -477,15 +624,15 @@ final class AcpAuthBrowserSession {
         }
         // Any other failure (such as EADDRINUSE on either IPv4 or IPv6) means
         // an unrelated local service may receive the callback; tear down any
-        // partial listener so the port-conflict warning appears and retries
-        // can bind cleanly once the port is freed.
-        await _closeSockets(boundSockets);
+        // newly bound partial listener so the port-conflict warning appears
+        // and retries can bind cleanly once the port is freed.
+        await releaseNewlyBound();
         DiagnosticsLogService.instance.warning(
           'acp.auth',
           'loopback_forward_bind_failed',
           fields: {
-            'addressFamily': address.type.name,
-            'partialConflict': boundSockets.isNotEmpty,
+            'addressFamily': spec.address.type.name,
+            'partialConflict': newlyBound.isNotEmpty || reused.isNotEmpty,
             'errorType': error.runtimeType.toString(),
           },
         );
@@ -493,28 +640,35 @@ final class AcpAuthBrowserSession {
       }
     }
     if (_closed) {
-      await _closeSockets(boundSockets);
+      await releaseNewlyBound();
       return false;
     }
-    if (boundSockets.isEmpty) {
+    if (reused.isEmpty && newlyBound.isEmpty) {
       DiagnosticsLogService.instance.warning(
         'acp.auth',
         'loopback_forward_bind_failed',
       );
       return false;
     }
-    (_listeners[key] ??= <ServerSocket>[]).addAll(boundSockets);
-    _safetyTimer ??= Timer(_timeout, () => unawaited(close()));
-    for (final server in boundSockets) {
-      server.listen(
-        (socket) => _handleAcceptedSocket(socket, target),
+    for (final (existing, requestedHosts) in reused) {
+      existing.addRemoteHosts(requestedHosts);
+    }
+    for (final entry in newlyBound) {
+      _listeners[entry.endpointKey] = entry;
+      entry.socket.listen(
+        (socket) => _handleAcceptedSocket(socket, entry),
         onError: (Object _) {},
       );
     }
+    _boundTargets.add(targetKey);
+    _safetyTimer ??= Timer(_timeout, () => unawaited(close()));
     return true;
   }
 
-  void _handleAcceptedSocket(Socket localSocket, AcpAuthLoopbackTarget target) {
+  void _handleAcceptedSocket(
+    Socket localSocket,
+    _ActiveLoopbackListener listener,
+  ) {
     if (_closed) {
       localSocket.destroy();
       return;
@@ -524,34 +678,32 @@ final class AcpAuthBrowserSession {
       localSocket.destroy();
       return;
     }
+    final remoteHosts = List<String>.unmodifiable(listener.remoteHosts);
     _activeSockets.add(localSocket);
     late final Future<void> relay;
-    relay = _relayConnection(localSocket, target, connector).whenComplete(() {
-      _activeSockets.remove(localSocket);
-      _activeRelays.remove(relay);
-    });
+    relay =
+        _relayConnection(
+          localSocket,
+          port: listener.port,
+          remoteHosts: remoteHosts,
+          connector: connector,
+        ).whenComplete(() {
+          _activeSockets.remove(localSocket);
+          _activeRelays.remove(relay);
+        });
     _activeRelays.add(relay);
   }
 
   Future<void> _relayConnection(
-    Socket localSocket,
-    AcpAuthLoopbackTarget target,
-    AcpAuthRemoteConnector connector,
-  ) async {
+    Socket localSocket, {
+    required int port,
+    required List<String> remoteHosts,
+    required AcpAuthRemoteConnector connector,
+  }) async {
     AcpAuthForwardChannel? remote;
-    final candidates = <String>[
-      if (target.isLocalhostName) ...[
-        '127.0.0.1',
-        '::1',
-      ] else if (target.isIpv6) ...[
-        '::1',
-        '127.0.0.1',
-      ] else
-        target.host,
-    ];
-    for (final remoteHost in candidates) {
+    for (final remoteHost in remoteHosts) {
       if (_forceStop.isCompleted) break;
-      final connecting = connector(remoteHost, target.port)
+      final connecting = connector(remoteHost, port)
           .then<AcpAuthForwardChannel?>((channel) {
             if (_forceStop.isCompleted) {
               try {
@@ -704,8 +856,9 @@ final class AcpAuthBrowserSession {
     _safetyTimer?.cancel();
     _safetyTimer = null;
 
-    final servers = _listeners.values.expand((list) => list).toList();
+    final servers = _listeners.values.map((entry) => entry.socket).toList();
     _listeners.clear();
+    _boundTargets.clear();
     for (final server in servers) {
       try {
         await server.close();

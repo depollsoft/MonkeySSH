@@ -732,6 +732,237 @@ void main() {
         }
       },
     );
+
+    test('reuses overlapping localhost and 127.0.0.1 listeners within a URL and across reopens', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final callbackPort = probe.port;
+      await probe.close();
+
+      final bindCalls = <(InternetAddress, int)>[];
+      final modes = <LaunchMode>[];
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        bindServerSocket: (address, port, {bool v6Only = false}) {
+          bindCalls.add((address, port));
+          return ServerSocket.bind(address, port, v6Only: v6Only);
+        },
+        urlLauncher: (_, {required mode}) async {
+          modes.add(mode);
+          return true;
+        },
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+
+      final authUri = Uri.parse(
+        'https://auth.example.com/authorize'
+        '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb'
+        '&fallback=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb',
+      );
+
+      final first = await session.openUrl(authUri);
+      expect(first.launched, isTrue);
+      expect(first.hasLoopbackTarget, isTrue);
+      expect(first.loopbackForwarded, isTrue);
+      expect(first.loopbackBindFailed, isFalse);
+      expect(first.usedInAppBrowser, isTrue);
+      expect(
+        bindCalls.where((call) => call.$1 == InternetAddress.loopbackIPv4),
+        hasLength(1),
+      );
+      expect(
+        bindCalls.where((call) => call.$1 == InternetAddress.loopbackIPv6),
+        hasLength(1),
+      );
+
+      final bindCountAfterFirst = bindCalls.length;
+      final reopened = await session.openUrl(authUri);
+      expect(reopened.launched, isTrue);
+      expect(reopened.loopbackForwarded, isTrue);
+      expect(reopened.loopbackBindFailed, isFalse);
+      expect(reopened.usedInAppBrowser, isTrue);
+      expect(bindCalls, hasLength(bindCountAfterFirst));
+      expect(modes, [LaunchMode.inAppBrowserView, LaunchMode.inAppBrowserView]);
+
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        callbackPort,
+      );
+      socket.write('GET /cb?code=overlap HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+      await socket.flush();
+      final response = await utf8.decoder.bind(socket).join();
+      expect(response, contains('200 OK'));
+    });
+
+    test('reuses 127.0.0.1 listener for localhost and expands remote fallback candidates', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final callbackPort = probe.port;
+      await probe.close();
+
+      final bindCalls = <InternetAddress>[];
+      final attemptedRemoteHosts = <String>[];
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (remoteHost, remotePort) async {
+          expect(remotePort, callbackPort);
+          attemptedRemoteHosts.add(remoteHost);
+          if (remoteHost == '127.0.0.1') {
+            throw const SocketException('IPv4 remote not listening');
+          }
+          return _FakeForwardChannel();
+        },
+        bindServerSocket: (address, port, {bool v6Only = false}) {
+          bindCalls.add(address);
+          return ServerSocket.bind(address, port, v6Only: v6Only);
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+
+      final authUri = Uri.parse(
+        'https://auth.example.com/authorize'
+        '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb'
+        '&fallback=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+      );
+
+      final result = await session.openUrl(authUri);
+      expect(result.loopbackForwarded, isTrue);
+      expect(result.loopbackBindFailed, isFalse);
+      expect(result.usedInAppBrowser, isTrue);
+      expect(
+        bindCalls.where((address) => address == InternetAddress.loopbackIPv4),
+        hasLength(1),
+      );
+      expect(
+        bindCalls.where((address) => address == InternetAddress.loopbackIPv6),
+        hasLength(1),
+      );
+
+      // Even though 127.0.0.1 was bound first, adding localhost must allow
+      // the shared IPv4 listener to fall back to remote ::1.
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        callbackPort,
+      );
+      socket.write('GET /cb?code=v6fallback HTTP/1.1\r\n\r\n');
+      await socket.flush();
+      final response = await utf8.decoder.bind(socket).join();
+      expect(response, contains('200 OK'));
+      expect(attemptedRemoteHosts, ['127.0.0.1', '::1']);
+    });
+
+    test('serializes concurrent overlapping localhost and 127.0.0.1 bindings on the same port', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final callbackPort = probe.port;
+      await probe.close();
+
+      final bindCalls = <InternetAddress>[];
+      final firstBindStarted = Completer<void>();
+      final allowFirstBind = Completer<void>();
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        bindServerSocket: (address, port, {bool v6Only = false}) async {
+          bindCalls.add(address);
+          if (address == InternetAddress.loopbackIPv4 &&
+              !firstBindStarted.isCompleted) {
+            firstBindStarted.complete();
+            await allowFirstBind.future;
+          }
+          return ServerSocket.bind(address, port, v6Only: v6Only);
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+
+      final localhostOpen = session.openUrl(
+        Uri.parse(
+          'https://auth.example.com/authorize'
+          '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+        ),
+      );
+      await firstBindStarted.future;
+      final ipv4Open = session.openUrl(
+        Uri.parse(
+          'https://auth.example.com/authorize'
+          '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      allowFirstBind.complete();
+
+      final results = await Future.wait([localhostOpen, ipv4Open]);
+      expect(results[0].loopbackForwarded, isTrue);
+      expect(results[0].loopbackBindFailed, isFalse);
+      expect(results[0].usedInAppBrowser, isTrue);
+      expect(results[1].loopbackForwarded, isTrue);
+      expect(results[1].loopbackBindFailed, isFalse);
+      expect(results[1].usedInAppBrowser, isTrue);
+      expect(
+        bindCalls.where((address) => address == InternetAddress.loopbackIPv4),
+        hasLength(1),
+      );
+    });
+
+    test('preserves existing 127.0.0.1 listener when overlapping localhost IPv6 bind conflicts and recovers on retry', () async {
+      final eaddrinuse = Platform.isWindows
+          ? 10048
+          : (Platform.isMacOS || Platform.isIOS ? 48 : 98);
+
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final callbackPort = probe.port;
+      await probe.close();
+
+      var simulateV6Conflict = true;
+      final bindCalls = <InternetAddress>[];
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        bindServerSocket: (address, port, {bool v6Only = false}) {
+          bindCalls.add(address);
+          if (simulateV6Conflict && address == InternetAddress.loopbackIPv6) {
+            throw SocketException(
+              'Address already in use',
+              osError: OSError('Address already in use', eaddrinuse),
+            );
+          }
+          return ServerSocket.bind(address, port, v6Only: v6Only);
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+
+      final authUri = Uri.parse(
+        'https://auth.example.com/authorize'
+        '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb'
+        '&fallback=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+      );
+
+      final conflict = await session.openUrl(authUri);
+      expect(conflict.loopbackForwarded, isTrue);
+      expect(conflict.loopbackBindFailed, isTrue);
+      expect(conflict.usedInAppBrowser, isFalse);
+      expect(session.hasActiveLoopbackForward, isTrue);
+
+      // Existing 127.0.0.1 listener remains active despite localhost IPv6 conflict.
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        callbackPort,
+      );
+      socket.write('GET /cb?code=still-live HTTP/1.1\r\n\r\n');
+      await socket.flush();
+      expect(await utf8.decoder.bind(socket).join(), contains('200 OK'));
+
+      simulateV6Conflict = false;
+      final retry = await session.openUrl(authUri);
+      expect(retry.loopbackForwarded, isTrue);
+      expect(retry.loopbackBindFailed, isFalse);
+      expect(retry.usedInAppBrowser, isTrue);
+      expect(
+        bindCalls.where((address) => address == InternetAddress.loopbackIPv4),
+        hasLength(1),
+      );
+    });
   });
 
   group('AcpSessionManager device browser redirection', () {
