@@ -181,12 +181,12 @@ func (t *anyItems) add(frame []byte, session string, via *anyBackend) {
 		last = t.items[len(t.items)-1]
 	}
 	switch {
-	case user && (last == nil || last.kind != anyItemUser || last.message != update.MessageID):
+	case user && (last == nil || last.kind != anyItemUser || last.message != update.MessageID || last.frame < t.boundary):
 		last = &anyItem{kind: anyItemUser, message: update.MessageID, via: via, frame: at}
 		t.items = append(t.items, last)
 		// A plan belongs to the turn it was made in.
 		t.plan = nil
-	case !user && (last == nil || last.kind != anyItemAgent || last.byline != t.byline):
+	case !user && (last == nil || last.kind != anyItemAgent || last.byline != t.byline || last.frame < t.boundary):
 		last = &anyItem{kind: anyItemAgent, byline: t.byline, via: via, frame: at}
 		t.items = append(t.items, last)
 	case user:

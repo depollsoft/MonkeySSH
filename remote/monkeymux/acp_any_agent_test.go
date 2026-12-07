@@ -2402,6 +2402,23 @@ func TestAnyItemsAdvanceSeenStopsAtOtherAgentsItem(t *testing.T) {
 	}
 }
 
+func TestAnyItemsDoesNotMergeAcrossFreshBoundary(t *testing.T) {
+	alpha := &anyBackend{agent: handoffAgent{ID: "alpha", Label: "Alpha"}}
+	beta := &anyBackend{agent: handoffAgent{ID: "beta", Label: "Beta"}}
+	var items anyItems
+	items.add(anyUpdateFrame("s", "user_message_chunk", "same-id", anyTextBlock("/clear")), "s", alpha)
+	items.add(anyNoticeFrame("s", anyNoticeFresh), "s", nil)
+	items.add(anyUpdateFrame("s", "user_message_chunk", "same-id", anyTextBlock("second question")), "s", alpha)
+
+	missed := items.missed(beta)
+	if len(missed) != 1 || missed[0].item.body(anyToolOutputBytes) != "second question" {
+		t.Fatalf("beta missed = %d items, want post-boundary second question", len(missed))
+	}
+	if a, b := nextAnyUserMessageID(), nextAnyUserMessageID(); a == b {
+		t.Fatalf("consecutive user message IDs collided: %q", a)
+	}
+}
+
 func TestAnyConnQueuedWriteCancelSkipsWriteAndKeepsStream(t *testing.T) {
 	var buf strings.Builder
 	conn := newAnyConn(&buf)

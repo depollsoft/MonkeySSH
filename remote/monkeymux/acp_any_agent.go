@@ -1199,7 +1199,11 @@ func anyBackendIsCopilot(agentID, agentName string) bool {
 	}
 }
 
-var anyUserMessageSeq atomic.Uint64
+var anyMessageSeq atomic.Uint64
+
+func nextAnyUserMessageID() string {
+	return fmt.Sprintf("monkeymux-any-user-%d-%d", time.Now().UnixNano(), anyMessageSeq.Add(1))
+}
 
 type anyProvisionalSteer struct {
 	seq       int
@@ -2311,8 +2315,7 @@ func (a *anyAgentRouter) steer(ctx context.Context, entry *anySteerEntry, frame 
 	params["prompt"], _ = json.Marshal(sent)
 	params["_meta"] = anySteeringMeta(params["_meta"])
 
-	stamp := time.Now().UnixNano()
-	messageID := fmt.Sprintf("monkeymux-any-user-%d", stamp)
+	messageID := nextAnyUserMessageID()
 	stored := make([][]byte, 0, len(blocks))
 	storedBytes := 0
 	for _, block := range blocks {
@@ -2415,8 +2418,7 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 		return
 	}
 
-	stamp := time.Now().UnixNano()
-	messageID := fmt.Sprintf("monkeymux-any-user-%d-%d", stamp, anyUserMessageSeq.Add(1))
+	messageID := nextAnyUserMessageID()
 	stored := make([][]byte, 0, len(blocks))
 	for _, block := range blocks {
 		stored = append(stored, anyUpdateFrame(session.id, "user_message_chunk", messageID, block))
@@ -2653,10 +2655,10 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 
 	// The client shows what the user sent itself; the stored copy is for
 	// history loads and for the agents that join later.
-	stamp := time.Now().UnixNano()
+	messageID := nextAnyUserMessageID()
 	for _, block := range blocks {
 		a.publish(session, anyUpdateFrame(session.id, "user_message_chunk",
-			fmt.Sprintf("monkeymux-any-user-%d", stamp), block), backend, false)
+			messageID, block), backend, false)
 	}
 	if own {
 		a.startAfresh(session, nil)
@@ -2767,7 +2769,8 @@ func (a *anyAgentRouter) startAfresh(session *anySession, keep *anyBackend) {
 // anyNoticeFrame is a line of the router's own in the conversation.
 func anyNoticeFrame(session string, line string) []byte {
 	return anyUpdateFrame(session, "agent_message_chunk",
-		fmt.Sprintf("monkeymux-any-byline-%d", time.Now().UnixNano()), anyTextBlock(anyNoticeHeader+line))
+		fmt.Sprintf("monkeymux-any-byline-%d-%d", time.Now().UnixNano(), anyMessageSeq.Add(1)),
+		anyTextBlock(anyNoticeHeader+line))
 }
 
 // anyUsableBlocks replaces what the agent cannot read with a line saying so.
