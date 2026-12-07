@@ -52,6 +52,11 @@ const _windowListWatchdogTimeout = Duration(seconds: 30);
 /// accepts `stdin`, `timeoutMs`, and `keepPartialOutput`.
 const monkeyMuxRunCommandOptionsCapability = 'run-command-options-v1';
 
+/// Capability advertised by MonkeyMux servers whose `run_command` handler
+/// accepts `streamOutput` and `stdoutOnly` and emits incremental
+/// `command_chunk` frames before the final `command_output` reply.
+const monkeyMuxRunCommandStreamCapability = 'run-command-stream-v1';
+
 /// Capability advertised by MonkeyMux servers whose Windows `run_command`
 /// handler passes raw `cmd.exe` command lines without escaping double quotes.
 const monkeyMuxRunCommandWindowsRawCmdCapability =
@@ -225,6 +230,10 @@ class MonkeyMuxServerStatus {
   /// Whether `run_command` accepts `stdin`, `timeoutMs`, and `keepPartialOutput`.
   bool get supportsRunCommandOptions =>
       capabilities.contains(monkeyMuxRunCommandOptionsCapability);
+
+  /// Whether `run_command` supports incremental `command_chunk` streaming.
+  bool get supportsRunCommandStream =>
+      capabilities.contains(monkeyMuxRunCommandStreamCapability);
 
   /// Whether Windows `run_command` preserves double quotes in `cmd.exe` commands.
   bool get supportsWindowsRawRunCommand =>
@@ -1428,6 +1437,19 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     return status?.supportsRunCommandOptions ?? false;
   }
 
+  /// Whether [session]'s workspace server supports `run_command` streaming
+  /// (`command_chunk` frames and `stdoutOnly`).
+  Future<bool> supportsRunCommandStream(
+    SshSession session,
+    String sessionName,
+  ) async {
+    if (isAppReviewDemoSession(session)) return false;
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final observer = _resolveObserver(session, sessionName, key);
+    final status = await observer.ensureConnectionStatus();
+    return status?.supportsRunCommandStream ?? false;
+  }
+
   /// Whether [session]'s workspace server preserves double quotes in Windows
   /// `cmd.exe` commands passed to `run_command`.
   Future<bool> supportsWindowsRawRunCommand(
@@ -1481,6 +1503,66 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without
       // one is a success unless the command timed out.
+      exitCode: response.timedOut ? null : (response.exitCode ?? 0),
+      timedOut: response.timedOut,
+    );
+  }
+
+  /// Runs a command through the MonkeyMux control client with incremental
+  /// `command_chunk` streaming (requires [monkeyMuxRunCommandStreamCapability]).
+  Future<TerminalClientCommandResult> runStreamingClientCommand(
+    SshSession session,
+    String sessionName,
+    String command, {
+    SshExecPriority priority = SshExecPriority.normal,
+    String? stdin,
+    Duration? timeout,
+    bool keepPartialOutputOnTimeout = false,
+    bool stdoutOnly = false,
+    ValueChanged<String>? onStdoutChunk,
+    ValueChanged<String>? onStderrChunk,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      final output = 'demo command completed: $command\n';
+      onStdoutChunk?.call(output);
+      return TerminalClientCommandResult(output: output, exitCode: 0);
+    }
+    final streamedOutput = StringBuffer();
+    void handleChunk(String stream, String data) {
+      if (data.isEmpty) return;
+      if (stream == 'stderr') {
+        if (!stdoutOnly) streamedOutput.write(data);
+        onStderrChunk?.call(data);
+      } else {
+        streamedOutput.write(data);
+        onStdoutChunk?.call(data);
+      }
+    }
+
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      <String, Object?>{
+        'type': 'run_command',
+        'command': command,
+        if (stdin != null && stdin.isNotEmpty) 'stdin': stdin,
+        if (timeout != null && timeout > Duration.zero)
+          'timeoutMs': timeout.inMilliseconds,
+        if (keepPartialOutputOnTimeout) 'keepPartialOutput': true,
+        'streamOutput': true,
+        if (stdoutOnly) 'stdoutOnly': true,
+      },
+      priority: priority,
+      useWorkspaceChannel: true,
+      onChunk: handleChunk,
+    );
+    final buffered = response.data ?? '';
+    if (buffered.isNotEmpty) {
+      streamedOutput.write(buffered);
+      onStdoutChunk?.call(buffered);
+    }
+    return TerminalClientCommandResult(
+      output: streamedOutput.toString(),
       exitCode: response.timedOut ? null : (response.exitCode ?? 0),
       timedOut: response.timedOut,
     );
@@ -1760,6 +1842,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     SshExecPriority priority = SshExecPriority.normal,
     bool forceOneShot = false,
     bool useWorkspaceChannel = false,
+    void Function(String stream, String data)? onChunk,
   }) async {
     final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
     final observer =
@@ -1767,7 +1850,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         ? _resolveObserver(session, sessionName, key)
         : _states[key]?.observer;
     if (!forceOneShot && observer != null && !observer.isDisposed) {
-      return observer.runCommand(command, priority: priority);
+      return observer.runCommand(command, priority: priority, onChunk: onChunk);
     }
     final installation = await _installer.ensureInstalled(
       session,
@@ -1785,6 +1868,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         controlCommand,
         request,
         onServerStatus: (status) => _stateFor(key).serverStatus = status,
+        onChunk: onChunk,
       ),
       priority: priority,
     );
@@ -2231,6 +2315,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   String command,
   Map<String, Object?> request, {
   ValueChanged<MonkeyMuxServerStatus>? onServerStatus,
+  void Function(String stream, String data)? onChunk,
 }) async {
   final execSession = await openSshExec(
     session.execute(command),
@@ -2263,6 +2348,10 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
           continue;
         }
         if (response.id != requestId) {
+          continue;
+        }
+        if (response.type == 'command_chunk') {
+          onChunk?.call(response.stream ?? 'stdout', response.data ?? '');
           continue;
         }
         if (response.isError) {
@@ -2633,13 +2722,18 @@ class _MonkeyMuxWindowChangeObserver {
   Future<_MonkeyMuxControlResponse> runCommand(
     Map<String, Object?> command, {
     SshExecPriority priority = SshExecPriority.normal,
+    void Function(String stream, String data)? onChunk,
   }) async {
     if (_disposed) {
       throw const MonkeyMuxInstallException(
         'MonkeyMux control channel unavailable.',
       );
     }
-    final request = _MonkeyMuxControlRequest(command, priority: priority);
+    final request = _MonkeyMuxControlRequest(
+      command,
+      priority: priority,
+      onChunk: onChunk,
+    );
     // Arm a deadline before the channel is negotiated so a wedged install or
     // dropped queue entry cannot leave the caller awaiting forever. While the
     // control session is still opening, let `openSshExec` own the
@@ -2909,6 +3003,16 @@ class _MonkeyMuxWindowChangeObserver {
     _lastLineAt = DateTime.now();
     final response = _MonkeyMuxControlResponse.tryParse(line);
     if (response == null) return;
+    if (response.type == 'command_chunk') {
+      final pendingCommand = _pendingCommands[response.id];
+      if (pendingCommand != null) {
+        pendingCommand.onChunk?.call(
+          response.stream ?? 'stdout',
+          response.data ?? '',
+        );
+      }
+      return;
+    }
     final pendingCommand = _pendingCommands.remove(response.id);
     if (pendingCommand != null) {
       if (response.isError) {
@@ -3093,17 +3197,20 @@ class _MonkeyMuxControlRequest {
   _MonkeyMuxControlRequest(
     Map<String, Object?> command, {
     required SshExecPriority priority,
-  }) : this._(_nextControlRequestId(), command, priority);
+    void Function(String stream, String data)? onChunk,
+  }) : this._(_nextControlRequestId(), command, priority, onChunk);
 
   _MonkeyMuxControlRequest._(
     this.id,
     Map<String, Object?> command,
     this.priority,
+    this.onChunk,
   ) : payload = {'id': id, ...command};
 
   final String id;
   final SshExecPriority priority;
   final Map<String, Object?> payload;
+  final void Function(String stream, String data)? onChunk;
   final _completer = Completer<_MonkeyMuxControlResponse>();
   Timer? _timeoutTimer;
 

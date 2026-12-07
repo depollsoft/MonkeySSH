@@ -94,9 +94,10 @@ AcpLaunchCommand? acpTerminalAuthCommandFor(
 /// `cursor-agent`, or `muse`), the clean bare command name is used so the
 /// copied command stays concise and avoids Windows `.ps1` shim paths. When an
 /// explicit environment override points outside `PATH` (for example Muse's
-/// `MUSE_CODE_EXECUTABLE`), the resolved executable path is substituted instead
-/// (except `.ps1` scripts on Windows, which fall back to the bare command
-/// name). Any other command is returned as declared.
+/// `MUSE_CODE_EXECUTABLE`) or a `PATH` lookup was shadowed by a rejected alias
+/// (such as Grok Build's `cursor-agent` alias), the resolved executable path is
+/// substituted instead so recovery invokes the detected CLI rather than the
+/// shadowing alias. Any other command is returned as declared.
 Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
   required String providerId,
   SshSession? session,
@@ -126,16 +127,8 @@ Future<AcpLaunchCommand?> resolveAcpTerminalAuthCommand({
     );
     final found = probeResult.paths;
     final overrides = probeResult.overrides;
-    String selectExecutable(String name, String resolvedPath) {
-      if (!overrides.contains(name)) {
-        return name;
-      }
-      if (session.remoteIsWindows &&
-          _isWindowsPowerShellScriptPath(resolvedPath)) {
-        return name;
-      }
-      return resolvedPath;
-    }
+    String selectExecutable(String name, String resolvedPath) =>
+        overrides.contains(name) ? resolvedPath : name;
 
     if (isCandidate) {
       for (final candidate in candidates) {
@@ -169,14 +162,6 @@ final _unsafeWindowsDoubleQuotedCommandChars = RegExp(r'["%!$`\r\n]');
 bool _isWindowsPowerShellScriptPath(String path) =>
     path.trim().toLowerCase().endsWith('.ps1');
 
-String _fallbackWindowsCommandName(String executable) {
-  final fileName = executable.replaceAll(r'\', '/').split('/').last;
-  if (_isWindowsPowerShellScriptPath(fileName) && fileName.length > 4) {
-    return fileName.substring(0, fileName.length - 4);
-  }
-  return fileName;
-}
-
 /// Formats [command] as a shell command for pasting or running in the remote
 /// terminal, shell-quoting executables and arguments whose paths contain spaces
 /// or shell metacharacters.
@@ -198,18 +183,14 @@ String formatAcpTerminalAuthCommand(
           command.executable.startsWith('//')
       ? command.executable.replaceAll('/', r'\')
       : command.executable;
-  // Never emit a `.ps1` shim path for a Windows shell command: cmd.exe cannot
-  // execute `.ps1` files directly and restricted PowerShell policies block it.
-  final executable = _isWindowsPowerShellScriptPath(normalizedExecutable)
-      ? _fallbackWindowsCommandName(normalizedExecutable)
-      : normalizedExecutable;
-  final argv = <String>[executable, ...command.arguments];
-  if (argv.every(_plainWindowsAuthToken.hasMatch)) {
+  final isPs1 = _isWindowsPowerShellScriptPath(normalizedExecutable);
+  final argv = <String>[normalizedExecutable, ...command.arguments];
+  if (!isPs1 && argv.every(_plainWindowsAuthToken.hasMatch)) {
     return argv.join(' ');
   }
   final psInvocation = [
     '&',
-    powerShellSingleQuote(executable),
+    powerShellSingleQuote(normalizedExecutable),
     for (final arg in command.arguments)
       if (_plainWindowsAuthToken.hasMatch(arg))
         arg
@@ -219,7 +200,10 @@ String formatAcpTerminalAuthCommand(
   if (_unsafeWindowsDoubleQuotedCommandChars.hasMatch(psInvocation)) {
     return buildWindowsPowerShellCommand(psInvocation);
   }
-  return 'powershell -NoProfile -Command "$psInvocation"';
+  // Never emit a bare `.ps1` path on Windows: cmd.exe cannot execute `.ps1`
+  // files directly and restricted PowerShell policies block it.
+  final executionPolicy = isPs1 ? '-ExecutionPolicy Bypass ' : '';
+  return 'powershell -NoProfile $executionPolicy-Command "$psInvocation"';
 }
 
 /// Copies the provider's terminal recovery command for [hostId] to the
@@ -437,8 +421,17 @@ resolveAcpRemoteProviderLaunch({
       ? 'Native chat talks to ${provider.label} through its ACP adapter, '
             'which is not installed on this host.'
       : unavailableReason ??
-            'Native chat needs $subject, which is not installed on this '
-                'host.';
+            (provider.isDeprecated
+                ? provider.deprecationNotice ??
+                      '${provider.label} is deprecated and not installed on '
+                          'this host.'
+                : 'Native chat needs $subject, which is not installed on this '
+                      'host.');
+  if (unavailableReason == null && provider.isDeprecated) {
+    unavailableReason =
+        provider.deprecationNotice ??
+        '${provider.label} is deprecated and not installed on this host.';
+  }
   if (!context.mounted) return null;
   final choice = await showDialog<_AcpUnavailableChoice>(
     context: context,

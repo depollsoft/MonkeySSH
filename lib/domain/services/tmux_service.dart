@@ -490,7 +490,7 @@ class TmuxService implements RemoteMultiplexerService {
       final String output;
       if (monkeyMux != null && workspace != null) {
         final command = session.remoteIsWindows
-            ? buildWindowsPowerShellCommand(
+            ? buildCompactWindowsPowerShellCommand(
                 buildWindowsAgentToolDetectionScript(),
               )
             : _wrapCommand(session, buildAgentToolDetectionCommand());
@@ -2221,7 +2221,7 @@ class TmuxService implements RemoteMultiplexerService {
       _requireState(session.connectionId, state);
       final execSession = await _openExec(
         session,
-        buildWindowsPowerShellCommand(script),
+        buildCompactWindowsPowerShellCommand(script),
       );
       var finished = false;
       try {
@@ -4444,9 +4444,30 @@ String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
           .toSet()
           .toList()
         ..sort();
+  final lookup = binaries.contains('cursor-agent')
+      ? r'if [ "$c" = cursor-agent ]; then '
+            'p=; '
+            r'if [ -n "$PATH" ]; then '
+            r'__fl_d="$PATH:"; '
+            r'while [ -n "$__fl_d" ]; do '
+            r'__fl_dir=${__fl_d%%:*}; __fl_d=${__fl_d#*:}; '
+            r'case "$__fl_dir" in /*) ;; *) continue;; esac; '
+            r'__fl_cand="${__fl_dir%/}/$c"; '
+            r'[ -f "$__fl_cand" ] && [ -x "$__fl_cand" ] || continue; '
+            r'__fl_t="$__fl_cand"; __fl_h=0; '
+            r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
+            r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
+            r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
+            r'__fl_h=$((__fl_h + 1)); done; '
+            r'case "$__fl_cand:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) continue;; esac; '
+            r'p="$__fl_cand"; break; '
+            'done; fi; '
+            r'else p=$(command -v "$c" 2>/dev/null || true); fi; '
+      : r'p=$(command -v "$c" 2>/dev/null || true); ';
   final inner =
       'for c in ${binaries.join(' ')}; do '
-      r'command -v "$c" 2>/dev/null; '
+      '$lookup'
+      r'[ -n "$p" ] && printf "%s\n" "$p"; '
       'done';
   // Single-quote the inner snippet for the outer shell, then escape any
   // single quotes inside it. There are none today, but this keeps the
@@ -4477,21 +4498,68 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
           .toList()
         ..sort();
   final quotedNames = names.map(powerShellSingleQuote).join(',');
-  final body = [
-    powerShellProfilePathPreamble,
-    '\$__flNames=@($quotedNames);',
-    r'foreach($__flName in $__flNames){',
+  final hasCursor = names.contains('cursor-agent');
+  final grokHelper = hasCursor
+      ? [
+          r'function __flIsGrok($p){',
+          r'$c=$p;try{$c=[IO.Path]::GetFullPath($p);',
+          r'for($h=0;$h -lt 16;$h++){$i=Get-Item -LiteralPath $c -Force;',
+          r"if($i.LinkType -ne 'SymbolicLink'){break};",
+          r'$t=@($i.Target)[0];if(-not $t){break};',
+          r'$c=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $c -Parent),$t))}}catch{};',
+          r"return (($p + '|' + $c) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)')};",
+        ].join()
+      : '';
+  final defaultLookup = [
     r'$__flCmd=Get-Command -Name $__flName -CommandType Application,ExternalScript -ErrorAction SilentlyContinue|Select-Object -First 1;',
     r'if($__flCmd -eq $null){continue};',
     r'$__flPath=$__flCmd.Path;',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Source};',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Name};',
+  ].join();
+  final lookup = hasCursor
+      ? [
+          r"if($__flName -eq 'cursor-agent'){",
+          r"$__flPath='';",
+          r'foreach($__flCmd in @(Get-Command -Name $__flName -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)){',
+          r'if($null -eq $__flCmd){continue};',
+          r'$__flCand=$__flCmd.Path;',
+          r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Source};',
+          r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Name};',
+          r'if([string]::IsNullOrWhiteSpace($__flCand)){continue};',
+          r'if(__flIsGrok $__flCand){continue};',
+          r"if($__flCand -match '\.ps1$'){",
+          r"foreach($__flExt in @('.exe','.cmd','.bat')){",
+          r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt;",
+          r'if((Test-Path -LiteralPath $__flAlt -PathType Leaf) -and -not (__flIsGrok $__flAlt)){',
+          r'$__flCand=$__flAlt;break}}};',
+          r'$__flPath=$__flCand;break}',
+          '}else{',
+          defaultLookup,
+          '};',
+        ].join()
+      : defaultLookup;
+  final body = [
+    powerShellProfilePathPreamble,
+    if (grokHelper.isNotEmpty) grokHelper,
+    '\$__flNames=@($quotedNames);',
+    r'foreach($__flName in $__flNames){',
+    lookup,
     r'if([string]::IsNullOrWhiteSpace($__flPath)){continue};',
     r"$__flPath=$__flPath -replace '\\','/';",
     r'[void]$__flOut.Append($__flPath).Append("`n");',
     '}',
   ].join();
   return powerShellUtf8OutputScript(body);
+}
+
+bool _isGrokUnifiedToolPath(String normalizedPath) {
+  final lower = normalizedPath.toLowerCase();
+  if (lower.contains('/.grok/')) return true;
+  final name = lower.split('/').last;
+  return name == 'agent-host' ||
+      name == 'agent-host.exe' ||
+      name.startsWith('agent-host-');
 }
 
 /// Parses agent CLI detection output, returning supported CLIs that resolved to
@@ -4505,31 +4573,51 @@ Set<AgentLaunchTool> parseInstalledAgentTools(String output) {
   for (final rawLine in output.split('\n')) {
     final line = rawLine.trim();
     if (!_looksLikeResolvedAgentToolPath(line)) continue;
-    final binary = line.replaceAll(r'\', '/').split('/').last;
+    final normalized = line.replaceAll(r'\', '/');
+    final binary = normalized.split('/').last;
     final tool = agentToolForBinaryName(binary);
+    if (tool == AgentLaunchTool.cursorAgent &&
+        _isGrokUnifiedToolPath(normalized)) {
+      continue;
+    }
     if (tool != null) installed.add(tool);
   }
   return installed;
 }
 
 /// Selects a supported executable from detection output in candidate order.
+///
+/// For tools whose command name can be shadowed on `PATH` (such as
+/// `cursor-agent` behind Grok Build 2.0's alias), returns the accepted absolute
+/// path so launches invoke that binary directly instead of a shadowing alias.
 @visibleForTesting
 String preferredInstalledAgentExecutable(AgentLaunchTool tool, String output) {
-  final installed = output
-      .split('\n')
-      .map((line) => line.trim())
-      .where(_looksLikeResolvedAgentToolPath)
-      .map(
-        (path) => normalizeCommandBasename(
-          path.replaceAll(r'\', '/').split('/').last,
-        ),
-      )
-      .whereType<String>()
-      .toSet();
-  return tool.candidateCommandNames.firstWhere(
-    installed.contains,
-    orElse: () => tool.commandName,
-  );
+  final resolvedByBasename = <String, String>{};
+  for (final rawLine in output.split('\n')) {
+    final line = rawLine.trim();
+    if (!_looksLikeResolvedAgentToolPath(line)) continue;
+    final normalized = line.replaceAll(r'\', '/');
+    final basename = normalizeCommandBasename(normalized.split('/').last);
+    if (basename == null) continue;
+    if (tool == AgentLaunchTool.cursorAgent &&
+        _isGrokUnifiedToolPath(normalized)) {
+      continue;
+    }
+    resolvedByBasename.putIfAbsent(basename, () => line);
+  }
+  for (final candidate in tool.candidateCommandNames) {
+    final resolvedPath = resolvedByBasename[candidate];
+    if (resolvedPath != null) {
+      if (tool.descriptor.identity.preserveResolvedExecutablePath) {
+        return RegExp('^[A-Za-z]:/').hasMatch(resolvedPath) ||
+                resolvedPath.startsWith('//')
+            ? resolvedPath.replaceAll('/', r'\')
+            : resolvedPath;
+      }
+      return candidate;
+    }
+  }
+  return tool.commandName;
 }
 
 final _windowsAbsolutePathPattern = RegExp(r'^(?:[A-Za-z]:[\\/]|\\\\)');
@@ -5421,13 +5509,19 @@ const _agentSessionMetadataAwkToolMatcher =
 const _agentSessionMetadataAwkExactBinaryMatcher =
     '    else if (is_agent_command(raw_command[pid], "NAMES")) tool = "LABEL"';
 
+const _agentSessionMetadataAwkGrokUnifiedMatcher =
+    '    else if (command[pid] ~ '
+    r'/(^|[\/@[:space:]])agent-host([\/._[:space:]-]|$)|\/\.grok\/(bin\/(grok|agent|cursor-agent)([[:space:].]|$)|bin\/agent-host([\/._[:space:]-]|$)|downloads\/agent-host-)/) '
+    'tool = "grok"';
+
 final String _agentSessionMetadataAwkToolMatchers = agentCatalog
     .where((descriptor) => descriptor.tool != AgentLaunchTool.codex)
     .map((descriptor) {
       final identity = descriptor.identity;
       final names = <String>[
         ...identity.candidateCommandNames,
-        if (identity.binaryNamePattern != null)
+        if (descriptor.tool == AgentLaunchTool.museCode &&
+            identity.binaryNamePattern != null)
           '${identity.commandName}-bin-[0-9]+',
       ];
       // Short command names (such as `pi`) must match the process executable
@@ -5435,9 +5529,13 @@ final String _agentSessionMetadataAwkToolMatchers = agentCatalog
       final template = names.any((name) => name.length <= 2)
           ? _agentSessionMetadataAwkExactBinaryMatcher
           : _agentSessionMetadataAwkToolMatcher;
-      return template
+      final matcher = template
           .replaceFirst('NAMES', names.join('|'))
           .replaceFirst('LABEL', identity.wireId);
+      if (descriptor.tool == AgentLaunchTool.cursorAgent) {
+        return '$_agentSessionMetadataAwkGrokUnifiedMatcher\n$matcher';
+      }
+      return matcher;
     })
     .join('\n');
 

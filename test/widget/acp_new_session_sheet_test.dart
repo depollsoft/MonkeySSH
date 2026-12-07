@@ -1513,4 +1513,44 @@ void main() {
       expect(find.text('/home/docs'), findsNothing);
     });
   });
+
+  group('deprecated Cursor Agent provider', () {
+    testWidgets(
+      'is hidden from new-session provider picker when not selected',
+      (tester) async {
+        final manager = FakeAcpSessionManager();
+        await _pumpAndLaunch(tester, manager, startSession: false);
+        expect(find.text('Cursor Agent'), findsNothing);
+        final moreButton = find.byKey(
+          const ValueKey('acp-toggle-more-providers'),
+        );
+        await tester.ensureVisible(moreButton);
+        await tester.tap(moreButton);
+        await tester.pumpAndSettle();
+        expect(find.text('Grok Build'), findsOneWidget);
+        expect(find.text('Cursor Agent'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('acp-provider-deprecation-notice')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets('remains visible with deprecation notice when pre-selected', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager();
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        startSession: false,
+      );
+      expect(find.text('Cursor Agent'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('acp-provider-deprecation-notice')),
+        findsOneWidget,
+      );
+    });
+  });
 }

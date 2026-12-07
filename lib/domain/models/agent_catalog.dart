@@ -138,6 +138,20 @@ enum AgentLaunchTool {
     grokBuild,
     museCode,
   ];
+
+  /// Active (non-deprecated) tools in [uiDisplayOrder], for new-setup pickers.
+  static const List<AgentLaunchTool> activeDisplayOrder = [
+    claudeCode,
+    copilotCli,
+    codex,
+    openCode,
+    antigravity,
+    pi,
+    hermes,
+    openclaw,
+    grokBuild,
+    museCode,
+  ];
 }
 
 /// How an agent stores isolated launch profiles on the remote host.
@@ -250,6 +264,9 @@ final class AgentIdentitySpec {
     this.supportsSessionDiscovery = true,
     this.posixPathEntries = const <String>[],
     this.windowsLocalAppDataSubdirs = const <String>[],
+    this.preserveResolvedExecutablePath = false,
+    this.deprecatedReplacement,
+    this.deprecationNotice,
   });
 
   /// Canonical Dart enum identity.
@@ -326,13 +343,30 @@ final class AgentIdentitySpec {
   /// remote probe `Path`.
   final List<String> windowsLocalAppDataSubdirs;
 
+  /// Whether this tool's command name can be shadowed on `PATH` by another
+  /// agent's alias (for example Grok Build 2.0's `cursor-agent` shim), so
+  /// terminal launches and resumes must preserve the resolved absolute path.
+  final bool preserveResolvedExecutablePath;
+
+  /// Replacement agent when this tool has been deprecated upstream, or `null`
+  /// for active tools.
+  final AgentLaunchTool? deprecatedReplacement;
+
+  /// Short deprecation message shown wherever a deprecated tool still appears.
+  final String? deprecationNotice;
+
+  /// Whether this tool is deprecated and hidden from new-setup pickers unless
+  /// already installed or selected.
+  bool get isDeprecated => deprecatedReplacement != null;
+
   /// Display label used for this agent's built-in ACP provider.
   String get effectiveAcpLabel => acpLabel ?? label;
 
-  /// Whether this tool has multiple candidate command names (or a preferred
-  /// candidate that differs from [commandName]), requiring host executable
-  /// resolution before rendering launch or resume commands.
+  /// Whether this tool requires host executable resolution before rendering
+  /// launch or resume commands (multiple candidate command names, a preferred
+  /// candidate differing from [commandName], or [preserveResolvedExecutablePath]).
   bool get needsExecutableProbe =>
+      preserveResolvedExecutablePath ||
       candidateCommandNames.length > 1 ||
       (candidateCommandNames.isNotEmpty &&
           candidateCommandNames.first != commandName);
@@ -477,13 +511,25 @@ final class AccountWindowsRingStrategy extends AgentUsageRingStrategy {
   const AccountWindowsRingStrategy();
 }
 
-/// Single named quota window (for example Grok Build's `Included credits`).
+/// Single named quota window (for example Grok Build's `Included credits` or
+/// `Weekly limit` / `Monthly limit`).
 final class NamedWindowRingStrategy extends AgentUsageRingStrategy {
-  /// Creates a [NamedWindowRingStrategy] matching [windowLabel].
-  const NamedWindowRingStrategy(this.windowLabel);
+  /// Creates a [NamedWindowRingStrategy] matching [windowLabel] and any
+  /// [alternateLabels].
+  const NamedWindowRingStrategy(
+    this.windowLabel, {
+    this.alternateLabels = const <String>{},
+  });
 
-  /// Exact quota window label projected onto the ring.
+  /// Primary quota window label projected onto the ring.
   final String windowLabel;
+
+  /// Additional quota window labels accepted for the same ring.
+  final Set<String> alternateLabels;
+
+  /// Whether [label] matches this ring strategy.
+  bool matches(String label) =>
+      label == windowLabel || alternateLabels.contains(label);
 }
 
 /// All uniquely labeled quota groups, sorted stably.
@@ -621,6 +667,16 @@ extension AgentLaunchToolPresentation on AgentLaunchTool {
 
   /// Environment variables that enable YOLO mode for this tool.
   Map<String, String> get yoloEnvironment => descriptor.yolo.environment;
+
+  /// Whether this tool is deprecated upstream.
+  bool get isDeprecated => descriptor.identity.isDeprecated;
+
+  /// Replacement agent when this tool is deprecated, or `null`.
+  AgentLaunchTool? get deprecatedReplacement =>
+      descriptor.identity.deprecatedReplacement;
+
+  /// Short deprecation message for this tool, or `null`.
+  String? get deprecationNotice => descriptor.identity.deprecationNotice;
 }
 
 // Shared regexes for resume argv extraction and binary/version matching.
@@ -651,6 +707,7 @@ final _museNativeBinaryPattern = RegExp(
 final _museVersionOutputPattern = RegExp(
   r'Muse Code [^\r\n]*\((\d+\.\d+\.\d+-R\d+(?:\.\d+)?)\)',
 );
+final _grokUnifiedBinaryPattern = RegExp(r'^agent-host(?:-[0-9].*)?$');
 
 RegExp _bareFlagPattern(String name) =>
     RegExp('(?<!\\S)${RegExp.escape(name)}(?=\\s|\$)');
@@ -857,6 +914,9 @@ final _cursorAgentDescriptor = AgentDescriptor(
     acpAdapterCommandNames: ['cursor-acp', 'cursor-agent-acp'],
     titleAliases: ['cursor agent', 'cursor-agent', 'cursor cli'],
     stateDirectorySubpaths: ['.cursor'],
+    preserveResolvedExecutablePath: true,
+    deprecatedReplacement: AgentLaunchTool.grokBuild,
+    deprecationNotice: 'Cursor CLI is now Grok Build. Switch to Grok Build.',
   ),
   yolo: const AgentYoloSpec(
     arguments: ['--force'],
@@ -979,7 +1039,7 @@ final _openclawDescriptor = AgentDescriptor(
 );
 
 final _grokBuildDescriptor = AgentDescriptor(
-  identity: const AgentIdentitySpec(
+  identity: AgentIdentitySpec(
     tool: AgentLaunchTool.grokBuild,
     wireId: 'grok',
     usageId: 'grok',
@@ -989,11 +1049,12 @@ final _grokBuildDescriptor = AgentDescriptor(
     pushLabel: 'Grok',
     acpTelemetryCategory: 'grok_build',
     commandName: 'grok',
-    candidateCommandNames: ['grok'],
-    acpCandidateExecutableNames: ['grok'],
-    titleAliases: ['grok', 'grok build'],
-    stateDirectorySubpaths: ['.grok'],
-    posixPathEntries: [r'$HOME/.grok/bin'],
+    candidateCommandNames: const ['grok'],
+    acpCandidateExecutableNames: const ['grok'],
+    binaryNamePattern: _grokUnifiedBinaryPattern,
+    titleAliases: const ['grok', 'grok build'],
+    stateDirectorySubpaths: const ['.grok'],
+    posixPathEntries: const [r'$HOME/.grok/bin'],
   ),
   yolo: const AgentYoloSpec(
     arguments: ['--yolo'],
@@ -1001,6 +1062,8 @@ final _grokBuildDescriptor = AgentDescriptor(
       '--always-approve',
       '--yolo',
       '--dangerously-skip-permissions',
+      '--force',
+      '-f',
     ],
     valuedOptions: {
       '--permission-mode': {'bypassPermissions'},
@@ -1013,7 +1076,10 @@ final _grokBuildDescriptor = AgentDescriptor(
   ),
   tmuxThemeRefreshMode: AgentTmuxThemeRefreshMode.none,
   usage: const AgentUsageSpec(
-    ringStrategy: NamedWindowRingStrategy('Included credits'),
+    ringStrategy: NamedWindowRingStrategy(
+      'Included credits',
+      alternateLabels: {'Weekly limit', 'Monthly limit'},
+    ),
   ),
 );
 
@@ -1191,11 +1257,68 @@ AgentDescriptor? agentDescriptorForLabel(String? label) {
   return _descriptorsByLabel[normalized];
 }
 
+final _grokExecutableSuffixPattern = RegExp(r'\.(?:exe|cmd|bat)$');
+final _leadingPathPrefixPattern = RegExp(r'^(?:[A-Za-z]:[\\/]|/|~/)');
+final _additionalCommandArgumentPattern = RegExp(
+  r'\s+(?:[A-Za-z]:[\\/]|/|~/|[.-])',
+);
+
+bool _matchesGrokUnifiedBinaryPath(String rawPath) {
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty || trimmed.contains('\n') || trimmed.contains('\r')) {
+    return false;
+  }
+  final normalized = trimmed.replaceAll(r'\', '/').toLowerCase();
+  String base;
+  if (normalized.contains('/.grok/downloads/')) {
+    base = normalized.split('/.grok/downloads/').last;
+    if (base.contains('/')) return false;
+    return _grokUnifiedBinaryPattern.hasMatch(
+      base.replaceFirst(_grokExecutableSuffixPattern, ''),
+    );
+  }
+  if (normalized.startsWith('.grok/downloads/')) {
+    base = normalized.substring('.grok/downloads/'.length);
+    if (base.contains('/')) return false;
+    return _grokUnifiedBinaryPattern.hasMatch(
+      base.replaceFirst(_grokExecutableSuffixPattern, ''),
+    );
+  }
+  if (normalized.contains('/.grok/bin/')) {
+    base = normalized.split('/.grok/bin/').last;
+  } else if (normalized.startsWith('.grok/bin/')) {
+    base = normalized.substring('.grok/bin/'.length);
+  } else {
+    return false;
+  }
+  if (base.contains('/')) return false;
+  final clean = base.replaceFirst(_grokExecutableSuffixPattern, '');
+  return clean == 'grok' ||
+      clean == 'agent' ||
+      clean == 'cursor-agent' ||
+      _grokUnifiedBinaryPattern.hasMatch(clean);
+}
+
+bool _isGrokUnifiedCommandPath(String? commandName) {
+  final trimmed = commandName?.trim();
+  if (trimmed == null || trimmed.isEmpty) return false;
+  final token = _readLeadingShellToken(trimmed);
+  if (token != null && _matchesGrokUnifiedBinaryPath(token)) {
+    return true;
+  }
+  return _leadingPathPrefixPattern.hasMatch(trimmed) &&
+      !_additionalCommandArgumentPattern.hasMatch(trimmed) &&
+      _matchesGrokUnifiedBinaryPath(trimmed);
+}
+
 /// Resolves an [AgentDescriptor] from a command or binary name.
 ///
 /// Accepts a bare executable (`claude`), a full path
 /// (`/opt/homebrew/bin/codex`), or a command token with trailing arguments.
 AgentDescriptor? agentDescriptorForCommandName(String? commandName) {
+  if (_isGrokUnifiedCommandPath(commandName)) {
+    return _grokBuildDescriptor;
+  }
   final normalized = normalizeCommandBasename(commandName);
   if (normalized == null) return null;
   final direct = _descriptorsByCommandName[normalized];

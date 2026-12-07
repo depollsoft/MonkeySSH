@@ -948,3 +948,18 @@ sealed class AcpProvider {
   /// Whether the user defined this provider rather than the app bundling it.
   bool get isCustom;
 }
+
+/// Deprecation helpers shared across built-in and custom [AcpProvider]s.
+extension AcpProviderDeprecation on AcpProvider {
+  /// Whether this provider represents a deprecated built-in agent.
+  bool get isDeprecated => switch (this) {
+    AcpBuiltinProvider(:final tool) => tool.isDeprecated,
+    AcpCustomProviderDefinition() => false,
+  };
+
+  /// Short deprecation message for this provider, or `null`.
+  String? get deprecationNotice => switch (this) {
+    AcpBuiltinProvider(:final tool) => tool.deprecationNotice,
+    AcpCustomProviderDefinition() => null,
+  };
+}

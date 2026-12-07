@@ -69,11 +69,17 @@ class AgentRuntimeDefinition {
     this.posixVersionFallback,
     this.repairScript,
     this.officialVersionLookup,
+    this.windowsOfficialVersionUrl,
     this.latestVersionUrlPlatformSuffix = false,
+    this.installerUpgradeBelowVersion,
     this.legacyInstallation,
     this.installerLayout,
     this.retiredRegistry,
     this.selfManagedInstallMethods = const <String>{},
+    this.deprecated = false,
+    this.deprecationMessage,
+    this.rejectedResolvedPathSubstrings = const <String>[],
+    this.rejectedVersionOutputPattern,
   });
 
   /// Stable runtime identifier.
@@ -168,9 +174,19 @@ class AgentRuntimeDefinition {
   /// Official release metadata read as data for latest-version checks.
   final ({String url, String pattern})? officialVersionLookup;
 
+  /// Optional Windows-specific URL overriding [officialVersionLookup]'s URL
+  /// (for example Grok Build's `latest-windows` pointer, which advances only
+  /// after Windows signing finishes).
+  final String? windowsOfficialVersionUrl;
+
   /// Whether [officialVersionLookup] is a manifest directory that needs the
   /// remote `<os>_<arch>.json` platform file appended.
   final bool latestVersionUrlPlatformSuffix;
+
+  /// Installed versions below this threshold update through the official
+  /// installer instead of [selfUpdateArguments] so major-version channel
+  /// migrations (such as Grok Build 1.x to unified 2.x) succeed in place.
+  final String? installerUpgradeBelowVersion;
 
   /// Installed versions below [belowVersion] cannot be updated in place; the
   /// user is shown [message] instead.
@@ -197,6 +213,23 @@ class AgentRuntimeDefinition {
   /// overrides a stale Homebrew formula listing so the CLI updates itself.
   final Set<String> selfManagedInstallMethods;
 
+  /// Whether this runtime is deprecated upstream and should no longer be
+  /// offered for new installs or automatic updates.
+  final bool deprecated;
+
+  /// User-facing deprecation and migration note shown when a deprecated
+  /// runtime is still installed.
+  final String? deprecationMessage;
+
+  /// Case-insensitive substrings in a resolved executable or symlink target
+  /// path that prove the binary belongs to another agent (for example Grok
+  /// Build 2.0's `agent` / `cursor-agent` symlinks into `.grok/bin/agent-host`).
+  final List<String> rejectedResolvedPathSubstrings;
+
+  /// Pattern matched against version output that proves a detected binary
+  /// belongs to another agent rather than this runtime.
+  final RegExp? rejectedVersionOutputPattern;
+
   /// Whether the launcher performs its own updates (see
   /// [syncUpdateEnvironment]).
   bool get launcherOwnsUpdates => syncUpdateEnvironment.isNotEmpty;
@@ -209,9 +242,10 @@ class AgentRuntimeDefinition {
 
   /// Whether MonkeySSH can install or update this runtime automatically.
   bool get supportsManagedInstall =>
-      (registry != null && packageName != null) ||
-      posixInstallerUrl != null ||
-      windowsInstallerUrl != null;
+      !deprecated &&
+      ((registry != null && packageName != null) ||
+          posixInstallerUrl != null ||
+          windowsInstallerUrl != null);
 }
 
 /// Probe result for one runtime on the active remote host.

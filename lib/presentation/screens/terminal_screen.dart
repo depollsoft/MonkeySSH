@@ -15388,7 +15388,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) {
     _agentUpdateCheckTimer?.cancel();
     _agentUpdateCheckTimer = Timer(
-      initialCheck ? const Duration(seconds: 10) : const Duration(minutes: 5),
+      initialCheck ? const Duration(seconds: 2) : const Duration(minutes: 5),
       () async {
         if (!mounted || _connectionId != session.connectionId) return;
         if (!_wasBackgrounded &&

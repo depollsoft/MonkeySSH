@@ -439,9 +439,10 @@ void registerDomainModelsAgentCatalogTests() {
       },
     );
 
-    test('needsExecutableProbe is true for every tool with multiple candidate names', () {
+    test('needsExecutableProbe is true for multi-candidate and shadowed-path tools', () {
       for (final descriptor in agentCatalog) {
         final expected =
+            descriptor.identity.preserveResolvedExecutablePath ||
             descriptor.identity.candidateCommandNames.length > 1 ||
             descriptor.identity.candidateCommandNames.first !=
                 descriptor.identity.commandName;
@@ -457,7 +458,111 @@ void registerDomainModelsAgentCatalogTests() {
       expect(AgentLaunchTool.codex.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.antigravity.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.hermes.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.cursorAgent.needsExecutableProbe, isTrue);
     });
+
+    test('preserves absolute Cursor executable paths across POSIX and Windows launch and resume', () {
+      expect(
+        buildAgentToolCommand(
+          AgentLaunchTool.cursorAgent,
+          startInYoloMode: true,
+          executable: '/Users/my user/.local/bin/cursor-agent',
+        ),
+        "'/Users/my user/.local/bin/cursor-agent' --force",
+      );
+      expect(
+        buildAgentResumeCommand(
+          AgentLaunchTool.cursorAgent,
+          'chat-42',
+          startInYoloMode: true,
+          executable: '/Users/dev/.local/bin/cursor-agent',
+        ),
+        "'/Users/dev/.local/bin/cursor-agent' --force --resume 'chat-42'",
+      );
+      final winLaunch = buildAgentToolCommand(
+        AgentLaunchTool.cursorAgent,
+        startInYoloMode: true,
+        windows: true,
+        executable: 'C:/Users/dev/.local/bin/cursor-agent.cmd',
+      );
+      expect(
+        decodeEncodedPowerShell(winLaunch),
+        r"& 'C:\Users\dev\.local\bin\cursor-agent.cmd' --force",
+      );
+      final winResume = buildAgentResumeCommand(
+        AgentLaunchTool.cursorAgent,
+        'chat-42',
+        windows: true,
+        executable: 'C:/Users/dev/.local/bin/cursor-agent.cmd',
+      );
+      expect(
+        decodeEncodedPowerShell(winResume),
+        r"& 'C:\Users\dev\.local\bin\cursor-agent.cmd' --resume 'chat-42'",
+      );
+    });
+
+    test(
+      'deprecates Cursor Agent in favor of Grok Build and maps agent-host',
+      () {
+        expect(AgentLaunchTool.cursorAgent.isDeprecated, isTrue);
+        expect(
+          AgentLaunchTool.cursorAgent.deprecatedReplacement,
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          AgentLaunchTool.cursorAgent.deprecationNotice,
+          contains('Grok Build'),
+        );
+        expect(
+          AgentLaunchTool.activeDisplayOrder,
+          isNot(contains(AgentLaunchTool.cursorAgent)),
+        );
+        expect(
+          AgentLaunchTool.uiDisplayOrder,
+          contains(AgentLaunchTool.cursorAgent),
+        );
+        expect(acpCursorAgentProvider.isDeprecated, isTrue);
+        expect(acpGrokBuildProvider.isDeprecated, isFalse);
+        final grokBinaryPattern = agentDescriptorFor(AgentLaunchTool.grokBuild)
+            .identity
+            .binaryNamePattern!;
+        expect(grokBinaryPattern.hasMatch('agent-host'), isTrue);
+        expect(
+          grokBinaryPattern.hasMatch('agent-host-2.0.13-linux-x86_64'),
+          isTrue,
+        );
+        expect(
+          agentLaunchToolForCommandName('/home/dev/.grok/bin/cursor-agent'),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandText(
+            '/home/dev/.grok/bin/cursor-agent --force',
+          ),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandName('/home/dev/.grok/bin/agent'),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandName(
+            r'C:\Users\My Name\.grok\bin\cursor-agent.exe',
+          ),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandName('/usr/local/bin/cursor-agent'),
+          AgentLaunchTool.cursorAgent,
+        );
+        expect(
+          agentLaunchToolForCommandName(
+            '/bin/echo /home/dev/.grok/bin/cursor-agent',
+          ),
+          isNull,
+        );
+      },
+    );
 
     test(
       'TelemetryService allowlists all 11 agent labels and any_agent',
