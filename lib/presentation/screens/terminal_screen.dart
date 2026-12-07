@@ -9990,50 +9990,64 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     final settle = _nativeAcpLaunchSettler();
+    final hasProviderSignIn = acpTerminalAuthCommandFor(providerId) != null;
+    final providerLabel =
+        _nativeProfileDisplayLabel(providerId, adapterLaunch.profile) ??
+        acpBuiltinProviderForId(providerId)?.label ??
+        'this agent';
+    var providerCommandRequested = false;
 
     Future<AcpSessionLaunchResult> launch({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
-    }) => resumeSessionId == null
-        ? manager.startNewSession(
-            hostId: session.hostId,
-            providerId: providerId,
-            cwd: cwd,
-            confirmInstall: (request) =>
-                confirmAcpMonkeyMuxInstall(context, request),
-            chooseAuthentication: acpAuthenticationChooser(context),
-            launchCommandOverride: adapterLaunch.override,
-            providerLabelOverride: _nativeProfileDisplayLabel(
-              providerId,
-              adapterLaunch.profile,
-            ),
-            autoApprovePermissions: _startClisInYoloMode,
-            replace: replace,
-            onSessionPublished: handOff,
-          )
-        : manager.resumeProviderSession(
-            hostId: session.hostId,
-            providerId: providerId,
-            acpSessionId: resumeSessionId,
-            cwd: cwd,
-            confirmInstall: (request) =>
-                confirmAcpMonkeyMuxInstall(context, request),
-            chooseAuthentication: acpAuthenticationChooser(context),
-            launchCommandOverride: adapterLaunch.override,
-            providerLabelOverride: _nativeProfileDisplayLabel(
-              providerId,
-              adapterLaunch.profile,
-            ),
-            autoApprovePermissions: _startClisInYoloMode,
-            replace: replace,
-            // Re-send the roots the agent reported via session/list; MCP
-            // servers fall back to the configured defaults.
-            workspace: additionalDirectories.isEmpty
-                ? null
-                : AcpSessionWorkspaceOptions(
-                    additionalDirectories: additionalDirectories,
-                  ),
-            onSessionPublished: handOff,
-          );
+    }) {
+      providerCommandRequested = false;
+      final chooseAuth = acpAuthenticationChooser(
+        context,
+        offerProviderCommand: hasProviderSignIn,
+        onProviderCommand: () => providerCommandRequested = true,
+      );
+      return resumeSessionId == null
+          ? manager.startNewSession(
+              hostId: session.hostId,
+              providerId: providerId,
+              cwd: cwd,
+              confirmInstall: (request) =>
+                  confirmAcpMonkeyMuxInstall(context, request),
+              chooseAuthentication: chooseAuth,
+              launchCommandOverride: adapterLaunch.override,
+              providerLabelOverride: _nativeProfileDisplayLabel(
+                providerId,
+                adapterLaunch.profile,
+              ),
+              autoApprovePermissions: _startClisInYoloMode,
+              replace: replace,
+              onSessionPublished: handOff,
+            )
+          : manager.resumeProviderSession(
+              hostId: session.hostId,
+              providerId: providerId,
+              acpSessionId: resumeSessionId,
+              cwd: cwd,
+              confirmInstall: (request) =>
+                  confirmAcpMonkeyMuxInstall(context, request),
+              chooseAuthentication: chooseAuth,
+              launchCommandOverride: adapterLaunch.override,
+              providerLabelOverride: _nativeProfileDisplayLabel(
+                providerId,
+                adapterLaunch.profile,
+              ),
+              autoApprovePermissions: _startClisInYoloMode,
+              replace: replace,
+              // Re-send the roots the agent reported via session/list; MCP
+              // servers fall back to the configured defaults.
+              workspace: additionalDirectories.isEmpty
+                  ? null
+                  : AcpSessionWorkspaceOptions(
+                      additionalDirectories: additionalDirectories,
+                    ),
+              onSessionPublished: handOff,
+            );
+    }
 
     Future<void> finishLaunch() async {
       final result = await runAcpLaunchWithConcurrencyResolution(
@@ -10045,6 +10059,44 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // Once its chat opened, the chat shows a failed setup and can start it
       // again; this only follows the session or points at its chat.
       if (publishedKey case final published?) {
+        if (mounted && result is AcpSessionLaunchFailed) {
+          final terminalSignIn = result.terminalAuthentication;
+          bool? signedIn;
+          if (terminalSignIn != null) {
+            signedIn = await runAcpTerminalSignIn(
+              context,
+              ref,
+              terminalSignIn,
+              session: session,
+            );
+          } else if (providerCommandRequested) {
+            signedIn = await runAcpProviderTerminalSignIn(
+              context,
+              ref,
+              hostId: session.hostId,
+              providerId: providerId,
+              providerLabel: providerLabel,
+              workingDirectory: cwd,
+              errorKind: result.error.kind,
+              session: session,
+            );
+          }
+          if (signedIn == true && mounted) {
+            await manager.stopUnusedBridge(published);
+            if (!mounted) return;
+            var retriedKey = published;
+            final retried = await manager.retrySetup(
+              published,
+              chooseAuthentication: acpAuthenticationChooser(context),
+              onSessionPublished: (next) {
+                _adoptNativeAcpSessionKey(retriedKey, next);
+                retriedKey = next;
+              },
+            );
+            settle(retriedKey, retried);
+            return;
+          }
+        }
         settle(published, result);
         return;
       }
@@ -10052,7 +10104,35 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           _openNativeAcpSession(key);
+        case AcpSessionLaunchFailed(
+          terminalAuthentication: final terminalSignIn?,
+        ):
+          final signedIn = await runAcpTerminalSignIn(
+            context,
+            ref,
+            terminalSignIn,
+            session: session,
+          );
+          if (signedIn && mounted) {
+            await finishLaunch();
+          }
         case AcpSessionLaunchFailed(:final error):
+          if (providerCommandRequested) {
+            final signedIn = await runAcpProviderTerminalSignIn(
+              context,
+              ref,
+              hostId: session.hostId,
+              providerId: providerId,
+              providerLabel: providerLabel,
+              workingDirectory: cwd,
+              errorKind: error.kind,
+              session: session,
+            );
+            if (signedIn == true && mounted) {
+              await finishLaunch();
+            }
+            return;
+          }
           // Offer the CLI sign-in only for a sign-in failure: a launch that
           // failed for any other reason (a bad flag, a crash) is not fixed by
           // signing in, and the offer hides the real error.
@@ -10073,16 +10153,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               action: authCommand == null
                   ? null
                   : SnackBarAction(
-                      label: unlocksKeychain
-                          ? 'Unlock keychain'
-                          : 'Copy sign-in',
+                      label: unlocksKeychain ? 'Unlock keychain' : 'Sign in',
                       onPressed: () {
-                        final formattedAuthCommand =
-                            formatAcpTerminalAuthCommand(
-                              authCommand,
-                              windows: session.remoteIsWindows,
-                            );
                         if (unlocksKeychain) {
+                          final formattedAuthCommand =
+                              formatAcpTerminalAuthCommand(
+                                authCommand,
+                                windows: session.remoteIsWindows,
+                              );
                           unawaited(
                             _createTmuxWindow(
                               session,
@@ -10093,11 +10171,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                           );
                           return;
                         }
-                        unawaited(
-                          Clipboard.setData(
-                            ClipboardData(text: formattedAuthCommand),
-                          ),
-                        );
+                        unawaited(() async {
+                          final signedIn = await runAcpProviderTerminalSignIn(
+                            context,
+                            ref,
+                            hostId: session.hostId,
+                            providerId: providerId,
+                            providerLabel: providerLabel,
+                            workingDirectory: cwd,
+                            errorKind: error.kind,
+                            session: session,
+                          );
+                          if (signedIn == true && mounted) {
+                            await finishLaunch();
+                          }
+                        }());
                       },
                     ),
             ),

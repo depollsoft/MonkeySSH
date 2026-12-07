@@ -50,6 +50,7 @@ import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_co
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
+import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
@@ -80,6 +81,47 @@ import '../support/fake_git_working_tree_service.dart';
 import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
+
+class _RetryProviderSignInManager extends FakeAcpSessionManager {
+  _RetryProviderSignInManager({
+    required AcpSessionState initialSession,
+    required this.finalSession,
+  }) : super(sessions: [initialSession]);
+
+  final AcpSessionState finalSession;
+
+  @override
+  Future<AcpSessionLaunchResult> retrySetup(
+    AcpSessionKey key, {
+    AcpAuthenticationChooser? chooseAuthentication,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    retriedSetups.add(key);
+    if (retriedSetups.length == 1 && chooseAuthentication != null) {
+      await chooseAuthentication(
+        AcpAuthenticationRequest(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          providerLabel: 'Copilot CLI',
+          methods: const [AcpAuthMethod(id: 'oauth', name: 'Browser login')],
+          authenticate: (method, {cancellation, onBrowserLaunch}) async => null,
+        ),
+      );
+      return AcpSessionLaunchFailed(
+        key,
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.authenticationRequired,
+          message: 'Sign in required.',
+        ),
+      );
+    }
+    setupFailures.remove(key.value);
+    emit(AcpSessionManagerState(sessions: [finalSession]));
+    onSessionPublished?.call(finalSession.key);
+    return AcpSessionLaunchStarted(finalSession.key);
+  }
+}
 
 class _SubagentStopManager extends FakeAcpSessionManager {
   _SubagentStopManager({super.sessions});
@@ -178,6 +220,7 @@ Widget _wrap(
   AcpChatActionsController? chatActions,
   bool hostsActivityInBottomBar = false,
   SftpClient? sftpClient,
+  SshService? sshService,
   AcpChatAttachmentActionsBuilder? attachmentActionsBuilder,
   EdgeInsets mediaPadding = EdgeInsets.zero,
   EdgeInsets mediaViewInsets = EdgeInsets.zero,
@@ -249,7 +292,7 @@ Widget _wrap(
   return ProviderScope(
     overrides: [
       acpSessionManagerProvider.overrideWithValue(manager),
-      sshServiceProvider.overrideWithValue(ssh),
+      sshServiceProvider.overrideWithValue(sshService ?? ssh),
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),
@@ -967,6 +1010,91 @@ void main() {
       expect(exits, 1);
       expect(explicitExits, 0);
     });
+
+    testWidgets(
+      'choosing provider terminal sign-in during Retry releases the retry '
+      'guard and retries setup after sign-in exits 0',
+      (tester) async {
+        final ssh = MockSshService();
+        final sshSession = MockSshSession();
+        when(() => sshSession.connectionId).thenReturn(7);
+        when(() => sshSession.hostId).thenReturn(setupKey.hostId);
+        when(() => sshSession.remoteIsWindows).thenReturn(false);
+        when(() => ssh.getSessionsForHost(setupKey.hostId))
+            .thenReturn(<SshSession>[sshSession]);
+        final ptyCommands = <String>[];
+        when(
+          () => sshSession.execute(
+            any(),
+            pty: any(named: 'pty', that: isNotNull),
+          ),
+        ).thenAnswer((invocation) async {
+          ptyCommands.add(invocation.positionalArguments.single as String);
+          final exec = MockSSHSession();
+          when(() => exec.stdout)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => exec.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => exec.done).thenAnswer((_) async {});
+          when(() => exec.exitCode).thenReturn(0);
+          when(exec.close).thenReturn(null);
+          return exec;
+        });
+
+        final retryKey = fakeAcpKey(
+          bridgeId: 'bridge-after-signin',
+          acpSessionId: 'session-after-signin',
+        );
+        final manager = _RetryProviderSignInManager(
+          initialSession: fakeAcpSession(
+            key: setupKey,
+            status: AcpConnectionStatus.initializing,
+          ),
+          finalSession: fakeAcpSession(key: retryKey),
+        );
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            routeKey: setupKey,
+            embedded: true,
+            connectOnMount: false,
+            sshService: ssh,
+          ),
+        );
+        await pumpSetup(tester);
+
+        manager.setupFailures[setupKey.value] = const AcpSetupFailure(
+          error: AcpSessionError(
+            kind: AcpSessionErrorKind.authenticationRequired,
+            message: 'Sign in to Copilot CLI.',
+          ),
+          providerLabel: 'Copilot CLI',
+        );
+        manager.emit(AcpSessionManagerState());
+        await pumpSetup(tester);
+
+        await tester.tap(find.text('Retry'));
+        await pumpSetup(tester);
+
+        // Choose the provider terminal sign-in option inside the auth sheet.
+        final sheetButton = find.descendant(
+          of: find.byType(AcpAuthMethodSheet),
+          matching: find.text('Sign in in terminal'),
+        );
+        expect(sheetButton, findsOneWidget);
+        await tester.tap(sheetButton);
+        await tester.pumpAndSettle();
+
+        expect(ptyCommands, hasLength(1));
+        expect(manager.stoppedUnusedBridges, [setupKey.value]);
+        // Second retry must run after sign-in finishes (not blocked by
+        // _retryingSetup).
+        expect(manager.retriedSetups, [setupKey, setupKey]);
+        expect(find.text('couldn’t start Copilot CLI'), findsNothing);
+      },
+    );
   });
 
   testWidgets(

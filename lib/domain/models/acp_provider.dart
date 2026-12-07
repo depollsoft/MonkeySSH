@@ -747,6 +747,10 @@ final acpClaudeAgentProvider = _builtinProvider(
 final acpCodexProvider = _builtinProvider(
   tool: AgentLaunchTool.codex,
   launchCommand: AcpLaunchCommand(executable: 'codex-acp'),
+  terminalAuthCommand: AcpLaunchCommand(
+    executable: 'codex',
+    arguments: const ['login', '--device-auth'],
+  ),
   adapterFallbackCommand: AcpLaunchCommand(
     executable: 'npx',
     arguments: const ['--yes', '@agentclientprotocol/codex-acp@2.5.0'],

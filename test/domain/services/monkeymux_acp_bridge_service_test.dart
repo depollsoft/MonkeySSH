@@ -758,6 +758,137 @@ void main() {
       },
       testOn: 'mac-os || linux',
     );
+
+    test('wraps POSIX terminal login with browser shim that emits OSC and cleans up', () async {
+      final home = await Directory.systemTemp.createTemp(
+        'acp-sign-in-browser-home',
+      );
+      addTearDown(() => home.delete(recursive: true));
+      const nonce = '0123456789abcdef0123456789abcdef';
+      final command = buildAcpTerminalAuthCommand(
+        launchFor(
+          launchArgv: const [
+            '/bin/sh',
+            '-c',
+            r'open -a Safari "https://accounts.x.ai/oauth2/device?user_code=A1B2-C3D4" && printf "DIR=%s\n" "$MONKEYMUX_ACP_BROWSER_DIR"; exit 4',
+            'agent',
+          ],
+          args: const [],
+          cwd: home.path,
+        ),
+        isWindows: false,
+        browserNonce: nonce,
+      );
+      final result = await Process.run(
+        '/bin/sh',
+        ['-c', command],
+        environment: {
+          'HOME': home.path,
+          'SHELL': '/bin/sh',
+          'PATH': '/usr/bin:/bin',
+        },
+        includeParentEnvironment: false,
+      );
+      expect(result.exitCode, 4);
+      final stdout = result.stdout as String;
+      expect(
+        stdout,
+        contains(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;'
+          'https://accounts.x.ai/oauth2/device?user_code=A1B2-C3D4\x07',
+        ),
+      );
+      final dirMatch = RegExp(r'DIR=([^\n]+)').firstMatch(stdout);
+      expect(dirMatch, isNotNull);
+      expect(Directory(dirMatch!.group(1)!).existsSync(), isFalse);
+    }, testOn: 'mac-os || linux');
+
+    test(
+      'wraps Windows terminal login with -File browser shim and cleanup',
+      () {
+        const nonce = '0123456789abcdef0123456789abcdef';
+        final command = buildAcpTerminalAuthCommand(
+          launchFor(
+            launchArgv: const ['grok', 'login', '--device-auth'],
+            args: const [],
+            cwd: r'C:\repo',
+          ),
+          isWindows: true,
+          browserNonce: nonce,
+        );
+        expect(command, contains('powershell'));
+        final decoded = decodeEncodedPowerShell(command);
+        expect(decoded, contains('monkeyssh-browser.ps1'));
+        expect(decoded, contains('-File "%~dp0monkeyssh-browser.ps1" %*'));
+        expect(decoded, contains('$acpSignInBrowserOscPrefix$nonce;'));
+        expect(decoded, contains(r'$env:BROWSER=$__flAuthShimBin;'));
+        expect(decoded, contains(r'Remove-Item -LiteralPath $__flAuthShimDir'));
+      },
+    );
+
+    test(
+      'emits open_url wire frames on authBrowserUrls and drops unsafe URLs',
+      () async {
+        final diagnostics = _DecodeDiagnostics();
+        final (:transport, :channel) = await _openHistoryTransport(diagnostics);
+        final received = <Uri>[];
+        final sub = transport.authBrowserUrls.listen(received.add);
+        addTearDown(sub.cancel);
+
+        channel
+          ..addText(
+            _frame({
+              'version': 1,
+              'type': 'open_url',
+              'bridgeId': _bridgeId,
+              'url': 'https://accounts.x.ai/oauth2/device?user_code=TEST-0001',
+            }),
+          )
+          ..addText(
+            _frame({
+              'version': 1,
+              'type': 'open_url',
+              'bridgeId': _bridgeId,
+              'url': 'javascript:alert(1)',
+            }),
+          );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(received, [
+          Uri.parse('https://accounts.x.ai/oauth2/device?user_code=TEST-0001'),
+        ]);
+        expect(transport.supportsPrivateAuthUrlPolling, isFalse);
+
+        late _TestChannel openUrlCapChannel;
+        openUrlCapChannel = _TestChannel(
+          onWrite: (value) {
+            if (_decodeFrame(utf8.encode(value))['type'] != 'hello') return;
+            openUrlCapChannel.addText(
+              _frame({
+                'version': 1,
+                'type': 'hello',
+                'bridgeId': _bridgeId,
+                'clientId': _otherBridgeId,
+                'canSend': true,
+                'capabilities': [monkeyMuxAcpOpenUrlCapability],
+                'bridge': _metadata(),
+              }),
+            );
+          },
+        );
+        final capClient = MockSshClient();
+        when(() => capClient.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => openUrlCapChannel.session);
+        final capTransport = _bridgeService(diagnostics: diagnostics).connect(
+          sessionProvider: () async => _sshSession(capClient),
+          bridgeId: _bridgeId,
+          providerId: 'grok-build',
+          reconnectBackoff: const [],
+        );
+        addTearDown(capTransport.close);
+        await _waitUntil(() => capTransport.isConnected);
+        expect(capTransport.supportsPrivateAuthUrlPolling, isTrue);
+      },
+    );
   });
 
   test('quotes exact provider argv on POSIX and Windows', () {

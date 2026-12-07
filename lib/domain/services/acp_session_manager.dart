@@ -33,6 +33,7 @@ import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_auth_browser_service.dart';
 import 'acp_auth_status_tracker.dart';
 import 'acp_background_work_tracker.dart';
 import 'acp_bridge_connector.dart';
@@ -220,6 +221,12 @@ extension _FirstWhereOrNull on List<AcpSessionState> {
 final ValueListenable<AcpTerminalDisplay?> _unknownTerminalDisplay =
     ValueNotifier<AcpTerminalDisplay?>(null);
 
+/// Factory creating an [AcpAuthBrowserSession] for [hostId] during an active
+/// `agent` authentication flow.
+typedef AcpAuthBrowserSessionFactory = AcpAuthBrowserSession Function(
+  int hostId,
+);
+
 /// Manages multiple simultaneous ACP sessions across hosts and providers.
 ///
 /// Each session runs in an isolated failure domain: one failed SSH connection,
@@ -236,6 +243,7 @@ class AcpSessionManager {
     AcpMcpServerService? mcpServerService,
     AcpCustomProviderLookup? customProviders,
     AcpModelProviderStore? modelProviders,
+    AcpAuthBrowserSessionFactory? authBrowserSessionFactory,
     AcpConcurrencyPolicy concurrencyPolicy = const AcpConcurrencyPolicy(),
     DiagnosticsLogger? diagnostics,
     AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
@@ -250,6 +258,8 @@ class AcpSessionManager {
        _mcpServerService = mcpServerService,
        _customProviders = customProviders,
        _modelProviders = modelProviders,
+       _authBrowserSessionFactory =
+           authBrowserSessionFactory ?? ((_) => AcpAuthBrowserSession()),
        _policy = concurrencyPolicy,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance,
        _telemetry = telemetry,
@@ -265,6 +275,10 @@ class AcpSessionManager {
   final AcpMcpServerService? _mcpServerService;
   final AcpCustomProviderLookup? _customProviders;
   final AcpModelProviderStore? _modelProviders;
+  final AcpAuthBrowserSessionFactory _authBrowserSessionFactory;
+
+  AcpAuthBrowserSession _createAuthBrowserSession(int hostId) =>
+      _authBrowserSessionFactory(hostId);
   final AcpConcurrencyPolicy _policy;
   final DiagnosticsLogger _diagnostics;
   final AcpTelemetrySink _telemetry;
@@ -1721,12 +1735,14 @@ class AcpSessionManager {
     AcpSessionKey key,
     AcpAuthMethod method, {
     AcpRequestCancellation? cancellation,
+    void Function(AcpAuthBrowserLaunch launch)? onBrowserLaunch,
   }) async {
     final controller = _controllerFor(key);
     if (controller == null) return _untrackedSessionError;
     final error = await controller.authenticateWithMethod(
       method,
       cancellation: cancellation,
+      onBrowserLaunch: onBrowserLaunch,
     );
     if (error == null) controller.clearAuthenticationRequired();
     return error;
@@ -4521,9 +4537,12 @@ class _BridgeAttachment {
       _session.transportStates;
   Stream<MonkeyMuxAcpBridgeException> get transportErrors =>
       _session.transportErrors;
+  Stream<Uri> get authBrowserUrls => _session.authBrowserUrls;
   AcpInitializeResult? get initialization => _initialization;
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
+  bool get supportsPrivateAuthUrlPolling =>
+      _session.supportsPrivateAuthUrlPolling;
   bool get isTransportConnected => _session.isTransportConnected;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
   bool reconnectNow({bool resetAttempts = false}) =>
@@ -6389,10 +6408,15 @@ class _SessionController {
   /// Sends `authenticate` for an advertised `agent` [method] on the live
   /// connection, bounded by [acpAgentAuthenticationTimeout].
   ///
+  /// Intercepted remote browser-open URLs (from MonkeyMux's `$BROWSER`/`open`
+  /// shims or Grok's `_x.ai/auth/get_url`) are opened on this device with
+  /// transparent SSH loopback forwarding for OAuth callbacks.
+  ///
   /// Completes with `null` on success or a safe error; never throws.
   Future<AcpSessionError?> authenticateWithMethod(
     AcpAuthMethod method, {
     AcpRequestCancellation? cancellation,
+    void Function(AcpAuthBrowserLaunch launch)? onBrowserLaunch,
   }) async {
     final advertised =
         _knownInitialization?.authMethods ?? const <AcpAuthMethod>[];
@@ -6418,6 +6442,81 @@ class _SessionController {
       'authenticate_start',
       fields: {'hostId': _key.hostId},
     );
+    final browserSession = _manager._createAuthBrowserSession(_key.hostId);
+    final openedUrls = <String>{};
+    var authFinished = false;
+    var receivedBrowserUrl = false;
+
+    Future<void> handleAuthUrl(Uri uri, {String? userCode}) async {
+      final safeUri = parseSafeAcpAuthUri(uri.toString());
+      if (safeUri == null || authFinished || _disposed) return;
+      final urlKey = safeUri.toString();
+      if (!openedUrls.add(urlKey)) return;
+      receivedBrowserUrl = true;
+      final resolvedCode = _resolveAuthUserCode(
+        safeUri,
+        explicitCode: userCode,
+      );
+      final openResult = await browserSession.openUrl(safeUri);
+      void emitLaunch(AcpAuthBrowserOpenResult result) {
+        if (authFinished || _disposed) return;
+        onBrowserLaunch?.call(
+          AcpAuthBrowserLaunch(
+            uri: safeUri,
+            launched: result.launched,
+            hasLoopbackTarget: result.hasLoopbackTarget,
+            loopbackForwarded: result.loopbackForwarded,
+            loopbackBindFailed: result.loopbackBindFailed,
+            usedInAppBrowser: result.usedInAppBrowser,
+            userCode: resolvedCode,
+            reopen: () async {
+              final retry = await browserSession.openUrl(safeUri);
+              emitLaunch(retry);
+              return retry.launched;
+            },
+          ),
+        );
+      }
+
+      emitLaunch(openResult);
+    }
+
+    final browserUrlSub = attachment.authBrowserUrls.listen((uri) {
+      unawaited(
+        handleAuthUrl(uri).catchError((Object _) {
+          // Opening a browser is best-effort.
+        }),
+      );
+    });
+
+    final shouldPollGrokAuthUrl =
+        attachment.supportsPrivateAuthUrlPolling &&
+        (_key.providerId == acpGrokBuildProvider.id ||
+            method.id == 'grok.com' ||
+            (_knownInitialization?.agentCapabilities.meta.keys.any(
+                  (key) => key.startsWith('x.ai/'),
+                ) ??
+                false));
+    final pollStop = Completer<void>();
+    AcpRequestCancellation? activePollCancel;
+    void stopPolling() {
+      if (!pollStop.isCompleted) pollStop.complete();
+      activePollCancel?.cancel();
+    }
+
+    if (shouldPollGrokAuthUrl) {
+      unawaited(
+        _pollGrokAuthUrl(
+          stop: pollStop.future,
+          shouldStop: () => authFinished || _disposed || receivedBrowserUrl,
+          onActivePollCancel: (cancel) => activePollCancel = cancel,
+          onUrl: handleAuthUrl,
+        ).catchError((Object _) {
+          // Best-effort Grok URL polling never fails authentication.
+        }),
+      );
+    }
+
     try {
       await attachment.client.authenticate(
         method.id,
@@ -6452,7 +6551,75 @@ class _SessionController {
         ),
         _ => _mapClientError(error),
       };
+    } finally {
+      authFinished = true;
+      stopPolling();
+      await browserUrlSub.cancel();
+      await browserSession.close();
     }
+  }
+
+  /// Polls Grok's `_x.ai/auth/get_url` extension method during an active
+  /// `authenticate` call so device-code and OIDC URLs open on this device even
+  /// on macOS/Windows hosts where Grok's native browser crate bypasses
+  /// `$BROWSER` and `PATH`.
+  Future<void> _pollGrokAuthUrl({
+    required Future<void> stop,
+    required bool Function() shouldStop,
+    required void Function(AcpRequestCancellation? cancel) onActivePollCancel,
+    required Future<void> Function(Uri uri, {String? userCode}) onUrl,
+  }) async {
+    const initialDelay = Duration(milliseconds: 250);
+    const pollInterval = Duration(milliseconds: 400);
+    const maxAttempts = 40;
+    await Future.any<void>([Future<void>.delayed(initialDelay), stop]);
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      if (shouldStop()) return;
+      final pollCancel = AcpRequestCancellation();
+      onActivePollCancel(pollCancel);
+      try {
+        final response = await attachment.client.connection.request(
+          '_x.ai/auth/get_url',
+          params: const <String, Object?>{},
+          timeout: const Duration(seconds: 3),
+          cancellation: pollCancel,
+        );
+        if (shouldStop()) return;
+        final map = AcpJson.object(response);
+        final rawUrl = map?['auth_url'];
+        if (rawUrl is String) {
+          final uri = parseSafeAcpAuthUri(rawUrl);
+          if (uri != null) {
+            final rawCode = map?['short_code'] ?? map?['user_code'];
+            await onUrl(uri, userCode: rawCode is String ? rawCode : null);
+            return;
+          }
+        }
+      } on AcpRemoteException catch (error) {
+        // Method not found (-32601) means this agent version does not expose
+        // `_x.ai/auth/get_url`; stop polling immediately.
+        if (error.code == -32601) return;
+      } on Object {
+        if (shouldStop()) return;
+      } finally {
+        onActivePollCancel(null);
+      }
+      if (shouldStop()) return;
+      await Future.any<void>([Future<void>.delayed(pollInterval), stop]);
+    }
+  }
+
+  static String? _resolveAuthUserCode(Uri uri, {String? explicitCode}) {
+    final candidate = (explicitCode ?? uri.queryParameters['user_code'])
+        ?.trim();
+    if (candidate == null || candidate.isEmpty || candidate.length > 64) {
+      return null;
+    }
+    for (var i = 0; i < candidate.length; i++) {
+      final code = candidate.codeUnitAt(i);
+      if (code < 0x20 || code == 0x7f) return null;
+    }
+    return candidate;
   }
 
   /// Builds the interactive login for an advertised `terminal` [method], or
@@ -11424,6 +11591,7 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
 
 /// Provider for the [AcpSessionManager].
 final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
+  final sshService = ref.watch(sshServiceProvider);
   final manager = AcpSessionManager(
     connector: ref.watch(acpBridgeConnectorProvider),
     recentSessions: ref.watch(acpRecentSessionsServiceProvider),
@@ -11431,6 +11599,9 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
     mcpServerService: ref.watch(acpMcpServerServiceProvider),
     customProviders: ref.watch(acpCustomProviderServiceProvider),
     modelProviders: ref.watch(acpModelProviderStoreProvider),
+    authBrowserSessionFactory: (hostId) => AcpAuthBrowserSession(
+      sshSession: sshService.getSessionsForHost(hostId).firstOrNull,
+    ),
     isProUnlocked: () =>
         ref.read(monetizationServiceProvider).currentState.isProUnlocked,
     telemetry: AcpTelemetryAdapter(ref.watch(telemetryServiceProvider)),

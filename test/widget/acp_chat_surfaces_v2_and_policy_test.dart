@@ -849,7 +849,7 @@ void main() {
               link: 'javascript:alert(1)',
             ),
           ],
-          authenticate: (method, {cancellation}) async {
+          authenticate: (method, {cancellation, onBrowserLaunch}) async {
             authenticatedIds.add(method.id);
             return null;
           },
