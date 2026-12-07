@@ -1005,3 +1005,26 @@ func TestAcpTranscriptSuppressesEchoesContentMatchingMisses(t *testing.T) {
 		transcriptTestUpdate{"user_message_chunk", "later"},
 	)
 }
+
+func TestAcpTranscriptConcurrentV1SteerKeepsEchoesAndDropsRejectedSteer(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	transcriptTestPrompt(t, bridge, "session/prompt", 2, "steered")
+	// Both echoes are suppressed without duplicating either user message.
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "steered"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
+	// A rejected concurrent steer while an older prompt is still in flight is
+	// dropped even after the older prompt emitted output.
+	transcriptTestPrompt(t, bridge, "session/prompt", 3, "rejected")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", " more"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"busy"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}`)
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "original"},
+		transcriptTestUpdate{"user_message_chunk", "steered"},
+		transcriptTestUpdate{"agent_message_chunk", "working"},
+		transcriptTestUpdate{"agent_message_chunk", " more"},
+	)
+}

@@ -5840,30 +5840,252 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
-      test('non-native v1 agents interrupt the active turn and promote the steered prompt', () async {
+      test('Copilot CLI steers via concurrent session/prompt without session/cancel', () async {
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!..holdPrompts = true;
 
         final first = manager.prompt(key, const [AcpTextContent('first')]);
         await _pump();
+        final firstId = server.takeNextHeldPromptId();
+
         final second = manager.prompt(key, const [AcpTextContent('second')]);
+        String? steerId;
+        final steer = manager.prompt(key, const [
+          AcpTextContent('steer now'),
+        ], onQueued: (id) => steerId = id);
+        await _pump();
+
+        expect(
+          await manager.steerQueuedPrompt(key, steerId!),
+          AcpSteeringOutcome.injected,
+        );
+        expect(server.cancelledSessions, isEmpty);
+        expect(server.steeringRequests, isEmpty);
+        expect(server.promptInputs, [
+          [const AcpTextContent('first').toJson()],
+          [const AcpTextContent('steer now').toJson()],
+        ]);
+        final steerRpcId = server.takeNextHeldPromptId();
+
+        // Provider echoes for both prompts are suppressed without duplicates.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': 'steer now'},
+          })
+          ..pushRawChunk([
+            {
+              'jsonrpc': '2.0',
+              'id': firstId,
+              'result': {'stopReason': 'cancelled'},
+            },
+          ]);
+        expect((await first).stopReason, AcpStopReason.cancelled);
+        await _pump();
+
+        // Turn remains streaming and `second` stays queued while steer runs.
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+        expect(server.promptInputs, hasLength(2));
+
+        // Repeated steer while the first steer is still running.
+        String? steer2Id;
+        final steer2 = manager.prompt(key, const [
+          AcpTextContent('steer again'),
+        ], onQueued: (id) => steer2Id = id);
+        await _pump();
+        expect(
+          await manager.steerQueuedPrompt(key, steer2Id!),
+          AcpSteeringOutcome.injected,
+        );
+        expect(server.cancelledSessions, isEmpty);
+        final steer2RpcId = server.takeNextHeldPromptId();
+
+        // Settle steer2 BEFORE steer1 (out-of-order) and verify steer2's stopReason wins.
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': steer2RpcId,
+            'result': {'stopReason': 'end_turn'},
+          },
+        ]);
+        expect((await steer2).stopReason, AcpStopReason.endTurn);
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': steerRpcId,
+            'result': {'stopReason': 'cancelled'},
+          },
+        ]);
+        expect((await steer).stopReason, AcpStopReason.cancelled);
+        await _pump();
+
+        // Once all concurrent prompts settle, `second` dispatches next.
+        expect(server.promptInputs, [
+          [const AcpTextContent('first').toJson()],
+          [const AcpTextContent('steer now').toJson()],
+          [const AcpTextContent('steer again').toJson()],
+          [const AcpTextContent('second').toJson()],
+        ]);
+        server.completeNextPrompt();
+        await second;
+        await _pump();
+
+        final userTexts = manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((e) => e.role == AcpMessageRole.user)
+            .map((e) => (e.content.single as AcpTextContent).text)
+            .toList();
+        expect(userTexts, ['first', 'steer now', 'steer again', 'second']);
+      });
+
+      test('Antigravity steers via concurrent session/prompt, declines during pending permission, and rolls back rejected steer', () async {
+        final server = _FakeAcpServer()..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        final firstId = server.takeNextHeldPromptId();
+
+        String? blockedId;
+        final blocked = local.prompt(key, const [
+          AcpTextContent('wait'),
+        ], onQueued: (id) => blockedId = id);
+        await _pump();
+
+        // Pending permission request declines upfront without sending prompt or cancel.
+        server.requestPermission(key.acpSessionId, 'tool-1');
+        await _pump();
+        expect(
+          await local.steerQueuedPrompt(key, blockedId!),
+          AcpSteeringOutcome.declined,
+        );
+        expect(server.promptInputs, hasLength(1));
+        expect(server.cancelledSessions, isEmpty);
+
+        // Resolve the permission request, then steer and simulate a server rejection
+        // while `first` is still active.
+        await local.respondToPermission(
+          key,
+          local.state
+              .byKeyValue(key.value)!
+              .pendingPermissions
+              .single
+              .requestKey,
+          'allow',
+        );
+        await _pump();
+
+        final blockedError = expectLater(
+          blocked,
+          throwsA(isA<AcpRemoteException>()),
+        );
+        expect(
+          await local.steerQueuedPrompt(key, blockedId!),
+          AcpSteeringOutcome.injected,
+        );
+        expect(server.cancelledSessions, isEmpty);
+        final steerRpcId = server.takeNextHeldPromptId();
+
+        // Output from `first` arrives before `steer` is rejected; `steer` must still roll back.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'still working'},
+          })
+          ..pushRawChunk([
+            {
+              'jsonrpc': '2.0',
+              'id': steerRpcId,
+              'error': {'code': -32603, 'message': 'busy'},
+            },
+          ]);
+        await blockedError;
+        await _pump();
+
+        // Turn keeps streaming and `blocked` was removed from timeline.
+        final midState = local.state.byKeyValue(key.value)!;
+        expect(midState.promptStatus, AcpPromptStatus.streaming);
+        expect(midState.error, isNull);
+        expect(
+          midState.timeline.entries
+              .whereType<AcpMessageEntry>()
+              .where((e) => e.role == AcpMessageRole.user)
+              .map((e) => (e.content.single as AcpTextContent).text)
+              .toList(),
+          ['first'],
+        );
+
+        server.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': firstId,
+            'result': {'stopReason': 'end_turn'},
+          },
+        ]);
+        expect((await first).stopReason, AcpStopReason.endTurn);
+        await _pump();
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+        expect(
+          local.state.byKeyValue(key.value)!.lastStopReason,
+          AcpStopReason.endTurn,
+        );
+      });
+
+      test('non-native v1 agents interrupt the active turn and promote the steered prompt', () async {
+        final server = _FakeAcpServer()..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.pi,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        final second = local.prompt(key, const [AcpTextContent('second')]);
         String? thirdId;
-        final third = manager.prompt(key, const [
+        final third = local.prompt(key, const [
           AcpTextContent('third'),
         ], onQueued: (id) => thirdId = id);
         await _pump();
 
-        final outcome = await manager.steerQueuedPrompt(key, thirdId!);
+        final outcome = await local.steerQueuedPrompt(key, thirdId!);
         expect(outcome, AcpSteeringOutcome.interrupted);
         expect(server.steeringRequests, isEmpty);
         expect(server.cancelledSessions, [key.acpSessionId]);
         expect(
-          manager.state.byKeyValue(key.value)!.promptStatus,
+          local.state.byKeyValue(key.value)!.promptStatus,
           AcpPromptStatus.cancelling,
         );
         // Promoted ahead of `second` in the timeline queue.
         expect(
-          manager.state
+          local.state
               .byKeyValue(key.value)!
               .timeline
               .queuedPrompts
@@ -5901,7 +6123,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
         final started = await local.startNewSession(
           hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
+          providerId: AcpBuiltinProviderIds.pi,
           cwd: '/workspace/app',
         );
         final key = (started as AcpSessionLaunchStarted).key;

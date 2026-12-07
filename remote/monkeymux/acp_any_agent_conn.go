@@ -152,6 +152,102 @@ var (
 	errAnyLateResponded = anyError(-32800, "The request was cancelled after sending.")
 )
 
+// anyCallHandle awaits the response to a request already written by startCall.
+type anyCallHandle struct {
+	conn  *anyConn
+	id    string
+	reply chan anyFrame
+}
+
+func (h *anyCallHandle) wait() (json.RawMessage, *anyRPCError) {
+	select {
+	case frame := <-h.reply:
+		if frame.Error != nil {
+			return nil, frame.Error
+		}
+		return frame.Result, nil
+	case <-h.conn.done:
+		select {
+		case frame := <-h.reply:
+			if frame.Error != nil {
+				return nil, frame.Error
+			}
+			return frame.Result, nil
+		default:
+		}
+		h.conn.mu.Lock()
+		delete(h.conn.pending, h.id)
+		h.conn.mu.Unlock()
+		return nil, errAnyAgentStopped
+	}
+}
+
+// startCall acquires writeSem, runs beforeWrite (when set), registers a pending
+// reply entry, and writes the request frame. When beforeWrite returns a non-nil
+// error, nothing is registered or written.
+func (c *anyConn) startCall(
+	ctx context.Context,
+	method string,
+	params any,
+	beforeWrite func() *anyRPCError,
+) (*anyCallHandle, *anyRPCError) {
+	if ctx.Err() != nil {
+		return nil, anyError(-32800, "The request was cancelled before it was sent.")
+	}
+	select {
+	case <-c.writeSem:
+	case <-ctx.Done():
+		return nil, anyError(-32800, "The request was cancelled before it was sent.")
+	case <-c.done:
+		return nil, errAnyAgentStopped
+	}
+	defer func() { c.writeSem <- struct{}{} }()
+	if ctx.Err() != nil {
+		return nil, anyError(-32800, "The request was cancelled before it was sent.")
+	}
+	if c.closed() {
+		return nil, errAnyAgentStopped
+	}
+	if beforeWrite != nil {
+		if failure := beforeWrite(); failure != nil {
+			return nil, failure
+		}
+	}
+	c.mu.Lock()
+	select {
+	case <-c.done:
+		c.mu.Unlock()
+		return nil, errAnyAgentStopped
+	default:
+	}
+	c.next++
+	id := fmt.Sprintf("monkeymux-any-%d", c.next)
+	reply := make(chan anyFrame, 1)
+	c.pending[id] = anyPending{reply: reply}
+	c.mu.Unlock()
+
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, anyError(-32603, "Failed to encode request.")
+	}
+	data = append(data, '\n')
+	if _, err := c.w.Write(data); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, errAnyAgentStopped
+	}
+	return &anyCallHandle{conn: c, id: id, reply: reply}, nil
+}
+
 // call sends a request and waits for its answer, the end of the stream or
 // ctx, whichever comes first.
 func (c *anyConn) call(ctx context.Context, method string, params any) (json.RawMessage, *anyRPCError) {

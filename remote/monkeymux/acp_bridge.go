@@ -1679,6 +1679,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	b.forgetTranscriptRequestLocked(id)
 	delete(b.initializeRequestIDs, id)
 	b.push.forgetClientRequestLocked(id)
+	b.settleHeldTurnsLocked(b.clock())
 	b.mu.Unlock()
 }
 

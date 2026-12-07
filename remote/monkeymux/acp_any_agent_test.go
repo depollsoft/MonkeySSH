@@ -32,8 +32,15 @@ type anyTestAgent struct {
 	initExtra string
 	// holdPrompt pauses prompt responses until closed, when non-nil.
 	holdPrompt chan struct{}
+	// promptGates, when indexed by 0-based prompt arrival, pauses each prompt
+	// individually until closed (taking precedence over holdPrompt).
+	promptGates []chan struct{}
+	// promptStopReasons overrides the stopReason for each prompt by 0-based index.
+	promptStopReasons []string
 	// promptStarted receives a signal when a prompt arrives, when non-nil.
 	promptStarted chan struct{}
+	// permissionSent receives a signal when ask sends session/request_permission.
+	permissionSent chan struct{}
 	// steerOutcome overrides the default "injected" steering outcome.
 	steerOutcome string
 	// steerReceived receives a signal when _session/steering arrives, when non-nil.
@@ -65,6 +72,7 @@ type anyTestAgent struct {
 	// refuse makes the agent refuse that many prompts.
 	refuse   int
 	starts   int
+	cancels  int
 	prompts  []string
 	steers   []string
 	steerRaw []string
@@ -208,12 +216,17 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				scheduleDescribe(session)
 			case "session/set_config_option", "session/set_model":
 				write(`{"jsonrpc":"2.0","id":%s,"result":{}}`, message.ID)
+			case "session/cancel":
+				a.mu.Lock()
+				a.cancels++
+				a.mu.Unlock()
 			case "session/prompt":
 				var texts []string
 				for _, block := range message.Params.Prompt {
 					texts = append(texts, block.Text)
 				}
 				a.mu.Lock()
+				promptIndex := len(a.prompts)
 				a.prompts = append(a.prompts, strings.Join(texts, "\n<block>\n"))
 				answer := cmp.Or(a.answer, fmt.Sprintf("%s answer %d", a.id, len(a.prompts)))
 				refused := a.refuse > 0
@@ -222,6 +235,14 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 				}
 				promptStarted := a.promptStarted
 				holdPrompt := a.holdPrompt
+				if promptIndex < len(a.promptGates) {
+					holdPrompt = a.promptGates[promptIndex]
+				}
+				stopReason := "end_turn"
+				if promptIndex < len(a.promptStopReasons) && a.promptStopReasons[promptIndex] != "" {
+					stopReason = a.promptStopReasons[promptIndex]
+				}
+				permissionSent := a.permissionSent
 				blockInput := a.blockInputAfterPrompt
 				a.mu.Unlock()
 				id, session := message.ID, session
@@ -236,19 +257,27 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 						default:
 						}
 					}
-					if holdPrompt != nil {
-						<-holdPrompt
-					}
-					if a.ask {
+					if a.ask && promptIndex == 0 {
 						write(`{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":%q,"options":[]}}`, session)
+						if permissionSent != nil {
+							select {
+							case permissionSent <- struct{}{}:
+							default:
+							}
+						}
+						if holdPrompt != nil {
+							<-holdPrompt
+						}
 						answer += " after " + <-replies
+					} else if holdPrompt != nil {
+						<-holdPrompt
 					}
 					update(session, `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}}`)
 					for _, body := range a.work {
 						update(session, body)
 					}
 					update(session, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}`, answer))
-					write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, id)
+					write(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":%q}}`, id, stopReason)
 				}()
 				if blockInput != nil {
 					<-blockInput
@@ -1293,7 +1322,7 @@ func TestAnyAgentSteeringDeclinesUnsupportedAndLegacyBackends(t *testing.T) {
 		name      string
 		initExtra string
 	}{
-		{"unsupported", `,"agentInfo":{"name":"Copilot","version":"1.0.121"}`},
+		{"unsupported", `,"agentInfo":{"name":"Pi","version":"1.0.0"}`},
 		{"legacy codex", `,"agentInfo":{"name":"@agentclientprotocol/codex-acp","version":"2.3.9"},"_meta":{"steering":{"supported":true}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1333,6 +1362,159 @@ func TestAnyAgentSteeringDeclinesUnsupportedAndLegacyBackends(t *testing.T) {
 			close(hold)
 			rig.answer("p1")
 		})
+	}
+}
+
+func TestAnyAgentConcurrentPromptSteeringForCopilotAndAntigravity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		agentID   string
+		initExtra string
+		// steerFirst settles S1 before P1 to verify out-of-order settlement.
+		steerFirst bool
+	}{
+		{
+			name:      "copilot settles P1 then S1",
+			agentID:   "copilot",
+			initExtra: `,"agentInfo":{"name":"github-copilot","version":"1.0.121"}`,
+		},
+		{
+			name:       "antigravity settles S1 then P1",
+			agentID:    "antigravity",
+			initExtra:  `,"agentInfo":{"name":"Antigravity ACP Server","version":"1.0.0"}`,
+			steerFirst: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			gate1 := make(chan struct{})
+			gate2 := make(chan struct{})
+			started := make(chan struct{}, 2)
+			agent := &anyTestAgent{
+				id:                tc.agentID,
+				setup:             anyTestAlphaSetup,
+				initExtra:         tc.initExtra,
+				promptGates:       []chan struct{}{gate1, gate2},
+				promptStopReasons: []string{"cancelled", "end_turn"},
+				promptStarted:     started,
+			}
+			rig := newAnyTestRig(t, dir, agent)
+			created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+			var createdResult struct {
+				SessionID string `json:"sessionId"`
+			}
+			if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+				t.Fatal(err)
+			}
+
+			rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"initial work"}]}}`, createdResult.SessionID)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("agent did not receive initial prompt")
+			}
+
+			rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"focus on tests"}]}}`, createdResult.SessionID)
+			steerAnswer := rig.answer("st1")
+			anyTestContains(t, string(steerAnswer.Result), `"outcome":"injected"`)
+
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("agent did not receive concurrent steer session/prompt")
+			}
+
+			if tc.steerFirst {
+				close(gate2)
+				time.Sleep(20 * time.Millisecond)
+				close(gate1)
+			} else {
+				close(gate1)
+				time.Sleep(20 * time.Millisecond)
+				close(gate2)
+			}
+			promptAnswer := rig.answer("p1")
+			anyTestContains(t, string(promptAnswer.Result), `"stopReason":"end_turn"`)
+
+			agent.mu.Lock()
+			gotCancels := agent.cancels
+			gotPrompts := slices.Clone(agent.prompts)
+			gotSteers := len(agent.steers)
+			agent.mu.Unlock()
+			if gotCancels != 0 {
+				t.Fatalf("backend received %d session/cancel notifications, want 0", gotCancels)
+			}
+			if gotSteers != 0 {
+				t.Fatalf("backend received %d _session/steering requests, want 0", gotSteers)
+			}
+			if !slices.Equal(gotPrompts, []string{"initial work", "focus on tests"}) {
+				t.Fatalf("backend prompts = %v, want [initial work, focus on tests]", gotPrompts)
+			}
+		})
+	}
+}
+
+func TestAnyAgentAntigravityDeclinesSteerDuringPendingPermission(t *testing.T) {
+	dir := t.TempDir()
+	hold := make(chan struct{})
+	started := make(chan struct{}, 2)
+	permSent := make(chan struct{}, 1)
+	agy := &anyTestAgent{
+		id:             "antigravity",
+		setup:          anyTestAlphaSetup,
+		initExtra:      `,"agentInfo":{"name":"Antigravity ACP Server","version":"1.0.0"}`,
+		ask:            true,
+		holdPrompt:     hold,
+		promptStarted:  started,
+		permissionSent: permSent,
+	}
+	rig := newAnyTestRig(t, dir, agy)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[]}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil {
+		t.Fatal(err)
+	}
+
+	rig.send(`{"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"run tool"}]}}`, createdResult.SessionID)
+	select {
+	case <-permSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("antigravity did not send permission request")
+	}
+	// Wait until the router has forwarded the permission request (so a.routes holds it).
+	var permID json.RawMessage
+	deadline := time.After(5 * time.Second)
+	for len(permID) == 0 {
+		select {
+		case frame := <-rig.frames:
+			if frame.Method == "session/request_permission" {
+				permID = frame.ID
+			}
+		case <-deadline:
+			t.Fatal("client did not receive routed permission request")
+		}
+	}
+
+	rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"wait"}]}}`, createdResult.SessionID)
+	steerAnswer := rig.answer("st1")
+	anyTestContains(t, string(steerAnswer.Result), `"outcome":"promptRequired"`, `"reason":"pendingRequest"`)
+	if strings.Contains(string(steerAnswer.Result), `"unsupported"`) {
+		t.Fatalf("unexpected unsupported reason: %s", steerAnswer.Result)
+	}
+
+	// Answer the permission request and release the turn.
+	rig.send(`{"jsonrpc":"2.0","id":%s,"result":{"outcome":"approved"}}`, permID)
+	close(hold)
+	rig.answer("p1")
+
+	agy.mu.Lock()
+	gotPrompts := slices.Clone(agy.prompts)
+	gotCancels := agy.cancels
+	agy.mu.Unlock()
+	if len(gotPrompts) != 1 || gotCancels != 0 {
+		t.Fatalf("prompts=%v cancels=%d, want 1 prompt and 0 cancels", gotPrompts, gotCancels)
 	}
 }
 
