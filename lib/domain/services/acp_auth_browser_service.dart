@@ -266,6 +266,7 @@ final class AcpAuthBrowserSession {
 
   final Map<String, List<ServerSocket>> _listeners =
       <String, List<ServerSocket>>{};
+  final Map<String, Future<bool>> _inFlightBindings = <String, Future<bool>>{};
   final Set<Future<void>> _activeRelays = <Future<void>>{};
   final Set<Socket> _activeSockets = <Socket>{};
   final Set<AcpAuthForwardChannel> _activeRemotes = <AcpAuthForwardChannel>{};
@@ -379,9 +380,26 @@ final class AcpAuthBrowserSession {
     );
   }
 
-  Future<bool> _ensureLoopbackForward(AcpAuthLoopbackTarget target) async {
+  Future<bool> _ensureLoopbackForward(AcpAuthLoopbackTarget target) {
     final key = '${target.host}:${target.port}';
-    if (_listeners.containsKey(key)) return true;
+    if (_listeners.containsKey(key)) return Future<bool>.value(true);
+    final existing = _inFlightBindings[key];
+    if (existing != null) return existing;
+    late final Future<bool> binding;
+    binding = _bindLoopbackForward(key, target).whenComplete(() {
+      if (identical(_inFlightBindings[key], binding)) {
+        _inFlightBindings.remove(key);
+      }
+    });
+    _inFlightBindings[key] = binding;
+    return binding;
+  }
+
+  Future<bool> _bindLoopbackForward(
+    String key,
+    AcpAuthLoopbackTarget target,
+  ) async {
+    if (_closed) return false;
     final bindAddresses = <(InternetAddress, bool)>[
       if (target.isLocalhostName) ...[
         (InternetAddress.loopbackIPv4, false),
@@ -397,6 +415,12 @@ final class AcpAuthBrowserSession {
 
     final boundSockets = <ServerSocket>[];
     for (final (address, v6Only) in bindAddresses) {
+      if (_closed) {
+        for (final existing in boundSockets) {
+          await existing.close();
+        }
+        return false;
+      }
       try {
         final server = await _bindServerSocket(
           address,
@@ -423,7 +447,7 @@ final class AcpAuthBrowserSession {
       );
       return false;
     }
-    _listeners[key] = boundSockets;
+    (_listeners[key] ??= <ServerSocket>[]).addAll(boundSockets);
     _safetyTimer ??= Timer(_timeout, () => unawaited(close()));
     for (final server in boundSockets) {
       server.listen(

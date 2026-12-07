@@ -505,8 +505,11 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
       Semantics(
         liveRegion: true,
         label: browser != null
-            ? 'Finish signing in to ${widget.request.providerLabel} in the '
-                  'browser on this device'
+            ? browser.loopbackBindFailed
+                  ? 'Could not forward the local sign-in callback port over '
+                        'SSH for ${widget.request.providerLabel}'
+                  : 'Finish signing in to ${widget.request.providerLabel} in '
+                        'the browser on this device'
             : 'Waiting for ${widget.request.providerLabel} to finish signing in',
         child: Row(
           children: [
@@ -561,6 +564,32 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
                     color: scheme.onSurface,
                   ),
                 ),
+                if (browser.loopbackBindFailed) ...[
+                  const SizedBox(height: FluttyTheme.spacingXs),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        size: 16,
+                        color: scheme.error,
+                      ),
+                      const SizedBox(width: FluttyTheme.spacingXs),
+                      Expanded(
+                        child: Text(
+                          'Could not forward the local sign-in callback port '
+                          'over SSH because it is already in use on this '
+                          'device. Unless you are connected to this same '
+                          'machine, close the app using that port and select '
+                          'Open sign-in page to retry.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.error,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 if (browser.loopbackForwarded) ...[
                   const SizedBox(height: FluttyTheme.spacingXs),
                   Text(

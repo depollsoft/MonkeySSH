@@ -533,6 +533,75 @@ void main() {
       expect(dismissCount2, 0);
       expect(modes2, [LaunchMode.inAppBrowserView]);
     });
+
+    test('coalesces concurrent localhost loopback bindings and closes every listener', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final callbackPort = probe.port;
+      await probe.close();
+
+      final bindCalls = <(InternetAddress, int, bool)>[];
+      final boundServers = <ServerSocket>[];
+      final firstBindStarted = Completer<void>();
+      final allowSecondBind = Completer<void>();
+
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        bindServerSocket: (address, port, {bool v6Only = false}) async {
+          bindCalls.add((address, port, v6Only));
+          if (address == InternetAddress.loopbackIPv4) {
+            if (!firstBindStarted.isCompleted) firstBindStarted.complete();
+            await allowSecondBind.future;
+          }
+          final server = await ServerSocket.bind(address, port, v6Only: v6Only);
+          boundServers.add(server);
+          return server;
+        },
+        urlLauncher: (_, {required mode}) async => true,
+        platform: TargetPlatform.macOS,
+      );
+
+      final firstUri = Uri.parse(
+        'https://auth.example.com/authorize?step=1'
+        '&redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+      );
+      final secondUri = Uri.parse(
+        'https://auth.example.com/authorize?step=2'
+        '&redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
+      );
+
+      final firstOpen = session.openUrl(firstUri);
+      await firstBindStarted.future;
+      final secondOpen = session.openUrl(secondUri);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      allowSecondBind.complete();
+
+      final results = await Future.wait([firstOpen, secondOpen]);
+      expect(results[0].loopbackForwarded, isTrue);
+      expect(results[1].loopbackForwarded, isTrue);
+      // Only one bind pass (IPv4 + IPv6) should have run across both calls.
+      expect(
+        bindCalls.where((call) => call.$1 == InternetAddress.loopbackIPv4),
+        hasLength(1),
+      );
+      expect(
+        bindCalls.where((call) => call.$1 == InternetAddress.loopbackIPv6),
+        hasLength(1),
+      );
+      expect(boundServers, isNotEmpty);
+
+      await session.close();
+      expect(session.hasActiveLoopbackForward, isFalse);
+
+      // Every bound address family must have been closed and released.
+      for (final server in boundServers) {
+        final rebound = await ServerSocket.bind(
+          server.address,
+          callbackPort,
+          v6Only: server.address.type == InternetAddressType.IPv6,
+        );
+        await rebound.close();
+      }
+    });
   });
 
   group('AcpSessionManager device browser redirection', () {
@@ -809,6 +878,114 @@ void main() {
       );
 
       expect(getUrlCalls, 0);
+    });
+
+    test('cancellation closes browser session promptly with pending launcher and skips external fallback', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final callbackPort = probe.port;
+      await probe.close();
+
+      final authUrls = StreamController<Uri>.broadcast();
+      final launchStarted = Completer<void>();
+      final launchCompleter = Completer<bool>();
+      final modes = <LaunchMode>[];
+      var dismissCount = 0;
+
+      final connector = _AuthTestConnector(
+        authBrowserUrls: authUrls,
+        onRequest: (transport, msg) {
+          final id = msg['id'];
+          final method = msg['method'];
+          if (method == 'initialize') {
+            transport.receive({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': {
+                'protocolVersion': 1,
+                'authMethods': [
+                  {'id': 'grok.com', 'name': 'Grok'},
+                ],
+              },
+            });
+          } else if (method == 'session/new') {
+            transport.receive({
+              'jsonrpc': '2.0',
+              'id': id,
+              'error': {'code': -32000, 'message': 'Auth required'},
+            });
+          } else if (method == 'authenticate') {
+            authUrls.add(
+              Uri.parse(
+                'https://accounts.x.ai/oauth2/authorize'
+                '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb',
+              ),
+            );
+          }
+        },
+      );
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final recent = AcpRecentSessionsService(SettingsService(db));
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: recent,
+        isProUnlocked: () => true,
+        authBrowserSessionFactory: (_) => AcpAuthBrowserSession(
+          remoteConnector: (_, _) async => _FakeForwardChannel(),
+          urlLauncher: (_, {required mode}) {
+            modes.add(mode);
+            if (!launchStarted.isCompleted) launchStarted.complete();
+            return launchCompleter.future;
+          },
+          closeInAppBrowser: () async => dismissCount++,
+          platform: TargetPlatform.iOS,
+        ),
+      );
+      addTearDown(() async {
+        if (!launchCompleter.isCompleted) launchCompleter.complete(false);
+        await manager.dispose();
+        recent.dispose();
+        await db.close();
+        await connector.dispose();
+        await authUrls.close();
+      });
+
+      final reported = <AcpAuthBrowserLaunch>[];
+      await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.grokBuild,
+        cwd: '/repo',
+        chooseAuthentication: (request) async {
+          final cancellation = AcpRequestCancellation();
+          final authFuture = request.authenticate(
+            request.methods.single,
+            cancellation: cancellation,
+            onBrowserLaunch: reported.add,
+          );
+          await launchStarted.future.timeout(const Duration(seconds: 2));
+          expect(modes, [LaunchMode.inAppBrowserView]);
+
+          cancellation.cancel();
+          final error = await authFuture.timeout(const Duration(seconds: 2));
+          expect(error, isNotNull);
+          return null;
+        },
+      );
+
+      // Session was already closed before the launcher resolved, so the
+      // loopback port is released immediately.
+      final rebound = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        callbackPort,
+      );
+      await rebound.close();
+
+      // Completing the stale in-app launcher with `false` must not fall back
+      // to an external browser or deliver a late launch callback.
+      launchCompleter.complete(false);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(modes, [LaunchMode.inAppBrowserView]);
+      expect(dismissCount, 0);
+      expect(reported, isEmpty);
     });
   });
 }

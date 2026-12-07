@@ -6446,7 +6446,6 @@ class _SessionController {
     final openedUrls = <String>{};
     var authFinished = false;
     var receivedBrowserUrl = false;
-    final pendingOpens = <Future<void>>[];
 
     Future<void> handleAuthUrl(Uri uri, {String? userCode}) async {
       final safeUri = parseSafeAcpAuthUri(uri.toString());
@@ -6459,30 +6458,35 @@ class _SessionController {
         explicitCode: userCode,
       );
       final openResult = await browserSession.openUrl(safeUri);
-      if (authFinished || _disposed) return;
-      onBrowserLaunch?.call(
-        AcpAuthBrowserLaunch(
-          uri: safeUri,
-          launched: openResult.launched,
-          hasLoopbackTarget: openResult.hasLoopbackTarget,
-          loopbackForwarded: openResult.loopbackForwarded,
-          loopbackBindFailed: openResult.loopbackBindFailed,
-          usedInAppBrowser: openResult.usedInAppBrowser,
-          userCode: resolvedCode,
-          reopen: () async {
-            final retry = await browserSession.openUrl(safeUri);
-            return retry.launched;
-          },
-        ),
-      );
+      void emitLaunch(AcpAuthBrowserOpenResult result) {
+        if (authFinished || _disposed) return;
+        onBrowserLaunch?.call(
+          AcpAuthBrowserLaunch(
+            uri: safeUri,
+            launched: result.launched,
+            hasLoopbackTarget: result.hasLoopbackTarget,
+            loopbackForwarded: result.loopbackForwarded,
+            loopbackBindFailed: result.loopbackBindFailed,
+            usedInAppBrowser: result.usedInAppBrowser,
+            userCode: resolvedCode,
+            reopen: () async {
+              final retry = await browserSession.openUrl(safeUri);
+              emitLaunch(retry);
+              return retry.launched;
+            },
+          ),
+        );
+      }
+
+      emitLaunch(openResult);
     }
 
     final browserUrlSub = attachment.authBrowserUrls.listen((uri) {
-      late final Future<void> openTask;
-      openTask = handleAuthUrl(uri).whenComplete(() {
-        pendingOpens.remove(openTask);
-      });
-      pendingOpens.add(openTask);
+      unawaited(
+        handleAuthUrl(uri).catchError((Object _) {
+          // Opening a browser is best-effort.
+        }),
+      );
     });
 
     final shouldPollGrokAuthUrl =
@@ -6500,13 +6504,16 @@ class _SessionController {
       activePollCancel?.cancel();
     }
 
-    Future<void>? grokUrlPoller;
     if (shouldPollGrokAuthUrl) {
-      grokUrlPoller = _pollGrokAuthUrl(
-        stop: pollStop.future,
-        shouldStop: () => authFinished || _disposed || receivedBrowserUrl,
-        onActivePollCancel: (cancel) => activePollCancel = cancel,
-        onUrl: handleAuthUrl,
+      unawaited(
+        _pollGrokAuthUrl(
+          stop: pollStop.future,
+          shouldStop: () => authFinished || _disposed || receivedBrowserUrl,
+          onActivePollCancel: (cancel) => activePollCancel = cancel,
+          onUrl: handleAuthUrl,
+        ).catchError((Object _) {
+          // Best-effort Grok URL polling never fails authentication.
+        }),
       );
     }
 
@@ -6548,20 +6555,6 @@ class _SessionController {
       authFinished = true;
       stopPolling();
       await browserUrlSub.cancel();
-      if (grokUrlPoller != null) {
-        try {
-          await grokUrlPoller;
-        } on Object {
-          // Best-effort Grok URL polling never fails authentication.
-        }
-      }
-      if (pendingOpens.isNotEmpty) {
-        try {
-          await Future.wait(pendingOpens.toList());
-        } on Object {
-          // Opening a browser is best-effort.
-        }
-      }
       await browserSession.close();
     }
   }
