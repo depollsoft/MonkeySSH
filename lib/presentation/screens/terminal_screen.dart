@@ -141,6 +141,7 @@ import '../widgets/system_bottom_inset.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_key_input.dart';
 import '../widgets/terminal_menu_style.dart';
+import '../widgets/terminal_overflow_submenu_button.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_paste_upload_strip.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
@@ -260,8 +261,6 @@ const _missingImageRecoveryRetryLimit = 3;
 const _muxWindowRefreshProbeDelay = Duration(milliseconds: 250);
 const _muxWindowRefreshSafetyNetDelay = Duration(milliseconds: 500);
 const _terminalOverflowMenuScreenPadding = TerminalMenuStyles.screenMargin;
-const _terminalOverflowMenuMinWidth = 4.0 * 56.0;
-const _terminalOverflowMenuMaxWidth = 5.0 * 56.0;
 
 const _shellCompletionDebounce = Duration(milliseconds: 220);
 const _shellCompletionMaxAnchorRetries = 2;
@@ -1583,7 +1582,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     activeWindowMouseReportSgr: _activeWindowMouseReportSgr,
   );
 
-  MenuStyle _terminalOverflowMenuStyle({
+  double? _terminalOverflowMenuMaxHeight({
     required BuildContext context,
     required bool isMobilePlatform,
   }) {
@@ -1596,19 +1595,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (isMobilePlatform && mediaQuery.viewInsets.bottom > 0) {
       _scheduleTerminalOverflowMenuAnchorTopUpdate(context);
     }
-    final anchorTop = _terminalOverflowMenuAnchorTopCache;
-    final maxHeight = resolveTerminalOverflowMenuMaxHeight(
+    return resolveTerminalOverflowMenuMaxHeight(
       mediaQuery: mediaQuery,
       isMobilePlatform: isMobilePlatform,
-      anchorTop: anchorTop,
-    );
-    return TerminalMenuStyles.overflowMenuStyle(
-      context,
-      minimumSize: const Size(_terminalOverflowMenuMinWidth, 0),
-      maximumSize: Size(
-        _terminalOverflowMenuMaxWidth,
-        maxHeight ?? double.infinity,
-      ),
+      anchorTop: _terminalOverflowMenuAnchorTopCache,
     );
   }
 
@@ -1666,13 +1656,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .dy;
   }
 
-  Widget _terminalOverflowMenuLabel(String label) => Text(
-    label,
-    maxLines: 1,
-    overflow: TextOverflow.ellipsis,
-    softWrap: false,
-  );
-
   Widget _terminalOverflowMenuItem({
     required BuildContext context,
     required IconData icon,
@@ -1699,7 +1682,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
     trailingIcon: showProBadge ? const PremiumBadge() : null,
     onPressed: enabled ? () => unawaited(_handleMenuAction(action)) : null,
-    child: _terminalOverflowMenuLabel(label),
+    child: Text(label),
   );
 
   /// A menu entry standing in for a bar control the system vertical bar had
@@ -1713,7 +1696,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     style: TerminalMenuStyles.overflowItemButtonStyle(context),
     leadingIcon: Icon(icon, size: TerminalMenuStyles.iconSize),
     onPressed: button.onPressed,
-    child: _terminalOverflowMenuLabel(label),
+    child: Text(label),
   );
 
   Widget _terminalOverflowSwitchMenuItem({
@@ -1754,7 +1737,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onPressed: enabled && !loading
           ? () => unawaited(_handleMenuAction(action))
           : null,
-      child: _terminalOverflowMenuLabel(label),
+      child: Text(label),
     ),
   );
 
@@ -1810,7 +1793,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     style: TerminalMenuStyles.overflowItemButtonStyle(context),
     value: checked,
     onChanged: (_) => unawaited(_handleMenuAction(action)),
-    child: _terminalOverflowMenuLabel(label),
+    child: Text(label),
   );
 
   Widget _terminalOverflowSubmenuButton({
@@ -1819,15 +1802,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required IconData icon,
     required String label,
     required List<Widget> menuChildren,
-  }) => SubmenuButton(
-    style: TerminalMenuStyles.overflowItemButtonStyle(context),
-    leadingIcon: Icon(icon, size: TerminalMenuStyles.iconSize),
-    menuStyle: _terminalOverflowMenuStyle(
+  }) => TerminalOverflowSubmenuButton(
+    icon: icon,
+    label: label,
+    maxHeight: _terminalOverflowMenuMaxHeight(
       context: context,
       isMobilePlatform: isMobile,
     ),
     menuChildren: menuChildren,
-    child: _terminalOverflowMenuLabel(label),
   );
 
   Widget _terminalOverflowMenuDivider(BuildContext context) =>
@@ -12949,9 +12931,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) => MenuAnchor(
     key: _terminalOverflowMenuButtonKey,
     childFocusNode: TerminalMenuStyles.anchorFocusNode,
-    style: _terminalOverflowMenuStyle(
-      context: context,
-      isMobilePlatform: isMobile,
+    crossAxisUnconstrained: false,
+    style: TerminalMenuStyles.overflowMenuStyle(
+      context,
+      maxHeight: _terminalOverflowMenuMaxHeight(
+        context: context,
+        isMobilePlatform: isMobile,
+      ),
     ),
     reservedPadding: _terminalOverflowMenuReservedPadding(
       context: context,
@@ -13456,9 +13442,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             size: TerminalMenuStyles.iconSize,
           ),
           onPressed: () => unawaited(Navigator.maybePop(context)),
-          child: _terminalOverflowMenuLabel(
-            MaterialLocalizations.of(context).backButtonTooltip,
-          ),
+          child: Text(MaterialLocalizations.of(context).backButtonTooltip),
         ),
       if (showsMuxWindowsControl &&
           leftOutOfKeys(TerminalVerticalBarControl.muxWindows))
