@@ -184,12 +184,17 @@ func (h *anyCallHandle) wait() (json.RawMessage, *anyRPCError) {
 
 // startCall acquires writeSem, runs beforeWrite (when set), registers a pending
 // reply entry, and writes the request frame. When beforeWrite returns a non-nil
-// error, nothing is registered or written.
+// error, nothing is registered or written. When onBlockedWrite is non-nil and
+// ctx expires while Write is stalled, onBlockedWrite is called to close the
+// stream so writeSem is released. If Write completes during the brief grace
+// window after ctx expires, startCall returns the handle alongside
+// errAnyLateResponded so the caller keeps tracking the in-flight request.
 func (c *anyConn) startCall(
 	ctx context.Context,
 	method string,
 	params any,
 	beforeWrite func() *anyRPCError,
+	onBlockedWrite func(),
 ) (*anyCallHandle, *anyRPCError) {
 	if ctx.Err() != nil {
 		return nil, anyError(-32800, "The request was cancelled before it was sent.")
@@ -201,15 +206,17 @@ func (c *anyConn) startCall(
 	case <-c.done:
 		return nil, errAnyAgentStopped
 	}
-	defer func() { c.writeSem <- struct{}{} }()
 	if ctx.Err() != nil {
+		c.writeSem <- struct{}{}
 		return nil, anyError(-32800, "The request was cancelled before it was sent.")
 	}
 	if c.closed() {
+		c.writeSem <- struct{}{}
 		return nil, errAnyAgentStopped
 	}
 	if beforeWrite != nil {
 		if failure := beforeWrite(); failure != nil {
+			c.writeSem <- struct{}{}
 			return nil, failure
 		}
 	}
@@ -217,6 +224,7 @@ func (c *anyConn) startCall(
 	select {
 	case <-c.done:
 		c.mu.Unlock()
+		c.writeSem <- struct{}{}
 		return nil, errAnyAgentStopped
 	default:
 	}
@@ -226,6 +234,12 @@ func (c *anyConn) startCall(
 	c.pending[id] = anyPending{reply: reply}
 	c.mu.Unlock()
 
+	forget := func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}
+
 	data, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
@@ -233,19 +247,70 @@ func (c *anyConn) startCall(
 		"params":  params,
 	})
 	if err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
+		forget()
+		c.writeSem <- struct{}{}
 		return nil, anyError(-32603, "Failed to encode request.")
 	}
 	data = append(data, '\n')
-	if _, err := c.w.Write(data); err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		return nil, errAnyAgentStopped
+
+	if onBlockedWrite == nil {
+		_, err := c.w.Write(data)
+		c.writeSem <- struct{}{}
+		if err != nil {
+			forget()
+			return nil, errAnyAgentStopped
+		}
+		return &anyCallHandle{conn: c, id: id, reply: reply}, nil
 	}
-	return &anyCallHandle{conn: c, id: id, reply: reply}, nil
+
+	writeDone := make(chan error, 1)
+	go func() {
+		defer func() { c.writeSem <- struct{}{} }()
+		_, err := c.w.Write(data)
+		writeDone <- err
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			forget()
+			return nil, errAnyAgentStopped
+		}
+		return &anyCallHandle{conn: c, id: id, reply: reply}, nil
+	case <-c.done:
+		forget()
+		return nil, errAnyAgentStopped
+	case <-ctx.Done():
+		// Give an unblocked write a brief window to finish before closing the
+		// stalled stream, matching callFirstOpts.
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case err := <-writeDone:
+			timer.Stop()
+			if err == nil {
+				return &anyCallHandle{conn: c, id: id, reply: reply}, errAnyLateResponded
+			}
+			forget()
+			return nil, errAnyAgentStopped
+		case <-c.done:
+			timer.Stop()
+			forget()
+			return nil, errAnyAgentStopped
+		case <-timer.C:
+		}
+		select {
+		case err := <-writeDone:
+			if err == nil {
+				return &anyCallHandle{conn: c, id: id, reply: reply}, errAnyLateResponded
+			}
+			forget()
+			return nil, errAnyAgentStopped
+		default:
+		}
+		forget()
+		onBlockedWrite()
+		return nil, anyError(-32800, "The request was cancelled while sending.")
+	}
 }
 
 // call sends a request and waits for its answer, the end of the stream or

@@ -397,6 +397,7 @@ final class AcpJsonRpcConnection {
     AcpRequestId? id,
     bool noTimeout = false,
     AcpRequestCancellation? cancellation,
+    void Function(AcpRequestId requestId)? onRequestId,
     void Function()? onWriteStarted,
     void Function(Object? result)? onResult,
     void Function(Object error)? onError,
@@ -418,6 +419,7 @@ final class AcpJsonRpcConnection {
         const AcpRequestCancelledException(cancelledLocally: true),
       );
     }
+    onRequestId?.call(requestId);
     final completer = Completer<Object?>();
     final effectiveTimeout = noTimeout
         ? null

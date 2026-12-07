@@ -69,6 +69,8 @@ final class AcpBridgeSession {
     bool Function()? skippedHistoricalReplay,
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
+    AcpInputDelivery Function(String sessionId, Object requestId)?
+    promptDeliveryByRequestId,
     Future<void> Function()? waitForReplay,
     bool Function()? supportsAgentHandoff,
     bool Function()? isTransportConnected,
@@ -82,6 +84,7 @@ final class AcpBridgeSession {
        _skippedHistoricalReplay = skippedHistoricalReplay,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
+       _promptDeliveryByRequestId = promptDeliveryByRequestId,
        _waitForReplay = waitForReplay,
        _setBackgroundIngest = setBackgroundIngest;
 
@@ -100,6 +103,8 @@ final class AcpBridgeSession {
   final bool Function()? _skippedHistoricalReplay;
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
+  final AcpInputDelivery Function(String sessionId, Object requestId)?
+  _promptDeliveryByRequestId;
   final Future<void> Function()? _waitForReplay;
   final bool Function()? _supportsAgentHandoff;
   final bool Function()? _isTransportConnected;
@@ -130,10 +135,13 @@ final class AcpBridgeSession {
   /// Waits until buffered output from the current bridge attachment arrives.
   Future<void> waitForReplay() async => _waitForReplay?.call();
 
-  /// Whether the newest prompt for [sessionId] reached the agent, once the
-  /// transport found the input held by another device.
-  AcpInputDelivery promptDelivery(String sessionId) =>
-      _promptDelivery?.call(sessionId) ?? AcpInputDelivery.unknown;
+  /// Whether the prompt for [sessionId] (or specific JSON-RPC [requestId])
+  /// reached the agent, once the transport found the input held by another
+  /// device.
+  AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) =>
+      requestId != null && _promptDeliveryByRequestId != null
+      ? _promptDeliveryByRequestId(sessionId, requestId)
+      : _promptDelivery?.call(sessionId) ?? AcpInputDelivery.unknown;
 
   /// Latest bridge output sequence delivered by this logical attachment.
   int get lastDeliveredSequence => _lastDeliveredSequence?.call() ?? 0;
@@ -354,6 +362,8 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
       promptDelivery: transport.promptDelivery,
+      promptDeliveryByRequestId: (sessionId, requestId) =>
+          transport.promptDelivery(sessionId, requestId: requestId),
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
       supportsAgentHandoff: () => transport.supportsAgentHandoff,

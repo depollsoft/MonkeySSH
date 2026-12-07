@@ -373,7 +373,8 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 		go a.prompt(frame)
 	case "_session/steering":
 		ctx, cancel := a.beginSteer(frame.ID)
-		go a.steer(ctx, cancel, frame)
+		snap := a.snapshotSteer(frame.Params)
+		go a.steer(ctx, cancel, frame, snap)
 	case "session/set_config_option":
 		a.setConfigOption(frame)
 	default:
@@ -1194,19 +1195,26 @@ func anyBackendIsCopilot(agentID, agentName string) bool {
 	}
 }
 
+type anyProvisionalSteer struct {
+	seq      int
+	frames   [][]byte
+	toClient bool
+}
+
 // anyConcurrentTurn tracks overlapping v1 session/prompt RPCs for backends
 // (Copilot CLI, Antigravity) that steer via concurrent session/prompt rather
 // than _session/steering or session/cancel. Guarded by anyAgentRouter.mu.
 type anyConcurrentTurn struct {
-	inFlight  int
-	nextSeq   int
-	started   chan struct{}
-	startedOK bool
-	done      chan struct{}
-	hasResult bool
-	resultSeq int
-	result    json.RawMessage
-	failure   *anyRPCError
+	inFlight    int
+	nextSeq     int
+	started     chan struct{}
+	startedOK   bool
+	done        chan struct{}
+	hasResult   bool
+	resultSeq   int
+	result      json.RawMessage
+	failure     *anyRPCError
+	provisional []anyProvisionalSteer
 }
 
 func (t *anyConcurrentTurn) markStartedLocked(ok bool) {
@@ -1219,13 +1227,35 @@ func (t *anyConcurrentTurn) markStartedLocked(ok bool) {
 	}
 }
 
+func (t *anyConcurrentTurn) cancelReservationLocked() {
+	t.inFlight--
+	if t.inFlight == 0 {
+		close(t.done)
+	}
+}
+
+func (t *anyConcurrentTurn) dropProvisionalLocked(seq int) {
+	kept := t.provisional[:0]
+	for _, entry := range t.provisional {
+		if entry.seq != seq {
+			kept = append(kept, entry)
+		}
+	}
+	t.provisional = kept
+}
+
+func (t *anyConcurrentTurn) takeProvisionalLocked(seq int) (anyProvisionalSteer, bool) {
+	for i, entry := range t.provisional {
+		if entry.seq == seq {
+			t.provisional = append(t.provisional[:i], t.provisional[i+1:]...)
+			return entry, true
+		}
+	}
+	return anyProvisionalSteer{}, false
+}
+
 func (t *anyConcurrentTurn) finishLocked(seq int, result json.RawMessage, failure *anyRPCError) {
-	olderStillInFlight := seq > 0 && t.inFlight > 1
-	shouldRecord := failure == nil ||
-		failure == errAnyAgentStopped ||
-		failure.Code == -32800 ||
-		!olderStillInFlight
-	if shouldRecord && (!t.hasResult || seq >= t.resultSeq) {
+	if !t.hasResult || seq >= t.resultSeq {
 		t.hasResult = true
 		t.resultSeq = seq
 		t.result = result
@@ -1819,6 +1849,13 @@ func (a *anyAgentRouter) publishBatch(session *anySession, frames [][]byte, via 
 	}
 	session.emit.Lock()
 	defer session.emit.Unlock()
+	a.publishBatchLocked(session, frames, via, toClient)
+}
+
+func (a *anyAgentRouter) publishBatchLocked(session *anySession, frames [][]byte, via *anyBackend, toClient bool) {
+	if len(frames) == 0 {
+		return
+	}
 	for _, frame := range frames {
 		if toClient {
 			_ = a.client.writeRaw(frame)
@@ -1830,6 +1867,34 @@ func (a *anyAgentRouter) publishBatch(session *anySession, frames [][]byte, via 
 		session.items.add(frame, session.id, via)
 	}
 	a.mu.Unlock()
+}
+
+func (a *anyAgentRouter) flushProvisionalSteers(session *anySession, backend *anyBackend) {
+	session.emit.Lock()
+	defer session.emit.Unlock()
+	a.mu.Lock()
+	turn := backend.concurrentTurn
+	if turn == nil || len(turn.provisional) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	entries := turn.provisional
+	turn.provisional = nil
+	a.mu.Unlock()
+	for _, entry := range entries {
+		a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
+	}
+}
+
+func (a *anyAgentRouter) flushProvisionalSteer(session *anySession, backend *anyBackend, turn *anyConcurrentTurn, seq int) {
+	session.emit.Lock()
+	defer session.emit.Unlock()
+	a.mu.Lock()
+	entry, ok := turn.takeProvisionalLocked(seq)
+	a.mu.Unlock()
+	if ok {
+		a.publishBatchLocked(session, entry.frames, backend, entry.toClient)
+	}
 }
 
 // anyUpdateFrame is a message chunk of the router's own. Its message id
@@ -2069,9 +2134,40 @@ func (a *anyAgentRouter) endSteer(id json.RawMessage, cancel context.CancelFunc)
 	cancel()
 }
 
-func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, frame anyFrame) {
+type anySteerSnapshot struct {
+	session   *anySession
+	backend   *anyBackend
+	turn      *anyConcurrentTurn
+	cancelGen int
+}
+
+// snapshotSteer captures the active turn and cancellation generation on the
+// client-reader goroutine before the steer worker starts, so a subsequent
+// session/cancel cannot be overtaken by an earlier steer.
+func (a *anyAgentRouter) snapshotSteer(params json.RawMessage) anySteerSnapshot {
+	id := acpSessionID(params)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	session := a.sessions[id]
+	if session == nil {
+		return anySteerSnapshot{}
+	}
+	backend := session.turn
+	var turn *anyConcurrentTurn
+	if backend != nil {
+		turn = backend.concurrentTurn
+	}
+	return anySteerSnapshot{
+		session:   session,
+		backend:   backend,
+		turn:      turn,
+		cancelGen: session.cancelled,
+	}
+}
+
+func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, frame anyFrame, snap anySteerSnapshot) {
 	defer a.endSteer(frame.ID, cancel)
-	session := a.session(frame.Params)
+	session := snap.session
 	if session == nil {
 		a.client.respond(frame.ID, nil, anyError(-32602, "Unknown session."))
 		return
@@ -2086,8 +2182,13 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		_ = json.Unmarshal(rawPrompt, &blocks)
 	}
 	a.mu.Lock()
-	backend := session.turn
-	if backend == nil || backend.sessionID == "" {
+	if session.cancelled != snap.cancelGen {
+		a.mu.Unlock()
+		a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+		return
+	}
+	backend := snap.backend
+	if backend == nil || session.turn != backend || backend.sessionID == "" {
 		a.mu.Unlock()
 		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
 		return
@@ -2098,8 +2199,11 @@ func (a *anyAgentRouter) steer(ctx context.Context, cancel context.CancelFunc, f
 		return
 	}
 	concurrentSteer := backend.concurrentPromptSteer
-	turn := backend.concurrentTurn
-	cancelGen := session.cancelled
+	turn := snap.turn
+	if turn == nil {
+		turn = backend.concurrentTurn
+	}
+	cancelGen := snap.cancelGen
 	nativeSessionID := backend.sessionID
 	sent := anyUsableBlocks(blocks, backend)
 	a.mu.Unlock()
@@ -2201,6 +2305,13 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	blocks []json.RawMessage,
 	sent []json.RawMessage,
 ) {
+	if len(blocks) > 0 {
+		if match := anySlashCommand.FindStringSubmatch(anyBlockText(blocks[0])); match != nil &&
+			slices.Contains(anyFreshCommands, strings.ToLower(match[1])) {
+			a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "freshCommand"}, nil)
+			return
+		}
+	}
 	if turn == nil {
 		a.client.respond(frame.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"}, nil)
 		return
@@ -2231,32 +2342,38 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	var declineReason string
 	handle, failure := backend.conn.startCall(ctx, "session/prompt", promptParams, func() *anyRPCError {
 		a.mu.Lock()
+		defer a.mu.Unlock()
 		if session.cancelled != cancelGen {
-			a.mu.Unlock()
 			return anyError(-32800, "Steering acknowledgement was cancelled or timed out.")
 		}
 		if session.turn != backend || backend.concurrentTurn != turn || !turn.startedOK || turn.inFlight <= 0 {
 			declineReason = "noRunningTurn"
-			a.mu.Unlock()
 			return anyError(-32000, "No running turn.")
 		}
 		if backend.isAntigravity && a.backendHasPendingRouteLocked(backend) {
 			declineReason = "pendingRequest"
-			a.mu.Unlock()
 			return anyError(-32000, "Pending request.")
 		}
 		seq = turn.nextSeq
 		turn.nextSeq++
 		turn.inFlight++
+		turn.provisional = append(turn.provisional, anyProvisionalSteer{
+			seq:    seq,
+			frames: stored,
+		})
 		reserved = true
-		a.mu.Unlock()
-		a.publishBatch(session, stored, backend, false)
 		return nil
+	}, func() {
+		if backend.process != nil {
+			go backend.process.stop()
+		}
 	})
-	if failure != nil {
+	late := failure == errAnyLateResponded && handle != nil
+	if failure != nil && !late {
 		if reserved {
 			a.mu.Lock()
-			turn.finishLocked(seq, nil, errAnyAgentStopped)
+			turn.dropProvisionalLocked(seq)
+			turn.cancelReservationLocked()
 			a.mu.Unlock()
 		}
 		if declineReason != "" {
@@ -2276,9 +2393,37 @@ func (a *anyAgentRouter) steerConcurrentPrompt(
 	}
 
 	a.endSteer(frame.ID, cancel)
-	a.client.respond(frame.ID, map[string]any{"outcome": "injected"}, nil)
+	if late {
+		session.emit.Lock()
+		a.client.respond(frame.ID, nil, anyError(-32800, "Steering acknowledgement was cancelled or timed out."))
+		a.mu.Lock()
+		marked := false
+		for i := range turn.provisional {
+			if turn.provisional[i].seq == seq {
+				turn.provisional[i].toClient = true
+				marked = true
+				break
+			}
+		}
+		a.mu.Unlock()
+		if !marked {
+			for _, f := range stored {
+				_ = a.client.writeRaw(f)
+			}
+		}
+		session.emit.Unlock()
+	} else {
+		a.client.respond(frame.ID, map[string]any{"outcome": "injected"}, nil)
+	}
 
 	result, rpcErr := handle.wait()
+	if rpcErr == nil {
+		a.flushProvisionalSteer(session, backend, turn, seq)
+	} else {
+		a.mu.Lock()
+		turn.dropProvisionalLocked(seq)
+		a.mu.Unlock()
+	}
 	a.mu.Lock()
 	turn.finishLocked(seq, result, rpcErr)
 	a.mu.Unlock()
@@ -2455,7 +2600,7 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 
 	var result json.RawMessage
 	if concurrentTurn != nil {
-		handle, startErr := backend.conn.startCall(context.Background(), "session/prompt", params, nil)
+		handle, startErr := backend.conn.startCall(context.Background(), "session/prompt", params, nil, nil)
 		a.mu.Lock()
 		concurrentTurn.markStartedLocked(startErr == nil)
 		a.mu.Unlock()
@@ -2468,9 +2613,6 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 		a.mu.Unlock()
 		<-concurrentTurn.done
 		a.mu.Lock()
-		if backend.concurrentTurn == concurrentTurn {
-			backend.concurrentTurn = nil
-		}
 		result, failure = concurrentTurn.result, concurrentTurn.failure
 		a.mu.Unlock()
 	} else {
@@ -2630,6 +2772,7 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	if params.SessionID != own {
 		// A subagent of the agent: part of the conversation as it is.
 		if replay != anyReplayDrop {
+			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 		return
@@ -2713,6 +2856,7 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		}
 	default:
 		if replay != anyReplayDrop {
+			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 	}

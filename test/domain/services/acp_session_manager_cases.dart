@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
@@ -868,6 +869,9 @@ class _FakeConnector implements AcpBridgeConnector {
   /// Holds each bridge stop until it completes.
   Future<void>? stopGate;
 
+  AcpInputDelivery Function(String sessionId, Object requestId)?
+  promptDeliveryByRequestId;
+
   StreamController<MonkeyMuxAcpTransportState> statesFor(String bridgeId) =>
       transportStateControllers[bridgeId]!;
 
@@ -901,6 +905,7 @@ class _FakeConnector implements AcpBridgeConnector {
       transportErrors: errors.stream,
       skippedHistoricalReplay: () => skippedHistoricalReplay,
       lastDeliveredSequence: () => lastDeliveredSequences[bridgeId] ?? 0,
+      promptDeliveryByRequestId: promptDeliveryByRequestId,
       isTransportConnected: () =>
           isTransportConnectedByBridge[bridgeId] ?? false,
       reconnectNow: ({bool resetAttempts = false}) {
@@ -6006,7 +6011,8 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(server.cancelledSessions, isEmpty);
         final steerRpcId = server.takeNextHeldPromptId();
 
-        // Output from `first` arrives before `steer` is rejected; `steer` must still roll back.
+        // Confirmed pre-admission rejection (-32602) rolls back even if `first`
+        // emitted output while the steer was in flight.
         server
           ..pushUpdate(key.acpSessionId, {
             'sessionUpdate': 'agent_message_chunk',
@@ -6016,7 +6022,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             {
               'jsonrpc': '2.0',
               'id': steerRpcId,
-              'error': {'code': -32603, 'message': 'busy'},
+              'error': {'code': -32602, 'message': 'invalid params'},
             },
           ]);
         await blockedError;
@@ -6035,6 +6041,53 @@ void registerDomainServicesAcpSessionManagerTests() {
           ['first'],
         );
 
+        // An ambiguous/executed -32603 after output preserves the steered user
+        // message and surfaces AcpPromptFailedMidTurnException while keeping
+        // the overlapping turn active until `first` finishes.
+        String? midTurnId;
+        final midTurnPrompt = local.prompt(key, const [
+          AcpTextContent('may have run'),
+        ], onQueued: (id) => midTurnId = id);
+        await _pump();
+        final midTurnError = expectLater(
+          midTurnPrompt,
+          throwsA(isA<AcpPromptFailedMidTurnException>()),
+        );
+        expect(
+          await local.steerQueuedPrompt(key, midTurnId!),
+          AcpSteeringOutcome.injected,
+        );
+        final midTurnRpcId = server.takeNextHeldPromptId();
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': ' maybe steer output'},
+          })
+          ..pushRawChunk([
+            {
+              'jsonrpc': '2.0',
+              'id': midTurnRpcId,
+              'error': {'code': -32603, 'message': 'failed'},
+            },
+          ]);
+        await midTurnError;
+        await _pump();
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+        expect(
+          local.state
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .whereType<AcpMessageEntry>()
+              .where((e) => e.role == AcpMessageRole.user)
+              .map((e) => (e.content.single as AcpTextContent).text)
+              .toList(),
+          ['first', 'may have run'],
+        );
+
         server.pushRawChunk([
           {
             'jsonrpc': '2.0',
@@ -6048,10 +6101,250 @@ void registerDomainServicesAcpSessionManagerTests() {
           local.state.byKeyValue(key.value)!.promptStatus,
           AcpPromptStatus.idle,
         );
-        expect(
-          local.state.byKeyValue(key.value)!.lastStopReason,
-          AcpStopReason.endTurn,
+        expect(local.state.byKeyValue(key.value)!.error, isNotNull);
+      });
+
+      test('Copilot concurrent steer reserves position before write completes and settles detached turns cleanly', () async {
+        final initialServer = _FakeAcpServer()..holdPrompts = true;
+        final reattachedServer = _FakeAcpServer()..holdPrompts = true;
+        var nextServer = initialServer;
+        final localConnector = _FakeConnector(
+          serverFactory: (_, _) => nextServer,
         );
+        final local = buildManagerWith(localConnector);
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('first')]);
+        await _pump();
+        final firstId = initialServer.takeNextHeldPromptId();
+
+        // Hold the steer's transport write and push a reply chunk before onSent
+        // runs; the steered user message must stay above that reply.
+        String? steerId;
+        final steer = local.prompt(key, const [
+          AcpTextContent('steer before write'),
+        ], onQueued: (id) => steerId = id);
+        await _pump();
+        final writeGate = Completer<void>();
+        initialServer.promptWriteGate = writeGate;
+        final steerCall = local.steerQueuedPrompt(key, steerId!);
+        await _pump();
+        initialServer.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'agent_message_chunk',
+          'content': {'type': 'text', 'text': 'early reply'},
+        });
+        await _pump();
+        writeGate.complete();
+        initialServer.promptWriteGate = null;
+        expect(await steerCall, AcpSteeringOutcome.injected);
+        final steerIdRpc = initialServer.takeNextHeldPromptId();
+
+        final entries = local.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .map((e) => (e.role, (e.content.single as AcpTextContent).text))
+            .toList();
+        expect(entries, [
+          (AcpMessageRole.user, 'first'),
+          (AcpMessageRole.user, 'steer before write'),
+          (AcpMessageRole.agent, 'early reply'),
+        ]);
+
+        // Settle the turn, then detach during a new turn and reattach with a
+        // detached turn in flight to verify detached concurrent settlement.
+        initialServer.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': firstId,
+            'result': {'stopReason': 'cancelled'},
+          },
+          {
+            'jsonrpc': '2.0',
+            'id': steerIdRpc,
+            'result': {'stopReason': 'end_turn'},
+          },
+        ]);
+        await Future.wait([first, steer]);
+        await _pump();
+
+        final detachedTurn = local.prompt(key, const [
+          AcpTextContent('running remotely'),
+        ]);
+        final detachedErr = expectLater(
+          detachedTurn,
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        await _pump();
+        localConnector.bridgeStatusInFlightTurnCount = 1;
+        await local.detachSession(key);
+        await detachedErr;
+
+        nextServer = reattachedServer;
+        final reattached = await local.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/workspace/app',
+        );
+        expect(reattached, isA<AcpSessionLaunchStarted>());
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
+        String? detachedSteerId;
+        final detachedSteer = local.prompt(key, const [
+          AcpTextContent('steer detached'),
+        ], onQueued: (id) => detachedSteerId = id);
+        final queuedAfter = local.prompt(key, const [
+          AcpTextContent('queued after detached'),
+        ]);
+        await _pump();
+        expect(
+          await local.steerQueuedPrompt(key, detachedSteerId!),
+          AcpSteeringOutcome.injected,
+        );
+        final detachedSteerRpc = reattachedServer.takeNextHeldPromptId();
+
+        // Steer finishes with stopReason/usage BEFORE the bridge poll sees idle.
+        reattachedServer.pushRawChunk([
+          {
+            'jsonrpc': '2.0',
+            'id': detachedSteerRpc,
+            'result': {
+              'stopReason': 'max_tokens',
+              'usage': {
+                'totalTokens': 30,
+                'inputTokens': 10,
+                'outputTokens': 20,
+              },
+            },
+          },
+        ]);
+        expect((await detachedSteer).stopReason, AcpStopReason.maxTokens);
+        await _pump();
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
+        // Once the bridge reports idle, the session applies the retained result,
+        // refreshes setup, transitions to idle, and drains the queued follow-up.
+        AcpStopReason? finalizedStopReason;
+        int? finalizedOutputTokens;
+        final stateSub = local.states.listen((state) {
+          final current = state.byKeyValue(key.value);
+          if (current?.lastStopReason == AcpStopReason.maxTokens) {
+            finalizedStopReason = current!.lastStopReason;
+            finalizedOutputTokens = current.lastTurnUsage?.outputTokens;
+          }
+        });
+        addTearDown(stateSub.cancel);
+        localConnector.bridgeStatusInFlightTurnCount = 0;
+        await _pump();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await _pump();
+
+        expect(finalizedStopReason, AcpStopReason.maxTokens);
+        expect(finalizedOutputTokens, 20);
+        expect(reattachedServer.promptInputs, hasLength(2));
+        reattachedServer.completeNextPrompt();
+        expect((await queuedAfter).stopReason, AcpStopReason.endTurn);
+        await _pump();
+        expect(
+          local.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+      });
+
+      test('writer takeover settles overlapping concurrent v1 prompts by request ID', () async {
+        final server = _FakeAcpServer()..holdPrompts = true;
+        final deliveries = <Object, AcpInputDelivery>{};
+        final localConnector = _FakeConnector(serverFactory: (_, _) => server)
+          ..promptDeliveryByRequestId = (_, requestId) =>
+              deliveries[requestId] ?? AcpInputDelivery.notSent;
+        final local = buildManagerWith(localConnector);
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+
+        final first = local.prompt(key, const [AcpTextContent('delivered p1')]);
+        await _pump();
+        final firstRpcId = server.takeNextHeldPromptId();
+
+        String? steerId;
+        final steer = local.prompt(key, const [
+          AcpTextContent('dropped steer'),
+        ], onQueued: (id) => steerId = id);
+        await _pump();
+        expect(
+          await local.steerQueuedPrompt(key, steerId!),
+          AcpSteeringOutcome.injected,
+        );
+        final steerRpcId = server.takeNextHeldPromptId();
+
+        deliveries[firstRpcId] = AcpInputDelivery.delivered;
+        deliveries[steerRpcId] = AcpInputDelivery.notSent;
+
+        final firstErr = expectLater(
+          first,
+          throwsA(
+            isA<AcpInputHeldElsewhereException>().having(
+              (e) => e.delivery,
+              'delivery',
+              AcpInputDelivery.delivered,
+            ),
+          ),
+        );
+        final steerErr = expectLater(
+          steer,
+          throwsA(
+            isA<AcpInputHeldElsewhereException>().having(
+              (e) => e.delivery,
+              'delivery',
+              AcpInputDelivery.notSent,
+            ),
+          ),
+        );
+
+        localConnector
+            .statesFor(key.bridgeId)
+            .add(
+              MonkeyMuxAcpTransportState(
+                status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+                bridgeId: key.bridgeId,
+                lastDeliveredSequence: 0,
+                writer: MonkeyMuxAcpRemoteWriter(
+                  label: 'iPhone',
+                  lastActiveAt: DateTime.utc(2026),
+                  leaseLost: true,
+                ),
+              ),
+            );
+        await server.close();
+        await Future.wait([firstErr, steerErr]);
+        await _pump();
+
+        final userTexts = local.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((e) => e.role == AcpMessageRole.user)
+            .map((e) => (e.content.single as AcpTextContent).text)
+            .toList();
+        expect(userTexts, ['delivered p1']);
       });
 
       test('non-native v1 agents interrupt the active turn and promote the steered prompt', () async {

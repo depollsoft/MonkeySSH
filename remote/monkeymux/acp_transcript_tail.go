@@ -50,8 +50,7 @@ type acpTranscriptState struct {
 	steering map[string]struct{}
 	// prompts holds forwarded prompts until the provider answers them. One it
 	// rejects before any output did not run, and the client takes it back.
-	prompts      map[string]*acpTranscriptPrompt
-	promptSerial uint64
+	prompts map[string]*acpTranscriptPrompt
 	// echoes holds, per session, the prompts whose echo may still arrive.
 	echoes map[string]*acpSessionEchoes
 	// sessions interns session IDs so entries share one copy of each.
@@ -60,9 +59,7 @@ type acpTranscriptState struct {
 
 type acpTranscriptPrompt struct {
 	sessionID         string
-	serial            uint64
 	output            bool
-	concurrentSteer   bool
 	concurrentV2Steer bool
 }
 
@@ -189,6 +186,18 @@ func acpPromptRunError(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &failure) == nil && failure.Code == -32800
 }
 
+// acpPromptPreAdmissionError reports a JSON-RPC protocol error indicating the
+// provider rejected the request before admitting or executing it.
+func acpPromptPreAdmissionError(raw json.RawMessage) bool {
+	var failure struct {
+		Code int `json:"code"`
+	}
+	if json.Unmarshal(raw, &failure) != nil {
+		return false
+	}
+	return failure.Code == -32600 || failure.Code == -32601 || failure.Code == -32602
+}
+
 // finishTranscriptRequestLocked runs on the provider's response to a
 // client request.
 func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelope) {
@@ -205,23 +214,15 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	}
 	if prompt, ok := b.transcript.prompts[id]; ok {
 		delete(b.transcript.prompts, id)
-		olderInFlight := false
-		if !succeeded && prompt.concurrentSteer {
-			for _, other := range b.transcript.prompts {
-				if other.sessionID == prompt.sessionID && other.serial < prompt.serial {
-					olderInFlight = true
-					break
-				}
-			}
-		}
 		// Like the client, drop a prompt the provider rejected before it
-		// produced any output; one that ran stays above its output. In ACP v2,
+		// produced any output (or with a confirmed pre-admission protocol
+		// error); one that may have run stays above its output. In ACP v2,
 		// -32800 on session/prompt means cancellation before insertion, and
 		// output emitted by an active Turn 1 while a concurrent steer awaits
 		// admission does not mean the rejected steer ran.
 		if !succeeded &&
 			((b.isAcpV2Locked() && (acpPromptRunError(response.Error) || prompt.concurrentV2Steer)) ||
-				(olderInFlight && !acpPromptRunError(response.Error)) ||
+				acpPromptPreAdmissionError(response.Error) ||
 				(!prompt.output && !acpPromptRunError(response.Error))) {
 			b.forgetTranscriptRequestLocked(id)
 			return
@@ -656,11 +657,8 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		if b.transcript.prompts == nil {
 			b.transcript.prompts = make(map[string]*acpTranscriptPrompt)
 		}
-		b.transcript.promptSerial++
 		b.transcript.prompts[id] = &acpTranscriptPrompt{
 			sessionID:         prompt.SessionID,
-			serial:            b.transcript.promptSerial,
-			concurrentSteer:   concurrentSteer,
 			concurrentV2Steer: concurrentV2Steer,
 		}
 	}
