@@ -68,5 +68,77 @@ void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
         findsOneWidget,
       );
     });
+
+    testWidgets('preserves top and bottom screen margins on a short viewport', (
+      tester,
+    ) async {
+      tester.view
+        ..physicalSize = const Size(640, 320)
+        ..devicePixelRatio = 1;
+      addTearDown(() {
+        tester.view
+          ..resetPhysicalSize()
+          ..resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.centerRight,
+              child: Builder(
+                builder: (context) => MenuAnchor(
+                  childFocusNode: TerminalMenuStyles.anchorFocusNode,
+                  crossAxisUnconstrained: false,
+                  reservedPadding: const EdgeInsets.all(
+                    TerminalMenuStyles.screenMargin,
+                  ),
+                  style: TerminalMenuStyles.overflowMenuStyle(context),
+                  menuChildren: [
+                    TerminalOverflowSubmenuButton(
+                      icon: Icons.tune_rounded,
+                      label: 'Options',
+                      menuChildren: [
+                        for (var i = 0; i < 12; i++)
+                          MenuItemButton(
+                            style: TerminalMenuStyles.overflowItemButtonStyle(
+                              context,
+                            ),
+                            onPressed: () {},
+                            child: Text('Option $i'),
+                          ),
+                      ],
+                    ),
+                  ],
+                  builder: (_, controller, _) => TextButton(
+                    onPressed: controller.open,
+                    child: const Text('Open menu'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open menu'));
+      await tester.pumpAndSettle();
+      final row = find.byType(SubmenuButton);
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+
+      final panel = tester.getRect(
+        find
+            .ancestor(
+              of: find.widgetWithText(MenuItemButton, 'Option 0'),
+              matching: find.byType(SingleChildScrollView),
+            )
+            .first,
+      );
+      expect(panel.top, greaterThanOrEqualTo(TerminalMenuStyles.screenMargin));
+      expect(
+        panel.bottom,
+        lessThanOrEqualTo(320 - TerminalMenuStyles.screenMargin),
+      );
+    });
   });
 }

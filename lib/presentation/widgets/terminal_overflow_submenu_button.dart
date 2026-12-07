@@ -107,7 +107,7 @@ class _TerminalOverflowSubmenuButtonState
       const margin = TerminalMenuStyles.screenMargin;
       lift = (top + height + margin - bounds.screen.bottom).clamp(
         0,
-        math.max(0, top - bounds.screen.top),
+        math.max(0, top - bounds.screen.top - margin),
       );
     }
     setState(() => _lift = lift);
