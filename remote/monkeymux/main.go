@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.294"
+	monkeyMuxVersion                  = "0.1.295"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -99,6 +99,7 @@ const (
 	runCommandOptionsCapability       = "run-command-options-v1"
 	runCommandStreamCapability        = "run-command-stream-v1"
 	runCommandWindowsRawCmdCapability = "run-command-windows-raw-cmd-v1"
+	windowRestartCapability           = "window-restart"
 	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
 	attachTransitionTimeout           = 3 * time.Second
@@ -391,6 +392,7 @@ var capabilities = []string{
 	runCommandOptionsCapability,
 	runCommandStreamCapability,
 	runCommandWindowsRawCmdCapability,
+	windowRestartCapability,
 }
 
 var (
@@ -716,6 +718,12 @@ type controlMessage struct {
 	KeepPartialOutput bool   `json:"keepPartialOutput,omitempty"`
 	StreamOutput      bool   `json:"streamOutput,omitempty"`
 	StdoutOnly        bool   `json:"stdoutOnly,omitempty"`
+
+	// StartInYoloMode applies YOLO flags when restarting a terminal agent
+	// window (window-restart). ReplaceBridgeID swaps an existing native ACP
+	// bridge window in place without dropping the workspace window count.
+	StartInYoloMode bool   `json:"startInYoloMode,omitempty"`
+	ReplaceBridgeID string `json:"replaceBridgeId,omitempty"`
 }
 
 type controlResponse struct {
@@ -766,6 +774,8 @@ type windowSnapshot struct {
 	AgentSessionPath          string                    `json:"agentSessionPath,omitempty"`
 	AgentSessionIdentityExact bool                      `json:"agentSessionIdentityExact,omitempty"`
 	AgentSessionTitle         string                    `json:"agentSessionTitle,omitempty"`
+	AgentVersion              string                    `json:"agentVersion,omitempty"`
+	AgentResumable            *bool                     `json:"agentResumable,omitempty"`
 	NativeAcpBridgeID         string                    `json:"nativeAcpBridgeId,omitempty"`
 	NativeAcpProviderID       string                    `json:"nativeAcpProviderId,omitempty"`
 	LastActivityEpochSeconds  int64                     `json:"lastActivityEpochSeconds,omitempty"`
@@ -1016,6 +1026,13 @@ type muxWindow struct {
 	agentIdentityServer       *muxServer
 	agentSessionIdentityExact bool
 	agentSessionTitle         string
+	agentVersion              string
+	agentVersionTool          string
+	agentVersionPid           int
+	agentVersionStarted       time.Time
+	agentVersionProbed        bool
+	agentSessionPersisted     bool
+	agentSessionPersistedKey  string
 	nativeAgentTitle          nativeAgentSessionTitle
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
@@ -1152,6 +1169,8 @@ type muxWindow struct {
 	alert                                bool
 	closed                               bool
 	closing                              bool
+	restarting                           bool
+	createdAt                            time.Time
 	redrawForwardingPaused               bool
 	redrawForwardingGeneration           int
 	redrawForwardingReplay               []byte
@@ -1290,6 +1309,8 @@ type windowBroadcastIdentity struct {
 	agentSessionPath          string
 	agentSessionIdentityExact bool
 	agentSessionTitle         string
+	agentVersion              string
+	agentResumable            bool
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
 	panePid                   int
@@ -5334,6 +5355,10 @@ type createWindowOptions struct {
 	// programResume starts the window with a command reported through
 	// OSC 7577 instead of command.
 	programResume *programResumeState
+	// insertAt and activate let in-place restarts keep the replaced window's
+	// slot and avoid stealing focus when restarting a background window.
+	insertAt *int
+	activate *bool
 }
 
 func newWindowAgentTool(
@@ -5551,6 +5576,7 @@ func (s *muxServer) createWindowWithStarter(
 		proc:                      proc,
 		history:                   append([]byte(nil), options.history...),
 		historyGraphemeClusterOff: options.historyGraphemeClusterOff,
+		createdAt:                 time.Now(),
 		lastActivity:              time.Now(),
 		cursorVisible:             cursorVisible,
 		cursorVisibilityKnown:     options.cursorVisibilityKnown,
@@ -5572,39 +5598,63 @@ func (s *muxServer) createWindowWithStarter(
 			accepted: 1,
 		}}
 	}
-	s.windows = append(s.windows, window)
+	if options.insertAt != nil {
+		pos := *options.insertAt
+		if pos < 0 {
+			pos = 0
+		}
+		if pos > len(s.windows) {
+			pos = len(s.windows)
+		}
+		s.windows = append(s.windows, nil)
+		copy(s.windows[pos+1:], s.windows[pos:])
+		s.windows[pos] = window
+		s.reindexWindowsLocked()
+	} else {
+		s.windows = append(s.windows, window)
+	}
 	// The pty started with the cell size known then; a client may have
 	// reported another one while the program was starting.
 	if window.setCellPixelSize(s.cellWidthPx, s.cellHeightPx) {
 		window.reportCellPixelSize()
 	}
-	if s.activeID != "" && s.activeID != window.id {
-		s.lastActiveID = s.activeID
+	shouldActivate := options.activate == nil || *options.activate || s.activeID == ""
+	if shouldActivate {
+		if s.activeID != "" && s.activeID != window.id {
+			s.lastActiveID = s.activeID
+		}
+		s.activeID = window.id
 	}
-	s.activeID = window.id
 	s.refreshWindowVisibilityLocked()
 	// Seed the Kitty image cache from any restored history so an image shown
 	// before a server restart can still be replayed on the next reattach.
 	if window.observeKittyGraphicsLocked(window.history) {
 		s.enforceGlobalKittyImageBudgetLocked()
 	}
-	s.clearAlertsLocked(window.id)
 	var imageFollowUp []byte
-	replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(window, nil)
-	foregroundProcessGroup = window.foregroundProcessGroupLocked()
+	if shouldActivate {
+		s.clearAlertsLocked(window.id)
+		replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(window, nil)
+		foregroundProcessGroup = window.foregroundProcessGroupLocked()
+	}
 	snapshots = s.snapshotsLocked()
 	addedSnapshot = snapshotByID(snapshots, window.id)
-	refreshPendingFocus =
-		s.pendingFocusRefreshConn != nil &&
-			s.pendingFocusRefreshConn == s.attachConn
-	refreshPendingResize =
-		s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0
+	if shouldActivate {
+		refreshPendingFocus =
+			s.pendingFocusRefreshConn != nil &&
+				s.pendingFocusRefreshConn == s.attachConn
+		refreshPendingResize =
+			s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0
+	}
 	s.mu.Unlock()
 
 	// attachMu has been held since before activation, as in
 	// selectWindowWithSkip, so a concurrent selection cannot publish another
 	// window's screen between this activation and its replay.
-	redrew := s.broadcastAttachReplayAndResizeLocked(replay, imageFollowUp, window)
+	redrew := false
+	if shouldActivate {
+		redrew = s.broadcastAttachReplayAndResizeLocked(replay, imageFollowUp, window)
+	}
 	s.attachMu.Unlock()
 	if refreshPendingFocus || refreshPendingResize {
 		s.refreshPendingClientViewport(refreshPendingFocus, refreshPendingResize)
@@ -5638,11 +5688,13 @@ func (s *muxServer) createWindowWithStarter(
 		Session: s.session,
 		Windows: snapshots,
 	})
-	s.broadcast(controlResponse{
-		Type:    "active_window_changed",
-		Session: s.session,
-		Windows: snapshots,
-	})
+	if shouldActivate {
+		s.broadcast(controlResponse{
+			Type:    "active_window_changed",
+			Session: s.session,
+			Windows: snapshots,
+		})
+	}
 	return window, nil
 }
 
@@ -9076,6 +9128,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if shouldShutdown {
 			go s.closeIfIdle()
 		}
+	case "restart_window":
+		client.restartWindowAsync(s, request)
 	case attachDeliveredRequest:
 		// A client reports after every write to its terminal, so this is not
 		// answered: the reply would only be read and dropped. Mark it
@@ -9584,7 +9638,7 @@ func offerAgentHandoff(bridge *acpBridge) {
 
 func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage) {
 	commandKey := fmt.Sprintf("%s/acp/%d", request.ID, time.Now().UnixNano())
-	ctx, cancel := context.WithTimeout(context.Background(), socketTimeout)
+	ctx, cancel := context.WithCancel(context.Background())
 	if !c.trackCommand(commandKey, cancel) {
 		cancel()
 		c.sendError(request, errRunCommandClientClosed)
@@ -9593,8 +9647,16 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	go func() {
 		defer c.untrackCommand(commandKey)
 		defer cancel()
+		if handled, err := c.replaceAcpBridgeWindow(ctx, s, request); handled {
+			if err != nil {
+				c.sendError(request, err)
+			}
+			return
+		}
+		startCtx, startCancel := context.WithTimeout(ctx, socketTimeout)
+		defer startCancel()
 		bridge, err := startAcpBridgeInProcess(
-			ctx,
+			startCtx,
 			request.ProviderID,
 			request.Provider,
 			request.Command,
@@ -9891,49 +9953,7 @@ func (s *muxServer) restoreSnapshotWithResumeCandidates() (
 		if window.closed {
 			continue
 		}
-		state := restoreWindowState{
-			ID:                        window.id,
-			Index:                     window.index,
-			Name:                      window.name,
-			Cwd:                       window.cwd,
-			CurrentCommand:            window.currentCommandLocked(),
-			LaunchCommand:             window.launchCommand,
-			RestoreCommand:            window.restoreCommand,
-			PanePid:                   window.metadataProcessIDLocked(),
-			PaneTitle:                 window.paneTitle,
-			AgentTool:                 window.agentToolLocked(),
-			AgentToolConfirmed:        window.agentToolConfirmedLocked(),
-			AgentSessionID:            window.agentSessionID,
-			AgentSessionDir:           window.agentSessionDir,
-			AgentSessionPath:          window.agentSessionPath,
-			AgentSessionIdentityExact: window.agentSessionIdentityExact,
-			NativeAcpBridgeID:         window.nativeAcpBridgeID,
-			NativeAcpProviderID:       window.nativeAcpProviderID,
-			LastActivityEpochSeconds:  window.lastActivity.Unix(),
-			CursorVisible:             window.cursorVisible,
-			CursorVisibilityKnown:     window.cursorVisibilityKnown,
-			PrivateModes:              copyPrivateModes(window.privateModes),
-			TerminalProgress:          copyTerminalProgressSnapshot(window.terminalProgress),
-			InsertModeEnabled:         window.insertModeEnabled,
-			InsertModeKnown:           window.insertModeKnown,
-			ApplicationKeypadEnabled:  window.applicationKeypadEnabled,
-			ApplicationKeypadKnown:    window.applicationKeypadKnown,
-			Active:                    s.activeID == window.id,
-		}
-		s.snapshotAgentIdentityLocked(window, &state)
-		if isShellRestoreWindow(state) && len(window.history) > 0 {
-			tail, historyStart := window.historyTailWithParserLocked()
-			history := terminalHistoryAtGroundBoundaries(tail, historyStart)
-			if len(history) > 0 {
-				state.HistoryBase64 = base64.StdEncoding.EncodeToString(history)
-				state.HistoryStartsAtGround = true
-				skipped := advanceReplayStartToTerminalGround(tail, 0, historyStart)
-				screen := window.screenLocked()
-				state.HistoryGraphemeClusterOff = !screen.GraphemeClusterAt(
-					screen.Written() - int64(len(tail)-skipped),
-				)
-			}
-		}
+		state := s.restoreWindowStateLocked(window)
 		if candidates := window.programResumeCandidatesLocked(); len(candidates) > 0 {
 			resumes[len(restore.Windows)] = candidates
 		}
@@ -9973,6 +9993,8 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		AgentSessionPath:          window.agentSessionPath,
 		AgentSessionIdentityExact: window.agentSessionIdentityExact,
 		AgentSessionTitle:         window.agentSessionTitle,
+		AgentVersion:              window.agentVersion,
+		AgentResumable:            window.agentResumableSnapshotLocked(),
 		NativeAcpBridgeID:         window.nativeAcpBridgeID,
 		NativeAcpProviderID:       window.nativeAcpProviderID,
 		LastActivityEpochSeconds:  window.lastActivity.Unix(),
@@ -17361,6 +17383,8 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 		agentSessionPath:          w.agentSessionPath,
 		agentSessionIdentityExact: w.agentSessionIdentityExact,
 		agentSessionTitle:         w.agentSessionTitle,
+		agentVersion:              w.agentVersion,
+		agentResumable:            w.agentResumableLocked(),
 		nativeAcpBridgeID:         w.nativeAcpBridgeID,
 		nativeAcpProviderID:       w.nativeAcpProviderID,
 		panePid:                   w.metadataProcessIDLocked(),
@@ -17413,7 +17437,20 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	sessionID := w.agentSessionID
 	boundSessionID := sessionID
 	sessionPath := w.agentSessionPath
+	sessionAssigned := w.agentSessionAssigned
+	sessionIdentityExact := w.agentSessionIdentityExact
 	bridgeID := w.nativeAcpBridgeID
+	windowCreatedAt := w.createdAt
+	procPid := 0
+	if process != nil {
+		procPid = process.Pid()
+	}
+	prevVersionProbed := w.agentVersionProbed
+	prevVersionTool := w.agentVersionTool
+	prevVersionPid := w.agentVersionPid
+	prevVersionStarted := w.agentVersionStarted
+	prevPersistedKey := w.agentSessionPersistedKey
+	prevPersisted := w.agentSessionPersisted
 	// Skip exec'ing `ps` when the foreground process group is unchanged and we
 	// already know its command, rechecking periodically for exec-in-place.
 	needCommandLookup := wasInitialRefresh ||
@@ -17434,9 +17471,39 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
 	}
 	sessionTitle := w.readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID, now)
+	var pidStarted time.Time
+	if bridgeID == "" && pgrp > 0 {
+		pidStarted = processStartedAtForMetadata(pgrp)
+		if pidStarted.IsZero() && pgrp == procPid {
+			pidStarted = windowCreatedAt
+		}
+	}
 	if sessions := agentRegistry[tool].sessions; bridgeID == "" && sessionID == "" && sessions != nil && sessions.periodicFallback != nil && pgrp > 0 {
-		if started := processStartedAtForMetadata(pgrp); !started.IsZero() {
-			sessionID = sessions.periodicFallback(identity.cwd, started)
+		if !pidStarted.IsZero() {
+			sessionID = sessions.periodicFallback(identity.cwd, pidStarted)
+		}
+	}
+	var probedVersion string
+	shouldUpdateVersion := false
+	if bridgeID == "" {
+		if tool == "" || pgrp <= 0 {
+			shouldUpdateVersion = prevVersionProbed || prevVersionTool != "" || prevVersionPid != 0
+		} else if !prevVersionProbed ||
+			prevVersionTool != tool ||
+			prevVersionPid != pgrp ||
+			!prevVersionStarted.Equal(pidStarted) {
+			probedVersion = detectRunningAgentVersionForMetadata(tool, pgrp, pidStarted, command)
+			shouldUpdateVersion = true
+		}
+	}
+	persistedKey := ""
+	persistedChecked := false
+	persistedExists := false
+	if bridgeID == "" && tool != "" && sessionID != "" && sessionAssigned && !sessionIdentityExact {
+		persistedKey = tool + "\x00" + sessionID
+		if !prevPersisted || prevPersistedKey != persistedKey {
+			persistedChecked = true
+			persistedExists = agentSessionExistsInStore(tool, sessionID)
 		}
 	}
 
@@ -17465,6 +17532,25 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	if w.agentSessionID == "" && sessionID != "" && s.allowAgentSessionFallbackLocked(w, tool, sessionID) {
 		w.agentSessionID = sessionID
 		w.agentSessionIdentityExact = true
+	}
+	if shouldUpdateVersion {
+		if tool == "" || pgrp <= 0 {
+			w.agentVersion = ""
+			w.agentVersionTool = ""
+			w.agentVersionPid = 0
+			w.agentVersionStarted = time.Time{}
+			w.agentVersionProbed = false
+		} else {
+			w.agentVersion = probedVersion
+			w.agentVersionTool = tool
+			w.agentVersionPid = pgrp
+			w.agentVersionStarted = pidStarted
+			w.agentVersionProbed = true
+		}
+	}
+	if persistedChecked && w.agentSessionID == sessionID && w.agentToolLocked() == tool {
+		w.agentSessionPersisted = persistedExists
+		w.agentSessionPersistedKey = persistedKey
 	}
 }
 

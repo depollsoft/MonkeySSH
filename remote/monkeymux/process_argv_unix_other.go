@@ -14,6 +14,10 @@ func processEnvironment(pid int) []string {
 	return nil
 }
 
+func processExecutablePath(pid int) string {
+	return ""
+}
+
 func processGroupMembers(group int) []int {
 	return nil
 }

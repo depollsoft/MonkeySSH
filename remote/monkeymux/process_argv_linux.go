@@ -11,6 +11,20 @@ import (
 	"strings"
 )
 
+// processExecutablePath returns the resolved executable path of pid from
+// /proc/<pid>/exe, stripping Linux's " (deleted)" suffix when the binary was
+// replaced on disk after launch.
+func processExecutablePath(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(target, " (deleted)")
+}
+
 // processCommandLine returns a process's argument vector as /proc records it,
 // with every argument boundary, empty arguments included.
 func processCommandLine(pid int) []string {

@@ -24,6 +24,32 @@ func processCommandLine(pid int) []string {
 	return parseProcArgs2(data)
 }
 
+// processExecutablePath returns the executable path recorded in kern.procargs2.
+func processExecutablePath(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	data, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil {
+		return ""
+	}
+	return parseProcArgs2ExecPath(data)
+}
+
+// parseProcArgs2ExecPath reads the NUL-terminated executable path right after
+// argc in a kern.procargs2 buffer.
+func parseProcArgs2ExecPath(data []byte) string {
+	if len(data) < 4 {
+		return ""
+	}
+	rest := data[4:]
+	end := bytes.IndexByte(rest, 0)
+	if end <= 0 {
+		return ""
+	}
+	return string(rest[:end])
+}
+
 // parseProcArgs2 reads the argument vector out of a kern.procargs2 buffer:
 // argc, the executable path, the NULs that pad it, then argc NUL-terminated
 // arguments, followed by the environment.

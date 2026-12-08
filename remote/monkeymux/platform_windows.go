@@ -749,6 +749,10 @@ func killCommandProcessGroup(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
+func processExecutablePath(pid int) string {
+	return queryWindowsProcessExecutable(pid)
+}
+
 func processGroupAlive(pgid int) bool { return false }
 
 // processIDAlive reports whether a process with this pid exists. An access
