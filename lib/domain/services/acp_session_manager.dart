@@ -31,6 +31,7 @@ import '../models/acp_tool_meta.dart';
 import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
+import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import 'acp_auth_browser_service.dart';
@@ -1786,6 +1787,185 @@ class AcpSessionManager {
         return _Continue(stopping);
       });
 
+  /// Whether another live session currently shares [key]'s remote bridge.
+  bool isBridgeShared(AcpSessionKey key) {
+    final current = _controllerFor(key);
+    if (current == null) return false;
+    return _controllers.values.any(
+      (other) =>
+          !identical(other, current) && other.bridgeKey == current.bridgeKey,
+    );
+  }
+
+  /// Restarts [key]'s remote agent process on a fresh bridge and resumes the
+  /// same ACP session so it runs the currently installed version of the agent.
+  ///
+  /// Refuses cleanly when the session is not live/ready, has active work or
+  /// queued prompts, cannot resume stored sessions, or shares its bridge with
+  /// another live session.
+  Future<AcpSessionLaunchResult> restartSession(
+    AcpSessionKey key, {
+    AcpAuthenticationChooser? chooseAuthentication,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) => _runOnBridges(
+    [key.bridge],
+    () => _restartSession(
+      _currentKey(key),
+      chooseAuthentication: chooseAuthentication,
+      onSessionPublished: onSessionPublished,
+    ),
+  );
+
+  Future<_LaneStep<AcpSessionLaunchResult>> _restartSession(
+    AcpSessionKey key, {
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    final controller = _controllers[key.value];
+    if (controller == null) {
+      return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
+    }
+    _Done<AcpSessionLaunchResult> refuse(
+      AcpSessionErrorKind kind,
+      String message,
+    ) => _Done(
+      AcpSessionLaunchFailed(
+        key,
+        AcpSessionError(kind: kind, message: message),
+      ),
+    );
+
+    final state = controller.state;
+    if (!state.isLive ||
+        state.status != AcpConnectionStatus.ready ||
+        controller.isHeldElsewhere ||
+        controller.attachment.isTerminated) {
+      return refuse(
+        AcpSessionErrorKind.bridgeUnavailable,
+        'Reconnect this session before restarting it.',
+      );
+    }
+    if (!isNativeAcpSessionIdleForRestart(
+      state,
+      hasQueuedPrompts: controller.hasQueuedPrompts,
+    )) {
+      return refuse(
+        AcpSessionErrorKind.unknown,
+        'Wait for the current turn to finish before restarting.',
+      );
+    }
+    if (!isNativeAcpSessionResumableForRestart(state)) {
+      return refuse(
+        AcpSessionErrorKind.unsupportedCapability,
+        'This agent cannot resume sessions across a restart.',
+      );
+    }
+    final shared = _controllers.values.any(
+      (other) => !identical(other, controller) && other.bridgeKey == key.bridge,
+    );
+    if (shared) {
+      return refuse(
+        AcpSessionErrorKind.unknown,
+        'Close other chats sharing this agent before restarting.',
+      );
+    }
+
+    _ResolvedLaunch? launch = _ResolvedLaunch(
+      providerId: key.providerId,
+      label: controller._providerLabel,
+      argv: controller._launchArgv,
+    );
+    if (!isAcpAppDefinedProviderId(key.providerId)) {
+      final current = await _resolveLaunch(key.providerId);
+      switch (current) {
+        case _ResolvedLaunch():
+          launch = current;
+        case _LaunchError(:final error):
+          return _Done(AcpSessionLaunchFailed(key, error));
+      }
+    }
+    if (launch.argv.isEmpty) {
+      return refuse(
+        AcpSessionErrorKind.unknown,
+        'This agent cannot be restarted because its launch command is missing.',
+      );
+    }
+
+    // Prevent prompts from racing into the stopping controller before the
+    // bridge shuts down.
+    controller._replacementSessionId = key.acpSessionId;
+    final cwd = controller._cwd;
+    final workspace = controller._workspace;
+    final permissionPolicy = controller._permissionPolicy;
+    final previousTitle = state.title?.trim();
+    _diagnostics.info(
+      'acp.manager',
+      'restart_session',
+      fields: {'hostId': key.hostId},
+    );
+    final reservation = _reserveSlot();
+    final restart = launch;
+    final pending = () async {
+      final replaceInPlace = await _supportsInPlaceBridgeReplacement(
+        key.hostId,
+      );
+      if (!replaceInPlace) {
+        await _invalidateExecutableCache(key.hostId);
+      }
+      try {
+        await _stopAll([key], stopRemoteBridges: !replaceInPlace);
+      } on Object catch (error) {
+        controller._endReplacement();
+        reservation.release();
+        return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+      }
+      final restarted = await _startBridgeAndSession(
+        hostId: key.hostId,
+        launch: restart,
+        cwd: cwd,
+        confirmInstall: null,
+        existingSessionId: key.acpSessionId,
+        permissionPolicy: permissionPolicy,
+        workspace: workspace,
+        chooseAuthentication: chooseAuthentication,
+        onSessionPublished: onSessionPublished,
+        reservation: reservation,
+        replaceBridgeId: replaceInPlace ? key.bridgeId : null,
+      );
+      if (restarted case AcpSessionLaunchStarted(key: final nextKey)) {
+        final resumed = _controllers[nextKey.value];
+        if (resumed != null &&
+            previousTitle != null &&
+            previousTitle.isNotEmpty &&
+            (resumed.state.title?.trim().isEmpty ?? true)) {
+          resumed._update((s) => s.copyWith(title: previousTitle));
+          await _recordRecent(resumed.state);
+        }
+        await _recentSessions.remove(key);
+        _diagnostics.info(
+          'acp.manager',
+          'session_restarted',
+          fields: {'hostId': key.hostId, 'inPlace': replaceInPlace},
+        );
+      }
+      return restarted;
+    }();
+    _trackBridgeWork(key.bridge, pending);
+    return _Continue(pending);
+  }
+
+  Future<void> _invalidateExecutableCache(int hostId) async {
+    final Object connector = _connector;
+    if (connector is! AcpInPlaceBridgeReplacementConnector) return;
+    await connector.invalidateExecutableCache(hostId);
+  }
+
+  Future<bool> _supportsInPlaceBridgeReplacement(int hostId) async {
+    final Object connector = _connector;
+    if (connector is! AcpInPlaceBridgeReplacementConnector) return false;
+    return connector.supportsInPlaceBridgeReplacement(hostId);
+  }
+
   /// Restarts [key]'s agent after a `terminal` sign-in finished outside the
   /// ACP connection.
   ///
@@ -1842,8 +2022,11 @@ class AcpSessionManager {
     final reservation = _reserveSlot();
     final restart = launch;
     final pending = () async {
+      final replaceInPlace = await _supportsInPlaceBridgeReplacement(
+        key.hostId,
+      );
       try {
-        await _stopAll([key]);
+        await _stopAll([key], stopRemoteBridges: !replaceInPlace);
       } on Object catch (error) {
         reservation.release();
         return AcpSessionLaunchFailed(key, _mapBridgeError(error));
@@ -1857,6 +2040,7 @@ class AcpSessionManager {
         permissionPolicy: permissionPolicy,
         workspace: workspace,
         reservation: reservation,
+        replaceBridgeId: replaceInPlace ? key.bridgeId : null,
       );
       if (restarted is AcpSessionLaunchStarted) {
         await _recentSessions.remove(key);
@@ -2953,6 +3137,7 @@ class AcpSessionManager {
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
+    String? replaceBridgeId,
   }) async {
     try {
       return await _startBridgeAndOpen(
@@ -2967,6 +3152,7 @@ class AcpSessionManager {
         chooseAuthentication: chooseAuthentication,
         onSessionPublished: onSessionPublished,
         reservation: reservation,
+        replaceBridgeId: replaceBridgeId,
       );
     } finally {
       reservation?.release();
@@ -2985,6 +3171,7 @@ class AcpSessionManager {
     required AcpAuthenticationChooser? chooseAuthentication,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
+    String? replaceBridgeId,
   }) async {
     final startedAt = _clock();
     final resumeResolver = acpBuiltinProviderForId(launch.providerId)
@@ -3002,14 +3189,28 @@ class AcpSessionManager {
     MonkeyMuxAcpBridgeStartResult startResult;
     try {
       if (_disposed) throw const AcpConnectionClosedException();
-      startResult = await _connector.startBridge(
-        hostId: hostId,
-        providerId: launch.providerId,
-        providerLabel: launch.label,
-        launchArgv: launch.argv,
-        cwd: cwd,
-        confirmInstall: confirmInstall,
-      );
+      final Object connector = _connector;
+      if (replaceBridgeId != null &&
+          connector is AcpInPlaceBridgeReplacementConnector) {
+        startResult = await connector.replaceBridge(
+          hostId: hostId,
+          replaceBridgeId: replaceBridgeId,
+          providerId: launch.providerId,
+          providerLabel: launch.label,
+          launchArgv: launch.argv,
+          cwd: cwd,
+          confirmInstall: confirmInstall,
+        );
+      } else {
+        startResult = await _connector.startBridge(
+          hostId: hostId,
+          providerId: launch.providerId,
+          providerLabel: launch.label,
+          launchArgv: launch.argv,
+          cwd: cwd,
+          confirmInstall: confirmInstall,
+        );
+      }
     } on Object catch (error) {
       _diagnostics.error(
         'acp.manager',

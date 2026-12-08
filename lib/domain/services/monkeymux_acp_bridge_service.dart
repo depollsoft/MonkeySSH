@@ -1003,6 +1003,7 @@ final class MonkeyMuxAcpBridgeService {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? replaceBridgeId,
   }) async {
     _validateLaunch(providerId, providerLabel, cwd);
     final installation = await _installer.ensureInstalled(
@@ -1039,6 +1040,7 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
+        replaceBridgeId: replaceBridgeId,
       );
       _requireType(message, 'started');
       final bridgeId = _readBridgeId(message['bridgeId']);
@@ -1080,6 +1082,7 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required String providerCommand,
     required String cwd,
+    String? replaceBridgeId,
   }) async {
     final arguments = [
       'acp',
@@ -1110,6 +1113,7 @@ final class MonkeyMuxAcpBridgeService {
         provider: providerLabel,
         command: providerCommand,
         cwd: cwd,
+        replaceBridgeId: replaceBridgeId,
       );
       if ((result.exitCode ?? 0) != 0 || result.output.trim().isEmpty) {
         throw const MonkeyMuxAcpBridgeException(

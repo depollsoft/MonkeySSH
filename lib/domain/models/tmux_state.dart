@@ -99,6 +99,8 @@ class TmuxWindow {
     this.agentModelProvider,
     this.agentSessionTitle,
     this.activeAgentSessionConfidence,
+    this.agentVersion,
+    this.agentResumable,
     this.nativeAcpBridgeId,
     this.nativeAcpProviderId,
     this.terminalReportsMouseWheel,
@@ -215,6 +217,17 @@ class TmuxWindow {
   /// Confidence level for [activeAgentSessionId] and [agentSessionTitle].
   final AgentSessionConfidence? activeAgentSessionConfidence;
 
+  /// Running version of the foreground coding-agent CLI process, when reported
+  /// by the multiplexer.
+  final String? agentVersion;
+
+  /// Whether the multiplexer confirms this terminal window can be restarted
+  /// and resumed in place (for example via OSC 7577 or a persisted session id).
+  ///
+  /// Null when the backend does not report resumability directly (plain tmux
+  /// or an older MonkeyMux server).
+  final bool? agentResumable;
+
   /// Server-owned ACP bridge represented by this real MonkeyMux window.
   final String? nativeAcpBridgeId;
 
@@ -323,6 +336,8 @@ class TmuxWindow {
     String? activeAgentSessionId,
     String? agentSessionTitle,
     AgentSessionConfidence? activeAgentSessionConfidence,
+    String? agentVersion,
+    bool? agentResumable,
     bool clearActiveAgentSessionMetadata = false,
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
@@ -348,6 +363,8 @@ class TmuxWindow {
     activeAgentSessionConfidence: clearActiveAgentSessionMetadata
         ? null
         : activeAgentSessionConfidence ?? this.activeAgentSessionConfidence,
+    agentVersion: agentVersion ?? this.agentVersion,
+    agentResumable: agentResumable ?? this.agentResumable,
     agentModelProvider: agentModelProvider,
     nativeAcpBridgeId: nativeAcpBridgeId,
     nativeAcpProviderId: nativeAcpProviderId,
@@ -685,6 +702,8 @@ class TmuxWindow {
           agentModelProvider == other.agentModelProvider &&
           agentSessionTitle == other.agentSessionTitle &&
           activeAgentSessionConfidence == other.activeAgentSessionConfidence &&
+          agentVersion == other.agentVersion &&
+          agentResumable == other.agentResumable &&
           nativeAcpBridgeId == other.nativeAcpBridgeId &&
           nativeAcpProviderId == other.nativeAcpProviderId &&
           terminalReportsMouseWheel == other.terminalReportsMouseWheel &&
@@ -716,6 +735,8 @@ class TmuxWindow {
     agentModelProvider,
     agentSessionTitle,
     activeAgentSessionConfidence,
+    agentVersion,
+    agentResumable,
     nativeAcpBridgeId,
     nativeAcpProviderId,
     terminalReportsMouseWheel,

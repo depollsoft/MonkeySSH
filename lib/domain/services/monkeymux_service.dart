@@ -62,6 +62,11 @@ const monkeyMuxRunCommandStreamCapability = 'run-command-stream-v1';
 const monkeyMuxRunCommandWindowsRawCmdCapability =
     'run-command-windows-raw-cmd-v1';
 
+/// Capability advertised by MonkeyMux servers that support atomic in-place
+/// terminal window restarts (`restart_window`) and in-place ACP bridge
+/// replacement (`replaceBridgeId` on `start_acp_bridge`).
+const monkeyMuxWindowRestartCapability = 'window-restart';
+
 /// Maximum per-command timeout accepted by MonkeyMux `run_command`.
 const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
 
@@ -238,6 +243,11 @@ class MonkeyMuxServerStatus {
   /// Whether Windows `run_command` preserves double quotes in `cmd.exe` commands.
   bool get supportsWindowsRawRunCommand =>
       capabilities.contains(monkeyMuxRunCommandWindowsRawCmdCapability);
+
+  /// Whether the server supports atomic in-place window restarts and ACP
+  /// bridge replacements.
+  bool get supportsWindowRestart =>
+      capabilities.contains(monkeyMuxWindowRestartCapability);
 
   /// Whether this server differs from the app-bundled helper version.
   bool needsUpdate(String bundledVersion) {
@@ -1568,6 +1578,46 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     );
   }
 
+  /// Whether the running MonkeyMux server for [sessionName] advertises atomic
+  /// in-place window restarts and ACP bridge replacement.
+  bool supportsWindowRestart(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.serverStatus
+          ?.supportsWindowRestart ??
+      false;
+
+  /// Restarts a resumable terminal window in place so it launches the
+  /// currently installed version of its agent and resumes its session.
+  Future<TmuxWindow?> restartWindow(
+    SshSession session,
+    String sessionName, {
+    int? windowIndex,
+    String? windowId,
+    bool startInYoloMode = false,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      return null;
+    }
+    final normalizedWindowId = windowId?.trim();
+    final hasWindowId =
+        normalizedWindowId != null && normalizedWindowId.isNotEmpty;
+    final resolvedWindowIndex = hasWindowId ? null : windowIndex;
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {
+        'type': 'restart_window',
+        if (hasWindowId) 'windowId': normalizedWindowId,
+        'windowIndex': ?resolvedWindowIndex,
+        if (startInYoloMode) 'startInYoloMode': true,
+      },
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
+    return response.window;
+  }
+
   /// Starts an ACP bridge directly inside the existing MonkeyMux server.
   ///
   /// This preserves the server's inherited login/security environment without
@@ -1579,6 +1629,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     required String provider,
     required String command,
     required String cwd,
+    String? replaceBridgeId,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -1587,6 +1638,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         exitCode: 0,
       );
     }
+    final normalizedReplaceBridgeId = replaceBridgeId?.trim();
     final response = await _runControlCommand(
       session,
       sessionName,
@@ -1596,6 +1648,9 @@ class MonkeyMuxService implements RemoteMultiplexerService {
         'provider': provider,
         'command': command,
         'cwd': cwd,
+        if (normalizedReplaceBridgeId != null &&
+            normalizedReplaceBridgeId.isNotEmpty)
+          'replaceBridgeId': normalizedReplaceBridgeId,
       },
       priority: priority,
       useWorkspaceChannel: true,
@@ -2393,7 +2448,9 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     }
     return _oneShotRunCommandResponseTimeout;
   }
-  return request['type'] == 'start_acp_bridge' || request['type'] == 'push_test'
+  return request['type'] == 'start_acp_bridge' ||
+          request['type'] == 'restart_window' ||
+          request['type'] == 'push_test'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
 }
@@ -2954,7 +3011,9 @@ class _MonkeyMuxWindowChangeObserver {
     // session instead of leaving the UI stuck on a perpetual spinner.
     final requestType = request.payload['type'];
     final isAsyncServerCommand =
-        requestType == 'run_command' || requestType == 'start_acp_bridge';
+        requestType == 'run_command' ||
+        requestType == 'start_acp_bridge' ||
+        requestType == 'restart_window';
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
@@ -3445,6 +3504,12 @@ TmuxWindow? _windowFromJson(Object? value) {
     activeAgentSessionConfidence:
         agentSessionId != null && value['agentSessionIdentityExact'] == true
         ? AgentSessionConfidence.high
+        : null,
+    agentVersion: unsupportedTool || value['agentVersion'] is! String
+        ? null
+        : trimmedOrNull(value['agentVersion']! as String),
+    agentResumable: value['agentResumable'] is bool
+        ? value['agentResumable']! as bool
         : null,
     nativeAcpBridgeId: trimmedOrNull(value['nativeAcpBridgeId'] as String?),
     nativeAcpProviderId: trimmedOrNull(value['nativeAcpProviderId'] as String?),

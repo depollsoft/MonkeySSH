@@ -1851,6 +1851,94 @@ class TmuxService implements RemoteMultiplexerService {
     );
   }
 
+  /// Restarts a resumable agent pane in place with `tmux respawn-pane -k` so
+  /// it opens a fresh login shell and relaunches the currently installed binary
+  /// to resume its session.
+  Future<void> restartAgentWindow(
+    SshSession session,
+    String sessionName, {
+    required TmuxWindow window,
+    required bool startInYoloMode,
+    String? extraFlags,
+  }) async {
+    final tool = window.foregroundAgentTool;
+    final sessionId = window.agentSessionId?.trim();
+    if (tool == null || sessionId == null || sessionId.isEmpty) {
+      throw StateError('Window is not a resumable agent session.');
+    }
+    final targetWindowId = window.id?.trim();
+    final target = targetWindowId != null && isValidTmuxWindowId(targetWindowId)
+        ? shellEscapePosix(targetWindowId)
+        : shellEscapePosix('$sessionName:${window.index}');
+    var resumeCommand = buildAgentResumeCommand(
+      tool,
+      sessionId,
+      startInYoloMode: startInYoloMode,
+    );
+    var launchCommand = buildAgentToolCommand(
+      tool,
+      startInYoloMode: startInYoloMode,
+    );
+    if (tool.needsExecutableProbe) {
+      final executable = _cachedPreferredAgentToolExecutable(session, tool);
+      if (executable != null && executable != tool.commandName) {
+        if (hasDefaultAgentExecutable(resumeCommand, tool)) {
+          resumeCommand = replaceDefaultAgentExecutable(
+            resumeCommand,
+            tool,
+            executable,
+          );
+        }
+        if (hasDefaultAgentExecutable(launchCommand, tool)) {
+          launchCommand = replaceDefaultAgentExecutable(
+            launchCommand,
+            tool,
+            executable,
+          );
+        }
+      }
+    }
+    final script = resumeCommand == launchCommand
+        ? resumeCommand
+        : '$resumeCommand || $launchCommand';
+    final cwd = window.currentPath?.trim();
+    final parts = <String>[
+      'respawn-pane -k -t $target',
+      if (cwd != null && cwd.isNotEmpty) '-c ${shellEscapePosix(cwd)}',
+    ];
+    DiagnosticsLogService.instance.info(
+      'tmux.action',
+      'restart_agent_window_start',
+      fields: {
+        'connectionId': session.connectionId,
+        'windowIndex': window.index,
+      },
+    );
+    await _execTmuxCommand(
+      session,
+      sessionName,
+      parts.join(' '),
+      extraFlags: extraFlags,
+    );
+    // Run the resume command inside the freshly respawned login shell so user
+    // PATH setup (Homebrew, nvm, ~/.local/bin) is loaded and exiting the agent
+    // returns cleanly to the shell instead of closing the pane.
+    await _execTmuxCommand(
+      session,
+      sessionName,
+      'send-keys -t $target ${shellEscapePosix(script.trim())} Enter',
+      extraFlags: extraFlags,
+    );
+    DiagnosticsLogService.instance.info(
+      'tmux.action',
+      'restart_agent_window_complete',
+      fields: {
+        'connectionId': session.connectionId,
+        'windowIndex': window.index,
+      },
+    );
+  }
+
   // ── Helpers ────────────────────────────────────────────────────────────
 
   bool _isExecSessionClosed(SshSession session) =>
