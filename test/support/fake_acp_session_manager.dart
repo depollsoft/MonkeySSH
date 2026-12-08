@@ -478,6 +478,52 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return super.closingMuxWindow(hostId: hostId, bridgeId: bridgeId);
   }
 
+  /// Keys [restartSession] was called with.
+  final List<AcpSessionKey> restartedSessions = <AcpSessionKey>[];
+
+  /// When set, [restartSession] returns this session key (and emits it).
+  AcpSessionState? restartSessionState;
+
+  /// Optional error returned by [restartSession].
+  AcpSessionError? restartSessionError;
+
+  /// Optional gate delaying completion of [restartSession].
+  Completer<void>? restartSessionGate;
+
+  /// Bridges reported as shared by [isBridgeShared].
+  final Set<String> sharedBridgeIds = <String>{};
+
+  @override
+  bool isBridgeShared(AcpSessionKey key) =>
+      sharedBridgeIds.contains(key.bridgeId);
+
+  @override
+  Future<AcpSessionLaunchResult> restartSession(
+    AcpSessionKey key, {
+    AcpAuthenticationChooser? chooseAuthentication,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    restartedSessions.add(key);
+    final gate = restartSessionGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    final error = restartSessionError;
+    if (error != null) {
+      return AcpSessionLaunchFailed(key, error);
+    }
+    final next = restartSessionState;
+    if (next == null) {
+      return AcpSessionLaunchStarted(key);
+    }
+    final remaining = _current.sessions
+        .where((session) => session.key != key)
+        .toList();
+    emit(AcpSessionManagerState(sessions: [...remaining, next]));
+    onSessionPublished?.call(next.key);
+    return AcpSessionLaunchStarted(next.key);
+  }
+
   @override
   Future<void> stopSession(AcpSessionKey key) async {
     stopped.add(key.value);

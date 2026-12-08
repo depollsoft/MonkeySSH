@@ -407,7 +407,25 @@ class _LifecycleSshSession extends SshSession {
 class _MockMonetizationService extends Mock implements MonetizationService {}
 
 class _MockAgentManagementService extends Mock
-    implements AgentManagementService {}
+    implements AgentManagementService {
+  @override
+  Stream<({int connectionId, Map<String, String> versions})>
+  get installedVersionsStream => const Stream.empty();
+
+  @override
+  String? cachedInstalledVersion(
+    SshSession session,
+    AgentRuntimeDefinition definition,
+  ) => null;
+
+  @override
+  Future<String?> probeInstalledVersion(
+    SshSession session,
+    AgentRuntimeDefinition definition, {
+    bool forceRefresh = false,
+    SshExecPriority priority = SshExecPriority.low,
+  }) async => null;
+}
 
 Future<void> _completeSftpClose(Invocation _) async {}
 
@@ -575,6 +593,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   int runningServerStatusFromInstalledHelpersCalls = 0;
   bool hasLiveControlChannelValue = false;
   bool supportsBracketedPasteControlInputValue = false;
+  bool supportsWindowRestartValue = false;
   bool focusClientChangedValue = true;
   MonkeyMuxImageReplayResult imageReplayResult = MonkeyMuxImageReplayResult(
     served: const <int>{},
@@ -606,6 +625,10 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
     SshSession session,
     String sessionName,
   ) => supportsBracketedPasteControlInputValue;
+
+  @override
+  bool supportsWindowRestart(SshSession session, String sessionName) =>
+      supportsWindowRestartValue;
 
   @override
   Future<MonkeyMuxServerStatus?> runningServerStatus(

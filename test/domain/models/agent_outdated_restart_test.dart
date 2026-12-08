@@ -1,0 +1,389 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_background_work.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/agent_outdated_restart.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/terminal_program_status.dart';
+import 'package:monkeyssh/domain/models/terminal_progress.dart';
+import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart';
+
+AcpSessionState _nativeSession({
+  String providerId = AcpBuiltinProviderIds.copilotCli,
+  String providerLabel = 'Copilot CLI',
+  String bridgeId = '0123456789abcdef0123456789abcdef',
+  String acpSessionId = 'sess-1',
+  AcpConnectionStatus status = AcpConnectionStatus.ready,
+  bool attached = true,
+  AcpPromptStatus promptStatus = AcpPromptStatus.idle,
+  String? runningVersion = '0.0.410',
+  bool loadSession = true,
+  bool resumeSession = false,
+  AcpBackgroundWork backgroundWork = AcpBackgroundWork.none,
+  Map<String, AcpChildActivity> childStates = const {},
+  Map<String, AcpLiveTool> liveTools = const {},
+  List<AcpPendingPermission> pendingPermissions = const [],
+  MonkeyMuxAcpTransportState? transportState,
+}) {
+  final now = DateTime.utc(2026, 12, 8);
+  return AcpSessionState(
+    key: AcpSessionKey.of(
+      hostId: 1,
+      providerId: providerId,
+      bridgeId: bridgeId,
+      acpSessionId: acpSessionId,
+    ),
+    providerLabel: providerLabel,
+    cwd: '/work',
+    status: status,
+    attached: attached,
+    createdAt: now,
+    lastActivityAt: now,
+    promptStatus: promptStatus,
+    backgroundWork: backgroundWork,
+    childStates: childStates,
+    liveTools: liveTools,
+    pendingPermissions: pendingPermissions,
+    transportState: transportState,
+    initialization: AcpInitializeResult(
+      protocolVersion: 1,
+      agentCapabilities: AcpAgentCapabilities(
+        loadSession: loadSession,
+        session: AcpSessionCapabilities(resume: resumeSession),
+      ),
+      agentInfo: AcpImplementation(name: 'copilot', version: runningVersion),
+    ),
+  );
+}
+
+TmuxWindow _terminalWindow({
+  String id = '@1',
+  int index = 0,
+  int panePid = 4242,
+  AgentLaunchTool? agentTool = AgentLaunchTool.claudeCode,
+  String? currentCommand = 'claude',
+  String? activeAgentSessionId = '11111111-1111-4111-8111-111111111111',
+  String? agentVersion = '2.1.50',
+  bool? agentResumable = true,
+  String? flags,
+  int? idleSeconds = 30,
+  TerminalProgramStatus? programStatus,
+  TerminalProgress? terminalProgress,
+  String? nativeAcpBridgeId,
+  String? nativeAcpProviderId,
+}) => TmuxWindow(
+  index: index,
+  id: id,
+  panePid: panePid,
+  name: 'claude',
+  isActive: true,
+  currentCommand: currentCommand,
+  agentTool: agentTool,
+  activeAgentSessionId: activeAgentSessionId,
+  agentVersion: agentVersion,
+  agentResumable: agentResumable,
+  flags: flags,
+  idleSeconds: idleSeconds,
+  programStatus: programStatus,
+  terminalProgress: terminalProgress,
+  nativeAcpBridgeId: nativeAcpBridgeId,
+  nativeAcpProviderId: nativeAcpProviderId,
+);
+
+void main() {
+  group('isAgentVersionOutdated', () {
+    test('compares semver, prereleases, and Muse revisions accurately', () {
+      expect(
+        isAgentVersionOutdated(
+          runningVersion: '2.1.50',
+          installedVersion: '2.1.55',
+        ),
+        isTrue,
+      );
+      expect(
+        isAgentVersionOutdated(
+          runningVersion: 'v1.0.0-beta.1',
+          installedVersion: '1.0.0',
+        ),
+        isTrue,
+      );
+      expect(
+        isAgentVersionOutdated(
+          runningVersion: '0.2.1-R10',
+          installedVersion: '0.2.1-R12',
+        ),
+        isTrue,
+      );
+      expect(
+        isAgentVersionOutdated(
+          runningVersion: '2.1.55',
+          installedVersion: '2.1.55',
+        ),
+        isFalse,
+      );
+      expect(
+        isAgentVersionOutdated(
+          runningVersion: '2.2.0',
+          installedVersion: '2.1.55',
+        ),
+        isFalse,
+      );
+      expect(
+        isAgentVersionOutdated(
+          runningVersion: 'dev',
+          installedVersion: '2.1.55',
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('runtime definition lookup', () {
+    test('maps built-in ACP providers to standalone or shared CLI runtime', () {
+      expect(
+        agentAcpRuntimeDefinitionForProviderId(
+          AcpBuiltinProviderIds.claudeAgent,
+        )?.id,
+        'acp:claude',
+      );
+      expect(
+        agentAcpRuntimeDefinitionForProviderId(AcpBuiltinProviderIds.codex)?.id,
+        'acp:codex',
+      );
+      expect(
+        agentAcpRuntimeDefinitionForProviderId(AcpBuiltinProviderIds.copilotCli)
+            ?.id,
+        'cli:copilot',
+      );
+      expect(
+        agentAcpRuntimeDefinitionForProviderId(AcpBuiltinProviderIds.openCode)
+            ?.id,
+        'cli:opencode',
+      );
+      expect(
+        agentAcpRuntimeDefinitionForProviderId(kAcpAnyAgentProviderId),
+        isNull,
+      );
+      expect(agentAcpRuntimeDefinitionForProviderId('custom:my-agent'), isNull);
+      expect(
+        agentCliRuntimeDefinitionForTool(AgentLaunchTool.claudeCode)?.id,
+        'cli:claude',
+      );
+    });
+  });
+
+  group('evaluateNativeAcpOutdatedRestart', () {
+    test('offers restart when idle, resumable, and outdated', () {
+      final offer = evaluateNativeAcpOutdatedRestart(
+        session: _nativeSession(),
+        installedVersion: '0.0.415',
+      );
+      expect(offer, isNotNull);
+      expect(offer!.agentLabel, 'Copilot CLI');
+      expect(offer.runningVersion, '0.0.410');
+      expect(offer.installedVersion, '0.0.415');
+    });
+
+    test('also accepts session.resume capability without loadSession', () {
+      final offer = evaluateNativeAcpOutdatedRestart(
+        session: _nativeSession(loadSession: false, resumeSession: true),
+        installedVersion: '0.0.415',
+      );
+      expect(offer, isNotNull);
+    });
+
+    test('returns null when busy, queued, pending, shared, or read-only', () {
+      expect(
+        evaluateNativeAcpOutdatedRestart(
+          session: _nativeSession(promptStatus: AcpPromptStatus.streaming),
+          installedVersion: '0.0.415',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateNativeAcpOutdatedRestart(
+          session: _nativeSession(),
+          installedVersion: '0.0.415',
+          hasQueuedPrompts: true,
+        ),
+        isNull,
+      );
+      expect(
+        evaluateNativeAcpOutdatedRestart(
+          session: _nativeSession(),
+          installedVersion: '0.0.415',
+          bridgeShared: true,
+        ),
+        isNull,
+      );
+      expect(
+        evaluateNativeAcpOutdatedRestart(
+          session: _nativeSession(
+            childStates: const {
+              'child-1': (
+                status: 'running',
+                title: 'Search',
+                description: null,
+                canCancel: true,
+                stopping: false,
+              ),
+            },
+          ),
+          installedVersion: '0.0.415',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateNativeAcpOutdatedRestart(
+          session: _nativeSession(
+            attached: false,
+            transportState: MonkeyMuxAcpTransportState(
+              status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+              bridgeId: '0123456789abcdef0123456789abcdef',
+              lastDeliveredSequence: 1,
+              writer: MonkeyMuxAcpRemoteWriter(
+                lastActiveAt: DateTime.utc(2026, 12, 8),
+                leaseLost: false,
+                label: 'iPad',
+              ),
+            ),
+          ),
+          installedVersion: '0.0.415',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateNativeAcpOutdatedRestart(
+          session: _nativeSession(loadSession: false),
+          installedVersion: '0.0.415',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateNativeAcpOutdatedRestart(
+          session: _nativeSession(acpSessionId: ''),
+          installedVersion: '0.0.415',
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('evaluateTerminalWindowOutdatedRestart', () {
+    test('offers restart when idle, resumable, and outdated', () {
+      final offer = evaluateTerminalWindowOutdatedRestart(
+        window: _terminalWindow(),
+        installedVersion: '2.1.55',
+      );
+      expect(offer, isNotNull);
+      expect(offer!.agentLabel, 'Claude Code');
+      expect(offer.runningVersion, '2.1.50');
+      expect(offer.installedVersion, '2.1.55');
+    });
+
+    test('uses OSC 7501 programStatus when present', () {
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(
+            idleSeconds: 1,
+            programStatus: const TerminalProgramStatus(
+              state: TerminalProgramState.done,
+            ),
+          ),
+          installedVersion: '2.1.55',
+        ),
+        isNotNull,
+      );
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(
+            idleSeconds: 60,
+            programStatus: const TerminalProgramStatus(
+              state: TerminalProgramState.working,
+            ),
+          ),
+          installedVersion: '2.1.55',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(
+            idleSeconds: 60,
+            programStatus: const TerminalProgramStatus(
+              state: TerminalProgramState.blocked,
+              kind: TerminalProgramBlockedKind.permission,
+            ),
+          ),
+          installedVersion: '2.1.55',
+        ),
+        isNull,
+      );
+    });
+
+    test(
+      'respects authoritative agentResumable false even with session id',
+      () {
+        expect(
+          evaluateTerminalWindowOutdatedRestart(
+            window: _terminalWindow(agentResumable: false),
+            installedVersion: '2.1.55',
+          ),
+          isNull,
+        );
+      },
+    );
+
+    test('supports fallbackRunningVersion when server omits agentVersion', () {
+      final offer = evaluateTerminalWindowOutdatedRestart(
+        window: _terminalWindow(agentVersion: null, agentResumable: null),
+        installedVersion: '2.1.55',
+        fallbackRunningVersion: '2.1.50',
+      );
+      expect(offer, isNotNull);
+      expect(offer!.runningVersion, '2.1.50');
+    });
+
+    test('returns null while active, alerted, showing progress, or native', () {
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(idleSeconds: 5),
+          installedVersion: '2.1.55',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(flags: '#'),
+          installedVersion: '2.1.55',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(
+            terminalProgress: const TerminalProgress(
+              state: TerminalProgressState.indeterminate,
+            ),
+          ),
+          installedVersion: '2.1.55',
+        ),
+        isNull,
+      );
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(
+            nativeAcpBridgeId: '0123456789abcdef0123456789abcdef',
+            nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+          ),
+          installedVersion: '2.1.55',
+        ),
+        isNull,
+      );
+    });
+  });
+}

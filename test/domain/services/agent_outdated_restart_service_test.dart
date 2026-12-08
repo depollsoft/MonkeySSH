@@ -1,0 +1,614 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_recent_session.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart';
+import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/tmux_service.dart';
+
+import '../../helpers/mock_ssh_exec_session.dart';
+import '../../helpers/mocks.dart';
+
+class _MockExecSession extends Mock implements SSHSession {}
+
+class _MockDiscovery extends Mock implements AgentSessionDiscoveryService {}
+
+SSHSession _execOutput(String output, {int exitCode = 0}) {
+  final exec = _MockExecSession();
+  when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
+  when(() => exec.stdout).thenAnswer(
+    (_) => Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(output))),
+  );
+  when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
+  when(() => exec.done).thenAnswer((_) async {});
+  when(() => exec.exitCode).thenReturn(exitCode);
+  when(exec.close).thenReturn(null);
+  return exec;
+}
+
+class _MemoryRecentSessions extends Fake implements AcpRecentSessionsService {
+  final List<AcpRecentSessionRef> items = <AcpRecentSessionRef>[];
+  AcpSessionKey? lastSelected;
+
+  @override
+  Future<List<AcpRecentSessionRef>> list() async => List.of(items);
+
+  @override
+  Future<void> record(AcpRecentSessionRef ref) async {
+    items.removeWhere((e) => e.key == ref.key);
+    items.insert(0, ref);
+  }
+
+  @override
+  Future<void> remove(AcpSessionKey key) async {
+    items.removeWhere((e) => e.key == key);
+  }
+
+  @override
+  Future<AcpSessionKey?> getLastSelected() async => lastSelected;
+
+  @override
+  Future<void> setLastSelected(AcpSessionKey? key) async {
+    lastSelected = key;
+  }
+}
+
+class _LoopbackAcpTransport implements AcpTransport {
+  _LoopbackAcpTransport({
+    required Stream<List<int>> incoming,
+    required StreamController<List<int>> outgoing,
+    required Future<void> Function() onClose,
+  }) : _incoming = incoming,
+       _outgoing = outgoing,
+       _onClose = onClose;
+
+  final Stream<List<int>> _incoming;
+  final StreamController<List<int>> _outgoing;
+  final Future<void> Function() _onClose;
+  bool _closed = false;
+
+  @override
+  Stream<List<int>> get incoming => _incoming;
+
+  @override
+  Future<void> write(List<int> bytes) async {
+    if (_closed || _outgoing.isClosed) {
+      throw const AcpTransportClosedException();
+    }
+    _outgoing.add(bytes);
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _onClose();
+  }
+}
+
+class _InMemoryBridge {
+  _InMemoryBridge(
+    this.id, {
+    required this.version,
+    this.loadSession = true,
+    this.holdPrompt,
+  });
+
+  final String id;
+  final String version;
+  final bool loadSession;
+  final Completer<void>? holdPrompt;
+
+  final List<String> loadedSessionIds = <String>[];
+  // ignore: close_sinks
+  final StreamController<MonkeyMuxAcpTransportState> transportStates =
+      StreamController<MonkeyMuxAcpTransportState>.broadcast();
+  // ignore: close_sinks
+  final StreamController<MonkeyMuxAcpBridgeException> transportErrors =
+      StreamController<MonkeyMuxAcpBridgeException>.broadcast();
+
+  AcpBridgeSession createSession() {
+    final c2a = StreamController<List<int>>();
+    final a2c = StreamController<List<int>>();
+    Future<void> closePair() async {
+      if (!c2a.isClosed) await c2a.close();
+      if (!a2c.isClosed) await a2c.close();
+    }
+
+    final clientConn = AcpJsonRpcConnection(
+      transport: _LoopbackAcpTransport(
+        incoming: a2c.stream,
+        outgoing: c2a,
+        onClose: closePair,
+      ),
+    );
+    final agentConn = AcpJsonRpcConnection(
+      transport: _LoopbackAcpTransport(
+        incoming: c2a.stream,
+        outgoing: a2c,
+        onClose: closePair,
+      ),
+    );
+    agentConn.serverRequests.listen((request) async {
+      switch (request.method) {
+        case 'initialize':
+          await request.respond(<String, Object?>{
+            'protocolVersion': 1,
+            'agentInfo': <String, Object?>{
+              'name': 'copilot',
+              'version': version,
+            },
+            'agentCapabilities': <String, Object?>{'loadSession': loadSession},
+          });
+        case 'session/new':
+          await request.respond(<String, Object?>{'sessionId': 'sess-1'});
+        case 'session/load':
+          final id =
+              (request.params! as Map<String, Object?>)['sessionId']! as String;
+          loadedSessionIds.add(id);
+          await request.respond(<String, Object?>{'sessionId': id});
+        case 'session/prompt':
+          final gate = holdPrompt;
+          if (gate != null) {
+            await gate.future;
+          }
+          await request.respond(<String, Object?>{'stopReason': 'end_turn'});
+        default:
+          await request.respondError(-32601, 'Method not found');
+      }
+    });
+    final client = AcpClient(clientConn);
+    return AcpBridgeSession(
+      client: client,
+      readStatus: () async => MonkeyMuxAcpBridgeMetadata(
+        id: id,
+        provider: 'Copilot CLI',
+        commandHash: 'a' * 64,
+        state: MonkeyMuxAcpProviderState.running,
+        clientCount: 1,
+        pendingRequestCount: 0,
+        inFlightTurnCount: 0,
+        lastActivity: DateTime.utc(2026, 12, 8),
+        startedAt: DateTime.utc(2026, 12, 8),
+        nextSequence: 1,
+      ),
+      transportStates: transportStates.stream,
+      transportErrors: transportErrors.stream,
+      onClose: () async {
+        await client.close();
+        await agentConn.close();
+      },
+      isTransportConnected: () => true,
+    );
+  }
+}
+
+class _RestartTestConnector
+    implements AcpBridgeConnector, AcpInPlaceBridgeReplacementConnector {
+  _RestartTestConnector({this.inPlaceSupported = true});
+
+  final bool inPlaceSupported;
+  int _nextId = 1;
+  final List<String> versionsToLaunch = <String>['0.0.410', '0.0.415'];
+  bool loadSession = true;
+  Completer<void>? holdPrompt;
+
+  final Map<String, _InMemoryBridge> bridges = <String, _InMemoryBridge>{};
+  final List<String> stoppedBridges = <String>[];
+  final List<String> replacedBridges = <String>[];
+  final List<int> invalidatedHosts = <int>[];
+
+  String _allocateBridgeId() => (_nextId++).toRadixString(16).padLeft(32, '0');
+
+  _InMemoryBridge _spawnBridge() {
+    final id = _allocateBridgeId();
+    final version = versionsToLaunch.isNotEmpty
+        ? versionsToLaunch.removeAt(0)
+        : '0.0.415';
+    final bridge = _InMemoryBridge(
+      id,
+      version: version,
+      loadSession: loadSession,
+      holdPrompt: holdPrompt,
+    );
+    bridges[id] = bridge;
+    return bridge;
+  }
+
+  @override
+  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
+    required int hostId,
+    required String providerId,
+    required String providerLabel,
+    required List<String> launchArgv,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  }) async => MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
+
+  @override
+  Future<void> invalidateExecutableCache(int hostId) async {
+    invalidatedHosts.add(hostId);
+  }
+
+  @override
+  Future<bool> supportsInPlaceBridgeReplacement(int hostId) async =>
+      inPlaceSupported;
+
+  @override
+  Future<MonkeyMuxAcpBridgeStartResult> replaceBridge({
+    required int hostId,
+    required String replaceBridgeId,
+    required String providerId,
+    required String providerLabel,
+    required List<String> launchArgv,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  }) async {
+    replacedBridges.add(replaceBridgeId);
+    return MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
+  }
+
+  @override
+  Future<void> stopBridge(int hostId, String bridgeId) async {
+    stoppedBridges.add(bridgeId);
+  }
+
+  @override
+  AcpBridgeSession connect({
+    required int hostId,
+    required String bridgeId,
+    required String providerId,
+    int lastAcknowledgedSequence = 0,
+    bool takeOver = false,
+  }) => bridges[bridgeId]!.createSession();
+
+  @override
+  Future<String> resolveWorkingDirectory(
+    int hostId,
+    String cwd, {
+    bool trustAbsolute = false,
+  }) async => cwd;
+
+  @override
+  Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
+    int hostId, {
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  }) async => const [];
+
+  @override
+  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
+    int hostId,
+    String bridgeId,
+  ) async => throw UnimplementedError();
+
+  @override
+  Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
+    int hostId,
+  ) async => null;
+}
+
+void main() {
+  group('AgentManagementService.probeInstalledVersion', () {
+    test('probes locally without Pro gate, caches, and emits stream', () async {
+      final client = MockSshClient();
+      var execCount = 0;
+      var reportedVersion = '2.1.50';
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            execCount++;
+            return _execOutput(
+              '__monkeyssh_agent_runtime__=cli:claude\n'
+              '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+              '__monkeyssh_agent_version__=$reportedVersion (Claude Code)\n'
+              '__monkeyssh_agent_runtime_end__\n',
+            );
+          });
+
+      final service = AgentManagementService(
+        _MockDiscovery(),
+        // Free user: full checkForUpdates is gated, local single-agent probe is not.
+        canManageAgents: () async => false,
+      );
+      final session = SshSession(
+        connectionId: 42,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'host.example.com',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      final claude = agentCliRuntimeDefinitionForTool(
+        AgentLaunchTool.claudeCode,
+      )!;
+      final events = <({int connectionId, Map<String, String> versions})>[];
+      final sub = service.installedVersionsStream.listen(events.add);
+      addTearDown(sub.cancel);
+
+      final first = await service.probeInstalledVersion(session, claude);
+      expect(first, '2.1.50');
+      expect(service.cachedInstalledVersion(session, claude), '2.1.50');
+      expect(execCount, 1);
+
+      // Second call within TTL hits cache.
+      final cached = await service.probeInstalledVersion(session, claude);
+      expect(cached, '2.1.50');
+      expect(execCount, 1);
+
+      // Force refresh sees updated version and emits it.
+      reportedVersion = '2.1.55';
+      final refreshed = await service.probeInstalledVersion(
+        session,
+        claude,
+        forceRefresh: true,
+      );
+      expect(refreshed, '2.1.55');
+      expect(execCount, 2);
+      await Future<void>.delayed(Duration.zero);
+      expect(events.map((e) => e.versions['cli:claude']), ['2.1.50', '2.1.55']);
+    });
+  });
+
+  group('AcpSessionManager.restartSession', () {
+    test(
+      'restarts in place and resumes the same ACP session on new version',
+      () async {
+        final connector = _RestartTestConnector();
+        final recents = _MemoryRecentSessions();
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: recents,
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/work',
+        );
+        expect(started, isA<AcpSessionLaunchStarted>());
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+        expect(
+          manager.state
+              .byKeyValue(oldKey.value)
+              ?.initialization
+              ?.agentInfo
+              ?.version,
+          '0.0.410',
+        );
+
+        final restarted = await manager.restartSession(oldKey);
+        expect(restarted, isA<AcpSessionLaunchStarted>());
+        final nextKey = (restarted as AcpSessionLaunchStarted).key;
+        expect(nextKey.bridgeId, isNot(oldKey.bridgeId));
+        expect(nextKey.acpSessionId, oldKey.acpSessionId);
+
+        // In-place replacement avoided an out-of-band stopBridge call.
+        expect(connector.replacedBridges, [oldKey.bridgeId]);
+        expect(connector.stoppedBridges, isEmpty);
+        expect(connector.bridges[nextKey.bridgeId]!.loadedSessionIds, [
+          'sess-1',
+        ]);
+        expect(
+          manager.state
+              .byKeyValue(nextKey.value)
+              ?.initialization
+              ?.agentInfo
+              ?.version,
+          '0.0.415',
+        );
+        expect(manager.state.byKeyValue(oldKey.value), isNull);
+      },
+    );
+
+    test(
+      'falls back to stopBridge + startBridge when in-place unsupported',
+      () async {
+        final connector = _RestartTestConnector(inPlaceSupported: false);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/work',
+        );
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+
+        final restarted = await manager.restartSession(oldKey);
+        expect(restarted, isA<AcpSessionLaunchStarted>());
+        expect(connector.replacedBridges, isEmpty);
+        expect(connector.stoppedBridges, [oldKey.bridgeId]);
+        expect(connector.invalidatedHosts, [1]);
+      },
+    );
+
+    test('refuses restart while a turn is streaming', () async {
+      final gate = Completer<void>();
+      final connector = _RestartTestConnector()..holdPrompt = gate;
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(() async {
+        if (!gate.isCompleted) gate.complete();
+        await manager.dispose();
+      });
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+
+      unawaited(manager.prompt(key, const []));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      final result = await manager.restartSession(key);
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(
+        (result as AcpSessionLaunchFailed).error.message,
+        contains('Wait for the current turn'),
+      );
+      expect(connector.replacedBridges, isEmpty);
+      expect(connector.stoppedBridges, isEmpty);
+    });
+
+    test('refuses restart when agent cannot resume stored sessions', () async {
+      final connector = _RestartTestConnector()..loadSession = false;
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+
+      final result = await manager.restartSession(key);
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(
+        (result as AcpSessionLaunchFailed).error.kind,
+        AcpSessionErrorKind.unsupportedCapability,
+      );
+    });
+  });
+
+  group('MonkeyMux window snapshot parsing', () {
+    test('parses agentVersion and agentResumable from MonkeyMux JSON', () {
+      final window = parseMonkeyMuxWindowSnapshotForTesting({
+        'id': '@3',
+        'index': 1,
+        'name': 'claude',
+        'active': true,
+        'agentTool': 'claude',
+        'agentSessionId': '11111111-1111-4111-8111-111111111111',
+        'agentVersion': '2.1.50',
+        'agentResumable': true,
+      });
+      expect(window, isNotNull);
+      expect(window!.agentVersion, '2.1.50');
+      expect(window.agentResumable, isTrue);
+
+      final nonResumable = parseMonkeyMuxWindowSnapshotForTesting({
+        'id': '@4',
+        'index': 2,
+        'name': 'claude',
+        'active': false,
+        'agentTool': 'claude',
+        'agentVersion': '2.1.50',
+        'agentResumable': false,
+      });
+      expect(nonResumable!.agentResumable, isFalse);
+
+      final legacyServer = parseMonkeyMuxWindowSnapshotForTesting({
+        'id': '@5',
+        'index': 3,
+        'name': 'claude',
+        'active': false,
+        'agentTool': 'claude',
+      });
+      expect(legacyServer!.agentVersion, isNull);
+      expect(legacyServer.agentResumable, isNull);
+
+      const status = MonkeyMuxServerStatus(
+        version: '0.1.295',
+        capabilities: {monkeyMuxWindowRestartCapability},
+      );
+      expect(status.supportsWindowRestart, isTrue);
+    });
+  });
+
+  group('TmuxService.restartAgentWindow', () {
+    test(
+      'respawns a fresh login shell and sends the agent resume script',
+      () async {
+        final executedCommands = <String>[];
+        final client = MockSshClient();
+        when(() => client.isClosed).thenReturn(false);
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          executedCommands.add(invocation.positionalArguments.first as String);
+          return _execOutput('__flutty_tmux_exec_done__:0\n');
+        });
+        final session = SshSession(
+          connectionId: 91,
+          hostId: 7,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'dev.example.com',
+            port: 22,
+            username: 'alice',
+          ),
+        );
+        const tmux = TmuxService();
+        addTearDown(() => tmux.clearCache(session.connectionId));
+
+        await tmux.restartAgentWindow(
+          session,
+          'work',
+          window: const TmuxWindow(
+            id: '@2',
+            index: 2,
+            name: 'claude',
+            isActive: true,
+            currentPath: '/srv/app',
+            agentTool: AgentLaunchTool.claudeCode,
+            activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+          ),
+          startInYoloMode: false,
+        );
+
+        expect(executedCommands, hasLength(2));
+        expect(
+          executedCommands.first,
+          contains("respawn-pane -k -t '@2' -c '/srv/app'"),
+        );
+        expect(executedCommands.first, isNot(contains('claude')));
+        expect(executedCommands.last, contains("send-keys -t '@2'"));
+        expect(executedCommands.last, contains('claude --resume'));
+        expect(
+          executedCommands.last,
+          contains('11111111-1111-4111-8111-111111111111'),
+        );
+        expect(executedCommands.last, contains('|| claude'));
+        expect(executedCommands.last, contains('Enter'));
+      },
+    );
+  });
+}
