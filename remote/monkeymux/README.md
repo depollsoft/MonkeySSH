@@ -404,6 +404,31 @@ coarse kind is readable outside the device. The full protocol is in
 `docs/push-notifications.md` at the repository root. `MONKEYMUX_PUSH_ENDPOINT`
 overrides the function URL for testing.
 
+### Window pinning and reordering
+
+Servers advertising `window-layout-v1` keep open windows in two ordered
+partitions: pinned windows first, unpinned windows after them, with contiguous
+`0..N-1` indices. New windows append to the unpinned partition (or to the
+pinned partition when restored with `pinned: true`).
+
+Two control commands mutate layout:
+
+- `pin_window` (`windowId`, `pinned`): moves a pinned window to the end of the
+  pinned group or an unpinned window to the start of the unpinned group.
+- `move_window` (`windowId`, `pinned`, `beforeWindowId`): moves `windowId`
+  within its partition before `beforeWindowId`, or to the end of that partition
+  when `beforeWindowId` is `null`. Moves fail if either window's pin state does
+  not match `pinned`, so a move never crosses the partition boundary.
+
+Every `hello`, `window_list`, `active_window_changed`, `window_updated`,
+`window_added`, `window_removed`, `window_pinned`, and `window_moved` frame
+carries the daemon's random `serverId`, a structural `orderRevision` that
+increments on create, close, pin, and move, and a monotonic `stateRevision`
+that also increments on active-window and metadata updates. Broadcasts triggered
+by `pin_window` and `move_window` echo `appliedRequestId` so clients can pair
+them with their direct acknowledgements. Upgrade restore snapshots preserve
+window order, `pinned` state, and each window's `@N` ID.
+
 ### Terminal session details
 
 `attach` and `new-session` can start a session server. Optional `--cwd`,

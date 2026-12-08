@@ -641,12 +641,20 @@ func (s *muxServer) dropExitedProgramStatus() {
 		snapshots = append(snapshots, s.snapshotLocked(window))
 		window.lastBroadcast = time.Now()
 	}
-	s.mu.Unlock()
-	for index := range snapshots {
-		s.broadcast(controlResponse{
-			Type:    "window_updated",
-			Session: s.session,
-			Window:  &snapshots[index],
-		})
+	if len(snapshots) > 0 {
+		serverID := s.serverIDLocked()
+		orderRevision := s.orderRevisionLocked()
+		stateRevision := s.bumpStateRevisionLocked()
+		for index := range snapshots {
+			s.broadcastLocked(controlResponse{
+				Type:          "window_updated",
+				Session:       s.session,
+				ServerID:      serverID,
+				OrderRevision: orderRevision,
+				StateRevision: stateRevision,
+				Window:        &snapshots[index],
+			})
+		}
 	}
+	s.mu.Unlock()
 }
