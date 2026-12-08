@@ -8,7 +8,7 @@ class _AppReviewDemoMonkeyMuxState {
 
   final _controller = StreamController<TmuxWindowChangeEvent>.broadcast();
   final List<_AppReviewDemoWindowSpec> _windows;
-  int _activeIndex = 0;
+  String _activeWindowId = '@0';
   int _nextId = 10;
   bool _renderedInitial = false;
 
@@ -21,7 +21,10 @@ class _AppReviewDemoMonkeyMuxState {
 
   List<TmuxWindow> get windows => [
     for (var index = 0; index < _windows.length; index += 1)
-      _windows[index].toWindow(index: index, isActive: index == _activeIndex),
+      _windows[index].toWindow(
+        index: index,
+        isActive: _windows[index].id == _activeWindowId,
+      ),
   ];
 
   bool consumeInitialRender() {
@@ -57,9 +60,9 @@ class _AppReviewDemoMonkeyMuxState {
       agentSessionTitle: tool == null ? null : 'Demo ${tool.label} session',
     );
     _windows.add(spec);
-    _activeIndex = _windows.length - 1;
+    _activeWindowId = spec.id;
     emitWindowList();
-    return spec.toWindow(index: _activeIndex, isActive: true);
+    return spec.toWindow(index: _windows.length - 1, isActive: true);
   }
 
   TmuxWindow selectWindow(int windowIndex, {String? windowId}) {
@@ -67,7 +70,7 @@ class _AppReviewDemoMonkeyMuxState {
         ? windowIndex
         : _windows.indexWhere((window) => window.id == windowId);
     if (targetIndex >= 0 && targetIndex < _windows.length) {
-      _activeIndex = targetIndex;
+      _activeWindowId = _windows[targetIndex].id;
     }
     emitWindowList();
     return activeWindow;
@@ -83,13 +86,56 @@ class _AppReviewDemoMonkeyMuxState {
       return null;
     }
     final closed = _windows.removeAt(targetIndex);
-    if (_activeIndex >= _windows.length) {
-      _activeIndex = _windows.length - 1;
-    } else if (targetIndex < _activeIndex) {
-      _activeIndex -= 1;
+    if (closed.id == _activeWindowId) {
+      final replacementIndex = targetIndex >= _windows.length
+          ? _windows.length - 1
+          : targetIndex;
+      _activeWindowId = _windows[replacementIndex].id;
     }
     emitWindowList();
     return closed.toWindow(index: targetIndex, isActive: false);
+  }
+
+  void pinWindow({required String windowId, required bool pinned}) {
+    final projected = projectMonkeyMuxWindowLayout(windows, [
+      MonkeyMuxPinWindowIntent(
+        requestId: 'demo-pin',
+        windowId: windowId,
+        pinned: pinned,
+      ),
+    ]);
+    _applyProjectedSpecs(projected);
+    emitWindowList();
+  }
+
+  void moveWindow({
+    required String windowId,
+    required bool expectedPinned,
+    required String? beforeWindowId,
+  }) {
+    final projected = projectMonkeyMuxWindowLayout(windows, [
+      MonkeyMuxMoveWindowIntent(
+        requestId: 'demo-move',
+        windowId: windowId,
+        expectedPinned: expectedPinned,
+        beforeWindowId: beforeWindowId,
+      ),
+    ]);
+    _applyProjectedSpecs(projected);
+    emitWindowList();
+  }
+
+  void _applyProjectedSpecs(List<TmuxWindow> projected) {
+    final specsById = <String, _AppReviewDemoWindowSpec>{
+      for (final spec in _windows) spec.id: spec,
+    };
+    _windows
+      ..clear()
+      ..addAll([
+        for (final window in projected)
+          if (specsById[window.id] case final spec?)
+            spec.copyWith(isPinned: window.isPinned),
+      ]);
   }
 
   void emitWindowList() {
@@ -154,6 +200,7 @@ class _AppReviewDemoWindowSpec {
     required this.currentCommand,
     required this.currentPath,
     required this.paneTitle,
+    this.isPinned = false,
     this.agentTool,
     this.agentSessionTitle,
   });
@@ -164,8 +211,22 @@ class _AppReviewDemoWindowSpec {
   final String currentCommand;
   final String currentPath;
   final String paneTitle;
+  final bool isPinned;
   final AgentLaunchTool? agentTool;
   final String? agentSessionTitle;
+
+  _AppReviewDemoWindowSpec copyWith({bool? isPinned}) =>
+      _AppReviewDemoWindowSpec(
+        id: id,
+        panePid: panePid,
+        name: name,
+        currentCommand: currentCommand,
+        currentPath: currentPath,
+        paneTitle: paneTitle,
+        isPinned: isPinned ?? this.isPinned,
+        agentTool: agentTool,
+        agentSessionTitle: agentSessionTitle,
+      );
 
   TmuxWindow toWindow({required int index, required bool isActive}) =>
       TmuxWindow(
@@ -174,6 +235,7 @@ class _AppReviewDemoWindowSpec {
         panePid: panePid,
         name: name,
         isActive: isActive,
+        isPinned: isPinned,
         currentCommand: currentCommand,
         currentPath: currentPath,
         flags: isActive ? '*' : null,

@@ -86,6 +86,7 @@ class TmuxWindow {
     required this.index,
     required this.name,
     required this.isActive,
+    this.isPinned = false,
     this.id,
     this.panePid,
     this.currentCommand,
@@ -180,6 +181,11 @@ class TmuxWindow {
 
   /// Whether this is the currently active window in the session.
   final bool isActive;
+
+  /// Whether this window is pinned to the top of the MonkeyMux window list.
+  ///
+  /// Plain tmux snapshots and older MonkeyMux servers leave this false.
+  final bool isPinned;
 
   /// The command currently running in the active pane, if available.
   final String? currentCommand;
@@ -317,8 +323,10 @@ class TmuxWindow {
 
   /// Returns a copy of this window with selectively overridden fields.
   TmuxWindow copyWith({
+    int? index,
     int? panePid,
     bool? isActive,
+    bool? isPinned,
     String? currentCommand,
     String? activeAgentSessionId,
     String? agentSessionTitle,
@@ -327,11 +335,12 @@ class TmuxWindow {
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
   }) => TmuxWindow(
-    index: index,
+    index: index ?? this.index,
     id: id,
     panePid: panePid ?? this.panePid,
     name: name,
     isActive: isActive ?? this.isActive,
+    isPinned: isPinned ?? this.isPinned,
     currentCommand: currentCommand ?? this.currentCommand,
     currentPath: currentPath,
     flags: flags,
@@ -663,7 +672,7 @@ class TmuxWindow {
   @override
   String toString() =>
       'TmuxWindow(index: $index, id: $id, name: $name, active: $isActive, '
-      'command: $currentCommand, title: $paneTitle)';
+      'pinned: $isPinned, command: $currentCommand, title: $paneTitle)';
 
   @override
   bool operator ==(Object other) =>
@@ -674,6 +683,7 @@ class TmuxWindow {
           panePid == other.panePid &&
           name == other.name &&
           isActive == other.isActive &&
+          isPinned == other.isPinned &&
           currentCommand == other.currentCommand &&
           currentPath == other.currentPath &&
           flags == other.flags &&
@@ -705,6 +715,7 @@ class TmuxWindow {
     panePid,
     name,
     isActive,
+    isPinned,
     currentCommand,
     currentPath,
     flags,
@@ -740,10 +751,13 @@ sealed class TmuxWindowChangeEvent {
 /// A direct per-window snapshot from tmux's `%subscription-changed` output.
 class TmuxWindowSnapshotEvent extends TmuxWindowChangeEvent {
   /// Creates a new [TmuxWindowSnapshotEvent].
-  const TmuxWindowSnapshotEvent(this.window);
+  const TmuxWindowSnapshotEvent(this.window, {this.orderRevision});
 
   /// The latest window snapshot from tmux.
   final TmuxWindow window;
+
+  /// Structural window-order revision when reported by MonkeyMux.
+  final int? orderRevision;
 }
 
 /// A signal that callers should refetch the full window list.
@@ -755,10 +769,20 @@ class TmuxWindowReloadEvent extends TmuxWindowChangeEvent {
 /// A full live window-list snapshot.
 class TmuxWindowListEvent extends TmuxWindowChangeEvent {
   /// Creates a new [TmuxWindowListEvent].
-  const TmuxWindowListEvent(this.windows);
+  const TmuxWindowListEvent(
+    this.windows, {
+    this.orderRevision,
+    this.appliedRequestId,
+  });
 
   /// The latest windows reported by the multiplexer.
   final List<TmuxWindow> windows;
+
+  /// Structural window-order revision when reported by MonkeyMux.
+  final int? orderRevision;
+
+  /// Request ID of the layout mutation that produced this broadcast, if any.
+  final String? appliedRequestId;
 }
 
 /// Applies a live tmux window update to an existing window list.
