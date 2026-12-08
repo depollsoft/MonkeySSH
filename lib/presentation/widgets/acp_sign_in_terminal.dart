@@ -9,6 +9,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -16,6 +17,7 @@ import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_authentication.dart';
+import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/acp_auth_browser_service.dart';
@@ -27,6 +29,7 @@ import '../screens/terminal/terminal_screen_policy.dart';
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart';
 import 'monkey_terminal_view.dart';
+import 'snippet_key_sender.dart';
 import 'system_vertical_bar.dart';
 import 'terminal_pinch_zoom_gesture_handler.dart';
 import 'terminal_text_input_handler.dart';
@@ -66,6 +69,7 @@ typedef AcpSignInSnippetLoader =
       ({
         List<KeyboardToolbarSnippet> snippets,
         List<KeyboardToolbarSnippetFolder> folders,
+        bool keyTokensReady,
       })
     >
     Function();
@@ -173,6 +177,7 @@ Future<bool> showAcpSignInTerminal(
   List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
+  bool snippetKeyTokensReady = true,
   AcpSignInSnippetLoader? onLoadSnippets,
 }) async {
   final succeeded = await Navigator.of(context).push<bool>(
@@ -189,6 +194,7 @@ Future<bool> showAcpSignInTerminal(
         tapToShowKeyboard: tapToShowKeyboard,
         snippets: snippets,
         snippetFolders: snippetFolders,
+        snippetKeyTokensReady: snippetKeyTokensReady,
         onLoadSnippets: onLoadSnippets,
       ),
     ),
@@ -329,6 +335,7 @@ class AcpSignInTerminalScreen extends StatefulWidget {
     this.tapToShowKeyboard = true,
     this.snippets = const <KeyboardToolbarSnippet>[],
     this.snippetFolders = const <KeyboardToolbarSnippetFolder>[],
+    this.snippetKeyTokensReady = true,
     this.onLoadSnippets,
     super.key,
   });
@@ -366,6 +373,10 @@ class AcpSignInTerminalScreen extends StatefulWidget {
   /// Saved snippet folders available from the keyboard toolbar paste menu.
   final List<KeyboardToolbarSnippetFolder> snippetFolders;
 
+  /// Whether stored snippets are upgraded for `{key:...}` / `{delay:...}`
+  /// tokens. Updated whenever [onLoadSnippets] refreshes snippets.
+  final bool snippetKeyTokensReady;
+
   /// Optional lazy loader invoked when the user opens the paste/snippets menu.
   final AcpSignInSnippetLoader? onLoadSnippets;
 
@@ -385,6 +396,9 @@ final _trailingUrlPunctuation = RegExp(r'[.,;:!?)\]}>]+$');
 
 class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   final _terminal = Terminal(maxLines: 5000);
+  final _terminalViewKey = GlobalKey<MonkeyTerminalViewState>(
+    debugLabel: 'acp-sign-in-terminal',
+  );
   final _terminalController = TerminalController();
   final _terminalScrollController = ScrollController();
   final _terminalFocus = FocusNode(debugLabel: 'acp-sign-in-terminal');
@@ -409,6 +423,9 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   bool _isUsingAltBuffer = false;
   bool _terminalReportsMouseWheel = false;
   bool _detectedSensitiveKeyboardPrompt = false;
+  BufferLine? _sensitivePromptStartLine;
+  String? _sensitivePromptPrefix;
+  bool _sensitivePromptAltBuffer = false;
   bool _keyboardVisibilityRebuildScheduled = false;
   double? _sessionFontSizeOverride;
   double? _pinchBaseFontSize;
@@ -419,7 +436,25 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   TerminalStyle? _terminalStyle;
   late List<KeyboardToolbarSnippet> _snippets;
   late List<KeyboardToolbarSnippetFolder> _snippetFolders;
+  late bool _snippetKeyTokensReady;
   var _loadingSnippets = false;
+  var _snippetSequenceRun = 0;
+  var _userInputGeneration = 0;
+  String? _pendingTerminalLinkTap;
+  int? _pendingTerminalLinkTapPointer;
+  Offset? _pendingTerminalLinkTapDownPosition;
+  Duration? _pendingTerminalLinkTapDownTimestamp;
+  bool _terminalLinkTapOpenedByPointer = false;
+  int? _pendingTerminalMouseTapPointer;
+  Offset? _pendingTerminalMouseTapDownPosition;
+  Duration? _pendingTerminalMouseTapDownTimestamp;
+  bool _pendingTerminalMouseTapHadSelection = false;
+  int? _pendingTerminalDoubleTapPointer;
+  Offset? _pendingTerminalDoubleTapDownPosition;
+  Duration? _pendingTerminalDoubleTapDownTimestamp;
+  Offset? _lastTerminalTapPosition;
+  Duration? _lastTerminalTapTimestamp;
+  int? _terminalDoubleTapConsumedPointer;
   late AcpSignInBrowserOscFilter _browserOscFilter;
   final Set<String> _autoOpenedUrls = <String>{};
 
@@ -428,6 +463,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     super.initState();
     _snippets = widget.snippets;
     _snippetFolders = widget.snippetFolders;
+    _snippetKeyTokensReady = widget.snippetKeyTokensReady;
     _browserOscFilter = AcpSignInBrowserOscFilter(widget.browserNonce);
     _hyperlinkTracker.attach(_terminal);
     _terminal
@@ -446,6 +482,9 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   @override
   void dispose() {
     _closed = true;
+    _snippetSequenceRun++;
+    _sensitivePromptStartLine = null;
+    _sensitivePromptPrefix = null;
     _stopProcess();
     _closeBrowserSession();
     _terminal.removeListener(_onTerminalStateChanged);
@@ -467,6 +506,21 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     return platform == TargetPlatform.iOS || platform == TargetPlatform.android;
   }
 
+  bool get _hasActiveSystemSelection {
+    final selection = _terminalController.selection;
+    return selection != null && !selection.isCollapsed;
+  }
+
+  BufferLine? _currentWrappedLineStartLine() {
+    final buffer = _terminal.buffer;
+    var row = buffer.absoluteCursorY;
+    if (row < 0 || row >= buffer.height) return null;
+    while (row > 0 && buffer.lines[row].isWrapped) {
+      row--;
+    }
+    return buffer.lines[row];
+  }
+
   void _onTerminalStateChanged() {
     if (!mounted || _closed) return;
     final bufferRevision = _terminal.bufferRevision;
@@ -481,15 +535,46 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       previousReportsMouseWheel: _terminalReportsMouseWheel,
       nextReportsMouseWheel: terminalReportsMouseWheel,
     );
+    final promptTextBeforeCursor = _isMobilePlatform
+        ? terminalSensitivePromptTextBeforeCursor(_terminal)
+        : null;
     final detectedSensitiveKeyboardPrompt =
         _isMobilePlatform &&
         terminalCursorMayFollowSensitivePrompt(_terminal) &&
         terminalTextLooksLikeSensitiveInputPrompt(
-          terminalSensitivePromptTextBeforeCursor(_terminal),
+          promptTextBeforeCursor,
           stripEscapeSequences: false,
         );
+    final currentStartLine = _isMobilePlatform
+        ? _currentWrappedLineStartLine()
+        : null;
+    // Keep sensitive-input protection latched while masked output (such as
+    // `Password: ***`) is echoed on the same prompt line; submission or
+    // overwriting the line with a different prompt clears it.
+    final promptPrefix = _sensitivePromptPrefix;
+    final matchesLatchedPrefix =
+        promptTextBeforeCursor == null ||
+        (promptPrefix != null &&
+            promptTextBeforeCursor.startsWith(promptPrefix));
+    final retainLatchedSensitivePrompt =
+        _isMobilePlatform &&
+        _detectedSensitiveKeyboardPrompt &&
+        isUsingAltBuffer == _sensitivePromptAltBuffer &&
+        currentStartLine != null &&
+        identical(currentStartLine, _sensitivePromptStartLine) &&
+        matchesLatchedPrefix;
+    final nextSensitiveKeyboardPrompt =
+        detectedSensitiveKeyboardPrompt || retainLatchedSensitivePrompt;
+    if (detectedSensitiveKeyboardPrompt) {
+      _sensitivePromptStartLine = currentStartLine;
+      _sensitivePromptPrefix = promptTextBeforeCursor;
+      _sensitivePromptAltBuffer = isUsingAltBuffer;
+    } else if (!nextSensitiveKeyboardPrompt) {
+      _sensitivePromptStartLine = null;
+      _sensitivePromptPrefix = null;
+    }
     final sensitiveChanged =
-        detectedSensitiveKeyboardPrompt != _detectedSensitiveKeyboardPrompt;
+        nextSensitiveKeyboardPrompt != _detectedSensitiveKeyboardPrompt;
     if (!scrollPolicyChanged && !sensitiveChanged) return;
 
     setState(() {
@@ -498,16 +583,21 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
         _terminalReportsMouseWheel = terminalReportsMouseWheel;
       }
       if (sensitiveChanged) {
-        _detectedSensitiveKeyboardPrompt = detectedSensitiveKeyboardPrompt;
+        _detectedSensitiveKeyboardPrompt = nextSensitiveKeyboardPrompt;
       }
     });
   }
 
   void _clearDetectedSensitiveKeyboardPromptAfterInput(String text) {
     if (!_detectedSensitiveKeyboardPrompt ||
-        (!text.contains('\r') && !text.contains('\n'))) {
+        (!text.contains('\r') &&
+            !text.contains('\n') &&
+            !text.contains('\x03') &&
+            !text.contains('\x04'))) {
       return;
     }
+    _sensitivePromptStartLine = null;
+    _sensitivePromptPrefix = null;
     if (!mounted) {
       _detectedSensitiveKeyboardPrompt = false;
       return;
@@ -553,6 +643,9 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _autoOpenedUrls.clear();
     _hyperlinkTracker.reset();
     _linkScanCarry = '';
+    _snippetSequenceRun++;
+    _sensitivePromptStartLine = null;
+    _sensitivePromptPrefix = null;
     setState(() {
       _phase = _SignInPhase.starting;
       _exitStatus = null;
@@ -687,6 +780,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _handleTerminalUserInput() {
+    _userInputGeneration++;
     if (!_terminalScrollController.hasClients) return;
     final position = _terminalScrollController.position;
     if ((position.maxScrollExtent - position.pixels).abs() > 1) {
@@ -708,11 +802,77 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _terminalTextInputController.clearImeBuffer();
   }
 
-  void _pasteSnippet(KeyboardToolbarSnippet snippet) {
-    if (_phase != _SignInPhase.running || snippet.command.isEmpty) return;
-    _terminal.paste(snippet.command);
+  Future<void> _pasteSnippet(KeyboardToolbarSnippet selectedSnippet) async {
+    if (_phase != _SignInPhase.running || selectedSnippet.command.isEmpty) {
+      return;
+    }
+    final parsedSequence = _snippetKeyTokensReady
+        ? parseSnippetKeySequence(selectedSnippet.command)
+        : SnippetKeySequence.literal(selectedSnippet.command);
+    if (parsedSequence.errors.isNotEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(SnackBar(content: Text(parsedSequence.errors.first)));
+      }
+      return;
+    }
+
+    final attemptBeforePrompt = _attempt;
+    final substitution = await promptSnippetVariables(
+      context,
+      snippetName: selectedSnippet.name,
+      command: selectedSnippet.command,
+    );
+    if (!mounted || _closed) {
+      return;
+    }
+    if (substitution == null || substitution.hadVariableSubstitution) {
+      _terminalFocus.requestFocus();
+    }
+    if (_phase != _SignInPhase.running || _attempt != attemptBeforePrompt) {
+      return;
+    }
+    if (substitution == null || substitution.command.isEmpty) {
+      return;
+    }
+
+    final sequence = parsedSequence.withVariables(substitution.values);
     _handleTerminalUserInput();
     _terminalTextInputController.clearImeBuffer();
+    _terminalController.clearSelection();
+    if (sequence.hasActions) {
+      final run = ++_snippetSequenceRun;
+      final inputGeneration = _userInputGeneration;
+      final process = _process;
+      final outcome = await sendSnippetKeySequence(
+        _terminal,
+        sequence,
+        canContinue: () =>
+            mounted &&
+            !_closed &&
+            _phase == _SignInPhase.running &&
+            identical(_process, process) &&
+            run == _snippetSequenceRun &&
+            inputGeneration == _userInputGeneration,
+      );
+      if (outcome == SnippetSendOutcome.stopped &&
+          mounted &&
+          !_closed &&
+          run == _snippetSequenceRun) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text(
+              inputGeneration == _userInputGeneration
+                  ? 'Snippet stopped: sign-in terminal ended.'
+                  : 'Snippet stopped: other input went to the terminal.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    _terminal.paste(sequence.plainText);
   }
 
   Future<void> _refreshSnippets() async {
@@ -725,6 +885,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       setState(() {
         _snippets = loaded.snippets;
         _snippetFolders = loaded.folders;
+        _snippetKeyTokensReady = loaded.keyTokensReady;
       });
     } on Object {
       // Snippet loading is best-effort for the sign-in terminal.
@@ -735,6 +896,260 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
 
   void _handleTerminalLinkTapDown(TapDownDetails _, CellOffset _) {
     _terminalTextInputController.suppressNextTouchKeyboardRequest();
+  }
+
+  void _handleTerminalGestureLinkTap(String link) {
+    if (_terminalLinkTapOpenedByPointer) {
+      _terminalLinkTapOpenedByPointer = false;
+      return;
+    }
+    _clearPendingTerminalLinkTap();
+    _openLink(link);
+  }
+
+  void _handleTerminalPointerDown(PointerDownEvent event) {
+    _handleTerminalLinkPointerDown(event);
+    _handleTerminalDoubleTapPointerDown(
+      event,
+      allowDoubleTap: _pendingTerminalLinkTap == null,
+    );
+    _handleTerminalMouseTapPointerDown(
+      event,
+      allowTap:
+          _pendingTerminalLinkTap == null &&
+          _terminalDoubleTapConsumedPointer != event.pointer,
+    );
+  }
+
+  void _handleTerminalPointerMove(PointerMoveEvent event) {
+    if (!mounted) return;
+    _handleTerminalLinkPointerMove(event);
+    _handleTerminalDoubleTapPointerMove(event);
+    _handleTerminalMouseTapPointerMove(event);
+  }
+
+  void _handleTerminalPointerUp(PointerUpEvent event) {
+    if (!mounted) return;
+    if (!_handleTerminalLinkPointerUp(event)) {
+      _handleTerminalDoubleTapPointerUp(event);
+      _handleTerminalMouseTapPointerUp(event);
+    } else {
+      _clearPendingTerminalMouseTap(event.pointer);
+      _clearLastTerminalTap();
+    }
+  }
+
+  void _handleTerminalPointerCancel(PointerCancelEvent event) {
+    if (!mounted) return;
+    if (_pendingTerminalLinkTapPointer == event.pointer) {
+      _clearPendingTerminalLinkTap();
+    }
+    _handleTerminalDoubleTapPointerCancel(event);
+    _clearPendingTerminalMouseTap(event.pointer);
+  }
+
+  void _handleTerminalLinkPointerDown(PointerDownEvent event) {
+    _clearPendingTerminalLinkTap();
+    _terminalLinkTapOpenedByPointer = false;
+    if (event.kind != PointerDeviceKind.touch) return;
+    final terminalViewState = _terminalViewKey.currentState;
+    if (terminalViewState == null) return;
+    final localPosition = terminalViewState.renderTerminal.globalToLocal(
+      event.position,
+    );
+    final offset = terminalViewState.renderTerminal.getCellOffset(
+      localPosition,
+    );
+    final link = _resolveTerminalLinkTap(offset);
+    if (link == null) return;
+    _terminalTextInputController.suppressNextTouchKeyboardRequest();
+    _pendingTerminalLinkTap = link;
+    _pendingTerminalLinkTapPointer = event.pointer;
+    _pendingTerminalLinkTapDownPosition = event.position;
+    _pendingTerminalLinkTapDownTimestamp = event.timeStamp;
+  }
+
+  void _handleTerminalLinkPointerMove(PointerMoveEvent event) {
+    if (_pendingTerminalLinkTapPointer != event.pointer) return;
+    final downPosition = _pendingTerminalLinkTapDownPosition;
+    if (downPosition != null &&
+        (event.position - downPosition).distance > kTouchSlop) {
+      _clearPendingTerminalLinkTap();
+    }
+  }
+
+  bool _handleTerminalLinkPointerUp(PointerUpEvent event) {
+    if (event.kind != PointerDeviceKind.touch) return false;
+    final pendingLink = _pendingTerminalLinkTap;
+    final downPosition = _pendingTerminalLinkTapDownPosition;
+    final downTimestamp = _pendingTerminalLinkTapDownTimestamp;
+    if (pendingLink == null ||
+        _pendingTerminalLinkTapPointer != event.pointer ||
+        downPosition == null ||
+        downTimestamp == null ||
+        event.timeStamp - downTimestamp > kLongPressTimeout ||
+        (event.position - downPosition).distance > kTouchSlop) {
+      _clearPendingTerminalLinkTap();
+      return pendingLink != null;
+    }
+    _clearPendingTerminalLinkTap();
+    _terminalLinkTapOpenedByPointer = true;
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _terminalLinkTapOpenedByPointer = false,
+    );
+    _openLink(pendingLink);
+    return true;
+  }
+
+  void _clearPendingTerminalLinkTap() {
+    _pendingTerminalLinkTap = null;
+    _pendingTerminalLinkTapPointer = null;
+    _pendingTerminalLinkTapDownPosition = null;
+    _pendingTerminalLinkTapDownTimestamp = null;
+  }
+
+  void _handleTerminalMouseTapPointerDown(
+    PointerDownEvent event, {
+    required bool allowTap,
+  }) {
+    _clearPendingTerminalMouseTap();
+    final terminalViewState = _terminalViewKey.currentState;
+    if (!allowTap ||
+        event.buttons != kPrimaryButton ||
+        terminalViewState == null ||
+        !terminalViewState.leavesTapToParent(event.kind) ||
+        !((event.kind == PointerDeviceKind.touch &&
+                terminalViewState.shouldSendTerminalTapPointerInput) ||
+            terminalViewState.canMoveTerminalPromptCursor)) {
+      return;
+    }
+    _pendingTerminalMouseTapPointer = event.pointer;
+    _pendingTerminalMouseTapDownPosition = event.position;
+    _pendingTerminalMouseTapDownTimestamp = event.timeStamp;
+    _pendingTerminalMouseTapHadSelection = _hasActiveSystemSelection;
+  }
+
+  void _handleTerminalMouseTapPointerMove(PointerMoveEvent event) {
+    if (_pendingTerminalMouseTapPointer != event.pointer) return;
+    final downPosition = _pendingTerminalMouseTapDownPosition;
+    if (downPosition != null &&
+        (event.position - downPosition).distance > kTouchSlop) {
+      _clearPendingTerminalMouseTap(event.pointer);
+    }
+  }
+
+  void _handleTerminalMouseTapPointerUp(PointerUpEvent event) {
+    if (_terminalDoubleTapConsumedPointer == event.pointer) {
+      _clearPendingTerminalMouseTap(event.pointer);
+      return;
+    }
+    final downPosition = _pendingTerminalMouseTapDownPosition;
+    final downTimestamp = _pendingTerminalMouseTapDownTimestamp;
+    if (_pendingTerminalMouseTapPointer != event.pointer ||
+        downPosition == null ||
+        downTimestamp == null ||
+        event.timeStamp - downTimestamp > kLongPressTimeout ||
+        (event.position - downPosition).distance > kTouchSlop) {
+      _clearPendingTerminalMouseTap(event.pointer);
+      return;
+    }
+    final hadSelection = _pendingTerminalMouseTapHadSelection;
+    _clearPendingTerminalMouseTap(event.pointer);
+    final terminalViewState = _terminalViewKey.currentState;
+    if (terminalViewState == null) return;
+    if (event.kind == PointerDeviceKind.touch &&
+        terminalViewState.sendTerminalPrimaryTap(event.position)) {
+      _terminalTextInputController.resetImeForExternalCursorMove();
+    } else if (!hadSelection) {
+      terminalViewState.moveTerminalPromptCursor(event.position);
+    }
+  }
+
+  void _clearPendingTerminalMouseTap([int? pointer]) {
+    if (pointer != null && _pendingTerminalMouseTapPointer != pointer) return;
+    _pendingTerminalMouseTapPointer = null;
+    _pendingTerminalMouseTapDownPosition = null;
+    _pendingTerminalMouseTapDownTimestamp = null;
+    _pendingTerminalMouseTapHadSelection = false;
+  }
+
+  void _handleTerminalDoubleTapPointerDown(
+    PointerDownEvent event, {
+    required bool allowDoubleTap,
+  }) {
+    if (event.kind != PointerDeviceKind.touch || !allowDoubleTap) {
+      _clearPendingTerminalDoubleTap();
+      return;
+    }
+    final lastTapPosition = _lastTerminalTapPosition;
+    final lastTapTimestamp = _lastTerminalTapTimestamp;
+    final isDoubleTap =
+        lastTapPosition != null &&
+        lastTapTimestamp != null &&
+        event.timeStamp - lastTapTimestamp <= kDoubleTapTimeout &&
+        (event.position - lastTapPosition).distance <= kDoubleTapSlop;
+    if (isDoubleTap) {
+      _terminalDoubleTapConsumedPointer = event.pointer;
+      _clearPendingTerminalDoubleTap();
+      _clearLastTerminalTap();
+      return;
+    }
+    _pendingTerminalDoubleTapPointer = event.pointer;
+    _pendingTerminalDoubleTapDownPosition = event.position;
+    _pendingTerminalDoubleTapDownTimestamp = event.timeStamp;
+  }
+
+  void _handleTerminalDoubleTapPointerMove(PointerMoveEvent event) {
+    if (_pendingTerminalDoubleTapPointer != event.pointer) return;
+    final downPosition = _pendingTerminalDoubleTapDownPosition;
+    if (downPosition != null &&
+        (event.position - downPosition).distance > kTouchSlop) {
+      _clearPendingTerminalDoubleTap();
+      _clearLastTerminalTap();
+    }
+  }
+
+  void _handleTerminalDoubleTapPointerUp(PointerUpEvent event) {
+    if (event.kind != PointerDeviceKind.touch) return;
+    if (_terminalDoubleTapConsumedPointer == event.pointer) {
+      _terminalDoubleTapConsumedPointer = null;
+      _clearPendingTerminalDoubleTap();
+      return;
+    }
+    final downPosition = _pendingTerminalDoubleTapDownPosition;
+    final downTimestamp = _pendingTerminalDoubleTapDownTimestamp;
+    if (_pendingTerminalDoubleTapPointer != event.pointer ||
+        downPosition == null ||
+        downTimestamp == null ||
+        event.timeStamp - downTimestamp > kLongPressTimeout ||
+        (event.position - downPosition).distance > kTouchSlop) {
+      _clearPendingTerminalDoubleTap();
+      _clearLastTerminalTap();
+      return;
+    }
+    _lastTerminalTapPosition = event.position;
+    _lastTerminalTapTimestamp = event.timeStamp;
+    _clearPendingTerminalDoubleTap();
+  }
+
+  void _handleTerminalDoubleTapPointerCancel(PointerCancelEvent event) {
+    if (_pendingTerminalDoubleTapPointer == event.pointer) {
+      _clearPendingTerminalDoubleTap();
+    }
+    if (_terminalDoubleTapConsumedPointer == event.pointer) {
+      _terminalDoubleTapConsumedPointer = null;
+    }
+  }
+
+  void _clearPendingTerminalDoubleTap() {
+    _pendingTerminalDoubleTapPointer = null;
+    _pendingTerminalDoubleTapDownPosition = null;
+    _pendingTerminalDoubleTapDownTimestamp = null;
+  }
+
+  void _clearLastTerminalTap() {
+    _lastTerminalTapPosition = null;
+    _lastTerminalTapTimestamp = null;
   }
 
   ({
@@ -778,7 +1193,10 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   String? _resolveTerminalLinkTap(CellOffset offset) {
     final isMobile = _isMobilePlatform;
     final candidateOffsets = isMobile
-        ? resolveForgivingTerminalTapOffsets(offset)
+        ? resolveForgivingTerminalTapOffsets(
+            offset,
+            shownRows: _terminalViewKey.currentState?.renderTerminal.shownRows,
+          )
         : <CellOffset>[offset];
     for (final candidateOffset in candidateOffsets) {
       final tracked = _hyperlinkTracker.resolveLinkAt(candidateOffset);
@@ -983,12 +1401,12 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
 
     Widget terminal = MonkeyTerminalView(
       _terminal,
-      key: const ValueKey('acp-sign-in-terminal'),
+      key: _terminalViewKey,
       controller: _terminalController,
       scrollController: _terminalScrollController,
       resolveLinkTap: _resolveTerminalLinkTap,
       onLinkTapDown: _handleTerminalLinkTapDown,
-      onLinkTap: _openLink,
+      onLinkTap: _handleTerminalGestureLinkTap,
       suppressLongPressDragSelection: isMobile,
       useSystemSelection: isMobile,
       systemSelectionContextMenuBuilder: _buildSelectionContextMenu,
@@ -1019,6 +1437,14 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
           _terminalTextInputController.resetImeForExternalCursorMove,
     );
     if (isMobile) {
+      terminal = Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: _handleTerminalPointerDown,
+        onPointerMove: _handleTerminalPointerMove,
+        onPointerUp: _handleTerminalPointerUp,
+        onPointerCancel: _handleTerminalPointerCancel,
+        child: terminal,
+      );
       terminal = TextSelectionTheme(
         data: TextSelectionTheme.of(context).copyWith(
           selectionColor: terminalTheme.readableSelection,
@@ -1205,7 +1631,8 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
               onPasteMenuOpened: widget.onLoadSnippets == null
                   ? null
                   : () => unawaited(_refreshSnippets()),
-              onSnippetPasteRequested: _pasteSnippet,
+              onSnippetPasteRequested: (snippet) =>
+                  unawaited(_pasteSnippet(snippet)),
               snippets: _snippets,
               snippetFolders: _snippetFolders,
               terminalFocusNode: _terminalFocus,

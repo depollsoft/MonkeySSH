@@ -14,9 +14,11 @@ import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_auth_browser_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
+import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
+import 'package:xterm/xterm.dart' show CellOffset;
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
@@ -451,8 +453,25 @@ void registerWidgetAcpSignInTerminalTests() {
         expect(find.byType(TerminalPinchZoomGestureHandler), findsOneWidget);
         expect(findTooltip('Show keyboard'), findsOneWidget);
 
-        // Password prompts dynamically enable sensitiveInput, then Enter clears it.
+        // Password prompts dynamically enable sensitiveInput, stay latched
+        // across echoed masking characters, and clear on Enter.
         process.emit('Password: ');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isTrue);
+
+        process.emit('*');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isTrue);
+
+        process.emit('**');
         await tester.pump();
         await tester.pump();
         imeHandler = tester.widget<TerminalTextInputHandler>(
@@ -467,6 +486,132 @@ void registerWidgetAcpSignInTerminalTests() {
           find.byType(TerminalTextInputHandler),
         );
         expect(imeHandler.sensitiveInput, isFalse);
+
+        // Moving to a new line or overwriting the same line in-place clears a
+        // latched sensitive prompt.
+        process.emit('\r\nPassphrase: ');
+        await tester.pump();
+        await tester.pump();
+        expect(
+          tester
+              .widget<TerminalTextInputHandler>(
+                find.byType(TerminalTextInputHandler),
+              )
+              .sensitiveInput,
+          isTrue,
+        );
+        process.emit('\r\x1b[KEmail: ');
+        await tester.pump();
+        await tester.pump();
+        expect(
+          tester
+              .widget<TerminalTextInputHandler>(
+                find.byType(TerminalTextInputHandler),
+              )
+              .sensitiveInput,
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets(
+      'expands snippet variables and executes key-sequence tokens from keyboard toolbar',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        const snippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Login code',
+          command: '{{code}}{key:enter}',
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              snippets: const [snippet],
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Variables for "Login code"'), findsOneWidget);
+        await tester.enterText(find.byType(TextFormField), '482910');
+        await tester.tap(find.widgetWithText(FilledButton, 'Insert'));
+        await tester.pumpAndSettle();
+
+        final sent = utf8.decode(process.written.expand((b) => b).toList());
+        expect(sent, '482910\r');
+      },
+    );
+
+    testWidgets(
+      'forwards mobile touch taps to mouse-tracking TUIs and OSC 133 prompts',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Enable SGR mouse tracking and verify a touch tap is forwarded.
+        process.emit('\x1b[?1000h\x1b[?1006h');
+        await tester.pump();
+        await tester.pump();
+
+        final terminalFinder = find.byType(MonkeyTerminalView);
+        final tapPoint =
+            tester.getTopLeft(terminalFinder) + const Offset(200, 120);
+        await tester.tapAt(tapPoint);
+        await tester.pump(const Duration(milliseconds: 400));
+
+        final mouseSent = utf8.decode(
+          process.written.expand((b) => b).toList(),
+        );
+        expect(mouseSent, contains('\x1b[<0;'));
+        expect(mouseSent, contains('M'));
+        expect(mouseSent, contains('m'));
+
+        // Turn mouse tracking off and emit an OSC 133 clickable prompt; tapping
+        // earlier on the prompt line sends cursor-left moves.
+        process.written.clear();
+        process.emit(
+          '\x1b[?1000l\x1b[?1006l\x1b[2J\x1b[H'
+          '\x1b]133;A;cl=line\x07\$ \x1b]133;B\x07abcdef',
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final viewState = tester.state<MonkeyTerminalViewState>(terminalFinder);
+        final render = viewState.renderTerminal;
+        final cursorRow = viewState.widget.terminal.buffer.absoluteCursorY;
+        final targetCell = render.localToGlobal(
+          render.getOffset(CellOffset(2, cursorRow)) +
+              render.cellSize.center(Offset.zero),
+        );
+        await tester.tapAt(targetCell);
+        await tester.pump();
+
+        final promptSent = utf8.decode(
+          process.written.expand((b) => b).toList(),
+        );
+        expect(promptSent, '\x1b[D' * 6);
       },
     );
 

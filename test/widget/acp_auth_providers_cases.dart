@@ -87,6 +87,8 @@ Future<void> _pumpChat(
   WidgetTester tester,
   AcpSessionManager manager, {
   AcpChatActionsController? chatActions,
+  bool embedded = false,
+  void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
 }) async {
   final key = fakeAcpKey();
   addTearDown(manager.dispose);
@@ -100,6 +102,8 @@ Future<void> _pumpChat(
           bridgeId: key.bridgeId,
           acpSessionId: key.acpSessionId,
           connectOnMount: false,
+          embedded: embedded,
+          onSessionRekeyed: onSessionRekeyed,
           chatActions: chatActions,
           attachmentActionsBuilder: (_, _) =>
               const AcpComposerAttachmentActions(),
@@ -501,6 +505,67 @@ void registerWidgetAcpAuthProvidersTests() {
             'choice',
             isA<AcpAuthenticationCompleted>(),
           ),
+        );
+      },
+    );
+
+    testWidgets(
+      'refreshing from chooser without auth.status closes chooser and follows failed replacement key',
+      (tester) async {
+        final oldKey = fakeAcpKey();
+        final replacementKey = fakeAcpKey(bridgeId: 'bridge-2');
+        final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            _session(
+              authMethods: const [
+                AcpAuthMethod(id: 'oauth', name: 'Browser Sign-In'),
+              ],
+            ).copyWith(
+              status: AcpConnectionStatus.authenticationRequired,
+              pendingAuthentication: true,
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.authenticationRequired,
+                message: 'The agent requires authentication.',
+              ),
+            ),
+          ],
+        );
+        manager.onRestartAfterSignIn = (key) async {
+          const failureError = AcpSessionError(
+            kind: AcpSessionErrorKind.authenticationRequired,
+            message: 'Still signed out on replacement bridge.',
+          );
+          manager
+            ..setupFailures[replacementKey.value] = const AcpSetupFailure(
+              error: failureError,
+              providerLabel: 'Copilot CLI',
+            )
+            ..emit(AcpSessionManagerState());
+          return AcpSessionLaunchFailed(replacementKey, failureError);
+        };
+
+        await _pumpChat(
+          tester,
+          manager,
+          embedded: true,
+          onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
+        );
+
+        await tester.tap(find.widgetWithText(TextButton, 'Sign in'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AcpAuthMethodSheet), findsOneWidget);
+
+        await tester.tap(find.text('Refresh sign-in status'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AcpAuthMethodSheet), findsNothing);
+        expect(manager.restartedAfterSignIn, [oldKey.value]);
+        expect(rekeyed, [(oldKey, replacementKey)]);
+        expect(find.text('couldn’t start Copilot CLI'), findsOneWidget);
+        expect(
+          find.text('Still signed out on replacement bridge.'),
+          findsOneWidget,
         );
       },
     );

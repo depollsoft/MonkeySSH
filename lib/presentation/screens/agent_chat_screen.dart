@@ -3847,6 +3847,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         await _restartLiveSessionAfterSignIn(
           session.providerLabel,
           successMessage: 'Refreshed ${session.providerLabel} sign-in.',
+          blockedMessage:
+              'Could not refresh sign-in while another session is active.',
         );
       }
       return;
@@ -3855,8 +3857,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     try {
       final status = await manager.refreshAuthStatus(_key);
       if (!mounted || quiet) return;
+      final updated = manager.state.byKeyValue(_key.value);
+      final stillNeedsSignIn = updated != null && _sessionNeedsSignIn(updated);
       switch (status?.state) {
-        case AcpAuthState.authenticated || AcpAuthState.notRequired:
+        case AcpAuthState.authenticated || AcpAuthState.notRequired
+            when !stillNeedsSignIn:
           _showSnack(
             wasNeedingSignIn
                 ? 'Signed in to ${session.providerLabel}.'
@@ -3864,7 +3869,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           );
         case AcpAuthState.unauthenticated:
           _showSnack('${session.providerLabel} still requires sign-in.');
-        case AcpAuthState.unknown || null:
+        case AcpAuthState.authenticated ||
+            AcpAuthState.notRequired ||
+            AcpAuthState.unknown ||
+            null:
           _showSnack(
             'Could not confirm ${session.providerLabel} sign-in status.',
           );
@@ -3879,35 +3887,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   ) async {
     final manager = ref.read(acpSessionManagerProvider);
     final key = _key;
-    if (session.capabilities.auth.status) {
-      final status = await manager.refreshAuthStatus(key);
-      if (status?.state == AcpAuthState.authenticated ||
-          status?.state == AcpAuthState.notRequired) {
-        return null;
-      }
-      return AcpSessionError(
-        kind: AcpSessionErrorKind.authenticationRequired,
-        message:
-            '${session.providerLabel} still requires sign-in. Complete '
-            'sign-in and try again.',
-      );
+    final status = await manager.refreshAuthStatus(key);
+    final updated = manager.state.byKeyValue(key.value);
+    final stillNeedsSignIn = updated != null && _sessionNeedsSignIn(updated);
+    if ((status?.state == AcpAuthState.authenticated ||
+            status?.state == AcpAuthState.notRequired) &&
+        !stillNeedsSignIn) {
+      return null;
     }
-    final restarted = await manager.restartAfterSignIn(key);
-    switch (restarted) {
-      case AcpSessionLaunchStarted(key: final next):
-        if (mounted && next != _key) {
-          setState(() => _moveTo(next, manager.state.byKeyValue(next.value)));
-          if (widget.embedded) widget.onSessionChanged?.call(next);
-        }
-        return null;
-      case AcpSessionLaunchFailed(:final error):
-        return error;
-      case AcpSessionLaunchBlocked():
-        return const AcpSessionError(
-          kind: AcpSessionErrorKind.unknown,
-          message: 'Could not refresh sign-in while another session is active.',
-        );
-    }
+    return AcpSessionError(
+      kind: AcpSessionErrorKind.authenticationRequired,
+      message:
+          '${session.providerLabel} still requires sign-in. Complete '
+          'sign-in and try again.',
+    );
   }
 
   /// Offers the agent's advertised sign-in methods for this session.
@@ -3929,12 +3922,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
     final manager = ref.read(acpSessionManagerProvider);
     final key = _key;
+    final supportsAuthStatus = session.capabilities.auth.status;
     var providerCommand = false;
+    var refreshByRestart = false;
     final choice =
         await acpAuthenticationChooser(
           context,
           offerProviderCommand: _hasProviderSignInCommand,
           onProviderCommand: () => providerCommand = true,
+          onRefreshRequested: supportsAuthStatus
+              ? null
+              : () => refreshByRestart = true,
         )(
           AcpAuthenticationRequest(
             hostId: key.hostId,
@@ -3948,7 +3946,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                   cancellation: cancellation,
                   onBrowserLaunch: onBrowserLaunch,
                 ),
-            refreshAuthentication: () => _refreshAuthenticationInSheet(session),
+            refreshAuthentication: supportsAuthStatus
+                ? () => _refreshAuthenticationInSheet(session)
+                : null,
           ),
         );
     if (!mounted) return;
@@ -3956,6 +3956,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       await _openTerminalForAuth(
         errorKind: AcpSessionErrorKind.authenticationRequired,
         restartLiveSession: true,
+      );
+      return;
+    }
+    if (refreshByRestart) {
+      await _restartLiveSessionAfterSignIn(
+        session.providerLabel,
+        successMessage: 'Refreshed ${session.providerLabel} sign-in.',
+        blockedMessage:
+            'Could not refresh sign-in while another session is active.',
       );
       return;
     }
@@ -3978,11 +3987,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         );
         if (!mounted) return;
         if (!signedIn) {
-          if (session.capabilities.auth.status) {
+          if (supportsAuthStatus) {
             final status = await manager.refreshAuthStatus(_key);
             if (!mounted) return;
-            if (status?.state == AcpAuthState.authenticated ||
-                status?.state == AcpAuthState.notRequired) {
+            final updated = manager.state.byKeyValue(_key.value);
+            final stillNeedsSignIn =
+                updated != null && _sessionNeedsSignIn(updated);
+            if ((status?.state == AcpAuthState.authenticated ||
+                    status?.state == AcpAuthState.notRequired) &&
+                !stillNeedsSignIn) {
               _showSnack('Signed in to ${session.providerLabel}.');
               return;
             }
@@ -3999,6 +4012,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Future<void> _restartLiveSessionAfterSignIn(
     String providerLabel, {
     String? successMessage,
+    String? blockedMessage,
   }) async {
     final manager = ref.read(acpSessionManagerProvider);
     final key = _key;
@@ -4011,14 +4025,37 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     switch (restarted) {
       case AcpSessionLaunchStarted(key: final next):
         if (next != _key) {
-          setState(() => _moveTo(next, manager.state.byKeyValue(next.value)));
+          setState(() {
+            _connectError = null;
+            _moveTo(next, manager.state.byKeyValue(next.value));
+          });
           if (widget.embedded) widget.onSessionChanged?.call(next);
         }
         _showSnack(successMessage ?? 'Signed in to $providerLabel.');
-      case AcpSessionLaunchFailed(:final error):
-        _showSnack(error.message);
+      case AcpSessionLaunchFailed(key: final next, :final error):
+        if (next != null && next != _key) {
+          setState(() {
+            _connectError = null;
+            _moveTo(next, manager.state.byKeyValue(next.value));
+          });
+          if (widget.embedded) {
+            if (widget.onSessionRekeyed case final onRekeyed?) {
+              onRekeyed(key, next);
+            } else {
+              widget.onSessionChanged?.call(next);
+            }
+          }
+        } else if (manager.state.byKeyValue(_key.value) == null &&
+            manager.setupFailure(_key) == null) {
+          setState(() => _connectError = error);
+        }
+        if (next == null || manager.setupFailure(next) == null) {
+          _showSnack(error.message);
+        }
       case AcpSessionLaunchBlocked():
-        _showSnack('Signed in. Reopen this chat to continue.');
+        _showSnack(
+          blockedMessage ?? 'Signed in. Reopen this chat to continue.',
+        );
     }
   }
 

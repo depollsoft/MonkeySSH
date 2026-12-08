@@ -5904,6 +5904,8 @@ class _SessionController {
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
   StreamSubscription<AcpAuthStatus>? _authStatusSub;
+  int? _authRequiredQuerySequence;
+  int? _authRequiredUpdateCount;
   final LinkedHashMap<String, McpUiModelContext> _mcpUiModelContexts =
       LinkedHashMap<String, McpUiModelContext>();
 
@@ -6891,7 +6893,13 @@ class _SessionController {
       'auth_status_refresh_requested',
       fields: {'hostId': _key.hostId},
     );
-    return attachment.authStatus.refresh(waitForChange: waitForChange);
+    final needsRecovery =
+        _state.status == AcpConnectionStatus.authenticationRequired ||
+        (_state.error?.kind.requiresAuthentication ?? false);
+    return attachment.authStatus.refresh(
+      waitForChange: waitForChange,
+      waitWhenUnchangedSignedIn: needsRecovery,
+    );
   }
 
   /// Refreshes sign-in state from the launch-time auth chooser.
@@ -6931,15 +6939,36 @@ class _SessionController {
     _authStatusSub = tracker.changes.listen(_onAuthStatus);
     final known = tracker.current;
     if (known != null && !identical(known, _state.authStatus)) {
-      _onAuthStatus(known);
+      _update((s) => s.copyWith(authStatus: known));
     }
   }
 
   void _onAuthStatus(AcpAuthStatus status) {
     if (_disposed) return;
-    final cleared =
+    final previousState = _state.authStatus?.state;
+    final tracker = _holdsAttachment ? attachment.authStatus : null;
+    final isSignedIn =
         status.state == AcpAuthState.authenticated ||
         status.state == AcpAuthState.notRequired;
+    final wasSignedIn =
+        previousState == AcpAuthState.authenticated ||
+        previousState == AcpAuthState.notRequired;
+    final queryWatermark = _authRequiredQuerySequence;
+    final updateWatermark = _authRequiredUpdateCount;
+    final pushedSinceFailure =
+        tracker != null &&
+        tracker.lastPublicationWasPush &&
+        (updateWatermark == null || tracker.updateCount > updateWatermark);
+    final freshQuery =
+        tracker == null ||
+        queryWatermark == null ||
+        tracker.lastPublicationQuerySequence > queryWatermark;
+    // Preserve a newer authentication failure until a fresh pushed update or
+    // an actual transition into a signed-in state confirms recovery; an
+    // unchanged cached `authenticated` query reply or an earlier in-flight
+    // query is not sufficient.
+    final cleared =
+        isSignedIn && (pushedSinceFailure || (!wasSignedIn && freshQuery));
     _update(
       (s) => s.copyWith(
         authStatus: status,
@@ -11904,7 +11933,24 @@ class _SessionController {
     bool notifyManager = true,
   }) {
     final previousStatus = _state.status;
+    final previousNeedsAuth =
+        _state.status == AcpConnectionStatus.authenticationRequired ||
+        (_state.error?.kind.requiresAuthentication ?? false);
     _state = transform(_state);
+    final nextNeedsAuth =
+        _state.status == AcpConnectionStatus.authenticationRequired ||
+        (_state.error?.kind.requiresAuthentication ?? false);
+    if (!nextNeedsAuth) {
+      _authRequiredQuerySequence = null;
+      _authRequiredUpdateCount = null;
+    } else if (!previousNeedsAuth) {
+      _authRequiredQuerySequence = _holdsAttachment
+          ? attachment.authStatus.querySequence
+          : 0;
+      _authRequiredUpdateCount = _holdsAttachment
+          ? attachment.authStatus.updateCount
+          : 0;
+    }
     if ((_state.childStates.isNotEmpty ||
             _state.childUsages.isNotEmpty ||
             _state.liveTools.isNotEmpty ||

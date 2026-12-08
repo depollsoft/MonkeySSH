@@ -65,6 +65,14 @@ final class AcpAuthProviderCommandChosen extends AcpAuthMethodSelection {
   const AcpAuthProviderCommandChosen();
 }
 
+/// The user asked to refresh sign-in status by restarting the live session
+/// outside this sheet (for agents that do not advertise `auth.status`).
+@immutable
+final class AcpAuthRefreshRequested extends AcpAuthMethodSelection {
+  /// Creates a refresh-by-restart choice.
+  const AcpAuthRefreshRequested();
+}
+
 /// Shows the sign-in method sheet for [request].
 ///
 /// Picking an `agent` method calls [AcpAuthenticationRequest.authenticate]
@@ -72,11 +80,15 @@ final class AcpAuthProviderCommandChosen extends AcpAuthMethodSelection {
 /// [AcpAuthenticationCompleted]. Picking a `terminal` method resolves to
 /// [AcpAuthenticationInTerminal] without calling `authenticate`. When
 /// [offerProviderCommand] is true, the provider's own sign-in command is
-/// offered as a fallback. Dismissing or canceling resolves to `null`.
+/// offered as a fallback. When [offerRefreshAction] is true without
+/// [AcpAuthenticationRequest.refreshAuthentication], tapping refresh closes
+/// the sheet with [AcpAuthRefreshRequested]. Dismissing or canceling resolves
+/// to `null`.
 Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   BuildContext context, {
   required AcpAuthenticationRequest request,
   bool offerProviderCommand = false,
+  bool offerRefreshAction = false,
 }) => showModalBottomSheet<AcpAuthMethodSelection>(
   context: context,
   isScrollControlled: true,
@@ -85,6 +97,7 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   builder: (context) => AcpAuthMethodSheet(
     request: request,
     offerProviderCommand: offerProviderCommand,
+    offerRefreshAction: offerRefreshAction,
   ),
 );
 
@@ -92,10 +105,13 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
 ///
 /// [onProviderCommand] runs after the sheet closes when the user prefers the
 /// provider's own sign-in command; the launch is then declined.
+/// [onRefreshRequested] runs after the sheet closes when the user asks to
+/// refresh sign-in outside the sheet; the launch is then declined.
 AcpAuthenticationChooser acpAuthenticationChooser(
   BuildContext context, {
   bool offerProviderCommand = false,
   VoidCallback? onProviderCommand,
+  VoidCallback? onRefreshRequested,
 }) => (request) async {
   // A launch outlives the sheet or screen that started it, and its agent can
   // ask while the user is elsewhere. Ask over whatever is on screen then.
@@ -105,12 +121,16 @@ AcpAuthenticationChooser acpAuthenticationChooser(
     host,
     request: request,
     offerProviderCommand: offerProviderCommand,
+    offerRefreshAction: onRefreshRequested != null,
   );
   switch (selection) {
     case AcpAuthMethodChosen(:final choice):
       return choice;
     case AcpAuthProviderCommandChosen():
       onProviderCommand?.call();
+      return null;
+    case AcpAuthRefreshRequested():
+      onRefreshRequested?.call();
       return null;
     case null:
       return null;
@@ -367,10 +387,12 @@ Future<
   ({
     List<KeyboardToolbarSnippet> snippets,
     List<KeyboardToolbarSnippetFolder> folders,
+    bool keyTokensReady,
   })
 >
 _loadSignInTerminalSnippets(WidgetRef ref) async {
   final snippetRepo = ref.read(snippetRepositoryProvider);
+  final keyTokensReady = await snippetRepo.keyTokensReady();
   final loadedSnippets = await snippetRepo.getAll();
   final loadedFolders = await snippetRepo.getAllFolders();
   return (
@@ -387,6 +409,7 @@ _loadSignInTerminalSnippets(WidgetRef ref) async {
       for (final folder in loadedFolders)
         KeyboardToolbarSnippetFolder(id: folder.id, name: folder.name),
     ],
+    keyTokensReady: keyTokensReady,
   );
 }
 
@@ -465,6 +488,7 @@ class AcpAuthMethodSheet extends StatefulWidget {
   const AcpAuthMethodSheet({
     required this.request,
     this.offerProviderCommand = false,
+    this.offerRefreshAction = false,
     this.onOpenLink,
     super.key,
   });
@@ -474,6 +498,11 @@ class AcpAuthMethodSheet extends StatefulWidget {
 
   /// Whether to offer the provider's own command-line sign-in.
   final bool offerProviderCommand;
+
+  /// Whether to offer a refresh button that closes the sheet with
+  /// [AcpAuthRefreshRequested] when [AcpAuthenticationRequest.refreshAuthentication]
+  /// is not set.
+  final bool offerRefreshAction;
 
   /// Optional external link opener override for `env_var` documentation links.
   final Future<bool> Function(Uri uri)? onOpenLink;
@@ -704,11 +733,15 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
         ),
         const SizedBox(height: FluttyTheme.spacingSm),
       ],
-      if (widget.request.refreshAuthentication != null) ...[
+      if (widget.request.refreshAuthentication != null ||
+          widget.offerRefreshAction) ...[
         OutlinedButton.icon(
           onPressed: _refreshing
               ? null
-              : () => unawaited(_refreshAuthentication()),
+              : widget.request.refreshAuthentication != null
+              ? () => unawaited(_refreshAuthentication())
+              : () =>
+                    Navigator.of(context).pop(const AcpAuthRefreshRequested()),
           icon: _refreshing
               ? const SizedBox(
                   width: 16,
