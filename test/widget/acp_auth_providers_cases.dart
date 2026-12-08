@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
 import 'package:monkeyssh/domain/models/acp_model_provider_override.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -17,10 +18,13 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
+import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_model_providers_sheet.dart';
 
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
@@ -79,7 +83,11 @@ List<Override> _overrides(AcpSessionManager manager) {
   ];
 }
 
-Future<void> _pumpChat(WidgetTester tester, AcpSessionManager manager) async {
+Future<void> _pumpChat(
+  WidgetTester tester,
+  AcpSessionManager manager, {
+  AcpChatActionsController? chatActions,
+}) async {
   final key = fakeAcpKey();
   addTearDown(manager.dispose);
   await tester.pumpWidget(
@@ -92,6 +100,7 @@ Future<void> _pumpChat(WidgetTester tester, AcpSessionManager manager) async {
           bridgeId: key.bridgeId,
           acpSessionId: key.acpSessionId,
           connectOnMount: false,
+          chatActions: chatActions,
           attachmentActionsBuilder: (_, _) =>
               const AcpComposerAttachmentActions(),
         ),
@@ -286,6 +295,215 @@ void registerWidgetAcpAuthProvidersTests() {
       );
       expect(find.text('agent sign-in required'), findsNothing);
     });
+
+    testWidgets(
+      'banner refresh button re-queries auth status and clears sign-in prompt',
+      (tester) async {
+        final key = fakeAcpKey();
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            _session(
+              capabilities: const AcpAgentCapabilities(
+                auth: AcpAuthCapabilities(status: true),
+              ),
+              authStatus: const AcpAuthStatus(
+                state: AcpAuthState.unauthenticated,
+              ),
+            ),
+          ],
+        );
+        manager.onRefreshAuthStatus = (refreshKey) async {
+          expect(refreshKey, key);
+          manager.emit(
+            AcpSessionManagerState(
+              sessions: [
+                _session(
+                  capabilities: const AcpAgentCapabilities(
+                    auth: AcpAuthCapabilities(status: true),
+                  ),
+                  authStatus: _signedIn,
+                ),
+              ],
+            ),
+          );
+          return _signedIn;
+        };
+        await _pumpChat(tester, manager);
+
+        expect(find.text('agent sign-in required'), findsOneWidget);
+        await tester.tap(findTooltip('Refresh sign-in status'));
+        await tester.pumpAndSettle();
+
+        expect(manager.refreshedAuthKeys, [key.value]);
+        expect(find.text('agent sign-in required'), findsNothing);
+        expect(find.text('Signed in to Copilot CLI.'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'resuming the app automatically refreshes auth status when sign-in is needed',
+      (tester) async {
+        final key = fakeAcpKey();
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            _session(
+              capabilities: const AcpAgentCapabilities(
+                auth: AcpAuthCapabilities(status: true),
+              ),
+              authStatus: const AcpAuthStatus(
+                state: AcpAuthState.unauthenticated,
+              ),
+            ),
+          ],
+        );
+        manager.onRefreshAuthStatus = (_) async {
+          manager.emit(
+            AcpSessionManagerState(
+              sessions: [
+                _session(
+                  capabilities: const AcpAgentCapabilities(
+                    auth: AcpAuthCapabilities(status: true),
+                  ),
+                  authStatus: _signedIn,
+                ),
+              ],
+            ),
+          );
+          return _signedIn;
+        };
+        await _pumpChat(tester, manager);
+
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+
+        expect(manager.refreshedAuthKeys, [key.value]);
+        expect(find.text('agent sign-in required'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'chat menu, accounts sheet, and embedded actions controller expose auth refresh',
+      (tester) async {
+        final key = fakeAcpKey();
+        final actions = AcpChatActionsController();
+        addTearDown(actions.dispose);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            _session(
+              capabilities: const AcpAgentCapabilities(
+                auth: AcpAuthCapabilities(status: true),
+              ),
+              authStatus: _signedIn,
+            ),
+          ],
+        )..refreshAuthResult = _signedIn;
+        await _pumpChat(tester, manager, chatActions: actions);
+
+        await _openMenu(tester);
+        expect(find.text('Refresh sign-in status'), findsOneWidget);
+        await tester.tap(find.text('Refresh sign-in status'));
+        await tester.pumpAndSettle();
+        expect(manager.refreshedAuthKeys, [key.value]);
+
+        // Accounts sheet also exposes a refresh header icon.
+        await _openMenu(tester);
+        await tester.tap(find.text('Signed in as dev@example.com'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Refresh sign-in status'));
+        await tester.pumpAndSettle();
+        expect(manager.refreshedAuthKeys, [key.value, key.value]);
+
+        // Close sheet and trigger via embedded actions controller.
+        Navigator.of(tester.element(find.text('Copilot CLI accounts'))).pop();
+        await tester.pumpAndSettle();
+        actions.refreshAuth();
+        await tester.pumpAndSettle();
+        expect(manager.refreshedAuthKeys, [key.value, key.value, key.value]);
+      },
+    );
+
+    testWidgets(
+      'auth method sheet refreshes sign-in status and closes when authenticated',
+      (tester) async {
+        AcpAuthMethodSelection? selection;
+        var attempts = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: ElevatedButton(
+                  onPressed: () async {
+                    selection = await showAcpAuthMethodSheet(
+                      context,
+                      request: AcpAuthenticationRequest(
+                        hostId: 1,
+                        providerId: 'builtin:claude-code',
+                        providerLabel: 'Claude Code',
+                        methods: const [
+                          AcpAuthMethod(
+                            id: 'claude-login',
+                            name: 'Claude.ai Login',
+                            type: AcpAuthMethod.terminalType,
+                          ),
+                        ],
+                        authenticate: (
+                          _, {
+                          cancellation,
+                          onBrowserLaunch,
+                        }) async => null,
+                        refreshAuthentication: () async {
+                          attempts++;
+                          if (attempts == 1) {
+                            return const AcpSessionError(
+                              kind: AcpSessionErrorKind.authenticationRequired,
+                              message: 'Claude Code still requires sign-in.',
+                            );
+                          }
+                          return null;
+                        },
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Refresh sign-in status'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Claude Code still requires sign-in.'),
+          findsOneWidget,
+        );
+        expect(selection, isNull);
+
+        await tester.tap(find.text('Refresh sign-in status'));
+        await tester.pumpAndSettle();
+        expect(
+          selection,
+          isA<AcpAuthMethodChosen>().having(
+            (s) => s.choice,
+            'choice',
+            isA<AcpAuthenticationCompleted>(),
+          ),
+        );
+      },
+    );
 
     testWidgets('model providers are offered only when advertised', (
       tester,

@@ -10,9 +10,13 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_auth_browser_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
+import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
@@ -410,5 +414,73 @@ void registerWidgetAcpSignInTerminalTests() {
         expect(sessions[2].isClosed, isTrue);
       },
     );
+
+    testWidgets(
+      'uses normal mobile terminal IME, selection, zoom, and dynamic password detection',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              terminalTheme: TerminalThemes.dracula,
+              fontFamily: 'JetBrains Mono',
+              fontSize: 16,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        var imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isFalse);
+        expect(imeHandler.resolveTextBeforeCursor, isNotNull);
+        expect(imeHandler.controller, isNotNull);
+        expect(imeHandler.tapToShowKeyboard, isTrue);
+
+        final view = tester.widget<MonkeyTerminalView>(
+          find.byType(MonkeyTerminalView),
+        );
+        expect(view.useSystemSelection, isTrue);
+        expect(view.suppressLongPressDragSelection, isTrue);
+        expect(view.textStyle.fontSize, 16);
+        expect(find.byType(TerminalPinchZoomGestureHandler), findsOneWidget);
+        expect(findTooltip('Show keyboard'), findsOneWidget);
+
+        // Password prompts dynamically enable sensitiveInput, then Enter clears it.
+        process.emit('Password: ');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isTrue);
+
+        imeHandler.terminal.onOutput?.call('\r');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isFalse);
+      },
+    );
+
+    testWidgets('tapping Done closes the process and resolves to true', (
+      tester,
+    ) async {
+      final session = await _open(tester);
+      expect(session.result(), isNull);
+
+      await tester.tap(find.widgetWithText(TextButton, 'Done'));
+      await tester.pumpAndSettle();
+
+      expect(session.processes.single.closed, isTrue);
+      expect(session.result(), isTrue);
+    });
   });
 }

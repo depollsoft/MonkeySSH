@@ -16,15 +16,19 @@ import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_authentication.dart';
+import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/acp_auth_browser_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/terminal_hyperlink_tracker.dart';
+import '../screens/terminal/terminal_screen_policy.dart';
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart';
 import 'monkey_terminal_view.dart';
 import 'system_vertical_bar.dart';
+import 'terminal_pinch_zoom_gesture_handler.dart';
 import 'terminal_text_input_handler.dart';
 import 'terminal_text_style.dart';
 
@@ -55,6 +59,16 @@ typedef AcpSignInProcessStarter = Future<AcpSignInProcess> Function({
 
 /// Creates an [AcpAuthBrowserSession] for a single sign-in terminal attempt.
 typedef AcpSignInBrowserSessionFactory = AcpAuthBrowserSession Function();
+
+/// Loads saved keyboard toolbar snippets and folders when the paste menu opens.
+typedef AcpSignInSnippetLoader =
+    Future<
+      ({
+        List<KeyboardToolbarSnippet> snippets,
+        List<KeyboardToolbarSnippetFolder> folders,
+      })
+    >
+    Function();
 
 /// Opens [command] over [session] as an interactive PTY exec channel.
 ///
@@ -140,7 +154,7 @@ final class _SshSignInProcess implements AcpSignInProcess {
 }
 
 /// Shows the sign-in terminal for [launch] and resolves to `true` only when
-/// the login exited with status zero.
+/// the login exited with status zero or the user confirmed completion.
 ///
 /// When [browserNonce] and [createBrowserSession] are provided, remote
 /// `$BROWSER` / `open` / `xdg-open` invocations inside the sign-in PTY are
@@ -152,6 +166,14 @@ Future<bool> showAcpSignInTerminal(
   required AcpSignInProcessStarter start,
   String? browserNonce,
   AcpSignInBrowserSessionFactory? createBrowserSession,
+  TerminalThemeData? terminalTheme,
+  String? fontFamily,
+  double? fontSize,
+  bool tapToShowKeyboard = true,
+  List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
+  List<KeyboardToolbarSnippetFolder> snippetFolders =
+      const <KeyboardToolbarSnippetFolder>[],
+  AcpSignInSnippetLoader? onLoadSnippets,
 }) async {
   final succeeded = await Navigator.of(context).push<bool>(
     MaterialPageRoute<bool>(
@@ -161,6 +183,13 @@ Future<bool> showAcpSignInTerminal(
         start: start,
         browserNonce: browserNonce,
         createBrowserSession: createBrowserSession,
+        terminalTheme: terminalTheme,
+        fontFamily: fontFamily,
+        fontSize: fontSize,
+        tapToShowKeyboard: tapToShowKeyboard,
+        snippets: snippets,
+        snippetFolders: snippetFolders,
+        onLoadSnippets: onLoadSnippets,
       ),
     ),
   );
@@ -286,7 +315,7 @@ final class AcpSignInBrowserOscFilter {
 enum _SignInPhase { starting, running, failed, unavailable }
 
 /// Full-screen terminal that runs one interactive sign-in and pops with
-/// `true` after a zero exit status.
+/// `true` after a zero exit status or when the user taps Done.
 class AcpSignInTerminalScreen extends StatefulWidget {
   /// Creates the sign-in terminal.
   const AcpSignInTerminalScreen({
@@ -294,6 +323,13 @@ class AcpSignInTerminalScreen extends StatefulWidget {
     required this.start,
     this.browserNonce,
     this.createBrowserSession,
+    this.terminalTheme,
+    this.fontFamily,
+    this.fontSize,
+    this.tapToShowKeyboard = true,
+    this.snippets = const <KeyboardToolbarSnippet>[],
+    this.snippetFolders = const <KeyboardToolbarSnippetFolder>[],
+    this.onLoadSnippets,
     super.key,
   });
 
@@ -312,11 +348,33 @@ class AcpSignInTerminalScreen extends StatefulWidget {
   /// loopback forwarding for OAuth callbacks.
   final AcpSignInBrowserSessionFactory? createBrowserSession;
 
+  /// Optional user terminal theme matching the normal terminal screen.
+  final TerminalThemeData? terminalTheme;
+
+  /// Optional user terminal font family matching the normal terminal screen.
+  final String? fontFamily;
+
+  /// Optional user terminal font size matching the normal terminal screen.
+  final double? fontSize;
+
+  /// Whether tapping the terminal opens the mobile soft keyboard.
+  final bool tapToShowKeyboard;
+
+  /// Saved snippets available from the keyboard toolbar paste menu.
+  final List<KeyboardToolbarSnippet> snippets;
+
+  /// Saved snippet folders available from the keyboard toolbar paste menu.
+  final List<KeyboardToolbarSnippetFolder> snippetFolders;
+
+  /// Optional lazy loader invoked when the user opens the paste/snippets menu.
+  final AcpSignInSnippetLoader? onLoadSnippets;
+
   @override
   State<AcpSignInTerminalScreen> createState() =>
       _AcpSignInTerminalScreenState();
 }
 
+const _defaultSignInTerminalFontSize = 14.0;
 const _maxLinkScanCarry = 2048;
 final _oscHyperlinkPattern = RegExp(r'\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)');
 final _escapeSequencePattern = RegExp(
@@ -327,8 +385,16 @@ final _trailingUrlPunctuation = RegExp(r'[.,;:!?)\]}>]+$');
 
 class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   final _terminal = Terminal(maxLines: 5000);
+  final _terminalController = TerminalController();
+  final _terminalScrollController = ScrollController();
   final _terminalFocus = FocusNode(debugLabel: 'acp-sign-in-terminal');
+  final _terminalTextInputController = TerminalTextInputHandlerController();
   final _toolbar = KeyboardToolbarController();
+  final _hyperlinkTracker = TerminalHyperlinkTracker();
+  final ValueNotifier<({double scale, double fontSize})?>
+  _pinchPreviewNotifier = ValueNotifier<({double scale, double fontSize})?>(
+    null,
+  );
   ByteConversionSink? _decodeSink;
   AcpSignInProcess? _process;
   AcpAuthBrowserSession? _browserSession;
@@ -339,16 +405,41 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   String? _link;
   var _linkScanCarry = '';
   var _closed = false;
+  int _lastObservedTerminalBufferRevision = -1;
+  bool _isUsingAltBuffer = false;
+  bool _terminalReportsMouseWheel = false;
+  bool _detectedSensitiveKeyboardPrompt = false;
+  bool _keyboardVisibilityRebuildScheduled = false;
+  double? _sessionFontSizeOverride;
+  double? _pinchBaseFontSize;
+  double? _pinchFontSize;
+  double? _lastPinchScale;
+  bool _isPinchZooming = false;
+  TextStyle? _terminalStyleSource;
+  TerminalStyle? _terminalStyle;
+  late List<KeyboardToolbarSnippet> _snippets;
+  late List<KeyboardToolbarSnippetFolder> _snippetFolders;
+  var _loadingSnippets = false;
   late AcpSignInBrowserOscFilter _browserOscFilter;
   final Set<String> _autoOpenedUrls = <String>{};
 
   @override
   void initState() {
     super.initState();
+    _snippets = widget.snippets;
+    _snippetFolders = widget.snippetFolders;
     _browserOscFilter = AcpSignInBrowserOscFilter(widget.browserNonce);
+    _hyperlinkTracker.attach(_terminal);
     _terminal
       ..onOutput = _sendText
-      ..onResize = (columns, rows, _, _) => _process?.resize(columns, rows);
+      ..onPrivateOSC = _hyperlinkTracker.handlePrivateOsc
+      ..addListener(_onTerminalStateChanged)
+      ..onResize = (columns, rows, _, _) {
+        _process?.resize(columns, rows);
+      };
+    _terminalTextInputController.addListener(
+      _handleTerminalKeyboardVisibilityChanged,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_run()));
   }
 
@@ -357,9 +448,80 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _closed = true;
     _stopProcess();
     _closeBrowserSession();
+    _terminal.removeListener(_onTerminalStateChanged);
+    _terminalTextInputController.removeListener(
+      _handleTerminalKeyboardVisibilityChanged,
+    );
+    _hyperlinkTracker.reset(keepTerminalReference: false);
+    _terminalController.dispose();
+    _terminalScrollController.dispose();
+    _terminalTextInputController.dispose();
+    _pinchPreviewNotifier.dispose();
     _terminalFocus.dispose();
     _toolbar.dispose();
     super.dispose();
+  }
+
+  bool get _isMobilePlatform {
+    final platform = Theme.of(context).platform;
+    return platform == TargetPlatform.iOS || platform == TargetPlatform.android;
+  }
+
+  void _onTerminalStateChanged() {
+    if (!mounted || _closed) return;
+    final bufferRevision = _terminal.bufferRevision;
+    if (bufferRevision == _lastObservedTerminalBufferRevision) return;
+    _lastObservedTerminalBufferRevision = bufferRevision;
+
+    final isUsingAltBuffer = _terminal.isUsingAltBuffer;
+    final terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
+    final scrollPolicyChanged = didTerminalScrollPolicyChange(
+      previousIsUsingAltBuffer: _isUsingAltBuffer,
+      nextIsUsingAltBuffer: isUsingAltBuffer,
+      previousReportsMouseWheel: _terminalReportsMouseWheel,
+      nextReportsMouseWheel: terminalReportsMouseWheel,
+    );
+    final detectedSensitiveKeyboardPrompt =
+        _isMobilePlatform &&
+        terminalCursorMayFollowSensitivePrompt(_terminal) &&
+        terminalTextLooksLikeSensitiveInputPrompt(
+          terminalSensitivePromptTextBeforeCursor(_terminal),
+          stripEscapeSequences: false,
+        );
+    final sensitiveChanged =
+        detectedSensitiveKeyboardPrompt != _detectedSensitiveKeyboardPrompt;
+    if (!scrollPolicyChanged && !sensitiveChanged) return;
+
+    setState(() {
+      if (scrollPolicyChanged) {
+        _isUsingAltBuffer = isUsingAltBuffer;
+        _terminalReportsMouseWheel = terminalReportsMouseWheel;
+      }
+      if (sensitiveChanged) {
+        _detectedSensitiveKeyboardPrompt = detectedSensitiveKeyboardPrompt;
+      }
+    });
+  }
+
+  void _clearDetectedSensitiveKeyboardPromptAfterInput(String text) {
+    if (!_detectedSensitiveKeyboardPrompt ||
+        (!text.contains('\r') && !text.contains('\n'))) {
+      return;
+    }
+    if (!mounted) {
+      _detectedSensitiveKeyboardPrompt = false;
+      return;
+    }
+    setState(() => _detectedSensitiveKeyboardPrompt = false);
+  }
+
+  void _handleTerminalKeyboardVisibilityChanged() {
+    if (_keyboardVisibilityRebuildScheduled || !mounted) return;
+    _keyboardVisibilityRebuildScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _keyboardVisibilityRebuildScheduled = false;
+      if (mounted) setState(() {});
+    });
   }
 
   void _stopProcess() {
@@ -389,11 +551,13 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _browserSession = null;
     _browserOscFilter = AcpSignInBrowserOscFilter(widget.browserNonce);
     _autoOpenedUrls.clear();
+    _hyperlinkTracker.reset();
     _linkScanCarry = '';
     setState(() {
       _phase = _SignInPhase.starting;
       _exitStatus = null;
       _link = null;
+      _detectedSensitiveKeyboardPrompt = false;
     });
     if (previousBrowserSession != null) {
       await previousBrowserSession.close(drain: Duration.zero);
@@ -518,7 +682,21 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _sendText(String text) {
+    _clearDetectedSensitiveKeyboardPromptAfterInput(text);
     _process?.write(utf8.encode(text));
+  }
+
+  void _handleTerminalUserInput() {
+    if (!_terminalScrollController.hasClients) return;
+    final position = _terminalScrollController.position;
+    if ((position.maxScrollExtent - position.pixels).abs() > 1) {
+      _terminalScrollController.jumpTo(position.maxScrollExtent);
+    }
+  }
+
+  void _handleKeyboardToolbarKeyPressed() {
+    _handleTerminalUserInput();
+    _terminalTextInputController.clearImeBuffer();
   }
 
   Future<void> _paste() async {
@@ -526,6 +704,217 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     final text = data?.text;
     if (text == null || text.isEmpty || !mounted) return;
     _terminal.paste(text);
+    _handleTerminalUserInput();
+    _terminalTextInputController.clearImeBuffer();
+  }
+
+  void _pasteSnippet(KeyboardToolbarSnippet snippet) {
+    if (_phase != _SignInPhase.running || snippet.command.isEmpty) return;
+    _terminal.paste(snippet.command);
+    _handleTerminalUserInput();
+    _terminalTextInputController.clearImeBuffer();
+  }
+
+  Future<void> _refreshSnippets() async {
+    final loader = widget.onLoadSnippets;
+    if (loader == null || _loadingSnippets) return;
+    _loadingSnippets = true;
+    try {
+      final loaded = await loader();
+      if (!mounted) return;
+      setState(() {
+        _snippets = loaded.snippets;
+        _snippetFolders = loaded.folders;
+      });
+    } on Object {
+      // Snippet loading is best-effort for the sign-in terminal.
+    } finally {
+      _loadingSnippets = false;
+    }
+  }
+
+  void _handleTerminalLinkTapDown(TapDownDetails _, CellOffset _) {
+    _terminalTextInputController.suppressNextTouchKeyboardRequest();
+  }
+
+  ({
+    int startRow,
+    String text,
+    List<int> rowStarts,
+    List<List<int>> columnOffsets,
+  })?
+  _buildWrappedLineSnapshot(int row) {
+    final buffer = _terminal.buffer;
+    if (row < 0 || row >= buffer.height) return null;
+    var startRow = row;
+    while (startRow > 0 && buffer.lines[startRow].isWrapped) {
+      startRow--;
+    }
+    var endRow = row;
+    while (endRow + 1 < buffer.height && buffer.lines[endRow + 1].isWrapped) {
+      endRow++;
+    }
+    final builder = StringBuffer();
+    final rowStarts = <int>[];
+    final columnOffsets = <List<int>>[];
+    for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
+      rowStarts.add(builder.length);
+      final lineSnapshot = buildTerminalLineSnapshot(
+        buffer.lines[lineIndex],
+        buffer.viewWidth,
+        preserveTrailingPadding: lineIndex < endRow,
+      );
+      builder.write(lineSnapshot.text);
+      columnOffsets.add(lineSnapshot.columnOffsets);
+    }
+    return (
+      startRow: startRow,
+      text: builder.toString(),
+      rowStarts: rowStarts,
+      columnOffsets: columnOffsets,
+    );
+  }
+
+  String? _resolveTerminalLinkTap(CellOffset offset) {
+    final isMobile = _isMobilePlatform;
+    final candidateOffsets = isMobile
+        ? resolveForgivingTerminalTapOffsets(offset)
+        : <CellOffset>[offset];
+    for (final candidateOffset in candidateOffsets) {
+      final tracked = _hyperlinkTracker.resolveLinkAt(candidateOffset);
+      if (tracked != null && acpSignInWebLink(tracked) != null) {
+        return tracked;
+      }
+
+      if (_terminal.buffer.height == 0 || _terminal.buffer.viewWidth == 0) {
+        continue;
+      }
+      final row = candidateOffset.y.clamp(0, _terminal.buffer.height - 1);
+      final column = candidateOffset.x.clamp(0, _terminal.buffer.viewWidth - 1);
+      final line = _terminal.buffer.lines[row];
+      if (line.getCodePoint(column) == 0) continue;
+
+      final snapshot = _buildWrappedLineSnapshot(row);
+      if (snapshot == null) continue;
+      final rowIndex = row - snapshot.startRow;
+      if (rowIndex < 0 || rowIndex >= snapshot.columnOffsets.length) continue;
+      final rowOffsets = snapshot.columnOffsets[rowIndex];
+      if (column >= rowOffsets.length) continue;
+      final textOffset = snapshot.rowStarts[rowIndex] + rowOffsets[column];
+      final detected = detectTerminalLinkAtTextOffset(
+        snapshot.text,
+        textOffset,
+      );
+      if (detected != null) {
+        final uriText = detected.uri.toString();
+        if (acpSignInWebLink(uriText) != null) return uriText;
+      }
+    }
+
+    if (isMobile && _terminal.buffer.height > 0) {
+      final rowLink = _hyperlinkTracker.resolveLinkOnRow(
+        offset.y.clamp(0, _terminal.buffer.height - 1),
+      );
+      if (rowLink != null && acpSignInWebLink(rowLink) != null) {
+        return rowLink;
+      }
+    }
+    return null;
+  }
+
+  Widget _buildSelectionContextMenu(
+    BuildContext context,
+    SelectableRegionState selectableRegionState,
+  ) {
+    final selection = _terminalController.selection;
+    final rawSelection = selection == null
+        ? null
+        : _terminal.buffer.getText(selection);
+    final selectedText = rawSelection == null
+        ? null
+        : trimTerminalSelectionText(rawSelection);
+    final hasSelection = selectedText != null && selectedText.isNotEmpty;
+    final items = <ContextMenuButtonItem>[
+      if (hasSelection)
+        ContextMenuButtonItem(
+          type: ContextMenuButtonType.copy,
+          onPressed: () {
+            selectableRegionState.hideToolbar();
+            unawaited(Clipboard.setData(ClipboardData(text: selectedText)));
+            _terminalController.clearSelection();
+          },
+        ),
+      if (_phase == _SignInPhase.running)
+        ContextMenuButtonItem(
+          type: ContextMenuButtonType.paste,
+          onPressed: () {
+            selectableRegionState.hideToolbar();
+            unawaited(_paste());
+          },
+        ),
+    ];
+    if (items.isEmpty) return const SizedBox.shrink();
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: selectableRegionState.contextMenuAnchors,
+      buttonItems: items,
+    );
+  }
+
+  TerminalStyle _terminalStyleFrom(TextStyle textStyle) {
+    final cached = _terminalStyle;
+    if (cached != null && _terminalStyleSource == textStyle) {
+      return cached;
+    }
+    _terminalStyleSource = textStyle;
+    return _terminalStyle = TerminalStyle.fromTextStyle(textStyle);
+  }
+
+  void _handleTerminalScaleStart(double currentFontSize) {
+    _pinchBaseFontSize = currentFontSize;
+    _pinchFontSize = currentFontSize;
+    _lastPinchScale = 1;
+    _isPinchZooming = false;
+  }
+
+  void _handleTerminalScaleUpdate(double scale, double currentFontSize) {
+    final baseFontSize = _pinchBaseFontSize ?? currentFontSize;
+    final displayedFontSize = _pinchFontSize ?? currentFontSize;
+    final previousScale = _lastPinchScale ?? 1;
+    final nextFontSize = applyTerminalScaleDelta(
+      displayedFontSize,
+      previousScale,
+      scale,
+    );
+    if (_isPinchZooming && _pinchFontSize == nextFontSize) return;
+    _isPinchZooming = true;
+    _pinchFontSize = nextFontSize;
+    _lastPinchScale = scale;
+    _pinchPreviewNotifier.value = (
+      scale: nextFontSize / baseFontSize,
+      fontSize: nextFontSize,
+    );
+  }
+
+  void _handleTerminalScaleEnd() {
+    final nextFontSize = _pinchFontSize;
+    _pinchBaseFontSize = null;
+    _pinchFontSize = null;
+    _lastPinchScale = null;
+    _isPinchZooming = false;
+    _pinchPreviewNotifier.value = null;
+    if (nextFontSize != null && mounted) {
+      setState(() => _sessionFontSizeOverride = nextFontSize);
+    }
+  }
+
+  void _toggleSystemKeyboard(bool isVisible) {
+    if (isVisible) {
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+      _terminalFocus.unfocus();
+    } else {
+      _terminalFocus.requestFocus();
+      _terminalTextInputController.requestKeyboard();
+    }
   }
 
   void _openLink(String link) {
@@ -538,6 +927,14 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     unawaited(Clipboard.setData(ClipboardData(text: link)));
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('Link copied')));
+  }
+
+  void _finishSignIn() {
+    _closed = true;
+    _attempt++;
+    _stopProcess();
+    _closeBrowserSession();
+    Navigator.of(context).pop(true);
   }
 
   void _cancel() {
@@ -553,9 +950,9 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final terminalTheme = TerminalThemes.defaultThemeForBrightness(
-      theme.brightness,
-    );
+    final terminalTheme =
+        widget.terminalTheme ??
+        TerminalThemes.defaultThemeForBrightness(theme.brightness);
     final keyboardAppearance = terminalTheme.isDark
         ? Brightness.dark
         : Brightness.light;
@@ -565,37 +962,128 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     final running = _phase == _SignInPhase.running;
     final description = widget.launch.method.description?.trim();
     final methodName = widget.launch.method.name.trim();
+    final baseFontSize = widget.fontSize ?? _defaultSignInTerminalFontSize;
+    final storedFontSize = _sessionFontSizeOverride ?? baseFontSize;
+    final fontSize = resolveTerminalFontSize(
+      globalFontSize: baseFontSize,
+      sessionFontSize: _sessionFontSizeOverride,
+    );
+    final fontFamily = widget.fontFamily ?? 'monospace';
+    final terminalTextStyle = _terminalStyleFrom(
+      resolveMonospaceTextStyle(
+        fontFamily,
+        platform: theme.platform,
+        fontSize: fontSize,
+      ),
+    );
+    final isKeyboardVisible =
+        isMobile &&
+        (_terminalTextInputController.isKeyboardVisible ||
+            MediaQuery.viewInsetsOf(context).bottom > 0);
 
     Widget terminal = MonkeyTerminalView(
       _terminal,
       key: const ValueKey('acp-sign-in-terminal'),
+      controller: _terminalController,
+      scrollController: _terminalScrollController,
+      resolveLinkTap: _resolveTerminalLinkTap,
+      onLinkTapDown: _handleTerminalLinkTapDown,
+      onLinkTap: _openLink,
+      suppressLongPressDragSelection: isMobile,
+      useSystemSelection: isMobile,
+      systemSelectionContextMenuBuilder: _buildSelectionContextMenu,
       focusNode: _terminalFocus,
       cursorFocusNode: isMobile ? _terminalFocus : null,
       theme: terminalTheme.toXtermTheme(),
-      textStyle: TerminalStyle.fromTextStyle(
-        resolveMonospaceTextStyle(
-          'monospace',
-          platform: theme.platform,
-          fontSize: 13,
-        ),
-      ),
-      padding: const EdgeInsets.all(FluttyTheme.spacingSm),
+      textStyle: terminalTextStyle,
+      padding: terminalViewportPadding,
       keyboardAppearance: keyboardAppearance,
+      deleteDetection: !isMobile,
       readOnly: !running,
       autofocus: running && !isMobile,
       hardwareKeyboardOnly: isMobile,
+      simulateScroll: shouldUseSyntheticAltBufferScrollFallback(
+        isUsingAltBuffer: _isUsingAltBuffer,
+        terminalReportsMouseWheel: _terminalReportsMouseWheel,
+        isAgentToolActive: true,
+      ),
+      touchScrollToTerminal: shouldRouteTouchScrollToTerminal(
+        isMobile: isMobile,
+        isUsingAltBuffer: _isUsingAltBuffer,
+        terminalReportsMouseWheel: _terminalReportsMouseWheel,
+        isAgentToolActive: true,
+      ),
       onPasteText: _paste,
+      onUserInput: _handleTerminalUserInput,
+      onPromptCursorMove:
+          _terminalTextInputController.resetImeForExternalCursorMove,
     );
     if (isMobile) {
+      terminal = TextSelectionTheme(
+        data: TextSelectionTheme.of(context).copyWith(
+          selectionColor: terminalTheme.readableSelection,
+          selectionHandleColor: terminalTheme.cursor,
+        ),
+        child: terminal,
+      );
+      final mobileTerminalView =
+          ValueListenableBuilder<({double scale, double fontSize})?>(
+            valueListenable: _pinchPreviewNotifier,
+            child: terminal,
+            builder: (context, preview, child) => Stack(
+              fit: StackFit.expand,
+              children: [
+                ClipRect(
+                  child: Transform.scale(
+                    scale: preview?.scale ?? 1.0,
+                    child: child,
+                  ),
+                ),
+                if (preview != null)
+                  Positioned(
+                    top: 12,
+                    right: 12,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: scheme.surfaceContainerHigh.withValues(
+                          alpha: 0.92,
+                        ),
+                        borderRadius: BorderRadius.circular(
+                          FluttyTheme.radiusSm,
+                        ),
+                        border: Border.all(color: scheme.outlineVariant),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        child: Text(
+                          '${preview.fontSize.toStringAsFixed(0)} pt',
+                          style: FluttyTheme.monoStyle.copyWith(
+                            color: scheme.onSurface,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
       terminal = TerminalTextInputHandler(
         terminal: _terminal,
         focusNode: _terminalFocus,
+        controller: _terminalTextInputController,
         keyboardAppearance: keyboardAppearance,
-        // Logins prompt for codes, tokens, and passwords: keep the platform
-        // keyboard from suggesting, dictating, or learning what is typed.
-        sensitiveInput: true,
-        readOnly: !running,
+        onUserInput: _handleTerminalUserInput,
         onPasteText: _paste,
+        resolveTextBeforeCursor: () => terminalTextBeforeCursor(_terminal),
+        sensitiveInput: _detectedSensitiveKeyboardPrompt,
+        readOnly: !running,
+        tapToShowKeyboard: widget.tapToShowKeyboard && running,
+        showKeyboardOnFocus: false,
         resolveTerminalKeyModifiers: () => (
           ctrl: _toolbar.isCtrlActive,
           alt: _toolbar.isAltActive,
@@ -605,7 +1093,13 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
         applyTerminalTextInputModifiers: _toolbar.applySystemKeyboardModifiers,
         hasActiveToolbarModifier: () =>
             _toolbar.isCtrlActive || _toolbar.isAltActive,
-        child: terminal,
+        child: TerminalPinchZoomGestureHandler(
+          onPinchStart: () => _handleTerminalScaleStart(storedFontSize),
+          onPinchUpdate: (scale) =>
+              _handleTerminalScaleUpdate(scale, storedFontSize),
+          onPinchEnd: _handleTerminalScaleEnd,
+          child: mobileTerminalView,
+        ),
       );
     }
 
@@ -638,22 +1132,38 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
                 ),
             ],
           ),
+          actions: [
+            if (isMobile && running)
+              IconButton(
+                tooltip: isKeyboardVisible ? 'Hide keyboard' : 'Show keyboard',
+                icon: Icon(
+                  isKeyboardVisible ? Icons.keyboard_hide : Icons.keyboard,
+                ),
+                onPressed: () => _toggleSystemKeyboard(isKeyboardVisible),
+              ),
+            if (running)
+              TextButton(onPressed: _finishSignIn, child: const Text('Done')),
+          ],
         ),
       ),
-      body: SafeArea(
-        top: false,
-        bottom: false,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _SignInStatusBanner(
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SafeArea(
+            top: false,
+            bottom: false,
+            child: _SignInStatusBanner(
               phase: _phase,
               exitStatus: _exitStatus,
               touchInput: isMobile,
               onRetry: () => unawaited(_run()),
             ),
-            if (description != null && description.isNotEmpty)
-              Padding(
+          ),
+          if (description != null && description.isNotEmpty)
+            SafeArea(
+              top: false,
+              bottom: false,
+              child: Padding(
                 padding: const EdgeInsets.fromLTRB(
                   FluttyTheme.spacingMd,
                   FluttyTheme.spacingSm,
@@ -669,29 +1179,40 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
                   ),
                 ),
               ),
-            Expanded(
-              child: ColoredBox(
-                color: terminalTheme.background,
-                child: SafeArea(top: false, bottom: false, child: terminal),
-              ),
             ),
-            if (_link case final link?)
-              _SignInLinkBar(
+          Expanded(
+            child: ColoredBox(
+              color: terminalTheme.background,
+              child: SafeArea(top: false, bottom: false, child: terminal),
+            ),
+          ),
+          if (_link case final link?)
+            SafeArea(
+              top: false,
+              bottom: false,
+              child: _SignInLinkBar(
                 link: link,
                 onOpen: () => _openLink(link),
                 onCopy: () => _copyLink(link),
               ),
-            if (isMobile && running)
-              KeyboardToolbar(
-                controller: _toolbar,
-                terminal: _terminal,
-                onPasteRequested: _paste,
-                terminalFocusNode: _terminalFocus,
-              )
-            else
-              SizedBox(height: MediaQuery.paddingOf(context).bottom),
-          ],
-        ),
+            ),
+          if (isMobile && running)
+            KeyboardToolbar(
+              controller: _toolbar,
+              terminal: _terminal,
+              onKeyPressed: _handleKeyboardToolbarKeyPressed,
+              onPasteRequested: _paste,
+              onPasteMenuOpened: widget.onLoadSnippets == null
+                  ? null
+                  : () => unawaited(_refreshSnippets()),
+              onSnippetPasteRequested: _pasteSnippet,
+              snippets: _snippets,
+              snippetFolders: _snippetFolders,
+              terminalFocusNode: _terminalFocus,
+            )
+          else
+            SizedBox(height: MediaQuery.paddingOf(context).bottom),
+        ],
       ),
     );
   }

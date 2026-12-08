@@ -141,6 +141,14 @@ typedef AcpAgentAuthenticator = Future<AcpSessionError?> Function(
   void Function(AcpAuthBrowserLaunch launch)? onBrowserLaunch,
 });
 
+/// Asks the agent to re-check its current sign-in state (for example after the
+/// user completed authentication externally via email or another browser).
+///
+/// Completes with `null` when the agent now reports an authenticated (or
+/// auth-not-required) state or is ready to retry setup, or a safe displayable
+/// error when sign-in is still required. Never throws.
+typedef AcpAgentAuthRefresher = Future<AcpSessionError?> Function();
+
 /// Asks the UI how to satisfy an agent's authentication requirement while a
 /// launch or reconnect is in progress.
 ///
@@ -161,6 +169,7 @@ final class AcpAuthenticationRequest {
     required this.providerLabel,
     required List<AcpAuthMethod> methods,
     required this.authenticate,
+    this.refreshAuthentication,
   }) : methods = List<AcpAuthMethod>.unmodifiable(methods);
 
   /// Saved host the agent runs on.
@@ -180,6 +189,10 @@ final class AcpAuthenticationRequest {
   /// Must only be called with an `agent` method from [methods]; terminal
   /// methods are never sent to `authenticate`.
   final AcpAgentAuthenticator authenticate;
+
+  /// Optional callback asking the agent to refresh its sign-in state without
+  /// launching a new sign-in flow.
+  final AcpAgentAuthRefresher? refreshAuthentication;
 }
 
 /// The user's resolution of an [AcpAuthenticationRequest].

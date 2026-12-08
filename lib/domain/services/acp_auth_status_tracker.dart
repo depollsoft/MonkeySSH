@@ -10,6 +10,12 @@ import 'diagnostics_log_service.dart';
 /// first one only after its CLI probe finishes, which it bounds at 5 seconds.
 const acpAuthStatusTimeout = Duration(seconds: 10);
 
+/// How long an explicit auth-status refresh waits for a follow-up
+/// `auth/status_update` push when `auth/status` immediately returns an
+/// unchanged unauthenticated/unknown snapshot (for example, `claude-agent-acp`
+/// answers from cache while starting an async CLI probe bounded at 5 seconds).
+const acpAuthStatusRefreshWait = Duration(seconds: 5);
+
 /// Follows one ACP connection's sign-in state (unstable `auth/status`).
 ///
 /// Sign-in state belongs to the connection, so every session sharing a
@@ -39,6 +45,7 @@ final class AcpAuthStatusTracker {
   final DiagnosticsLogger _diagnostics;
   final Duration _timeout;
   final _changes = StreamController<AcpAuthStatus>.broadcast(sync: true);
+  final _pendingWaiters = <Completer<void>>[];
   late final StreamSubscription<AcpAuthStatus> _updates;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transport;
   AcpAuthStatus? _current;
@@ -60,10 +67,15 @@ final class AcpAuthStatusTracker {
 
   /// Queries `auth/status` when [supported] and returns the latest snapshot.
   ///
+  /// When [waitForChange] is provided and the immediate answer leaves the
+  /// snapshot in an unauthenticated or unknown state without a live update
+  /// having arrived, waits up to [waitForChange] for a follow-up
+  /// `auth/status_update` push (returning early as soon as one arrives).
+  ///
   /// Never throws. A failed query keeps the last snapshot. An answer is
   /// dropped when an update arrived after the query was sent, or when a
   /// later query already answered: both are newer.
-  Future<AcpAuthStatus?> refresh() async {
+  Future<AcpAuthStatus?> refresh({Duration? waitForChange}) async {
     if (_closed || !supported) return _current;
     final query = ++_querySequence;
     final updatesBefore = _updateCount;
@@ -82,14 +94,48 @@ final class AcpAuthStatusTracker {
           if (error is AcpRemoteException) 'errorCode': error.code,
         },
       );
+      return _current;
+    }
+    if (waitForChange != null &&
+        waitForChange > Duration.zero &&
+        !_closed &&
+        _updateCount == updatesBefore &&
+        (_current?.state == AcpAuthState.unauthenticated ||
+            _current?.state == AcpAuthState.unknown)) {
+      await _waitForUpdate(waitForChange);
     }
     return _current;
+  }
+
+  Future<void> _waitForUpdate(Duration timeout) async {
+    if (_closed) return;
+    final waiter = Completer<void>();
+    _pendingWaiters.add(waiter);
+    final timer = Timer(timeout, () {
+      if (!waiter.isCompleted) waiter.complete();
+    });
+    try {
+      await waiter.future;
+    } finally {
+      timer.cancel();
+      _pendingWaiters.remove(waiter);
+    }
+  }
+
+  void _completeWaiters() {
+    if (_pendingWaiters.isEmpty) return;
+    final waiters = List<Completer<void>>.of(_pendingWaiters);
+    _pendingWaiters.clear();
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
   }
 
   /// Stops following the connection.
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _completeWaiters();
     await _updates.cancel();
     await _transport?.cancel();
     await _changes.close();
@@ -99,6 +145,7 @@ final class AcpAuthStatusTracker {
     if (_closed) return;
     _updateCount++;
     _publish(status);
+    _completeWaiters();
   }
 
   void _onTransportState(MonkeyMuxAcpTransportState state) {

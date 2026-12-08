@@ -992,9 +992,40 @@ class FakeAcpSessionManager extends AcpSessionManager {
     stoppedUnusedBridges.add(key.value);
   }
 
+  /// Sessions restarted through [restartAfterSignIn].
+  final List<String> restartedAfterSignIn = <String>[];
+
   @override
-  Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) async =>
-      AcpSessionLaunchStarted(key);
+  Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) async {
+    restartedAfterSignIn.add(key.value);
+    return AcpSessionLaunchStarted(key);
+  }
+
+  /// Sessions refreshed through [refreshAuthStatus].
+  final List<String> refreshedAuthKeys = <String>[];
+
+  /// Optional custom handler for [refreshAuthStatus].
+  Future<AcpAuthStatus?> Function(AcpSessionKey key)? onRefreshAuthStatus;
+
+  /// Default result returned by [refreshAuthStatus] when [onRefreshAuthStatus]
+  /// is null.
+  AcpAuthStatus? refreshAuthResult;
+
+  /// Optional gate holding [refreshAuthStatus] until completed.
+  Completer<void>? refreshAuthGate;
+
+  @override
+  Future<AcpAuthStatus?> refreshAuthStatus(
+    AcpSessionKey key, {
+    Duration? waitForChange,
+  }) async {
+    refreshedAuthKeys.add(key.value);
+    final gate = refreshAuthGate;
+    if (gate != null) await gate.future;
+    final handler = onRefreshAuthStatus;
+    if (handler != null) return handler(key);
+    return refreshAuthResult;
+  }
 
   @override
   Future<AcpSessionError?> logout(AcpSessionKey key) async {

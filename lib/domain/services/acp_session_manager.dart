@@ -250,6 +250,7 @@ class AcpSessionManager {
     DateTime Function() clock = DateTime.now,
     Duration detachedTurnPollInterval = const Duration(seconds: 3),
     Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
+    Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
        _recentSessions = recentSessions,
@@ -266,6 +267,7 @@ class AcpSessionManager {
        _clock = clock,
        _detachedTurnPollInterval = detachedTurnPollInterval,
        _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
+       _authStatusRefreshWait = authStatusRefreshWait,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
   final AcpBridgeConnector _connector;
@@ -285,6 +287,7 @@ class AcpSessionManager {
   final DateTime Function() _clock;
   final Duration _detachedTurnPollInterval;
   final Duration? _sessionLoadReplayIdleGap;
+  final Duration _authStatusRefreshWait;
   final String Function() _idempotencyKeyFactory;
 
   final Map<String, _SessionController> _controllers =
@@ -1877,6 +1880,23 @@ class AcpSessionManager {
     final controller = _controllerFor(key);
     if (controller == null) return _untrackedSessionError;
     return controller.logout();
+  }
+
+  /// Asks [key]'s live agent to refresh its sign-in state through `auth/status`.
+  ///
+  /// When [waitForChange] is set, waits up to that duration for a follow-up
+  /// `auth/status_update` push if the immediate answer is still
+  /// unauthenticated or unknown. Returns `null` when the session is not live
+  /// or the agent does not advertise `auth.status`. Never throws.
+  Future<AcpAuthStatus?> refreshAuthStatus(
+    AcpSessionKey key, {
+    Duration? waitForChange,
+  }) async {
+    final controller = _controllerFor(key);
+    if (controller == null) return null;
+    return controller.refreshAuthStatus(
+      waitForChange: waitForChange ?? _authStatusRefreshWait,
+    );
   }
 
   /// Retitles [key]'s session through unstable `session/set_title`, when the
@@ -6475,6 +6495,7 @@ class _SessionController {
           providerLabel: _providerLabel,
           methods: methods,
           authenticate: authenticateWithMethod,
+          refreshAuthentication: _refreshAuthenticationForChooser,
         ),
       );
       if (_disposed) rethrow;
@@ -6860,6 +6881,49 @@ class _SessionController {
     _applyWorkspaceNotice([?_workspaceNotice, notice].join(' '));
   }
 
+  /// Re-checks sign-in state via `auth/status` when the agent advertises
+  /// `auth.status`, or returns `null` otherwise.
+  Future<AcpAuthStatus?> refreshAuthStatus({Duration? waitForChange}) async {
+    if (_disposed || !_holdsAttachment) return null;
+    if (!attachment.authStatus.supported) return null;
+    _diagnostics.info(
+      'acp.session',
+      'auth_status_refresh_requested',
+      fields: {'hostId': _key.hostId},
+    );
+    return attachment.authStatus.refresh(waitForChange: waitForChange);
+  }
+
+  /// Refreshes sign-in state from the launch-time auth chooser.
+  ///
+  /// When the agent advertises `auth.status`, queries it first so the chooser
+  /// stays open if the agent still reports unauthenticated. Otherwise returns
+  /// `null` so setup retries once directly on the connection.
+  Future<AcpSessionError?> _refreshAuthenticationForChooser() async {
+    if (_disposed || !_holdsAttachment) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.transport,
+        message: 'The agent connection closed.',
+        retryable: true,
+      );
+    }
+    if (!attachment.authStatus.supported) {
+      return null;
+    }
+    final status = await refreshAuthStatus(
+      waitForChange: _manager._authStatusRefreshWait,
+    );
+    if (status?.state == AcpAuthState.unauthenticated) {
+      return AcpSessionError(
+        kind: AcpSessionErrorKind.authenticationRequired,
+        message:
+            '$_providerLabel still requires sign-in. Complete sign-in and try '
+            'again.',
+      );
+    }
+    return null;
+  }
+
   /// Follows the attachment's sign-in state, starting from what it knows.
   void _subscribeAuthStatus() {
     unawaited(_authStatusSub?.cancel());
@@ -6873,7 +6937,23 @@ class _SessionController {
 
   void _onAuthStatus(AcpAuthStatus status) {
     if (_disposed) return;
-    _update((s) => s.copyWith(authStatus: status));
+    final cleared =
+        status.state == AcpAuthState.authenticated ||
+        status.state == AcpAuthState.notRequired;
+    _update(
+      (s) => s.copyWith(
+        authStatus: status,
+        status:
+            cleared &&
+                _holdsAttachment &&
+                _key.acpSessionId.isNotEmpty &&
+                s.status == AcpConnectionStatus.authenticationRequired
+            ? AcpConnectionStatus.ready
+            : null,
+        pendingAuthentication: cleared ? false : null,
+        clearError: cleared && (s.error?.kind.requiresAuthentication ?? false),
+      ),
+    );
   }
 
   /// After initialize: asks for the sign-in state without delaying session
