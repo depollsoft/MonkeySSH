@@ -7,6 +7,8 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/acp_authentication.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
 import 'package:monkeyssh/domain/models/acp_model_provider_override.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -51,6 +53,15 @@ class _Agent {
   /// Sent right after the `auth/status` answer, in the same read.
   Map<String, Object?>? updateAfterStatus;
 
+  /// When set, `auth/status` triggers this async callback after replying.
+  void Function(FakeAcpTransport transport)? onAuthStatusReply;
+
+  /// When true, `session/new` rejects with `-32000` (authentication required).
+  bool failSessionNewWithAuthRequired = false;
+
+  /// When true, `session/prompt` rejects with `-32000` (authentication required).
+  bool failPromptWithAuthRequired = false;
+
   /// `providers/set` answers this error code when set.
   int? setErrorCode;
 
@@ -67,6 +78,7 @@ class _Agent {
   FakeAcpBridgeConnector connector() => FakeAcpBridgeConnector(
     transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
       agentCapabilities: capabilities,
+      autoReplyPrompt: true,
       onRequest: (transport, id, method, params) {
         switch (method) {
           case 'initialize':
@@ -82,6 +94,15 @@ class _Agent {
             transport.reply(id, status);
             final update = updateAfterStatus;
             if (update != null) transport.notify('auth/status_update', update);
+            onAuthStatusReply?.call(transport);
+            return true;
+          case 'session/new':
+            if (!failSessionNewWithAuthRequired) return false;
+            transport.replyError(id, -32000, 'Authentication required');
+            return true;
+          case 'session/prompt':
+            if (!failPromptWithAuthRequired) return false;
+            transport.replyError(id, -32000, 'Authentication required');
             return true;
           case 'providers/list':
             transport.reply(id, <String, Object?>{
@@ -162,13 +183,17 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
 
     tearDown(() => database.close());
 
-    AcpSessionManager build(FakeAcpBridgeConnector connector) {
+    AcpSessionManager build(
+      FakeAcpBridgeConnector connector, {
+      Duration authStatusRefreshWait = const Duration(milliseconds: 50),
+    }) {
       final manager = AcpSessionManager(
         connector: connector,
         recentSessions: AcpRecentSessionsService(settings),
         modelProviders: store,
         isProUnlocked: () => true,
         diagnostics: const NoopDiagnosticsLogger(),
+        authStatusRefreshWait: authStatusRefreshWait,
       );
       addTearDown(manager.dispose);
       return manager;
@@ -315,6 +340,321 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
           hasLength(2),
         );
         expect(authOf(manager, key)!.state, AcpAuthState.unauthenticated);
+      });
+
+      test('refreshAuthStatus waits for async auth/status_update and clears authenticationRequired', () async {
+        final agent = _Agent()
+          ..status = {'state': 'unauthenticated'}
+          ..failPromptWithAuthRequired = true;
+        final connector = agent.connector();
+        final manager = build(
+          connector,
+          authStatusRefreshWait: const Duration(milliseconds: 250),
+        );
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+
+        await expectLater(
+          manager.prompt(key, const [AcpTextContent('hello')]),
+          throwsA(isA<AcpRemoteException>()),
+        );
+        await pumpAcpEventLoop();
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+
+        // Simulate claude-agent-acp answering from cache while probing
+        // `claude auth status --json` asynchronously and pushing the update.
+        agent.onAuthStatusReply = (transport) {
+          Timer(const Duration(milliseconds: 10), () {
+            transport.notify('auth/status_update', {
+              'state': 'authenticated',
+              'accounts': [
+                {
+                  'label': 'Claude Max',
+                  'email': 'dev@example.com',
+                  'active': true,
+                },
+              ],
+            });
+          });
+        };
+
+        final refreshed = await manager.refreshAuthStatus(key);
+        expect(refreshed?.state, AcpAuthState.authenticated);
+        final updated = manager.state.byKeyValue(key.value)!;
+        expect(updated.status, AcpConnectionStatus.ready);
+        expect(updated.pendingAuthentication, isFalse);
+        expect(updated.error, isNull);
+        expect(updated.authStatus?.accounts.single.email, 'dev@example.com');
+      });
+
+      test('unchanged cached authenticated auth/status preserves newer auth failure and holds queued prompts', () async {
+        final agent = _Agent()..failPromptWithAuthRequired = true;
+        final connector = agent.connector();
+        final manager = build(
+          connector,
+          authStatusRefreshWait: const Duration(milliseconds: 250),
+        );
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+
+        // Tracker starts with cached `authenticated` from initial auth/status.
+        expect(authOf(manager, key)!.state, AcpAuthState.authenticated);
+
+        // Prompt fails with authenticationRequired while a follow-up prompt is
+        // queued behind it.
+        final firstPrompt = manager.prompt(key, const [
+          AcpTextContent('first'),
+        ]);
+        final queuedPrompt = manager.prompt(key, const [
+          AcpTextContent('queued'),
+        ]);
+        await expectLater(firstPrompt, throwsA(isA<AcpRemoteException>()));
+        await pumpAcpEventLoop();
+
+        final wire = connector.transports[key.bridgeId]!;
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          wire.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // Simulate claude-agent-acp replying from stale cache (`authenticated`)
+        // while an async probe discovers the account is signed out.
+        final probeReady = Completer<void>();
+        agent.onAuthStatusReply = (transport) {
+          unawaited(
+            probeReady.future.then((_) {
+              transport.notify('auth/status_update', {
+                'state': 'unauthenticated',
+              });
+            }),
+          );
+        };
+
+        final refreshFuture = manager.refreshAuthStatus(key);
+        await pumpAcpEventLoop();
+
+        // The immediate cached `authenticated` reply must NOT clear the newer
+        // auth failure or drain the queued prompt.
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          wire.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // Once the async probe reports `unauthenticated`, refresh finishes with
+        // unauthenticated and still preserves the auth-required state.
+        probeReady.complete();
+        final firstRefresh = await refreshFuture;
+        expect(firstRefresh?.state, AcpAuthState.unauthenticated);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          wire.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // After the user signs in, an actual transition (`unauthenticated` ->
+        // `authenticated`) clears the failure and drains the queued prompt.
+        agent
+          ..failPromptWithAuthRequired = false
+          ..status = {'state': 'unauthenticated'}
+          ..onAuthStatusReply = (transport) {
+            Timer(const Duration(milliseconds: 10), () {
+              transport.notify('auth/status_update', {
+                'state': 'authenticated',
+                'accounts': [
+                  {'label': 'Claude Max', 'active': true},
+                ],
+              });
+            });
+          };
+
+        final recovered = await manager.refreshAuthStatus(key);
+        expect(recovered?.state, AcpAuthState.authenticated);
+        await expectLater(queuedPrompt, completes);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+        expect(
+          wire.methods.where((method) => method == 'session/prompt'),
+          hasLength(2),
+        );
+
+        // If a later prompt fails while authStatus is still `authenticated`
+        // and an async probe pushes a fresh `auth/status_update(authenticated)`
+        // after the user re-authenticates out-of-band, that fresh push clears
+        // the failure too.
+        agent.failPromptWithAuthRequired = true;
+        final secondFailedPrompt = manager.prompt(key, const [
+          AcpTextContent('third'),
+        ]);
+        await expectLater(
+          secondFailedPrompt,
+          throwsA(isA<AcpRemoteException>()),
+        );
+        await pumpAcpEventLoop();
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+
+        agent
+          ..failPromptWithAuthRequired = false
+          ..status = {'state': 'authenticated'}
+          ..onAuthStatusReply = (transport) {
+            Timer(const Duration(milliseconds: 10), () {
+              transport.notify('auth/status_update', {
+                'state': 'authenticated',
+              });
+            });
+          };
+        final pushedRecovery = await manager.refreshAuthStatus(key);
+        expect(pushedRecovery?.state, AcpAuthState.authenticated);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+      });
+
+      test('launch auth chooser refresh stays open while unauthenticated and retries once signed in', () async {
+        final agent = _Agent()
+          ..status = {'state': 'unauthenticated'}
+          ..failSessionNewWithAuthRequired = true;
+        final connector = agent.connector();
+        final manager = build(connector);
+
+        AcpSessionError? firstRefreshError;
+        AcpSessionError? secondRefreshError;
+        final launched = await manager.startNewSession(
+          hostId: 1,
+          providerId: _agentId,
+          cwd: '/repo',
+          chooseAuthentication: (request) async {
+            expect(request.refreshAuthentication, isNotNull);
+            firstRefreshError = await request.refreshAuthentication!();
+
+            // User finishes out-of-band auth; next probe pushes authenticated.
+            agent
+              ..failSessionNewWithAuthRequired = false
+              ..onAuthStatusReply = (transport) {
+                Timer(const Duration(milliseconds: 10), () {
+                  transport.notify('auth/status_update', {
+                    'state': 'authenticated',
+                    'accounts': [
+                      {'label': 'Claude Max', 'active': true},
+                    ],
+                  });
+                });
+              };
+            secondRefreshError = await request.refreshAuthentication!();
+            return const AcpAuthenticationCompleted();
+          },
+        );
+
+        expect(
+          firstRefreshError?.kind,
+          AcpSessionErrorKind.authenticationRequired,
+        );
+        expect(secondRefreshError, isNull);
+        expect(launched, isA<AcpSessionLaunchStarted>());
+      });
+
+      test('restartAfterSignIn with requireRestart blocks shared bridges and preserves auth failure', () async {
+        final agent = _Agent(authStatus: false)
+          ..failPromptWithAuthRequired = true;
+        final transport = FakeAcpTransport(
+          agentCapabilities: {
+            ...agent.capabilities,
+            'sessionCapabilities': {
+              'resume': <String, Object?>{},
+              'fork': <String, Object?>{},
+            },
+          },
+          autoReplyPrompt: true,
+          onRequest: (t, id, method, _) {
+            if (method == 'session/prompt' &&
+                agent.failPromptWithAuthRequired) {
+              t.replyError(id, -32000, 'Authentication required');
+              return true;
+            }
+            return false;
+          },
+        );
+        final connector = FakeAcpBridgeConnector(
+          transportFactory: (_, _, _, {required takeOver}) => transport,
+        );
+        final manager = build(connector);
+        final key = await start(manager);
+        final forked = await manager.forkSession(key);
+        expect(forked, isA<AcpSessionLaunchStarted>());
+        final siblingKey = (forked as AcpSessionLaunchStarted).key;
+        expect(siblingKey.bridgeId, key.bridgeId);
+
+        final firstPrompt = manager.prompt(key, const [
+          AcpTextContent('first'),
+        ]);
+        final queuedPrompt = manager.prompt(key, const [
+          AcpTextContent('queued'),
+        ]);
+        await expectLater(firstPrompt, throwsA(isA<AcpRemoteException>()));
+        await pumpAcpEventLoop();
+
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          transport.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // Refresh must not clear auth-required or drain queued prompts when
+        // restarting is blocked by a sibling session on the same bridge.
+        final blocked = await manager.restartAfterSignIn(
+          key,
+          requireRestart: true,
+        );
+        expect(blocked, isA<AcpSessionLaunchBlocked>());
+        expect(
+          (blocked as AcpSessionLaunchBlocked).decision.blockingSessionKeys,
+          [siblingKey.value],
+        );
+        expect(connector.stoppedBridges, isEmpty);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          transport.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // A completed sign-in (`requireRestart: false`) keeps the shortcut.
+        agent.failPromptWithAuthRequired = false;
+        final markedSignedIn = await manager.restartAfterSignIn(key);
+        expect(markedSignedIn, isA<AcpSessionLaunchStarted>());
+        await expectLater(queuedPrompt, completes);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+        expect(
+          transport.methods.where((method) => method == 'session/prompt'),
+          hasLength(2),
+        );
       });
 
       test('a fork starts from what the connection already knows', () async {

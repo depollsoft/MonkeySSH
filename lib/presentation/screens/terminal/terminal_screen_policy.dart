@@ -1426,6 +1426,98 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
   }
 }
 
+/// Builds a text snapshot of [line] along with per-column string offsets.
+({String text, List<int> columnOffsets}) buildTerminalLineSnapshot(
+  BufferLine line,
+  int viewWidth, {
+  required bool preserveTrailingPadding,
+  int preserveOffset = 0,
+}) {
+  final builder = StringBuffer();
+  final columnOffsets = List<int>.filled(viewWidth + 1, 0);
+  var col = 0;
+
+  while (col < viewWidth) {
+    final startOffset = builder.length;
+    columnOffsets[col] = startOffset;
+    final codePoint = line.getCodePoint(col);
+    final width = line.getWidth(col);
+
+    if (codePoint == 0) {
+      builder.writeCharCode(0x20);
+      columnOffsets[col + 1] = builder.length;
+      col++;
+      continue;
+    }
+
+    builder.write(line.getGrapheme(col));
+    final step = (width <= 0 ? 1 : width).clamp(1, viewWidth - col);
+    for (var i = col + 1; i < col + step; i++) {
+      columnOffsets[i] = startOffset;
+    }
+    columnOffsets[col + step] = builder.length;
+    col += step;
+  }
+
+  final rawText = builder.toString();
+  final resolvedLength = resolveTerminalLineSnapshotTextLength(
+    text: rawText,
+    preserveOffset: preserveOffset,
+    preserveTrailingPadding: preserveTrailingPadding,
+  );
+  if (resolvedLength == rawText.length) {
+    return (text: rawText, columnOffsets: columnOffsets);
+  }
+  return (
+    text: rawText.substring(0, resolvedLength),
+    columnOffsets: [
+      for (final offset in columnOffsets)
+        if (offset > resolvedLength) resolvedLength else offset,
+    ],
+  );
+}
+
+/// Resolves the wrapped line text appearing before [terminal]'s cursor.
+///
+/// Used by [TerminalTextInputHandler] to distinguish a stray leading swipe
+/// space from the separator needed between existing terminal text and the next
+/// swiped word.
+String? terminalTextBeforeCursor(Terminal terminal) {
+  final buffer = terminal.buffer;
+  final row = buffer.absoluteCursorY;
+  if (row < 0 || row >= buffer.height) {
+    return null;
+  }
+
+  var startRow = row;
+  while (startRow > 0 && buffer.lines[startRow].isWrapped) {
+    startRow--;
+  }
+
+  var endRow = row;
+  while (endRow + 1 < buffer.height && buffer.lines[endRow + 1].isWrapped) {
+    endRow++;
+  }
+
+  final builder = StringBuffer();
+  final cursorColumn = buffer.cursorX.clamp(0, buffer.viewWidth);
+  var cursorOffset = 0;
+  for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
+    final lineSnapshot = buildTerminalLineSnapshot(
+      buffer.lines[lineIndex],
+      buffer.viewWidth,
+      preserveTrailingPadding: lineIndex < endRow,
+      preserveOffset: lineIndex == row ? cursorColumn : 0,
+    );
+    if (lineIndex == row) {
+      cursorOffset = builder.length + lineSnapshot.columnOffsets[cursorColumn];
+    }
+    builder.write(lineSnapshot.text);
+  }
+
+  return builder.toString().substring(0, cursorOffset);
+}
+
 const _minTerminalFontSize = 8.0;
 
 const _maxTerminalFontSize = 32.0;

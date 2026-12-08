@@ -380,12 +380,14 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   ConsumerState<AgentChatScreen> createState() => _AgentChatScreenState();
 }
 
-class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
+class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
+    with WidgetsBindingObserver {
   late AcpSessionKey _key;
   late final AcpOpenChats _openChats;
   late final AcpInlineTerminalRegistry _inlineTerminals;
   late final ValueListenable<int> _returnedPrompts;
   var _retryingSetup = false;
+  var _refreshingAuth = false;
   late final AcpComposerController _composer;
   late final AcpComposerDraftPersistence _draftPersistence;
   late final ScrollController _scroll;
@@ -468,6 +470,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(SystemKeyboardVisibilityController.instance.initialize());
     _key = AcpSessionKey.of(
       hostId: widget.hostId,
@@ -759,7 +762,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
 
   /// Runs the sign-in the failed setup asked for, then starts it again.
   Future<void> _signInAndRetry(AcpTerminalAuthLaunch launch) async {
-    final signedIn = await runAcpTerminalSignIn(context, ref, launch);
+    final signedIn = await runAcpTerminalSignIn(
+      context,
+      ref,
+      launch,
+      terminalTheme: widget.preferredTerminalTheme,
+      fontFamily: widget.preferredFontFamily,
+      fontSize: widget.preferredFontSize,
+    );
     if (!signedIn || !mounted) return;
     // The login ran outside the agent connection, and an agent left running
     // by a failed reopen may keep its old credentials: stop its bridge, if
@@ -768,10 +778,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     if (mounted) await _retrySetup();
   }
 
+  /// Stops any stale bridge left by a failed auth setup, then starts again.
+  Future<void> _refreshAndRetrySetup() async {
+    if (_retryingSetup) return;
+    await ref.read(acpSessionManagerProvider).stopUnusedBridge(_key);
+    if (mounted) await _retrySetup();
+  }
+
   Widget _buildSetupFailure(AcpSetupFailure failure) {
     final signIn = failure.terminalAuthentication;
-    final canOpenTerminal =
-        signIn == null && failure.error.kind.requiresAuthentication;
+    final requiresAuth = failure.error.kind.requiresAuthentication;
+    final canOpenTerminal = signIn == null && requiresAuth;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(FluttyTheme.spacingLg),
@@ -805,6 +822,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                     : () => unawaited(_signInAndRetry(signIn)),
                 icon: const Icon(Icons.login),
                 label: const Text('Sign in and start again'),
+              ),
+              const SizedBox(height: FluttyTheme.spacingSm),
+              OutlinedButton.icon(
+                onPressed: _retryingSetup
+                    ? null
+                    : () => unawaited(_refreshAndRetrySetup()),
+                icon: const Icon(Icons.refresh),
+                label: const Text('Refresh & try again'),
               ),
             ],
             if (canOpenTerminal) ...[
@@ -869,6 +894,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       }
     },
     forkSession: () => unawaited(_fork()),
+    refreshAuth: () {
+      final session = _lastSession;
+      if (session != null) {
+        unawaited(_refreshAuth(session));
+      }
+    },
     signOut: () {
       final session = _lastSession;
       if (session != null) {
@@ -957,7 +988,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     _inlineTerminalToolbar.dispose();
     _providerChatState?.dispose();
     _composer.dispose();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !_isOnScreen()) return;
+    final session = _lastSession;
+    if (session == null ||
+        !session.isLive ||
+        !session.capabilities.auth.status ||
+        !_sessionNeedsSignIn(session)) {
+      return;
+    }
+    unawaited(_refreshAuth(session, quiet: true));
   }
 
   bool _runInlineTerminalCommand(String command) {
@@ -1193,6 +1238,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             context,
             ref,
             terminalSignIn,
+            terminalTheme: widget.preferredTerminalTheme,
+            fontFamily: widget.preferredFontFamily,
+            fontSize: widget.preferredFontSize,
           );
           // The login ran outside the agent connection, and the agent that
           // refused the session may keep its old credentials: stop its
@@ -2833,17 +2881,25 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       return _buildSessionStatusBanner(session, gutter: gutter);
     }
     // The agent reports it is signed out: offer sign-in before a prompt
-    // fails on it.
+    // fails on it, along with a quick refresh for out-of-band auth.
     if (session.authStatus?.state == AcpAuthState.unauthenticated &&
         session.promptStatus == AcpPromptStatus.idle) {
       return _SessionStatusBanner(
         gutter: gutter,
-        message: 'agent sign-in required',
+        message: _refreshingAuth
+            ? 'checking sign-in'
+            : 'agent sign-in required',
         icon: Icons.lock_outline,
         tone: AcpStatusTone.warning,
-        transitioning: false,
+        transitioning: _refreshingAuth,
+        secondaryActionIcon: Icons.refresh,
+        secondaryActionTooltip: 'Refresh sign-in status',
+        secondaryActionBusy: _refreshingAuth,
+        onSecondaryAction: _refreshingAuth
+            ? null
+            : () => unawaited(_refreshAuth(session)),
         actionLabel: 'Sign in',
-        onAction: () => unawaited(_signIn(session)),
+        onAction: _refreshingAuth ? null : () => unawaited(_signIn(session)),
       );
     }
     // In standalone chat, the AppBar already shows `waiting for input` in
@@ -3662,17 +3718,30 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     };
     return _SessionStatusBanner(
       gutter: gutter,
-      message: needsSignIn ? 'agent sign-in required' : message,
+      message: needsSignIn
+          ? (_refreshingAuth ? 'checking sign-in' : 'agent sign-in required')
+          : message,
       icon: needsSignIn ? Icons.lock_outline : icon,
       tone: needsSignIn ? AcpStatusTone.warning : tone,
-      transitioning: transitioning,
+      transitioning: transitioning || (needsSignIn && _refreshingAuth),
+      secondaryActionIcon: needsSignIn ? Icons.refresh : null,
+      secondaryActionTooltip: needsSignIn ? 'Refresh sign-in status' : null,
+      secondaryActionBusy: needsSignIn && _refreshingAuth,
+      onSecondaryAction: needsSignIn && !_refreshingAuth
+          ? () => unawaited(_refreshAuth(session))
+          : null,
       actionLabel: needsSignIn
           ? 'Sign in'
           : (transitioning ? null : 'Reconnect'),
       onAction: needsSignIn
-          ? () => unawaited(_signIn(session))
+          ? (_refreshingAuth ? null : () => unawaited(_signIn(session)))
           : (transitioning ? null : _ensureConnected),
     );
+  }
+
+  Future<void> _refreshAndReconnect() async {
+    await ref.read(acpSessionManagerProvider).stopUnusedBridge(_key);
+    if (mounted) await _ensureConnected(forceReconnect: true);
   }
 
   Widget _buildConnectError(AcpSessionError error) {
@@ -3686,7 +3755,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             BrandErrorState(
               title: 'couldn’t open this session',
               message: error.message,
-              onRetry: _ensureConnected,
+              onRetry: canOpenTerminal
+                  ? () => unawaited(_refreshAndReconnect())
+                  : _ensureConnected,
             ),
             const SizedBox(height: FluttyTheme.spacingLg),
             if (canOpenTerminal)
@@ -3746,6 +3817,98 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
         : 'Sign in in terminal';
   }
 
+  bool _sessionNeedsSignIn(AcpSessionState session) {
+    final transitioning =
+        session.status == AcpConnectionStatus.idle ||
+        session.status == AcpConnectionStatus.connecting ||
+        session.status == AcpConnectionStatus.initializing ||
+        session.status == AcpConnectionStatus.reconnecting;
+    return session.status == AcpConnectionStatus.authenticationRequired ||
+        (!transitioning &&
+            (session.error?.kind.requiresAuthentication ?? false)) ||
+        (session.status == AcpConnectionStatus.ready &&
+            session.authStatus?.state == AcpAuthState.unauthenticated);
+  }
+
+  Future<void> _refreshAuth(
+    AcpSessionState session, {
+    bool quiet = false,
+  }) async {
+    if (_refreshingAuth) return;
+    final manager = ref.read(acpSessionManagerProvider);
+    final wasNeedingSignIn = _sessionNeedsSignIn(session);
+    if (!session.isLive) {
+      await manager.stopUnusedBridge(_key);
+      if (mounted) await _ensureConnected(forceReconnect: true);
+      return;
+    }
+    if (!session.capabilities.auth.status) {
+      if (wasNeedingSignIn) {
+        setState(() => _refreshingAuth = true);
+        try {
+          await _restartLiveSessionAfterSignIn(
+            session.providerLabel,
+            requireRestart: true,
+            successMessage: 'Refreshed ${session.providerLabel} sign-in.',
+            blockedMessage:
+                'Could not refresh sign-in while another session is active.',
+          );
+        } finally {
+          if (mounted) setState(() => _refreshingAuth = false);
+        }
+      }
+      return;
+    }
+    setState(() => _refreshingAuth = true);
+    try {
+      final status = await manager.refreshAuthStatus(_key);
+      if (!mounted || quiet) return;
+      final updated = manager.state.byKeyValue(_key.value);
+      final stillNeedsSignIn = updated != null && _sessionNeedsSignIn(updated);
+      switch (status?.state) {
+        case AcpAuthState.authenticated || AcpAuthState.notRequired
+            when !stillNeedsSignIn:
+          _showSnack(
+            wasNeedingSignIn
+                ? 'Signed in to ${session.providerLabel}.'
+                : 'Refreshed ${session.providerLabel} sign-in status.',
+          );
+        case AcpAuthState.unauthenticated:
+          _showSnack('${session.providerLabel} still requires sign-in.');
+        case AcpAuthState.authenticated ||
+            AcpAuthState.notRequired ||
+            AcpAuthState.unknown ||
+            null:
+          _showSnack(
+            'Could not confirm ${session.providerLabel} sign-in status.',
+          );
+      }
+    } finally {
+      if (mounted) setState(() => _refreshingAuth = false);
+    }
+  }
+
+  Future<AcpSessionError?> _refreshAuthenticationInSheet(
+    AcpSessionState session,
+  ) async {
+    final manager = ref.read(acpSessionManagerProvider);
+    final key = _key;
+    final status = await manager.refreshAuthStatus(key);
+    final updated = manager.state.byKeyValue(key.value);
+    final stillNeedsSignIn = updated != null && _sessionNeedsSignIn(updated);
+    if ((status?.state == AcpAuthState.authenticated ||
+            status?.state == AcpAuthState.notRequired) &&
+        !stillNeedsSignIn) {
+      return null;
+    }
+    return AcpSessionError(
+      kind: AcpSessionErrorKind.authenticationRequired,
+      message:
+          '${session.providerLabel} still requires sign-in. Complete '
+          'sign-in and try again.',
+    );
+  }
+
   /// Offers the agent's advertised sign-in methods for this session.
   ///
   /// A live connection authenticates in place; a session that is no longer
@@ -3765,12 +3928,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
     final manager = ref.read(acpSessionManagerProvider);
     final key = _key;
+    final supportsAuthStatus = session.capabilities.auth.status;
     var providerCommand = false;
+    var refreshByRestart = false;
     final choice =
         await acpAuthenticationChooser(
           context,
           offerProviderCommand: _hasProviderSignInCommand,
           onProviderCommand: () => providerCommand = true,
+          onRefreshRequested: supportsAuthStatus
+              ? null
+              : () => refreshByRestart = true,
         )(
           AcpAuthenticationRequest(
             hostId: key.hostId,
@@ -3784,6 +3952,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                   cancellation: cancellation,
                   onBrowserLaunch: onBrowserLaunch,
                 ),
+            refreshAuthentication: supportsAuthStatus
+                ? () => _refreshAuthenticationInSheet(session)
+                : null,
           ),
         );
     if (!mounted) return;
@@ -3791,6 +3962,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       await _openTerminalForAuth(
         errorKind: AcpSessionErrorKind.authenticationRequired,
         restartLiveSession: true,
+      );
+      return;
+    }
+    if (refreshByRestart) {
+      await _restartLiveSessionAfterSignIn(
+        session.providerLabel,
+        requireRestart: true,
+        successMessage: 'Refreshed ${session.providerLabel} sign-in.',
+        blockedMessage:
+            'Could not refresh sign-in while another session is active.',
       );
       return;
     }
@@ -3803,9 +3984,29 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           _showSnack('This sign-in method can’t run on this host.');
           return;
         }
-        final signedIn = await runAcpTerminalSignIn(context, ref, launch);
+        final signedIn = await runAcpTerminalSignIn(
+          context,
+          ref,
+          launch,
+          terminalTheme: widget.preferredTerminalTheme,
+          fontFamily: widget.preferredFontFamily,
+          fontSize: widget.preferredFontSize,
+        );
         if (!mounted) return;
         if (!signedIn) {
+          if (supportsAuthStatus) {
+            final status = await manager.refreshAuthStatus(_key);
+            if (!mounted) return;
+            final updated = manager.state.byKeyValue(_key.value);
+            final stillNeedsSignIn =
+                updated != null && _sessionNeedsSignIn(updated);
+            if ((status?.state == AcpAuthState.authenticated ||
+                    status?.state == AcpAuthState.notRequired) &&
+                !stillNeedsSignIn) {
+              _showSnack('Signed in to ${session.providerLabel}.');
+              return;
+            }
+          }
           _showSnack('Sign-in didn’t finish.');
           return;
         }
@@ -3815,26 +4016,57 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     }
   }
 
-  Future<void> _restartLiveSessionAfterSignIn(String providerLabel) async {
+  Future<void> _restartLiveSessionAfterSignIn(
+    String providerLabel, {
+    bool requireRestart = false,
+    String? successMessage,
+    String? blockedMessage,
+  }) async {
     final manager = ref.read(acpSessionManagerProvider);
     final key = _key;
     // The running agent may still hold its old credentials: restart it on a
     // fresh bridge and resume this conversation there.
     setState(() => _connecting = true);
-    final restarted = await manager.restartAfterSignIn(key);
+    final restarted = await manager.restartAfterSignIn(
+      key,
+      requireRestart: requireRestart,
+    );
     if (!mounted) return;
     setState(() => _connecting = false);
     switch (restarted) {
       case AcpSessionLaunchStarted(key: final next):
         if (next != _key) {
-          setState(() => _moveTo(next, manager.state.byKeyValue(next.value)));
+          setState(() {
+            _connectError = null;
+            _moveTo(next, manager.state.byKeyValue(next.value));
+          });
           if (widget.embedded) widget.onSessionChanged?.call(next);
         }
-        _showSnack('Signed in to $providerLabel.');
-      case AcpSessionLaunchFailed(:final error):
-        _showSnack(error.message);
+        _showSnack(successMessage ?? 'Signed in to $providerLabel.');
+      case AcpSessionLaunchFailed(key: final next, :final error):
+        if (next != null && next != _key) {
+          setState(() {
+            _connectError = null;
+            _moveTo(next, manager.state.byKeyValue(next.value));
+          });
+          if (widget.embedded) {
+            if (widget.onSessionRekeyed case final onRekeyed?) {
+              onRekeyed(key, next);
+            } else {
+              widget.onSessionChanged?.call(next);
+            }
+          }
+        } else if (manager.state.byKeyValue(_key.value) == null &&
+            manager.setupFailure(_key) == null) {
+          setState(() => _connectError = error);
+        }
+        if (next == null || manager.setupFailure(next) == null) {
+          _showSnack(error.message);
+        }
       case AcpSessionLaunchBlocked():
-        _showSnack('Signed in. Reopen this chat to continue.');
+        _showSnack(
+          blockedMessage ?? 'Signed in. Reopen this chat to continue.',
+        );
     }
   }
 
@@ -3890,6 +4122,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       providerLabel: providerLabel,
       workingDirectory: _lastSession?.cwd ?? '~',
       errorKind: errorKind,
+      terminalTheme: widget.preferredTerminalTheme,
+      fontFamily: widget.preferredFontFamily,
+      fontSize: widget.preferredFontSize,
     );
     if (!mounted) return;
     if (signedIn == null) {
@@ -3901,6 +4136,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       return;
     }
     if (!signedIn) {
+      final session = _lastSession;
+      if (restartLiveSession &&
+          session != null &&
+          session.isLive &&
+          session.capabilities.auth.status) {
+        final manager = ref.read(acpSessionManagerProvider);
+        final status = await manager.refreshAuthStatus(_key);
+        if (!mounted) return;
+        final updated = manager.state.byKeyValue(_key.value);
+        final stillNeedsSignIn =
+            updated != null && _sessionNeedsSignIn(updated);
+        if ((status?.state == AcpAuthState.authenticated ||
+                status?.state == AcpAuthState.notRequired) &&
+            !stillNeedsSignIn) {
+          _showSnack('Signed in to $providerLabel.');
+          return;
+        }
+      }
       _showSnack(
         errorKind == AcpSessionErrorKind.keychainLocked
             ? 'Keychain unlock didn’t finish.'
@@ -3924,6 +4177,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   Widget _buildOverflowMenu(AcpSessionState session) {
     final sessionCaps = session.capabilities.session;
     final account = acpSignedInSummary(session.authStatus);
+    final canRefreshAuth =
+        session.isLive &&
+        (session.capabilities.auth.status || _sessionNeedsSignIn(session));
     final canSignOut = session.isLive && session.capabilities.auth.logout;
     return PopupMenuButton<_ChatAction>(
       icon: const Icon(Icons.more_vert),
@@ -4044,7 +4300,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               ),
             ),
           ],
-          if (account != null || canSignOut) const PopupMenuDivider(),
+          if (account != null || canRefreshAuth || canSignOut)
+            const PopupMenuDivider(),
           if (account != null)
             PopupMenuItem(
               value: _ChatAction.account,
@@ -4062,6 +4319,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
+              ),
+            ),
+          if (canRefreshAuth)
+            const PopupMenuItem(
+              value: _ChatAction.refreshAuth,
+              child: ListTile(
+                leading: Icon(Icons.refresh),
+                title: Text('Refresh sign-in status'),
               ),
             ),
           if (canSignOut)
@@ -4229,6 +4494,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           await manager.deleteSession(_key);
           _draftPersistence.discard();
           if (mounted) _leaveChat();
+        case _ChatAction.refreshAuth:
+          await _refreshAuth(session);
         case _ChatAction.signOut:
           await _signOut(session);
         case _ChatAction.account:
@@ -4236,6 +4503,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
             context,
             sessionKey: _key,
             providerLabel: session.providerLabel,
+            onRefresh: session.isLive && session.capabilities.auth.status
+                ? () => _refreshAuth(session, quiet: true)
+                : null,
             onSignOut: session.isLive && session.capabilities.auth.logout
                 ? () => unawaited(_signOut(session))
                 : null,
@@ -5339,6 +5609,10 @@ class _SessionStatusBanner extends StatelessWidget {
     this.tone = AcpStatusTone.neutral,
     this.progressFraction,
     this.indeterminateProgress = false,
+    this.secondaryActionIcon,
+    this.secondaryActionTooltip,
+    this.secondaryActionBusy = false,
+    this.onSecondaryAction,
     this.actionLabel,
     this.onAction,
   });
@@ -5350,6 +5624,10 @@ class _SessionStatusBanner extends StatelessWidget {
   final AcpStatusTone tone;
   final double? progressFraction;
   final bool indeterminateProgress;
+  final IconData? secondaryActionIcon;
+  final String? secondaryActionTooltip;
+  final bool secondaryActionBusy;
+  final VoidCallback? onSecondaryAction;
   final String? actionLabel;
   final VoidCallback? onAction;
 
@@ -5403,6 +5681,19 @@ class _SessionStatusBanner extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (secondaryActionIcon != null)
+                    IconButton(
+                      tooltip: secondaryActionTooltip,
+                      visualDensity: VisualDensity.compact,
+                      onPressed: secondaryActionBusy ? null : onSecondaryAction,
+                      icon: secondaryActionBusy
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(secondaryActionIcon, size: 18),
+                    ),
                   if (actionLabel != null)
                     TextButton(onPressed: onAction, child: Text(actionLabel!)),
                 ],
@@ -6033,6 +6324,7 @@ enum _ChatAction {
   resume,
   export,
   delete,
+  refreshAuth,
   signOut,
   workingTreeChanges,
   tasks,

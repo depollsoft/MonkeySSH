@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/snippet_key_tokens.dart';
+import '../../domain/models/snippet_variables.dart';
 import '../../domain/services/ssh_service.dart' show TerminalShellStatus;
 import 'terminal_key_input.dart';
 
@@ -348,6 +350,88 @@ final _legacyEncoder = Terminal();
 
 String? _legacyBytes(SnippetKeyChord chord) =>
     _captureOutput(_legacyEncoder, () => sendSnippetKey(_legacyEncoder, chord));
+
+/// Prompts the user to fill in any `{{variable}}` placeholders in [command].
+///
+/// Returns the substituted command, whether any variable was substituted, and
+/// the entered values, or `null` when the user cancels the dialog.
+Future<
+  ({String command, bool hadVariableSubstitution, Map<String, String> values})?
+>
+promptSnippetVariables(
+  BuildContext context, {
+  required String snippetName,
+  required String command,
+}) async {
+  final variables = extractSnippetVariables(command);
+  if (variables.isEmpty) {
+    return (
+      command: command,
+      hadVariableSubstitution: false,
+      values: const <String, String>{},
+    );
+  }
+
+  final values = <String, String>{};
+  final formKey = GlobalKey<FormState>();
+
+  final result = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text('Variables for "$snippetName"'),
+      content: Form(
+        key: formKey,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final variable in variables) ...[
+                TextFormField(
+                  onChanged: (value) => values[variable] = value,
+                  decoration: InputDecoration(
+                    labelText: variable,
+                    hintText: 'Enter value for $variable',
+                  ),
+                  validator: (value) {
+                    if (value == null || value.isEmpty) {
+                      return 'Please enter a value';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 12),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (formKey.currentState!.validate()) {
+              Navigator.pop(dialogContext, true);
+            }
+          },
+          child: const Text('Insert'),
+        ),
+      ],
+    ),
+  );
+
+  if (result != true) return null;
+  return (
+    command: command.replaceAllMapped(
+      snippetVariablePattern,
+      (match) => values[match.group(1)]!,
+    ),
+    hadVariableSubstitution: true,
+    values: values,
+  );
+}
 
 const _cursorKeyFinals = <TerminalKey, String>{
   TerminalKey.arrowUp: 'A',

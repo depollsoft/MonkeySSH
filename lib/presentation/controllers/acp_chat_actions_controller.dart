@@ -79,6 +79,7 @@ class AcpChatActionsController {
   VoidCallback? _reconnect;
   VoidCallback? _renameSession;
   VoidCallback? _forkSession;
+  VoidCallback? _refreshAuth;
   VoidCallback? _signOut;
   final ValueNotifier<AcpChatActivityChip?> _activityChip =
       ValueNotifier<AcpChatActivityChip?>(null);
@@ -149,6 +150,9 @@ class AcpChatActionsController {
   /// Forks the current session into a new conversation.
   void forkSession() => _forkSession?.call();
 
+  /// Asks the agent to refresh its sign-in status.
+  void refreshAuth() => _refreshAuth?.call();
+
   /// Signs out of the session's provider on this host.
   void signOut() => _signOut?.call();
 
@@ -164,6 +168,7 @@ class AcpChatActionsController {
     VoidCallback? reconnect,
     VoidCallback? renameSession,
     VoidCallback? forkSession,
+    VoidCallback? refreshAuth,
     VoidCallback? signOut,
   }) {
     final ownerChanged = !identical(_owner, owner);
@@ -177,6 +182,7 @@ class AcpChatActionsController {
     _reconnect = reconnect;
     _renameSession = renameSession;
     _forkSession = forkSession;
+    _refreshAuth = refreshAuth;
     _signOut = signOut;
     if (ownerChanged) {
       _clearActivityChipSafely();
@@ -196,6 +202,7 @@ class AcpChatActionsController {
     _reconnect = null;
     _renameSession = null;
     _forkSession = null;
+    _refreshAuth = null;
     _signOut = null;
     _clearActivityChipSafely();
   }
