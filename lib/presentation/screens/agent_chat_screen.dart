@@ -3844,12 +3844,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
     if (!session.capabilities.auth.status) {
       if (wasNeedingSignIn) {
-        await _restartLiveSessionAfterSignIn(
-          session.providerLabel,
-          successMessage: 'Refreshed ${session.providerLabel} sign-in.',
-          blockedMessage:
-              'Could not refresh sign-in while another session is active.',
-        );
+        setState(() => _refreshingAuth = true);
+        try {
+          await _restartLiveSessionAfterSignIn(
+            session.providerLabel,
+            requireRestart: true,
+            successMessage: 'Refreshed ${session.providerLabel} sign-in.',
+            blockedMessage:
+                'Could not refresh sign-in while another session is active.',
+          );
+        } finally {
+          if (mounted) setState(() => _refreshingAuth = false);
+        }
       }
       return;
     }
@@ -3962,6 +3968,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (refreshByRestart) {
       await _restartLiveSessionAfterSignIn(
         session.providerLabel,
+        requireRestart: true,
         successMessage: 'Refreshed ${session.providerLabel} sign-in.',
         blockedMessage:
             'Could not refresh sign-in while another session is active.',
@@ -4011,6 +4018,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   Future<void> _restartLiveSessionAfterSignIn(
     String providerLabel, {
+    bool requireRestart = false,
     String? successMessage,
     String? blockedMessage,
   }) async {
@@ -4019,7 +4027,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     // The running agent may still hold its old credentials: restart it on a
     // fresh bridge and resume this conversation there.
     setState(() => _connecting = true);
-    final restarted = await manager.restartAfterSignIn(key);
+    final restarted = await manager.restartAfterSignIn(
+      key,
+      requireRestart: requireRestart,
+    );
     if (!mounted) return;
     setState(() => _connecting = false);
     switch (restarted) {
@@ -4130,12 +4141,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           session != null &&
           session.isLive &&
           session.capabilities.auth.status) {
-        final status = await ref
-            .read(acpSessionManagerProvider)
-            .refreshAuthStatus(_key);
+        final manager = ref.read(acpSessionManagerProvider);
+        final status = await manager.refreshAuthStatus(_key);
         if (!mounted) return;
-        if (status?.state == AcpAuthState.authenticated ||
-            status?.state == AcpAuthState.notRequired) {
+        final updated = manager.state.byKeyValue(_key.value);
+        final stillNeedsSignIn =
+            updated != null && _sessionNeedsSignIn(updated);
+        if ((status?.state == AcpAuthState.authenticated ||
+                status?.state == AcpAuthState.notRequired) &&
+            !stillNeedsSignIn) {
           _showSnack('Signed in to $providerLabel.');
           return;
         }

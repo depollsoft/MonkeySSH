@@ -5,14 +5,18 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_auth_browser_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
+import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
@@ -529,6 +533,7 @@ void registerWidgetAcpSignInTerminalTests() {
             home: AcpSignInTerminalScreen(
               launch: _launch,
               snippets: const [snippet],
+              snippetKeyTokensReady: true,
               start: ({required columns, required rows}) async => process,
             ),
           ),
@@ -551,6 +556,199 @@ void registerWidgetAcpSignInTerminalTests() {
 
         final sent = utf8.decode(process.written.expand((b) => b).toList());
         expect(sent, '482910\r');
+      },
+    );
+
+    testWidgets(
+      'keeps cached snippet key tokens literal until keyTokensReady is verified',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        const legacySnippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Mongo index',
+          command: 'db.c.createIndex({key:esc})',
+        );
+        final loaderCompleter =
+            Completer<
+              ({
+                List<KeyboardToolbarSnippet> snippets,
+                List<KeyboardToolbarSnippetFolder> folders,
+                bool keyTokensReady,
+              })
+            >();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              snippets: const [legacySnippet],
+              onLoadSnippets: () => loaderCompleter.future,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Selecting a cached snippet before readiness loads must paste the
+        // literal text rather than sending ESC (\x1b).
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(
+            () => toolbar.onSnippetPasteRequested!(legacySnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          utf8.decode(process.written.expand((b) => b).toList()),
+          'db.c.createIndex({key:esc})',
+        );
+
+        // Even if the lazy load fails, literal fallback remains preserved.
+        process.written.clear();
+        loaderCompleter.completeError(StateError('db read failed'));
+        await tester.pumpAndSettle();
+        unawaited(
+          Future<void>.sync(
+            () => toolbar.onSnippetPasteRequested!(legacySnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          utf8.decode(process.written.expand((b) => b).toList()),
+          'db.c.createIndex({key:esc})',
+        );
+      },
+    );
+
+    testWidgets(
+      'runAcpTerminalSignIn checks SnippetRepository.keyTokensReady for cached snippets',
+      (tester) async {
+        registerFallbackValue(const SSHPtyConfig());
+        registerFallbackValue(Uint8List(0));
+        final snippetRepo = MockSnippetRepository();
+        var keyTokensReady = false;
+        final pendingRefresh = Completer<List<Snippet>>();
+        addTearDown(() {
+          if (!pendingRefresh.isCompleted) {
+            pendingRefresh.complete(const <Snippet>[]);
+          }
+        });
+        when(snippetRepo.keyTokensReady)
+            .thenAnswer((_) async => keyTokensReady);
+        when(snippetRepo.getAll).thenAnswer((_) => pendingRefresh.future);
+        when(snippetRepo.getAllFolders)
+            .thenAnswer((_) async => const <SnippetFolder>[]);
+        const cachedSnippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Legacy literal',
+          command: '{key:esc}',
+        );
+
+        final written = <List<int>>[];
+        final session = MockSshSession();
+        when(() => session.remoteIsWindows).thenReturn(false);
+        when(() => session.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          _,
+        ) async {
+          final channel = MockSSHSession();
+          final stdout = StreamController<Uint8List>.broadcast();
+          final stderr = StreamController<Uint8List>.broadcast();
+          final done = Completer<void>();
+          addTearDown(() async {
+            await stdout.close();
+            await stderr.close();
+          });
+          when(() => channel.stdout).thenAnswer((_) => stdout.stream);
+          when(() => channel.stderr).thenAnswer((_) => stderr.stream);
+          when(() => channel.done).thenAnswer((_) => done.future);
+          when(() => channel.exitCode).thenReturn(null);
+          when(() => channel.resizeTerminal(any(), any())).thenReturn(null);
+          when(() => channel.write(any())).thenAnswer((invocation) {
+            written.add(
+              List<int>.from(invocation.positionalArguments.first as Uint8List),
+            );
+          });
+          when(channel.close).thenAnswer((_) {
+            if (!done.isCompleted) done.complete();
+          });
+          return channel;
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              snippetRepositoryProvider.overrideWithValue(snippetRepo),
+            ],
+            child: MaterialApp(
+              theme: ThemeData(platform: TargetPlatform.iOS),
+              home: Consumer(
+                builder: (context, ref, _) {
+                  ref.watch(snippetRepositoryProvider);
+                  return Scaffold(
+                    body: ElevatedButton(
+                      onPressed: () {
+                        unawaited(
+                          runAcpTerminalSignIn(
+                            context,
+                            ref,
+                            _launch,
+                            session: session,
+                            snippets: const [cachedSnippet],
+                          ),
+                        );
+                      },
+                      child: const Text('open'),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        // Migration has not run yet, so keyTokensReady() is false even while
+        // the lazy refresh is still pending.
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(
+            () => toolbar.onSnippetPasteRequested!(cachedSnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(utf8.decode(written.expand((b) => b).toList()), '{key:esc}');
+
+        await tester.tap(findTooltip('Cancel sign-in'));
+        await tester.pumpAndSettle();
+
+        // Once migration is complete, cached snippets parse key tokens before
+        // the background snippet refresh finishes.
+        keyTokensReady = true;
+        written.clear();
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        final migratedToolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(
+            () => migratedToolbar.onSnippetPasteRequested!(cachedSnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(utf8.decode(written.expand((b) => b).toList()), '\x1b');
       },
     );
 

@@ -995,15 +995,30 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Sessions restarted through [restartAfterSignIn].
   final List<String> restartedAfterSignIn = <String>[];
 
+  /// Detailed calls made to [restartAfterSignIn], including [requireRestart].
+  final List<({String key, bool requireRestart})> restartAfterSignInCalls = [];
+
   /// Optional custom handler for [restartAfterSignIn].
-  Future<AcpSessionLaunchResult> Function(AcpSessionKey key)?
+  Future<AcpSessionLaunchResult> Function(
+    AcpSessionKey key, {
+    bool requireRestart,
+  })?
   onRestartAfterSignIn;
 
   @override
-  Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) async {
+  Future<AcpSessionLaunchResult> restartAfterSignIn(
+    AcpSessionKey key, {
+    bool requireRestart = false,
+  }) async {
     restartedAfterSignIn.add(key.value);
+    restartAfterSignInCalls.add((
+      key: key.value,
+      requireRestart: requireRestart,
+    ));
     final handler = onRestartAfterSignIn;
-    if (handler != null) return handler(key);
+    if (handler != null) {
+      return handler(key, requireRestart: requireRestart);
+    }
     return AcpSessionLaunchStarted(key);
   }
 

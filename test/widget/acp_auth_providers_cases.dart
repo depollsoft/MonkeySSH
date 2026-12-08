@@ -1,5 +1,9 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,9 +17,11 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_model_provider_store.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
@@ -23,7 +29,9 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_model_providers_sheet.dart';
+import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
@@ -67,9 +75,15 @@ class _ProvidersManager extends FakeAcpSessionManager {
   }
 }
 
-List<Override> _overrides(AcpSessionManager manager) {
-  final ssh = _MockSshService();
-  when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
+List<Override> _overrides(
+  AcpSessionManager manager, {
+  SshService? sshService,
+  List<Override> extraOverrides = const <Override>[],
+}) {
+  final ssh = sshService ?? _MockSshService();
+  if (sshService == null) {
+    when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
+  }
   final launchPreferences = _MockLaunchPreferences();
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());
@@ -80,6 +94,7 @@ List<Override> _overrides(AcpSessionManager manager) {
     hostCliLaunchPreferencesServiceProvider.overrideWithValue(
       launchPreferences,
     ),
+    ...extraOverrides,
   ];
 }
 
@@ -89,12 +104,18 @@ Future<void> _pumpChat(
   AcpChatActionsController? chatActions,
   bool embedded = false,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
+  SshService? sshService,
+  List<Override> extraOverrides = const <Override>[],
 }) async {
   final key = fakeAcpKey();
   addTearDown(manager.dispose);
   await tester.pumpWidget(
     ProviderScope(
-      overrides: _overrides(manager),
+      overrides: _overrides(
+        manager,
+        sshService: sshService,
+        extraOverrides: extraOverrides,
+      ),
       child: MaterialApp(
         home: AgentChatScreen(
           hostId: key.hostId,
@@ -531,7 +552,8 @@ void registerWidgetAcpAuthProvidersTests() {
             ),
           ],
         );
-        manager.onRestartAfterSignIn = (key) async {
+        manager.onRestartAfterSignIn = (key, {requireRestart = false}) async {
+          expect(requireRestart, isTrue);
           const failureError = AcpSessionError(
             kind: AcpSessionErrorKind.authenticationRequired,
             message: 'Still signed out on replacement bridge.',
@@ -560,13 +582,133 @@ void registerWidgetAcpAuthProvidersTests() {
         await tester.pumpAndSettle();
 
         expect(find.byType(AcpAuthMethodSheet), findsNothing);
-        expect(manager.restartedAfterSignIn, [oldKey.value]);
+        expect(manager.restartAfterSignInCalls, [
+          (key: oldKey.value, requireRestart: true),
+        ]);
         expect(rekeyed, [(oldKey, replacementKey)]);
         expect(find.text('couldn’t start Copilot CLI'), findsOneWidget);
         expect(
           find.text('Still signed out on replacement bridge.'),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'banner refresh without auth.status requires restart and reports blocked result',
+      (tester) async {
+        final key = fakeAcpKey();
+        final siblingKey = fakeAcpKey(acpSessionId: 'session-2');
+        final manager =
+            FakeAcpSessionManager(
+                sessions: [
+                  _session().copyWith(
+                    status: AcpConnectionStatus.authenticationRequired,
+                    pendingAuthentication: true,
+                    error: const AcpSessionError(
+                      kind: AcpSessionErrorKind.authenticationRequired,
+                      message: 'The agent requires authentication.',
+                    ),
+                  ),
+                ],
+              )
+              ..onRestartAfterSignIn =
+                  (restartKey, {requireRestart = false}) async {
+                    expect(restartKey, key);
+                    expect(requireRestart, isTrue);
+                    return AcpSessionLaunchBlocked(
+                      AcpConcurrencyRequiresChoice(
+                        blockingSessionKeys: [siblingKey.value],
+                      ),
+                    );
+                  };
+
+        await _pumpChat(tester, manager);
+        await tester.tap(findTooltip('Refresh sign-in status'));
+        await tester.pumpAndSettle();
+
+        expect(manager.restartAfterSignInCalls, [
+          (key: key.value, requireRestart: true),
+        ]);
+        expect(
+          find.text(
+            'Could not refresh sign-in while another session is active.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Refreshed Copilot CLI sign-in.'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'cancelling provider sign-in terminal does not report signed in on stale cached auth status',
+      (tester) async {
+        registerFallbackValue(const SSHPtyConfig());
+        registerFallbackValue(Uint8List(0));
+        final key = fakeAcpKey();
+        final ssh = _MockSshService();
+        final sshSession = MockSshSession();
+        final channel = MockSSHSession();
+        final stdout = StreamController<Uint8List>.broadcast();
+        final stderr = StreamController<Uint8List>.broadcast();
+        final done = Completer<void>();
+        addTearDown(() async {
+          await stdout.close();
+          await stderr.close();
+        });
+        when(() => ssh.getSessionsForHost(1)).thenReturn([sshSession]);
+        when(() => sshSession.connectionId).thenReturn(1);
+        when(() => sshSession.remoteIsWindows).thenReturn(false);
+        when(() => sshSession.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => channel);
+        when(() => channel.stdout).thenAnswer((_) => stdout.stream);
+        when(() => channel.stderr).thenAnswer((_) => stderr.stream);
+        when(() => channel.done).thenAnswer((_) => done.future);
+        when(() => channel.exitCode).thenReturn(null);
+        when(() => channel.resizeTerminal(any(), any())).thenReturn(null);
+        when(() => channel.write(any())).thenReturn(null);
+        when(channel.close).thenAnswer((_) {
+          if (!done.isCompleted) done.complete();
+        });
+        final monkeyMux = MockMonkeyMuxService();
+
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            _session(
+              capabilities: const AcpAgentCapabilities(
+                auth: AcpAuthCapabilities(status: true),
+              ),
+              authStatus: _signedIn,
+            ).copyWith(
+              status: AcpConnectionStatus.authenticationRequired,
+              pendingAuthentication: true,
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.authenticationRequired,
+                message: 'The agent requires authentication.',
+              ),
+            ),
+          ],
+        )..refreshAuthResult = _signedIn;
+
+        await _pumpChat(
+          tester,
+          manager,
+          sshService: ssh,
+          extraOverrides: [
+            monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
+          ],
+        );
+
+        await tester.tap(find.widgetWithText(TextButton, 'Sign in'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AcpSignInTerminalScreen), findsOneWidget);
+
+        await tester.tap(findTooltip('Cancel sign-in'));
+        await tester.pumpAndSettle();
+
+        expect(manager.refreshedAuthKeys, [key.value]);
+        expect(find.text('Signed in to Copilot CLI.'), findsNothing);
+        expect(find.text('Sign-in didn’t finish.'), findsOneWidget);
       },
     );
 

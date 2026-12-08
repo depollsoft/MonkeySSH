@@ -177,7 +177,7 @@ Future<bool> showAcpSignInTerminal(
   List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
-  bool snippetKeyTokensReady = true,
+  bool snippetKeyTokensReady = false,
   AcpSignInSnippetLoader? onLoadSnippets,
 }) async {
   final succeeded = await Navigator.of(context).push<bool>(
@@ -335,7 +335,7 @@ class AcpSignInTerminalScreen extends StatefulWidget {
     this.tapToShowKeyboard = true,
     this.snippets = const <KeyboardToolbarSnippet>[],
     this.snippetFolders = const <KeyboardToolbarSnippetFolder>[],
-    this.snippetKeyTokensReady = true,
+    this.snippetKeyTokensReady = false,
     this.onLoadSnippets,
     super.key,
   });
@@ -476,6 +476,9 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _terminalTextInputController.addListener(
       _handleTerminalKeyboardVisibilityChanged,
     );
+    if (widget.onLoadSnippets != null) {
+      unawaited(_refreshSnippets());
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_run()));
   }
 

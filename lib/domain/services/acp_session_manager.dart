@@ -1790,45 +1790,86 @@ class AcpSessionManager {
       });
 
   /// Restarts [key]'s agent after a `terminal` sign-in finished outside the
-  /// ACP connection.
+  /// ACP connection, or when refreshing authentication on an agent that does
+  /// not advertise `auth.status`.
   ///
   /// The running agent may keep the authentication state it started with, so
   /// the spec's terminal flow ends by reconnecting and reinitializing. This
   /// stops the session's bridge and resumes the same ACP session in a fresh
   /// agent process with the same launch command, directory, and workspace;
-  /// the result carries the new key. When another live session shares the
-  /// bridge, stopping it would end that session too, so the session is only
-  /// marked signed in.
-  Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) =>
-      _runOnBridges(
-        [key.bridge],
-        // The session may have been named while its setup was awaited.
-        () => _restartAfterSignIn(_currentKey(key)),
-      );
+  /// the result carries the new key.
+  ///
+  /// When [requireRestart] is `false` (after a completed sign-in) and another
+  /// live session shares the bridge or the launch command is unavailable, the
+  /// session is only marked signed in because stopping the bridge would end
+  /// the sibling session. When [requireRestart] is `true` (an unverified
+  /// refresh), the authentication failure is preserved and restarting fails or
+  /// is blocked instead of clearing authentication without verifying it.
+  Future<AcpSessionLaunchResult> restartAfterSignIn(
+    AcpSessionKey key, {
+    bool requireRestart = false,
+  }) => _runOnBridges(
+    [key.bridge],
+    // The session may have been named while its setup was awaited.
+    () => _restartAfterSignIn(_currentKey(key), requireRestart: requireRestart),
+  );
 
   Future<_LaneStep<AcpSessionLaunchResult>> _restartAfterSignIn(
-    AcpSessionKey key,
-  ) async {
+    AcpSessionKey key, {
+    required bool requireRestart,
+  }) async {
     final controller = _controllers[key.value];
     if (controller == null) {
       return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
     }
-    final shared = _controllers.values.any(
-      (other) => !identical(other, controller) && other.bridgeKey == key.bridge,
-    );
+    final sharingKeys = [
+      for (final entry in _controllers.entries)
+        if (!identical(entry.value, controller) &&
+            entry.value.bridgeKey == key.bridge)
+          entry.key,
+    ]..sort();
+    final shared = sharingKeys.isNotEmpty;
     _ResolvedLaunch? launch = _ResolvedLaunch(
       providerId: key.providerId,
       label: controller._providerLabel,
       argv: controller._launchArgv,
     );
+    AcpSessionError? launchError;
     if (!isAcpAppDefinedProviderId(key.providerId)) {
       // A custom agent restarts only with the name and command approved
-      // now; if its definition changed or went away, it is just marked
-      // signed in.
+      // now; if its definition changed or went away, a completed sign-in
+      // only marks the session signed in while a refresh preserves the
+      // authentication failure.
       final current = await _resolveLaunch(key.providerId);
-      launch = current is _ResolvedLaunch ? current : null;
+      if (current is _ResolvedLaunch) {
+        launch = current;
+      } else {
+        launch = null;
+        if (current is _LaunchError) launchError = current.error;
+      }
     }
     if (shared || launch == null || launch.argv.isEmpty) {
+      if (requireRestart) {
+        if (shared) {
+          return _Done(
+            AcpSessionLaunchBlocked(
+              AcpConcurrencyRequiresChoice(blockingSessionKeys: sharingKeys),
+            ),
+          );
+        }
+        return _Done(
+          AcpSessionLaunchFailed(
+            key,
+            launchError ??
+                const AcpSessionError(
+                  kind: AcpSessionErrorKind.unknown,
+                  message:
+                      'Could not refresh sign-in because this agent cannot be '
+                      'restarted.',
+                ),
+          ),
+        );
+      }
       controller.clearAuthenticationRequired();
       return _Done(AcpSessionLaunchStarted(key));
     }

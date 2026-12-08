@@ -572,6 +572,91 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         expect(launched, isA<AcpSessionLaunchStarted>());
       });
 
+      test('restartAfterSignIn with requireRestart blocks shared bridges and preserves auth failure', () async {
+        final agent = _Agent(authStatus: false)
+          ..failPromptWithAuthRequired = true;
+        final transport = FakeAcpTransport(
+          agentCapabilities: {
+            ...agent.capabilities,
+            'sessionCapabilities': {
+              'resume': <String, Object?>{},
+              'fork': <String, Object?>{},
+            },
+          },
+          autoReplyPrompt: true,
+          onRequest: (t, id, method, _) {
+            if (method == 'session/prompt' &&
+                agent.failPromptWithAuthRequired) {
+              t.replyError(id, -32000, 'Authentication required');
+              return true;
+            }
+            return false;
+          },
+        );
+        final connector = FakeAcpBridgeConnector(
+          transportFactory: (_, _, _, {required takeOver}) => transport,
+        );
+        final manager = build(connector);
+        final key = await start(manager);
+        final forked = await manager.forkSession(key);
+        expect(forked, isA<AcpSessionLaunchStarted>());
+        final siblingKey = (forked as AcpSessionLaunchStarted).key;
+        expect(siblingKey.bridgeId, key.bridgeId);
+
+        final firstPrompt = manager.prompt(key, const [
+          AcpTextContent('first'),
+        ]);
+        final queuedPrompt = manager.prompt(key, const [
+          AcpTextContent('queued'),
+        ]);
+        await expectLater(firstPrompt, throwsA(isA<AcpRemoteException>()));
+        await pumpAcpEventLoop();
+
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          transport.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // Refresh must not clear auth-required or drain queued prompts when
+        // restarting is blocked by a sibling session on the same bridge.
+        final blocked = await manager.restartAfterSignIn(
+          key,
+          requireRestart: true,
+        );
+        expect(blocked, isA<AcpSessionLaunchBlocked>());
+        expect(
+          (blocked as AcpSessionLaunchBlocked).decision.blockingSessionKeys,
+          [siblingKey.value],
+        );
+        expect(connector.stoppedBridges, isEmpty);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          transport.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // A completed sign-in (`requireRestart: false`) keeps the shortcut.
+        agent.failPromptWithAuthRequired = false;
+        final markedSignedIn = await manager.restartAfterSignIn(key);
+        expect(markedSignedIn, isA<AcpSessionLaunchStarted>());
+        await expectLater(queuedPrompt, completes);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.ready,
+        );
+        expect(
+          transport.methods.where((method) => method == 'session/prompt'),
+          hasLength(2),
+        );
+      });
+
       test('a fork starts from what the connection already knows', () async {
         final agent = _Agent();
         final transport = FakeAcpTransport(

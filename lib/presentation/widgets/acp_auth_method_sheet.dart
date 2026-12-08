@@ -161,6 +161,7 @@ Future<bool> runAcpTerminalSignIn(
   List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
+  bool? snippetKeyTokensReady,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   var launch = requested;
@@ -233,10 +234,22 @@ Future<bool> runAcpTerminalSignIn(
     fontSize: fontSize,
     tapToShowKeyboard: tapToShowKeyboard,
   );
-  final canLoadSnippets =
+  final snippetRepo =
       ref.read(databaseProvider.exists) ||
-      ref.read(settingsServiceProvider.exists) ||
-      ref.read(snippetRepositoryProvider.exists);
+          ref.read(snippetRepositoryProvider.exists)
+      ? ref.read(snippetRepositoryProvider)
+      : null;
+  var resolvedSnippetKeyTokensReady = snippetKeyTokensReady ?? false;
+  if (snippetKeyTokensReady == null &&
+      snippets.isNotEmpty &&
+      snippetRepo != null) {
+    try {
+      resolvedSnippetKeyTokensReady = await snippetRepo.keyTokensReady();
+    } on Object {
+      resolvedSnippetKeyTokensReady = false;
+    }
+    if (!context.mounted) return false;
+  }
   return showAcpSignInTerminal(
     context,
     launch: launch,
@@ -249,8 +262,9 @@ Future<bool> runAcpTerminalSignIn(
     tapToShowKeyboard: prefs.tapToShowKeyboard,
     snippets: snippets,
     snippetFolders: snippetFolders,
-    onLoadSnippets: canLoadSnippets
-        ? () => _loadSignInTerminalSnippets(ref)
+    snippetKeyTokensReady: resolvedSnippetKeyTokensReady,
+    onLoadSnippets: snippetRepo != null
+        ? () => _loadSignInTerminalSnippets(snippetRepo)
         : null,
     start: ({required columns, required rows}) => startAcpSignInOverSsh(
       activeSession,
@@ -390,8 +404,7 @@ Future<
     bool keyTokensReady,
   })
 >
-_loadSignInTerminalSnippets(WidgetRef ref) async {
-  final snippetRepo = ref.read(snippetRepositoryProvider);
+_loadSignInTerminalSnippets(SnippetRepository snippetRepo) async {
   final keyTokensReady = await snippetRepo.keyTokensReady();
   final loadedSnippets = await snippetRepo.getAll();
   final loadedFolders = await snippetRepo.getAllFolders();
@@ -436,6 +449,7 @@ Future<bool?> runAcpProviderTerminalSignIn(
   List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
+  bool? snippetKeyTokensReady,
 }) async {
   final activeSession =
       session ??
@@ -479,6 +493,7 @@ Future<bool?> runAcpProviderTerminalSignIn(
     tapToShowKeyboard: tapToShowKeyboard,
     snippets: snippets,
     snippetFolders: snippetFolders,
+    snippetKeyTokensReady: snippetKeyTokensReady,
   );
 }
 
