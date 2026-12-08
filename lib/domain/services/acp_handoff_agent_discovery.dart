@@ -49,7 +49,8 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
     );
     return Future.wait([
       for (final provider in acpBuiltinProviders)
-        if (provider.executableProbe.requiredExecutableNames.every(
+        if (!provider.isDeprecated &&
+            provider.executableProbe.requiredExecutableNames.every(
               found.containsKey,
             ) &&
             provider.executableProbe.candidateExecutableNames.any(

@@ -363,29 +363,85 @@ function budget(label, used, limit, resetsAt, unit) {
     usedPercent: used != null && limit > 0 ? 100 * used / limit : null};
 }
 function grokUsage(data) {
-  const c = data.config || {};
-  const cents = x => x && typeof x === 'object' ? (number(x.val) ?? (Object.keys(x).length === 0 ? 0 : null)) : null;
-  const windows = [];
-  const used = cents(c.used), cap = cents(c.monthlyLimit);
-  const percent = number(c.creditUsagePercent);
-  const reset = date(c.currentPeriod?.end || c.billingPeriodEnd);
-  if (percent != null || (cap > 0 && used != null) || reset) {
-    windows.push({...budget('Included credits', percent != null || used == null ? null : used / 100,
-      percent != null || cap == null ? null : cap / 100, reset, 'USD'), usedPercent: percent ?? (cap > 0 && used != null ? used / cap * 100 : null)});
+  if (!data || typeof data !== 'object') return {windows: []};
+  if (data.config && typeof data.config === 'object') {
+    const c = data.config;
+    const cents = x => x && typeof x === 'object' ? (number(x.val) ?? (Object.keys(x).length === 0 ? 0 : null)) : null;
+    const windows = [];
+    const used = cents(c.used), cap = cents(c.monthlyLimit);
+    const percent = number(c.creditUsagePercent);
+    const reset = date(c.currentPeriod?.end || c.billingPeriodEnd);
+    if (percent != null || (cap > 0 && used != null) || reset) {
+      windows.push({...budget('Included credits', percent != null || used == null ? null : used / 100,
+        percent != null || cap == null ? null : cap / 100, reset, 'USD'), usedPercent: percent ?? (cap > 0 && used != null ? used / cap * 100 : null)});
+    }
+    const demandUsed = cents(c.onDemandUsed), demandCap = cents(c.onDemandCap);
+    if (demandCap > 0 && demandUsed != null) windows.push(budget('On-demand spending', demandUsed / 100, demandCap / 100, reset, 'USD'));
+    const prepaid = cents(c.prepaidBalance);
+    if (prepaid != null) windows.push({label: 'Prepaid balance', remaining: prepaid / 100, unit: 'USD'});
+    return {windows};
   }
-  const demandUsed = cents(c.onDemandUsed), demandCap = cents(c.onDemandCap);
-  if (demandCap > 0 && demandUsed != null) windows.push(budget('On-demand spending', demandUsed / 100, demandCap / 100, reset, 'USD'));
-  const prepaid = cents(c.prepaidBalance);
-  if (prepaid != null) windows.push({label: 'Prepaid balance', remaining: prepaid / 100, unit: 'USD'});
+  const kind = data.status ?? data.kind ?? data.type;
+  if (['managedByTeam', 'apiKey', 'modelEndpoint', 'selfMetered', 'noBillingData'].includes(kind)) {
+    return {windows: [], status: 'notReported'};
+  }
+  const plan = data.planUsage && typeof data.planUsage === 'object' ? data.planUsage :
+    data.plan && typeof data.plan === 'object' ? data.plan : data;
+  const windows = [];
+  const percent = number(plan.usedPercent);
+  const reset = milliseconds(plan.resetsAtMs) ?? date(plan.resetsAt);
+  const period = typeof plan.period === 'string' ? plan.period.toLowerCase() : '';
+  const planLabel = period === 'weekly' ? 'Weekly limit' :
+    period === 'monthly' ? 'Monthly limit' : 'Included credits';
+  if (percent != null || (period && reset)) {
+    windows.push({label: planLabel, usedPercent: percent, resetsAt: reset});
+  }
+  const onDemand = plan.onDemand ?? data.onDemand;
+  if (onDemand && typeof onDemand === 'object') {
+    const demandUsed = number(onDemand.usedCents), demandCap = number(onDemand.limitCents);
+    if (demandCap > 0 && demandUsed != null) {
+      windows.push(budget('On-demand spending', demandUsed / 100, demandCap / 100, reset, 'USD'));
+    }
+  }
   return {windows};
 }
-async function grok() {
+async function grok(
+  executable = '',
+  env = undefined,
+  {
+    run = runJson,
+    fetch = requestJson,
+    timeoutMs = 14000,
+    cliTimeoutMs,
+  } = {},
+) {
+  const totalBudget = Math.max(100, timeoutMs);
+  const deadline = Date.now() + totalBudget;
+  if (executable) {
+    // Cap the CLI probe so a hang still leaves time for the legacy billing
+    // fallback and remote shell startup within the outer 18s command timeout.
+    const cliCap = cliTimeoutMs ?? Math.min(6000, Math.floor(totalBudget / 2));
+    const cliBudget = Math.min(cliCap, deadline - Date.now());
+    if (cliBudget >= 100) {
+      try {
+        const result = grokUsage(await run(
+          executable, ['--no-auto-update', 'usage', '--json'], JSON.parse, cliBudget, env));
+        if (result.windows.length || result.status) return result;
+      } catch (error) {
+        if (error?.message === 'rateLimited') throw error;
+      }
+    }
+  }
   const data = readJson(path.join(process.env.GROK_HOME || path.join(os.homedir(), '.grok'), 'auth.json'));
   const scope = Object.keys(data).find(x => x.startsWith('https://auth.x.ai::')) || 'https://accounts.x.ai/sign-in';
   const token = data[scope]?.key;
   if (!token) throw new Error(data['xai::api_key'] ? 'notReported' : 'signInRequired');
-  return grokUsage(await requestJson('https://cli-chat-proxy.grok.com/v1/billing?format=credits', {
-    token, headers: {'x-xai-token-auth': 'xai-grok-cli'},
+  const remaining = deadline - Date.now();
+  if (remaining <= 250) throw new Error('timeout');
+  return grokUsage(await fetch('https://cli-chat-proxy.grok.com/v1/billing?format=credits', {
+    token,
+    headers: {'x-xai-token-auth': 'xai-grok-cli'},
+    timeoutMs: Math.min(8000, remaining),
   }));
 }
 function cursorUsage(data) {
@@ -459,8 +515,13 @@ function antigravityVersionAtLeast(version, minMajor, minMinor, minPatch) {
 function antigravitySupportsHeadlessUsage(versionText) {
   return antigravityVersionAtLeast(parseAntigravityVersion(versionText), 1, 1, 11);
 }
-async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000, env = AGENT_PROBES.antigravity.env) {
+async function antigravityCli(executable, run = runJson, deadline = Date.now() + 14000, versionTimeoutMs = 3000, env = AGENT_PROBES.antigravity.env, versionHint = null) {
   if (!executable) return null;
+  // A normalized or persisted version hint can only reject known-old builds
+  // early; always validate raw live `--version` output before invoking
+  // `-p /usage` so desktop launchers or downgraded binaries fail closed.
+  const hintedVersion = versionHint ? parseAntigravityVersion(String(versionHint)) : null;
+  if (hintedVersion && !antigravityVersionAtLeast(hintedVersion, 1, 1, 11)) return null;
   const versionRemaining = deadline - Date.now();
   if (versionRemaining <= 250) throw new Error('timeout');
   let versionText = '';
@@ -693,6 +754,7 @@ async function antigravity(executable = '', options = {}) {
     timeoutMs = 14000,
     versionTimeoutMs = 3000,
     env = AGENT_PROBES.antigravity.env,
+    versionHint = null,
   } = options;
   const deadline = Date.now() + timeoutMs;
 
@@ -700,7 +762,7 @@ async function antigravity(executable = '', options = {}) {
   let cliSupported = false;
   if (executable) {
     try {
-      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs, env);
+      const cliResult = await cli(executable, runJson, deadline, versionTimeoutMs, env, versionHint);
       if (cliResult != null) {
         cliSupported = true;
         if (cliResult.windows?.length || cliResult.status) return cliResult;
@@ -937,11 +999,18 @@ function configuredAccounts(id) {
 // them with `auth export`. --standalone uses a private server instead of
 // starting the background service. Only OpenCode 1, which has no export,
 // reads auth.json: a failed OpenCode 2 export must not report the stale file.
-async function openCodeAccounts(executable, run = runJson) {
+async function openCodeAccounts(executable, run = runJson, versionHint = null) {
   if (!executable) return null;
+  const hintedMajorMatch = /(\d+)\.\d+/.exec(String(versionHint || ''));
+  const hintedMajor = hintedMajorMatch ? Number(hintedMajorMatch[1]) : null;
+  if (hintedMajor != null && hintedMajor < 2) return null;
   let rows;
   try { rows = await run(executable, ['auth', 'export', '--standalone']); } catch {}
   if (!Array.isArray(rows)) {
+    if (hintedMajor != null) {
+      if (hintedMajor < 2) return null;
+      throw new Error('unavailable');
+    }
     let version = '';
     try { version = await run(executable, ['--version'], String); } catch {}
     if (Number(/(\d+)\.\d+/.exec(version)?.[1]) < 2) return null;
@@ -998,15 +1067,15 @@ const AGENT_PROBES = {
       executable, ['app-server'], 'account/rateLimits/read', false, true, env)),
   },
   opencode: {
-    probe: async (executable, env) => {
+    probe: async (executable, env, versionHint) => {
       const run = (exe, args, parse, timeoutMs) => runJson(exe, args, parse, timeoutMs, env);
-      const exported = await openCodeAccounts(executable, run);
+      const exported = await openCodeAccounts(executable, run, versionHint);
       return multiProvider('opencode', exported ?? configuredAccounts('opencode'), openCodeReader(executable, exported != null, run));
     },
   },
   antigravity: {
     env: {AGY_CLI_DISABLE_AUTO_UPDATE: '1'},
-    probe: (executable, env) => antigravity(executable, {env}),
+    probe: (executable, env, versionHint) => antigravity(executable, {env, versionHint}),
   },
   cursor: {
     probe: () => cursor(),
@@ -1022,7 +1091,7 @@ const AGENT_PROBES = {
       executable, ['status', '--usage', '--json'], JSON.parse, 12000, env)),
   },
   grok: {
-    probe: () => grok(),
+    probe: (executable, env) => grok(executable, env),
   },
   muse: {
     env: {MUSE_NO_AUTO_UPDATE: '1'},
@@ -1031,23 +1100,31 @@ const AGENT_PROBES = {
   },
 };
 
-async function probe(id, executable) {
+async function probe(id, executable, versionHint = null) {
   if (!Object.prototype.hasOwnProperty.call(AGENT_PROBES, id)) return {status: 'unsupported'};
   try {
     const entry = AGENT_PROBES[id];
-    const result = await entry.probe(executable, entry.env);
+    const result = await entry.probe(executable, entry.env, versionHint);
     return {...result, status: result.status || (result.windows.length ? 'available' : 'unavailable')};
   } catch (error) {
     return {status: statusOf(error), ...retryFields(error)};
   }
 }
 module.exports = {AGENT_PROBES, ACCOUNT_READERS, providerNames, formatWindowDuration, fetchAnthropicOAuthUsage, fetchChatGPTPlanUsage,
-  hermesHome, requestJson, retryAfterSeconds, claude, cursor, providerUsage, codexUsage, copilotUsage, claudeUsage, grokUsage, cursorUsage, antigravityUsage,
+  hermesHome, requestJson, retryAfterSeconds, claude, cursor, grok, providerUsage, codexUsage, copilotUsage, claudeUsage, grokUsage, cursorUsage, antigravityUsage,
   antigravitySupportsHeadlessUsage, antigravityCli, extractAntigravityCsrf, parseAntigravityLsof, parseAntigravityProcNet, parseAntigravityWindowsListeners, openclawUsage, museUsage, openCodeLimitsUsage, openCodeReader, codexOAuthUsage, copilotOAuthUsage, openrouterUsage, nousUsage, configuredAccounts, openCodeAccounts, multiProvider, antigravity, rpc, probe};
 if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
   const input = JSON.parse(Buffer.from(process.argv[process.env.MONKEYSSH_USAGE_PROBE === '1' ? 1 : 2], 'base64').toString());
+  let versionHints = {};
+  if (process.env.MONKEYSSH_USAGE_VERSIONS) {
+    try {
+      const parsed = JSON.parse(Buffer.from(process.env.MONKEYSSH_USAGE_VERSIONS, 'base64').toString());
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) versionHints = parsed;
+    } catch {}
+  }
   Promise.all(Object.entries(input).map(async ([id, executable]) => {
-    const result = await probe(id, executable);
+    const versionHint = typeof versionHints[id] === 'string' ? versionHints[id] : null;
+    const result = await probe(id, executable, versionHint);
     process.stdout.write('__monkeyssh_usage__=' + JSON.stringify({id, ...result}) + '\n');
   })).catch(() => {});
 }

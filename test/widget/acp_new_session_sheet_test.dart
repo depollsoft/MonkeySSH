@@ -939,7 +939,7 @@ void main() {
           providerId: AcpBuiltinProviderIds.copilotCli,
           providerLabel: 'Copilot CLI',
           methods: methods,
-          authenticate: (_, {cancellation}) async => null,
+          authenticate: (_, {cancellation, onBrowserLaunch}) async => null,
         );
 
     testWidgets('offers the agent methods and skips the legacy prompt when '
@@ -964,7 +964,7 @@ void main() {
       expect(find.text('Terminal login'), findsOneWidget);
       expect(find.text('terminal'), findsOneWidget);
       expect(find.text('agent'), findsOneWidget);
-      expect(find.text('Copy command & open terminal'), findsOneWidget);
+      expect(find.text('Sign in in terminal'), findsOneWidget);
 
       await tester.tap(find.text('Not now'));
       await tester.pumpAndSettle();
@@ -982,26 +982,24 @@ void main() {
     SshSession signInSession({
       List<String>? commands,
       List<SSHPtyConfig?>? ptys,
+      String probeOutput = 'copilot\u001f/usr/bin/copilot\n',
     }) {
       registerFallbackValue(const SSHPtyConfig());
       final client = MockSshClient();
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
-        commands?.add(invocation.positionalArguments.single as String);
-        ptys?.add(invocation.namedArguments[#pty] as SSHPtyConfig?);
-        final exec = MockSSHSession();
-        when(() => exec.stdout).thenAnswer(
-          (_) => Stream.value(
-            Uint8List.fromList(utf8.encode('copilot\u001f/usr/bin/copilot\n')),
-          ),
-        );
-        when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => exec.done).thenAnswer((_) => Future<void>.value());
-        when(() => exec.exitCode).thenReturn(0);
-        when(exec.close).thenAnswer((_) {});
-        return exec;
-      });
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            commands?.add(invocation.positionalArguments.single as String);
+            ptys?.add(invocation.namedArguments[#pty] as SSHPtyConfig?);
+            final exec = MockSSHSession();
+            when(() => exec.stdout).thenAnswer(
+              (_) => Stream.value(Uint8List.fromList(utf8.encode(probeOutput))),
+            );
+            when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
+            when(() => exec.done).thenAnswer((_) => Future<void>.value());
+            when(() => exec.exitCode).thenReturn(0);
+            when(exec.close).thenAnswer((_) {});
+            return exec;
+          });
       return SshSession(
         connectionId: 7,
         hostId: 1,
@@ -1192,33 +1190,29 @@ void main() {
       await tester.pumpAndSettle();
     });
 
-    testWidgets('shows sign-in prompt for authenticationRequired on Cursor '
-        'Agent instead of guessing keychain unlock and copies cursor-agent '
-        'login', (tester) async {
-      String? copiedText;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copiedText =
-                (call.arguments as Map<Object?, Object?>)['text'] as String?;
-          }
-          return null;
-        },
+    testWidgets('runs cursor-agent login in an interactive sign-in terminal '
+        'for authenticationRequired on Cursor Agent and retries launch', (
+      tester,
+    ) async {
+      final commands = <String>[];
+      final ptys = <SSHPtyConfig?>[];
+      final session = signInSession(
+        commands: commands,
+        ptys: ptys,
+        probeOutput: 'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n',
       );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
-      final manager = FakeAcpSessionManager()
-        ..startNewSessionResult = authRequired;
-      await _pumpAndLaunch(
+      final client = session.client as MockSshClient;
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final manager = _PromptRecordingManager()
+        ..startNewSessionResults.addAll([
+          authRequired,
+          AcpSessionLaunchStarted(key),
+        ]);
+      final result = await _pumpAndLaunch(
         tester,
         manager,
         initialProviderId: AcpBuiltinProviderIds.cursorAgent,
-        activeSession: _cursorSession(),
+        activeSession: session,
         startSession: false,
         useRouter: true,
       );
@@ -1232,43 +1226,48 @@ void main() {
 
       expect(find.text('Sign in required'), findsOneWidget);
       expect(find.text('Unlock Mac keychain'), findsNothing);
-      await tester.tap(find.text('Open Terminal'));
+      await tester.tap(find.text('Sign in in terminal'));
       await tester.pumpAndSettle();
-      expect(copiedText, 'cursor-agent login');
+      final ptyCommands = [
+        for (var i = 0; i < commands.length; i++)
+          if (ptys[i] != null)
+            decodeMonkeyMuxLoginShellSafeCommand(commands[i]).last,
+      ];
+      expect(ptyCommands, hasLength(1));
+      expect(ptyCommands.single, contains("exec 'cursor-agent' 'login'"));
+      expect(ptyCommands.single, contains('monkeyssh-browser'));
+      expect(result(), key);
     });
 
-    testWidgets('copies monkeymux cursor-agent-auth for keychainLocked on '
-        'Cursor Agent', (tester) async {
-      String? copiedText;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copiedText =
-                (call.arguments as Map<Object?, Object?>)['text'] as String?;
-          }
-          return null;
-        },
+    testWidgets('runs monkeymux cursor-agent-auth in an interactive sign-in '
+        'terminal for keychainLocked on Cursor Agent and retries launch', (
+      tester,
+    ) async {
+      final commands = <String>[];
+      final ptys = <SSHPtyConfig?>[];
+      final session = signInSession(
+        commands: commands,
+        ptys: ptys,
+        probeOutput: 'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n',
       );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
-      final manager = FakeAcpSessionManager()
-        ..startNewSessionResult = const AcpSessionLaunchFailed(
-          null,
-          AcpSessionError(
-            kind: AcpSessionErrorKind.keychainLocked,
-            message: 'Unlock the Mac login keychain to start this agent.',
+      final client = session.client as MockSshClient;
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final manager = _PromptRecordingManager()
+        ..startNewSessionResults.addAll([
+          const AcpSessionLaunchFailed(
+            null,
+            AcpSessionError(
+              kind: AcpSessionErrorKind.keychainLocked,
+              message: 'Unlock the Mac login keychain to start this agent.',
+            ),
           ),
-        );
-      await _pumpAndLaunch(
+          AcpSessionLaunchStarted(key),
+        ]);
+      final result = await _pumpAndLaunch(
         tester,
         manager,
         initialProviderId: AcpBuiltinProviderIds.cursorAgent,
-        activeSession: _cursorSession(),
+        activeSession: session,
         startSession: false,
         useRouter: true,
       );
@@ -1282,10 +1281,79 @@ void main() {
 
       expect(find.text('Unlock Mac keychain'), findsOneWidget);
       expect(find.text('Sign in required'), findsNothing);
-      await tester.tap(find.text('Open Terminal'));
+      await tester.tap(find.text('Unlock keychain'));
       await tester.pumpAndSettle();
-      expect(copiedText, 'monkeymux cursor-agent-auth');
+      final ptyCommands = [
+        for (var i = 0; i < commands.length; i++)
+          if (ptys[i] != null)
+            decodeMonkeyMuxLoginShellSafeCommand(commands[i]).last,
+      ];
+      expect(ptyCommands, hasLength(1));
+      expect(
+        ptyCommands.single,
+        contains("exec 'monkeymux' 'cursor-agent-auth'"),
+      );
+      expect(result(), key);
     });
+
+    testWidgets(
+      'choosing Sign in in terminal from auth chooser runs grok login '
+      'directly in a PTY and retries launch',
+      (tester) async {
+        final commands = <String>[];
+        final ptys = <SSHPtyConfig?>[];
+        final session = signInSession(
+          commands: commands,
+          ptys: ptys,
+          probeOutput: 'grok\u001f/usr/local/bin/grok\n',
+        );
+        final client = session.client as MockSshClient;
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        final manager = _PromptRecordingManager()
+          ..authenticationRequest = AcpAuthenticationRequest(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.grokBuild,
+            providerLabel: 'Grok',
+            methods: const [AcpAuthMethod(id: 'grok.com', name: 'Grok')],
+            authenticate: (_, {cancellation, onBrowserLaunch}) async => null,
+          )
+          ..startNewSessionResults.addAll([
+            authRequired,
+            AcpSessionLaunchStarted(key),
+          ]);
+        final result = await _pumpAndLaunch(
+          tester,
+          manager,
+          initialProviderId: AcpBuiltinProviderIds.grokBuild,
+          activeSession: session,
+          startSession: false,
+        );
+        final startButton = find.widgetWithText(FilledButton, 'Start session');
+        await tester.ensureVisible(startButton);
+        await tester.pumpAndSettle();
+        await tester.tap(startButton);
+        for (var frame = 0; frame < 10; frame++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+
+        expect(find.text('Sign in in terminal'), findsOneWidget);
+        await tester.tap(find.text('Sign in in terminal'));
+        await tester.pumpAndSettle();
+
+        final ptyCommands = [
+          for (var i = 0; i < commands.length; i++)
+            if (ptys[i] != null)
+              decodeMonkeyMuxLoginShellSafeCommand(commands[i]).last,
+        ];
+        expect(ptyCommands, hasLength(1));
+        expect(
+          ptyCommands.single,
+          contains("exec 'grok' 'login' '--device-auth'"),
+        );
+        expect(ptyCommands.single, contains('monkeyssh-browser'));
+        expect(result(), key);
+      },
+    );
   });
 
   group('workspace options', () {
@@ -1443,6 +1511,46 @@ void main() {
       await tapVisible(tester, find.text('Start a new session'));
       expect(chip(tester, 'mcp-a').selected, isTrue);
       expect(find.text('/home/docs'), findsNothing);
+    });
+  });
+
+  group('deprecated Cursor Agent provider', () {
+    testWidgets(
+      'is hidden from new-session provider picker when not selected',
+      (tester) async {
+        final manager = FakeAcpSessionManager();
+        await _pumpAndLaunch(tester, manager, startSession: false);
+        expect(find.text('Cursor Agent'), findsNothing);
+        final moreButton = find.byKey(
+          const ValueKey('acp-toggle-more-providers'),
+        );
+        await tester.ensureVisible(moreButton);
+        await tester.tap(moreButton);
+        await tester.pumpAndSettle();
+        expect(find.text('Grok Build'), findsOneWidget);
+        expect(find.text('Cursor Agent'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('acp-provider-deprecation-notice')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets('remains visible with deprecation notice when pre-selected', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager();
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        startSession: false,
+      );
+      expect(find.text('Cursor Agent'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('acp-provider-deprecation-notice')),
+        findsOneWidget,
+      );
     });
   });
 }

@@ -623,6 +623,34 @@ void main() {
         );
       });
 
+      test('agent runtime snapshots stay on this device', () async {
+        final localSnapshot = <String, Object?>{
+          '1': {
+            'v': 1,
+            'at': DateTime.now().millisecondsSinceEpoch,
+            'r': <Object?>[],
+          },
+        };
+        await SettingsService(db)
+            .setJson(SettingKeys.agentRuntimeSnapshots, localSnapshot);
+        final data = await transferService.createMigrationData();
+        final settings = data['settings']! as Map;
+        expect(
+          settings.containsKey(SettingKeys.agentRuntimeSnapshots),
+          isFalse,
+        );
+
+        settings[SettingKeys.agentRuntimeSnapshots] = '{"99":{"v":1}}';
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.merge,
+        );
+        expect(
+          await SettingsService(db).getJson(SettingKeys.agentRuntimeSnapshots),
+          localSnapshot,
+        );
+      });
+
       test('host export can omit an unreadable referenced key', () async {
         final keyId = await db
             .into(db.sshKeys)

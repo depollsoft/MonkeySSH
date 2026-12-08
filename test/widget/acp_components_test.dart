@@ -1636,7 +1636,7 @@ void main() {}
           methods: const [
             AcpAuthMethod(id: 'agent-login', name: 'Agent login'),
           ],
-          authenticate: (_, {cancellation}) {
+          authenticate: (_, {cancellation, onBrowserLaunch}) {
             captured = cancellation;
             return pending.future;
           },
@@ -1677,6 +1677,177 @@ void main() {}
         await tester.pumpAndSettle();
         expect(find.byType(AcpAuthMethodSheet), findsNothing);
       });
+
+      testWidgets(
+        'shows device browser controls and code when redirected URL arrives',
+        (tester) async {
+          final pending = Completer<AcpSessionError?>();
+          void Function(AcpAuthBrowserLaunch)? emitBrowser;
+          var reopenCount = 0;
+          final request = AcpAuthenticationRequest(
+            hostId: 1,
+            providerId: 'builtin:grok-build',
+            providerLabel: 'Grok',
+            methods: const [AcpAuthMethod(id: 'grok.com', name: 'Grok')],
+            authenticate: (_, {cancellation, onBrowserLaunch}) {
+              emitBrowser = onBrowserLaunch;
+              return pending.future;
+            },
+          );
+          await tester.pumpWidget(
+            ProviderScope(
+              child: MaterialApp(
+                theme: FluttyTheme.dark,
+                home: Scaffold(
+                  body: AcpAuthMethodSheet(
+                    request: request,
+                    offerProviderCommand: true,
+                  ),
+                ),
+              ),
+            ),
+          );
+          expect(find.text('Sign in in terminal'), findsOneWidget);
+          expect(
+            find.text('Signs in through the agent (opens browser here)'),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text('Grok'));
+          await tester.pump();
+          expect(emitBrowser, isNotNull);
+
+          emitBrowser!(
+            AcpAuthBrowserLaunch(
+              uri: Uri.parse(
+                'https://accounts.x.ai/oauth2/device?user_code=ABCD-1234',
+              ),
+              launched: true,
+              hasLoopbackTarget: true,
+              loopbackForwarded: true,
+              loopbackBindFailed: false,
+              usedInAppBrowser: true,
+              userCode: 'ABCD-1234',
+              reopen: () async {
+                reopenCount++;
+                return true;
+              },
+            ),
+          );
+          await tester.pump();
+
+          expect(find.text('ABCD-1234'), findsOneWidget);
+          expect(find.text('Open sign-in page'), findsOneWidget);
+          expect(find.text('Copy link'), findsOneWidget);
+          expect(
+            find.textContaining('Local sign-in callback is forwarded over SSH'),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text('Open sign-in page'));
+          await tester.pump();
+          expect(reopenCount, 1);
+
+          pending.complete(null);
+          await tester.pumpAndSettle();
+        },
+      );
+
+      testWidgets(
+        'warns when callback port binding fails and clears warning after retry succeeds',
+        (tester) async {
+          final pending = Completer<AcpSessionError?>();
+          void Function(AcpAuthBrowserLaunch)? emitBrowser;
+          var reopenCount = 0;
+          final request = AcpAuthenticationRequest(
+            hostId: 1,
+            providerId: 'builtin:grok-build',
+            providerLabel: 'Grok',
+            methods: const [AcpAuthMethod(id: 'grok.com', name: 'Grok')],
+            authenticate: (_, {cancellation, onBrowserLaunch}) {
+              emitBrowser = onBrowserLaunch;
+              return pending.future;
+            },
+          );
+          await tester.pumpWidget(
+            ProviderScope(
+              child: MaterialApp(
+                theme: FluttyTheme.dark,
+                home: Scaffold(body: AcpAuthMethodSheet(request: request)),
+              ),
+            ),
+          );
+
+          await tester.tap(find.text('Grok'));
+          await tester.pump();
+          expect(emitBrowser, isNotNull);
+
+          final uri = Uri.parse(
+            'https://accounts.x.ai/oauth2/authorize'
+            '?redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcb',
+          );
+          emitBrowser!(
+            AcpAuthBrowserLaunch(
+              uri: uri,
+              launched: true,
+              hasLoopbackTarget: true,
+              loopbackForwarded: false,
+              loopbackBindFailed: true,
+              usedInAppBrowser: false,
+              reopen: () async {
+                reopenCount++;
+                emitBrowser!(
+                  AcpAuthBrowserLaunch(
+                    uri: uri,
+                    launched: true,
+                    hasLoopbackTarget: true,
+                    loopbackForwarded: true,
+                    loopbackBindFailed: false,
+                    usedInAppBrowser: true,
+                    reopen: () async => true,
+                  ),
+                );
+                return true;
+              },
+            ),
+          );
+          await tester.pump();
+
+          expect(
+            find.textContaining(
+              'Could not forward the local sign-in callback port over SSH',
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining(
+              'Unless you are connected to this same machine',
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining('Local sign-in callback is forwarded over SSH'),
+            findsNothing,
+          );
+
+          await tester.tap(find.text('Open sign-in page'));
+          await tester.pump();
+          expect(reopenCount, 1);
+          expect(
+            find.textContaining(
+              'Could not forward the local sign-in callback port over SSH',
+            ),
+            findsNothing,
+          );
+          expect(
+            find.textContaining('Local sign-in callback is forwarded over SSH'),
+            findsOneWidget,
+          );
+
+          pending.complete(null);
+          await tester.pumpAndSettle();
+        },
+      );
     });
 
     group('AcpResourceChip', () {

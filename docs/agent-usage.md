@@ -22,12 +22,12 @@ Every supported agent has a reader:
 | Copilot CLI | Installed CLI's `account.getQuota` stdio method. Reports allowances, unlimited categories, resets, and paid overage availability. |
 | OpenCode | Its saved provider accounts (OpenCode 2 through `opencode auth export`). Reads the applicable provider quota endpoint for each account. For an OpenCode 2 Console sign-in, OpenCode's own `experimental.usage.limits` operation (OpenCode 2.2+) reports the Go plan's five-hour, weekly, and monthly meters and the workspace's spending budgets. |
 | Antigravity | Installed CLI's `agy -p /usage --output-format json` (1.1.11+, run with `AGY_CLI_DISABLE_AUTO_UPDATE=1`), with fallback to a running local `LanguageServerService` on older CLIs. Reports all enabled quota groups and reset times without starting an agent turn or reading tokens directly. |
-| Cursor Agent | Its existing access token and `DashboardService/GetUsageLimitPolicyStatus`. Reports access restrictions and the supplied reset time. Does not infer a percentage or remaining allowance from that status. |
+| Cursor Agent (deprecated) | Its existing access token and `DashboardService/GetUsageLimitPolicyStatus`. Reports access restrictions and the supplied reset time. Does not infer a percentage or remaining allowance from that status. Cursor CLI is now Grok Build. |
 | Pi | Its saved provider accounts. Reads the applicable provider quota endpoint for each account. |
 | Hermes | Its saved provider accounts and credential pool, deduplicated by credential. Includes Nous subscription, purchased-credit balances, and member spending caps when reported. |
 | OpenClaw | Installed CLI's `status --usage --json`. Preserves provider quotas, supported USD billing figures, resets, and individual provider failures. |
 | Muse Code | Installed CLI's `muse usage --json` (Muse 1.4.13+), run with `MUSE_NO_AUTO_UPDATE=1`. Reports the current subscription window and the weekly allowance. Muse needs its keychain entry, so a locked macOS keychain over SSH reports an unavailable check. |
-| Grok Build | Its signed-in account and the credits billing endpoint. Prefers current credit percentage and reset period; keeps on-demand spending and prepaid balances separate. |
+| Grok Build | Installed CLI's `grok --no-auto-update usage --json` on Grok Build 2.0+ (reports weekly or monthly plan limits and on-demand spending), falling back to `$GROK_HOME/auth.json` and the credits billing endpoint on Grok 1.x or shell-route installs. Keeps on-demand spending and prepaid balances separate. |
 
 The OpenCode, Pi, and Hermes readers support Anthropic OAuth, OpenAI/Codex OAuth,
 GitHub Copilot OAuth, Google Antigravity/Gemini CLI OAuth, OpenRouter keys, and
@@ -132,7 +132,8 @@ Only actual reported quotas occupy the circle:
 
 - One quota uses the whole circle. This includes Claude plans without a five-hour
   limit (verified Ultra accounts since October 30, 2026), Codex accounts that report
-  a weekly limit but no account-wide five-hour limit, and Grok's included credits.
+  a weekly limit but no account-wide five-hour limit, and Grok Build's weekly limit,
+  monthly limit, or included credits.
 - Two quotas use the top and bottom halves. For Claude Code, Codex, and Muse
   Code, the five-hour allowance stays above the account-wide weekly allowance.
 - Antigravity exposes its numerical quota groups as separate, equal segments.

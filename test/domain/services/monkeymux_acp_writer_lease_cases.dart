@@ -198,6 +198,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       expect(hello['capabilities'], [
         'writer_lease',
         'background_work',
+        'open_url',
         'transcript_tail',
       ]);
       expect(hello['deviceLabel'], 'iPad');
@@ -427,6 +428,36 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         AcpInputDelivery.notSent,
       );
     });
+
+    test(
+      'overlapping prompts on one session settle independently by request ID',
+      () async {
+        final (:transport, :channels) = _open(
+          answer: (channel, _) => channel.send(_hello(canSend: true)),
+        );
+        await _waitUntil(() => transport.isConnected);
+        await transport.write(utf8.encode(prompt(1, 'session')));
+        await transport.write(utf8.encode(prompt(2, 'session')));
+        expect(channels.single.types, ['hello', 'input', 'input']);
+
+        channels.single.send({
+          'type': 'lease',
+          'bridgeId': _bridgeId,
+          'writer': {'label': 'iPhone', 'idleSeconds': 0},
+          'acceptedInputs': 1,
+        });
+        await _waitUntil(() => channels.single.closed);
+
+        expect(
+          transport.promptDelivery('session', requestId: 1),
+          AcpInputDelivery.delivered,
+        );
+        expect(
+          transport.promptDelivery('session', requestId: 2),
+          AcpInputDelivery.notSent,
+        );
+      },
+    );
 
     test(
       'a prompt sent after an answered turn is not sent when the lease moved',

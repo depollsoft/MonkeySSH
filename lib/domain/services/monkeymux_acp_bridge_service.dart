@@ -18,6 +18,7 @@ import '../models/acp_timeline.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_auth_browser_service.dart';
 import 'acp_device_label.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_transport.dart';
@@ -53,8 +54,17 @@ const _backgroundWireInputByteBudget = 128 * 1024;
 /// Flow credit a background history load on a worker returns per pause. It
 /// bounds how fast the server sends, and so how much this isolate decrypts.
 const _backgroundHistoryCreditBytes = 32 * 1024;
+
+/// Bridge capability advertising live `open_url` browser-redirect frames.
+const monkeyMuxAcpOpenUrlCapability = 'open_url';
+
+/// OSC payload prefix emitted by the interactive sign-in terminal's browser
+/// shim (`\x1b]777;monkeyssh-auth-url;<nonce>;<url>\x07`).
+const acpSignInBrowserOscPrefix = '777;monkeyssh-auth-url;';
+
 final _commandHashPattern = RegExp(r'^[a-f0-9]{64}$');
 final _environmentNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+final _browserNoncePattern = RegExp(r'^[A-Za-z0-9_-]{16,128}$');
 
 /// Provides persistent MonkeyMux ACP bridge lifecycle operations.
 final monkeyMuxAcpBridgeServiceProvider = Provider<MonkeyMuxAcpBridgeService>(
@@ -112,6 +122,7 @@ String buildMonkeyMuxAcpProviderCommand(
     // detection can find an npm/fnm/asdf command that the provider process
     // immediately fails to resolve.
     powerShellProfilePathPreamble,
+    _windowsBrowserShimPreamble,
     if (hasCwd)
       'Set-Location -LiteralPath ${powerShellSingleQuote(cwd)} -ErrorAction SilentlyContinue;',
     for (final entry in environment.entries)
@@ -132,6 +143,7 @@ String buildMonkeyMuxAcpProviderCommand(
   final command = isWindows
       ? buildCompactWindowsPowerShellCommand(windowsScript)
       : '$remoteProfileSourcingPrefix'
+            '$_browserShimPreamble'
             '${hasCwd ? 'cd -- ${shellEscapePosix(cwd)} 2>/dev/null; ' : ''}'
             '$_terminalProgramPreamble'
             '${environment.entries.map((entry) => 'export ${entry.key}=${shellEscapePosix(entry.value)}; ').join()}'
@@ -189,10 +201,28 @@ String? acpWindowsCustomLaunchProblem({
 /// method's arguments appended and its environment applied on top. POSIX
 /// hosts run it under the same shell MonkeyMux uses for the provider: the
 /// user's `$SHELL` when it is a POSIX shell, otherwise `/bin/sh`.
+///
+/// When [browserNonce] is supplied, wraps the login with a temporary private
+/// `$BROWSER`/`open`/`xdg-open` shim that emits a nonce-authenticated OSC
+/// sequence to the controlling PTY so sign-in URLs open on the user's device
+/// instead of on the remote host, and cleans up the shim directory on exit.
 String buildAcpTerminalAuthCommand(
   AcpTerminalAuthLaunch launch, {
   required bool isWindows,
+  String? browserNonce,
 }) {
+  if (browserNonce != null && !_browserNoncePattern.hasMatch(browserNonce)) {
+    throw const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
+      'The browser sign-in nonce is invalid.',
+    );
+  }
+  if (isWindows && browserNonce != null) {
+    return _buildWindowsTerminalAuthCommandWithBrowserShim(
+      launch,
+      browserNonce: browserNonce,
+    );
+  }
   final providerCommand = buildMonkeyMuxAcpProviderCommand(
     launch.argv,
     isWindows: isWindows,
@@ -201,10 +231,128 @@ String buildAcpTerminalAuthCommand(
     workingDirectory: launch.workingDirectory,
   );
   if (isWindows) return providerCommand;
+  final script = browserNonce == null
+      ? providerCommand
+      : _wrapPosixTerminalAuthWithBrowserShim(
+          providerCommand,
+          browserNonce: browserNonce,
+        );
   return buildMonkeyMuxAcpPosixShellCommand(
-    providerCommand,
+    script,
     scriptName: 'monkeyssh-sign-in',
   );
+}
+
+String _wrapPosixTerminalAuthWithBrowserShim(
+  String providerCommand, {
+  required String browserNonce,
+}) =>
+    '''
+__flAuthShimDir=\$(mktemp -d "\${TMPDIR:-/tmp}/monkeyssh-auth.XXXXXX" 2>/dev/null || true)
+if [ -n "\$__flAuthShimDir" ] && [ -d "\$__flAuthShimDir" ]; then
+  chmod 700 "\$__flAuthShimDir" 2>/dev/null || true
+  cat <<'__MONKEYSSH_BROWSER_EOF__' > "\$__flAuthShimDir/monkeyssh-browser"
+#!/bin/sh
+__end=0
+__skip=0
+for __a do
+  if [ "\$__skip" = 1 ]; then __skip=0; continue; fi
+  if [ "\$__end" = 0 ]; then
+    case "\$__a" in
+      --) __end=1; continue ;;
+      --args) break ;;
+      -a|-b|-h|-o|-i|--env|--stdin|--stdout|--stderr) __skip=1; continue ;;
+      -*) continue ;;
+    esac
+  fi
+  case "\$__a" in
+    http://*|https://*|HTTP://*|HTTPS://*)
+      if [ -w /dev/tty ]; then
+        printf '\\033]$acpSignInBrowserOscPrefix$browserNonce;%s\\007' "\$__a" > /dev/tty 2>/dev/null && exit 0
+      fi
+      printf '\\033]$acpSignInBrowserOscPrefix$browserNonce;%s\\007' "\$__a"
+      exit 0
+      ;;
+  esac
+done
+exit 1
+__MONKEYSSH_BROWSER_EOF__
+  chmod 700 "\$__flAuthShimDir/monkeyssh-browser" 2>/dev/null || true
+  for __n in open xdg-open sensible-browser x-www-browser gnome-open kde-open kde-open5 exo-open; do
+    ln -sf "\$__flAuthShimDir/monkeyssh-browser" "\$__flAuthShimDir/\$__n" 2>/dev/null || true
+  done
+  export MONKEYMUX_ACP_BROWSER_DIR="\$__flAuthShimDir"
+  export MONKEYMUX_ACP_BROWSER_BIN="\$__flAuthShimDir/monkeyssh-browser"
+  export PATH="\$__flAuthShimDir:\$PATH"
+  export BROWSER="\$__flAuthShimDir/monkeyssh-browser"
+fi
+trap '[ -n "\$__flAuthShimDir" ] && rm -rf -- "\$__flAuthShimDir" 2>/dev/null' EXIT INT TERM HUP
+( $providerCommand )
+__flStatus=\$?
+[ -n "\$__flAuthShimDir" ] && rm -rf -- "\$__flAuthShimDir" 2>/dev/null || true
+exit "\$__flStatus"''';
+
+String _buildWindowsTerminalAuthCommandWithBrowserShim(
+  AcpTerminalAuthLaunch launch, {
+  required String browserNonce,
+}) {
+  // Validate arguments/environment via the standard builder first.
+  buildMonkeyMuxAcpProviderCommand(
+    launch.argv,
+    isWindows: true,
+    providerId: launch.providerId,
+    environment: launch.environment,
+    workingDirectory: launch.workingDirectory,
+  );
+  final builtinProvider = acpBuiltinProviderForId(launch.providerId);
+  final defaultEnvironment =
+      builtinProvider?.defaultLaunchEnvironment ?? const <String, String>{};
+  final cwd = launch.workingDirectory.trim();
+  final hasCwd = cwd.isNotEmpty;
+  final shimPs1 =
+      'foreach(\$a in \$args){\r\n'
+      '  if(\$a -match \'^https?://\'){\r\n'
+      '    [Console]::Write([char]27+\']$acpSignInBrowserOscPrefix$browserNonce;\'+\$a+[char]7)\r\n'
+      '    exit 0\r\n'
+      '  }\r\n'
+      '}\r\n'
+      'exit 1\r\n';
+  const shimBat =
+      '@echo off\r\n'
+      'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass '
+      '-File "%~dp0monkeyssh-browser.ps1" %*\r\n';
+  final windowsScript = [
+    "\$__flAuthShimDir=Join-Path ([IO.Path]::GetTempPath()) ('monkeyssh-auth-$browserNonce');",
+    r'New-Item -ItemType Directory -Path $__flAuthShimDir -Force | Out-Null;',
+    r"$__flAuthShimPs1=Join-Path $__flAuthShimDir 'monkeyssh-browser.ps1';",
+    '[IO.File]::WriteAllText(\$__flAuthShimPs1,${powerShellSingleQuote(shimPs1)},[Text.Encoding]::ASCII);',
+    r"$__flAuthShimBin=Join-Path $__flAuthShimDir 'monkeyssh-browser.cmd';",
+    '[IO.File]::WriteAllText(\$__flAuthShimBin,${powerShellSingleQuote(shimBat)},[Text.Encoding]::ASCII);',
+    r'$env:MONKEYMUX_ACP_BROWSER_DIR=$__flAuthShimDir;',
+    r'$env:MONKEYMUX_ACP_BROWSER_BIN=$__flAuthShimBin;',
+    r'$env:BROWSER=$__flAuthShimBin;',
+    'try{',
+    powerShellProfilePathPreamble,
+    _windowsBrowserShimPreamble,
+    if (hasCwd)
+      'Set-Location -LiteralPath ${powerShellSingleQuote(cwd)} -ErrorAction SilentlyContinue;',
+    for (final entry in launch.environment.entries)
+      '\$env:${entry.key}=${powerShellSingleQuote(entry.value)};',
+    for (final MapEntry(:key, :value) in defaultEnvironment.entries)
+      'if(\$null -eq \$env:$key){ \$env:$key=${powerShellSingleQuote(value)} };',
+    r"$ErrorActionPreference='Stop';",
+    ?builtinProvider?.windowsLaunchPreamble,
+    _windowsTerminalProgramPreamble,
+    '\$__flAcpExe=${powerShellSingleQuote(launch.argv.first)};',
+    r'$__flAcpArgs=@(',
+    launch.argv.skip(1).map(powerShellSingleQuote).join(','),
+    ');',
+    r'& $__flAcpExe @__flAcpArgs;',
+    r'$__flCode=$LASTEXITCODE;',
+    r'}finally{Remove-Item -LiteralPath $__flAuthShimDir -Recurse -Force -ErrorAction SilentlyContinue}',
+    r'if($null -ne $__flCode){exit $__flCode}',
+  ].join();
+  return buildCompactWindowsPowerShellCommand(windowsScript);
 }
 
 /// Runs a POSIX [providerCommand] from [buildMonkeyMuxAcpProviderCommand]
@@ -313,6 +461,18 @@ List<String> decodeMonkeyMuxLoginShellSafeCommand(String command) {
   ];
 }
 
+// Re-assert MonkeyMux's per-bridge browser shim ahead of any PATH or BROWSER
+// edits made by user login profiles (including macOS path_helper in
+// /etc/zprofile, which moves /usr/bin ahead of inherited PATH entries).
+const _browserShimPreamble =
+    r'[ -n "${MONKEYMUX_ACP_BROWSER_DIR-}" ] && export PATH="$MONKEYMUX_ACP_BROWSER_DIR:$PATH"; '
+    r'[ -n "${MONKEYMUX_ACP_BROWSER_BIN-}" ] && export BROWSER="$MONKEYMUX_ACP_BROWSER_BIN"; ';
+const _windowsBrowserShimPreamble =
+    r'if(-not [string]::IsNullOrEmpty($env:MONKEYMUX_ACP_BROWSER_DIR)){ '
+    r'$env:PATH="$env:MONKEYMUX_ACP_BROWSER_DIR;$env:PATH" }; '
+    r'if(-not [string]::IsNullOrEmpty($env:MONKEYMUX_ACP_BROWSER_BIN)){ '
+    r'$env:BROWSER=$env:MONKEYMUX_ACP_BROWSER_BIN };';
+
 // Shells started by MonkeyMux over SSH usually have no TERM_PROGRAM. Some
 // adapters stall without one: agy-acp drives agy through its own PTY, and agy
 // opens by asking the terminal to identify itself (ESC [ > c), waiting for a
@@ -331,8 +491,10 @@ const _acpExecutableProbeOverrideMarker = 'override';
 /// [buildMonkeyMuxAcpWindowsExecutableProbeScript] output.
 ///
 /// [paths] maps each resolved executable name to its absolute path on the
-/// remote host. [overrides] contains the subset of keys in [paths] that were
-/// resolved from an explicit environment override outside `PATH`.
+/// remote host. [overrides] contains the subset of keys in [paths] that must
+/// keep their absolute path in terminal commands (either resolved from an
+/// explicit environment override outside `PATH` or from a later `PATH` entry
+/// shadowed by a rejected alias).
 typedef AcpExecutableProbeResult = ({
   Map<String, String> paths,
   Set<String> overrides,
@@ -346,6 +508,17 @@ const acpExecutableProbeCompleteMarker = '__monkeyssh_acp_probe_complete__';
 bool acpExecutableProbeCompleted(String output) => output
     .split(RegExp(r'[\r\n]+'))
     .any((line) => line.trim() == acpExecutableProbeCompleteMarker);
+
+const _cursorAliasNames = {'cursor-agent', 'agent'};
+
+bool _isGrokUnifiedBinaryPath(String rawPath) {
+  final normalized = rawPath.replaceAll(r'\', '/').toLowerCase();
+  if (normalized.contains('/.grok/')) return true;
+  final name = normalized.split('/').last;
+  return name == 'agent-host' ||
+      name == 'agent-host.exe' ||
+      name.startsWith('agent-host-');
+}
 
 /// Builds a profile-aware POSIX probe for approved executable names.
 ///
@@ -370,10 +543,44 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
         'o=$_acpExecutableProbeOverrideMarker; '
         'fi; fi; fi; ';
   }).join();
+  final hasCursorAlias = names.any(_cursorAliasNames.contains);
+  final pathLookup = hasCursorAlias
+      ? r'if [ "$c" = cursor-agent ] || [ "$c" = agent ]; then '
+            'p=; __fl_sh=; '
+            r'if [ -n "$PATH" ]; then '
+            r'__fl_d="$PATH:"; '
+            r'while [ -n "$__fl_d" ]; do '
+            r'__fl_dir=${__fl_d%%:*}; __fl_d=${__fl_d#*:}; '
+            r'case "$__fl_dir" in /*) ;; *) continue;; esac; '
+            r'__fl_cand="${__fl_dir%/}/$c"; '
+            r'[ -f "$__fl_cand" ] && [ -x "$__fl_cand" ] || continue; '
+            r'__fl_t="$__fl_cand"; __fl_h=0; '
+            r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
+            r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
+            r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
+            r'__fl_h=$((__fl_h + 1)); done; '
+            r'case "$__fl_cand:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) __fl_sh=1; continue;; esac; '
+            r'p="$__fl_cand"; [ -n "$__fl_sh" ] && o='
+            '$_acpExecutableProbeOverrideMarker; break; '
+            'done; fi; '
+            r'else p=$(command -v "$c" 2>/dev/null || true); fi; '
+      : r'p=$(command -v "$c" 2>/dev/null || true); ';
+  final overrideGrokGuard = overrides.keys.any(_cursorAliasNames.contains)
+      ? r'if [ "$c" = cursor-agent ] || [ "$c" = agent ]; then '
+            r'__fl_t="$p"; __fl_h=0; '
+            r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
+            r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
+            r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
+            r'__fl_h=$((__fl_h + 1)); done; '
+            r'case "$p:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) p=;; esac; '
+            'fi; '
+      : '';
   final inner =
       'for c in ${names.join(' ')}; do '
-      r'p=$(command -v "$c" 2>/dev/null || true); o=; '
+      'o=; '
+      '$pathLookup'
       '$overrideChecks'
+      '$overrideGrokGuard'
       r'case "$p" in /*) if [ -n "$o" ]; then printf "%s'
       '$_acpExecutableProbeSeparator'
       '%s'
@@ -400,12 +607,48 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
   final overrideMarker = powerShellSingleQuote(
     _acpExecutableProbeOverrideMarker,
   );
-  final lookup = [
+  final hasCursorAlias = names.any(_cursorAliasNames.contains);
+  final grokHelper = hasCursorAlias
+      ? [
+          r'function __flIsGrok($p){',
+          r'$c=$p;try{$c=[IO.Path]::GetFullPath($p);',
+          r'for($h=0;$h -lt 16;$h++){$i=Get-Item -LiteralPath $c -Force;',
+          r"if($i.LinkType -ne 'SymbolicLink'){break};",
+          r'$t=@($i.Target)[0];if(-not $t){break};',
+          r'$c=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $c -Parent),$t))}}catch{};',
+          r"return (($p + '|' + $c) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)')};",
+        ].join()
+      : '';
+  final defaultLookup = [
     r'$__flCmd=Get-Command -Name $__flName -CommandType Application,ExternalScript -ErrorAction SilentlyContinue|Select-Object -First 1;',
     r'if($__flCmd -eq $null){continue};',
     r'$__flPath=$__flCmd.Path;',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Source};',
   ].join();
+  final lookup = hasCursorAlias
+      ? [
+          r"if($__flName -eq 'cursor-agent' -or $__flName -eq 'agent'){",
+          r"$__flPath='';$__flShadowed=$false;",
+          r'foreach($__flCmd in @(Get-Command -Name $__flName -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)){',
+          r'if($null -eq $__flCmd){continue};',
+          r'$__flCand=$__flCmd.Path;',
+          r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Source};',
+          r'if([string]::IsNullOrWhiteSpace($__flCand)){continue};',
+          r'if(__flIsGrok $__flCand){$__flShadowed=$true;continue};',
+          r"if($__flPath -ne ''){continue};",
+          r"if($__flCand -match '\.ps1$'){",
+          r"foreach($__flExt in @('.exe','.cmd','.bat')){",
+          r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt;",
+          r'if((Test-Path -LiteralPath $__flAlt -PathType Leaf) -and -not (__flIsGrok $__flAlt)){',
+          r'$__flCand=$__flAlt;break}}};',
+          r'$__flPath=$__flCand;',
+          r"if($__flShadowed -or $__flPath -notmatch '\.ps1$'){break}};",
+          'if(\$__flPath -ne \'\' -and \$__flShadowed){\$__flSrc=$overrideMarker}',
+          '}else{',
+          defaultLookup,
+          '};',
+        ].join()
+      : defaultLookup;
   final overrideClauses = overrides.entries.map((entry) {
     final variable = entry.value;
     return [
@@ -417,16 +660,21 @@ String buildMonkeyMuxAcpWindowsExecutableProbeScript(
       '}',
     ].join();
   }).toList();
+  final overrideGrokGuard = overrides.keys.any(_cursorAliasNames.contains)
+      ? r"if(($__flName -eq 'cursor-agent' -or $__flName -eq 'agent') -and (__flIsGrok $__flPath)){continue};"
+      : '';
   final body = [
     powerShellProfilePathPreamble,
+    if (grokHelper.isNotEmpty) grokHelper,
     '\$__flNames=@($quotedNames);',
     r'foreach($__flName in $__flNames){',
     r"$__flSrc='';",
     if (overrideClauses.isEmpty)
       lookup
     else
-      '${overrideClauses.join('else')}else{$lookup}',
+      '${overrideClauses.join('else')}else{$lookup};',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){continue};',
+    if (overrideGrokGuard.isNotEmpty) overrideGrokGuard,
     r"$__flPath=$__flPath -replace '\\','/';",
     '[void]\$__flOut.Append(\$__flName).Append($separator).Append(\$__flPath);',
     'if(\$__flSrc -ne \'\'){[void]\$__flOut.Append($separator).Append(\$__flSrc)};',
@@ -468,6 +716,10 @@ AcpExecutableProbeResult parseMonkeyMuxAcpExecutableProbeResult(
     final basename = normalizeCommandBasename(path.split('/').last);
     if (basename != fields.first.toLowerCase() &&
         !dependencyNames.contains(fields.first)) {
+      continue;
+    }
+    if (_cursorAliasNames.contains(fields.first) &&
+        _isGrokUnifiedBinaryPath(rawPath)) {
       continue;
     }
     resolved[fields.first] = rawPath;
@@ -1186,7 +1438,10 @@ final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
 
 /// Reconnecting MonkeyMux bridge transport with byte and decoded ACP input.
 final class MonkeyMuxAcpTransport
-    implements AcpDecodedTransport, AcpDecodedOutputTransport {
+    implements
+        AcpDecodedTransport,
+        AcpDecodedOutputTransport,
+        AcpAuthBrowserTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
     required MonkeyMuxService? monkeyMux,
@@ -1263,6 +1518,7 @@ final class MonkeyMuxAcpTransport
   final _errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast(
     sync: true,
   );
+  final _authBrowserUrls = StreamController<Uri>.broadcast(sync: true);
   final _wireFrame = BytesBuilder(copy: false);
   // `counted` bytes hold flow credit that is returned as they are scanned.
   final _wireInputChunks =
@@ -1281,9 +1537,9 @@ final class MonkeyMuxAcpTransport
 
   final _pendingInputFrames = Queue<_InputFrame>();
   var _pendingInputBytes = 0;
-  // The newest prompt written per session, so a lost lease can tell whether
-  // the bridge accepted it. Each session has at most one prompt in flight.
-  final _sentPrompts = <String, _SentPrompt>{};
+  // Unanswered prompts written on this transport keyed by JSON-RPC request ID,
+  // so a lost lease can tell which overlapping prompts the bridge accepted.
+  final _sentPrompts = <Object, _SentPrompt>{};
   var _evictedSentPrompts = false;
   var _lastWriterGeneration = 0;
   // The bridge's id for the last writer connection whose hello arrived. The
@@ -1292,6 +1548,7 @@ final class MonkeyMuxAcpTransport
   String? _lastWriterClientId;
   var _channelInputCount = 0;
   Map<String, AcpInputDelivery>? _promptDeliveries;
+  Map<Object, AcpInputDelivery>? _promptDeliveriesByRequestId;
   final _pendingReplayFrames = Queue<AcpDecodedFrame>();
 
   _AcpBridgeChannel? _channel;
@@ -1437,6 +1694,14 @@ final class MonkeyMuxAcpTransport
   /// Whether the bridge's last hello advertised the agent handoff tools.
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
+
+  /// Whether the bridge's last hello advertised `open_url` (and therefore
+  /// delivers sensitive auth-URL polling responses privately without replay).
+  bool get supportsPrivateAuthUrlPolling => _supportsPrivateAuthUrlPolling;
+  var _supportsPrivateAuthUrlPolling = false;
+
+  @override
+  Stream<Uri> get authBrowserUrls => _authBrowserUrls.stream;
 
   /// Waits for a status response queued after the attachment's buffered replay.
   /// This also works when overflow omitted the advertised final sequence.
@@ -1701,6 +1966,7 @@ final class MonkeyMuxAcpTransport
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
           kAcpBackgroundWorkBridgeCapability,
+          monkeyMuxAcpOpenUrlCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,
@@ -2407,6 +2673,8 @@ final class MonkeyMuxAcpTransport
           _handleBridgeError(message);
         case 'lease':
           _handleLease(message);
+        case 'open_url':
+          _handleOpenUrl(message);
         default:
           _failTerminal(
             const MonkeyMuxAcpBridgeException(
@@ -2446,6 +2714,9 @@ final class MonkeyMuxAcpTransport
     _supportsAgentHandoff =
         capabilities is List &&
         capabilities.contains(kAcpAgentHandoffCapability);
+    _supportsPrivateAuthUrlPolling =
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpOpenUrlCapability);
     _settleDroppedChannel(
       _readNonNegativeInt(message['previousAcceptedInputs']),
     );
@@ -2760,7 +3031,7 @@ final class MonkeyMuxAcpTransport
   void _forgetAnsweredPrompt(Map<Object?, Object?> data) {
     final id = data['id'];
     if (id == null || data.containsKey('method')) return;
-    _sentPrompts.removeWhere((_, sent) => sent.requestId == id);
+    _sentPrompts.remove(id);
   }
 
   void _handlePending(Map<String, Object?> message, AcpDecodedFrame? output) {
@@ -2920,12 +3191,21 @@ final class MonkeyMuxAcpTransport
     );
   }
 
-  /// Whether the unanswered prompt for [sessionId] reached the agent, once
-  /// this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere].
+  /// Whether the unanswered prompt for [sessionId] (or specific JSON-RPC
+  /// [requestId] when overlapping prompts are in flight) reached the agent,
+  /// once this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere].
   ///
   /// A prompt the transport never received counts as not sent, including one
   /// sent after an earlier prompt of the session was answered.
-  AcpInputDelivery promptDelivery(String sessionId) {
+  AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) {
+    if (requestId != null) {
+      final byRequest = _promptDeliveriesByRequestId;
+      if (byRequest == null) return AcpInputDelivery.unknown;
+      return byRequest[requestId] ??
+          (_evictedSentPrompts
+              ? AcpInputDelivery.unknown
+              : AcpInputDelivery.notSent);
+    }
     final deliveries = _promptDeliveries;
     if (deliveries == null) return AcpInputDelivery.unknown;
     return deliveries[sessionId] ??
@@ -2953,7 +3233,9 @@ final class MonkeyMuxAcpTransport
     _failStatusWait(
       const AcpTransportClosedException('The input lease was lost.'),
     );
-    _promptDeliveries = _settlePromptDeliveries(acceptedInputs);
+    final settled = _settlePromptDeliveries(acceptedInputs);
+    _promptDeliveries = settled.bySession;
+    _promptDeliveriesByRequestId = settled.byRequestId;
     final remoteWriter = _parseRemoteWriter(writer, leaseLost: leaseLost);
     _emitState(MonkeyMuxAcpTransportStatus.heldElsewhere, writer: remoteWriter);
     _diagnostics.info(
@@ -2991,15 +3273,15 @@ final class MonkeyMuxAcpTransport
   /// connection, reported in the next hello.
   void _settleDroppedChannel(int? acceptedInputs) {
     if (acceptedInputs == null) return;
-    for (final sessionId in _sentPrompts.keys.toList(growable: false)) {
-      final sent = _sentPrompts[sessionId]!;
+    for (final requestId in _sentPrompts.keys.toList(growable: false)) {
+      final sent = _sentPrompts[requestId]!;
       if (sent.generation != _lastWriterGeneration || sent.settled != null) {
         continue;
       }
-      _sentPrompts[sessionId] = (
+      _sentPrompts[requestId] = (
         generation: sent.generation,
         index: sent.index,
-        requestId: sent.requestId,
+        sessionId: sent.sessionId,
         settled: sent.index < acceptedInputs
             ? AcpInputDelivery.delivered
             : AcpInputDelivery.notSent,
@@ -3007,10 +3289,15 @@ final class MonkeyMuxAcpTransport
     }
   }
 
-  Map<String, AcpInputDelivery> _settlePromptDeliveries(int? acceptedInputs) {
-    final deliveries = <String, AcpInputDelivery>{};
-    for (final MapEntry(key: sessionId, value: sent) in _sentPrompts.entries) {
-      deliveries[sessionId] =
+  ({
+    Map<String, AcpInputDelivery> bySession,
+    Map<Object, AcpInputDelivery> byRequestId,
+  })
+  _settlePromptDeliveries(int? acceptedInputs) {
+    final bySession = <String, AcpInputDelivery>{};
+    final byRequestId = <Object, AcpInputDelivery>{};
+    for (final MapEntry(key: requestId, value: sent) in _sentPrompts.entries) {
+      final delivery =
           sent.settled ??
           (sent.generation == _generation && acceptedInputs != null
               ? (sent.index < acceptedInputs
@@ -3018,13 +3305,16 @@ final class MonkeyMuxAcpTransport
                     : AcpInputDelivery.notSent)
               // Written to a channel that dropped before its fate was known.
               : AcpInputDelivery.unknown);
+      byRequestId[requestId] = delivery;
+      bySession[sent.sessionId] = delivery;
     }
     for (final frame in _pendingInputFrames) {
-      if (frame.prompt case (:final sessionId, requestId: _)?) {
-        deliveries[sessionId] = AcpInputDelivery.notSent;
+      if (frame.prompt case (:final sessionId, :final requestId)?) {
+        byRequestId[requestId] = AcpInputDelivery.notSent;
+        bySession[sessionId] = AcpInputDelivery.notSent;
       }
     }
-    return deliveries;
+    return (bySession: bySession, byRequestId: byRequestId);
   }
 
   void _startHeartbeat() {
@@ -3217,11 +3507,11 @@ final class MonkeyMuxAcpTransport
       }
       if (frame.prompt case (:final sessionId, :final requestId)?) {
         _sentPrompts
-          ..remove(sessionId)
-          ..[sessionId] = (
+          ..remove(requestId)
+          ..[requestId] = (
             generation: _generation,
             index: _channelInputCount,
-            requestId: requestId,
+            sessionId: sessionId,
             settled: null,
           );
         if (_sentPrompts.length > _maxSentPromptSessions) {
@@ -3381,6 +3671,15 @@ final class MonkeyMuxAcpTransport
     if (!_incoming.isClosed) unawaited(_incoming.close());
     if (!_errors.isClosed) unawaited(_errors.close());
     if (!_states.isClosed) unawaited(_states.close());
+    if (!_authBrowserUrls.isClosed) unawaited(_authBrowserUrls.close());
+  }
+
+  void _handleOpenUrl(Map<String, Object?> message) {
+    final rawUrl = message['url'];
+    if (rawUrl is! String) return;
+    final uri = parseSafeAcpAuthUri(rawUrl);
+    if (uri == null || _authBrowserUrls.isClosed) return;
+    _authBrowserUrls.add(uri);
   }
 
   void _emitState(
@@ -3557,13 +3856,12 @@ typedef _InputFrame = ({
   ({String sessionId, Object requestId})? prompt,
 });
 
-/// The newest unanswered prompt of a session, request [requestId] written as
-/// input frame [index] of channel [generation], and its fate once a later
-/// hello settled it.
+/// An unanswered prompt for [sessionId] written as input frame [index] of
+/// channel [generation], and its fate once a later hello settled it.
 typedef _SentPrompt = ({
   int generation,
   int index,
-  Object requestId,
+  String sessionId,
   AcpInputDelivery? settled,
 });
 

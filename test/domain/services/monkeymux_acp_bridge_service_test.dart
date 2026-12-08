@@ -758,6 +758,137 @@ void main() {
       },
       testOn: 'mac-os || linux',
     );
+
+    test('wraps POSIX terminal login with browser shim that emits OSC and cleans up', () async {
+      final home = await Directory.systemTemp.createTemp(
+        'acp-sign-in-browser-home',
+      );
+      addTearDown(() => home.delete(recursive: true));
+      const nonce = '0123456789abcdef0123456789abcdef';
+      final command = buildAcpTerminalAuthCommand(
+        launchFor(
+          launchArgv: const [
+            '/bin/sh',
+            '-c',
+            r'open -a Safari "https://accounts.x.ai/oauth2/device?user_code=A1B2-C3D4" && printf "DIR=%s\n" "$MONKEYMUX_ACP_BROWSER_DIR"; exit 4',
+            'agent',
+          ],
+          args: const [],
+          cwd: home.path,
+        ),
+        isWindows: false,
+        browserNonce: nonce,
+      );
+      final result = await Process.run(
+        '/bin/sh',
+        ['-c', command],
+        environment: {
+          'HOME': home.path,
+          'SHELL': '/bin/sh',
+          'PATH': '/usr/bin:/bin',
+        },
+        includeParentEnvironment: false,
+      );
+      expect(result.exitCode, 4);
+      final stdout = result.stdout as String;
+      expect(
+        stdout,
+        contains(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;'
+          'https://accounts.x.ai/oauth2/device?user_code=A1B2-C3D4\x07',
+        ),
+      );
+      final dirMatch = RegExp(r'DIR=([^\n]+)').firstMatch(stdout);
+      expect(dirMatch, isNotNull);
+      expect(Directory(dirMatch!.group(1)!).existsSync(), isFalse);
+    }, testOn: 'mac-os || linux');
+
+    test(
+      'wraps Windows terminal login with -File browser shim and cleanup',
+      () {
+        const nonce = '0123456789abcdef0123456789abcdef';
+        final command = buildAcpTerminalAuthCommand(
+          launchFor(
+            launchArgv: const ['grok', 'login', '--device-auth'],
+            args: const [],
+            cwd: r'C:\repo',
+          ),
+          isWindows: true,
+          browserNonce: nonce,
+        );
+        expect(command, contains('powershell'));
+        final decoded = decodeEncodedPowerShell(command);
+        expect(decoded, contains('monkeyssh-browser.ps1'));
+        expect(decoded, contains('-File "%~dp0monkeyssh-browser.ps1" %*'));
+        expect(decoded, contains('$acpSignInBrowserOscPrefix$nonce;'));
+        expect(decoded, contains(r'$env:BROWSER=$__flAuthShimBin;'));
+        expect(decoded, contains(r'Remove-Item -LiteralPath $__flAuthShimDir'));
+      },
+    );
+
+    test(
+      'emits open_url wire frames on authBrowserUrls and drops unsafe URLs',
+      () async {
+        final diagnostics = _DecodeDiagnostics();
+        final (:transport, :channel) = await _openHistoryTransport(diagnostics);
+        final received = <Uri>[];
+        final sub = transport.authBrowserUrls.listen(received.add);
+        addTearDown(sub.cancel);
+
+        channel
+          ..addText(
+            _frame({
+              'version': 1,
+              'type': 'open_url',
+              'bridgeId': _bridgeId,
+              'url': 'https://accounts.x.ai/oauth2/device?user_code=TEST-0001',
+            }),
+          )
+          ..addText(
+            _frame({
+              'version': 1,
+              'type': 'open_url',
+              'bridgeId': _bridgeId,
+              'url': 'javascript:alert(1)',
+            }),
+          );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(received, [
+          Uri.parse('https://accounts.x.ai/oauth2/device?user_code=TEST-0001'),
+        ]);
+        expect(transport.supportsPrivateAuthUrlPolling, isFalse);
+
+        late _TestChannel openUrlCapChannel;
+        openUrlCapChannel = _TestChannel(
+          onWrite: (value) {
+            if (_decodeFrame(utf8.encode(value))['type'] != 'hello') return;
+            openUrlCapChannel.addText(
+              _frame({
+                'version': 1,
+                'type': 'hello',
+                'bridgeId': _bridgeId,
+                'clientId': _otherBridgeId,
+                'canSend': true,
+                'capabilities': [monkeyMuxAcpOpenUrlCapability],
+                'bridge': _metadata(),
+              }),
+            );
+          },
+        );
+        final capClient = MockSshClient();
+        when(() => capClient.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => openUrlCapChannel.session);
+        final capTransport = _bridgeService(diagnostics: diagnostics).connect(
+          sessionProvider: () async => _sshSession(capClient),
+          bridgeId: _bridgeId,
+          providerId: 'grok-build',
+          reconnectBackoff: const [],
+        );
+        addTearDown(capTransport.close);
+        await _waitUntil(() => capTransport.isConnected);
+        expect(capTransport.supportsPrivateAuthUrlPolling, isTrue);
+      },
+    );
   });
 
   test('quotes exact provider argv on POSIX and Windows', () {
@@ -1338,6 +1469,177 @@ void main() {
       () => buildMonkeyMuxAcpExecutableProbeCommand(const {'npx; unsafe'}),
       throwsArgumentError,
     );
+    expect(
+      parseMonkeyMuxAcpExecutableProbeOutput(
+        'grok\u001f/Users/demo/.grok/bin/grok\n'
+        'agent\u001f/Users/demo/.grok/bin/agent\n'
+        'cursor-agent\u001fC:/Users/demo/.grok/bin/agent-host.exe\n',
+        const {'grok', 'agent', 'cursor-agent'},
+      ),
+      {'grok': '/Users/demo/.grok/bin/grok'},
+    );
+    expect(
+      buildMonkeyMuxAcpExecutableProbeCommand(const {'cursor-agent', 'agent'}),
+      contains('agent-host'),
+    );
+    expect(
+      buildMonkeyMuxAcpWindowsExecutableProbeScript(const {
+        'cursor-agent',
+        'agent',
+      }),
+      allOf(
+        contains('function __flIsGrok'),
+        contains('agent-host'),
+        contains(
+          r'Get-Command -Name $__flName -All -CommandType Application,ExternalScript',
+        ),
+        contains(r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt"),
+        contains(r"if($__flPath -ne '' -and $__flShadowed){$__flSrc="),
+      ),
+    );
+  });
+
+  test(
+    'Windows ACP executable probe fits within cmd.exe command-length limit',
+    () async {
+      final capturedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        capturedCommands.add(invocation.positionalArguments.single as String);
+        final channel = _TestChannel();
+        scheduleMicrotask(() async {
+          channel.addText(
+            'cursor-agent\u001fC:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd\u001foverride\n'
+            '$acpExecutableProbeCompleteMarker\n',
+          );
+          await channel.remoteClose();
+        });
+        return channel.session;
+      });
+      final session = _sshSession(client, connectionId: 1851, windows: true);
+
+      final result = await loadAcpRemoteExecutableProbeResult(session);
+
+      expect(capturedCommands, hasLength(1));
+      final command = capturedCommands.single;
+      // Windows OpenSSH runs exec commands via `cmd.exe /c`, which rejects
+      // command lines longer than 8,191 characters.
+      expect(command.length, lessThanOrEqualTo(8191));
+      final script = decodeEncodedPowerShell(command);
+      expect(script, contains("'cursor-agent'"));
+      expect(script, contains("'agent'"));
+      expect(script, contains('MUSE_CODE_EXECUTABLE'));
+      expect(script, contains('function __flIsGrok'));
+      expect(script, contains(acpExecutableProbeCompleteMarker));
+      expect(result.paths, {
+        'cursor-agent':
+            'C:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd',
+      });
+      expect(result.overrides, {'cursor-agent'});
+
+      // Also verify direct encoding with the full built-in executable list and
+      // Muse override stays well below the cmd.exe limit.
+      final allBuiltinExecutables = <String>{
+        for (final provider in acpBuiltinProviders) ...[
+          ...provider.executableProbe.candidateExecutableNames,
+          ...provider.executableProbe.requiredExecutableNames,
+          if (provider.adapterFallbackCommand case final fallback?)
+            fallback.executable,
+        ],
+        'npm',
+      };
+      final allOverrideVars = <String, String>{
+        for (final provider in acpBuiltinProviders)
+          ...provider.executableProbe.executableOverrideEnvironmentVariables,
+      };
+      final directCommand = buildCompactWindowsPowerShellCommand(
+        buildMonkeyMuxAcpWindowsExecutableProbeScript(
+          allBuiltinExecutables,
+          overrideVariables: allOverrideVars,
+        ),
+      );
+      expect(directCommand.length, lessThanOrEqualTo(8191));
+    },
+  );
+
+  test('ACP executable probe continues past Grok aliases to find coexisting Cursor and marks shadowed hits', () async {
+    if (Platform.isWindows) return;
+    final shells = ['/bin/bash', if (File('/bin/zsh').existsSync()) '/bin/zsh'];
+    final root = Directory(
+      (await Directory.systemTemp.createTemp('acp-grok-cursor-coexist-'))
+          .resolveSymbolicLinksSync(),
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final grokBin = Directory('${root.path}/.grok/bin')
+      ..createSync(recursive: true);
+    final localBin = Directory('${root.path}/.local/bin')
+      ..createSync(recursive: true);
+    final agentHost = File('${grokBin.path}/agent-host')
+      ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+    await Process.run('chmod', ['+x', agentHost.path]);
+    Link('${grokBin.path}/grok').createSync(agentHost.path);
+    Link('${grokBin.path}/cursor-agent').createSync(agentHost.path);
+    Link('${grokBin.path}/agent').createSync(agentHost.path);
+
+    final realCursor = File('${localBin.path}/cursor-agent')
+      ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+    final realAgent = File('${localBin.path}/agent')
+      ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+    await Process.run('chmod', ['+x', realCursor.path, realAgent.path]);
+
+    const requested = {'grok', 'cursor-agent', 'agent'};
+    final command = buildMonkeyMuxAcpExecutableProbeCommand(requested);
+    for (final shell in shells) {
+      final result = await Process.run(
+        shell,
+        ['-c', command],
+        environment: {
+          'HOME': root.path,
+          'SHELL': shell,
+          'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+        },
+        includeParentEnvironment: false,
+      );
+      expect(result.exitCode, 0, reason: '$shell: ${result.stderr}');
+      final parsed = parseMonkeyMuxAcpExecutableProbeResult(
+        result.stdout as String,
+        requested,
+      );
+      expect(parsed.paths, {
+        'grok': '${grokBin.path}/grok',
+        'cursor-agent': '${localBin.path}/cursor-agent',
+        'agent': '${localBin.path}/agent',
+      }, reason: shell);
+      // Shadowed Cursor aliases are flagged as overrides so terminal auth
+      // recovery preserves their absolute path instead of invoking Grok.
+      expect(parsed.overrides, {'cursor-agent', 'agent'}, reason: shell);
+    }
+
+    // Without Grok aliases ahead of Cursor, Cursor stays a normal PATH hit.
+    Link('${grokBin.path}/cursor-agent').deleteSync();
+    Link('${grokBin.path}/agent').deleteSync();
+    final unshadowed = await Process.run(
+      '/bin/bash',
+      ['-c', command],
+      environment: {
+        'HOME': root.path,
+        'SHELL': '/bin/bash',
+        'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+      },
+      includeParentEnvironment: false,
+    );
+    expect(unshadowed.exitCode, 0, reason: '${unshadowed.stderr}');
+    final unshadowedParsed = parseMonkeyMuxAcpExecutableProbeResult(
+      unshadowed.stdout as String,
+      requested,
+    );
+    expect(
+      unshadowedParsed.paths['cursor-agent'],
+      '${localBin.path}/cursor-agent',
+    );
+    expect(unshadowedParsed.overrides, isEmpty);
   });
 
   group('ACP support check', () {

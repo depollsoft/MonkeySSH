@@ -220,6 +220,162 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         expect(agentToolForBinaryName('gemini.cmd'), isNull);
         expect(agentToolForBinaryName('gemini-cli'), isNull);
       });
+
+      test('recognizes Grok Build 2.0 agent-host binaries and ignores Grok cursor-agent aliases', () async {
+        expect(agentToolForBinaryName('agent-host'), AgentLaunchTool.grokBuild);
+        expect(
+          agentToolForBinaryName('agent-host-2.0.13-macos-aarch64'),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          parseInstalledAgentTools(
+            '/Users/dev/.grok/bin/grok\n'
+            '/Users/dev/.grok/bin/cursor-agent\n',
+          ),
+          {AgentLaunchTool.grokBuild},
+        );
+        final windowsToolScript = buildWindowsAgentToolDetectionScript();
+        expect(
+          windowsToolScript,
+          allOf(
+            contains('function __flIsGrok'),
+            contains('agent-host'),
+            contains(
+              r'Get-Command -Name $__flName -All -CommandType Application,ExternalScript',
+            ),
+            contains(r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt"),
+          ),
+        );
+        expect(
+          buildCompactWindowsPowerShellCommand(windowsToolScript).length,
+          lessThanOrEqualTo(8191),
+        );
+        expect(
+          preferredInstalledAgentExecutable(
+            AgentLaunchTool.cursorAgent,
+            'C:/Users/dev/.grok/bin/cursor-agent.exe\n'
+            'C:/Users/dev/.local/bin/cursor-agent.cmd\n',
+          ),
+          r'C:\Users\dev\.local\bin\cursor-agent.cmd',
+        );
+
+        if (!Platform.isWindows) {
+          final root = Directory(
+            (await Directory.systemTemp.createTemp('tmux-grok-alias-test-'))
+                .resolveSymbolicLinksSync(),
+          );
+          addTearDown(() => root.delete(recursive: true));
+          final localBin = Directory('${root.path}/.local/bin')
+            ..createSync(recursive: true);
+          final grokBin = Directory('${root.path}/.grok/bin')
+            ..createSync(recursive: true);
+          final agentHost = File('${grokBin.path}/agent-host')
+            ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+          await Process.run('chmod', ['+x', agentHost.path]);
+          Link('${grokBin.path}/grok').createSync(agentHost.path);
+          Link('${grokBin.path}/cursor-agent').createSync(agentHost.path);
+          Link('${localBin.path}/grok').createSync(agentHost.path);
+          Link('${localBin.path}/cursor-agent').createSync(agentHost.path);
+
+          final result = await Process.run(
+            'bash',
+            ['-c', buildAgentToolDetectionCommand()],
+            environment: {
+              'HOME': root.path,
+              'PATH': '${localBin.path}:/usr/bin:/bin',
+              'SHELL': '/bin/bash',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          final detected = parseInstalledAgentTools(result.stdout as String);
+          expect(detected, contains(AgentLaunchTool.grokBuild));
+          expect(detected, isNot(contains(AgentLaunchTool.cursorAgent)));
+
+          // When Grok's cursor-agent alias precedes a genuine Cursor binary on
+          // PATH, detection continues searching later directories and preserves
+          // the accepted absolute path for launches.
+          Link('${localBin.path}/cursor-agent').deleteSync();
+          final realCursor = File('${localBin.path}/cursor-agent')
+            ..writeAsStringSync('#!/bin/sh\nexit 0\n');
+          await Process.run('chmod', ['+x', realCursor.path]);
+          final shells = [
+            '/bin/bash',
+            if (File('/bin/zsh').existsSync()) '/bin/zsh',
+          ];
+          for (final shell in shells) {
+            final coexistResult = await Process.run(
+              shell,
+              ['-c', buildAgentToolDetectionCommand()],
+              environment: {
+                'HOME': root.path,
+                'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+                'SHELL': shell,
+              },
+              includeParentEnvironment: false,
+            );
+            expect(
+              coexistResult.exitCode,
+              0,
+              reason: '$shell: ${coexistResult.stderr}',
+            );
+            final coexistOutput = coexistResult.stdout as String;
+            final coexistDetected = parseInstalledAgentTools(coexistOutput);
+            expect(
+              coexistDetected,
+              containsAll([
+                AgentLaunchTool.grokBuild,
+                AgentLaunchTool.cursorAgent,
+              ]),
+              reason: shell,
+            );
+            expect(
+              preferredInstalledAgentExecutable(
+                AgentLaunchTool.cursorAgent,
+                coexistOutput,
+              ),
+              '${localBin.path}/cursor-agent',
+              reason: shell,
+            );
+          }
+
+          // Verify the tmux active-session awk matcher classifies Grok
+          // agent-host and .grok/bin/cursor-agent processes as grok rather than
+          // cursor-agent while keeping genuine cursor-agent intact.
+          final metadataCommand = buildAgentActiveSessionMetadataCommand(const {
+            100,
+          });
+          final awkStart = metadataCommand.indexOf('awk -v panes=');
+          final awkEnd = metadataCommand.indexOf("}')", awkStart) + 2;
+          final awkSnippet = metadataCommand.substring(awkStart, awkEnd);
+          final awkResult = await Process.run('sh', [
+            '-c',
+            '''
+sep=\$(printf "\\037")
+pane_pids="100"
+ps_output='100 1 zsh -zsh
+201 100 agent-host /home/dev/.grok/bin/cursor-agent --resume grok-1
+202 100 agent-host-2.0. cursor-agent --resume grok-2
+203 100 cursor-agent /home/dev/.grok/bin/cursor-agent --resume grok-3
+204 100 cursor-agent /usr/local/bin/cursor-agent --resume cursor-1'
+printf '%s\\n' "\$ps_output" | $awkSnippet
+''',
+          ]);
+          expect(awkResult.exitCode, 0, reason: '${awkResult.stderr}');
+          final rows = (awkResult.stdout as String)
+              .trim()
+              .split('\n')
+              .map((line) => line.split('\x1f'))
+              .toList();
+          final toolByPid = {for (final row in rows) row[1]: row[2]};
+          expect(toolByPid, {
+            '201': 'grok',
+            '202': 'grok',
+            '203': 'grok',
+            '204': 'cursor-agent',
+          });
+        }
+      });
     });
 
     group('Copilot active session metadata', () {
@@ -903,16 +1059,21 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           (_) async => const TerminalClientCommandResult(
             output:
                 'C:/tools/opencode2.exe\n'
-                'C:/tools/github-copilot.cmd\n',
+                'C:/tools/github-copilot.cmd\n'
+                'C:/Users/dev/.local/bin/cursor-agent.cmd\n',
             exitCode: 0,
           ),
         );
 
         final tools = await service.detectInstalledAgentTools(session);
-        expect(tools, {AgentLaunchTool.openCode, AgentLaunchTool.copilotCli});
+        expect(tools, {
+          AgentLaunchTool.openCode,
+          AgentLaunchTool.copilotCli,
+          AgentLaunchTool.cursorAgent,
+        });
 
-        // Both secondary-only tools resolve from the detection cache with no
-        // extra remote round-trip.
+        // Both secondary-only tools and shadowed-path Cursor resolve from the
+        // detection cache with no extra remote round-trip.
         expect(
           await service.resolveAgentToolExecutable(
             session,
@@ -926,6 +1087,13 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
             AgentLaunchTool.copilotCli,
           ),
           'github-copilot',
+        );
+        expect(
+          await service.resolveAgentToolExecutable(
+            session,
+            AgentLaunchTool.cursorAgent,
+          ),
+          r'C:\Users\dev\.local\bin\cursor-agent.cmd',
         );
         verify(
           () => monkeyMux.runClientCommand(

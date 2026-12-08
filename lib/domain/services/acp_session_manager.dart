@@ -33,6 +33,7 @@ import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_auth_browser_service.dart';
 import 'acp_auth_status_tracker.dart';
 import 'acp_background_work_tracker.dart';
 import 'acp_bridge_connector.dart';
@@ -221,6 +222,12 @@ extension _FirstWhereOrNull on List<AcpSessionState> {
 final ValueListenable<AcpTerminalDisplay?> _unknownTerminalDisplay =
     ValueNotifier<AcpTerminalDisplay?>(null);
 
+/// Factory creating an [AcpAuthBrowserSession] for [hostId] during an active
+/// `agent` authentication flow.
+typedef AcpAuthBrowserSessionFactory = AcpAuthBrowserSession Function(
+  int hostId,
+);
+
 /// Manages multiple simultaneous ACP sessions across hosts and providers.
 ///
 /// Each session runs in an isolated failure domain: one failed SSH connection,
@@ -237,6 +244,7 @@ class AcpSessionManager {
     AcpMcpServerService? mcpServerService,
     AcpCustomProviderLookup? customProviders,
     AcpModelProviderStore? modelProviders,
+    AcpAuthBrowserSessionFactory? authBrowserSessionFactory,
     AcpConcurrencyPolicy concurrencyPolicy = const AcpConcurrencyPolicy(),
     DiagnosticsLogger? diagnostics,
     AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
@@ -251,6 +259,8 @@ class AcpSessionManager {
        _mcpServerService = mcpServerService,
        _customProviders = customProviders,
        _modelProviders = modelProviders,
+       _authBrowserSessionFactory =
+           authBrowserSessionFactory ?? ((_) => AcpAuthBrowserSession()),
        _policy = concurrencyPolicy,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance,
        _telemetry = telemetry,
@@ -266,6 +276,10 @@ class AcpSessionManager {
   final AcpMcpServerService? _mcpServerService;
   final AcpCustomProviderLookup? _customProviders;
   final AcpModelProviderStore? _modelProviders;
+  final AcpAuthBrowserSessionFactory _authBrowserSessionFactory;
+
+  AcpAuthBrowserSession _createAuthBrowserSession(int hostId) =>
+      _authBrowserSessionFactory(hostId);
   final AcpConcurrencyPolicy _policy;
   final DiagnosticsLogger _diagnostics;
   final AcpTelemetrySink _telemetry;
@@ -1724,12 +1738,14 @@ class AcpSessionManager {
     AcpSessionKey key,
     AcpAuthMethod method, {
     AcpRequestCancellation? cancellation,
+    void Function(AcpAuthBrowserLaunch launch)? onBrowserLaunch,
   }) async {
     final controller = _controllerFor(key);
     if (controller == null) return _untrackedSessionError;
     final error = await controller.authenticateWithMethod(
       method,
       cancellation: cancellation,
+      onBrowserLaunch: onBrowserLaunch,
     );
     if (error == null) controller.clearAuthenticationRequired();
     return error;
@@ -4524,17 +4540,20 @@ class _BridgeAttachment {
       _session.transportStates;
   Stream<MonkeyMuxAcpBridgeException> get transportErrors =>
       _session.transportErrors;
+  Stream<Uri> get authBrowserUrls => _session.authBrowserUrls;
   AcpInitializeResult? get initialization => _initialization;
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
+  bool get supportsPrivateAuthUrlPolling =>
+      _session.supportsPrivateAuthUrlPolling;
   bool get isTransportConnected => _session.isTransportConnected;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
   bool reconnectNow({bool resetAttempts = false}) =>
       _session.reconnectNow(resetAttempts: resetAttempts);
   Future<void> waitForReplay() => _session.waitForReplay();
   Future<MonkeyMuxAcpBridgeMetadata> readStatus() => _session.readStatus();
-  AcpInputDelivery promptDelivery(String sessionId) =>
-      _session.promptDelivery(sessionId);
+  AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) =>
+      _session.promptDelivery(sessionId, requestId: requestId);
 
   /// The capability service bound to this attachment's client, or `null` when
   /// no same-host filesystem/terminal binding was available at initialize
@@ -4711,6 +4730,32 @@ class AcpPromptFailedMidTurnException implements Exception {
   String toString() => 'The agent failed the prompt after starting it.';
 }
 
+const Set<String> _kKnownAntigravityAgentNames = <String>{
+  'antigravity',
+  'antigravity acp server',
+  'antigravity-acp',
+  'antigravity-cli',
+  'google-antigravity',
+  'google antigravity',
+  'agy',
+};
+
+bool _isAcpAntigravityProvider({
+  String? providerId,
+  AcpImplementation? agentInfo,
+}) {
+  if (providerId == AcpBuiltinProviderIds.antigravity) return true;
+  final name = agentInfo?.name.trim().toLowerCase() ?? '';
+  return _kKnownAntigravityAgentNames.contains(name);
+}
+
+bool _supportsConcurrentV1PromptSteer({
+  String? providerId,
+  AcpImplementation? agentInfo,
+}) =>
+    isAcpCopilotProvider(providerId: providerId, agentInfo: agentInfo) ||
+    _isAcpAntigravityProvider(providerId: providerId, agentInfo: agentInfo);
+
 class _QueuedAcpPrompt {
   _QueuedAcpPrompt({
     required this.content,
@@ -4724,6 +4769,75 @@ class _QueuedAcpPrompt {
   String idempotencyKey;
   int encodedBytes;
   final Completer<AcpPromptResult> completer = Completer<AcpPromptResult>();
+}
+
+final class _ConcurrentV1Turn {
+  _ConcurrentV1Turn({
+    required this.attachment,
+    required this.sessionId,
+    this.detachedOrigin = false,
+  }) : _remoteActive = detachedOrigin;
+
+  final _BridgeAttachment attachment;
+  final String sessionId;
+  final bool detachedOrigin;
+  final Set<int> activeSeqs = <int>{};
+  final Completer<void> allSettled = Completer<void>();
+
+  bool _remoteActive;
+  int _nextSeq = 0;
+  int _outcomeSeq = 0;
+  AcpPromptResult? finalResult;
+  AcpSessionError? lastError;
+  bool hadError = false;
+  bool finalized = false;
+
+  bool get hasOutcome => _outcomeSeq > 0;
+
+  int register() {
+    final seq = ++_nextSeq;
+    activeSeqs.add(seq);
+    return seq;
+  }
+
+  bool hasOlderInFlight(int seq) => activeSeqs.any((active) => active < seq);
+
+  void recordResult(int seq, AcpPromptResult result) {
+    if (seq >= _outcomeSeq) {
+      _outcomeSeq = seq;
+      finalResult = result;
+      lastError = null;
+    }
+  }
+
+  void recordError(int seq, AcpSessionError error) {
+    hadError = true;
+    if (seq >= _outcomeSeq) {
+      _outcomeSeq = seq;
+      lastError = error;
+      finalResult = null;
+    }
+  }
+
+  void markRemoteIdle() {
+    _remoteActive = false;
+    _completeIfSettled();
+  }
+
+  bool finish(int seq) {
+    activeSeqs.remove(seq);
+    return _completeIfSettled();
+  }
+
+  bool _completeIfSettled() {
+    if (_remoteActive || activeSeqs.isNotEmpty) {
+      return false;
+    }
+    if (!allSettled.isCompleted) {
+      allSettled.complete();
+    }
+    return true;
+  }
 }
 
 final class _V2TurnOutcome {
@@ -5750,10 +5864,12 @@ class _SessionController {
   var _promptActive = false;
   Completer<void>? _promptDrainDone;
   _QueuedAcpPrompt? _activePrompt;
+  _ConcurrentV1Turn? _concurrentV1Turn;
   var _activeTurnToken = 0;
   var _detachedTurnInFlight = false;
   var _detachedTurnObservedIdle = false;
   var _detachedTurnRefreshesSetup = true;
+  Completer<void>? _detachedTurnIdleCompleter;
   Timer? _detachedTurnStatusTimer;
   Timer? _recentPersistTimer;
   var _detachedTurnMonitorGeneration = 0;
@@ -6398,10 +6514,15 @@ class _SessionController {
   /// Sends `authenticate` for an advertised `agent` [method] on the live
   /// connection, bounded by [acpAgentAuthenticationTimeout].
   ///
+  /// Intercepted remote browser-open URLs (from MonkeyMux's `$BROWSER`/`open`
+  /// shims or Grok's `_x.ai/auth/get_url`) are opened on this device with
+  /// transparent SSH loopback forwarding for OAuth callbacks.
+  ///
   /// Completes with `null` on success or a safe error; never throws.
   Future<AcpSessionError?> authenticateWithMethod(
     AcpAuthMethod method, {
     AcpRequestCancellation? cancellation,
+    void Function(AcpAuthBrowserLaunch launch)? onBrowserLaunch,
   }) async {
     final advertised =
         _knownInitialization?.authMethods ?? const <AcpAuthMethod>[];
@@ -6427,6 +6548,81 @@ class _SessionController {
       'authenticate_start',
       fields: {'hostId': _key.hostId},
     );
+    final browserSession = _manager._createAuthBrowserSession(_key.hostId);
+    final openedUrls = <String>{};
+    var authFinished = false;
+    var receivedBrowserUrl = false;
+
+    Future<void> handleAuthUrl(Uri uri, {String? userCode}) async {
+      final safeUri = parseSafeAcpAuthUri(uri.toString());
+      if (safeUri == null || authFinished || _disposed) return;
+      final urlKey = safeUri.toString();
+      if (!openedUrls.add(urlKey)) return;
+      receivedBrowserUrl = true;
+      final resolvedCode = _resolveAuthUserCode(
+        safeUri,
+        explicitCode: userCode,
+      );
+      final openResult = await browserSession.openUrl(safeUri);
+      void emitLaunch(AcpAuthBrowserOpenResult result) {
+        if (authFinished || _disposed) return;
+        onBrowserLaunch?.call(
+          AcpAuthBrowserLaunch(
+            uri: safeUri,
+            launched: result.launched,
+            hasLoopbackTarget: result.hasLoopbackTarget,
+            loopbackForwarded: result.loopbackForwarded,
+            loopbackBindFailed: result.loopbackBindFailed,
+            usedInAppBrowser: result.usedInAppBrowser,
+            userCode: resolvedCode,
+            reopen: () async {
+              final retry = await browserSession.openUrl(safeUri);
+              emitLaunch(retry);
+              return retry.launched;
+            },
+          ),
+        );
+      }
+
+      emitLaunch(openResult);
+    }
+
+    final browserUrlSub = attachment.authBrowserUrls.listen((uri) {
+      unawaited(
+        handleAuthUrl(uri).catchError((Object _) {
+          // Opening a browser is best-effort.
+        }),
+      );
+    });
+
+    final shouldPollGrokAuthUrl =
+        attachment.supportsPrivateAuthUrlPolling &&
+        (_key.providerId == acpGrokBuildProvider.id ||
+            method.id == 'grok.com' ||
+            (_knownInitialization?.agentCapabilities.meta.keys.any(
+                  (key) => key.startsWith('x.ai/'),
+                ) ??
+                false));
+    final pollStop = Completer<void>();
+    AcpRequestCancellation? activePollCancel;
+    void stopPolling() {
+      if (!pollStop.isCompleted) pollStop.complete();
+      activePollCancel?.cancel();
+    }
+
+    if (shouldPollGrokAuthUrl) {
+      unawaited(
+        _pollGrokAuthUrl(
+          stop: pollStop.future,
+          shouldStop: () => authFinished || _disposed || receivedBrowserUrl,
+          onActivePollCancel: (cancel) => activePollCancel = cancel,
+          onUrl: handleAuthUrl,
+        ).catchError((Object _) {
+          // Best-effort Grok URL polling never fails authentication.
+        }),
+      );
+    }
+
     try {
       await attachment.client.authenticate(
         method.id,
@@ -6461,7 +6657,75 @@ class _SessionController {
         ),
         _ => _mapClientError(error),
       };
+    } finally {
+      authFinished = true;
+      stopPolling();
+      await browserUrlSub.cancel();
+      await browserSession.close();
     }
+  }
+
+  /// Polls Grok's `_x.ai/auth/get_url` extension method during an active
+  /// `authenticate` call so device-code and OIDC URLs open on this device even
+  /// on macOS/Windows hosts where Grok's native browser crate bypasses
+  /// `$BROWSER` and `PATH`.
+  Future<void> _pollGrokAuthUrl({
+    required Future<void> stop,
+    required bool Function() shouldStop,
+    required void Function(AcpRequestCancellation? cancel) onActivePollCancel,
+    required Future<void> Function(Uri uri, {String? userCode}) onUrl,
+  }) async {
+    const initialDelay = Duration(milliseconds: 250);
+    const pollInterval = Duration(milliseconds: 400);
+    const maxAttempts = 40;
+    await Future.any<void>([Future<void>.delayed(initialDelay), stop]);
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      if (shouldStop()) return;
+      final pollCancel = AcpRequestCancellation();
+      onActivePollCancel(pollCancel);
+      try {
+        final response = await attachment.client.connection.request(
+          '_x.ai/auth/get_url',
+          params: const <String, Object?>{},
+          timeout: const Duration(seconds: 3),
+          cancellation: pollCancel,
+        );
+        if (shouldStop()) return;
+        final map = AcpJson.object(response);
+        final rawUrl = map?['auth_url'];
+        if (rawUrl is String) {
+          final uri = parseSafeAcpAuthUri(rawUrl);
+          if (uri != null) {
+            final rawCode = map?['short_code'] ?? map?['user_code'];
+            await onUrl(uri, userCode: rawCode is String ? rawCode : null);
+            return;
+          }
+        }
+      } on AcpRemoteException catch (error) {
+        // Method not found (-32601) means this agent version does not expose
+        // `_x.ai/auth/get_url`; stop polling immediately.
+        if (error.code == -32601) return;
+      } on Object {
+        if (shouldStop()) return;
+      } finally {
+        onActivePollCancel(null);
+      }
+      if (shouldStop()) return;
+      await Future.any<void>([Future<void>.delayed(pollInterval), stop]);
+    }
+  }
+
+  static String? _resolveAuthUserCode(Uri uri, {String? explicitCode}) {
+    final candidate = (explicitCode ?? uri.queryParameters['user_code'])
+        ?.trim();
+    if (candidate == null || candidate.isEmpty || candidate.length > 64) {
+      return null;
+    }
+    for (var i = 0; i < candidate.length; i++) {
+      final code = candidate.codeUnitAt(i);
+      if (code < 0x20 || code == 0x7f) return null;
+    }
+    return candidate;
   }
 
   /// Builds the interactive login for an advertised `terminal` [method], or
@@ -8146,6 +8410,19 @@ class _SessionController {
     _state = _state.copyWith(liveTools: tools..[id] = next);
   }
 
+  bool _isRootOutputNotification(AcpSessionNotification notification) {
+    final update = notification.update;
+    return notification.sessionId == _key.acpSessionId &&
+        (update is AcpToolCallUpdate ||
+            update is AcpToolCallContentChunkUpdate ||
+            update is AcpTerminalUpdate ||
+            update is AcpTerminalOutputChunkUpdate ||
+            update.kind == 'agent_message_chunk' ||
+            update.kind == 'agent_thought_chunk' ||
+            update.kind == 'agent_message' ||
+            update.kind == 'agent_thought');
+  }
+
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     // Judged on arrival: publication may be held for other reasons, such as
     // reattaching to a running turn, while its new output is still live.
@@ -8153,6 +8430,9 @@ class _SessionController {
         _loadingTimelineBuilder != null ||
         _isActivelyLoadingSession) {
       _historicalNotifications[notification] = true;
+    }
+    if (_isRootOutputNotification(notification)) {
+      _rootOutputRevision++;
     }
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
@@ -8421,17 +8701,6 @@ class _SessionController {
     bool toTimeline = true,
   }) {
     final update = notification.update;
-    if (notification.sessionId == _key.acpSessionId &&
-        (update is AcpToolCallUpdate ||
-            update is AcpToolCallContentChunkUpdate ||
-            update is AcpTerminalUpdate ||
-            update is AcpTerminalOutputChunkUpdate ||
-            update.kind == 'agent_message_chunk' ||
-            update.kind == 'agent_thought_chunk' ||
-            update.kind == 'agent_message' ||
-            update.kind == 'agent_thought')) {
-      _rootOutputRevision++;
-    }
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
@@ -9089,12 +9358,449 @@ class _SessionController {
         sessionId: sessionId,
       );
     }
+    if (_supportsConcurrentV1PromptSteer(
+      providerId: _key.providerId,
+      agentInfo: steerAttachment.initialization?.agentInfo,
+    )) {
+      return _steerViaConcurrentV1Prompt(
+        queued,
+        steerAttachment: steerAttachment,
+        sessionId: sessionId,
+      );
+    }
     return _interruptAndSteerQueuedPrompt(
       queued,
       steerAttachment: steerAttachment,
       sessionId: sessionId,
       expectedTurnToken: expectedTurnToken,
     );
+  }
+
+  Future<AcpSteeringOutcome?> _steerViaConcurrentV1Prompt(
+    _QueuedAcpPrompt queued, {
+    required _BridgeAttachment steerAttachment,
+    required String sessionId,
+  }) async {
+    if (_isAcpAntigravityProvider(
+          providerId: _key.providerId,
+          agentInfo: steerAttachment.initialization?.agentInfo,
+        ) &&
+        (_state.pendingPermissions.isNotEmpty ||
+            _state.pendingElicitations.isNotEmpty)) {
+      return AcpSteeringOutcome.declined;
+    }
+    var turn = _concurrentV1Turn;
+    Completer<void>? detachedDrainDone;
+    if (turn == null ||
+        !identical(turn.attachment, steerAttachment) ||
+        turn.sessionId != sessionId ||
+        turn.allSettled.isCompleted) {
+      if (!_detachedTurnInFlight || _promptActive) {
+        return AcpSteeringOutcome.declined;
+      }
+      turn = _ConcurrentV1Turn(
+        attachment: steerAttachment,
+        sessionId: sessionId,
+        detachedOrigin: true,
+      );
+      detachedDrainDone = Completer<void>();
+      _concurrentV1Turn = turn;
+      _promptActive = true;
+      _promptDrainDone = detachedDrainDone;
+    }
+    final seq = turn.register();
+    if (detachedDrainDone != null) {
+      unawaited(_finishDetachedConcurrentV1Turn(turn, detachedDrainDone));
+    }
+
+    final messageId = queued.localMessageId;
+    _applyReceivedSessionUpdates();
+    _timelineBuilder.expectSteerEcho(messageId, queued.content);
+    // Reserve the user message's position before writing so reply chunks that
+    // arrive before onSent cannot appear above it.
+    final dispatchedTimeline = _timelineBuilder.markLocalUserPromptSent(
+      messageId,
+    );
+    _update(
+      (s) => s.copyWith(
+        steeringMessageId: messageId,
+        timeline: dispatchedTimeline,
+      ),
+    );
+    final outputAtDispatch = _rootOutputRevision;
+    var sent = false;
+    Object? requestId;
+    int? outputAtError;
+    final dispatched = Completer<bool>();
+
+    final rpcFuture = steerAttachment.client.prompt(
+      sessionId: sessionId,
+      content: queued.content,
+      onRequestId: (id) => requestId = id,
+      onSent: () {
+        sent = true;
+        if (_promptQueue.remove(queued)) {
+          _queuedPromptBytes -= queued.encodedBytes;
+        }
+        _activePrompt = queued;
+        if (!_disposed) {
+          _update(
+            (s) => s.copyWith(
+              clearSteeringMessageId: true,
+              lastActivityAt: _clock(),
+            ),
+          );
+        }
+        if (!dispatched.isCompleted) {
+          dispatched.complete(true);
+        }
+      },
+      onErrorReceived: (_) {
+        outputAtError ??= _rootOutputRevision;
+      },
+    );
+
+    unawaited(
+      _awaitConcurrentV1Steer(
+        rpcFuture,
+        turn: turn,
+        seq: seq,
+        queued: queued,
+        steerAttachment: steerAttachment,
+        outputAtDispatch: outputAtDispatch,
+        getOutputAtError: () => outputAtError,
+        wasSent: () => sent,
+        getRequestId: () => requestId,
+        dispatched: dispatched,
+      ),
+    );
+    final wasDispatched = await dispatched.future;
+    if (wasDispatched) {
+      return AcpSteeringOutcome.injected;
+    }
+    return _promptQueue.contains(queued) ? AcpSteeringOutcome.declined : null;
+  }
+
+  Future<void> _awaitConcurrentV1Steer(
+    Future<AcpPromptResult> rpcFuture, {
+    required _ConcurrentV1Turn turn,
+    required int seq,
+    required _QueuedAcpPrompt queued,
+    required _BridgeAttachment steerAttachment,
+    required int outputAtDispatch,
+    required int? Function() getOutputAtError,
+    required bool Function() wasSent,
+    required Object? Function() getRequestId,
+    required Completer<bool> dispatched,
+  }) async {
+    final messageId = queued.localMessageId;
+    try {
+      final result = await rpcFuture;
+      if (!dispatched.isCompleted) {
+        if (_promptQueue.remove(queued)) {
+          _queuedPromptBytes -= queued.encodedBytes;
+        }
+        if (!_disposed) {
+          _update(
+            (s) => s.copyWith(
+              clearSteeringMessageId: true,
+              lastActivityAt: _clock(),
+            ),
+          );
+        }
+        dispatched.complete(true);
+      }
+      turn.recordResult(seq, result);
+      if (turn.finish(seq) && !turn.detachedOrigin) {
+        _finalizeConcurrentV1Turn(turn, steerAttachment);
+      }
+      if (!queued.completer.isCompleted) {
+        queued.completer.complete(result);
+      }
+    } on Object catch (error, stackTrace) {
+      if (!wasSent()) {
+        if (turn.finish(seq) && !turn.detachedOrigin) {
+          _finalizeConcurrentV1Turn(turn, steerAttachment);
+        }
+        _timelineBuilder.forgetSteerEcho(messageId);
+        AcpTimeline? timeline;
+        if (!_promptQueue.contains(queued)) {
+          if (!queued.completer.isCompleted) {
+            queued.completer.completeError(
+              isHeldElsewhere
+                  ? const AcpInputHeldElsewhereException(
+                      delivery: AcpInputDelivery.notSent,
+                    )
+                  : const AcpPromptNotSentException(),
+              stackTrace,
+            );
+          }
+          timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+        } else {
+          timeline = _timelineBuilder.restoreQueuedUserPrompt(
+            messageId,
+            queueOrder: [for (final item in _promptQueue) item.localMessageId],
+          );
+        }
+        if (!_disposed) {
+          _update(
+            (s) => s.copyWith(clearSteeringMessageId: true, timeline: timeline),
+          );
+        }
+        if (!dispatched.isCompleted) {
+          dispatched.complete(false);
+        }
+        return;
+      }
+      _handlePromptError(
+        queued,
+        steerAttachment,
+        error,
+        stackTrace,
+        sent: true,
+        outputAtDispatch: outputAtDispatch,
+        outputAtError: getOutputAtError(),
+        requestId: getRequestId(),
+        turn: turn,
+        seq: seq,
+      );
+    }
+  }
+
+  void _handlePromptError(
+    _QueuedAcpPrompt queued,
+    _BridgeAttachment promptAttachment,
+    Object error,
+    StackTrace stackTrace, {
+    required bool sent,
+    required int outputAtDispatch,
+    int? outputAtError,
+    Object? requestId,
+    _ConcurrentV1Turn? turn,
+    int seq = 0,
+  }) {
+    if (error is AcpRemoteException &&
+        AcpCopilotEventBridge.isDeadSessionError(error)) {
+      promptAttachment.markTerminated();
+    }
+    final detached =
+        !identical(attachment, promptAttachment) ||
+        !_holdsAttachment ||
+        !_state.attached ||
+        _state.status == AcpConnectionStatus.detached;
+    // A request that never started writing was not in flight.
+    final detachedInFlight = sent && detached;
+    if (detachedInFlight) {
+      _diagnostics.info(
+        'acp.session',
+        'prompt_detached_in_flight',
+        fields: {'queuedPromptCount': _promptQueue.length},
+      );
+    }
+    // Another device took the input. That is no failure of this view,
+    // whether or not the prompt started writing.
+    if (detached && isHeldElsewhere) {
+      if (turn != null && turn.finish(seq) && !turn.detachedOrigin) {
+        _finalizeConcurrentV1Turn(turn, promptAttachment);
+      }
+      _completeHeldElsewherePrompt(
+        queued,
+        promptAttachment,
+        neverSent: !sent,
+        requestId: requestId,
+      );
+      return;
+    }
+    if (detachedInFlight) {
+      if (turn != null && turn.finish(seq) && !turn.detachedOrigin) {
+        _finalizeConcurrentV1Turn(turn, promptAttachment);
+      }
+      if (!queued.completer.isCompleted) {
+        queued.completer.completeError(error, stackTrace);
+      }
+      return;
+    }
+    if (error is AcpRequestCancelledException) {
+      // The prompt reached the agent and its turn was cancelled: end it
+      // like a `cancelled` stop instead of rolling back as a failure.
+      const result = AcpPromptResult(stopReason: AcpStopReason.cancelled);
+      if (turn != null) {
+        turn.recordResult(seq, result);
+        if (turn.finish(seq) && !turn.detachedOrigin) {
+          _finalizeConcurrentV1Turn(turn, promptAttachment);
+        }
+      } else {
+        final endedTimeline = _endPromptTurn();
+        _update(
+          (s) => s.copyWith(
+            backgroundWork: _effectiveBackgroundWork(),
+            timeline: endedTimeline,
+            promptStatus: AcpPromptStatus.idle,
+            lastStopReason: result.stopReason,
+            lastActivityAt: _clock(),
+          ),
+        );
+      }
+      if (!queued.completer.isCompleted) {
+        queued.completer.complete(result);
+      }
+      return;
+    }
+    // Once the agent may have acted on the prompt it stays in the transcript
+    // above that output; only confirmed pre-admission rejections roll back.
+    _applyReceivedSessionUpdates();
+    final isConcurrentSteer = turn != null && (seq > 1 || turn.detachedOrigin);
+    final preAdmission =
+        !sent ||
+        (error is AcpRemoteException &&
+            ((outputAtError ?? _rootOutputRevision) == outputAtDispatch ||
+                (isConcurrentSteer &&
+                    (error.code == -32600 ||
+                        error.code == -32601 ||
+                        error.code == -32602))));
+    final midTurn = sent && error is AcpRemoteException && !preAdmission;
+    final rolledBackTimeline = midTurn
+        ? _timelineBuilder.snapshot()
+        : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
+    final mapped = _mapClientError(error);
+    if (turn != null) {
+      final olderStillInFlight = turn.hasOlderInFlight(seq);
+      final recordTurnError =
+          !preAdmission ||
+          (!olderStillInFlight && !turn.detachedOrigin && !turn.hasOutcome);
+      if (recordTurnError) {
+        turn.recordError(seq, mapped);
+      }
+      if (!_disposed) {
+        _update(
+          (s) => s.copyWith(
+            status: mapped.kind.requiresAuthentication
+                ? AcpConnectionStatus.authenticationRequired
+                : s.status,
+            pendingAuthentication: mapped.kind.requiresAuthentication,
+            error: recordTurnError ? mapped : null,
+            timeline: rolledBackTimeline,
+          ),
+        );
+      }
+      if (turn.finish(seq) && !turn.detachedOrigin) {
+        _finalizeConcurrentV1Turn(turn, promptAttachment);
+      }
+    } else {
+      _backgroundWork.endAgentTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          status: mapped.kind.requiresAuthentication
+              ? AcpConnectionStatus.authenticationRequired
+              : s.status,
+          pendingAuthentication: mapped.kind.requiresAuthentication,
+          promptStatus: AcpPromptStatus.idle,
+          error: mapped,
+          timeline: rolledBackTimeline,
+        ),
+      );
+    }
+    if (!queued.completer.isCompleted) {
+      queued.completer.completeError(
+        !sent
+            ? const AcpPromptNotSentException()
+            : midTurn
+            ? AcpPromptFailedMidTurnException(error)
+            : error,
+        stackTrace,
+      );
+    }
+  }
+
+  void _finalizeConcurrentV1Turn(
+    _ConcurrentV1Turn turn,
+    _BridgeAttachment promptAttachment,
+  ) {
+    if (turn.finalized) return;
+    final detached =
+        !identical(attachment, promptAttachment) ||
+        !_holdsAttachment ||
+        !_state.attached ||
+        _state.status == AcpConnectionStatus.detached;
+    if (_disposed || detached || _detachedTurnInFlight) {
+      return;
+    }
+    turn.finalized = true;
+    if (identical(_concurrentV1Turn, turn)) {
+      _concurrentV1Turn = null;
+    }
+    if (turn.finalResult case final result?) {
+      final endedTimeline = _endPromptTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          timeline: endedTimeline,
+          promptStatus: AcpPromptStatus.idle,
+          lastStopReason: result.stopReason,
+          lastTurnUsage: result.usage,
+          clearLastTurnUsage: result.usage == null,
+          clearError: turn.hadError,
+          lastActivityAt: _clock(),
+        ),
+      );
+    } else if (turn.lastError case final mapped?) {
+      _backgroundWork.endAgentTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          status: mapped.kind.requiresAuthentication
+              ? AcpConnectionStatus.authenticationRequired
+              : s.status,
+          pendingAuthentication: mapped.kind.requiresAuthentication,
+          promptStatus: AcpPromptStatus.idle,
+          error: mapped,
+        ),
+      );
+    } else {
+      _backgroundWork.endAgentTurn();
+      _update(
+        (s) => s.copyWith(
+          backgroundWork: _effectiveBackgroundWork(),
+          promptStatus: AcpPromptStatus.idle,
+          lastActivityAt: _clock(),
+        ),
+      );
+    }
+  }
+
+  Future<void> _finishDetachedConcurrentV1Turn(
+    _ConcurrentV1Turn turn,
+    Completer<void> drainDone,
+  ) async {
+    try {
+      if (_detachedTurnInFlight && !_disposed) {
+        final idle = _detachedTurnIdleCompleter ??= Completer<void>();
+        await idle.future;
+      }
+      turn.markRemoteIdle();
+      await turn.allSettled.future;
+      if (_detachedTurnRefreshesSetup) {
+        await _refreshDetachedSetupIfPending(turn.attachment);
+      }
+      _finalizeConcurrentV1Turn(turn, turn.attachment);
+    } finally {
+      if (identical(_concurrentV1Turn, turn)) {
+        _concurrentV1Turn = null;
+      }
+      if (identical(_promptDrainDone, drainDone)) {
+        _activePrompt = null;
+        _promptActive = false;
+        _promptDrainDone = null;
+      }
+      if (!drainDone.isCompleted) {
+        drainDone.complete();
+      }
+      _scheduleRecentPersistence();
+      if (!_disposed && !_detachedTurnInFlight) {
+        unawaited(_drainPromptQueue());
+      }
+    }
   }
 
   Future<AcpSteeringOutcome?> _steerViaExtension(
@@ -9862,6 +10568,8 @@ class _SessionController {
         );
         final promptAttachment = attachment;
         var sent = false;
+        Object? requestId;
+        int? outputAtError;
         final v2Turn = promptAttachment.client.isV2
             ? _PendingV2Turn(
                 attachment: promptAttachment,
@@ -9871,6 +10579,21 @@ class _SessionController {
         if (v2Turn != null) {
           _pendingV2Turn = v2Turn;
         }
+        final v1Turn =
+            !promptAttachment.client.isV2 &&
+                _supportsConcurrentV1PromptSteer(
+                  providerId: _key.providerId,
+                  agentInfo: promptAttachment.initialization?.agentInfo,
+                )
+            ? _ConcurrentV1Turn(
+                attachment: promptAttachment,
+                sessionId: _key.acpSessionId,
+              )
+            : null;
+        final v1Seq = v1Turn?.register() ?? 0;
+        if (v1Turn != null) {
+          _concurrentV1Turn = v1Turn;
+        }
         try {
           final ackOrResult = await promptAttachment.client.prompt(
             sessionId: _key.acpSessionId,
@@ -9878,6 +10601,7 @@ class _SessionController {
             idempotencyKey: promptAttachment.client.isV2
                 ? queued.idempotencyKey
                 : null,
+            onRequestId: (id) => requestId = id,
             onSent: () {
               sent = true;
               v2Turn?.sent = true;
@@ -9920,6 +10644,7 @@ class _SessionController {
               }
             },
             onErrorReceived: (error) {
+              outputAtError ??= _rootOutputRevision;
               if (v2Turn != null) {
                 if (identical(_pendingV2Turn, v2Turn)) {
                   _pendingV2Turn = null;
@@ -9956,63 +10681,15 @@ class _SessionController {
             }
             result = ackOrResult;
           }
-          final endedTimeline = _endPromptTurn();
-          _update(
-            (s) => s.copyWith(
-              backgroundWork: _effectiveBackgroundWork(),
-              timeline: endedTimeline,
-              promptStatus: AcpPromptStatus.idle,
-              lastStopReason: result.stopReason,
-              lastTurnUsage: result.usage,
-              clearLastTurnUsage: result.usage == null,
-              lastActivityAt: _clock(),
-            ),
-          );
-          if (!queued.completer.isCompleted) {
-            queued.completer.complete(result);
-          }
-        } on Object catch (error, stackTrace) {
-          if (identical(_pendingV2Turn, v2Turn)) {
-            _pendingV2Turn = null;
-          }
-          if (error is AcpRemoteException &&
-              AcpCopilotEventBridge.isDeadSessionError(error)) {
-            promptAttachment.markTerminated();
-          }
-          final detached =
-              !identical(attachment, promptAttachment) ||
-              !_holdsAttachment ||
-              !_state.attached ||
-              _state.status == AcpConnectionStatus.detached;
-          // A request that never started writing was not in flight.
-          final detachedInFlight = sent && detached;
-          if (detachedInFlight) {
-            _diagnostics.info(
-              'acp.session',
-              'prompt_detached_in_flight',
-              fields: {'queuedPromptCount': _promptQueue.length},
-            );
-          }
-          // Another device took the input. That is no failure of this view,
-          // whether or not the prompt started writing.
-          if (detached && isHeldElsewhere) {
-            _completeHeldElsewherePrompt(
-              queued,
-              promptAttachment,
-              neverSent: !sent,
-            );
-            continue;
-          }
-          if (detachedInFlight) {
-            if (!queued.completer.isCompleted) {
-              queued.completer.completeError(error, stackTrace);
+          if (v1Turn != null) {
+            v1Turn.recordResult(v1Seq, result);
+            if (v1Turn.finish(v1Seq)) {
+              _finalizeConcurrentV1Turn(v1Turn, promptAttachment);
             }
-            continue;
-          }
-          if (error is AcpRequestCancelledException) {
-            // The prompt reached the agent and its turn was cancelled: end it
-            // like a `cancelled` stop instead of rolling back as a failure.
-            const result = AcpPromptResult(stopReason: AcpStopReason.cancelled);
+            if (!queued.completer.isCompleted) {
+              queued.completer.complete(result);
+            }
+          } else {
             final endedTimeline = _endPromptTurn();
             _update(
               (s) => s.copyWith(
@@ -10020,51 +10697,38 @@ class _SessionController {
                 timeline: endedTimeline,
                 promptStatus: AcpPromptStatus.idle,
                 lastStopReason: result.stopReason,
+                lastTurnUsage: result.usage,
+                clearLastTurnUsage: result.usage == null,
                 lastActivityAt: _clock(),
               ),
             );
             if (!queued.completer.isCompleted) {
               queued.completer.complete(result);
             }
-            continue;
           }
-          // Once the agent has acted on the prompt it stays in the transcript
-          // above that output; otherwise the failed prompt is rolled back.
-          _applyReceivedSessionUpdates();
-          final midTurn =
-              sent &&
-              error is AcpRemoteException &&
-              _rootOutputRevision != outputAtDispatch;
-          final rolledBackTimeline = midTurn
-              ? _timelineBuilder.snapshot()
-              : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
-          final mapped = _mapClientError(error);
-          _backgroundWork.endAgentTurn();
-          _update(
-            (s) => s.copyWith(
-              backgroundWork: _effectiveBackgroundWork(),
-              status: mapped.kind.requiresAuthentication
-                  ? AcpConnectionStatus.authenticationRequired
-                  : s.status,
-              pendingAuthentication: mapped.kind.requiresAuthentication,
-              promptStatus: AcpPromptStatus.idle,
-              error: mapped,
-              timeline: rolledBackTimeline,
-            ),
+        } on Object catch (error, stackTrace) {
+          if (identical(_pendingV2Turn, v2Turn)) {
+            _pendingV2Turn = null;
+          }
+          _handlePromptError(
+            queued,
+            promptAttachment,
+            error,
+            stackTrace,
+            sent: sent,
+            outputAtDispatch: outputAtDispatch,
+            outputAtError: outputAtError,
+            requestId: requestId,
+            turn: v1Turn,
+            seq: v1Seq,
           );
-          if (!queued.completer.isCompleted) {
-            queued.completer.completeError(
-              !sent
-                  ? const AcpPromptNotSentException()
-                  : midTurn
-                  ? AcpPromptFailedMidTurnException(error)
-                  : error,
-              stackTrace,
-            );
-          }
+        }
+        if (v1Turn != null) {
+          await v1Turn.allSettled.future;
         }
       }
     } finally {
+      _concurrentV1Turn = null;
       _activePrompt = null;
       _promptActive = false;
       if (identical(_promptDrainDone, drainDone)) {
@@ -10749,6 +11413,10 @@ class _SessionController {
         _scheduleDetachedTurnStatusPoll(generation);
         return;
       }
+      if (_promptActive) {
+        _stopDetachedTurnMonitor(keepPendingSetupRefresh: true);
+        return;
+      }
       final init = attachment.initialization;
       if (init != null && _detachedTurnRefreshesSetup) {
         try {
@@ -10799,6 +11467,10 @@ class _SessionController {
     _detachedTurnMonitorGeneration++;
     _detachedTurnStatusTimer?.cancel();
     _detachedTurnStatusTimer = null;
+    if (_detachedTurnIdleCompleter case final idle? when !idle.isCompleted) {
+      idle.complete();
+    }
+    _detachedTurnIdleCompleter = null;
   }
 
   Future<void> _refreshDetachedSetupIfPending(
@@ -10971,10 +11643,14 @@ class _SessionController {
     _QueuedAcpPrompt queued,
     _BridgeAttachment promptAttachment, {
     bool neverSent = false,
+    Object? requestId,
   }) {
     final delivery = neverSent
         ? AcpInputDelivery.notSent
-        : promptAttachment.promptDelivery(_key.acpSessionId);
+        : promptAttachment.promptDelivery(
+            _key.acpSessionId,
+            requestId: requestId,
+          );
     if (delivery != AcpInputDelivery.delivered) {
       final timeline = _timelineBuilder.removeLocalUserPrompt(
         queued.localMessageId,
@@ -11434,6 +12110,7 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
 
 /// Provider for the [AcpSessionManager].
 final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
+  final sshService = ref.watch(sshServiceProvider);
   final manager = AcpSessionManager(
     connector: ref.watch(acpBridgeConnectorProvider),
     recentSessions: ref.watch(acpRecentSessionsServiceProvider),
@@ -11441,6 +12118,9 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
     mcpServerService: ref.watch(acpMcpServerServiceProvider),
     customProviders: ref.watch(acpCustomProviderServiceProvider),
     modelProviders: ref.watch(acpModelProviderStoreProvider),
+    authBrowserSessionFactory: (hostId) => AcpAuthBrowserSession(
+      sshSession: sshService.getSessionsForHost(hostId).firstOrNull,
+    ),
     isProUnlocked: () =>
         ref.read(monetizationServiceProvider).currentState.isProUnlocked,
     telemetry: AcpTelemetryAdapter(ref.watch(telemetryServiceProvider)),

@@ -60,6 +60,15 @@ abstract interface class AcpDecodedOutputTransport implements AcpTransport {
   Future<void> writePreparedMessage(Object prepared);
 }
 
+/// Optional stream of remote browser-open URLs intercepted during an active
+/// authentication request (for example via MonkeyMux's `$BROWSER`/`open`
+/// shims).
+abstract interface class AcpAuthBrowserTransport implements AcpTransport {
+  /// Validated `http(s)` sign-in URLs requested by the remote agent while
+  /// authenticating. Never replayed or logged.
+  Stream<Uri> get authBrowserUrls;
+}
+
 /// A decoded ACP frame. The transport must provide a deeply immutable message.
 final class AcpDecodedFrame {
   /// Creates a frame with its UTF-8 size, excluding the NDJSON newline.

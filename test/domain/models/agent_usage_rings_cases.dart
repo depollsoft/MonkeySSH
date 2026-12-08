@@ -305,6 +305,21 @@ void registerDomainModelsAgentUsageRingsTests() {
         tool: AgentLaunchTool.grokBuild,
       )!;
       expect(partlyUsed.segments.single.remaining, 75);
+
+      for (final label in ['Weekly limit', 'Monthly limit']) {
+        final unified = project(
+          snapshot([AgentUsageWindow(label: label, usedPercent: 30)]),
+          tool: AgentLaunchTool.grokBuild,
+        )!;
+        expect(unified.segments, [(label: label, remaining: 70.0)]);
+        expect(
+          isAgentUsageRingWindow(
+            AgentLaunchTool.grokBuild,
+            AgentUsageWindow(label: label, usedPercent: 30),
+          ),
+          isTrue,
+        );
+      }
     });
 
     test('Antigravity reports its numerical groups in stable order without guessing an active model', () {

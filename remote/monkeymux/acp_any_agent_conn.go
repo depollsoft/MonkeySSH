@@ -64,6 +64,9 @@ type anyPending struct {
 	// before any frame that follows the answer is handed over. late is true
 	// when the caller already stopped waiting (cancelled or timed out).
 	first func(result json.RawMessage, late bool)
+	// onReply, when set, runs synchronously on the reading goroutine for both
+	// result and error responses before any later frame is processed.
+	onReply func(frame anyFrame)
 	// bytes is the payload budget held while this entry stays as a late callback.
 	bytes int
 }
@@ -151,6 +154,168 @@ var (
 	errAnyAgentStopped  = anyError(-32000, "The agent stopped.")
 	errAnyLateResponded = anyError(-32800, "The request was cancelled after sending.")
 )
+
+// anyCallHandle awaits the response to a request already written by startCall.
+type anyCallHandle struct {
+	conn  *anyConn
+	id    string
+	reply chan anyFrame
+}
+
+func (h *anyCallHandle) wait() (json.RawMessage, *anyRPCError) {
+	select {
+	case frame := <-h.reply:
+		if frame.Error != nil {
+			return nil, frame.Error
+		}
+		return frame.Result, nil
+	case <-h.conn.done:
+		select {
+		case frame := <-h.reply:
+			if frame.Error != nil {
+				return nil, frame.Error
+			}
+			return frame.Result, nil
+		default:
+		}
+		h.conn.mu.Lock()
+		delete(h.conn.pending, h.id)
+		h.conn.mu.Unlock()
+		return nil, errAnyAgentStopped
+	}
+}
+
+// startCall acquires writeSem, runs beforeWrite (when set), registers a pending
+// reply entry, and writes the request frame. When beforeWrite returns a non-nil
+// error, nothing is registered or written. When onBlockedWrite is non-nil and
+// ctx expires while Write is stalled, onBlockedWrite is called to close the
+// stream so writeSem is released. If Write completes during the brief grace
+// window after ctx expires, startCall returns the handle alongside
+// errAnyLateResponded so the caller keeps tracking the in-flight request.
+func (c *anyConn) startCall(
+	ctx context.Context,
+	method string,
+	params any,
+	beforeWrite func() *anyRPCError,
+	onReply func(frame anyFrame),
+	onBlockedWrite func(),
+) (*anyCallHandle, *anyRPCError) {
+	if ctx.Err() != nil {
+		return nil, anyError(-32800, "The request was cancelled before it was sent.")
+	}
+	select {
+	case <-c.writeSem:
+	case <-ctx.Done():
+		return nil, anyError(-32800, "The request was cancelled before it was sent.")
+	case <-c.done:
+		return nil, errAnyAgentStopped
+	}
+	if ctx.Err() != nil {
+		c.writeSem <- struct{}{}
+		return nil, anyError(-32800, "The request was cancelled before it was sent.")
+	}
+	if c.closed() {
+		c.writeSem <- struct{}{}
+		return nil, errAnyAgentStopped
+	}
+	if beforeWrite != nil {
+		if failure := beforeWrite(); failure != nil {
+			c.writeSem <- struct{}{}
+			return nil, failure
+		}
+	}
+	c.mu.Lock()
+	select {
+	case <-c.done:
+		c.mu.Unlock()
+		c.writeSem <- struct{}{}
+		return nil, errAnyAgentStopped
+	default:
+	}
+	c.next++
+	id := fmt.Sprintf("monkeymux-any-%d", c.next)
+	reply := make(chan anyFrame, 1)
+	c.pending[id] = anyPending{reply: reply, onReply: onReply}
+	c.mu.Unlock()
+
+	forget := func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}
+
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		forget()
+		c.writeSem <- struct{}{}
+		return nil, anyError(-32603, "Failed to encode request.")
+	}
+	data = append(data, '\n')
+
+	if onBlockedWrite == nil {
+		_, err := c.w.Write(data)
+		c.writeSem <- struct{}{}
+		if err != nil {
+			forget()
+			return nil, errAnyAgentStopped
+		}
+		return &anyCallHandle{conn: c, id: id, reply: reply}, nil
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		defer func() { c.writeSem <- struct{}{} }()
+		_, err := c.w.Write(data)
+		writeDone <- err
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			forget()
+			return nil, errAnyAgentStopped
+		}
+		return &anyCallHandle{conn: c, id: id, reply: reply}, nil
+	case <-c.done:
+		forget()
+		return nil, errAnyAgentStopped
+	case <-ctx.Done():
+		// Give an unblocked write a brief window to finish before closing the
+		// stalled stream, matching callFirstOpts.
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case err := <-writeDone:
+			timer.Stop()
+			if err == nil {
+				return &anyCallHandle{conn: c, id: id, reply: reply}, errAnyLateResponded
+			}
+			forget()
+			return nil, errAnyAgentStopped
+		case <-c.done:
+			timer.Stop()
+			forget()
+			return nil, errAnyAgentStopped
+		case <-timer.C:
+		}
+		select {
+		case err := <-writeDone:
+			if err == nil {
+				return &anyCallHandle{conn: c, id: id, reply: reply}, errAnyLateResponded
+			}
+			forget()
+			return nil, errAnyAgentStopped
+		default:
+		}
+		forget()
+		onBlockedWrite()
+		return nil, anyError(-32800, "The request was cancelled while sending.")
+	}
+}
 
 // call sends a request and waits for its answer, the end of the stream or
 // ctx, whichever comes first.
@@ -406,9 +571,12 @@ func (c *anyConn) read(
 						delete(c.pending, id)
 						c.mu.Unlock()
 					}
-					if waiting.reply != nil || waiting.first != nil {
+					if waiting.reply != nil || waiting.first != nil || waiting.onReply != nil {
 						if waiting.first != nil && frame.Error == nil {
 							waiting.first(frame.Result, waiting.reply == nil)
+						}
+						if waiting.onReply != nil {
+							waiting.onReply(frame)
 						}
 						if waiting.reply != nil {
 							waiting.reply <- frame

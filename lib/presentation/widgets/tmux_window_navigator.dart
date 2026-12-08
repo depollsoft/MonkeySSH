@@ -1871,7 +1871,12 @@ class TmuxToolPickerSheet extends StatelessWidget {
                     }
                     final Iterable<AgentLaunchTool> availableTools;
                     if (installedToolsFuture == null) {
-                      availableTools = _allTools;
+                      availableTools = [
+                        ...AgentLaunchTool.activeDisplayOrder,
+                        if (preferredTool != null &&
+                            preferredTool!.isDeprecated)
+                          preferredTool!,
+                      ];
                     } else if (snapshot.hasError) {
                       availableTools = const <AgentLaunchTool>[];
                     } else {
@@ -1913,6 +1918,15 @@ class TmuxToolPickerSheet extends StatelessWidget {
                               theme,
                             ),
                             title: Text(tool.label),
+                            subtitle: tool.isDeprecated
+                                ? Text(
+                                    'Deprecated · use '
+                                    '${tool.deprecatedReplacement!.label}',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  )
+                                : null,
                             trailing: nativeAcpTools.contains(tool)
                                 ? IconButton(
                                     key: ValueKey(

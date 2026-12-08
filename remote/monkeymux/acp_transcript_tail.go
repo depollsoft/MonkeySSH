@@ -60,6 +60,7 @@ type acpTranscriptState struct {
 type acpTranscriptPrompt struct {
 	sessionID         string
 	output            bool
+	concurrentSteer   bool
 	concurrentV2Steer bool
 }
 
@@ -186,6 +187,18 @@ func acpPromptRunError(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &failure) == nil && failure.Code == -32800
 }
 
+// acpPromptPreAdmissionError reports a JSON-RPC protocol error indicating the
+// provider rejected the request before admitting or executing it.
+func acpPromptPreAdmissionError(raw json.RawMessage) bool {
+	var failure struct {
+		Code int `json:"code"`
+	}
+	if json.Unmarshal(raw, &failure) != nil {
+		return false
+	}
+	return failure.Code == -32600 || failure.Code == -32601 || failure.Code == -32602
+}
+
 // finishTranscriptRequestLocked runs on the provider's response to a
 // client request.
 func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelope) {
@@ -203,12 +216,14 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	if prompt, ok := b.transcript.prompts[id]; ok {
 		delete(b.transcript.prompts, id)
 		// Like the client, drop a prompt the provider rejected before it
-		// produced any output; one that ran stays above its output. In ACP v2,
+		// produced any output (or with a confirmed pre-admission protocol
+		// error); one that may have run stays above its output. In ACP v2,
 		// -32800 on session/prompt means cancellation before insertion, and
-		// output emitted by an active Turn 1 while a concurrent v2 steer awaits
-		// insertion does not mean the steer ran.
+		// output emitted by an active Turn 1 while a concurrent steer awaits
+		// admission does not mean the rejected steer ran.
 		if !succeeded &&
 			((b.isAcpV2Locked() && (acpPromptRunError(response.Error) || prompt.concurrentV2Steer)) ||
+				(prompt.concurrentSteer && acpPromptPreAdmissionError(response.Error)) ||
 				(!prompt.output && !acpPromptRunError(response.Error))) {
 			b.forgetTranscriptRequestLocked(id)
 			return
@@ -631,9 +646,9 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		messageIDStr = fmt.Sprintf("monkeymux-input-%s-%d", b.id, b.transcript.serial)
 		messageID, _ = json.Marshal(messageIDStr)
 	}
-	concurrentV2Steer := method == "session/prompt" &&
-		b.isAcpV2Locked() &&
+	concurrentSteer := method == "session/prompt" &&
 		b.push.hasActiveTurnExcludingLocked(prompt.SessionID, id)
+	concurrentV2Steer := concurrentSteer && b.isAcpV2Locked()
 	if method == "_session/steering" {
 		if b.transcript.steering == nil {
 			b.transcript.steering = make(map[string]struct{})
@@ -645,10 +660,11 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 		}
 		b.transcript.prompts[id] = &acpTranscriptPrompt{
 			sessionID:         prompt.SessionID,
+			concurrentSteer:   concurrentSteer,
 			concurrentV2Steer: concurrentV2Steer,
 		}
 	}
-	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering" || concurrentV2Steer, prompt.Prompt)
+	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering" || concurrentSteer, prompt.Prompt)
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
 	for _, block := range prompt.Prompt {

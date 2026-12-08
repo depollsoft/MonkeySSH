@@ -242,6 +242,64 @@ func (s *anyStore) appendUpdate(session string, frame []byte) {
 	_, _ = file.Write(append(bytes.TrimSpace(frame), '\n'))
 }
 
+func anyFrameUserMessageID(line []byte) string {
+	var frame struct {
+		Params struct {
+			Update struct {
+				Kind      string `json:"sessionUpdate"`
+				MessageID string `json:"messageId"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(line, &frame) != nil || frame.Params.Update.Kind != "user_message_chunk" {
+		return ""
+	}
+	return frame.Params.Update.MessageID
+}
+
+// removeMessage atomically drops all stored user_message_chunk lines carrying
+// messageID from a session's log file.
+func (s *anyStore) removeMessage(session string, messageID string) {
+	if messageID == "" {
+		return
+	}
+	path, err := s.path(session, ".jsonl")
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if file := s.logs[session]; file != nil {
+		_ = file.Close()
+		delete(s.logs, session)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var out bytes.Buffer
+	changed := false
+	for _, raw := range bytes.Split(data, []byte{'\n'}) {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			continue
+		}
+		if anyFrameUserMessageID(line) == messageID {
+			changed = true
+			continue
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	if !changed {
+		return
+	}
+	_ = s.writeBytes(path, out.Bytes())
+}
+
 // updates reads a session's stored notifications, oldest first.
 func (s *anyStore) updates(session string) ([][]byte, error) {
 	path, err := s.path(session, ".jsonl")

@@ -719,6 +719,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Future<void> _askChooser(AcpAuthenticationChooser? chooser) async {
     final request = authenticationRequest;
     if (chooser == null || request == null) return;
+    authenticationRequest = null;
     authenticationChoices.add(await chooser(request));
   }
 
@@ -970,6 +971,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionKey key,
     AcpAuthMethod method, {
     AcpRequestCancellation? cancellation,
+    void Function(AcpAuthBrowserLaunch launch)? onBrowserLaunch,
   }) async {
     authenticatedMethodIds.add(method.id);
     await authenticateSessionGate?.future;

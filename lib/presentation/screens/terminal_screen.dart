@@ -142,6 +142,7 @@ import '../widgets/system_bottom_inset.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_key_input.dart';
 import '../widgets/terminal_menu_style.dart';
+import '../widgets/terminal_overflow_submenu_button.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_paste_upload_strip.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
@@ -261,8 +262,6 @@ const _missingImageRecoveryRetryLimit = 3;
 const _muxWindowRefreshProbeDelay = Duration(milliseconds: 250);
 const _muxWindowRefreshSafetyNetDelay = Duration(milliseconds: 500);
 const _terminalOverflowMenuScreenPadding = TerminalMenuStyles.screenMargin;
-const _terminalOverflowMenuMinWidth = 4.0 * 56.0;
-const _terminalOverflowMenuMaxWidth = 5.0 * 56.0;
 
 const _shellCompletionDebounce = Duration(milliseconds: 220);
 const _shellCompletionMaxAnchorRetries = 2;
@@ -1585,7 +1584,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     activeWindowMouseReportSgr: _activeWindowMouseReportSgr,
   );
 
-  MenuStyle _terminalOverflowMenuStyle({
+  double? _terminalOverflowMenuMaxHeight({
     required BuildContext context,
     required bool isMobilePlatform,
   }) {
@@ -1598,19 +1597,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (isMobilePlatform && mediaQuery.viewInsets.bottom > 0) {
       _scheduleTerminalOverflowMenuAnchorTopUpdate(context);
     }
-    final anchorTop = _terminalOverflowMenuAnchorTopCache;
-    final maxHeight = resolveTerminalOverflowMenuMaxHeight(
+    return resolveTerminalOverflowMenuMaxHeight(
       mediaQuery: mediaQuery,
       isMobilePlatform: isMobilePlatform,
-      anchorTop: anchorTop,
-    );
-    return TerminalMenuStyles.overflowMenuStyle(
-      context,
-      minimumSize: const Size(_terminalOverflowMenuMinWidth, 0),
-      maximumSize: Size(
-        _terminalOverflowMenuMaxWidth,
-        maxHeight ?? double.infinity,
-      ),
+      anchorTop: _terminalOverflowMenuAnchorTopCache,
     );
   }
 
@@ -1668,13 +1658,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .dy;
   }
 
-  Widget _terminalOverflowMenuLabel(String label) => Text(
-    label,
-    maxLines: 1,
-    overflow: TextOverflow.ellipsis,
-    softWrap: false,
-  );
-
   Widget _terminalOverflowMenuItem({
     required BuildContext context,
     required IconData icon,
@@ -1701,7 +1684,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
     trailingIcon: showProBadge ? const PremiumBadge() : null,
     onPressed: enabled ? () => unawaited(_handleMenuAction(action)) : null,
-    child: _terminalOverflowMenuLabel(label),
+    child: Text(label),
   );
 
   /// A menu entry standing in for a bar control the system vertical bar had
@@ -1715,7 +1698,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     style: TerminalMenuStyles.overflowItemButtonStyle(context),
     leadingIcon: Icon(icon, size: TerminalMenuStyles.iconSize),
     onPressed: button.onPressed,
-    child: _terminalOverflowMenuLabel(label),
+    child: Text(label),
   );
 
   Widget _terminalOverflowSwitchMenuItem({
@@ -1756,7 +1739,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onPressed: enabled && !loading
           ? () => unawaited(_handleMenuAction(action))
           : null,
-      child: _terminalOverflowMenuLabel(label),
+      child: Text(label),
     ),
   );
 
@@ -1812,7 +1795,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     style: TerminalMenuStyles.overflowItemButtonStyle(context),
     value: checked,
     onChanged: (_) => unawaited(_handleMenuAction(action)),
-    child: _terminalOverflowMenuLabel(label),
+    child: Text(label),
   );
 
   Widget _terminalOverflowSubmenuButton({
@@ -1821,15 +1804,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required IconData icon,
     required String label,
     required List<Widget> menuChildren,
-  }) => SubmenuButton(
-    style: TerminalMenuStyles.overflowItemButtonStyle(context),
-    leadingIcon: Icon(icon, size: TerminalMenuStyles.iconSize),
-    menuStyle: _terminalOverflowMenuStyle(
+  }) => TerminalOverflowSubmenuButton(
+    icon: icon,
+    label: label,
+    maxHeight: _terminalOverflowMenuMaxHeight(
       context: context,
       isMobilePlatform: isMobile,
     ),
     menuChildren: menuChildren,
-    child: _terminalOverflowMenuLabel(label),
   );
 
   Widget _terminalOverflowMenuDivider(BuildContext context) =>
@@ -10014,50 +9996,64 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     final settle = _nativeAcpLaunchSettler();
+    final hasProviderSignIn = acpTerminalAuthCommandFor(providerId) != null;
+    final providerLabel =
+        _nativeProfileDisplayLabel(providerId, adapterLaunch.profile) ??
+        acpBuiltinProviderForId(providerId)?.label ??
+        'this agent';
+    var providerCommandRequested = false;
 
     Future<AcpSessionLaunchResult> launch({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
-    }) => resumeSessionId == null
-        ? manager.startNewSession(
-            hostId: session.hostId,
-            providerId: providerId,
-            cwd: cwd,
-            confirmInstall: (request) =>
-                confirmAcpMonkeyMuxInstall(context, request),
-            chooseAuthentication: acpAuthenticationChooser(context),
-            launchCommandOverride: adapterLaunch.override,
-            providerLabelOverride: _nativeProfileDisplayLabel(
-              providerId,
-              adapterLaunch.profile,
-            ),
-            autoApprovePermissions: _startClisInYoloMode,
-            replace: replace,
-            onSessionPublished: handOff,
-          )
-        : manager.resumeProviderSession(
-            hostId: session.hostId,
-            providerId: providerId,
-            acpSessionId: resumeSessionId,
-            cwd: cwd,
-            confirmInstall: (request) =>
-                confirmAcpMonkeyMuxInstall(context, request),
-            chooseAuthentication: acpAuthenticationChooser(context),
-            launchCommandOverride: adapterLaunch.override,
-            providerLabelOverride: _nativeProfileDisplayLabel(
-              providerId,
-              adapterLaunch.profile,
-            ),
-            autoApprovePermissions: _startClisInYoloMode,
-            replace: replace,
-            // Re-send the roots the agent reported via session/list; MCP
-            // servers fall back to the configured defaults.
-            workspace: additionalDirectories.isEmpty
-                ? null
-                : AcpSessionWorkspaceOptions(
-                    additionalDirectories: additionalDirectories,
-                  ),
-            onSessionPublished: handOff,
-          );
+    }) {
+      providerCommandRequested = false;
+      final chooseAuth = acpAuthenticationChooser(
+        context,
+        offerProviderCommand: hasProviderSignIn,
+        onProviderCommand: () => providerCommandRequested = true,
+      );
+      return resumeSessionId == null
+          ? manager.startNewSession(
+              hostId: session.hostId,
+              providerId: providerId,
+              cwd: cwd,
+              confirmInstall: (request) =>
+                  confirmAcpMonkeyMuxInstall(context, request),
+              chooseAuthentication: chooseAuth,
+              launchCommandOverride: adapterLaunch.override,
+              providerLabelOverride: _nativeProfileDisplayLabel(
+                providerId,
+                adapterLaunch.profile,
+              ),
+              autoApprovePermissions: _startClisInYoloMode,
+              replace: replace,
+              onSessionPublished: handOff,
+            )
+          : manager.resumeProviderSession(
+              hostId: session.hostId,
+              providerId: providerId,
+              acpSessionId: resumeSessionId,
+              cwd: cwd,
+              confirmInstall: (request) =>
+                  confirmAcpMonkeyMuxInstall(context, request),
+              chooseAuthentication: chooseAuth,
+              launchCommandOverride: adapterLaunch.override,
+              providerLabelOverride: _nativeProfileDisplayLabel(
+                providerId,
+                adapterLaunch.profile,
+              ),
+              autoApprovePermissions: _startClisInYoloMode,
+              replace: replace,
+              // Re-send the roots the agent reported via session/list; MCP
+              // servers fall back to the configured defaults.
+              workspace: additionalDirectories.isEmpty
+                  ? null
+                  : AcpSessionWorkspaceOptions(
+                      additionalDirectories: additionalDirectories,
+                    ),
+              onSessionPublished: handOff,
+            );
+    }
 
     Future<void> finishLaunch() async {
       final result = await runAcpLaunchWithConcurrencyResolution(
@@ -10069,6 +10065,44 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // Once its chat opened, the chat shows a failed setup and can start it
       // again; this only follows the session or points at its chat.
       if (publishedKey case final published?) {
+        if (mounted && result is AcpSessionLaunchFailed) {
+          final terminalSignIn = result.terminalAuthentication;
+          bool? signedIn;
+          if (terminalSignIn != null) {
+            signedIn = await runAcpTerminalSignIn(
+              context,
+              ref,
+              terminalSignIn,
+              session: session,
+            );
+          } else if (providerCommandRequested) {
+            signedIn = await runAcpProviderTerminalSignIn(
+              context,
+              ref,
+              hostId: session.hostId,
+              providerId: providerId,
+              providerLabel: providerLabel,
+              workingDirectory: cwd,
+              errorKind: result.error.kind,
+              session: session,
+            );
+          }
+          if (signedIn == true && mounted) {
+            await manager.stopUnusedBridge(published);
+            if (!mounted) return;
+            var retriedKey = published;
+            final retried = await manager.retrySetup(
+              published,
+              chooseAuthentication: acpAuthenticationChooser(context),
+              onSessionPublished: (next) {
+                _adoptNativeAcpSessionKey(retriedKey, next);
+                retriedKey = next;
+              },
+            );
+            settle(retriedKey, retried);
+            return;
+          }
+        }
         settle(published, result);
         return;
       }
@@ -10076,7 +10110,35 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           _openNativeAcpSession(key);
+        case AcpSessionLaunchFailed(
+          terminalAuthentication: final terminalSignIn?,
+        ):
+          final signedIn = await runAcpTerminalSignIn(
+            context,
+            ref,
+            terminalSignIn,
+            session: session,
+          );
+          if (signedIn && mounted) {
+            await finishLaunch();
+          }
         case AcpSessionLaunchFailed(:final error):
+          if (providerCommandRequested) {
+            final signedIn = await runAcpProviderTerminalSignIn(
+              context,
+              ref,
+              hostId: session.hostId,
+              providerId: providerId,
+              providerLabel: providerLabel,
+              workingDirectory: cwd,
+              errorKind: error.kind,
+              session: session,
+            );
+            if (signedIn == true && mounted) {
+              await finishLaunch();
+            }
+            return;
+          }
           // Offer the CLI sign-in only for a sign-in failure: a launch that
           // failed for any other reason (a bad flag, a crash) is not fixed by
           // signing in, and the offer hides the real error.
@@ -10097,16 +10159,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               action: authCommand == null
                   ? null
                   : SnackBarAction(
-                      label: unlocksKeychain
-                          ? 'Unlock keychain'
-                          : 'Copy sign-in',
+                      label: unlocksKeychain ? 'Unlock keychain' : 'Sign in',
                       onPressed: () {
-                        final formattedAuthCommand =
-                            formatAcpTerminalAuthCommand(
-                              authCommand,
-                              windows: session.remoteIsWindows,
-                            );
                         if (unlocksKeychain) {
+                          final formattedAuthCommand =
+                              formatAcpTerminalAuthCommand(
+                                authCommand,
+                                windows: session.remoteIsWindows,
+                              );
                           unawaited(
                             _createTmuxWindow(
                               session,
@@ -10117,11 +10177,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                           );
                           return;
                         }
-                        unawaited(
-                          Clipboard.setData(
-                            ClipboardData(text: formattedAuthCommand),
-                          ),
-                        );
+                        unawaited(() async {
+                          final signedIn = await runAcpProviderTerminalSignIn(
+                            context,
+                            ref,
+                            hostId: session.hostId,
+                            providerId: providerId,
+                            providerLabel: providerLabel,
+                            workingDirectory: cwd,
+                            errorKind: error.kind,
+                            session: session,
+                          );
+                          if (signedIn == true && mounted) {
+                            await finishLaunch();
+                          }
+                        }());
                       },
                     ),
             ),
@@ -12886,9 +12956,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) => MenuAnchor(
     key: _terminalOverflowMenuButtonKey,
     childFocusNode: TerminalMenuStyles.anchorFocusNode,
-    style: _terminalOverflowMenuStyle(
-      context: context,
-      isMobilePlatform: isMobile,
+    crossAxisUnconstrained: false,
+    style: TerminalMenuStyles.overflowMenuStyle(
+      context,
+      maxHeight: _terminalOverflowMenuMaxHeight(
+        context: context,
+        isMobilePlatform: isMobile,
+      ),
     ),
     reservedPadding: _terminalOverflowMenuReservedPadding(
       context: context,
@@ -13393,9 +13467,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             size: TerminalMenuStyles.iconSize,
           ),
           onPressed: () => unawaited(Navigator.maybePop(context)),
-          child: _terminalOverflowMenuLabel(
-            MaterialLocalizations.of(context).backButtonTooltip,
-          ),
+          child: Text(MaterialLocalizations.of(context).backButtonTooltip),
         ),
       if (showsMuxWindowsControl &&
           leftOutOfKeys(TerminalVerticalBarControl.muxWindows))
@@ -15325,7 +15397,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) {
     _agentUpdateCheckTimer?.cancel();
     _agentUpdateCheckTimer = Timer(
-      initialCheck ? const Duration(seconds: 10) : const Duration(minutes: 5),
+      initialCheck ? const Duration(seconds: 2) : const Duration(minutes: 5),
       () async {
         if (!mounted || _connectionId != session.connectionId) return;
         if (!_wasBackgrounded &&

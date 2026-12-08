@@ -393,13 +393,13 @@ void registerAcpConnectionSupportTests() {
           'npm install -g @agentclientprotocol/claude-agent-acp@latest',
         ),
         (
-          acpCursorAgentProvider,
-          'cli:cursor',
-          'cursor-agent',
-          'Install Cursor Agent?',
+          acpGrokBuildProvider,
+          'cli:grok',
+          'grok',
+          'Install Grok Build?',
           windows
-              ? 'https://cursor.com/install?win32=true'
-              : 'https://cursor.com/install',
+              ? 'https://x.ai/cli/unified/install.ps1'
+              : 'https://x.ai/cli/unified/install.sh',
         ),
       ]) {
         testWidgets('a missing provider installs what Agent Management '
@@ -487,6 +487,58 @@ void registerAcpConnectionSupportTests() {
         });
       }
     }
+
+    testWidgets(
+      'missing deprecated Cursor Agent shows deprecation notice and offers no install',
+      (tester) async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode('$acpExecutableProbeCompleteMarker\n'),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        final session = SshSession(
+          connectionId: 100,
+          hostId: 3,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: SizedBox())),
+        );
+        final launch = resolveAcpRemoteProviderLaunch(
+          context: tester.element(find.byType(Scaffold)),
+          session: session,
+          provider: acpCursorAgentProvider,
+          canUseTerminalCli: true,
+          requireAgentManagementAccess: () async => true,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Cursor Agent unavailable'), findsOne);
+        expect(find.textContaining('Grok Build'), findsOne);
+        expect(find.text('Install and start'), findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(await launch, isNull);
+      },
+    );
 
     testWidgets('a probe that did not finish offers no install', (
       tester,
@@ -1110,6 +1162,50 @@ void registerAcpConnectionSupportTests() {
           errorKind: AcpSessionErrorKind.keychainLocked,
         );
         expect(copilotKeychain, isNull);
+
+        // When Grok shadows cursor-agent on PATH, the probe marks the later
+        // genuine binary as an override so sign-in preserves its absolute path.
+        final shadowedClient = MockSshClient();
+        when(() => shadowedClient.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_9.6');
+        when(() => shadowedClient.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = MockSSHSession();
+              when(() => channel.stdout).thenAnswer(
+                (_) => Stream<Uint8List>.value(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      'cursor-agent\u001f/Users/dev/.local/bin/cursor-agent\u001foverride\n',
+                    ),
+                  ),
+                ),
+              );
+              when(() => channel.stderr)
+                  .thenAnswer((_) => const Stream<Uint8List>.empty());
+              when(() => channel.done).thenAnswer((_) async {});
+              when(() => channel.exitCode).thenReturn(0);
+              when(channel.close).thenReturn(null);
+              return channel;
+            });
+        final shadowedSession = SshSession(
+          connectionId: 94,
+          hostId: 3,
+          client: shadowedClient,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        final shadowedSignIn = await resolveAcpTerminalAuthCommand(
+          providerId: AcpBuiltinProviderIds.cursorAgent,
+          session: shadowedSession,
+          errorKind: AcpSessionErrorKind.authenticationRequired,
+        );
+        expect(shadowedSignIn?.argv, [
+          '/Users/dev/.local/bin/cursor-agent',
+          'login',
+        ]);
       },
     );
 
@@ -1256,8 +1352,10 @@ void registerAcpConnectionSupportTests() {
         decodeEncodedPowerShell(withDollar),
         r"& 'C:\My $Tools\muse.exe' login",
       );
-      // Never emit a `.ps1` shim path on Windows (fails in cmd.exe and under
-      // restricted PowerShell execution policies).
+      // Never emit a bare `.ps1` shim path on Windows (fails in cmd.exe and
+      // under restricted PowerShell execution policies); wrap in PowerShell
+      // with ExecutionPolicy Bypass so overridden/shadowed shims still invoke
+      // the detected target instead of a shadowing PATH alias.
       expect(
         formatAcpTerminalAuthCommand(
           AcpLaunchCommand(
@@ -1266,7 +1364,8 @@ void registerAcpConnectionSupportTests() {
           ),
           windows: true,
         ),
-        'muse login',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\Users\dev\AppData\Roaming\npm\muse.ps1' login"''',
       );
       expect(
         formatAcpTerminalAuthCommand(
@@ -1276,11 +1375,24 @@ void registerAcpConnectionSupportTests() {
           ),
           windows: true,
         ),
-        'cursor-agent login',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\My Tools\cursor-agent.PS1' login"''',
+      );
+      final ps1WithDollar = formatAcpTerminalAuthCommand(
+        AcpLaunchCommand(
+          executable: r'C:/My $Tools/cursor-agent.ps1',
+          arguments: const ['login'],
+        ),
+        windows: true,
+      );
+      expect(ps1WithDollar, contains('-ExecutionPolicy Bypass'));
+      expect(
+        decodeEncodedPowerShell(ps1WithDollar),
+        r"& 'C:\My $Tools\cursor-agent.ps1' login",
       );
     });
 
-    test('Windows terminal sign-in keeps bare names on PATH, avoids .ps1 overrides, and quotes .exe/.cmd overrides', () async {
+    test('Windows terminal sign-in keeps bare names on PATH and preserves safe absolute invocations for overrides and shadowed Cursor shims', () async {
       SshSession buildWindowsSession(int connectionId, String probeOutput) {
         final client = MockSshClient();
         when(() => client.remoteVersion)
@@ -1348,7 +1460,8 @@ void registerAcpConnectionSupportTests() {
         'muse login',
       );
 
-      // Windows `.ps1` explicit override still falls back cleanly to bare name.
+      // Windows `.ps1` explicit override preserves the target path via
+      // PowerShell with ExecutionPolicy Bypass instead of dropping to PATH.
       final ps1OverrideSession = buildWindowsSession(
         97,
         'muse\u001fC:/My Tools/muse.ps1\u001foverride',
@@ -1357,10 +1470,51 @@ void registerAcpConnectionSupportTests() {
         providerId: AcpBuiltinProviderIds.museCode,
         session: ps1OverrideSession,
       );
-      expect(musePs1Override?.argv, ['muse', 'login']);
+      expect(musePs1Override?.argv, ['C:/My Tools/muse.ps1', 'login']);
       expect(
         formatAcpTerminalAuthCommand(musePs1Override!, windows: true),
-        'muse login',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\My Tools\muse.ps1' login"''',
+      );
+
+      // Shadowed Windows Cursor resolved to its companion `.cmd` launcher keeps
+      // its absolute `.cmd` path so sign-in does not invoke Grok.
+      final shadowedCursorCmdSession = buildWindowsSession(
+        99,
+        'cursor-agent\u001fC:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd\u001foverride',
+      );
+      final shadowedCursorCmd = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.cursorAgent,
+        session: shadowedCursorCmdSession,
+      );
+      expect(shadowedCursorCmd?.argv, [
+        'C:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd',
+        'login',
+      ]);
+      expect(
+        formatAcpTerminalAuthCommand(shadowedCursorCmd!, windows: true),
+        r'C:\Users\dev\AppData\Local\cursor-agent\cursor-agent.cmd login',
+      );
+
+      // Shadowed Windows Cursor `.ps1`-only shim preserves its absolute path
+      // wrapped in PowerShell with ExecutionPolicy Bypass instead of dropping
+      // back to bare `agent` / `cursor-agent` (which would invoke Grok).
+      final shadowedCursorPs1Session = buildWindowsSession(
+        100,
+        'agent\u001fC:/Users/dev/AppData/Local/cursor-agent/agent.ps1\u001foverride',
+      );
+      final shadowedCursorPs1 = await resolveAcpTerminalAuthCommand(
+        providerId: AcpBuiltinProviderIds.cursorAgent,
+        session: shadowedCursorPs1Session,
+      );
+      expect(shadowedCursorPs1?.argv, [
+        'C:/Users/dev/AppData/Local/cursor-agent/agent.ps1',
+        'login',
+      ]);
+      expect(
+        formatAcpTerminalAuthCommand(shadowedCursorPs1!, windows: true),
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
+        r'''"& 'C:\Users\dev\AppData\Local\cursor-agent\agent.ps1' login"''',
       );
 
       // Windows `.exe` / `.cmd` explicit override outside PATH keeps quoted path.

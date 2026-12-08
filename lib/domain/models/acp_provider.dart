@@ -747,6 +747,10 @@ final acpClaudeAgentProvider = _builtinProvider(
 final acpCodexProvider = _builtinProvider(
   tool: AgentLaunchTool.codex,
   launchCommand: AcpLaunchCommand(executable: 'codex-acp'),
+  terminalAuthCommand: AcpLaunchCommand(
+    executable: 'codex',
+    arguments: const ['login', '--device-auth'],
+  ),
   adapterFallbackCommand: AcpLaunchCommand(
     executable: 'npx',
     arguments: const ['--yes', '@agentclientprotocol/codex-acp@2.5.0'],
@@ -943,4 +947,19 @@ sealed class AcpProvider {
 
   /// Whether the user defined this provider rather than the app bundling it.
   bool get isCustom;
+}
+
+/// Deprecation helpers shared across built-in and custom [AcpProvider]s.
+extension AcpProviderDeprecation on AcpProvider {
+  /// Whether this provider represents a deprecated built-in agent.
+  bool get isDeprecated => switch (this) {
+    AcpBuiltinProvider(:final tool) => tool.isDeprecated,
+    AcpCustomProviderDefinition() => false,
+  };
+
+  /// Short deprecation message for this provider, or `null`.
+  String? get deprecationNotice => switch (this) {
+    AcpBuiltinProvider(:final tool) => tool.deprecationNotice,
+    AcpCustomProviderDefinition() => null,
+  };
 }

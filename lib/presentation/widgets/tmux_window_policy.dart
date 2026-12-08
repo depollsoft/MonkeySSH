@@ -30,7 +30,10 @@ Future<List<AgentLaunchTool>> resolveTmuxNewWindowTools(
 }) async {
   Iterable<AgentLaunchTool> availableTools;
   if (installedToolsFuture == null) {
-    availableTools = AgentLaunchTool.uiDisplayOrder;
+    availableTools = [
+      ...AgentLaunchTool.activeDisplayOrder,
+      if (preferredTool != null && preferredTool.isDeprecated) preferredTool,
+    ];
   } else {
     try {
       final installed = await installedToolsFuture;

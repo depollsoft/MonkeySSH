@@ -1005,3 +1005,48 @@ func TestAcpTranscriptSuppressesEchoesContentMatchingMisses(t *testing.T) {
 		transcriptTestUpdate{"user_message_chunk", "later"},
 	)
 }
+
+func TestAcpTranscriptConcurrentV1SteerKeepsEchoesAndHandlesRejections(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	transcriptTestPrompt(t, bridge, "session/prompt", 2, "steered")
+	// Both echoes are suppressed without duplicating either user message.
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "original"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "steered"))
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "working"))
+	// A rejected concurrent steer with no output after dispatch rolls back.
+	transcriptTestPrompt(t, bridge, "session/prompt", 3, "rejected-no-output")
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"busy"}}`)
+	// A confirmed pre-admission protocol error (-32602) rolls back even after output.
+	transcriptTestPrompt(t, bridge, "session/prompt", 4, "rejected-invalid")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", " more"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"invalid params"}}`)
+	// An ambiguous/executed -32603 after output stays in the transcript so
+	// replay matches the client's AcpPromptFailedMidTurnException handling.
+	transcriptTestPrompt(t, bridge, "session/prompt", 5, "failed-after-output")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", " partial"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"failed"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}`)
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "original"},
+		transcriptTestUpdate{"user_message_chunk", "steered"},
+		transcriptTestUpdate{"agent_message_chunk", "working"},
+		transcriptTestUpdate{"agent_message_chunk", " more"},
+		transcriptTestUpdate{"user_message_chunk", "failed-after-output"},
+		transcriptTestUpdate{"agent_message_chunk", " partial"},
+	)
+}
+
+func TestAcpTranscriptOriginalPromptWithOutputSurvivesProtocolError(t *testing.T) {
+	bridge := newTestAcpBridge()
+	transcriptTestPrompt(t, bridge, "session/prompt", 1, "original")
+	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "already ran"))
+	// An aggregated steer -32602 error returned on the original prompt's
+	// response must not delete the executed original prompt.
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid steer"}}`)
+	assertTranscriptTail(t, readTranscriptTail(t, bridge),
+		transcriptTestUpdate{"user_message_chunk", "original"},
+		transcriptTestUpdate{"agent_message_chunk", "already ran"},
+	)
+}

@@ -42,12 +42,7 @@ class AgentUsageRingsMenuItem extends ConsumerWidget {
         }
         await notifier.setEnabled(enabled: selected);
       },
-      child: const Text(
-        'Show usage rings',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        softWrap: false,
-      ),
+      child: const Text('Show usage rings'),
     );
   }
 }

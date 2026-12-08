@@ -374,7 +374,7 @@ void main() {
     semantics.dispose();
   });
 
-  for (final id in ['cli:antigravity', 'cli:cursor', 'cli:grok']) {
+  for (final id in ['cli:antigravity', 'cli:grok']) {
     testWidgets('$id offers Install and runs the managed action', (
       tester,
     ) async {
@@ -425,6 +425,63 @@ void main() {
       ).called(1);
     });
   }
+
+  testWidgets(
+    'deprecated Cursor Agent is hidden when absent and shown read-only with migration note when installed',
+    (tester) async {
+      final cursor = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:cursor',
+      );
+      final grok = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:grok',
+      );
+      runtimes = [
+        AgentRuntimeInfo(
+          definition: cursor,
+          status: AgentRuntimeStatus.notInstalled,
+          message: cursor.deprecationMessage,
+        ),
+        AgentRuntimeInfo(
+          definition: grok,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0.13',
+          executablePath: '/Users/dev/.grok/bin/grok',
+        ),
+      ];
+      await pumpScreen(tester);
+      expect(find.text('Grok Build'), findsOneWidget);
+      expect(find.text('Cursor Agent'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('agent-action-cli:cursor')),
+        findsNothing,
+      );
+
+      runtimes = [
+        AgentRuntimeInfo(
+          definition: cursor,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2026.12.04-3564be9',
+          executablePath: '/Users/dev/.local/bin/cursor-agent',
+          detectionSource: 'PATH',
+          message: cursor.deprecationMessage,
+        ),
+        AgentRuntimeInfo(
+          definition: grok,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '2.0.13',
+          executablePath: '/Users/dev/.grok/bin/grok',
+        ),
+      ];
+      await tester.tap(find.byKey(const ValueKey('agent-management-refresh')));
+      await tester.pumpAndSettle();
+      expect(find.text('Cursor Agent'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('agent-action-cli:cursor')),
+        findsNothing,
+      );
+      expect(find.textContaining('Grok Build'), findsWidgets);
+    },
+  );
 
   testWidgets('free users cannot probe a directly opened manager', (
     tester,
@@ -1919,4 +1976,94 @@ void main() {
     expect(rowTop(cliDefs[0].id), lessThan(rowTop(cliDefs[1].id)));
     expect(rowTop(cliDefs[1].id), lessThan(rowTop(cliDefs[2].id)));
   });
+
+  testWidgets(
+    'cached open keeps actions, Update all, and Refresh interactive during background refresh',
+    (tester) async {
+      final pending = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: runtimes, usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pending.future);
+
+      await pumpScreen(tester, settle: false);
+      await pumpFrames(tester);
+
+      expect(find.text('Refreshing versions…'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(const ValueKey('agent-management-refresh')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('agent-update-all')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+
+      pending.complete(runtimes);
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'progressive discovery renders discovered rows alongside one compact checking row',
+    (tester) async {
+      final progress = StreamController<List<AgentRuntimeInfo>>();
+      addTearDown(progress.close);
+      final pending = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.watchDiscoveryProgress(session))
+          .thenAnswer((_) => progress.stream);
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pending.future);
+
+      await pumpScreen(tester, settle: false);
+      await pumpFrames(tester);
+      expect(find.byKey(const ValueKey('agent-checking-cli')), findsOneWidget);
+
+      progress.add([
+        AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions.first,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '1.2.3',
+          executablePath: '/usr/local/bin/claude',
+        ),
+        for (final def in agentRuntimeDefinitions.skip(1))
+          AgentRuntimeInfo(
+            definition: def,
+            status: AgentRuntimeStatus.checking,
+          ),
+      ]);
+      await pumpFrames(tester);
+
+      expect(
+        inRow('cli:claude', find.text('Installed v1.2.3')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('agent-checking-cli')), findsOneWidget);
+      expect(
+        find.text(
+          'Checking ${agentCliRuntimeDefinitions.length - 1} agent CLIs…',
+        ),
+        findsOneWidget,
+      );
+
+      pending.complete(runtimes);
+      await tester.pumpAndSettle();
+    },
+  );
 }
