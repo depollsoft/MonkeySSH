@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.295"
+	monkeyMuxVersion                  = "0.1.296"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -792,6 +792,7 @@ type windowSnapshot struct {
 	AgentSessionTitle         string                    `json:"agentSessionTitle,omitempty"`
 	NativeAcpBridgeID         string                    `json:"nativeAcpBridgeId,omitempty"`
 	NativeAcpProviderID       string                    `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpSessionID        string                    `json:"nativeAcpSessionId,omitempty"`
 	LastActivityEpochSeconds  int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	TerminalReportsMouseWheel bool                      `json:"terminalReportsMouseWheel,omitempty"`
 	TerminalMouseReportSgr    bool                      `json:"terminalMouseReportSgr,omitempty"`
@@ -1048,6 +1049,7 @@ type muxWindow struct {
 	nativeAgentTitle          nativeAgentSessionTitle
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
+	nativeAcpSessionID        string
 	foregroundPid             int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
@@ -1321,6 +1323,7 @@ type windowBroadcastIdentity struct {
 	agentSessionTitle         string
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
+	nativeAcpSessionID        string
 	panePid                   int
 	alert                     bool
 	progressActive            bool
@@ -10081,6 +10084,11 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			return
 		}
 		bridge.setOrchestratorContext(muxSession, muxSocket, window.id)
+		if initialSessionID := bridge.setOnSessionChange(func(sessionID string) {
+			s.updateNativeAcpSessionID(window.id, bridgeID, sessionID)
+		}); initialSessionID != "" {
+			s.updateNativeAcpSessionID(window.id, bridgeID, initialSessionID)
+		}
 		frame, err := json.Marshal(acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
 			Type:     "started",
@@ -10099,6 +10107,33 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			Data:    string(frame),
 		})
 	}()
+}
+
+// updateNativeAcpSessionID records a native ACP window's active session ID and
+// broadcasts a window_updated frame so attached clients can proactively load
+// newly initialized native windows even before a session title arrives.
+func (s *muxServer) updateNativeAcpSessionID(windowID, bridgeID, sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || windowID == "" || bridgeID == "" {
+		return
+	}
+	s.mu.Lock()
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed ||
+		window.nativeAcpBridgeID != bridgeID ||
+		window.nativeAcpSessionID == sessionID {
+		s.mu.Unlock()
+		return
+	}
+	window.nativeAcpSessionID = sessionID
+	snapshot := s.snapshotLocked(window)
+	window.lastBroadcast = time.Now()
+	s.mu.Unlock()
+	s.broadcast(controlResponse{
+		Type:    "window_updated",
+		Session: s.session,
+		Window:  &snapshot,
+	})
 }
 
 type runCommandOptions struct {
@@ -10432,6 +10467,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		AgentSessionTitle:         window.agentSessionTitle,
 		NativeAcpBridgeID:         window.nativeAcpBridgeID,
 		NativeAcpProviderID:       window.nativeAcpProviderID,
+		NativeAcpSessionID:        window.nativeAcpSessionID,
 		LastActivityEpochSeconds:  window.lastActivity.Unix(),
 		TerminalReportsMouseWheel: window.reportsMouseWheelLocked(),
 		TerminalMouseReportSgr:    window.mouseTrackingActiveLocked() && window.privateModes["1006"],
@@ -17885,6 +17921,7 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 		agentSessionTitle:         w.agentSessionTitle,
 		nativeAcpBridgeID:         w.nativeAcpBridgeID,
 		nativeAcpProviderID:       w.nativeAcpProviderID,
+		nativeAcpSessionID:        w.nativeAcpSessionID,
 		panePid:                   w.metadataProcessIDLocked(),
 		alert:                     w.alert,
 		programStatus:             w.programStatusSummaryLocked(),
@@ -19612,18 +19649,31 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 	now := time.Now()
 	for _, source := range sources {
 		window := source.window
-		title := window.readAgentSessionTitle(source.tool, source.sessionID, source.sessionPath, source.bridgeID, now)
+		title, nativeSessionID := window.readAgentSessionTitleAndNativeSessionID(
+			source.tool, source.sessionID, source.sessionPath, source.bridgeID, now,
+		)
 		s.mu.Lock()
 		if s.windowByIDLocked(window.id) != window || window.closed ||
 			window.agentToolLocked() != source.tool ||
 			window.agentSessionID != source.sessionID ||
 			window.agentSessionPath != source.sessionPath ||
-			window.nativeAcpBridgeID != source.bridgeID ||
-			window.agentSessionTitle == title {
+			window.nativeAcpBridgeID != source.bridgeID {
 			s.mu.Unlock()
 			continue
 		}
-		window.agentSessionTitle = title
+		changed := false
+		if window.agentSessionTitle != title {
+			window.agentSessionTitle = title
+			changed = true
+		}
+		if nativeSessionID != "" && window.nativeAcpSessionID != nativeSessionID {
+			window.nativeAcpSessionID = nativeSessionID
+			changed = true
+		}
+		if !changed {
+			s.mu.Unlock()
+			continue
+		}
 		snapshot := s.snapshotLocked(window)
 		window.lastBroadcast = time.Now()
 		s.mu.Unlock()

@@ -1186,7 +1186,7 @@ var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 		directCLI:  true,
 	},
 	"muse": {
-		providerID:  "builtin:muse-code-acp",
+		providerID:  "builtin:muse-code",
 		label:       "Muse Code",
 		executable:  "muse-code-acp",
 		requiredExe: "muse",

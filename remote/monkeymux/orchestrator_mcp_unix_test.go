@@ -1364,6 +1364,37 @@ for line in sys.stdin:
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	// Subscribe as a control client so we can assert MonkeyMux broadcasts
+	// window_updated with nativeAcpSessionId as soon as session/new succeeds.
+	subConn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatalf("dial control subscriber: %v", err)
+	}
+	defer subConn.Close()
+	if err := json.NewEncoder(subConn).Encode(controlMessage{
+		Role:    "control",
+		Session: "acp-orch-full",
+	}); err != nil {
+		t.Fatalf("encode control subscribe: %v", err)
+	}
+	subDec := json.NewDecoder(subConn)
+	var subHello controlResponse
+	if err := subDec.Decode(&subHello); err != nil {
+		t.Fatalf("decode control hello: %v", err)
+	}
+	nativeSessionUpdate := make(chan windowSnapshot, 4)
+	go func() {
+		for {
+			var frame controlResponse
+			if err := subDec.Decode(&frame); err != nil {
+				return
+			}
+			if frame.Type == "window_updated" && frame.Window != nil && frame.Window.NativeAcpSessionID != "" {
+				nativeSessionUpdate <- *frame.Window
+			}
+		}
+	}()
+
 	// 1. Create a native ACP window with model/mode selection and an initial prompt.
 	createOut := client.callTool(ctx, "create_window", json.RawMessage(`{
 		"kind": "acp",
@@ -1398,6 +1429,23 @@ for line in sys.stdin:
 	}
 	if created.Window.Acp == nil || created.Window.Acp.Model != "model-b" || created.Window.Acp.Mode != "code" {
 		t.Fatalf("expected initial model-b/code applied, got %+v", created.Window.Acp)
+	}
+	select {
+	case updated := <-nativeSessionUpdate:
+		if updated.ID != created.Window.ID || updated.NativeAcpSessionID != "acp-s1" {
+			t.Fatalf("unexpected native session broadcast: %+v", updated)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for window_updated with nativeAcpSessionId")
+	}
+	var snapSessionID string
+	for _, snap := range server.snapshots() {
+		if snap.ID == created.Window.ID {
+			snapSessionID = snap.NativeAcpSessionID
+		}
+	}
+	if snapSessionID != "acp-s1" {
+		t.Fatalf("expected snapshot NativeAcpSessionID=acp-s1, got %q", snapSessionID)
 	}
 
 	// Wait for the initial prompt turn to settle and verify leaf worker got mcp=0.

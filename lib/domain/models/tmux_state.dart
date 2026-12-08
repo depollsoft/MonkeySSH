@@ -101,6 +101,7 @@ class TmuxWindow {
     this.activeAgentSessionConfidence,
     this.nativeAcpBridgeId,
     this.nativeAcpProviderId,
+    this.nativeAcpSessionId,
     this.terminalReportsMouseWheel,
     this.terminalMouseReportSgr,
     this.terminalBracketedPasteMode,
@@ -220,6 +221,9 @@ class TmuxWindow {
 
   /// Stable ACP provider id for [nativeAcpBridgeId].
   final String? nativeAcpProviderId;
+
+  /// Active ACP session id reported by [nativeAcpBridgeId], once initialized.
+  final String? nativeAcpSessionId;
 
   /// Whether this real MonkeyMux window uses the native ACP viewport.
   bool get isNativeAcp =>
@@ -351,6 +355,7 @@ class TmuxWindow {
     agentModelProvider: agentModelProvider,
     nativeAcpBridgeId: nativeAcpBridgeId,
     nativeAcpProviderId: nativeAcpProviderId,
+    nativeAcpSessionId: nativeAcpSessionId,
     terminalReportsMouseWheel: terminalReportsMouseWheel,
     terminalMouseReportSgr: terminalMouseReportSgr,
     terminalBracketedPasteMode: terminalBracketedPasteMode,
@@ -687,6 +692,7 @@ class TmuxWindow {
           activeAgentSessionConfidence == other.activeAgentSessionConfidence &&
           nativeAcpBridgeId == other.nativeAcpBridgeId &&
           nativeAcpProviderId == other.nativeAcpProviderId &&
+          nativeAcpSessionId == other.nativeAcpSessionId &&
           terminalReportsMouseWheel == other.terminalReportsMouseWheel &&
           terminalMouseReportSgr == other.terminalMouseReportSgr &&
           terminalBracketedPasteMode == other.terminalBracketedPasteMode &&
@@ -718,6 +724,7 @@ class TmuxWindow {
     activeAgentSessionConfidence,
     nativeAcpBridgeId,
     nativeAcpProviderId,
+    nativeAcpSessionId,
     terminalReportsMouseWheel,
     terminalMouseReportSgr,
     terminalBracketedPasteMode,

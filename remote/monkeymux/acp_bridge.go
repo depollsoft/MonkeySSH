@@ -379,8 +379,16 @@ type acpBridge struct {
 	optionsSeq                  uint64
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
+	onSessionChange             func(sessionID string)
 	stopOnce                    sync.Once
 	done                        chan struct{}
+}
+
+func (b *acpBridge) setOnSessionChange(fn func(sessionID string)) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.onSessionChange = fn
+	return b.sessionID
 }
 
 func (b *acpBridge) maxPendingReplayBytes() int {
@@ -2307,6 +2315,8 @@ func (b *acpBridge) publish(
 	}
 	var failedMcpUiEntries []*mcpUiServerEntry
 	var hostWaiter chan acpEnvelope
+	var onSessionChange func(string)
+	var changedSessionID string
 	privateClientID, isPrivateResponse := "", false
 	if providerResponseID != "" {
 		if hostWaiter = b.hostWaiters[providerResponseID]; hostWaiter != nil {
@@ -2355,6 +2365,10 @@ func (b *acpBridge) publish(
 					effectiveSessionID = requestedSessionID
 				}
 				if effectiveSessionID != "" {
+					if effectiveSessionID != b.sessionID {
+						onSessionChange = b.onSessionChange
+						changedSessionID = effectiveSessionID
+					}
 					b.sessionID = effectiveSessionID
 					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
 				}
@@ -2403,6 +2417,9 @@ func (b *acpBridge) publish(
 			}
 		}
 		b.mu.Unlock()
+		if onSessionChange != nil {
+			onSessionChange(changedSessionID)
+		}
 		if hostWaiter != nil {
 			hostWaiter <- envelope
 		}
@@ -2503,6 +2520,9 @@ func (b *acpBridge) publish(
 		detachedMcpResponses = b.failPendingMcpRequestsLocked()
 	}
 	b.mu.Unlock()
+	if onSessionChange != nil {
+		onSessionChange(changedSessionID)
+	}
 	for _, entry := range failedMcpUiEntries {
 		entry.close()
 	}

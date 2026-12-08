@@ -591,5 +591,151 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       await pumpEventQueue();
       expect(manager.reconnects, isEmpty);
     });
+
+    test(
+      'retries a freshly created native window after its session initializes',
+      () async {
+        preloader.dispose();
+        var now = DateTime(2026, 12, 8, 12);
+        preloader = NativeAcpWindowPreloader(
+          manager: manager,
+          canPreload: (_) => canPreload,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [
+            Duration(milliseconds: 20),
+            Duration(milliseconds: 20),
+          ],
+          clock: () => now,
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        manager.remoteBridges = [_bridge('fresh', sessionId: '')];
+        update([_nativeWindow(1, 'fresh')]);
+        await pumpEventQueue();
+        expect(manager.reconnects, isEmpty);
+
+        // Session finishes initializing on the remote bridge without any new
+        // window_updated event.
+        manager.remoteBridges = [_bridge('fresh', sessionId: 'sess-fresh')];
+        now = now.add(const Duration(milliseconds: 25));
+        await Future<void>.delayed(const Duration(milliseconds: 35));
+        await pumpEventQueue();
+
+        expect(reconnectedBridges(), ['fresh']);
+        expect(manager.reconnects.single.acpSessionId, 'sess-fresh');
+      },
+    );
+
+    test(
+      'wakes immediately when a window update brings a session id or title',
+      () async {
+        // Initial window arrives before session/new finishes; cooldown is long
+        // so only an event-driven wake can attach promptly.
+        preloader.dispose();
+        preloader = NativeAcpWindowPreloader(
+          manager: manager,
+          canPreload: (_) => canPreload,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [Duration(minutes: 5)],
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        manager.remoteBridges = [
+          _bridge('by-session', sessionId: ''),
+          _bridge('by-title', sessionId: ''),
+        ];
+        final w1 = _nativeWindow(1, 'by-session');
+        final w2 = _nativeWindow(2, 'by-title');
+        update([w1, w2]);
+        await pumpEventQueue();
+        expect(manager.reconnects, isEmpty);
+
+        // Window 1 gets nativeAcpSessionId from MonkeyMux window_updated;
+        // Window 2 simulates an older MonkeyMux that only broadcasts a title.
+        manager.remoteBridges = [
+          _bridge('by-session', sessionId: ''),
+          _bridge('by-title', sessionId: 'sess-by-title'),
+        ];
+        update([
+          const TmuxWindow(
+            index: 1,
+            name: 'native 1',
+            isActive: false,
+            currentPath: '/window/1',
+            nativeAcpBridgeId: 'by-session',
+            nativeAcpProviderId: _provider,
+            nativeAcpSessionId: 'sess-by-window',
+          ),
+          const TmuxWindow(
+            index: 2,
+            name: 'native 2',
+            isActive: false,
+            currentPath: '/window/2',
+            agentSessionTitle: 'Meaning of Life',
+            nativeAcpBridgeId: 'by-title',
+            nativeAcpProviderId: _provider,
+          ),
+        ]);
+        await pumpEventQueue();
+
+        expect(reconnectedBridges(), ['by-session', 'by-title']);
+        expect(manager.reconnects[0].acpSessionId, 'sess-by-window');
+        expect(manager.reconnects[1].acpSessionId, 'sess-by-title');
+      },
+    );
+
+    test(
+      'stops timer retries after exhausting budget but still wakes on session '
+      'update',
+      () async {
+        preloader.dispose();
+        var now = DateTime(2026, 12, 8, 12);
+        preloader = NativeAcpWindowPreloader(
+          manager: manager,
+          canPreload: (_) => canPreload,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [Duration(milliseconds: 10)],
+          clock: () => now,
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        manager.remoteBridges = [_bridge('slow', sessionId: '')];
+        update([_nativeWindow(1, 'slow')]);
+        await pumpEventQueue();
+
+        // Advance past the single retry window; still anonymous so timer
+        // retries stop.
+        now = now.add(const Duration(milliseconds: 20));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        await pumpEventQueue();
+        expect(manager.reconnects, isEmpty);
+
+        // Even after timer retries stopped, a late nativeAcpSessionId wakes it.
+        manager.remoteBridges = [_bridge('slow', sessionId: 'sess-late')];
+        update([
+          const TmuxWindow(
+            index: 1,
+            name: 'native 1',
+            isActive: false,
+            currentPath: '/window/1',
+            nativeAcpBridgeId: 'slow',
+            nativeAcpProviderId: _provider,
+            nativeAcpSessionId: 'sess-late',
+          ),
+        ]);
+        await pumpEventQueue();
+        expect(reconnectedBridges(), ['slow']);
+        expect(manager.reconnects.single.acpSessionId, 'sess-late');
+      },
+    );
   });
 }

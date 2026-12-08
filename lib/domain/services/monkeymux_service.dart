@@ -3509,6 +3509,7 @@ TmuxWindow? _windowFromJson(Object? value) {
         : null,
     nativeAcpBridgeId: trimmedOrNull(value['nativeAcpBridgeId'] as String?),
     nativeAcpProviderId: trimmedOrNull(value['nativeAcpProviderId'] as String?),
+    nativeAcpSessionId: trimmedOrNull(value['nativeAcpSessionId'] as String?),
     terminalReportsMouseWheel: terminalReportsMouseWheel,
     terminalMouseReportSgr: terminalMouseReportSgr,
     terminalBracketedPasteMode: terminalBracketedPasteMode,
