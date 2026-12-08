@@ -1506,8 +1506,58 @@ func buildOrchestratorAcpShellCommandForOS(goos string, argv []string, env map[s
 	for _, a := range argv {
 		parts = append(parts, shellQuote(a))
 	}
-	return strings.Join(parts, " "), nil
+	return orchestratorPosixLaunchPrefix + strings.Join(parts, " "), nil
 }
+
+// orchestratorPosixFastPathEntries are the agent install directories
+// (agentPosixPathEntries) followed by the user, Homebrew and system
+// directories (_commonRemotePosixPathEntries) the app puts on PATH.
+var orchestratorPosixFastPathEntries = []string{
+	"$HOME/.opencode/bin",
+	"$HOME/.grok/bin",
+	"$HOME/.local/bin",
+	"$HOME/bin",
+	"$HOME/.bun/bin",
+	"$HOME/.cargo/bin",
+	"$HOME/homebrew/bin",
+	"$HOME/homebrew/sbin",
+	"/opt/homebrew/bin",
+	"/usr/local/bin",
+	"/usr/bin",
+	"/bin",
+	"/usr/sbin",
+	"/sbin",
+}
+
+var orchestratorPosixFastPathExport = `export PATH="` +
+	strings.Join(orchestratorPosixFastPathEntries, ":") + `${PATH:+:$PATH}"; `
+
+// orchestratorPosixLaunchPrefix gives a native ACP provider started by the
+// orchestrator the environment the app gives the same provider: it is the
+// start of every POSIX command buildMonkeyMuxAcpProviderCommand builds
+// (lib/domain/services/monkeymux_acp_bridge_service.dart), and
+// testdata/acp_posix_launch_prefix.json holds it for both test suites.
+//
+// The server runs a bridge's command as `$SHELL -c` with its own environment,
+// which over SSH has a bare PATH. npm adapters such as claude-agent-acp,
+// codex-acp, pi-acp and muse-code-acp start with `#!/usr/bin/env node`, and
+// node is usually on a PATH only the user's startup files set (nvm, fnm,
+// asdf), so the adapter has to start after those files are sourced. Sourcing
+// them can push the bridge's browser shim down PATH and replace BROWSER, so
+// both are put back afterwards. Some adapters wait for a reply to a terminal
+// identity query unless TERM_PROGRAM is set.
+var orchestratorPosixLaunchPrefix = orchestratorPosixFastPathExport +
+	`{ [ -r ~/.profile ] && . ~/.profile; ` +
+	`[ -n "${BASH_VERSION:-}" ] && [ -r ~/.bash_profile ] && . ~/.bash_profile; ` +
+	`[ -n "${ZSH_VERSION:-}" ] && [ -r ~/.zprofile ] && . ~/.zprofile; :; } >/dev/null 2>&1; ` +
+	`case "${SHELL##*/}" in ` +
+	`zsh) [ -n "${ZSH_VERSION:-}" ] && [ -r ~/.zshrc ] && { . ~/.zshrc; :; } >/dev/null 2>&1;; ` +
+	`bash) [ -n "${BASH_VERSION:-}" ] && [ -r ~/.bashrc ] && { . ~/.bashrc; :; } >/dev/null 2>&1;; ` +
+	`esac; ` +
+	orchestratorPosixFastPathExport +
+	`[ -n "${` + acpBrowserDirEnv + `-}" ] && export PATH="$` + acpBrowserDirEnv + `:$PATH"; ` +
+	`[ -n "${` + acpBrowserBinEnv + `-}" ] && export BROWSER="$` + acpBrowserBinEnv + `"; ` +
+	`[ -n "${TERM_PROGRAM-}" ] || export TERM_PROGRAM=MonkeySSH; `
 
 func encodePowerShellCommandUTF16LE(script string) string {
 	units := utf16.Encode([]rune(script))
