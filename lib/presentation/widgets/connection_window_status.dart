@@ -62,10 +62,11 @@ class ConnectionWindowEntry {
   AttentionReason? get reason => sortKey.reason;
 
   /// Identity of the row across rebuilds: its native session, otherwise its
-  /// window number.
+  /// stable window key so remote reorders keep gestures and hold order tied to
+  /// the same window.
   String get identity => switch (session) {
     final session? => 'session:${session.key.value}',
-    null => 'window:${window?.index ?? index}',
+    null => 'window:${window?.stableKey ?? index}',
   };
 }
 
