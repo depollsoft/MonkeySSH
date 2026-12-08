@@ -2203,6 +2203,108 @@ void main() {
     },
   );
 
+  for (final embedded in [false, true]) {
+    testWidgets(
+      'slash autocomplete keeps a multiline composer visible with the keyboard '
+      '${embedded ? 'embedded' : 'standalone'}',
+      (tester) async {
+        const size = Size(390, 800);
+        await tester.binding.setSurfaceSize(size);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final inset = ValueNotifier<double>(0);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              availableCommands: [
+                for (var index = 0; index < 24; index++)
+                  AcpAvailableCommand(
+                    name: 'command-$index',
+                    description:
+                        'A command with a description that wraps '
+                        'onto another line on a phone.',
+                  ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(() {
+          manager.dispose();
+          inset.dispose();
+        });
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            embedded: embedded,
+            keyboardInset: inset,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(
+                MemorySettingsService(),
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        final field = find.byType(TextField);
+        final draft = '${List.filled(12, 'A line of the draft').join('\n')}\n';
+        await tester.enterText(field, draft);
+        inset.value = 400;
+        await tester.pumpAndSettle();
+
+        final surface = find.byKey(const ValueKey('acp-composer-surface'));
+        final before = tester.getRect(surface);
+        final editable = tester.element(find.byType(EditableText));
+        await tester.enterText(field, '$draft/');
+        await tester.pumpAndSettle();
+
+        void expectComposerVisible({double keyboardShift = 0}) {
+          final rect = tester.getRect(surface);
+          expect(rect, before.shift(Offset(0, -keyboardShift)));
+          expect(rect.top, greaterThanOrEqualTo(0));
+          expect(rect.bottom, lessThanOrEqualTo(size.height - inset.value));
+          expect(tester.element(find.byType(EditableText)), same(editable));
+          expect(field.hitTestable(), findsOneWidget);
+          expect(findTooltip('Send').hitTestable(), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+
+        expectComposerVisible();
+        final picker = find.byKey(const ValueKey('acp-slash-picker'));
+        final pickerRect = tester.getRect(picker);
+        expect(pickerRect.top, greaterThanOrEqualTo(embedded ? 0 : 56));
+        expect(pickerRect.bottom, lessThanOrEqualTo(before.top));
+        expect(pickerRect.height, lessThan(240));
+
+        inset.value = 510;
+        await tester.pumpAndSettle();
+        expectComposerVisible(keyboardShift: 110);
+        expect(tester.getSize(picker).height, lessThan(pickerRect.height));
+        inset.value = 400;
+        await tester.pumpAndSettle();
+        expectComposerVisible();
+
+        await tester.scrollUntilVisible(
+          find.text('/command-23'),
+          100,
+          scrollable: find.descendant(
+            of: picker,
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('/command-23'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('/command-23'));
+        await tester.pumpAndSettle();
+        expect(picker, findsNothing);
+        expect(
+          tester.widget<TextField>(field).controller!.text,
+          '$draft/command-23 ',
+        );
+        expectComposerVisible();
+      },
+    );
+  }
+
   testWidgets('Copilot Fusion tier is set with the model command', (
     tester,
   ) async {
