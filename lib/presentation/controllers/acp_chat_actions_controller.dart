@@ -74,6 +74,7 @@ class AcpChatActionsController {
   VoidCallback? _openTasks;
   VoidCallback? _exportTranscript;
   VoidCallback? _resumeSession;
+  VoidCallback? _restartSession;
   VoidCallback? _openSettings;
   VoidCallback? _openModelProviders;
   VoidCallback? _reconnect;
@@ -135,6 +136,9 @@ class AcpChatActionsController {
   /// Opens the picker that loads an earlier session into this conversation.
   void resumeSession() => _resumeSession?.call();
 
+  /// Restarts the agent process and resumes the current session.
+  void restartSession() => _restartSession?.call();
+
   /// Opens the session configuration sheet (model, effort, mode, permissions).
   void openSettings() => _openSettings?.call();
 
@@ -162,6 +166,7 @@ class AcpChatActionsController {
     required VoidCallback openSearch,
     required VoidCallback exportTranscript,
     required VoidCallback resumeSession,
+    VoidCallback? restartSession,
     VoidCallback? openTasks,
     VoidCallback? openSettings,
     VoidCallback? openModelProviders,
@@ -177,6 +182,7 @@ class AcpChatActionsController {
     _openTasks = openTasks;
     _exportTranscript = exportTranscript;
     _resumeSession = resumeSession;
+    _restartSession = restartSession;
     _openSettings = openSettings;
     _openModelProviders = openModelProviders;
     _reconnect = reconnect;
@@ -197,6 +203,7 @@ class AcpChatActionsController {
     _openTasks = null;
     _exportTranscript = null;
     _resumeSession = null;
+    _restartSession = null;
     _openSettings = null;
     _openModelProviders = null;
     _reconnect = null;

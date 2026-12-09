@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../services/shell_quoting.dart';
 import 'agent_catalog.dart';
+import 'command_names.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
 import 'terminal_progress.dart';
@@ -70,6 +71,71 @@ class MuxWindowNotification {
   int get hashCode => Object.hash(seq, payload);
 }
 
+/// Live launch profile observed from the running foreground process of a
+/// profile-aware plain-tmux agent window (such as Hermes or OpenClaw).
+///
+/// Unlike tmux window options, this metadata is bound to the live agent
+/// process and is cleared whenever the pane exits to a shell or switches
+/// processes.
+@immutable
+class TmuxAgentLaunchProfile {
+  /// Creates a live launch profile for [tool].
+  ///
+  /// A `null` [profile] represents [tool]'s fixed default profile (only valid
+  /// for tools without a mutable active-profile file, such as OpenClaw).
+  const TmuxAgentLaunchProfile({required this.tool, this.profile});
+
+  /// Parses an encoded live launch profile (`<tool-command>/<profile>`, or
+  /// `<tool-command>/` for a tool whose omitted profile flag selects a fixed
+  /// default profile), returning `null` when absent, malformed, or implicit
+  /// for a tool with a mutable active-profile file (such as Hermes).
+  static TmuxAgentLaunchProfile? tryParse(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final slashIndex = raw.indexOf('/');
+    if (slashIndex <= 0) return null;
+    final toolToken = raw.substring(0, slashIndex);
+    final tool = agentLaunchToolForCommandName(toolToken);
+    final profileConfig = tool == null
+        ? null
+        : agentDescriptorFor(tool).launchProfile;
+    if (tool == null || profileConfig == null) return null;
+    final profile = raw.substring(slashIndex + 1);
+    if (profile.isEmpty) {
+      if (profileConfig.activeProfileFile != null) return null;
+      return TmuxAgentLaunchProfile(tool: tool);
+    }
+    if (profile.trim() != profile ||
+        profile.startsWith('-') ||
+        !isValidAgentLaunchProfileName(profile)) {
+      return null;
+    }
+    return TmuxAgentLaunchProfile(tool: tool, profile: profile);
+  }
+
+  /// The profile-aware coding agent this live profile belongs to.
+  final AgentLaunchTool tool;
+
+  /// The explicit profile name, or `null` for [tool]'s fixed default profile.
+  final String? profile;
+
+  /// Encodes this launch profile (`<tool-command>/<profile>` or
+  /// `<tool-command>/`).
+  String encode() => '${tool.commandName}/${profile ?? ''}';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TmuxAgentLaunchProfile &&
+          tool == other.tool &&
+          profile == other.profile;
+
+  @override
+  int get hashCode => Object.hash(tool, profile);
+
+  @override
+  String toString() => 'TmuxAgentLaunchProfile(tool: $tool, profile: $profile)';
+}
+
 /// Returns the active window of [windows], if any.
 TmuxWindow? activeTmuxWindow(Iterable<TmuxWindow> windows) {
   for (final window in windows) {
@@ -96,10 +162,14 @@ class TmuxWindow {
     this.paneStartCommand,
     this.agentTool,
     this.hasUnsupportedAgentTool = false,
+    this.activeAgentLaunchProfile,
     this.activeAgentSessionId,
     this.agentModelProvider,
     this.agentSessionTitle,
     this.activeAgentSessionConfidence,
+    this.activeAgentProcessPid,
+    this.agentVersion,
+    this.agentResumable,
     this.nativeAcpBridgeId,
     this.nativeAcpProviderId,
     this.terminalReportsMouseWheel,
@@ -208,6 +278,10 @@ class TmuxWindow {
   /// Explicit tool metadata was rejected; weak labels must not substitute a tool.
   final bool hasUnsupportedAgentTool;
 
+  /// Live launch profile observed from the running foreground process for a
+  /// profile-aware plain-tmux agent window (such as Hermes or OpenClaw).
+  final TmuxAgentLaunchProfile? activeAgentLaunchProfile;
+
   /// Live coding-agent session id observed from process metadata, if available.
   final String? activeAgentSessionId;
 
@@ -220,6 +294,21 @@ class TmuxWindow {
 
   /// Confidence level for [activeAgentSessionId] and [agentSessionTitle].
   final AgentSessionConfidence? activeAgentSessionConfidence;
+
+  /// Foreground coding-agent process ID observed from process metadata, if
+  /// available.
+  final int? activeAgentProcessPid;
+
+  /// Running version of the foreground coding-agent CLI process, when reported
+  /// by the multiplexer.
+  final String? agentVersion;
+
+  /// Whether the multiplexer confirms this terminal window can be restarted
+  /// and resumed in place (for example via OSC 7577 or a persisted session id).
+  ///
+  /// Null when the backend does not report resumability directly (plain tmux
+  /// or an older MonkeyMux server).
+  final bool? agentResumable;
 
   /// Server-owned ACP bridge represented by this real MonkeyMux window.
   final String? nativeAcpBridgeId;
@@ -328,10 +417,16 @@ class TmuxWindow {
     bool? isActive,
     bool? isPinned,
     String? currentCommand,
+    TmuxAgentLaunchProfile? activeAgentLaunchProfile,
     String? activeAgentSessionId,
     String? agentSessionTitle,
     AgentSessionConfidence? activeAgentSessionConfidence,
+    int? activeAgentProcessPid,
+    String? agentVersion,
+    bool? agentResumable,
     bool clearActiveAgentSessionMetadata = false,
+    bool clearActiveAgentProcessPid = false,
+    bool clearActiveAgentLaunchProfile = false,
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
   }) => TmuxWindow(
@@ -348,6 +443,12 @@ class TmuxWindow {
     paneStartCommand: paneStartCommand,
     agentTool: agentTool,
     hasUnsupportedAgentTool: hasUnsupportedAgentTool,
+    activeAgentLaunchProfile:
+        clearActiveAgentSessionMetadata ||
+            clearActiveAgentProcessPid ||
+            clearActiveAgentLaunchProfile
+        ? null
+        : activeAgentLaunchProfile ?? this.activeAgentLaunchProfile,
     activeAgentSessionId: clearActiveAgentSessionMetadata
         ? null
         : activeAgentSessionId ?? this.activeAgentSessionId,
@@ -357,6 +458,12 @@ class TmuxWindow {
     activeAgentSessionConfidence: clearActiveAgentSessionMetadata
         ? null
         : activeAgentSessionConfidence ?? this.activeAgentSessionConfidence,
+    activeAgentProcessPid:
+        clearActiveAgentSessionMetadata || clearActiveAgentProcessPid
+        ? null
+        : activeAgentProcessPid ?? this.activeAgentProcessPid,
+    agentVersion: agentVersion ?? this.agentVersion,
+    agentResumable: agentResumable ?? this.agentResumable,
     agentModelProvider: agentModelProvider,
     nativeAcpBridgeId: nativeAcpBridgeId,
     nativeAcpProviderId: nativeAcpProviderId,
@@ -655,6 +762,17 @@ class TmuxWindow {
     return agentLaunchToolForCommandText(paneStartCommand);
   }
 
+  /// Whether [currentCommand] can represent a live foreground coding-agent
+  /// process (either a supported agent binary or a generic runtime such as
+  /// `node` or `python3`), rather than a shell or unrelated command.
+  bool get canCarryLiveAgentProcessPid {
+    if (isNativeAcp) return false;
+    final command = currentCommand?.trim();
+    if (command == null || command.isEmpty) return false;
+    return agentLaunchToolForCommandName(command) != null ||
+        isGenericRuntimeCommandBasename(command);
+  }
+
   /// The agent identity to display for this window, unifying native ACP
   /// windows and interactive terminal panes.
   ///
@@ -691,10 +809,14 @@ class TmuxWindow {
           paneStartCommand == other.paneStartCommand &&
           agentTool == other.agentTool &&
           hasUnsupportedAgentTool == other.hasUnsupportedAgentTool &&
+          activeAgentLaunchProfile == other.activeAgentLaunchProfile &&
           activeAgentSessionId == other.activeAgentSessionId &&
           agentModelProvider == other.agentModelProvider &&
           agentSessionTitle == other.agentSessionTitle &&
           activeAgentSessionConfidence == other.activeAgentSessionConfidence &&
+          activeAgentProcessPid == other.activeAgentProcessPid &&
+          agentVersion == other.agentVersion &&
+          agentResumable == other.agentResumable &&
           nativeAcpBridgeId == other.nativeAcpBridgeId &&
           nativeAcpProviderId == other.nativeAcpProviderId &&
           terminalReportsMouseWheel == other.terminalReportsMouseWheel &&
@@ -723,10 +845,14 @@ class TmuxWindow {
     paneStartCommand,
     agentTool,
     hasUnsupportedAgentTool,
+    activeAgentLaunchProfile,
     activeAgentSessionId,
     agentModelProvider,
     agentSessionTitle,
     activeAgentSessionConfidence,
+    activeAgentProcessPid,
+    agentVersion,
+    agentResumable,
     nativeAcpBridgeId,
     nativeAcpProviderId,
     terminalReportsMouseWheel,
@@ -751,13 +877,22 @@ sealed class TmuxWindowChangeEvent {
 /// A direct per-window snapshot from tmux's `%subscription-changed` output.
 class TmuxWindowSnapshotEvent extends TmuxWindowChangeEvent {
   /// Creates a new [TmuxWindowSnapshotEvent].
-  const TmuxWindowSnapshotEvent(this.window, {this.orderRevision});
+  const TmuxWindowSnapshotEvent(
+    this.window, {
+    this.orderRevision,
+    this.authoritativeAgentMetadata = false,
+  });
 
   /// The latest window snapshot from tmux.
   final TmuxWindow window;
 
   /// Structural window-order revision when reported by MonkeyMux.
   final int? orderRevision;
+
+  /// Whether [window] carries the authoritative live agent metadata probe
+  /// result (including cleared `activeAgentProcessPid` or cleared session
+  /// metadata), so merging must not restore stale values from prior snapshots.
+  final bool authoritativeAgentMetadata;
 }
 
 /// A signal that callers should refetch the full window list.
@@ -773,6 +908,7 @@ class TmuxWindowListEvent extends TmuxWindowChangeEvent {
     this.windows, {
     this.orderRevision,
     this.appliedRequestId,
+    this.authoritativeAgentMetadata = false,
   });
 
   /// The latest windows reported by the multiplexer.
@@ -783,6 +919,11 @@ class TmuxWindowListEvent extends TmuxWindowChangeEvent {
 
   /// Request ID of the layout mutation that produced this broadcast, if any.
   final String? appliedRequestId;
+
+  /// Whether [windows] carry authoritative live agent metadata probe results
+  /// (including cleared `activeAgentProcessPid`), so merging must not restore
+  /// stale values from prior snapshots.
+  final bool authoritativeAgentMetadata;
 }
 
 /// Applies a live tmux window update to an existing window list.
@@ -793,7 +934,10 @@ List<TmuxWindow> applyTmuxWindowChangeEvent(
   switch (event) {
     case TmuxWindowReloadEvent():
       return windows;
-    case TmuxWindowListEvent(windows: final nextWindows):
+    case TmuxWindowListEvent(
+      windows: final nextWindows,
+      authoritativeAgentMetadata: final authoritativeAgentMetadata,
+    ):
       final byId = <String, TmuxWindow>{};
       final byIndex = <int, TmuxWindow>{};
       for (final window in windows) {
@@ -802,6 +946,7 @@ List<TmuxWindow> applyTmuxWindowChangeEvent(
       }
       final merged = nextWindows
           .map((nextWindow) {
+            if (authoritativeAgentMetadata) return nextWindow;
             final existingWindow = nextWindow.id == null
                 ? byIndex[nextWindow.index]
                 : byId[nextWindow.id];
@@ -816,7 +961,10 @@ List<TmuxWindow> applyTmuxWindowChangeEvent(
       return _sameWindows(windows, merged)
           ? windows
           : List<TmuxWindow>.unmodifiable(merged);
-    case TmuxWindowSnapshotEvent(window: final window):
+    case TmuxWindowSnapshotEvent(
+      window: final window,
+      authoritativeAgentMetadata: final authoritativeAgentMetadata,
+    ):
       final updated = <TmuxWindow>[];
       var existingIndex = -1;
       var needsSort = false;
@@ -839,10 +987,12 @@ List<TmuxWindow> applyTmuxWindowChangeEvent(
         needsSort = true;
       } else {
         needsSort |= updated[existingIndex].index != window.index;
-        updated[existingIndex] = _preserveActiveAgentSessionMetadata(
-          updated[existingIndex],
-          window,
-        );
+        updated[existingIndex] = authoritativeAgentMetadata
+            ? window
+            : _preserveActiveAgentSessionMetadata(
+                updated[existingIndex],
+                window,
+              );
       }
       if (needsSort) updated.sort((a, b) => a.index.compareTo(b.index));
       return _sameWindows(windows, updated)
@@ -865,7 +1015,25 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
   TmuxWindow existing,
   TmuxWindow updated,
 ) {
-  if (updated.hasUnsupportedAgentTool || updated.agentSessionTitle != null) {
+  if (updated.hasUnsupportedAgentTool) {
+    return updated;
+  }
+  final canPreserveProcessPid = updated.canCarryLiveAgentProcessPid;
+  if (updated.agentSessionTitle != null) {
+    if (canPreserveProcessPid &&
+        updated.activeAgentProcessPid == null &&
+        existing.activeAgentProcessPid != null &&
+        existing.panePid == updated.panePid &&
+        existing.foregroundAgentTool == updated.foregroundAgentTool &&
+        (updated.activeAgentSessionId == null ||
+            updated.activeAgentSessionId == existing.activeAgentSessionId)) {
+      return updated.copyWith(
+        activeAgentProcessPid: existing.activeAgentProcessPid,
+        activeAgentLaunchProfile:
+            updated.activeAgentLaunchProfile ??
+            existing.activeAgentLaunchProfile,
+      );
+    }
     return updated;
   }
   // MonkeyMux snapshots can report the live session ID but omit its title,
@@ -873,7 +1041,10 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
   // session so each snapshot does not switch the UI back to the terminal
   // title. The probe always reports a session ID with a title. A title
   // without one came from the snapshot itself, so its absence clears it.
-  if (existing.activeAgentSessionId == null) return updated;
+  if (existing.activeAgentSessionId == null &&
+      (!canPreserveProcessPid || existing.activeAgentProcessPid == null)) {
+    return updated;
+  }
   if (updated.activeAgentSessionId != null &&
       updated.activeAgentSessionId != existing.activeAgentSessionId) {
     return updated;
@@ -882,12 +1053,24 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
       existing.foregroundAgentTool != updated.foregroundAgentTool) {
     return updated;
   }
+  final sameOrUnknownProcessPid =
+      updated.activeAgentProcessPid == null ||
+      updated.activeAgentProcessPid == existing.activeAgentProcessPid;
   return updated.copyWith(
     activeAgentSessionId: existing.activeAgentSessionId,
     agentSessionTitle: existing.agentSessionTitle,
     activeAgentSessionConfidence:
         updated.activeAgentSessionConfidence ??
         existing.activeAgentSessionConfidence,
+    activeAgentProcessPid: canPreserveProcessPid
+        ? updated.activeAgentProcessPid ?? existing.activeAgentProcessPid
+        : null,
+    activeAgentLaunchProfile: canPreserveProcessPid && sameOrUnknownProcessPid
+        ? updated.activeAgentLaunchProfile ?? existing.activeAgentLaunchProfile
+        : null,
+    clearActiveAgentProcessPid: !canPreserveProcessPid,
+    clearActiveAgentLaunchProfile:
+        !canPreserveProcessPid || !sameOrUnknownProcessPid,
   );
 }
 

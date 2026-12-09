@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
+import '../models/monkeymux_acp_bridge.dart';
 import '../models/remote_multiplexer.dart';
 import '../models/terminal_backend.dart';
 import '../models/terminal_program_status.dart';
@@ -31,8 +32,10 @@ part 'monkeymux_service_demo.dart';
 typedef _MonkeyMuxAgentSessionMetadata = ({
   AgentLaunchTool tool,
   String sessionId,
+  int? processPid,
   String? title,
   AgentSessionConfidence confidence,
+  TmuxAgentLaunchProfile? launchProfile,
 });
 
 const _oneShotControlResponseTimeout = Duration(seconds: 10);
@@ -63,6 +66,11 @@ const monkeyMuxRunCommandStreamCapability = 'run-command-stream-v1';
 /// handler passes raw `cmd.exe` command lines without escaping double quotes.
 const monkeyMuxRunCommandWindowsRawCmdCapability =
     'run-command-windows-raw-cmd-v1';
+
+/// Capability advertised by MonkeyMux servers that support atomic in-place
+/// terminal window restarts (`restart_window`) and in-place ACP bridge
+/// replacement (`replaceBridgeId` on `start_acp_bridge`).
+const monkeyMuxWindowRestartCapability = 'window-restart';
 
 /// Maximum per-command timeout accepted by MonkeyMux `run_command`.
 const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
@@ -244,6 +252,11 @@ class MonkeyMuxServerStatus {
   /// Whether Windows `run_command` preserves double quotes in `cmd.exe` commands.
   bool get supportsWindowsRawRunCommand =>
       capabilities.contains(monkeyMuxRunCommandWindowsRawCmdCapability);
+
+  /// Whether the server supports atomic in-place window restarts and ACP
+  /// bridge replacements.
+  bool get supportsWindowRestart =>
+      capabilities.contains(monkeyMuxWindowRestartCapability);
 
   /// Whether the server supports `pin_window`, `move_window`, and structural
   /// `orderRevision` tracking.
@@ -987,6 +1000,32 @@ class MonkeyMuxService
       if (workingDirectory != null && workingDirectory.trim().isNotEmpty)
         'cwd': workingDirectory.trim(),
     });
+  }
+
+  /// Creates a temporary shell window in [sessionName] and returns its
+  /// snapshot so callers can close it once a legacy operation finishes.
+  Future<TmuxWindow?> createTemporaryWindow(
+    SshSession session,
+    String sessionName, {
+    String? workingDirectory,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      return null;
+    }
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {
+        'type': 'create_window',
+        'clientId': session.monkeyMuxClientId,
+        if (workingDirectory != null && workingDirectory.trim().isNotEmpty)
+          'cwd': workingDirectory.trim(),
+      },
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
+    return response.window;
   }
 
   /// Whether the active server explicitly supports bracketed control input.
@@ -1970,10 +2009,54 @@ class MonkeyMuxService
     );
   }
 
+  /// Whether the running MonkeyMux server for [sessionName] advertises atomic
+  /// in-place window restarts and ACP bridge replacement.
+  bool supportsWindowRestart(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.serverStatus
+          ?.supportsWindowRestart ??
+      false;
+
+  /// Restarts a resumable terminal window in place so it launches the
+  /// currently installed version of its agent and resumes its session.
+  Future<TmuxWindow?> restartWindow(
+    SshSession session,
+    String sessionName, {
+    int? windowIndex,
+    String? windowId,
+    bool startInYoloMode = false,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      return null;
+    }
+    final normalizedWindowId = windowId?.trim();
+    final hasWindowId =
+        normalizedWindowId != null && normalizedWindowId.isNotEmpty;
+    final resolvedWindowIndex = hasWindowId ? null : windowIndex;
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {
+        'type': 'restart_window',
+        if (hasWindowId) 'windowId': normalizedWindowId,
+        'windowIndex': ?resolvedWindowIndex,
+        if (startInYoloMode) 'startInYoloMode': true,
+      },
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
+    return response.window;
+  }
+
   /// Starts an ACP bridge directly inside the existing MonkeyMux server.
   ///
   /// This preserves the server's inherited login/security environment without
   /// spawning a second detached helper process.
+  ///
+  /// When [replaceBridgeId] is provided, verifies that the active workspace
+  /// control channel is attached and advertises `window-restart-v1` before
+  /// requesting in-place replacement.
   Future<TerminalClientCommandResult> startAcpBridge(
     SshSession session,
     String sessionName, {
@@ -1981,12 +2064,69 @@ class MonkeyMuxService
     required String provider,
     required String command,
     required String cwd,
+    String? replaceBridgeId,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
+      if (replaceBridgeId != null) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+          'In-place ACP bridge replacement is not available in demo mode.',
+        );
+      }
       return const TerminalClientCommandResult(
         output: '{"version":1,"type":"started","bridgeId":"00000000000000000000000000000000"}',
         exitCode: 0,
+      );
+    }
+    if (replaceBridgeId != null) {
+      final normalizedReplaceBridgeId = replaceBridgeId.trim();
+      if (!isValidMonkeyMuxAcpBridgeId(normalizedReplaceBridgeId)) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.invalidBridgeId,
+          'The ACP bridge identifier is invalid.',
+        );
+      }
+      if (workspaceName(session) != sessionName) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'In-place ACP bridge replacement requires an active MonkeyMux '
+          'workspace.',
+        );
+      }
+      final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+      final observer = _resolveObserver(session, sessionName, key);
+      final status = await observer.ensureConnectionStatus();
+      if (observer.isDisposed ||
+          !observer.isControlChannelReady ||
+          !identical(_states[key]?.observer, observer) ||
+          workspaceName(session) != sessionName) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'In-place ACP bridge replacement requires an active MonkeyMux '
+          'workspace.',
+        );
+      }
+      if (!(status?.supportsWindowRestart ?? false)) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+          'The active MonkeyMux server does not support in-place ACP bridge '
+          'replacement.',
+        );
+      }
+      final response = await observer.runCommand({
+        'type': 'start_acp_bridge',
+        'providerId': providerId,
+        'provider': provider,
+        'command': command,
+        'cwd': cwd,
+        'replaceBridgeId': normalizedReplaceBridgeId,
+      }, priority: priority);
+      return TerminalClientCommandResult(
+        output: response.data ?? '',
+        // The server omits a zero exit code (`omitempty`), so a reply without
+        // one is a success, not an unknown status.
+        exitCode: response.exitCode ?? 0,
       );
     }
     final response = await _runControlCommand(
@@ -2449,6 +2589,7 @@ class MonkeyMuxService
         final result = _applyMonkeyMuxAgentSessionMetadata(
           confirmed,
           metadataByPanePid,
+          refreshedPanePids: panePids,
         );
         changed = result.changed;
         return result.windows;
@@ -2465,6 +2606,7 @@ class MonkeyMuxService
         state.observer?.emitProjectedWindowList(
           displayed,
           orderRevision: state.layoutController.confirmedOrderRevision,
+          authoritativeAgentMetadata: true,
         );
       }
     });
@@ -2784,26 +2926,47 @@ class _MonkeyMuxSessionState {
 
 ({List<TmuxWindow> windows, bool changed}) _applyMonkeyMuxAgentSessionMetadata(
   List<TmuxWindow> windows,
-  Map<int, _MonkeyMuxAgentSessionMetadata> metadataByPanePid,
-) {
+  Map<int, _MonkeyMuxAgentSessionMetadata> metadataByPanePid, {
+  Set<int>? refreshedPanePids,
+}) {
   var changed = false;
   final enriched = windows
       .map((window) {
         final panePid = window.panePid;
+        final canCarryLiveProcessPid = window.canCarryLiveAgentProcessPid;
         final metadata = panePid == null ? null : metadataByPanePid[panePid];
         if (metadata == null || metadata.tool != window.foregroundAgentTool) {
+          final clearStaleProcessPid =
+              window.activeAgentProcessPid != null &&
+              (!canCarryLiveProcessPid ||
+                  metadata != null ||
+                  (panePid != null &&
+                      refreshedPanePids != null &&
+                      refreshedPanePids.contains(panePid)));
+          if (clearStaleProcessPid) {
+            changed = true;
+            return window.copyWith(clearActiveAgentProcessPid: true);
+          }
           return window;
         }
+        final effectiveProcessPid = canCarryLiveProcessPid
+            ? metadata.processPid
+            : null;
         // The server bound this pane to an exact session file; a ps/lsof or
         // cwd guess from the probe must not displace that identity.
         if (window.activeAgentSessionConfidence ==
                 AgentSessionConfidence.high &&
             metadata.confidence != AgentSessionConfidence.high) {
+          if (!canCarryLiveProcessPid && window.activeAgentProcessPid != null) {
+            changed = true;
+            return window.copyWith(clearActiveAgentProcessPid: true);
+          }
           return window;
         }
         if (window.activeAgentSessionId == metadata.sessionId &&
             window.agentSessionTitle == metadata.title &&
-            window.activeAgentSessionConfidence == metadata.confidence) {
+            window.activeAgentSessionConfidence == metadata.confidence &&
+            window.activeAgentProcessPid == effectiveProcessPid) {
           return window;
         }
         changed = true;
@@ -2813,6 +2976,7 @@ class _MonkeyMuxSessionState {
               activeAgentSessionId: metadata.sessionId,
               agentSessionTitle: metadata.title,
               activeAgentSessionConfidence: metadata.confidence,
+              activeAgentProcessPid: effectiveProcessPid,
             );
       })
       .toList(growable: false);
@@ -2909,7 +3073,9 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     }
     return _oneShotRunCommandResponseTimeout;
   }
-  return request['type'] == 'start_acp_bridge' || request['type'] == 'push_test'
+  return request['type'] == 'start_acp_bridge' ||
+          request['type'] == 'restart_window' ||
+          request['type'] == 'push_test'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
 }
@@ -3263,6 +3429,7 @@ class _MonkeyMuxWindowChangeObserver {
     int? orderRevision,
     String? appliedRequestId,
     bool allowEmpty = false,
+    bool authoritativeAgentMetadata = false,
   }) {
     if (_disposed || _controller.isClosed || (!allowEmpty && windows.isEmpty)) {
       return;
@@ -3272,6 +3439,7 @@ class _MonkeyMuxWindowChangeObserver {
         windows,
         orderRevision: orderRevision,
         appliedRequestId: appliedRequestId,
+        authoritativeAgentMetadata: authoritativeAgentMetadata,
       ),
     );
   }
@@ -3522,7 +3690,9 @@ class _MonkeyMuxWindowChangeObserver {
     // session instead of leaving the UI stuck on a perpetual spinner.
     final requestType = request.payload['type'];
     final isAsyncServerCommand =
-        requestType == 'run_command' || requestType == 'start_acp_bridge';
+        requestType == 'run_command' ||
+        requestType == 'start_acp_bridge' ||
+        requestType == 'restart_window';
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
@@ -4142,6 +4312,12 @@ TmuxWindow? _windowFromJson(Object? value) {
         agentSessionId != null && value['agentSessionIdentityExact'] == true
         ? AgentSessionConfidence.high
         : null,
+    agentVersion: unsupportedTool || value['agentVersion'] is! String
+        ? null
+        : trimmedOrNull(value['agentVersion']! as String),
+    agentResumable: value['agentResumable'] is bool
+        ? value['agentResumable']! as bool
+        : null,
     nativeAcpBridgeId: trimmedOrNull(value['nativeAcpBridgeId'] as String?),
     nativeAcpProviderId: trimmedOrNull(value['nativeAcpProviderId'] as String?),
     terminalReportsMouseWheel: terminalReportsMouseWheel,
@@ -4272,6 +4448,7 @@ List<TmuxWindow> applyMonkeyMuxAgentMetadataForTesting(
   return _applyMonkeyMuxAgentSessionMetadata(
     windows,
     parseAgentActiveSessionMetadataOutput(output, panePids),
+    refreshedPanePids: panePids,
   ).windows;
 }
 

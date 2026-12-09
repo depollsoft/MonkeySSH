@@ -8,11 +8,14 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
@@ -212,6 +215,61 @@ void registerDomainServicesAcpBridgeConnectorTests() {
 
         expect(resolved, '/Users/demo/Code/project');
         expect(resolvedSession, isFalse);
+      },
+    );
+
+    test(
+      'replaceBridge rejects detached workspace without probing executables',
+      () async {
+        final client = MockSshClient();
+        final session =
+            SshSession(
+                connectionId: 43,
+                hostId: 43,
+                client: client,
+                config: const SshConnectionConfig(
+                  hostname: 'example.test',
+                  port: 22,
+                  username: 'dev',
+                ),
+              )
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = null;
+        final installer = MonkeyMuxInstallerService(
+          manifestFuture: Future.value(
+            const MonkeyMuxManifest(version: 'test', entries: []),
+          ),
+          remoteFileService: const RemoteFileService(),
+        );
+        final monkeyMux = MonkeyMuxService(installer: installer);
+        final connector = MonkeyMuxAcpBridgeConnector(
+          bridgeService: MonkeyMuxAcpBridgeService(
+            installer: installer,
+            monkeyMuxService: monkeyMux,
+          ),
+          sessionResolver: (_) async => session,
+          monkeyMux: monkeyMux,
+        );
+
+        await expectLater(
+          connector.replaceBridge(
+            hostId: 43,
+            replaceBridgeId: '0123456789abcdef0123456789abcdef',
+            providerId: AcpBuiltinProviderIds.openCode,
+            providerLabel: 'OpenCode',
+            launchArgv: const ['opencode', 'acp'],
+            cwd: '/repo',
+          ),
+          throwsA(
+            isA<MonkeyMuxAcpBridgeException>().having(
+              (error) => error.kind,
+              'kind',
+              MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+            ),
+          ),
+        );
+
+        verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
       },
     );
   });

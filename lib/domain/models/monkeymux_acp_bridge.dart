@@ -309,6 +309,9 @@ enum MonkeyMuxAcpBridgeErrorKind {
   /// The provider process exited.
   providerExited,
 
+  /// The remote bridge and provider did not finish stopping in time.
+  stopTimeout,
+
   /// The SSH channel detached or could not reconnect.
   sshChannel,
 
