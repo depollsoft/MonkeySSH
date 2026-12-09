@@ -2700,18 +2700,12 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       context: menuContext,
       globalPosition: position,
       isPinned: p.isPinned,
-      canMoveEarlier: widget.canMoveEarlier,
-      canMoveLater: widget.canMoveLater,
       showArrange: widget.onEnterArrange != null,
     );
     if (!mounted || action == null) return;
     switch (action) {
       case MuxWindowContextAction.togglePin:
         widget.onTogglePin?.call();
-      case MuxWindowContextAction.moveEarlier:
-        widget.onMoveEarlier?.call();
-      case MuxWindowContextAction.moveLater:
-        widget.onMoveLater?.call();
       case MuxWindowContextAction.arrange:
         widget.onEnterArrange?.call();
       case MuxWindowContextAction.close:

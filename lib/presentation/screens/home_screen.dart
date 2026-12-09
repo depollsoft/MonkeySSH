@@ -4002,15 +4002,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       unawaited(HapticFeedback.mediumImpact());
     }
     // Home orders connection windows by attention and recency rather than
-    // canonical partition order, so omit Move up/down here and expose only
+    // canonical partition order, so omit Arrange here and expose only
     // Pin/Unpin and Close.
     final action = await showMuxWindowContextMenu(
       context: menuContext,
       globalPosition: globalPosition,
       isPinned: window.isPinned,
-      canMoveEarlier: false,
-      canMoveLater: false,
-      showMoveActions: false,
+      pinMovesToTop: false,
       showArrange: false,
     );
     if (!mounted || action == null) return;
@@ -4039,8 +4037,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             pinned: !window.isPinned,
           ),
         );
-      case MuxWindowContextAction.moveEarlier:
-      case MuxWindowContextAction.moveLater:
       case MuxWindowContextAction.arrange:
         break;
       case MuxWindowContextAction.close:

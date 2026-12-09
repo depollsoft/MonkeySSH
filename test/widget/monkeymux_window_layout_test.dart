@@ -360,7 +360,7 @@ void main() {
     );
 
     testWidgets(
-      'shows muted pin indicator, partition divider, context menu, and stays open after pin/move',
+      'shows muted pin indicator, partition divider, context menu without Move up/down, and enters Arrange from right-click',
       (tester) async {
         final mux = _FakeLayoutMuxService([
           _win('@1', 0, 'shell', active: true),
@@ -389,6 +389,8 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Pin to top'), findsOneWidget);
         expect(find.text('Arrange windows'), findsOneWidget);
+        expect(find.text('Move up'), findsNothing);
+        expect(find.text('Move down'), findsNothing);
         await tester.tap(find.text('Pin to top'));
         await tester.pumpAndSettle();
 
@@ -404,7 +406,7 @@ void main() {
           findsOneWidget,
         );
 
-        // Right-click "logs" (second unpinned) -> Move up before "shell".
+        // Right-click "logs" -> Arrange windows enters Arrange mode directly.
         final logsCenter = tester.getCenter(find.text('logs'));
         final gesture = await tester.startGesture(
           logsCenter,
@@ -413,13 +415,12 @@ void main() {
         );
         await gesture.up();
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Move up'));
+        expect(find.text('Move up'), findsNothing);
+        expect(find.text('Move down'), findsNothing);
+        await tester.tap(find.text('Arrange windows'));
         await tester.pumpAndSettle();
 
-        expect(mux.moveCalls, [
-          (windowId: '@2', expectedPinned: false, beforeWindowId: '@1'),
-        ]);
-        expect(mux.windows.map((w) => w.id), ['@3', '@2', '@1']);
+        expect(find.text('Done'), findsOneWidget);
         // Sheet still open.
         expect(find.text('windows'), findsOneWidget);
       },
@@ -696,7 +697,7 @@ void main() {
     );
 
     testWidgets(
-      'context menu items meet minimum mobile touch targets and Home mode omits Move actions',
+      'context menu items meet minimum mobile touch targets and Home mode omits Arrange',
       (tester) async {
         final mux = _FakeLayoutMuxService([
           _win('@1', 0, 'shell', active: true),
@@ -713,10 +714,11 @@ void main() {
         await tester.longPress(find.text('logs'));
         await tester.pumpAndSettle();
 
+        expect(find.text('Move up'), findsNothing);
+        expect(find.text('Move down'), findsNothing);
+
         for (final key in const [
           ValueKey('mux-window-menu-pin'),
-          ValueKey('mux-window-menu-move-earlier'),
-          ValueKey('mux-window-menu-move-later'),
           ValueKey('mux-window-menu-arrange'),
           ValueKey('mux-window-menu-close'),
         ]) {
@@ -728,8 +730,8 @@ void main() {
           );
         }
 
-        // Verify Home-style context menu (showMoveActions: false) omits Move
-        // up/down and uses "Pin window" instead of "Pin to top".
+        // Verify Home-style context menu omits Arrange and uses "Pin window"
+        // instead of "Pin to top".
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
@@ -740,9 +742,7 @@ void main() {
                       showMuxWindowContextMenu(
                         context: context,
                         isPinned: false,
-                        canMoveEarlier: false,
-                        canMoveLater: false,
-                        showMoveActions: false,
+                        pinMovesToTop: false,
                         showArrange: false,
                       ),
                     );

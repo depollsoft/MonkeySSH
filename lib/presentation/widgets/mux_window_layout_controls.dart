@@ -15,12 +15,6 @@ enum MuxWindowContextAction {
   /// Pin an unpinned window to the top, or unpin a pinned window.
   togglePin,
 
-  /// Move the window one slot earlier within its partition.
-  moveEarlier,
-
-  /// Move the window one slot later within its partition.
-  moveLater,
-
   /// Enter inline Arrange mode (or open the navigator in Arrange mode).
   arrange,
 
@@ -43,11 +37,9 @@ RemoteMultiplexerWindowLayoutService? resolveMuxWindowLayoutService(
 Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   required BuildContext context,
   required bool isPinned,
-  required bool canMoveEarlier,
-  required bool canMoveLater,
   Offset? globalPosition,
-  bool showMoveActions = true,
   bool showArrange = true,
+  bool pinMovesToTop = true,
 }) {
   final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
   final box = context.findRenderObject() as RenderBox?;
@@ -63,14 +55,13 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   final theme = Theme.of(context);
   final colorScheme = theme.colorScheme;
   final mutedColor = colorScheme.onSurfaceVariant;
-  final disabledColor = colorScheme.onSurfaceVariant.withAlpha(96);
   final itemHeight = switch (theme.platform) {
     TargetPlatform.iOS || TargetPlatform.macOS => 44.0,
     _ => kMinInteractiveDimension,
   };
   final pinLabel = isPinned
       ? 'Unpin'
-      : (showMoveActions ? 'Pin to top' : 'Pin window');
+      : (pinMovesToTop ? 'Pin to top' : 'Pin window');
 
   return showMenu<MuxWindowContextAction>(
     context: context,
@@ -93,42 +84,6 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
           ],
         ),
       ),
-      if (showMoveActions) ...[
-        PopupMenuItem<MuxWindowContextAction>(
-          key: const ValueKey('mux-window-menu-move-earlier'),
-          value: MuxWindowContextAction.moveEarlier,
-          enabled: canMoveEarlier,
-          height: itemHeight,
-          child: Row(
-            children: [
-              Icon(
-                Icons.arrow_upward,
-                size: 16,
-                color: canMoveEarlier ? mutedColor : disabledColor,
-              ),
-              const SizedBox(width: 10),
-              const Text('Move up'),
-            ],
-          ),
-        ),
-        PopupMenuItem<MuxWindowContextAction>(
-          key: const ValueKey('mux-window-menu-move-later'),
-          value: MuxWindowContextAction.moveLater,
-          enabled: canMoveLater,
-          height: itemHeight,
-          child: Row(
-            children: [
-              Icon(
-                Icons.arrow_downward,
-                size: 16,
-                color: canMoveLater ? mutedColor : disabledColor,
-              ),
-              const SizedBox(width: 10),
-              const Text('Move down'),
-            ],
-          ),
-        ),
-      ],
       if (showArrange)
         PopupMenuItem<MuxWindowContextAction>(
           key: const ValueKey('mux-window-menu-arrange'),
