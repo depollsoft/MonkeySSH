@@ -1457,7 +1457,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       if (!mounted || !_scroll.hasClients || !_autoScroll) {
         return;
       }
-      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      final position = _scroll.position;
+      if ((position.pixels - position.maxScrollExtent).abs() > 0.5) {
+        _scroll.jumpTo(position.maxScrollExtent);
+      }
     });
   }
 

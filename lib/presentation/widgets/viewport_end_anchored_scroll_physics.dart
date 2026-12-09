@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
@@ -7,18 +9,21 @@ import 'package:flutter/widgets.dart';
 /// A chat transcript reads from its end. When the keyboard, a panel or a
 /// banner takes room from the viewport, the newest lines move with that edge
 /// instead of disappearing behind it, and they come back down when the room
-/// returns, as in a reversed list. Changes in the content's extent still keep
-/// the start of the viewport, so output appended below it does not move what
-/// the reader sees.
+/// returns, as in a reversed list. Changes in the content's extent keep the
+/// start of the viewport by default, so output appended below it does not move
+/// what the reader sees; when [followsContentEnd] returns true and the offset
+/// was already at the end, the offset moves with [ScrollMetrics.maxScrollExtent]
+/// during layout so appended output lands in place on the same frame.
 ///
-/// The parent physics decide instead when [anchorsEnd] returns false, while
-/// a drag, fling or animation is moving the position, and when it is out of
-/// range (overscrolled, or springing back).
+/// The parent physics decide instead when [anchorsEnd] returns false (for
+/// resizes), while a drag, fling or animation is moving the position, and when
+/// it is out of range (overscrolled, or springing back).
 class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// Creates physics that anchor the end of the viewport, on top of [parent].
   const ViewportEndAnchoredScrollPhysics({
     super.parent,
     this.anchorsEnd,
+    this.followsContentEnd,
     this.onStartDisplaced,
     this.takeBottomInsetDelta,
   });
@@ -28,6 +33,14 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// It is read at each resize, so it can follow state the physics do not
   /// own, such as a target placed at the top of the viewport.
   final ValueGetter<bool>? anchorsEnd;
+
+  /// Whether to keep the offset pinned to [ScrollMetrics.maxScrollExtent] when
+  /// content dimensions change while the offset was already at the end.
+  ///
+  /// Correcting the offset inside layout keeps streaming output above a
+  /// floating bottom overlay on the same frame instead of painting past it and
+  /// snapping back after the frame. Null disables tail pinning.
+  final ValueGetter<bool>? followsContentEnd;
 
   /// Called when a resize that keeps the start (because [anchorsEnd] returned
   /// false) cannot: the viewport grew past the content's end, so the offset
@@ -41,11 +54,15 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// viewport resize.
   final double Function()? takeBottomInsetDelta;
 
+  static const double _tailFollowTolerance = 2;
+  static const int _maxTailFollowRetries = 4;
+
   @override
   ViewportEndAnchoredScrollPhysics applyTo(ScrollPhysics? ancestor) =>
       ViewportEndAnchoredScrollPhysics(
         parent: buildParent(ancestor),
         anchorsEnd: anchorsEnd,
+        followsContentEnd: followsContentEnd,
         onStartDisplaced: onStartDisplaced,
         takeBottomInsetDelta: takeBottomInsetDelta,
       );
@@ -57,6 +74,50 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     required bool isScrolling,
     required double velocity,
   }) {
+    final insetDelta = takeBottomInsetDelta?.call() ?? 0.0;
+    final viewportLost =
+        oldPosition.viewportDimension - newPosition.viewportDimension;
+    final viewportResized = viewportLost.abs() > precisionErrorTolerance;
+    // A drag, fling or animation in progress owns the offset: a drag
+    // reports no velocity, and may have pulled the offset past an edge.
+    if (isScrolling ||
+        velocity != 0 ||
+        oldPosition.outOfRange ||
+        oldPosition.axis != newPosition.axis) {
+      return super.adjustPositionForNewDimensions(
+        oldPosition: oldPosition,
+        newPosition: newPosition,
+        isScrolling: isScrolling,
+        velocity: velocity,
+      );
+    }
+    if (followsContentEnd?.call() ?? false) {
+      if (oldPosition.maxScrollExtent - newPosition.pixels <=
+          _tailFollowTolerance) {
+        if (viewportResized) _resolvedFor[oldPosition] = true;
+        final target = newPosition.maxScrollExtent;
+        final retries = _tailFollowRetries[oldPosition] ?? 0;
+        if (target > newPosition.pixels + precisionErrorTolerance &&
+            retries < _maxTailFollowRetries) {
+          _tailFollowRetries[oldPosition] = retries + 1;
+          // Advance at most one viewport per layout cycle so an extrapolated
+          // maxScrollExtent (when a tall growing card pushes trailing rows out
+          // of the cache window) never jumps past the card and evicts its state.
+          final step = newPosition.viewportDimension > 0
+              ? math.min(
+                  target,
+                  newPosition.pixels + newPosition.viewportDimension,
+                )
+              : target;
+          return step;
+        }
+        return clampDouble(
+          newPosition.pixels,
+          newPosition.minScrollExtent,
+          newPosition.maxScrollExtent,
+        );
+      }
+    }
     if (_resolvedFor[oldPosition] ?? false) {
       // A retry of the layout this resize was resolved in, which a lazy
       // list's new extent estimate or a sliver's offset correction causes.
@@ -68,18 +129,8 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
         newPosition.maxScrollExtent,
       );
     }
-    final viewportLost =
-        oldPosition.viewportDimension - newPosition.viewportDimension;
-    final viewportResized = viewportLost.abs() > precisionErrorTolerance;
-    final insetDelta = takeBottomInsetDelta?.call() ?? 0.0;
     final lost = viewportLost + insetDelta;
-    // A drag, fling or animation in progress owns the offset: a drag
-    // reports no velocity, and may have pulled the offset past an edge.
-    if (isScrolling ||
-        velocity != 0 ||
-        (!viewportResized && insetDelta.abs() <= precisionErrorTolerance) ||
-        oldPosition.outOfRange ||
-        oldPosition.axis != newPosition.axis) {
+    if (!viewportResized && insetDelta.abs() <= precisionErrorTolerance) {
       return super.adjustPositionForNewDimensions(
         oldPosition: oldPosition,
         newPosition: newPosition,
@@ -133,4 +184,9 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
   /// metrics as they were, and the record would then outlive its layout and
   /// swallow the next resize.
   static final Expando<bool> _resolvedFor = Expando('resolvedFor');
+
+  /// Bounds layout-time tail-follow retries for a single [oldPosition] so a
+  /// lazily estimated list that shifts several times cannot exceed
+  /// `RenderViewport`'s layout cycle limit.
+  static final Expando<int> _tailFollowRetries = Expando('tailFollowRetries');
 }
