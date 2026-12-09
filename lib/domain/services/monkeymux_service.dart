@@ -804,15 +804,17 @@ class MonkeyMuxService
         );
       },
       onServerStatus: (status, {connectionEpoch}) {
-        if (status.serverId != null) {
-          if (!state.layoutController.acceptServerIncarnation(
-            serverId: status.serverId,
+        if (!state.layoutController.acceptServerIncarnation(
+          serverId: status.serverId,
+          connectionEpoch: connectionEpoch,
+        )) {
+          return;
+        }
+        final hasServerId = status.serverId?.trim().isNotEmpty ?? false;
+        if (!hasServerId) {
+          state.layoutController.resetForNewIncarnation(
             connectionEpoch: connectionEpoch,
-          )) {
-            return;
-          }
-        } else {
-          state.layoutController.resetForNewIncarnation();
+          );
         }
         state.serverStatus = status;
         // Each control connection says hello once. The server behind it may
@@ -2278,13 +2280,11 @@ class MonkeyMuxService
         connectionEpoch: connectionEpoch,
         onServerStatus: (status) {
           final currentState = _stateFor(key);
-          if (status.serverId != null) {
-            if (!currentState.layoutController.acceptServerIncarnation(
-              serverId: status.serverId,
-              connectionEpoch: connectionEpoch,
-            )) {
-              return;
-            }
+          if (!currentState.layoutController.acceptServerIncarnation(
+            serverId: status.serverId,
+            connectionEpoch: connectionEpoch,
+          )) {
+            return;
           }
           currentState.serverStatus = status;
         },

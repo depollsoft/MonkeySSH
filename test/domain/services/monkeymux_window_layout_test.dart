@@ -599,6 +599,71 @@ void main() {
       expect(controller.activeServerId, 'srv-b');
     });
 
+    test('rejects delayed unversioned frames from older epochs after newer daemon snapshot', () {
+      final controller = MonkeyMuxWindowLayoutController()
+        ..applyConfirmedWindowList(
+          [
+            _win('@2', 0, 'pinned-two', pinned: true),
+            _win('@1', 1, 'one', active: true),
+          ],
+          serverId: 'srv-2',
+          connectionEpoch: 2,
+          orderRevision: 5,
+          stateRevision: 6,
+        );
+
+      // Delayed legacy one-shot response (epoch 1, no serverId/revisions) must
+      // not overwrite the upgraded daemon's order, pins, or revisions.
+      final staleLegacyList = controller.applyConfirmedWindowList([
+        _win('@1', 0, 'one', active: true),
+        _win('@2', 1, 'two'),
+      ], connectionEpoch: 1);
+      expect(staleLegacyList.accepted, isFalse);
+      expect(staleLegacyList.changed, isFalse);
+      expect(_ids(controller.displayedWindows), ['@2', '@1']);
+      expect(_pins(controller.displayedWindows), [true, false]);
+      expect(controller.confirmedOrderRevision, 5);
+      expect(controller.confirmedStateRevision, 6);
+
+      final staleLegacySnapshot = controller.applyWindowSnapshot(
+        _win('@1', 0, 'one', active: true, paneTitle: 'stale-legacy'),
+        connectionEpoch: 1,
+      );
+      expect(staleLegacySnapshot.accepted, isFalse);
+      expect(controller.displayedWindows![1].paneTitle, isNull);
+
+      expect(controller.acceptServerIncarnation(connectionEpoch: 1), isFalse);
+
+      // A strictly newer unversioned epoch (e.g. downgrade to an older helper)
+      // retires the previous daemon and resets revision tracking.
+      final downgraded = controller.applyConfirmedWindowList([
+        _win('@1', 0, 'downgraded', active: true),
+      ], connectionEpoch: 3);
+      expect(downgraded.accepted, isTrue);
+      expect(controller.activeServerId, isNull);
+      expect(controller.confirmedOrderRevision, isNull);
+      expect(controller.displayedWindows!.single.name, 'downgraded');
+
+      // Retired srv-2 and older epochs stay rejected after the transition.
+      expect(
+        controller
+            .applyConfirmedWindowList(
+              [_win('@1', 0, 'late-srv-2', active: true)],
+              serverId: 'srv-2',
+              connectionEpoch: 3,
+              orderRevision: 99,
+            )
+            .accepted,
+        isFalse,
+      );
+      expect(
+        controller.applyConfirmedWindowList([
+          _win('@1', 0, 'older-legacy', active: true),
+        ], connectionEpoch: 1).accepted,
+        isFalse,
+      );
+    });
+
     test('rejects lower stateRevision frames at the same orderRevision', () {
       final controller = MonkeyMuxWindowLayoutController()
         ..applyConfirmedWindowList(
@@ -1283,6 +1348,140 @@ void main() {
 
       await sub.cancel();
       await stdout.close();
+      await service.clearCache(session.connectionId);
+    });
+
+    test('delayed unversioned one-shot response from older epoch does not overwrite upgraded watcher state', () async {
+      final client = MockSshClient();
+      final installer = _MockMonkeyMuxInstaller();
+      final session = _buildSession(client, connectionId: 91005);
+      var execCount = 0;
+
+      final oneShotStdout = StreamController<Uint8List>();
+      final oneShotControl = MockSSHSession();
+      final oneShotStdin = _MockStreamSink();
+      String? oneShotRequestId;
+      when(() => oneShotControl.stdout).thenAnswer((_) => oneShotStdout.stream);
+      when(() => oneShotControl.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => oneShotControl.done)
+          .thenAnswer((_) => Completer<void>().future);
+      when(() => oneShotControl.stdin).thenReturn(oneShotStdin);
+      when(oneShotStdin.close).thenAnswer((_) async {});
+      when(oneShotControl.close).thenAnswer((_) {});
+      when(() => oneShotControl.write(any())).thenAnswer((invocation) {
+        final bytes = invocation.positionalArguments.single as List<int>;
+        final req =
+            jsonDecode(utf8.decode(bytes).trim()) as Map<String, Object?>;
+        oneShotRequestId = req['id'] as String?;
+      });
+
+      final watcherStdout = StreamController<Uint8List>();
+      final watcherControl = MockSSHSession();
+      final watcherStdin = _MockStreamSink();
+      when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
+      when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => watcherControl.done)
+          .thenAnswer((_) => Completer<void>().future);
+      when(() => watcherControl.stdin).thenReturn(watcherStdin);
+      when(watcherStdin.close).thenAnswer((_) async {});
+      when(watcherControl.close).thenAnswer((_) {});
+      when(() => watcherControl.write(any())).thenReturn(null);
+
+      when(
+        () => installer.ensureInstalled(
+          session,
+          priority: any(named: 'priority'),
+        ),
+      ).thenAnswer((_) async => _fakeInstallation);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            execCount += 1;
+            return execCount == 1 ? oneShotControl : watcherControl;
+          });
+
+      final service = MonkeyMuxService(
+        installer: installer,
+        agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+      );
+
+      // Start an unversioned one-shot listWindows (epoch 1) before the watcher.
+      final legacyListFuture = service.listWindows(session, 'work');
+      await pumpEventQueue();
+      expect(oneShotRequestId, isNotNull);
+
+      // Now open the watcher (epoch 2) against an upgraded daemon.
+      final emitted = <TmuxWindowChangeEvent>[];
+      final sub = service
+          .watchWindowChanges(session, 'work')
+          .listen(emitted.add);
+      await pumpEventQueue();
+
+      watcherStdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '${jsonEncode({
+              'type': 'hello',
+              'version': '0.1.295',
+              'serverId': 'srv-upgraded',
+              'orderRevision': 4,
+              'stateRevision': 4,
+              'capabilities': ['control-json-v1', 'window-layout-v1'],
+            })}\n'
+            '${jsonEncode({
+              'type': 'window_list',
+              'status': 'ok',
+              'serverId': 'srv-upgraded',
+              'orderRevision': 4,
+              'stateRevision': 4,
+              'windows': [_wireWin('@2', 0, 'two', pinned: true), _wireWin('@1', 1, 'one', active: true)],
+            })}\n',
+          ),
+        ),
+      );
+      await pumpEventQueue();
+
+      final layoutSupported = service.windowLayoutSupportListenable(
+        session,
+        'work',
+      )!;
+      expect(layoutSupported.value, isTrue);
+      expect(_ids((emitted.last as TmuxWindowListEvent).windows), ['@2', '@1']);
+      expect(_pins((emitted.last as TmuxWindowListEvent).windows), [
+        true,
+        false,
+      ]);
+      final eventCountBeforeLegacy = emitted.length;
+
+      // Delayed legacy one-shot response arrives without serverId or revisions.
+      oneShotStdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '${jsonEncode({
+              'type': 'hello',
+              'version': '0.1.290',
+              'capabilities': ['control-json-v1'],
+            })}\n'
+            '${jsonEncode({
+              'id': oneShotRequestId,
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': [_wireWin('@1', 0, 'one', active: true), _wireWin('@2', 1, 'two')],
+            })}\n',
+          ),
+        ),
+      );
+      final legacyResult = await legacyListFuture;
+      await pumpEventQueue();
+
+      // Upgraded daemon order, pin states, and capability support stay intact.
+      expect(_ids(legacyResult), ['@2', '@1']);
+      expect(_pins(legacyResult), [true, false]);
+      expect(emitted.length, eventCountBeforeLegacy);
+      expect(layoutSupported.value, isTrue);
+
+      await sub.cancel();
+      await oneShotStdout.close();
+      await watcherStdout.close();
       await service.clearCache(session.connectionId);
     });
   });

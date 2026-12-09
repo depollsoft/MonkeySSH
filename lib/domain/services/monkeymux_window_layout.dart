@@ -292,11 +292,28 @@ class MonkeyMuxWindowLayoutController {
 
   /// Accepts or rejects a frame from [serverId] opened at [connectionEpoch].
   ///
-  /// Transitions cleanly to a newer daemon incarnation while permanently
-  /// rejecting late frames from superseded or older-epoch daemons.
+  /// Transitions cleanly to a newer daemon incarnation while rejecting late
+  /// frames from superseded or older-epoch daemons, including unversioned
+  /// helpers that do not report a `serverId`.
   bool acceptServerIncarnation({String? serverId, int? connectionEpoch}) {
     final trimmed = serverId?.trim();
     if (trimmed == null || trimmed.isEmpty) {
+      if (connectionEpoch != null &&
+          _activeServerEpoch > 0 &&
+          connectionEpoch < _activeServerEpoch) {
+        return false;
+      }
+      if (connectionEpoch != null &&
+          connectionEpoch > _activeServerEpoch &&
+          _activeServerId != null) {
+        _recordRetiredServerId(_activeServerId!);
+        _activeServerId = null;
+        _activeServerEpoch = connectionEpoch;
+        _confirmedOrderRevision = null;
+        _confirmedStateRevision = null;
+        _retiredRequestIds.clear();
+        _retiredRequestIdSet.clear();
+      }
       return true;
     }
     if (_retiredServerIdSet.contains(trimmed)) {
@@ -304,8 +321,13 @@ class MonkeyMuxWindowLayoutController {
     }
     final active = _activeServerId;
     if (active == null) {
+      if (connectionEpoch != null &&
+          _activeServerEpoch > 0 &&
+          connectionEpoch < _activeServerEpoch) {
+        return false;
+      }
       _activeServerId = trimmed;
-      _activeServerEpoch = connectionEpoch ?? 0;
+      _activeServerEpoch = connectionEpoch ?? _activeServerEpoch;
       return true;
     }
     if (active == trimmed) {
@@ -331,7 +353,13 @@ class MonkeyMuxWindowLayoutController {
 
   /// Resets revision state for a freshly connected or restarted daemon that
   /// does not report a `serverId`.
-  void resetForNewIncarnation({bool clearPending = false}) {
+  void resetForNewIncarnation({
+    int? connectionEpoch,
+    bool clearPending = false,
+  }) {
+    if (connectionEpoch != null && connectionEpoch > _activeServerEpoch) {
+      _activeServerEpoch = connectionEpoch;
+    }
     _confirmedOrderRevision = null;
     _confirmedStateRevision = null;
     _retiredRequestIds.clear();

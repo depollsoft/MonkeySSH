@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -683,5 +684,50 @@ func TestWindowLayoutServerIDAndStateRevision(t *testing.T) {
 	}
 	if activeChanged.StateRevision <= beforeState {
 		t.Fatalf("selectWindow should bump stateRevision: got %d want > %d", activeChanged.StateRevision, beforeState)
+	}
+}
+
+func TestListWindowsAdvancesStateRevisionWhenMetadataChanges(t *testing.T) {
+	t.Parallel()
+	server := newWindowLayoutTestServer(t, 1)
+	peer, hello, initialList := connectLayoutControlPeer(t, server)
+	beforeState := initialList.StateRevision
+
+	sessionPath := filepath.Join(t.TempDir(), "session.jsonl")
+	appendPiTitleTestRecords(t, sessionPath,
+		piTitleTestHeader,
+		`{"type":"message","message":{"role":"user","content":"Fresh session title"}}`+"\n",
+	)
+
+	server.mu.Lock()
+	window := server.windows[0]
+	window.agentTool = "pi"
+	window.agentToolConfirmed = true
+	window.agentSessionID = "01a0f9cd-03d9-75cd-9ffa-8b89ede923c4"
+	window.agentSessionPath = sessionPath
+	window.lastProcessMetadataRefresh = time.Time{}
+	server.mu.Unlock()
+
+	peer.send(controlMessage{ID: "list-meta", Type: "list_windows"})
+
+	first := peer.readNext()
+	second := peer.readNext()
+	if first.Type != "window_updated" || first.Window == nil {
+		t.Fatalf("expected window_updated broadcast before window_list, got %+v", first)
+	}
+	if first.StateRevision <= beforeState {
+		t.Fatalf("window_updated should bump stateRevision: got %d want > %d", first.StateRevision, beforeState)
+	}
+	if first.Window.AgentSessionTitle != "Fresh session title" {
+		t.Fatalf("window_updated title = %q, want %q", first.Window.AgentSessionTitle, "Fresh session title")
+	}
+	if second.Type != "window_list" || second.ID != "list-meta" {
+		t.Fatalf("expected list_windows reply second, got %+v", second)
+	}
+	if second.ServerID != hello.ServerID || second.StateRevision != first.StateRevision {
+		t.Fatalf("list_windows reply = %+v, want serverId=%q stateRevision=%d", second, hello.ServerID, first.StateRevision)
+	}
+	if len(second.Windows) != 1 || second.Windows[0].AgentSessionTitle != "Fresh session title" {
+		t.Fatalf("list_windows windows = %+v, want updated title", second.Windows)
 	}
 }

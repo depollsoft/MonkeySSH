@@ -9056,7 +9056,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		client.send(controlResponse{ID: request.ID, Type: "pong", Status: "ok"})
 	case "list_windows":
 		respond := func() {
-			s.refreshAllProcessMetadata()
+			s.refreshAllProcessMetadataAndBroadcastChanges()
 			s.mu.Lock()
 			windows := s.snapshotsLocked()
 			serverID := s.serverIDLocked()
@@ -9104,17 +9104,21 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, err)
 			return
 		}
-		s.refreshProcessMetadata(window.id)
+		s.refreshWindowProcessMetadataAndBroadcast(window)
 		s.mu.Lock()
 		snap := s.snapshotLocked(window)
+		serverID := s.serverIDLocked()
 		rev := s.orderRevisionLocked()
+		stateRev := s.stateRevisionLocked()
 		s.mu.Unlock()
 		client.send(controlResponse{
 			ID:            request.ID,
 			Type:          "window_created",
 			Status:        "ok",
 			Session:       s.session,
+			ServerID:      serverID,
 			OrderRevision: rev,
+			StateRevision: stateRev,
 			Window:        ptrWindowSnapshot(snap),
 		})
 	case "pin_window":
@@ -9946,33 +9950,39 @@ func (s *muxServer) refreshAllProcessMetadataAndBroadcastChanges() {
 	windows := append([]*muxWindow(nil), s.windows...)
 	s.mu.Unlock()
 	for _, window := range windows {
-		s.mu.Lock()
-		if s.closed || window.closed {
-			s.mu.Unlock()
-			continue
-		}
-		before := window.broadcastIdentityLocked()
-		s.mu.Unlock()
-
-		s.refreshProcessMetadata(window.id)
-
-		s.mu.Lock()
-		if !s.closed && !window.closed && window.broadcastIdentityLocked() != before {
-			snap := s.snapshotLocked(window)
-			serverID := s.serverIDLocked()
-			orderRevision := s.orderRevisionLocked()
-			stateRevision := s.bumpStateRevisionLocked()
-			s.broadcastLocked(controlResponse{
-				Type:          "window_updated",
-				Session:       s.session,
-				ServerID:      serverID,
-				OrderRevision: orderRevision,
-				StateRevision: stateRevision,
-				Window:        &snap,
-			})
-		}
-		s.mu.Unlock()
+		s.refreshWindowProcessMetadataAndBroadcast(window)
 	}
+}
+
+func (s *muxServer) refreshWindowProcessMetadataAndBroadcast(window *muxWindow) {
+	s.mu.Lock()
+	if s.closed || window == nil || window.closed {
+		s.mu.Unlock()
+		return
+	}
+	before := window.broadcastIdentityLocked()
+	s.mu.Unlock()
+
+	s.refreshProcessMetadata(window.id)
+
+	s.mu.Lock()
+	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
+		window.broadcastIdentityLocked() != before {
+		snap := s.snapshotLocked(window)
+		serverID := s.serverIDLocked()
+		orderRevision := s.orderRevisionLocked()
+		stateRevision := s.bumpStateRevisionLocked()
+		window.lastBroadcast = time.Now()
+		s.broadcastLocked(controlResponse{
+			Type:          "window_updated",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Window:        &snap,
+		})
+	}
+	s.mu.Unlock()
 }
 
 func (s *muxServer) snapshotsLocked() []windowSnapshot {
