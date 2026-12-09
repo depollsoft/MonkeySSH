@@ -411,6 +411,50 @@ class MuxPartitionReorderCoordinator {
 Key muxWindowRowKey(TmuxWindow window) =>
     ValueKey(('server-window', window.stableKey));
 
+/// Builds the resting (non-Arrange) server-window children for a `Column`
+/// inside a `SingleChildScrollView`.
+///
+/// Keeping the expandable bar on `SingleChildScrollView` + `Column` at rest
+/// keeps every row eagerly laid out when the viewport shrinks or sits behind
+/// the keyboard, while keyed rows ([muxWindowRowKey]) still preserve element
+/// identity and keyboard focus across remote reorders.
+List<Widget> buildMuxServerWindowColumnChildren({
+  required ThemeData theme,
+  required List<TmuxWindow> windows,
+  required Widget Function(
+    TmuxWindow window, {
+    required int partitionPosition,
+    required int partitionLength,
+    required bool canMoveEarlier,
+    required bool canMoveLater,
+  })
+  rowBuilder,
+}) {
+  if (windows.isEmpty) {
+    return const <Widget>[];
+  }
+  final partitions = partitionMuxWindows(windows);
+  final pinned = partitions.pinned;
+  final unpinned = partitions.unpinned;
+
+  Widget buildRow(List<TmuxWindow> partition, int index) => rowBuilder(
+    partition[index],
+    partitionPosition: index + 1,
+    partitionLength: partition.length,
+    canMoveEarlier: index > 0,
+    canMoveLater: index < partition.length - 1,
+  );
+
+  return <Widget>[
+    for (var index = 0; index < pinned.length; index += 1)
+      buildRow(pinned, index),
+    if (pinned.isNotEmpty && unpinned.isNotEmpty)
+      buildMuxPartitionDivider(theme),
+    for (var index = 0; index < unpinned.length; index += 1)
+      buildRow(unpinned, index),
+  ];
+}
+
 /// Builds the server-window slivers for a single bounded `CustomScrollView`,
 /// handling both calm resting display and per-partition Arrange mode.
 ///

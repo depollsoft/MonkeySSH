@@ -2797,6 +2797,77 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         ? MediaQuery.paddingOf(context).bottom
         : 0.0;
 
+    if (!_arranging) {
+      return SingleChildScrollView(
+        key: const ValueKey('tmux-window-list'),
+        // A page of its own reaches the bottom of the window, so its last
+        // rows scroll clear of the home indicator.
+        padding: widget.pinnedOpen
+            ? EdgeInsets.only(bottom: bottomPadding)
+            : null,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Divider(height: 1),
+            if (_layoutError != null)
+              buildMuxLayoutErrorBanner(
+                theme,
+                _layoutError!,
+                horizontalPadding: 12,
+              ),
+            ...buildMuxServerWindowColumnChildren(
+              theme: theme,
+              windows: windows,
+              rowBuilder:
+                  (
+                    window, {
+                    required partitionPosition,
+                    required partitionLength,
+                    required canMoveEarlier,
+                    required canMoveLater,
+                  }) => _buildWindowTile(
+                    theme,
+                    window,
+                    partitionPosition: partitionPosition,
+                    partitionLength: partitionLength,
+                    canMoveEarlier: canMoveEarlier,
+                    canMoveLater: canMoveLater,
+                  ),
+            ),
+            for (final entry in nativeEntries)
+              _buildNativeAcpTile(theme, entry),
+            const Divider(height: 1),
+            ListTile(
+              dense: true,
+              visualDensity: _denseTileVisualDensity,
+              minTileHeight: _actionTileHeight(theme),
+              contentPadding: _denseTilePadding,
+              horizontalTitleGap: 12,
+              minLeadingWidth: 20,
+              leading: Icon(
+                Icons.add_circle_outline,
+                color: theme.colorScheme.primary,
+                size: 18,
+              ),
+              title: const Text('New window'),
+              onTap: () {
+                final wasExpanded = _expanded;
+                setState(() => _expanded = false);
+                if (wasExpanded) {
+                  widget.onExpandedChanged(false);
+                }
+                unawaited(_showNewWindowPicker());
+              },
+            ),
+            if (widget.isProUser) ...[
+              const Divider(height: 1),
+              _buildSessionsSection(theme),
+            ],
+          ],
+        ),
+      );
+    }
+
     return CustomScrollView(
       key: const ValueKey('tmux-window-list'),
       slivers: [
@@ -2812,7 +2883,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         ...buildMuxServerWindowSlivers(
           theme: theme,
           windows: windows,
-          arranging: _arranging,
+          arranging: true,
           horizontalPadding: 12,
           rowBuilder:
               (
@@ -2853,37 +2924,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
             itemBuilder: (context, index) =>
                 _buildNativeAcpTile(theme, nativeEntries[index]),
           ),
-        if (!_arranging) ...[
-          const SliverToBoxAdapter(child: Divider(height: 1)),
-          SliverToBoxAdapter(
-            child: ListTile(
-              dense: true,
-              visualDensity: _denseTileVisualDensity,
-              minTileHeight: _actionTileHeight(theme),
-              contentPadding: _denseTilePadding,
-              horizontalTitleGap: 12,
-              minLeadingWidth: 20,
-              leading: Icon(
-                Icons.add_circle_outline,
-                color: theme.colorScheme.primary,
-                size: 18,
-              ),
-              title: const Text('New window'),
-              onTap: () {
-                final wasExpanded = _expanded;
-                setState(() => _expanded = false);
-                if (wasExpanded) {
-                  widget.onExpandedChanged(false);
-                }
-                unawaited(_showNewWindowPicker());
-              },
-            ),
-          ),
-          if (widget.isProUser) ...[
-            const SliverToBoxAdapter(child: Divider(height: 1)),
-            SliverToBoxAdapter(child: _buildSessionsSection(theme)),
-          ],
-        ],
         if (bottomPadding > 0)
           SliverToBoxAdapter(child: SizedBox(height: bottomPadding)),
       ],
