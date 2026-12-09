@@ -543,29 +543,45 @@ final class AcpBackgroundToolView {
   /// An agent that streams a command through an ACP v2 display terminal
   /// reports the command's end only on the terminal (`terminal_update` with an
   /// `exitStatus`), not on the call.
-  AcpBackgroundToolView withTerminalExit() => exited
-      ? this
-      : AcpBackgroundToolView(
-          toolCallId: toolCallId,
-          name: name,
-          title: title,
-          kind: kind,
-          status: status,
-          input: input,
-          hasTerminal: hasTerminal,
-          terminalIds: terminalIds,
-          terminalOutput: terminalOutput,
-          contentText: contentText,
-          contentTail: contentTail,
-          rawOutputText: rawOutputText,
-          rawOutputTail: rawOutputTail,
-          rawOutputMap: rawOutputMap,
-          toolResponse: toolResponse,
-          exited: true,
-          hasShellExit: hasShellExit,
-          exitedShellIds: exitedShellIds,
-          listedExitedShellIds: listedExitedShellIds,
-        );
+  AcpBackgroundToolView withTerminalExit() =>
+      exited ? this : _copy(exited: true);
+
+  /// Returns this view showing the display terminal [terminalId], which an
+  /// ACP v2 agent can attach after the call with a `tool_call_content_chunk`.
+  AcpBackgroundToolView withTerminal(String terminalId) {
+    final ids = _terminalIdsOf([
+      AcpToolTerminal(terminalId: terminalId),
+    ], terminalIds);
+    return hasTerminal && ids == terminalIds
+        ? this
+        : _copy(hasTerminal: true, terminalIds: ids);
+  }
+
+  AcpBackgroundToolView _copy({
+    bool? hasTerminal,
+    List<String>? terminalIds,
+    bool? exited,
+  }) => AcpBackgroundToolView(
+    toolCallId: toolCallId,
+    name: name,
+    title: title,
+    kind: kind,
+    status: status,
+    input: input,
+    hasTerminal: hasTerminal ?? this.hasTerminal,
+    terminalIds: terminalIds ?? this.terminalIds,
+    terminalOutput: terminalOutput,
+    contentText: contentText,
+    contentTail: contentTail,
+    rawOutputText: rawOutputText,
+    rawOutputTail: rawOutputTail,
+    rawOutputMap: rawOutputMap,
+    toolResponse: toolResponse,
+    exited: exited ?? this.exited,
+    hasShellExit: hasShellExit,
+    exitedShellIds: exitedShellIds,
+    listedExitedShellIds: listedExitedShellIds,
+  );
 
   String get _resultText => [
     terminalOutput,

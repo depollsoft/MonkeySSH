@@ -921,18 +921,32 @@ func TestAcpBackgroundWorkEndsCommandOnDisplayTerminalExit(t *testing.T) {
 		}
 	})
 
-	t.Run("only the terminal a call names ends it", func(t *testing.T) {
-		t.Parallel()
-		bridge := newBridge("bg-term-named")
-		bgPublish(t, bridge, update("root", `{"toolCallId":"call-1","name":"Bash","status":"pending","kind":"execute","content":[{"type":"terminal","terminalId":"display-2"}],"rawInput":{"command":"sleep 8","run_in_background":true},"sessionUpdate":"tool_call_update"}`))
-		bgPublish(t, bridge, update("root", `{"toolCallId":"call-1","status":"completed","sessionUpdate":"tool_call_update"}`))
-		bgPublish(t, bridge, update("root", `{"sessionUpdate":"terminal_update","terminalId":"call-1","exitStatus":{}}`))
-		if got := commandIDs(bridge); len(got) != 1 || got[0] != "root/call-1" {
-			t.Fatalf("an exit of a terminal the call does not show must not end it, got %v", got)
-		}
-		bgPublish(t, bridge, update("root", `{"sessionUpdate":"terminal_update","terminalId":"display-2","exitStatus":{}}`))
-		if got := commandIDs(bridge); len(got) != 0 {
-			t.Fatalf("the exit of the call's own terminal should end it, got %v", got)
-		}
-	})
+	// A call names its terminal in its content, or attaches it with an ACP
+	// v2 content chunk.
+	for name, attach := range map[string][]string{
+		"content": {
+			`{"toolCallId":"call-1","name":"Bash","status":"pending","kind":"execute","content":[{"type":"terminal","terminalId":"display-2"}],"rawInput":{"command":"sleep 8","run_in_background":true},"sessionUpdate":"tool_call_update"}`,
+		},
+		"content chunk": {
+			`{"toolCallId":"call-1","name":"Bash","status":"pending","kind":"execute","rawInput":{"command":"sleep 8","run_in_background":true},"sessionUpdate":"tool_call_update"}`,
+			`{"toolCallId":"call-1","content":{"type":"terminal","terminalId":"display-2"},"sessionUpdate":"tool_call_content_chunk"}`,
+		},
+	} {
+		t.Run("only the terminal a call names in its "+name+" ends it", func(t *testing.T) {
+			t.Parallel()
+			bridge := newBridge("bg-term-named")
+			for _, body := range attach {
+				bgPublish(t, bridge, update("root", body))
+			}
+			bgPublish(t, bridge, update("root", `{"toolCallId":"call-1","status":"completed","sessionUpdate":"tool_call_update"}`))
+			bgPublish(t, bridge, update("root", `{"sessionUpdate":"terminal_update","terminalId":"call-1","exitStatus":{}}`))
+			if got := commandIDs(bridge); len(got) != 1 || got[0] != "root/call-1" {
+				t.Fatalf("an exit of a terminal the call does not show must not end it, got %v", got)
+			}
+			bgPublish(t, bridge, update("root", `{"sessionUpdate":"terminal_update","terminalId":"display-2","exitStatus":{}}`))
+			if got := commandIDs(bridge); len(got) != 0 {
+				t.Fatalf("the exit of the call's own terminal should end it, got %v", got)
+			}
+		})
+	}
 }

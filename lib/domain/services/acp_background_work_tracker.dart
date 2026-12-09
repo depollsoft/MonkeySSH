@@ -87,8 +87,11 @@ class AcpBackgroundWorkTracker {
         if (root && (update.isInitial || _state.agentTurn)) {
           _agentOutput(promptOpen: promptOpen);
         }
-      case AcpToolCallContentChunkUpdate() when root:
-        _agentOutput(promptOpen: promptOpen);
+      case AcpToolCallContentChunkUpdate(:final toolCallId, :final content):
+        if (content case AcpToolTerminal(:final terminalId)) {
+          _observeTerminalReference(scope, toolCallId, terminalId);
+        }
+        if (root) _agentOutput(promptOpen: promptOpen);
       // An ACP v2 display terminal reports its end with an `exitStatus`; a
       // `null` one clears it. Claude Agent ACP reports a background command's
       // end only this way.
@@ -404,6 +407,18 @@ class AcpBackgroundWorkTracker {
       agentTurn: value,
     );
     return true;
+  }
+
+  /// Records that the tracked call [toolCallId] in [scope] shows the display
+  /// terminal [terminalId], attached by an ACP v2 `tool_call_content_chunk`.
+  void _observeTerminalReference(
+    String? scope,
+    String toolCallId,
+    String terminalId,
+  ) {
+    if (toolCallId.isEmpty || terminalId.isEmpty) return;
+    final id = acpScopedToolId(scope, toolCallId);
+    if (_calls[id] case final view?) _calls[id] = view.withTerminal(terminalId);
   }
 
   /// Ends the background commands in [scope] whose call shows the display

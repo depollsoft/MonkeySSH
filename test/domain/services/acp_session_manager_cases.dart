@@ -10578,6 +10578,50 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
       });
 
+      test('a display terminal attached by a content chunk ends its command '
+          'when it exits', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (final update in [
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_1',
+            'title': 'sleep 8',
+            'kind': 'execute',
+            'status': 'in_progress',
+            'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+          },
+          {
+            'sessionUpdate': 'tool_call_content_chunk',
+            'toolCallId': 'call_1',
+            'content': {'type': 'terminal', 'terminalId': 'term_1'},
+          },
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call_1',
+            'status': 'completed',
+          },
+        ]) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['call_1'],
+        );
+
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'term_1',
+          'exitStatus': {'exitCode': 0},
+        });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
       test('a display terminal exit ends a command restored from a bridge '
           'snapshot', () async {
         final key = await startCopilot();

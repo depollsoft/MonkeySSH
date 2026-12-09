@@ -174,18 +174,18 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 	var params struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
-			SessionUpdate string           `json:"sessionUpdate"`
-			ToolCallID    string           `json:"toolCallId"`
-			Name          *string          `json:"name"`
-			Title         *string          `json:"title"`
-			Kind          *string          `json:"kind"`
-			Status        *string          `json:"status"`
-			RawInput      json.RawMessage  `json:"rawInput"`
-			RawOutput     json.RawMessage  `json:"rawOutput"`
-			Content       []map[string]any `json:"content"`
-			Meta          map[string]any   `json:"_meta"`
-			TerminalID    string           `json:"terminalId"`
-			ExitStatus    json.RawMessage  `json:"exitStatus"`
+			SessionUpdate string          `json:"sessionUpdate"`
+			ToolCallID    string          `json:"toolCallId"`
+			Name          *string         `json:"name"`
+			Title         *string         `json:"title"`
+			Kind          *string         `json:"kind"`
+			Status        *string         `json:"status"`
+			RawInput      json.RawMessage `json:"rawInput"`
+			RawOutput     json.RawMessage `json:"rawOutput"`
+			Content       json.RawMessage `json:"content"`
+			Meta          map[string]any  `json:"_meta"`
+			TerminalID    string          `json:"terminalId"`
+			ExitStatus    json.RawMessage `json:"exitStatus"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(envelope.Params, &params) != nil {
@@ -194,7 +194,8 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 	if !validAcpSessionID(params.SessionID) || b.sessionInAnyLoadLocked(params.SessionID) {
 		return false
 	}
-	if params.Update.SessionUpdate == "terminal_update" {
+	switch params.Update.SessionUpdate {
+	case "terminal_update":
 		// An ACP v2 display terminal reports its end with an `exitStatus`
 		// object; `null` clears it and an update without one leaves it.
 		// Claude Agent ACP reports a background command's end only this way.
@@ -202,11 +203,23 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 			return false
 		}
 		return b.background.observeTerminalExit(params.SessionID, params.Update.TerminalID)
-	}
-	if params.Update.ToolCallID == "" {
+	case "tool_call_content_chunk":
+		// ACP v2 can attach a call's display terminal as one content item.
+		var item map[string]any
+		if params.Update.ToolCallID != "" && json.Unmarshal(params.Update.Content, &item) == nil {
+			if itemType, _ := item["type"].(string); itemType == "terminal" {
+				terminalID, _ := item["terminalId"].(string)
+				b.background.observeTerminalReference(params.SessionID, params.Update.ToolCallID, terminalID)
+			}
+		}
+		return false
+	case "tool_call", "tool_call_update":
+	default:
 		return false
 	}
-	if params.Update.SessionUpdate != "tool_call" && params.Update.SessionUpdate != "tool_call_update" {
+	var content []map[string]any
+	if params.Update.ToolCallID == "" ||
+		(len(params.Update.Content) > 0 && json.Unmarshal(params.Update.Content, &content) != nil) {
 		return false
 	}
 	originRoot := b.rootSessionIDLocked(params.SessionID)
@@ -219,7 +232,7 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 		params.Update.Status,
 		params.Update.RawInput,
 		params.Update.RawOutput,
-		params.Update.Content,
+		content,
 		params.Update.Meta,
 		now,
 		func(itemSessionID string) bool {
@@ -310,6 +323,15 @@ func (t *acpBackgroundTracker) snapshot(now time.Time) ([]acpBackgroundCommandIt
 func acpJSONObject(raw json.RawMessage) bool {
 	var object map[string]json.RawMessage
 	return json.Unmarshal(raw, &object) == nil && object != nil
+}
+
+// observeTerminalReference records that the tracked call toolCallID of
+// sessionID shows the display terminal terminalID, which an ACP v2
+// `tool_call_content_chunk` attached to it. It changes no live work.
+func (t *acpBackgroundTracker) observeTerminalReference(sessionID, toolCallID, terminalID string) {
+	if view := t.calls[acpBackgroundKey{sessionID: sessionID, toolCallID: toolCallID}]; view != nil {
+		view.addTerminal(terminalID)
+	}
 }
 
 // observeTerminalExit ends the background commands of sessionID whose call
@@ -876,12 +898,8 @@ func (v *acpBackgroundToolView) merge(
 		var parts []string
 		for _, item := range content {
 			if itemType, _ := item["type"].(string); itemType == "terminal" {
-				v.hasTerminal = true
-				if terminalID, _ := item["terminalId"].(string); terminalID != "" &&
-					!slices.Contains(v.terminalIDs, terminalID) &&
-					len(v.terminalIDs) < acpBackgroundMaxTerminalIDs {
-					v.terminalIDs = append(v.terminalIDs, terminalID)
-				}
+				terminalID, _ := item["terminalId"].(string)
+				v.addTerminal(terminalID)
 			} else if itemType == "content" {
 				if inner, ok := item["content"].(map[string]any); ok {
 					if innerType, _ := inner["type"].(string); innerType == "text" {
@@ -931,6 +949,16 @@ func (v *acpBackgroundToolView) merge(
 	}
 	if _, ok := meta["terminal_exit"].(map[string]any); ok {
 		v.exited = true
+	}
+}
+
+// addTerminal records that the call shows a terminal, and which one when
+// terminalID names it.
+func (v *acpBackgroundToolView) addTerminal(terminalID string) {
+	v.hasTerminal = true
+	if terminalID != "" && !slices.Contains(v.terminalIDs, terminalID) &&
+		len(v.terminalIDs) < acpBackgroundMaxTerminalIDs {
+		v.terminalIDs = append(v.terminalIDs, terminalID)
 	}
 }
 
