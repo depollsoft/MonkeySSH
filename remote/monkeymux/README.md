@@ -183,13 +183,17 @@ the others drop the request without answering. Every other request (files,
 terminals, MCP) goes to one device: the one that created the terminal or MCP
 connection the request names, or else the primary. The other sharing clients
 receive that event as `{"type":"output","sequence":N,"passive":true}` with no
-`data`, which they commit and acknowledge like any other. Before a sharing
+`data`, which they commit and acknowledge like any other. Only that device's
+answer is sent on; one from another sharing client is dropped. Before a sharing
 client's prompt or steer is written to the provider, the bridge publishes
 `{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
 (content blocks up to 1 MiB in total; the sender's copy is passive). While a
 history load is in flight, the `session/update` frames it replays go only to
-the client that asked for it. These notices are sequenced, so a client that
-resumes later replays them in order.
+the client that asked for it. Two things still go to every client: a
+`state_update`, and everything from a load that began while a prompt was in
+flight in that session, since the bridge cannot tell that load's history from
+the agent's reply. These notices are sequenced, so a client that resumes later
+replays them in order.
 
 A sharing client whose connection drops keeps its place for 15 seconds: the
 primary role, its unanswered requests and its terminals. If it has not come
@@ -199,12 +203,16 @@ acknowledged it. One it acknowledged is answered to the provider with an
 error (`-32603`, or `-33001` for `mcp/*`), because the device may have acted
 on it and a second device would, say, run the command again. One it never
 acknowledged, such as a request written to an app the OS had suspended, is
-sent to the new primary as an unsequenced `output` frame, as is a request
-that arrived while there was no primary. Either way the device that had the
-request is told `request_resolved` when it returns, and an answer it sends
-later is dropped. A client that attaches when no other is attached settles
-them the same way at once, and a sharing client silent for 90 seconds while
-another client is attached is disconnected without the wait. A
+handed to the new primary, as is a request that arrived while there was no
+primary. The new primary was sent a passive frame at the request's place in
+the sequence, so the bridge publishes the request again as a new sequenced
+`output` event, passive for every other sharing client. A resume replays that
+event like any other, until the request is answered or handed on. Either way
+the device that had the request is told `request_resolved` when it returns,
+and an answer it sends later is dropped. A client that attaches when no other
+is attached settles them the same way at once, and a sharing client silent
+for 90 seconds while another client is attached is disconnected without the
+wait. A
 sharing client may resume from its `lastAck` after another one was primary:
 the replay marks as passive what was never for it and the requests answered
 meanwhile. The exception is input from a client that does not share, which is

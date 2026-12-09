@@ -50,6 +50,10 @@ type acpEventRoute struct {
 	// directed marks a provider request one device serves, named by the
 	// bridge's record of the request.
 	directed bool
+	// handover names the request this event repeats for only, the device
+	// that now serves it: the frame it was sent at the request's own place
+	// in the sequence was passive.
+	handover string
 }
 
 // acpDirectedRequest is an unanswered provider request that one device
@@ -62,11 +66,14 @@ type acpDirectedRequest struct {
 	method string
 	// resource is the terminal or MCP connection the request is about.
 	resource string
-	// sequence is where the request sits in the event sequence.
+	// sequence is where owner is sent the request in the event sequence,
+	// or zero while a handover to it has yet to be published.
 	sequence uint64
-	// received is set once owner is known to have the request: it
-	// acknowledged the sequence, or was sent the request outside it.
+	// received is set once owner acknowledged sequence, and so has the
+	// request.
 	received bool
+	// handover is set while owner has yet to be sent the request.
+	handover bool
 }
 
 type acpQueuedNotice struct {
@@ -239,7 +246,13 @@ func (b *acpBridge) replayPassiveLocked(
 			continue
 		}
 		skip := b.passiveForLocked(client, event.route, event.pendingID)
-		if event.clientRequest && !skip {
+		if key := event.route.handover; key != "" && !skip {
+			// Answered since, or handed on to another device and back.
+			request := b.directed[key]
+			_, pending := b.pendingRequests[key]
+			skip = !pending || request == nil || request.owner != event.route.only ||
+				request.sequence != event.message.Sequence
+		} else if event.clientRequest && !skip {
 			_, pending := b.pendingRequests[event.pendingID]
 			skip = !pending
 		}
@@ -303,9 +316,10 @@ func (b *acpBridge) noteReceivedLocked(identity string, sequence uint64) {
 // device running the same command would run it twice.
 //
 // It returns the requests handed to a shared primary, which has yet to see
-// them. Unless that client is attaching, in which case its attach delivers
-// them, they are sent to it now, outside the sequence: the frame it was sent
-// in sequence was passive.
+// them. An attaching client is sent them by its attach, which queues a
+// handover for those its replay does not reach. Any other is sent each one
+// again in sequence, since the frame it was sent at the request's own place
+// was passive.
 func (b *acpBridge) giveDirectedLocked(
 	primary *acpBridgeClient,
 	now time.Time,
@@ -327,6 +341,7 @@ func (b *acpBridge) giveDirectedLocked(
 			// It was sent every request as it arrived, and answers them as
 			// the writer that takes a lease over always has.
 			request.owner = identity
+			request.handover = false
 			continue
 		}
 		previous := request.owner
@@ -335,6 +350,7 @@ func (b *acpBridge) giveDirectedLocked(
 			continue
 		}
 		request.owner = identity
+		request.received = false
 		given = append(given, key)
 		if previous != "" {
 			// Its acknowledgement may be what was lost: should that device
@@ -344,24 +360,60 @@ func (b *acpBridge) giveDirectedLocked(
 				route: acpEventRoute{only: previous},
 			})
 		}
-		if attaching {
-			// It acknowledges the request with the rest of its replay.
+		if !attaching {
+			b.queueHandoverLocked(key, request)
 			continue
 		}
+		// Its attach compares what it resumes past with where the request
+		// first appeared, whichever device it was last handed to.
+		request.handover = false
+		request.sequence = 0
 		if event := b.pendingRequestEventLocked(key); event != nil {
-			// A full queue detaches the client at the next event, and the
-			// request is answered for it after the grace.
-			tryEnqueueAcpClient(primary, acpWireMessage{
-				Version:  acpBridgeProtocolVersion,
-				Type:     "output",
-				BridgeID: b.id,
-				Data:     event.message.Data,
-			})
-			// Sent outside the sequence, it is never acknowledged.
-			request.received = true
+			request.sequence = event.message.Sequence
 		}
 	}
 	return given
+}
+
+// queueHandoverLocked has flushSettled send request's new owner the request
+// in sequence, where a dropped connection cannot lose it and a resume cannot
+// deliver it twice.
+func (b *acpBridge) queueHandoverLocked(key string, request *acpDirectedRequest) {
+	request.sequence = 0
+	request.handover = true
+	b.handovers = append(b.handovers, key)
+}
+
+// handoverDueLocked reports whether the handover route describes is still
+// owed: the request is unanswered and its device has not changed since.
+func (b *acpBridge) handoverDueLocked(route acpEventRoute) bool {
+	request := b.directed[route.handover]
+	if request == nil || !request.handover || request.owner != route.only {
+		return false
+	}
+	_, pending := b.pendingRequests[route.handover]
+	return pending
+}
+
+// publishHandover sends the device that now serves a directed request that
+// request, as an event of its own.
+func (b *acpBridge) publishHandover(key string) {
+	b.mu.Lock()
+	request := b.directed[key]
+	event := b.pendingRequestEventLocked(key)
+	if request == nil || event == nil {
+		b.mu.Unlock()
+		return
+	}
+	route := acpEventRoute{only: request.owner, handover: key}
+	due := b.handoverDueLocked(route)
+	data := event.message.Data
+	b.mu.Unlock()
+	if due {
+		// publishRouted checks again under its own lock: the provider may
+		// cancel the request first.
+		b.publishRouted("output", data, "", nil, route, true)
+	}
 }
 
 // failLostRequestLocked answers a directed request with an error on behalf
@@ -683,16 +735,16 @@ func (b *acpBridge) publishNotice(data json.RawMessage, route acpEventRoute) {
 }
 
 // flushSettled sends what was queued while b.mu was held: the answers the
-// bridge gives the provider for a device that is gone, then the notices.
-// Publishing a notice can queue more, when it finds a client that stopped
-// reading.
+// bridge gives the provider for a device that is gone, the notices, then
+// the requests handed to another device. Publishing one can queue more,
+// when it finds a client that stopped reading.
 func (b *acpBridge) flushSettled() {
 	for {
 		b.mu.Lock()
-		notices, replies := b.notices, b.providerReplies
-		b.notices, b.providerReplies = nil, nil
+		notices, replies, handovers := b.notices, b.providerReplies, b.handovers
+		b.notices, b.providerReplies, b.handovers = nil, nil, nil
 		b.mu.Unlock()
-		if len(notices) == 0 && len(replies) == 0 {
+		if len(notices) == 0 && len(replies) == 0 && len(handovers) == 0 {
 			return
 		}
 		for _, reply := range replies {
@@ -701,6 +753,9 @@ func (b *acpBridge) flushSettled() {
 		}
 		for _, notice := range notices {
 			b.publishNotice(notice.data, notice.route)
+		}
+		for _, key := range handovers {
+			b.publishHandover(key)
 		}
 	}
 }
@@ -729,4 +784,18 @@ func (b *acpBridge) loadOwnerLocked(sessionID string) string {
 		}
 	}
 	return b.loadClients[oldest]
+}
+
+// promptInFlightLocked reports whether the agent is working on a prompt in
+// sessionID, whose output every device shows as it arrives.
+func (b *acpBridge) promptInFlightLocked(sessionID string) bool {
+	if _, active := b.push.activeTurns[sessionID]; active {
+		return true
+	}
+	for _, prompt := range b.push.prompts {
+		if prompt.sessionID == sessionID {
+			return true
+		}
+	}
+	return false
 }

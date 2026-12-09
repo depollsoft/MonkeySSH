@@ -306,9 +306,11 @@ type acpBridge struct {
 	detachGrace    time.Duration
 	loadClients    map[string]string
 	notices        []acpQueuedNotice
-	// providerReplies are answers the bridge owes the provider, sent by
-	// flushSettled once b.mu is released.
+	// providerReplies are answers the bridge owes the provider, and
+	// handovers the requests to send the device that now serves them. Both
+	// are sent by flushSettled once b.mu is released.
 	providerReplies []json.RawMessage
+	handovers       []string
 	// exclusiveInputSeq is the sequence at the last input from a client
 	// that does not share, once exclusiveInput is set.
 	exclusiveInput     bool
@@ -1738,7 +1740,11 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 			b.loadingSessions = make(map[string]string)
 		}
 		b.loadingSessions[id] = acpSessionID(envelope.Params)
-		if client := b.clients[clientID]; client != nil && client.shared {
+		// The history a load replays is for the device that asked. While
+		// the agent works on a prompt its output cannot be told from that
+		// history, and every device needs it.
+		if client := b.clients[clientID]; client != nil && client.shared &&
+			!b.promptInFlightLocked(acpSessionID(envelope.Params)) {
 			if b.loadClients == nil {
 				b.loadClients = make(map[string]string)
 			}
@@ -1837,6 +1843,13 @@ const (
 // again. Any other response claims its request before the write, so a racing
 // provider cancellation cannot also answer it.
 func (b *acpBridge) claimClientResponse(envelope acpEnvelope) acpResponseClaim {
+	return b.claimClientResponseFrom(nil, envelope)
+}
+
+func (b *acpBridge) claimClientResponseFrom(
+	client *acpBridgeClient,
+	envelope acpEnvelope,
+) acpResponseClaim {
 	if len(envelope.ID) == 0 || len(envelope.Method) > 0 {
 		return acpClaimForward
 	}
@@ -1845,6 +1858,12 @@ func (b *acpBridge) claimClientResponse(envelope acpEnvelope) acpResponseClaim {
 	defer b.mu.Unlock()
 	if _, cancelled := b.cancelledRequests[key]; cancelled {
 		return acpClaimCancelled
+	}
+	// A request one device serves takes that device's answer only. Another
+	// that had it before answers late, with what it may never have done.
+	if request := b.directed[key]; request != nil && client != nil && client.shared &&
+		request.owner != client.identity() {
+		return acpClaimDuplicate
 	}
 	// Only one answer per request reaches the provider. A second one comes
 	// from a client that saw the request before another client answered it,
@@ -2223,6 +2242,11 @@ func (b *acpBridge) publishRouted(
 		b.replayHostChildrenForLoad(providerResponseID)
 	}
 	b.mu.Lock()
+	if route.handover != "" && !b.handoverDueLocked(route) {
+		// Answered, cancelled or handed on while this waited for the lock.
+		b.mu.Unlock()
+		return true
+	}
 	if pendingID != "" && isAcpMcpOverAcpRequestMethod(envelope.method) && len(b.clients) == 0 && b.hostRelay == nil {
 		// No client is attached to serve MCP-over-ACP requests; fail fast so
 		// the agent degrades gracefully instead of blocking indefinitely.
@@ -2319,7 +2343,10 @@ func (b *acpBridge) publishRouted(
 			route.directed = true
 		}
 	}
-	if envelope.method == "session/update" && len(b.loadClients) > 0 {
+	// A state update says whether the agent is working now, which every
+	// device follows; a device that missed one would wait on a turn that
+	// ended.
+	if envelope.method == "session/update" && len(b.loadClients) > 0 && !isStateUpdate {
 		route.only = b.loadOwnerLocked(acpSessionID(envelope.Params))
 	}
 	var cancelResponse json.RawMessage
@@ -2468,6 +2495,10 @@ func (b *acpBridge) publishRouted(
 	b.appendReplayLocked(message, pendingID, route)
 	if request := b.directed[pendingID]; route.directed && request != nil {
 		request.sequence = message.Sequence
+	}
+	if request := b.directed[route.handover]; route.handover != "" && request != nil {
+		request.sequence = message.Sequence
+		request.handover = false
 	}
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
@@ -2624,7 +2655,7 @@ func (b *acpBridge) appendReplayLocked(
 		message:       message,
 		bytes:         size,
 		pendingID:     pendingID,
-		clientRequest: pendingID != "",
+		clientRequest: pendingID != "" || route.handover != "",
 		route:         route,
 	})
 	b.replayBytes += size
@@ -2836,9 +2867,18 @@ func (b *acpBridge) handleAttach(
 			PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
 		}
 		linger := b.leaseLingerDuration()
+		var detachedMcpResponses []json.RawMessage
+		if len(disconnect) > 0 && len(b.clients) == 0 {
+			// The device that went silent was the last one attached, and
+			// this one is not staying.
+			detachedMcpResponses = b.failPendingMcpRequestsLocked()
+		}
 		b.mu.Unlock()
 		for _, old := range disconnect {
 			old.cancel()
+		}
+		for _, response := range detachedMcpResponses {
+			_ = b.queueProviderInput(response, nil)
 		}
 		b.flushSettled()
 		answerLeaseProbe(conn, reader, probe, linger)
@@ -2973,16 +3013,11 @@ func (b *acpBridge) handleAttach(
 		// A request it now serves that it already passed in the sequence,
 		// without its content.
 		for _, key := range given {
-			event := b.pendingRequestEventLocked(key)
-			if event == nil || event.message.Sequence > hello.LastAck {
-				continue
+			// What it resumes past, it was sent as a passive frame or not
+			// at all: it is sent the request again after its replay.
+			if request := b.directed[key]; request != nil && request.sequence <= hello.LastAck {
+				b.queueHandoverLocked(key, request)
 			}
-			primed = append(primed, acpWireMessage{
-				Version:  acpBridgeProtocolVersion,
-				Type:     "output",
-				BridgeID: b.id,
-				Data:     event.message.Data,
-			})
 		}
 	}
 	client.primed = primed
@@ -3077,7 +3112,7 @@ func (b *acpBridge) handleAttach(
 				b.publish("output", response, "", nil)
 				continue
 			}
-			switch b.claimClientResponse(envelope) {
+			switch b.claimClientResponseFrom(client, envelope) {
 			case acpClaimCancelled:
 				// The provider already received -32800 for this request.
 				b.observeClientMessage(envelope)
