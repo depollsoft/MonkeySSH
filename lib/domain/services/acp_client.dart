@@ -169,9 +169,9 @@ final class AcpClient {
   /// Prompts other devices sharing the chat sent (`monkeyssh/peer/prompt`).
   Stream<AcpPeerPrompt> get peerPrompts => _peerPrompts.stream;
 
-  /// Steers from other devices that the agent declined
-  /// (`monkeyssh/peer/prompt_withdrawn`), each announced earlier on
-  /// [peerPrompts].
+  /// Steers from other devices that the agent declined, and their prompts
+  /// and steers that it never got (`monkeyssh/peer/prompt_withdrawn`), each
+  /// announced earlier on [peerPrompts].
   Stream<AcpPeerPromptWithdrawn> get peerPromptWithdrawals =>
       _peerPromptWithdrawals.stream;
 

@@ -226,7 +226,9 @@ session is idle. A steer is announced before the provider says
 whether it took it. If the answer is an error or any outcome but `injected`,
 the sender keeps the input to send as a prompt, and the bridge publishes
 `{"method":"monkeyssh/peer/prompt_withdrawn","params":{"sessionId":...,"requestId":...}}`
-to the others, who take the announced prompt out of the conversation. These
+to the others, who take the announced prompt out of the conversation. It
+publishes the same notice for a prompt or a steer it could not write to the
+provider, whose sender gets an `error` frame. These
 notices are sequenced, so a client that resumes later replays them in order.
 
 While a history load is in flight, the `session/update` frames it replays go

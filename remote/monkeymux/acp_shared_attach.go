@@ -1055,21 +1055,37 @@ func (b *acpBridge) settleAnnouncedSteerLocked(key string, response acpEnvelope)
 	if !failed && json.Unmarshal(response.Result, &result) == nil && result.Outcome == "injected" {
 		return
 	}
-	data, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  acpPeerPromptWithdrawnMethod,
-		"params": map[string]any{
-			"sessionId": steer.session,
-			"requestId": json.RawMessage(key),
-		},
-	})
-	if err != nil {
-		return
-	}
 	b.notices = append(b.notices, acpQueuedNotice{
-		data:  data,
+		data:  acpPromptWithdrawnNotice(steer.session, json.RawMessage(key)),
 		route: acpEventRoute{except: steer.device},
 	})
+}
+
+func acpPromptWithdrawnNotice(session string, id json.RawMessage) json.RawMessage {
+	data, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpPeerPromptWithdrawnMethod,
+		"params":  map[string]any{"sessionId": session, "requestId": id},
+	})
+	return data
+}
+
+// withdrawPeerPrompt tells the other devices that a prompt or a steer they
+// were shown was not written to the provider, so they take it out of the
+// conversation. Its sender is told the input failed, and a prompt it sends
+// again is announced again.
+func (b *acpBridge) withdrawPeerPrompt(client *acpBridgeClient, envelope acpEnvelope) {
+	if !client.shared || len(envelope.ID) == 0 ||
+		(envelope.method != acpPromptMethod && envelope.method != acpSteeringMethod) {
+		return
+	}
+	// publishPeerPrompt announced it only if it names a session.
+	if session := acpSessionID(envelope.Params); session != "" {
+		b.publishNotice(
+			acpPromptWithdrawnNotice(session, envelope.ID),
+			acpEventRoute{except: client.identity()},
+		)
+	}
 }
 
 // inFlightSessionRefsLocked lists the sessions a client request or a turn is

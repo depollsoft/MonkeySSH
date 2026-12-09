@@ -6244,8 +6244,9 @@ class _SessionController {
     }
   }
 
-  /// The agent declined a steer another device sent. That device keeps it
-  /// to send as a prompt, which is announced when it is sent.
+  /// The agent declined a steer another device sent, or never got its prompt
+  /// or steer. That device keeps it to send again, which is announced when
+  /// it is sent.
   void _onPeerPromptWithdrawn(AcpPeerPromptWithdrawn withdrawn) {
     if (_disposed || withdrawn.sessionId != _key.acpSessionId) return;
     final held = _heldPeerPrompts.indexWhere(

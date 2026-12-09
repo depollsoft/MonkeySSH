@@ -56,7 +56,8 @@ final class AcpPeerPrompt {
   }
 }
 
-/// A steer another device sent that the agent declined.
+/// A steer another device sent that the agent declined, or a prompt or steer
+/// of its that the agent never got.
 @immutable
 final class AcpPeerPromptWithdrawn {
   /// Creates a withdrawal.
@@ -65,10 +66,10 @@ final class AcpPeerPromptWithdrawn {
     required this.requestId,
   });
 
-  /// Session the steer was for.
+  /// Session the prompt or steer was for.
   final String sessionId;
 
-  /// [AcpPeerPrompt.requestId] of the steer.
+  /// [AcpPeerPrompt.requestId] of the prompt or steer.
   final Object requestId;
 
   /// Parses notification params, or returns `null` when they are malformed.

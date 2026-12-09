@@ -3260,6 +3260,7 @@ func (b *acpBridge) handleAttach(
 				if answeredForAll {
 					b.forgetOwedResolution(acpRequestKey(envelope.ID))
 				}
+				b.withdrawPeerPrompt(client, envelope)
 				b.refuseClientInput(client)
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,

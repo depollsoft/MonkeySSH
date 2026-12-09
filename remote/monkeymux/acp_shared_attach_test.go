@@ -1362,10 +1362,20 @@ func TestAcpSharedAttachForgetsAPromptTheProviderDidNotGet(t *testing.T) {
 	bridge := newTestAcpBridge()
 	newTestLeaseClock(bridge)
 	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
 	sendTestClientInput(t, ipad, testPromptInput)
 	readSharedPassive(t, ipadReader, ipad, 1)
+	readSharedPassive(t, ipadReader, ipad, 2)
 	if refused := readTestAcpFrame(t, ipadReader, ipad); refused.Type != "error" {
 		t.Fatalf("frame = %#v, want the prompt refused", refused)
+	}
+	// The iPhone was shown the prompt, and takes it out again.
+	if announced := readSharedOutput(t, iphoneReader, iphone, 1); announced.Method != acpPeerPromptMethod {
+		t.Fatalf("frame = %#v, want the prompt announced", announced)
+	}
+	if withdrawn := readSharedOutput(t, iphoneReader, iphone, 2); withdrawn.Method != acpPeerPromptWithdrawnMethod ||
+		withdrawn.Params.SessionID != "s" || string(withdrawn.Params.RequestID) != `"prompt-1"` {
+		t.Fatalf("frame = %#v, want the prompt withdrawn", withdrawn)
 	}
 	if info := bridge.snapshot(); info.InFlightTurn != 0 || len(info.InFlightSessionRefs) != 0 {
 		t.Fatalf("status = %d in flight for %v, want none", info.InFlightTurn, info.InFlightSessionRefs)
