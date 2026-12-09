@@ -72,6 +72,7 @@ TmuxWindow _terminalWindow({
   String? flags,
   int? idleSeconds = 30,
   TerminalProgramStatus? programStatus,
+  bool programStatusReporter = false,
   TerminalProgress? terminalProgress,
   String? nativeAcpBridgeId,
   String? nativeAcpProviderId,
@@ -89,6 +90,7 @@ TmuxWindow _terminalWindow({
   flags: flags,
   idleSeconds: idleSeconds,
   programStatus: programStatus,
+  programStatusReporter: programStatusReporter,
   terminalProgress: terminalProgress,
   nativeAcpBridgeId: nativeAcpBridgeId,
   nativeAcpProviderId: nativeAcpProviderId,
@@ -290,6 +292,7 @@ void main() {
         evaluateTerminalWindowOutdatedRestart(
           window: _terminalWindow(
             idleSeconds: 1,
+            programStatusReporter: true,
             programStatus: const TerminalProgramStatus(
               state: TerminalProgramState.done,
             ),
@@ -302,6 +305,7 @@ void main() {
         evaluateTerminalWindowOutdatedRestart(
           window: _terminalWindow(
             idleSeconds: 60,
+            programStatusReporter: true,
             programStatus: const TerminalProgramStatus(
               state: TerminalProgramState.working,
             ),
@@ -314,11 +318,22 @@ void main() {
         evaluateTerminalWindowOutdatedRestart(
           window: _terminalWindow(
             idleSeconds: 60,
+            programStatusReporter: true,
             programStatus: const TerminalProgramStatus(
               state: TerminalProgramState.blocked,
               kind: TerminalProgramBlockedKind.permission,
             ),
           ),
+          installedVersion: '2.1.55',
+        ),
+        isNull,
+      );
+    });
+
+    test('returns null when programStatusReporter has no reported status', () {
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: _terminalWindow(idleSeconds: 60, programStatusReporter: true),
           installedVersion: '2.1.55',
         ),
         isNull,

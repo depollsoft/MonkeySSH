@@ -130,6 +130,7 @@ bool isTerminalWindowIdleForRestart(TmuxWindow window) {
     return status.state == TerminalProgramState.idle ||
         status.state == TerminalProgramState.done;
   }
+  if (window.programStatusReporter) return false;
   if (window.terminalProgress != null) return false;
   return window.isIdle;
 }
