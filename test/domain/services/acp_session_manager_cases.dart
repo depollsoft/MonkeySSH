@@ -780,6 +780,13 @@ class _FakeConnector implements AcpBridgeConnector {
 
   /// Background-ingest switches per bridge, in order.
   final Map<String, List<bool>> backgroundIngest = <String, List<bool>>{};
+
+  /// What each bridge was told this device has open, in order.
+  final Map<String, List<Set<String>>> openSessions =
+      <String, List<Set<String>>>{};
+
+  /// How many requests the agent had been sent when the bridge was told.
+  final Map<String, List<int>> openSessionsToldAfter = <String, List<int>>{};
   final Map<String, bool> isTransportConnectedByBridge = <String, bool>{};
   final List<({String bridgeId, bool resetAttempts})> reconnectNowCalls = [];
   bool reconnectNowResult = true;
@@ -923,6 +930,12 @@ class _FakeConnector implements AcpBridgeConnector {
       setBackgroundIngest: ({required background}) => backgroundIngest
           .putIfAbsent(bridgeId, () => <bool>[])
           .add(background),
+      setOpenSessions: (sessions) {
+        openSessions.putIfAbsent(bridgeId, () => <Set<String>>[]).add(sessions);
+        openSessionsToldAfter
+            .putIfAbsent(bridgeId, () => <int>[])
+            .add(server.methods.length);
+      },
       beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         await client.close();
@@ -8635,6 +8648,58 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      test('says it has a chat open when it rejoins one whose turn is '
+          'running', () async {
+        final key = await startCopilot();
+        connector.bridgeStatusInFlightTurnCount = 1;
+        final now = DateTime.now();
+        connector.remoteMetadata = [
+          MonkeyMuxAcpBridgeMetadata(
+            id: key.bridgeId,
+            providerId: key.providerId,
+            sessionId: key.acpSessionId,
+            cwd: '/repo',
+            provider: 'Copilot CLI',
+            commandHash: 'hash',
+            state: MonkeyMuxAcpProviderState.running,
+            clientCount: 0,
+            pendingRequestCount: 0,
+            inFlightTurnCount: 1,
+            lastActivity: now,
+            startedAt: now,
+            nextSequence: 5,
+          ),
+        ];
+        await manager.dispose();
+        // Closing the connection says enough: the bridge keeps what it knew
+        // until this device attaches again.
+        expect(connector.openSessions[key.bridgeId], [
+          {key.acpSessionId},
+        ]);
+        connector.openSessions.clear();
+        connector.openSessionsToldAfter.clear();
+
+        final restoredManager = buildManagerWith(connector);
+        final result = await restoredManager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+
+        expect(result, isA<AcpSessionLaunchStarted>());
+        // Nothing it sent the agent names the chat.
+        final attachedServer = connector.servers[key.bridgeId]!;
+        expect(attachedServer.methods, isNot(contains('session/resume')));
+        expect(attachedServer.methods, isNot(contains('session/load')));
+        expect(connector.openSessions[key.bridgeId], [
+          {key.acpSessionId},
+        ]);
+        // Said before the connection opened, so its hello carries it.
+        expect(connector.openSessionsToldAfter[key.bridgeId], [0]);
+      });
+
       for (final (savedId, expectedId) in [
         ('adapter-id', 'conversation-id'),
         ('native-id', 'native-id'),
@@ -9346,6 +9411,27 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.detached,
         );
         expect(connector.stoppedBridges, isEmpty);
+      });
+
+      test('tells the bridge which chats this device has open', () async {
+        isPro = true;
+        final key = await startCopilot();
+        final declared = connector.openSessions[key.bridgeId]!;
+        expect(declared.last, {key.acpSessionId});
+
+        final fork = await manager.forkSession(key);
+        final forkKey = (fork as AcpSessionLaunchStarted).key;
+        expect(declared.last, {key.acpSessionId, forkKey.acpSessionId});
+
+        // The fork keeps the connection, so the bridge hears that the
+        // original closed.
+        await manager.detachSession(key);
+        expect(declared.last, {forkKey.acpSessionId});
+
+        // Closing the last chat closes the connection, which says enough.
+        final told = declared.length;
+        await manager.detachSession(forkKey);
+        expect(declared, hasLength(told));
       });
 
       test(

@@ -3716,8 +3716,12 @@ class AcpSessionManager {
   Future<bool> _releaseAttachment(
     _BridgeAttachment attachment, {
     bool permanent = false,
+    Object? holder,
   }) async {
-    final closed = await attachment.release(permanent: permanent);
+    final closed = await attachment.release(
+      permanent: permanent,
+      holder: holder,
+    );
     if (closed &&
         identical(_attachments[attachment.bridgeKey.value], attachment)) {
       _attachments.remove(attachment.bridgeKey.value);
@@ -4639,19 +4643,47 @@ class _BridgeAttachment {
 
   void retain() => _refCount++;
 
-  /// Releases one lease. Returns `true` only when this call dropped the last
-  /// lease and closed the transport. Never decrements below zero and never
-  /// closes the transport more than once.
+  // The session each controller leasing this attachment has open.
+  final _openSessions = <Object, String>{};
+
+  /// Records that [holder], a controller leasing this attachment, has
+  /// [sessionId] open, or with `null` that it has none, and tells the bridge
+  /// what this device now has open.
+  ///
+  /// A bridge other devices share gives the agent's request about one chat to
+  /// a device that has that chat open. It cannot tell from what this device
+  /// sends the agent: joining a chat whose turn is running sends nothing, and
+  /// neither does closing a chat.
+  void setOpenSession(Object holder, String? sessionId) {
+    if (sessionId == null || sessionId.isEmpty) {
+      if (_openSessions.remove(holder) == null) return;
+    } else {
+      if (_openSessions[holder] == sessionId) return;
+      _openSessions[holder] = sessionId;
+    }
+    _session.setOpenSessions(_openSessions.values.toSet());
+  }
+
+  /// Releases one lease, [holder]'s when given. Returns `true` only when this
+  /// call dropped the last lease and closed the transport. Never decrements
+  /// below zero and never closes the transport more than once.
   ///
   /// [permanent] distinguishes a temporary local detach (the remote bridge
   /// stays alive and pending permissions/writes must survive to be replayed
   /// on the next reconnect) from a genuinely final teardown such as an
   /// explicit stop or app disposal, where outstanding requests are cancelled
   /// because no one will ever answer them.
-  Future<bool> release({bool permanent = false}) async {
+  Future<bool> release({bool permanent = false, Object? holder}) async {
     if (_refCount <= 0) return false;
     _refCount--;
-    if (_refCount > 0) return false;
+    if (_refCount > 0) {
+      if (holder != null) setOpenSession(holder, null);
+      return false;
+    }
+    // Closing the connection takes this device off the bridge, which is told
+    // what the device has open when it next attaches. Until then the bridge
+    // keeps what it knew, with the device's place among those in each chat.
+    _openSessions.clear();
     await _close(permanent: permanent);
     return true;
   }
@@ -6493,6 +6525,18 @@ class _SessionController {
     attachment = target;
     target.retain();
     _holdsAttachment = true;
+    // Before the attachment connects, when it is new, so its hello says so.
+    target.setOpenSession(this, _openSessionId);
+  }
+
+  // The session this controller shows, once it has a name.
+  String? _openSessionId;
+
+  /// Names the session this controller shows, and tells the bridge this
+  /// device has it open.
+  void _setOpenSessionId(String sessionId) {
+    _openSessionId = sessionId;
+    if (_holdsAttachment) attachment.setOpenSession(this, sessionId);
   }
 
   /// Releases this controller's lease exactly once, if it holds one.
@@ -6508,7 +6552,11 @@ class _SessionController {
       _lastAcknowledgedBridgeSequence = deliveredSequence;
     }
     _holdsAttachment = false;
-    return _manager._releaseAttachment(attachment, permanent: permanent);
+    return _manager._releaseAttachment(
+      attachment,
+      permanent: permanent,
+      holder: this,
+    );
   }
 
   /// Opens the session: initializes the connection and creates/loads/resumes
@@ -6529,6 +6577,9 @@ class _SessionController {
       bridgeId: bridgeId,
       acpSessionId: existingSessionId ?? '',
     );
+    // Joining a chat whose turn is running sends the agent nothing, so the
+    // bridge hears of this chat here.
+    if (existingSessionId != null) _setOpenSessionId(existingSessionId);
     _state = AcpSessionState(
       key: _key,
       providerLabel: _providerLabel,
@@ -6661,6 +6712,7 @@ class _SessionController {
         bridgeId: bridgeId,
         acpSessionId: resolvedSessionId,
       );
+      _setOpenSessionId(resolvedSessionId);
       attachment.capabilityService?.setSessionPermissionPolicy(
         resolvedSessionId,
         _permissionPolicy,
@@ -11477,6 +11529,7 @@ class _SessionController {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
+    _setOpenSessionId(acpSessionId);
     _state = AcpSessionState(
       key: _key,
       providerLabel: _providerLabel,

@@ -200,21 +200,30 @@ One provider can run several chats, such as a fork beside the chat it was made
 from, and a client shows its user only the requests of a chat it has open. A
 file write sent to a device without that chat would wait for an approval
 nobody is asked for. The bridge therefore records, for each session, which
-sharing devices set it up (`session/new`, `session/load`, `session/resume`,
-`session/fork`) and which last sent it a prompt or a steer, or answered a
-request about it that went to every device. A request that names a
-`sessionId`, and no terminal or MCP connection a device holds, goes to the
-attached device that last prompted, steered or answered in the request's chat.
-A subagent's session counts as its parent's chat. If no attached device did, the
-request goes to the primary when the primary set the chat up, and otherwise to
-the device that set it up last. The primary serves the request in two more
+sharing devices have it open and which last sent it a prompt or a steer, or
+answered a request about it that went to every device.
+
+A sharing client says which sessions it has open. Its hello may list their IDs
+as `sessions`, and it sends `{"type":"sessions","sessions":[...]}` when the
+list changes. Each list replaces the one before: the device has every session
+it names and no other, so an empty list in a `sessions` frame closes them all.
+A hello without `sessions` changes nothing, and the app follows one with a
+`sessions` frame to say it has none open. A client has to say this itself. It
+joins a chat whose turn is running, and closes any chat, without sending the
+provider anything. The bridge also counts a device as having a session it set
+up (`session/new`, `session/load`, `session/resume`, `session/fork`), until
+that device's next list.
+
+A request that names a `sessionId`, and no terminal or MCP connection a device
+holds, goes to the attached device that last prompted, steered or answered in
+the request's chat. A subagent's session counts as the chat of the nearest
+session above it that the device has open. If no attached device did, the
+request goes to the primary when the primary has the chat open, and otherwise
+to the device that opened it last. The primary serves the request in two more
 cases: when no attached device is known to have the chat open, and when the
-bridge has seen the primary set up or send to no session at all. A client that
-joins a chat whose agent can neither load nor resume sessions sends nothing
-about it, so the bridge cannot tell what such a primary has open. The record
-only grows. A device that closes one chat and keeps another open on the same
-bridge still counts as having the first, and a request already given to an
-attached device stays with it.
+bridge knows of no session the primary has open, as it does for a client that
+has yet to say. A request already given to an attached device stays with it,
+even after that device closes the chat.
 
 Permission requests go to every client whichever chat they are about, so a
 client must not approve one on its own for a chat it does not have open. The

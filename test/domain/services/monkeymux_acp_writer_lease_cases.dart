@@ -769,6 +769,57 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       }
     });
 
+    test('tells a bridge that shares the chat which sessions are open, in '
+        'each hello and when that changes', () async {
+      List<Object?> declared(_Channel channel) => [
+        for (final frame in channel.frames)
+          if (frame['type'] == 'sessions') frame['sessions'],
+      ];
+      for (final shares in [true, false]) {
+        final (:transport, :channels) = _open(
+          answer: (channel, _) => channel.send(
+            _hello(
+              canSend: true,
+            )..['capabilities'] = ['writer_lease', if (shares) 'shared_attach'],
+          ),
+        );
+        // Named before the channel opens, so the hello says it.
+        transport.setOpenSessions({'b', 'a'});
+        await _waitUntil(() => transport.isConnected);
+        expect(channels.single.frames.first['sessions'], ['a', 'b']);
+        expect(declared(channels.single), isEmpty);
+
+        // The same sessions again say nothing new. An older bridge is never
+        // sent a frame it would refuse.
+        transport
+          ..setOpenSessions({'a', 'b'})
+          ..setOpenSessions({'b'});
+        expect(
+          declared(channels.single),
+          shares
+              ? [
+                  ['b'],
+                ]
+              : isEmpty,
+        );
+
+        await channels.single.remoteClose();
+        await _waitUntil(() => channels.length == 2 && transport.isConnected);
+        expect(channels.last.frames.first['sessions'], ['b']);
+        expect(declared(channels.last), isEmpty);
+        transport.setOpenSessions(const <String>{});
+        expect(declared(channels.last), shares ? [isEmpty] : isEmpty);
+
+        // A hello that names no session leaves the bridge's record as it
+        // was, so the client says again that it has none open.
+        await channels.last.remoteClose();
+        await _waitUntil(() => channels.length == 3 && transport.isConnected);
+        expect(channels.last.frames.first.containsKey('sessions'), isFalse);
+        expect(declared(channels.last), shares ? [isEmpty] : isEmpty);
+        await transport.close();
+      }
+    });
+
     test('an older bridge without the lease keeps the writer error', () async {
       final (:transport, channels: _) = _open(
         answer: (channel, _) =>

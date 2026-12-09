@@ -140,6 +140,9 @@ type acpWireMessage struct {
 	// sharing the chat that has nothing to do with the event; see
 	// acp_shared_attach.go.
 	Passive bool `json:"passive,omitempty"`
+	// Sessions lists the sessions a sharing client has open, in its hello
+	// and in each "sessions" frame it sends when that changes.
+	Sessions []string `json:"sessions,omitempty"`
 	// Browser-open interception fields; see acp_browser.go.
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
@@ -328,8 +331,9 @@ type acpBridge struct {
 	sessionMark    uint64
 	notices        []acpQueuedNotice
 	// owedResolutions maps the requests every device was given, whose answer
-	// the provider is being sent, to the device that answered each.
-	owedResolutions map[string]string
+	// the provider is being sent, to that answer. answerCount numbers them.
+	owedResolutions map[string]acpOwedResolution
+	answerCount     uint64
 	// announcedSteers maps the steers the other devices were shown, and the
 	// provider has yet to answer, to the device that sent each.
 	announcedSteers map[string]acpAnnouncedSteer
@@ -2339,8 +2343,10 @@ func (b *acpBridge) publishRouted(
 		return true
 	}
 	if route.resolves != "" {
-		if _, owed := b.owedResolutions[route.resolves]; !owed {
-			// Announced already, ahead of the provider's next request.
+		if owed, known := b.owedResolutions[route.resolves]; !known || owed.number != route.answer {
+			// Announced already, ahead of the provider's next request. What
+			// is owed now, if anything, is the answer to that request, which
+			// another device may have given.
 			b.mu.Unlock()
 			return true
 		}
@@ -2352,7 +2358,7 @@ func (b *acpBridge) publishRouted(
 			// on. The other devices hear of that answer first, or they would
 			// take it for the answer to this request and drop it.
 			b.mu.Unlock()
-			b.publishOwedResolution(pendingID)
+			b.publishOwedResolution(pendingID, 0)
 			b.mu.Lock()
 		}
 	}
@@ -3014,6 +3020,11 @@ func (b *acpBridge) handleAttach(
 			b.noteReceivedLocked(client.identity(), hello.LastAck)
 		}
 		disconnect = append(disconnect, b.dropEarlierConnectionsLocked(client, now)...)
+		if len(hello.Sessions) > 0 {
+			// Before it is handed any request: which it serves depends on
+			// the chats it has open.
+			b.declareSessionsLocked(client.identity(), hello.Sessions)
+		}
 		if b.writerClientID == clientID {
 			if len(b.clients) == 0 {
 				// The only device here serves everything at once; nothing
@@ -3255,10 +3266,10 @@ func (b *acpBridge) handleAttach(
 				continue
 			case acpClaimForward:
 			}
-			answeredForAll := b.observeSharedInput(client, envelope)
+			answer := b.observeSharedInput(client, envelope)
 			if err := b.forwardInputFromClient(clientID, message.Data, envelope); err != nil {
-				if answeredForAll {
-					b.forgetOwedResolution(acpRequestKey(envelope.ID))
+				if answer != 0 {
+					b.forgetOwedResolution(acpRequestKey(envelope.ID), answer)
 				}
 				b.withdrawPeerPrompt(client, envelope)
 				b.refuseClientInput(client)
@@ -3270,10 +3281,12 @@ func (b *acpBridge) handleAttach(
 				continue
 			}
 			b.observeHandoffClientInput(message.Data)
-			if answeredForAll {
+			if answer != 0 {
 				// The other devices were asked too, and need not answer.
-				b.publishOwedResolution(acpRequestKey(envelope.ID))
+				b.publishOwedResolution(acpRequestKey(envelope.ID), answer)
 			}
+		case "sessions":
+			b.declareSessions(client, message.Sessions)
 		case "status":
 			info := b.snapshot()
 			b.enqueue(client, acpWireMessage{

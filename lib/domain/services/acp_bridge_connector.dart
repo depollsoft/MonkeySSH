@@ -79,6 +79,7 @@ final class AcpBridgeSession {
     bool Function()? isTransportConnected,
     bool Function({bool resetAttempts})? reconnectNow,
     void Function({required bool background})? setBackgroundIngest,
+    void Function(Set<String> sessions)? setOpenSessions,
     this.beginHistoryLoad,
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
        _onClose = onClose,
@@ -92,7 +93,8 @@ final class AcpBridgeSession {
        _promptDelivery = promptDelivery,
        _promptDeliveryByRequestId = promptDeliveryByRequestId,
        _waitForReplay = waitForReplay,
-       _setBackgroundIngest = setBackgroundIngest;
+       _setBackgroundIngest = setBackgroundIngest,
+       _setOpenSessions = setOpenSessions;
 
   /// Requests current bridge metadata over the attached transport.
   final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
@@ -144,6 +146,13 @@ final class AcpBridgeSession {
       _reconnectNow?.call(resetAttempts: resetAttempts) ?? false;
 
   final void Function({required bool background})? _setBackgroundIngest;
+  final void Function(Set<String> sessions)? _setOpenSessions;
+
+  /// Says which sessions this device has open on the bridge, in place of what
+  /// it said before. A bridge other devices share gives the agent's request
+  /// about one chat to a device that has that chat open.
+  void setOpenSessions(Set<String> sessions) =>
+      _setOpenSessions?.call(sessions);
 
   /// Starts a worker isolate that builds a loading session's transcript, on
   /// transports that can hand their output to one.
@@ -397,6 +406,7 @@ final class MonkeyMuxAcpBridgeConnector implements AcpBridgeConnector {
       reconnectNow: transport.reconnectNow,
       setBackgroundIngest: ({required background}) =>
           transport.backgroundIngest = background,
+      setOpenSessions: transport.setOpenSessions,
       beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,
     );

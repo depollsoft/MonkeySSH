@@ -1194,16 +1194,10 @@ func TestAcpSharedAttachAnnouncesAnAnswerBeforeTheProviderReusesItsRequestID(t *
 	// the input loop's, with the provider's request between the last two.
 	answer := parseAcpEnvelope(json.RawMessage(testAllowAnswer))
 	client := sharedTestClient(t, bridge, testTokenIPad)
-	if bridge.claimClientResponseFrom(client, answer, 0) != acpClaimForward ||
-		!bridge.observeSharedInput(client, answer) {
-		t.Fatal("the iPad's answer was not taken as the one for every device")
-	}
-	if err := bridge.forwardInputFromClient(client.id, json.RawMessage(testAllowAnswer), answer); err != nil {
-		t.Fatal(err)
-	}
+	number := takeSharedAnswer(t, bridge, client, testAllowAnswer)
 	nextProviderLine(t, lines)
 	publishTestProviderFrame(t, bridge, testPermissionRequest)
-	bridge.publishOwedResolution(acpRequestKey(answer.ID))
+	bridge.publishOwedResolution(acpRequestKey(answer.ID), number)
 
 	// Told of the answer after the new request, the iPhone would drop the
 	// new request with it.
@@ -1221,6 +1215,69 @@ func TestAcpSharedAttachAnnouncesAnAnswerBeforeTheProviderReusesItsRequestID(t *
 	if update := readSharedOutput(t, iphoneReader, iphone, 4); update.Method != "session/update" {
 		t.Fatalf("frame = %#v, want the agent's update", update)
 	}
+}
+
+// takeSharedAnswer takes client's answer to a request every device was given
+// as the input loop does, up to the point where the provider has it, and
+// returns the answer's number.
+func takeSharedAnswer(t *testing.T, bridge *acpBridge, client *acpBridgeClient, data string) uint64 {
+	t.Helper()
+	answer := parseAcpEnvelope(json.RawMessage(data))
+	if bridge.claimClientResponseFrom(client, answer, 0) != acpClaimForward {
+		t.Fatal("the answer was not taken")
+	}
+	number := bridge.observeSharedInput(client, answer)
+	if number == 0 {
+		t.Fatal("the answer was not taken as the one for every device")
+	}
+	if err := bridge.forwardInputFromClient(client.id, json.RawMessage(data), answer); err != nil {
+		t.Fatal(err)
+	}
+	return number
+}
+
+func TestAcpSharedAttachTellsTheRightDevicesWhenAnAnswersNoticeCrossesItsIDsReuse(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	publishTestProviderFrame(t, bridge, testPermissionRequest)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	key := acpRequestKey(json.RawMessage(`"permission-1"`))
+
+	// The provider has the iPad's answer. What tells the iPhone of it has
+	// read which device to leave out, and stalls there.
+	ipadClient := sharedTestClient(t, bridge, testTokenIPad)
+	first := takeSharedAnswer(t, bridge, ipadClient, testAllowAnswer)
+	nextProviderLine(t, lines)
+	stalled := acpEventRoute{except: ipadClient.identity(), resolves: key, answer: first}
+
+	// The provider asks again under the same ID, which announces the iPad's
+	// answer first, and this time the iPhone answers.
+	publishTestProviderFrame(t, bridge, testPermissionRequest)
+	second := takeSharedAnswer(t, bridge, sharedTestClient(t, bridge, testTokenIPhone), testAllowAnswer)
+	nextProviderLine(t, lines)
+
+	// The stalled notice goes on. The answer owed now is the iPhone's, which
+	// the iPad has yet to hear of: leaving the iPad out would leave its
+	// request showing.
+	bridge.publishNotice(acpRequestResolvedNotice(json.RawMessage(key)), stalled)
+	bridge.publishOwedResolution(key, second)
+
+	readSharedPassive(t, ipadReader, ipad, 2)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	if resolved := readSharedOutput(t, ipadReader, ipad, 4); resolved.Method != acpPeerRequestResolvedMethod {
+		t.Fatalf("frame = %#v, want the iPhone's answer announced to the iPad", resolved)
+	}
+	readSharedOutput(t, iphoneReader, iphone, 2)
+	readSharedOutput(t, iphoneReader, iphone, 3)
+	readSharedPassive(t, iphoneReader, iphone, 4)
+	// And each answer was announced once.
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 5)
+	readSharedOutput(t, iphoneReader, iphone, 5)
 }
 
 func TestAcpSharedAttachFailsAProviderThatCannotBeToldItsRequestFailed(t *testing.T) {
@@ -1737,4 +1794,92 @@ func TestAcpSharedAttachHandsARequestToADeviceThatHasItsChatOpen(t *testing.T) {
 		t.Fatalf("provider input = %s, want the Mac's answer", line)
 	}
 	assertPrimary(t, bridge, "iPhone")
+}
+
+// declareSharedSessions sends the sessions the client with token has open,
+// and waits for the bridge to record them.
+func declareSharedSessions(t *testing.T, bridge *acpBridge, conn net.Conn, token string, sessions ...string) {
+	t.Helper()
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if err := writeAcpWireFrame(conn, acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     "sessions",
+		Sessions: sessions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		bridge.mu.Lock()
+		var open []string
+		for session, devices := range bridge.sessionDevices {
+			if _, has := devices[token]; has {
+				open = append(open, session)
+			}
+		}
+		bridge.mu.Unlock()
+		slices.Sort(open)
+		want := slices.Sorted(slices.Values(sessions))
+		if slices.Equal(open, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the bridge has %v open for the client, want %v", open, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestAcpSharedAttachGivesAChatsRequestToADeviceThatSaysItHasItOpen(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	sendTestClientInput(t, ipad, testPromptInput)
+	nextProviderLine(t, lines)
+	readSharedPassive(t, ipadReader, ipad, 1)
+
+	// The iPhone's app restarted while the turn of its chat, a fork, ran.
+	// It joins that turn without loading or resuming the chat, so all the
+	// bridge hears of the chat is the hello naming it.
+	iphone, iphoneReader := attachTestClient(t, bridge, acpWireMessage{
+		Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability},
+		DeviceLabel:  "iPhone",
+		ClientToken:  testTokenIPhone,
+		LastAck:      1,
+		Sessions:     []string{"fork"},
+	})
+	if hello := readTestAcpFrame(t, iphoneReader, iphone); !hello.CanSend {
+		t.Fatalf("hello = %#v, want to send", hello)
+	}
+	assertPrimary(t, bridge, "iPad")
+
+	// The iPad cannot show the fork's write, and the iPhone can.
+	publishTestProviderFrame(t, bridge, testWriteFork)
+	readSharedPassive(t, ipadReader, ipad, 2)
+	if frame := readSharedOutput(t, iphoneReader, iphone, 2); frame.Method != "fs/write_text_file" {
+		t.Fatalf("frame = %#v, want the fork's write", frame)
+	}
+
+	// The iPhone opens the first chat too and sends to it, so that chat's
+	// writes are the iPhone's.
+	declareSharedSessions(t, bridge, iphone, testTokenIPhone, "fork", "s")
+	sendTestClientInput(t, iphone, testPhonePrompt)
+	nextProviderLine(t, lines)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	readSharedPassive(t, iphoneReader, iphone, 3)
+	publishTestProviderFrame(t, bridge, testWriteInS)
+	readSharedPassive(t, ipadReader, ipad, 4)
+	readSharedOutput(t, iphoneReader, iphone, 4)
+
+	// It closes that chat and keeps the fork. Nothing about that reaches
+	// the provider, and the chat's next write goes to the iPad, which still
+	// has it open.
+	declareSharedSessions(t, bridge, iphone, testTokenIPhone, "fork")
+	assertPrimary(t, bridge, "iPhone")
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"write-again","method":"fs/write_text_file","params":{"sessionId":"s","path":"/notes","content":"newer"}}`)
+	if frame := readSharedOutput(t, ipadReader, ipad, 5); string(frame.ID) != `"write-again"` {
+		t.Fatalf("frame = %#v, want the first chat's write", frame)
+	}
+	readSharedPassive(t, iphoneReader, iphone, 5)
 }
