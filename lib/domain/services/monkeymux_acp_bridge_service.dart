@@ -1942,6 +1942,7 @@ final class MonkeyMuxAcpTransport
         // Bridges without the writer lease ignore these fields.
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
+          monkeyMuxAcpSharedAttachCapability,
           kAcpBackgroundWorkBridgeCapability,
           monkeyMuxAcpOpenUrlCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
@@ -2899,6 +2900,17 @@ final class MonkeyMuxAcpTransport
           'The helper returned an invalid output sequence.',
         ),
       );
+      return;
+    }
+    if (message['passive'] == true) {
+      // An event for another device sharing this chat: a request it serves,
+      // history it asked for, or the echo of what this one sent. Only its
+      // place in the sequence is for this client.
+      if (sequence == 0) return;
+      if (!_sequenceIsAcceptable(sequence)) return;
+      _commitSequence(sequence);
+      _pendingAckSequence = sequence;
+      _finishDirectReplayIfComplete();
       return;
     }
     final data = message['data'];
@@ -4023,6 +4035,7 @@ MonkeyMuxAcpLeaseHolder _parseLeaseHolder(Map<Object?, Object?> writer) {
       Duration(seconds: math.min(idle, _maxReportedIdleSeconds)),
     ),
     stale: writer['stale'] == true,
+    shared: writer['shared'] == true,
   );
 }
 

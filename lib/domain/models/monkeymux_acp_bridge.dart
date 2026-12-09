@@ -16,6 +16,11 @@ const monkeyMuxAcpBridgeMaxFrameBytes = 20 * 1024 * 1024;
 /// accepts a request to take it over.
 const monkeyMuxAcpWriterLeaseCapability = 'writer_lease';
 
+/// Bridge hello capability: clients that list it attach to a chat together.
+/// Each receives the agent's output and may write, instead of one holding
+/// the input lease and the rest being turned away.
+const monkeyMuxAcpSharedAttachCapability = 'shared_attach';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;
@@ -140,6 +145,7 @@ final class MonkeyMuxAcpLeaseHolder {
     required this.lastActiveAt,
     required this.stale,
     this.label,
+    this.shared = false,
   });
 
   /// Short device description that client supplied, if any.
@@ -151,6 +157,10 @@ final class MonkeyMuxAcpLeaseHolder {
   /// Whether the holder has been silent long enough that the next attach
   /// takes the lease without asking.
   final bool stale;
+
+  /// Whether the holder shares the chat: this device attaches beside it and
+  /// both can write, so there is nothing to take over.
+  final bool shared;
 }
 
 /// Result of starting a persistent bridge.

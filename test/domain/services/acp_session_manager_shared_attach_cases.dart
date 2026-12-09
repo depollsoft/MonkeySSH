@@ -1,0 +1,184 @@
+// ignore_for_file: public_member_api_docs
+
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_peer.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+
+import '../../helpers/acp_test_fakes.dart';
+
+Future<void> _pump() => pumpAcpEventLoop();
+
+/// Registers tests for a chat attached from several devices at once.
+void registerDomainServicesAcpSessionManagerSharedAttachTests() {
+  group('acp_session_manager_shared_attach', () {
+    late AppDatabase database;
+    late FakeAcpBridgeConnector connector;
+    late AcpSessionManager manager;
+    late List<Object> promptIds;
+    var turnsInFlight = 0;
+
+    setUp(() {
+      database = AppDatabase.forTesting(NativeDatabase.memory());
+      turnsInFlight = 0;
+      promptIds = <Object>[];
+      connector = FakeAcpBridgeConnector(
+        metadataBuilder: (bridgeId) =>
+            fakeAcpBridgeMetadata(bridgeId, inFlightTurnCount: turnsInFlight),
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (_, id, method, _) {
+            if (method != 'session/prompt') return false;
+            // The test ends this device's turns itself.
+            promptIds.add(id);
+            return true;
+          },
+        ),
+      );
+      manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: AcpRecentSessionsService(SettingsService(database)),
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+        detachedTurnPollInterval: const Duration(milliseconds: 10),
+      );
+      addTearDown(() async {
+        await manager.dispose();
+        await database.close();
+      });
+    });
+
+    Future<AcpSessionKey> start() async {
+      final result = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/repo',
+      );
+      await _pump();
+      return (result as AcpSessionLaunchStarted).key;
+    }
+
+    FakeAcpTransport wireOf(AcpSessionKey key) =>
+        connector.transports[key.bridgeId]!;
+
+    AcpSessionState stateOf(AcpSessionKey key) =>
+        manager.state.byKeyValue(key.value)!;
+
+    void peerPrompt(AcpSessionKey key, String text) =>
+        wireOf(key).notify(kAcpPeerPromptMethod, {
+          'sessionId': key.acpSessionId,
+          'requestId': 'prompt-phone',
+          'prompt': [
+            {'type': 'text', 'text': text},
+            {
+              'type': 'resource_link',
+              'uri': 'file:///repo/notes.md',
+              'name': 'notes.md',
+            },
+          ],
+        });
+
+    test('a prompt another device sent shows in the chat, which is busy '
+        'until that turn ends', () async {
+      final key = await start();
+      turnsInFlight = 1;
+      peerPrompt(key, 'from the phone');
+      await _pump();
+
+      final shown = stateOf(key).timeline.entries
+          .whereType<AcpMessageEntry>()
+          .single;
+      expect(shown.role, AcpMessageRole.user);
+      expect(
+        shown.content.whereType<AcpTextContent>().single.text,
+        'from the phone',
+      );
+      expect(shown.content.whereType<AcpResourceLinkContent>(), hasLength(1));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
+
+      // No response for that request arrives here; the bridge says when
+      // the turn is over.
+      turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test('a prompt another device sent another session is ignored', () async {
+      final key = await start();
+      wireOf(key).notify(kAcpPeerPromptMethod, {
+        'sessionId': 'another-session',
+        'requestId': 'prompt-phone',
+        'prompt': [
+          {'type': 'text', 'text': 'not for this chat'},
+        ],
+      });
+      await _pump();
+      expect(stateOf(key).timeline.entries, isEmpty);
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test("another device's prompt that outlasts this one's turn keeps the "
+        'chat busy', () async {
+      final key = await start();
+      final wire = wireOf(key);
+      final sent = manager.prompt(key, const [AcpTextContent('start')]);
+      await _pump();
+      // The other device stops this turn and starts its own.
+      turnsInFlight = 1;
+      peerPrompt(key, 'do this instead');
+      await _pump();
+      wire.reply(promptIds.single, const {'stopReason': 'cancelled'});
+      await sent;
+      await _pump();
+      expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
+
+      turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test("another device's steer of this one's turn ends with that "
+        'turn', () async {
+      final key = await start();
+      final wire = wireOf(key);
+      final sent = manager.prompt(key, const [AcpTextContent('start')]);
+      await _pump();
+      peerPrompt(key, 'and also this');
+      await _pump();
+      expect(
+        stateOf(key).timeline.entries.whereType<AcpMessageEntry>(),
+        hasLength(2),
+      );
+
+      wire.reply(promptIds.single, const {'stopReason': 'end_turn'});
+      await sent;
+      await _pump();
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      expect(stateOf(key).lastStopReason, AcpStopReason.endTurn);
+    });
+
+    test('a permission another device answered is dropped '
+        'unanswered', () async {
+      final key = await start();
+      final wire = wireOf(key)
+        ..requestPermission(key.acpSessionId, id: 'permission-1');
+      await _pump();
+      expect(stateOf(key).pendingPermissions, hasLength(1));
+
+      wire.notify(kAcpPeerRequestResolvedMethod, {'requestId': 'permission-1'});
+      await _pump();
+      expect(stateOf(key).pendingPermissions, isEmpty);
+      // The bridge already has the other device's answer.
+      expect(wire.responses.containsKey('permission-1'), isFalse);
+    });
+  });
+}

@@ -197,6 +197,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       final hello = channels.single.frames.first;
       expect(hello['capabilities'], [
         'writer_lease',
+        'shared_attach',
         'background_work',
         'open_url',
         'transcript_tail',
@@ -676,6 +677,47 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(transport.promptDelivery('session'), AcpInputDelivery.notSent);
       },
     );
+
+    test('a frame for another device sharing the chat keeps its place in '
+        'the sequence and delivers nothing', () async {
+      final (:transport, :channels) = _open(
+        heartbeatInterval: const Duration(milliseconds: 10),
+        answer: (channel, _) => channel.send(_hello(canSend: true)),
+      );
+      final delivered = <AcpDecodedFrame>[];
+      transport.incomingFrames.listen(delivered.add);
+      final errors = <MonkeyMuxAcpBridgeException>[];
+      transport.errors.listen(errors.add);
+      await _waitUntil(() => transport.isConnected);
+
+      channels.single
+        ..send({
+          'type': 'output',
+          'bridgeId': _bridgeId,
+          'sequence': 1,
+          'passive': true,
+        })
+        ..send({
+          'type': 'output',
+          'bridgeId': _bridgeId,
+          'sequence': 2,
+          'data': {
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {'sessionId': 'session'},
+          },
+        });
+      await _waitUntil(() => delivered.isNotEmpty);
+
+      // The second frame followed the first without a gap.
+      expect(delivered.single.message['method'], 'session/update');
+      expect(errors, isEmpty);
+      await _waitUntil(
+        () => channels.single.frames.any(
+          (frame) => frame['type'] == 'ack' && frame['ack'] == 2,
+        ),
+      );
+    });
 
     test('an older bridge without the lease keeps the writer error', () async {
       final (:transport, channels: _) = _open(

@@ -18,6 +18,7 @@ import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
 import '../models/acp_mcp_server.dart';
 import '../models/acp_model_provider_override.dart';
+import '../models/acp_peer.dart';
 import '../models/acp_permission_policy.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
@@ -1014,8 +1015,10 @@ class AcpSessionManager {
           !takeOver &&
           holder != null &&
           !holder.stale &&
+          !holder.shared &&
           _liveAttachment(key.bridge) == null) {
-        // Still held by a live device: keep the frozen view, with its
+        // Still held by a live device that does not share the chat: keep
+        // the frozen view, with its
         // transcript and whether this device lost the chat, and refresh
         // only who holds it. When a sibling session here already took the
         // input back, this one reopens on that attachment instead.
@@ -5947,6 +5950,9 @@ class _SessionController {
   StreamSubscription<AcpExtensionNotification>? _extensionNotificationsSub;
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
+  StreamSubscription<AcpPeerPrompt>? _peerPromptsSub;
+  // A prompt from outside this client arrived while its own turn ran.
+  var _remotePromptCrossedOwnTurn = false;
   StreamSubscription<void>? _backgroundWorkChangesSub;
   var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
@@ -6207,17 +6213,25 @@ class _SessionController {
     }
   }
 
-  /// The bridge sent this session a prompt itself. Show it, and treat the
-  /// agent as working until the bridge reports no turn in flight: this client
-  /// did not send the request, so no response for it arrives here.
-  void _onHostPrompt(AcpHostPrompt prompt) {
+  /// The bridge sent this session a prompt itself.
+  void _onHostPrompt(AcpHostPrompt prompt) =>
+      _showRemotePrompt(prompt.sessionId, [AcpTextContent(prompt.text)]);
+
+  /// Another device sharing this chat sent the agent a prompt or a steer.
+  void _onPeerPrompt(AcpPeerPrompt prompt) =>
+      _showRemotePrompt(prompt.sessionId, prompt.content);
+
+  /// Shows a prompt this client did not send, and treats the agent as
+  /// working until the bridge reports no turn in flight: no response for the
+  /// request arrives here.
+  void _showRemotePrompt(String sessionId, List<AcpContentBlock> content) {
     if (_disposed ||
-        prompt.sessionId != _key.acpSessionId ||
+        sessionId != _key.acpSessionId ||
         _historyReplayPublicationHeld) {
       return;
     }
     _applyReceivedSessionUpdates();
-    _timelineBuilder.appendLocalUserPrompt([AcpTextContent(prompt.text)]);
+    _timelineBuilder.appendLocalUserPrompt(content);
     final ownTurnRunning = _promptActive;
     if (!ownTurnRunning) _activeTurnToken++;
     _update(
@@ -6230,10 +6244,47 @@ class _SessionController {
         promptSuggestions: const <AcpPromptSuggestion>[],
       ),
     );
-    // The bridge waits for this session to be idle, so its prompt and one
-    // of this client's cross only if both were sent at the same moment.
-    // That turn's own response then ends the wait.
-    if (ownTurnRunning) return;
+    // This client's own turn ends with its response. The prompt may have
+    // steered that turn or started one that outlasts it, which is looked
+    // for once the response is in.
+    if (ownTurnRunning) {
+      _remotePromptCrossedOwnTurn = true;
+      return;
+    }
+    _startDetachedTurnMonitor(refreshSetup: false);
+  }
+
+  /// After this client's own turns ended: keeps the agent shown as working
+  /// when a prompt from outside, which arrived during them, still has a turn
+  /// in flight.
+  Future<void> _followCrossedRemotePrompt() async {
+    // Another of this client's turns may have started; it ends here too.
+    if (!_remotePromptCrossedOwnTurn || _promptActive) return;
+    _remotePromptCrossedOwnTurn = false;
+    final watched = attachment;
+    bool usable() =>
+        !_disposed &&
+        identical(attachment, watched) &&
+        _holdsAttachment &&
+        _state.attached &&
+        !_promptActive &&
+        !_detachedTurnInFlight;
+    if (!usable()) return;
+    try {
+      final status = await watched.readStatus();
+      if (!usable() || status.inFlightTurnCount == 0) return;
+    } on Object {
+      return;
+    }
+    _activeTurnToken++;
+    _update(
+      (s) => s.copyWith(
+        promptStatus: AcpPromptStatus.streaming,
+        activeTurnToken: _activeTurnToken,
+        clearLastStopReason: true,
+        lastActivityAt: _clock(),
+      ),
+    );
     _startDetachedTurnMonitor(refreshSetup: false);
   }
 
@@ -7700,6 +7751,8 @@ class _SessionController {
     _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
     _hostPromptsSub?.cancel();
     _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
+    _peerPromptsSub?.cancel();
+    _peerPromptsSub = attachment.client.peerPrompts.listen(_onPeerPrompt);
     _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = attachment.backgroundWorkChanges.listen(
       (_) => _syncBackgroundWork(),
@@ -9949,6 +10002,7 @@ class _SessionController {
       if (!_disposed && !_detachedTurnInFlight) {
         unawaited(_drainPromptQueue());
       }
+      unawaited(_followCrossedRemotePrompt());
     }
   }
 
@@ -10545,6 +10599,7 @@ class _SessionController {
       if (!_disposed) {
         unawaited(_drainPromptQueue());
       }
+      unawaited(_followCrossedRemotePrompt());
     }
   }
 
@@ -10887,6 +10942,7 @@ class _SessionController {
         drainDone.complete();
       }
       _scheduleRecentPersistence();
+      unawaited(_followCrossedRemotePrompt());
     }
   }
 
@@ -11957,6 +12013,8 @@ class _SessionController {
     await _mcpUiToolEventsSub?.cancel();
     await _hostPromptsSub?.cancel();
     _hostPromptsSub = null;
+    await _peerPromptsSub?.cancel();
+    _peerPromptsSub = null;
     await _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = null;
     final updatePump = _sessionUpdatePumpFuture;
