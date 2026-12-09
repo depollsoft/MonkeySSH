@@ -1283,82 +1283,122 @@ void main() {
   });
 
   group('TmuxService.restartAgentWindow', () {
-    test(
-      'respawns a fresh login shell and sends the agent resume script',
-      () async {
-        final executedCommands = <String>[];
-        final client = MockSshClient();
-        when(() => client.isClosed).thenReturn(false);
-        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-          invocation,
-        ) async {
-          executedCommands.add(invocation.positionalArguments.first as String);
-          return _execOutput('__flutty_tmux_exec_done__:0\n');
-        });
-        final session = SshSession(
-          connectionId: 91,
-          hostId: 7,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'dev.example.com',
-            port: 22,
-            username: 'alice',
-          ),
-        );
-        const tmux = TmuxService();
-        addTearDown(() => tmux.clearCache(session.connectionId));
+    int idleEpochSeconds([int secondsAgo = 60]) =>
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 - secondsAgo;
 
-        await tmux.restartAgentWindow(
-          session,
-          'work',
-          window: const TmuxWindow(
-            id: '@2',
-            index: 2,
-            name: 'claude',
-            isActive: true,
-            currentCommand: 'claude',
-            currentPath: '/srv/app',
-            agentTool: AgentLaunchTool.claudeCode,
-            activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
-          ),
-          startInYoloMode: false,
-        );
+    String tmuxWindowLine({
+      required int index,
+      required String name,
+      required String id,
+      required String currentCommand,
+      String currentPath = '/srv/app',
+      String flags = '*',
+      String paneTitle = '',
+      int? lastActivityEpochSeconds,
+      String paneStartCommand = '',
+      String agentTool = '',
+      int? panePid,
+      String agentSessionId = '',
+      String agentSessionTitle = '',
+      String agentSessionConfidence = '',
+    }) {
+      const sep = tmuxWindowFieldSeparator;
+      final activity = lastActivityEpochSeconds ?? idleEpochSeconds();
+      return '$index$sep$name${sep}1$sep$currentCommand$sep$currentPath'
+          '$sep$flags$sep$paneTitle$sep$activity$sep$paneStartCommand'
+          '$sep$agentTool$sep$id$sep${panePid ?? ''}$sep$agentSessionId'
+          '$sep$agentSessionTitle$sep$agentSessionConfidence\n';
+    }
 
-        expect(executedCommands, hasLength(3));
-        expect(executedCommands[0], contains('command -v'));
-        expect(
-          executedCommands[1],
-          contains("respawn-pane -k -t '@2' -c '/srv/app' /bin/sh -c "),
-        );
-        expect(executedCommands[1], contains(r'exec "$s" -l'));
-        expect(executedCommands[1], isNot(contains('claude')));
-        expect(executedCommands[2], contains("send-keys -t '@2'"));
-        expect(executedCommands[2], contains('claude --resume'));
-        expect(
-          executedCommands[2],
-          contains('11111111-1111-4111-8111-111111111111'),
-        );
-        expect(executedCommands[2], contains('|| claude'));
-        expect(executedCommands[2], contains('Enter'));
-      },
-    );
+    test('respawns a fresh login shell and sends the agent resume script', () async {
+      final idleEpoch = idleEpochSeconds();
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('display-message')) {
+          return _execOutput(
+            '${tmuxWindowLine(index: 2, id: '@2', name: 'claude', currentCommand: 'claude', lastActivityEpochSeconds: idleEpoch, agentTool: 'claude', agentSessionId: '11111111-1111-4111-8111-111111111111')}__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 91,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: TmuxWindow(
+          id: '@2',
+          index: 2,
+          name: 'claude',
+          isActive: true,
+          currentCommand: 'claude',
+          currentPath: '/srv/app',
+          agentTool: AgentLaunchTool.claudeCode,
+          activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+          lastActivityEpochSeconds: idleEpoch,
+        ),
+        startInYoloMode: false,
+      );
+
+      expect(executedCommands, hasLength(4));
+      expect(executedCommands[0], contains('command -v'));
+      expect(executedCommands[1], contains("display-message -p -t '@2'"));
+      expect(
+        executedCommands[2],
+        contains("respawn-pane -k -t '@2' -c '/srv/app' /bin/sh -c "),
+      );
+      expect(executedCommands[2], contains(r'exec "$s" -l'));
+      expect(executedCommands[2], isNot(contains('claude')));
+      expect(executedCommands[3], contains("send-keys -t '@2'"));
+      expect(executedCommands[3], contains('claude --resume'));
+      expect(
+        executedCommands[3],
+        contains('11111111-1111-4111-8111-111111111111'),
+      );
+      expect(executedCommands[3], contains('|| claude'));
+      expect(executedCommands[3], contains('Enter'));
+    });
 
     test('refreshes executable detection before respawn-pane for probeable tools', () async {
+      final idleEpoch = idleEpochSeconds();
       final executedCommands = <String>[];
       var detectedBinaries = '/usr/local/bin/opencode\n';
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final cmd = invocation.positionalArguments.first as String;
-            executedCommands.add(cmd);
-            if (cmd.contains('command -v')) {
-              return _execOutput(
-                '$detectedBinaries\n__flutty_tmux_exec_done__:0\n',
-              );
-            }
-            return _execOutput('__flutty_tmux_exec_done__:0\n');
-          });
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('command -v')) {
+          return _execOutput(
+            '$detectedBinaries\n__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        if (cmd.contains('display-message')) {
+          return _execOutput(
+            '${tmuxWindowLine(index: 3, id: '@3', name: 'opencode', currentCommand: 'opencode', lastActivityEpochSeconds: idleEpoch, agentTool: 'opencode', agentSessionId: 'ses_abc123')}__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
       final session = SshSession(
         connectionId: 92,
         hostId: 7,
@@ -1382,7 +1422,7 @@ void main() {
       await tmux.restartAgentWindow(
         session,
         'work',
-        window: const TmuxWindow(
+        window: TmuxWindow(
           id: '@3',
           index: 3,
           name: 'opencode',
@@ -1391,23 +1431,26 @@ void main() {
           currentPath: '/srv/app',
           agentTool: AgentLaunchTool.openCode,
           activeAgentSessionId: 'ses_abc123',
+          lastActivityEpochSeconds: idleEpoch,
         ),
         startInYoloMode: false,
       );
 
-      expect(executedCommands, hasLength(3));
-      // Fresh executable detection runs BEFORE respawn-pane destroys the pane.
+      expect(executedCommands, hasLength(4));
+      // Fresh executable detection and live revalidation run BEFORE respawn-pane.
       expect(executedCommands[0], contains('command -v'));
+      expect(executedCommands[1], contains("display-message -p -t '@3'"));
       expect(
-        executedCommands[1],
+        executedCommands[2],
         contains("respawn-pane -k -t '@3' -c '/srv/app'"),
       );
-      expect(executedCommands[2], contains("send-keys -t '@3'"));
-      expect(executedCommands[2], contains('opencode2'));
-      expect(executedCommands[2], contains('ses_abc123'));
+      expect(executedCommands[3], contains("send-keys -t '@3'"));
+      expect(executedCommands[3], contains('opencode2'));
+      expect(executedCommands[3], contains('ses_abc123'));
     });
 
     test('refuses to respawn a shell pane retaining fixed agent window name and metadata', () async {
+      final idleEpoch = idleEpochSeconds();
       final executedCommands = <String>[];
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
@@ -1434,7 +1477,7 @@ void main() {
         tmux.restartAgentWindow(
           session,
           'work',
-          window: const TmuxWindow(
+          window: TmuxWindow(
             id: '@4',
             index: 4,
             name: 'claude',
@@ -1445,6 +1488,7 @@ void main() {
             activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
             activeAgentSessionConfidence: AgentSessionConfidence.high,
             activeAgentProcessPid: 8123,
+            lastActivityEpochSeconds: idleEpoch,
           ),
           startInYoloMode: false,
         ),
@@ -1455,23 +1499,36 @@ void main() {
 
     test('preserves explicit Hermes profile across respawn via verified live process metadata', () async {
       const sep = tmuxWindowFieldSeparator;
+      final idleEpoch = idleEpochSeconds();
       final executedCommands = <String>[];
       var liveProbeResponse =
           'hermes${sep}20250305_091523_a1b2${sep}7001${sep}605${sep}medium$sep'
           '${sep}hermes/work\n';
+      var liveWindowLine = tmuxWindowLine(
+        index: 5,
+        id: '@5',
+        name: 'Hermes · work',
+        currentCommand: 'hermes',
+        lastActivityEpochSeconds: idleEpoch,
+        paneStartCommand: 'hermes --profile work --resume 20250305_091523_a1b2',
+      );
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final cmd = invocation.positionalArguments.first as String;
-            executedCommands.add(cmd);
-            if (cmd.contains('ps -eo pid=,ppid=,comm=,args=')) {
-              return _execOutput(
-                '${liveProbeResponse}__flutty_tmux_exec_done__:0\n',
-              );
-            }
-            return _execOutput('__flutty_tmux_exec_done__:0\n');
-          });
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('ps -eo pid=,ppid=,comm=,args=')) {
+          return _execOutput(
+            '${liveProbeResponse}__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        if (cmd.contains('display-message')) {
+          return _execOutput('${liveWindowLine}__flutty_tmux_exec_done__:0\n');
+        }
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
       final session = SshSession(
         connectionId: 94,
         hostId: 7,
@@ -1488,7 +1545,7 @@ void main() {
       await tmux.restartAgentWindow(
         session,
         'work',
-        window: const TmuxWindow(
+        window: TmuxWindow(
           id: '@5',
           index: 5,
           name: 'Hermes · work',
@@ -1497,22 +1554,25 @@ void main() {
           currentPath: '/srv/app',
           paneStartCommand:
               'hermes --profile work --resume 20250305_091523_a1b2',
+          lastActivityEpochSeconds: idleEpoch,
         ),
         startInYoloMode: true,
       );
 
-      expect(executedCommands, hasLength(4));
-      expect(executedCommands[1], contains("@flutty_agent_tool 'hermes'"));
-      expect(
-        executedCommands[1],
-        isNot(contains('@flutty_agent_launch_profile')),
-      );
+      expect(executedCommands, hasLength(5));
+      expect(executedCommands[0], contains('command -v'));
+      expect(executedCommands[1], contains("display-message -p -t '@5'"));
       expect(
         executedCommands[2],
         contains("respawn-pane -k -t '@5' -c '/srv/app' /bin/sh -c "),
       );
+      expect(executedCommands[3], contains("@flutty_agent_tool 'hermes'"));
       expect(
         executedCommands[3],
+        isNot(contains('@flutty_agent_launch_profile')),
+      );
+      expect(
+        executedCommands[4],
         contains(
           r"hermes --profile '\''work'\'' --yolo --resume '\''20250305_091523_a1b2'\'' || hermes --profile '\''work'\'' --yolo",
         ),
@@ -1521,12 +1581,12 @@ void main() {
       // Subsequent snapshot reports tmux's login-shell bootstrap in
       // pane_start_command; live process metadata recovers both the PID and
       // the live profile without storing a long-lived tmux window option.
-      final postRespawnRaw = TmuxWindow.fromTmuxFormat(
-        '5${sep}Hermes · work${sep}1${sep}hermes$sep/srv/app$sep*$sep$sep'
-        '1700000000$sep'
-        r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"'
-        '${sep}hermes$sep@5${sep}605$sep$sep$sep',
-      );
+      liveWindowLine =
+          '5${sep}Hermes · work${sep}1${sep}hermes$sep/srv/app$sep*$sep$sep'
+          '$idleEpoch$sep'
+          r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"'
+          '${sep}hermes$sep@5${sep}605$sep$sep$sep\n';
+      final postRespawnRaw = TmuxWindow.fromTmuxFormat(liveWindowLine.trim());
       expect(isTerminalWindowResumableForRestart(postRespawnRaw), isFalse);
 
       final postRespawnLive = tmux
@@ -1553,19 +1613,20 @@ void main() {
         window: postRespawnLive,
         startInYoloMode: true,
       );
-      expect(executedCommands, hasLength(5));
-      expect(executedCommands[0], contains('ps -eo pid=,ppid=,comm=,args='));
-      expect(executedCommands[1], contains('command -v'));
-      expect(
-        executedCommands[2],
-        contains('set-option -q -u -w -t \'@5\' @flutty_agent_session_id'),
-      );
+      expect(executedCommands, hasLength(6));
+      expect(executedCommands[0], contains('command -v'));
+      expect(executedCommands[1], contains('ps -eo pid=,ppid=,comm=,args='));
+      expect(executedCommands[2], contains("display-message -p -t '@5'"));
       expect(
         executedCommands[3],
         contains("respawn-pane -k -t '@5' -c '/srv/app' /bin/sh -c "),
       );
       expect(
         executedCommands[4],
+        contains('set-option -q -u -w -t \'@5\' @flutty_agent_session_id'),
+      );
+      expect(
+        executedCommands[5],
         contains(
           r"hermes --profile '\''work'\'' --yolo --resume '\''20250305_091523_a1b2'\'' || hermes --profile '\''work'\'' --yolo",
         ),
@@ -1591,22 +1652,27 @@ void main() {
           ),
           throwsStateError,
         );
-        expect(executedCommands, hasLength(1));
-        expect(
-          executedCommands.single,
-          contains('ps -eo pid=,ppid=,comm=,args='),
-        );
+        expect(executedCommands, hasLength(2));
+        expect(executedCommands[0], contains('command -v'));
+        expect(executedCommands[1], contains('ps -eo pid=,ppid=,comm=,args='));
       }
     });
 
     test('withholds implicit Hermes profile and preserves explicit default Hermes profile', () async {
+      final idleEpoch = idleEpochSeconds();
       final executedCommands = <String>[];
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
       when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
         invocation,
       ) async {
-        executedCommands.add(invocation.positionalArguments.first as String);
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('display-message')) {
+          return _execOutput(
+            '${tmuxWindowLine(index: 8, id: '@8', name: 'Hermes', currentCommand: 'hermes', lastActivityEpochSeconds: idleEpoch, paneStartCommand: 'hermes --profile default --resume 20250305_091523_def0')}__flutty_tmux_exec_done__:0\n',
+          );
+        }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
       final session = SshSession(
@@ -1628,7 +1694,7 @@ void main() {
         tmux.restartAgentWindow(
           session,
           'work',
-          window: const TmuxWindow(
+          window: TmuxWindow(
             id: '@8',
             index: 8,
             name: 'Hermes',
@@ -1636,6 +1702,7 @@ void main() {
             currentCommand: 'hermes',
             currentPath: '/srv/app',
             paneStartCommand: 'hermes --resume 20250305_091523_def0',
+            lastActivityEpochSeconds: idleEpoch,
           ),
           startInYoloMode: false,
         ),
@@ -1648,7 +1715,7 @@ void main() {
       await tmux.restartAgentWindow(
         session,
         'work',
-        window: const TmuxWindow(
+        window: TmuxWindow(
           id: '@8',
           index: 8,
           name: 'Hermes',
@@ -1657,6 +1724,7 @@ void main() {
           currentPath: '/srv/app',
           paneStartCommand:
               'hermes --profile default --resume 20250305_091523_def0',
+          lastActivityEpochSeconds: idleEpoch,
         ),
         startInYoloMode: false,
       );
@@ -1665,6 +1733,345 @@ void main() {
         contains(
           r"hermes --profile '\''default'\'' --resume '\''20250305_091523_def0'\'' || hermes --profile '\''default'\''",
         ),
+      );
+    });
+
+    test('aborts restart without respawning or writing options when a turn starts during a delayed probe', () async {
+      final idleEpoch = idleEpochSeconds(90);
+      var liveActivityEpoch = idleEpoch;
+      var liveFlags = '*';
+      var liveCommand = 'opencode';
+      final probeStarted = Completer<void>();
+      final probeGate = Completer<void>();
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('command -v')) {
+          if (!probeStarted.isCompleted) probeStarted.complete();
+          await probeGate.future;
+          return _execOutput(
+            '/usr/local/bin/opencode2\n__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        if (cmd.contains('display-message')) {
+          return _execOutput(
+            '${tmuxWindowLine(index: 3, id: '@3', name: 'opencode', currentCommand: liveCommand, flags: liveFlags, lastActivityEpochSeconds: liveActivityEpoch, panePid: 403, agentTool: 'opencode', agentSessionId: 'ses_abc123')}__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 97,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() async {
+        if (!probeGate.isCompleted) probeGate.complete();
+        await tmux.clearCache(session.connectionId);
+      });
+
+      final targetWindow = TmuxWindow(
+        id: '@3',
+        index: 3,
+        panePid: 403,
+        name: 'opencode',
+        isActive: true,
+        currentCommand: 'opencode',
+        currentPath: '/srv/app',
+        agentTool: AgentLaunchTool.openCode,
+        activeAgentSessionId: 'ses_abc123',
+        lastActivityEpochSeconds: idleEpoch,
+      );
+
+      // 1) A new turn starts while the executable probe is in flight.
+      final restartFuture = tmux.restartAgentWindow(
+        session,
+        'work',
+        window: targetWindow,
+        startInYoloMode: false,
+      );
+      await probeStarted.future;
+      liveActivityEpoch = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      probeGate.complete();
+
+      await expectLater(restartFuture, throwsStateError);
+      expect(executedCommands, hasLength(2));
+      expect(executedCommands[0], contains('command -v'));
+      expect(executedCommands[1], contains("display-message -p -t '@3'"));
+      expect(
+        executedCommands.any(
+          (cmd) =>
+              cmd.contains('respawn-pane') ||
+              cmd.contains('set-option') ||
+              cmd.contains('send-keys'),
+        ),
+        isFalse,
+      );
+
+      // 2) Activity advancing even while still >15s behind local clock
+      // (remote clock behind local clock) also aborts before respawn-pane.
+      executedCommands.clear();
+      liveActivityEpoch = idleEpoch + 20;
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: targetWindow,
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(
+        executedCommands.any(
+          (cmd) => cmd.contains('respawn-pane') || cmd.contains('set-option'),
+        ),
+        isFalse,
+      );
+
+      // 3) Window alert (`#`) or exiting to a shell (`zsh`) also aborts.
+      liveActivityEpoch = idleEpoch;
+      liveFlags = '*#';
+      executedCommands.clear();
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: targetWindow,
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(
+        executedCommands.any((cmd) => cmd.contains('respawn-pane')),
+        isFalse,
+      );
+
+      liveFlags = '*';
+      liveCommand = 'zsh';
+      executedCommands.clear();
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: targetWindow,
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(
+        executedCommands.any((cmd) => cmd.contains('respawn-pane')),
+        isFalse,
+      );
+
+      // 4) Non-idle caller snapshot fails immediately without running SSH commands.
+      executedCommands.clear();
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: targetWindow.copyWith(
+            lastActivityEpochSeconds:
+                DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          ),
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(executedCommands, isEmpty);
+    });
+
+    test('preserves already-captured window-switch redraw suppression on restart while rejecting post-switch activity', () async {
+      final baselineIdleEpoch = idleEpochSeconds(120);
+      final redrawEpoch = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      var currentLiveEpoch = baselineIdleEpoch;
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('list-windows') || cmd.contains('display-message')) {
+          return _execOutput(
+            '${tmuxWindowLine(index: 2, id: '@2', name: 'claude', currentCommand: 'claude', lastActivityEpochSeconds: currentLiveEpoch, panePid: 502, agentTool: 'claude', agentSessionId: '11111111-1111-4111-8111-111111111111')}__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 98,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      // Populate initial idle snapshot, switch to `@2` (which causes a
+      // synthetic redraw at `redrawEpoch`), and observe it via `listWindows`.
+      await tmux.listWindows(session, 'work');
+      await tmux.selectWindow(session, 'work', 2, windowId: '@2');
+      currentLiveEpoch = redrawEpoch;
+      final postSwitchWindows = await tmux.listWindows(session, 'work');
+      final postSwitchWindow = postSwitchWindows.single;
+      expect(postSwitchWindow.lastActivityEpochSeconds, baselineIdleEpoch);
+
+      // Restarting immediately after switching succeeds because `redrawEpoch`
+      // was already captured as the synthetic redraw.
+      executedCommands.clear();
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: postSwitchWindow,
+        startInYoloMode: false,
+      );
+      expect(
+        executedCommands.any((cmd) => cmd.contains("respawn-pane -k -t '@2'")),
+        isTrue,
+      );
+
+      // If new real activity arrives after the switch redraw (`redrawEpoch + 1`),
+      // pre-respawn revalidation refuses to kill the pane.
+      currentLiveEpoch = redrawEpoch + 1;
+      executedCommands.clear();
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: postSwitchWindow,
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(
+        executedCommands.any((cmd) => cmd.contains('respawn-pane')),
+        isFalse,
+      );
+    });
+
+    test('revalidates live process PID and idleness for generic runtime panes before respawning', () async {
+      const sep = tmuxWindowFieldSeparator;
+      final idleEpoch = idleEpochSeconds();
+      final probeStarted = Completer<void>();
+      final probeGate = Completer<void>();
+      var liveProbeResponse =
+          'copilot${sep}sess-live${sep}8100${sep}610${sep}high$sep$sep\n';
+      var liveActivityEpoch = idleEpoch;
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('ps -eo pid=,ppid=,comm=,args=')) {
+          if (!probeStarted.isCompleted) probeStarted.complete();
+          await probeGate.future;
+          return _execOutput(
+            '${liveProbeResponse}__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        if (cmd.contains('display-message')) {
+          return _execOutput(
+            '${tmuxWindowLine(index: 4, id: '@4', name: 'copilot', currentCommand: 'node', lastActivityEpochSeconds: liveActivityEpoch, panePid: 610, agentTool: 'copilot')}__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 99,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() async {
+        if (!probeGate.isCompleted) probeGate.complete();
+        await tmux.clearCache(session.connectionId);
+      });
+
+      final nodeWindow = TmuxWindow(
+        id: '@4',
+        index: 4,
+        panePid: 610,
+        name: 'copilot',
+        isActive: true,
+        currentCommand: 'node',
+        currentPath: '/srv/app',
+        agentTool: AgentLaunchTool.copilotCli,
+        activeAgentSessionId: 'sess-live',
+        activeAgentProcessPid: 8100,
+        lastActivityEpochSeconds: idleEpoch,
+      );
+
+      // A turn starts while the live-process probe is awaited.
+      final blockedFuture = tmux.restartAgentWindow(
+        session,
+        'work',
+        window: nodeWindow,
+        startInYoloMode: false,
+      );
+      await probeStarted.future;
+      liveActivityEpoch = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      probeGate.complete();
+
+      await expectLater(blockedFuture, throwsStateError);
+      expect(
+        executedCommands.any((cmd) => cmd.contains('respawn-pane')),
+        isFalse,
+      );
+
+      // If the PID stays idle and unchanged, restart succeeds.
+      liveActivityEpoch = idleEpoch;
+      executedCommands.clear();
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: nodeWindow,
+        startInYoloMode: false,
+      );
+      expect(
+        executedCommands.any((cmd) => cmd.contains("respawn-pane -k -t '@4'")),
+        isTrue,
+      );
+
+      // If the foreground process PID changed, restart aborts before respawn.
+      liveProbeResponse =
+          'copilot${sep}sess-live${sep}8200${sep}610${sep}high$sep$sep\n';
+      executedCommands.clear();
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: nodeWindow,
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(
+        executedCommands.any((cmd) => cmd.contains('respawn-pane')),
+        isFalse,
       );
     });
 
@@ -2098,11 +2505,12 @@ void main() {
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
+      final idleEpoch = idleEpochSeconds();
       await expectLater(
         tmux.restartAgentWindow(
           session,
           'work',
-          window: const TmuxWindow(
+          window: TmuxWindow(
             id: '@6',
             index: 6,
             name: 'hermes',
@@ -2112,6 +2520,7 @@ void main() {
             paneStartCommand: '/bin/zsh',
             agentTool: AgentLaunchTool.hermes,
             activeAgentSessionId: '20250305_091523_a1b2',
+            lastActivityEpochSeconds: idleEpoch,
           ),
           startInYoloMode: false,
         ),
@@ -2121,7 +2530,7 @@ void main() {
         tmux.restartAgentWindow(
           session,
           'work',
-          window: const TmuxWindow(
+          window: TmuxWindow(
             id: '@7',
             index: 7,
             name: 'hermes',
@@ -2132,6 +2541,7 @@ void main() {
                 r'hermes --profile "$TEAM" --resume 20250305_091523_a1b2',
             agentTool: AgentLaunchTool.hermes,
             activeAgentSessionId: '20250305_091523_a1b2',
+            lastActivityEpochSeconds: idleEpoch,
           ),
           startInYoloMode: false,
         ),

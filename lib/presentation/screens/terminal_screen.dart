@@ -1383,11 +1383,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   TmuxWindow? _activeTerminalMuxWindow;
   List<TmuxWindow> _terminalMuxWindows = const <TmuxWindow>[];
   int? _terminalOutdatedConnectionId;
+  String? _terminalOutdatedSessionName;
+  RemoteMuxBackend? _terminalOutdatedBackend;
   final Map<String, String> _terminalInstalledAgentVersions =
       <String, String>{};
   final _terminalBaselineTracker = TerminalAgentVersionBaselineTracker();
   String? _dismissedTerminalOutdatedOfferKey;
-  bool _restartingTerminalWindow = false;
+  ({
+    int connectionId,
+    String sessionName,
+    RemoteMuxBackend backend,
+    String windowStableKey,
+  })?
+  _restartingTerminalWindowTarget;
   StreamSubscription<({int connectionId, Map<String, String?> versions})>?
   _terminalInstalledVersionsSub;
   Timer? _terminalIdleOfferTimer;
@@ -4474,6 +4482,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     final enterPacer = TerminalEnterPacer(
       write: (output) {
+        if (_shouldBlockInputForRestartingTerminalWindow(session)) {
+          return;
+        }
         try {
           session.writeToShell(output);
         } on Object catch (error) {
@@ -4500,6 +4511,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // Enter keystroke CRLF collapse lives in sendTerminalEnterInput so paste
       // and other producers of exact "\r\n" are not rewritten here.
 
+      if (_shouldBlockInputForRestartingTerminalWindow(session)) {
+        return;
+      }
       if (_shouldSuppressMonkeyMuxTerminalControlInput(output)) {
         DiagnosticsLogService.instance.debug(
           'terminal.input',
@@ -7621,6 +7635,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _shellCompletionTmuxContextRefreshedAt = null;
     _shellCompletionTmuxContextConnectionId = null;
     _shellCompletionTmuxContextSessionName = null;
+    _clearTerminalOutdatedAgentState();
   }
 
   void _startTmuxForegroundVerification(
@@ -7986,6 +8001,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _tmuxWorkingDirectory = null;
           _tmuxCurrentCommand = null;
           _shellCompletionTmuxContextRefreshedAt = null;
+          _clearTerminalOutdatedAgentState();
         }
       });
     }
@@ -8361,6 +8377,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// [setState] completes.
   bool _hideUnconfirmedTmuxBar() {
     _clearPublishedMuxWindowSnapshot();
+    _clearTerminalOutdatedAgentState();
     _stopTmuxForegroundVerification();
     _isTmuxActive = false;
     _tmuxOwnershipConfirmed = false;
@@ -8961,7 +8978,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                             constraints: const BoxConstraints(maxWidth: 640),
                             child: AgentOutdatedRestartBanner(
                               offer: outdatedOffer,
-                              restarting: _restartingTerminalWindow,
+                              restarting: _isRestartingActiveTerminalWindow,
                               onRestart: () => unawaited(
                                 _restartOutdatedTerminalWindow(outdatedOffer),
                               ),
@@ -15033,6 +15050,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       notifyPixelSizeChanges: !clipsMonkeyMuxSharedGrid,
       deleteDetection: !isMobile,
       autofocus: !isMobile,
+      readOnly: _isRestartingActiveTerminalWindow,
       hardwareKeyboardOnly: isMobile,
       // Let alt-buffer apps keep raw wheel events when they explicitly enable
       // mouse reporting, but fall back to synthetic arrows when they do not.
@@ -15169,11 +15187,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _toolbarController.isCtrlActive || _toolbarController.isAltActive,
       isShellPromptActive: () => _isTerminalShellPromptActive,
       sensitiveInput: _detectedSensitiveKeyboardPrompt,
-      readOnly: _isNativeSelectionMode || overlayMessage != null,
+      readOnly:
+          _isNativeSelectionMode ||
+          overlayMessage != null ||
+          _isRestartingActiveTerminalWindow,
       tapToShowKeyboard:
           ref.watch(tapToShowKeyboardNotifierProvider) &&
           !_isNativeSelectionMode &&
-          overlayMessage == null,
+          overlayMessage == null &&
+          !_isRestartingActiveTerminalWindow,
       showKeyboardOnFocus: false,
       child: TerminalPinchZoomGestureHandler(
         onPinchStart: () => _handleTerminalScaleStart(storedFontSize),
@@ -15566,25 +15588,78 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  void _clearTerminalOutdatedAgentState() {
+    _activeTerminalMuxWindow = null;
+    _terminalMuxWindows = const <TmuxWindow>[];
+    _terminalOutdatedConnectionId = null;
+    _terminalOutdatedSessionName = null;
+    _terminalOutdatedBackend = null;
+    _terminalInstalledAgentVersions.clear();
+    _terminalBaselineTracker.clear();
+    _dismissedTerminalOutdatedOfferKey = null;
+    _terminalIdleOfferTimer?.cancel();
+    _terminalIdleOfferTimer = null;
+    _terminalOutdatedRefreshTimer?.cancel();
+    _terminalOutdatedRefreshTimer = null;
+  }
+
+  bool _hasCurrentTerminalOutdatedSnapshot(SshSession session) =>
+      _isTmuxActive &&
+      _connectionId == session.connectionId &&
+      _tmuxStateConnectionId == session.connectionId &&
+      _terminalOutdatedConnectionId == session.connectionId &&
+      _tmuxSessionName != null &&
+      _terminalOutdatedSessionName == _tmuxSessionName &&
+      _terminalOutdatedBackend == _activeMuxBackend;
+
+  bool _shouldBlockInputForRestartingTerminalWindow(SshSession session) {
+    final target = _restartingTerminalWindowTarget;
+    if (target == null || target.connectionId != session.connectionId) {
+      return false;
+    }
+    if (!_isTmuxActive ||
+        _tmuxStateConnectionId != session.connectionId ||
+        _activeMuxBackend != target.backend ||
+        _tmuxSessionName != target.sessionName) {
+      return false;
+    }
+    final activeWindowKey =
+        _activeTerminalMuxWindow?.stableKey ??
+        resolveTmuxBarActiveWindowKey(_currentTmuxWindowsSnapshot);
+    return activeWindowKey == null || activeWindowKey == target.windowStableKey;
+  }
+
+  bool get _isRestartingActiveTerminalWindow {
+    final session = _activeSession();
+    return session != null &&
+        _shouldBlockInputForRestartingTerminalWindow(session);
+  }
+
+  void _applyAgentUpdateRuntimesToInstalledVersions(
+    List<AgentRuntimeInfo> runtimes,
+  ) {
+    for (final runtime in runtimes) {
+      if (runtime.status == AgentRuntimeStatus.checking ||
+          runtime.status == AgentRuntimeStatus.failed) {
+        continue;
+      }
+      final version = parseAgentVersion(runtime.installedVersion ?? '');
+      if (version != null) {
+        _terminalInstalledAgentVersions[runtime.definition.id] = version;
+      } else {
+        _terminalInstalledAgentVersions.remove(runtime.definition.id);
+      }
+    }
+  }
+
   void _syncAgentUpdateStatus(
     SshSession session,
     List<AgentRuntimeInfo> runtimes,
   ) {
     // Session-owned state survives reopening a live terminal without rechecking.
     _agentUpdateRuntimes[session] = List.unmodifiable(runtimes);
-    if (_connectionId == session.connectionId) {
-      for (final runtime in runtimes) {
-        if (runtime.status == AgentRuntimeStatus.checking ||
-            runtime.status == AgentRuntimeStatus.failed) {
-          continue;
-        }
-        final version = parseAgentVersion(runtime.installedVersion ?? '');
-        if (version != null) {
-          _terminalInstalledAgentVersions[runtime.definition.id] = version;
-        } else {
-          _terminalInstalledAgentVersions.remove(runtime.definition.id);
-        }
-      }
+    if (_hasCurrentTerminalOutdatedSnapshot(session)) {
+      _applyAgentUpdateRuntimesToInstalledVersions(runtimes);
       _syncTerminalBaselines();
       _evaluateAndProbeActiveTerminalWindow(session, _activeTerminalMuxWindow);
     }
@@ -15594,7 +15669,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _onTerminalInstalledVersionsEvent(
     ({int connectionId, Map<String, String?> versions}) event,
   ) {
-    if (!mounted || _connectionId != event.connectionId) return;
+    if (!mounted ||
+        _connectionId != event.connectionId ||
+        _terminalOutdatedConnectionId != event.connectionId) {
+      return;
+    }
+    final session = _activeSession();
+    if (session == null || !_hasCurrentTerminalOutdatedSnapshot(session)) {
+      return;
+    }
     var changed = false;
     for (final entry in event.versions.entries) {
       final next = entry.value;
@@ -15608,10 +15691,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
     }
     if (changed) {
-      final session = _activeSession();
-      if (session != null) {
-        _syncTerminalBaselines();
-      }
+      _syncTerminalBaselines();
       setState(() {});
     }
   }
@@ -15657,15 +15737,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     SshSession session,
     List<TmuxWindow> windows,
   ) {
-    if (_terminalOutdatedConnectionId != session.connectionId) {
+    final sessionName = _tmuxSessionName;
+    if (!_isTmuxActive ||
+        _connectionId != session.connectionId ||
+        _tmuxStateConnectionId != session.connectionId ||
+        sessionName == null ||
+        sessionName.trim().isEmpty) {
+      return;
+    }
+    if (_terminalOutdatedConnectionId != session.connectionId ||
+        _terminalOutdatedSessionName != sessionName ||
+        _terminalOutdatedBackend != _activeMuxBackend) {
+      _clearTerminalOutdatedAgentState();
       _terminalOutdatedConnectionId = session.connectionId;
-      _terminalInstalledAgentVersions.clear();
-      _terminalBaselineTracker.clear();
-      _dismissedTerminalOutdatedOfferKey = null;
-      _terminalOutdatedRefreshTimer?.cancel();
-      _terminalOutdatedRefreshTimer = null;
-      _terminalIdleOfferTimer?.cancel();
-      _terminalIdleOfferTimer = null;
+      _terminalOutdatedSessionName = sessionName;
+      _terminalOutdatedBackend = _activeMuxBackend;
+      final knownRuntimes = _agentUpdateRuntimes[session];
+      if (knownRuntimes != null) {
+        _applyAgentUpdateRuntimesToInstalledVersions(knownRuntimes);
+      }
     }
     _terminalMuxWindows = windows;
     final active = activeTmuxWindow(windows);
@@ -15688,7 +15778,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) {
     _terminalIdleOfferTimer?.cancel();
     _terminalIdleOfferTimer = null;
-    if (active == null ||
+    if (!_hasCurrentTerminalOutdatedSnapshot(session) ||
+        active == null ||
         active.isNativeAcp ||
         !isTerminalWindowResumableForRestart(active) ||
         !_canRestartTerminalWindow(session, active)) {
@@ -15716,7 +15807,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _syncTerminalBaselines();
 
     if (isTerminalWindowIdleForRestart(active)) {
-      final connectionId = session.connectionId;
       unawaited(
         service
             .probeInstalledVersion(
@@ -15725,7 +15815,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               forceRefresh: forceProbe,
             )
             .then((probed) {
-              if (!mounted || _connectionId != connectionId) {
+              if (!mounted || !_hasCurrentTerminalOutdatedSnapshot(session)) {
                 return;
               }
               final bool changed;
@@ -15752,10 +15842,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalOutdatedRefreshTimer = null;
     if (active.needsLocalIdleRefresh) {
       final remainingSeconds = max(1, 16 - (active.idleSeconds ?? 0));
-      final connectionId = session.connectionId;
       _terminalIdleOfferTimer = Timer(Duration(seconds: remainingSeconds), () {
         _terminalIdleOfferTimer = null;
-        if (!mounted || _connectionId != connectionId) return;
+        if (!mounted || !_hasCurrentTerminalOutdatedSnapshot(session)) return;
         _evaluateAndProbeActiveTerminalWindow(
           session,
           _activeTerminalMuxWindow,
@@ -15767,12 +15856,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   void _scheduleTerminalOutdatedRefresh(SshSession session) {
     if (_terminalOutdatedRefreshTimer != null) return;
-    final connectionId = session.connectionId;
     _terminalOutdatedRefreshTimer = Timer(
       _terminalOutdatedVersionRefreshInterval,
       () {
         _terminalOutdatedRefreshTimer = null;
-        if (!mounted || _connectionId != connectionId) return;
+        if (!mounted || !_hasCurrentTerminalOutdatedSnapshot(session)) return;
         if (_wasBackgrounded || !(ModalRoute.of(context)?.isCurrent ?? false)) {
           _scheduleTerminalOutdatedRefresh(session);
           return;
@@ -15798,6 +15886,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final active = _activeTerminalMuxWindow;
     if (session == null ||
         active == null ||
+        !_hasCurrentTerminalOutdatedSnapshot(session) ||
         !_canRestartTerminalWindow(session, active)) {
       return null;
     }
@@ -15820,7 +15909,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _restartOutdatedTerminalWindow(
     AgentOutdatedRestartOffer offer,
   ) async {
-    if (_restartingTerminalWindow) return;
     final session = _activeSession();
     final sessionName = _tmuxSessionName;
     final active = _activeTerminalMuxWindow;
@@ -15831,13 +15919,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         active == null ||
         active.isNativeAcp ||
         currentOffer == null ||
-        currentOffer.dismissalKey != offer.dismissalKey) {
+        currentOffer.dismissalKey != offer.dismissalKey ||
+        _restartingTerminalWindowTarget?.connectionId == session.connectionId) {
       return;
     }
-    setState(() => _restartingTerminalWindow = true);
+    final backend = _activeMuxBackend;
+    final target = (
+      connectionId: session.connectionId,
+      sessionName: sessionName,
+      backend: backend,
+      windowStableKey: active.stableKey,
+    );
+    setState(() => _restartingTerminalWindowTarget = target);
     try {
       TmuxWindow? restartedWindow;
-      if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+      if (backend == RemoteMuxBackend.monkeyMux) {
         restartedWindow = await _monkeyMuxService.restartWindow(
           session,
           sessionName,
@@ -15854,12 +15950,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           extraFlags: _activeTmuxExtraFlags,
         );
       }
-      if (_terminalOutdatedConnectionId == session.connectionId) {
+      if (_hasCurrentTerminalOutdatedSnapshot(session)) {
         _terminalBaselineTracker.invalidateWindow(active.stableKey);
       }
       if (!mounted) return;
       final stillOnOriginalWindow =
-          _connectionId == session.connectionId &&
+          _hasCurrentTerminalOutdatedSnapshot(session) &&
           _activeTerminalMuxWindow?.stableKey == active.stableKey;
       setState(() {
         if (restartedWindow != null &&
@@ -15871,7 +15967,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _dismissedTerminalOutdatedOfferKey == offer.dismissalKey) {
           _dismissedTerminalOutdatedOfferKey = null;
         }
-        _restartingTerminalWindow = false;
+        if (_restartingTerminalWindowTarget == target) {
+          _restartingTerminalWindowTarget = null;
+        }
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -15886,10 +15984,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
     } on Object {
       if (!mounted) return;
-      setState(() => _restartingTerminalWindow = false);
+      setState(() {
+        if (_restartingTerminalWindowTarget == target) {
+          _restartingTerminalWindowTarget = null;
+        }
+      });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not restart ${offer.agentLabel}.')),
       );
+    } finally {
+      if (_restartingTerminalWindowTarget == target) {
+        _restartingTerminalWindowTarget = null;
+      }
     }
   }
 

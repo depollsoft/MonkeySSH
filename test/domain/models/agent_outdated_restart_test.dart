@@ -754,6 +754,34 @@ void main() {
       );
       expect(
         resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile work\u00a0team --resume sess-1',
+        ),
+        (determinable: true, launchProfile: 'work\u00a0team'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile=work\u00a0team --resume sess-1',
+        ),
+        (determinable: true, launchProfile: 'work\u00a0team'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile work\u2003team --resume sess-1',
+        ),
+        (determinable: true, launchProfile: 'work\u2003team'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.openclaw,
+          'openclaw --profile ops\u00a0team tui --session main',
+        ),
+        (determinable: true, launchProfile: 'ops\u00a0team'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
           AgentLaunchTool.openclaw,
           'openclaw tui --session main',
         ),
@@ -765,6 +793,11 @@ void main() {
         '',
         '/bin/zsh',
         'hermes --resume sess-1',
+        'hermes --profile work\u00a0',
+        'hermes --profile work\u00a0 --resume sess-1',
+        'hermes --profile \u00a0work --resume sess-1',
+        'cd\u00a0/srv/app && hermes --profile work --resume sess-1',
+        'cd /srv/app\n&& hermes --profile work --resume sess-1',
         'HERMES_HOME=/tmp/work hermes --resume sess-1',
         'HERMES_HOME=/tmp/work hermes --profile work --resume sess-1',
         'env HERMES_HOME=/tmp/work hermes --resume sess-1',

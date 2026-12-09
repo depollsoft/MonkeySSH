@@ -160,15 +160,48 @@ enum _ShellQuoteMode { none, single, double }
 const _backslashCodeUnit = 0x5C;
 
 final _whitespacePattern = RegExp(r'\s+');
+final _posixBlankPattern = RegExp(r'[ \t]+');
 final _unsafeWindowsShellArgumentPattern = RegExp(r'["%!$`\r\n\u201c-\u201e]');
 final _plainWindowsExecutableTokenPattern = RegExp(r'^[A-Za-z0-9_.-]+$');
 final _unquotedTmuxFlagTokenPattern = RegExp(r'^[A-Za-z0-9_./~:=,+-]+$');
 final _leadingCdCommandPattern = RegExp(
   r'''^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*''',
 );
+final _leadingPosixCdCommandPattern = RegExp(
+  r'''^cd[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^ \t\r\n]+)[ \t]*&&[ \t]*''',
+);
 final _leadingEnvironmentAssignmentPattern = RegExp(
   r'''^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\S+)\s+''',
 );
+final _leadingPosixEnvironmentAssignmentPattern = RegExp(
+  r'''^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*'|[^ \t\r\n]+)[ \t]+''',
+);
+
+String _trimPosixBlankLeft(String value) {
+  var start = 0;
+  while (start < value.length &&
+      (value.codeUnitAt(start) == 0x20 || value.codeUnitAt(start) == 0x09)) {
+    start++;
+  }
+  return start == 0 ? value : value.substring(start);
+}
+
+String _trimPosixBlank(String value) {
+  var start = 0;
+  var end = value.length;
+  while (start < end &&
+      (value.codeUnitAt(start) == 0x20 || value.codeUnitAt(start) == 0x09)) {
+    start++;
+  }
+  while (end > start &&
+      (value.codeUnitAt(end - 1) == 0x20 ||
+          value.codeUnitAt(end - 1) == 0x09)) {
+    end--;
+  }
+  return start == 0 && end == value.length
+      ? value
+      : value.substring(start, end);
+}
 
 final Map<AgentLaunchTool, List<RegExp>> _yoloConflictPatterns = {
   for (final descriptor in agentCatalog)
@@ -603,7 +636,7 @@ List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
         if (character == '\n' || character == '\r') {
           return null;
         }
-        if (character.trim().isEmpty) {
+        if (character == ' ' || character == '\t') {
           if (started) {
             words.add((
               value: current.toString(),
@@ -687,7 +720,7 @@ bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
 }
 
 bool _isPlainShellStartCommand(String command) {
-  if (_leadingEnvironmentAssignmentPattern.hasMatch(command) ||
+  if (_leadingPosixEnvironmentAssignmentPattern.hasMatch(command) ||
       _chainsOutsideQuotes(command)) {
     return false;
   }
@@ -740,7 +773,9 @@ bool _isPlainShellStartCommand(String command) {
     return (determinable: true, launchProfile: null);
   }
   final requiresExplicitProfile = profileConfig.activeProfileFile != null;
-  final trimmed = paneStartCommand?.trim();
+  final trimmed = paneStartCommand == null
+      ? null
+      : _trimPosixBlank(paneStartCommand);
   if (trimmed == null ||
       trimmed.isEmpty ||
       isTmuxRestartLoginShellCommand(trimmed) ||
@@ -773,19 +808,19 @@ bool _isPlainShellStartCommand(String command) {
       return (determinable: false, launchProfile: null);
     }
     if (outerWords.length == 1 &&
-        _whitespacePattern.hasMatch(outerWords.single.value) &&
+        _posixBlankPattern.hasMatch(outerWords.single.value) &&
         !_isSingleToolExecutablePath(outerWords.single.value, tool)) {
-      remaining = outerWords.single.value.trim();
+      remaining = _trimPosixBlank(outerWords.single.value);
     }
   }
 
   while (true) {
-    final cdMatch = _leadingCdCommandPattern.firstMatch(remaining);
+    final cdMatch = _leadingPosixCdCommandPattern.firstMatch(remaining);
     if (cdMatch == null) break;
-    remaining = remaining.substring(cdMatch.end).trimLeft();
+    remaining = _trimPosixBlankLeft(remaining.substring(cdMatch.end));
   }
   if (remaining.isEmpty ||
-      _leadingEnvironmentAssignmentPattern.hasMatch(remaining) ||
+      _leadingPosixEnvironmentAssignmentPattern.hasMatch(remaining) ||
       _chainsOutsideQuotes(remaining)) {
     return (determinable: false, launchProfile: null);
   }
