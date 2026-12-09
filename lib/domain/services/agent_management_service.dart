@@ -905,8 +905,8 @@ class AgentManagementService {
   _runtimeCache = {};
   final Map<(int, String), ({DateTime checkedAt, String? version})>
   _installedVersionCache = {};
-  final Map<(int, String), Future<String?>> _inFlightInstalledVersionProbes =
-      {};
+  final Map<(int, String), ({int revision, Future<String?> future})>
+  _inFlightInstalledVersionProbes = {};
   final StreamController<({int connectionId, Map<String, String?> versions})>
   _installedVersionsController =
       StreamController<
@@ -1246,6 +1246,9 @@ class AgentManagementService {
     _resolvedPathCache[session] = null;
     _bypassLatestCacheOnce[session] = true;
     _ownershipCache.removeWhere((key, _) => key.$1 == session.connectionId);
+    _installedVersionCache.removeWhere(
+      (key, _) => key.$1 == session.connectionId,
+    );
     _bumpProbeRevision(session);
   }
 
@@ -1844,59 +1847,88 @@ class AgentManagementService {
     SshExecPriority priority = SshExecPriority.low,
   }) async {
     final key = (session.connectionId, definition.id);
-    final now = _now();
-    if (!forceRefresh) {
-      final cached = _installedVersionCache[key];
-      if (cached != null &&
-          now.difference(cached.checkedAt) < _installedVersionTtl) {
-        return cached.version;
-      }
-    }
-    final inFlight = _inFlightInstalledVersionProbes[key];
-    if (inFlight != null && !forceRefresh) {
-      return inFlight;
-    }
-    final revision = _probeRevision(session);
-    late final Future<String?> probe;
-    probe = () async {
-      try {
-        final probeOutput = await _run(
-          session,
-          buildAgentBatchProbeCommand(
-            [definition],
-            windows: session.remoteIsWindows,
-            resolvedPath: _cachedResolvedPath(session),
-          ),
-          priority: priority,
-          timeout: _timeouts.batchProbe,
-        );
-        _rememberResolvedPath(
-          session,
-          probeOutput.output,
-          expectedRevision: revision,
-        );
-        final snapshot = parseAgentBatchProbeOutput(
-          probeOutput.output,
-        )[definition.id];
-        if (snapshot == null) return null;
-        final rejected = _isRejectedProbeSnapshot(definition, snapshot);
-        final version = rejected || snapshot.executablePath == null
-            ? null
-            : parseAgentVersion(snapshot.versionOutput ?? '');
-        if (_probeRevision(session) == revision) {
-          _recordInstalledVersion(session.connectionId, definition.id, version);
+    var nextForceRefresh = forceRefresh;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final revision = _probeRevision(session);
+      if (!nextForceRefresh) {
+        final now = _now();
+        final cached = _installedVersionCache[key];
+        if (cached != null &&
+            now.difference(cached.checkedAt) < _installedVersionTtl) {
+          return cached.version;
         }
-        return version;
-      } on Object {
-        return null;
-      } finally {
-        if (identical(_inFlightInstalledVersionProbes[key], probe)) {
-          _inFlightInstalledVersionProbes.remove(key)?.ignore();
+        final inFlight = _inFlightInstalledVersionProbes[key];
+        if (inFlight != null && inFlight.revision == revision) {
+          final result = await inFlight.future;
+          if (_probeRevision(session) == revision) {
+            return result;
+          }
+          nextForceRefresh = false;
+          continue;
         }
       }
-    }();
-    _inFlightInstalledVersionProbes[key] = probe;
-    return probe;
+      late final Future<String?> probe;
+      probe = () async {
+        try {
+          final probeOutput = await _run(
+            session,
+            buildAgentBatchProbeCommand(
+              [definition],
+              windows: session.remoteIsWindows,
+              resolvedPath: _cachedResolvedPath(session),
+            ),
+            priority: priority,
+            timeout: _timeouts.batchProbe,
+          );
+          _rememberResolvedPath(
+            session,
+            probeOutput.output,
+            expectedRevision: revision,
+          );
+          final snapshot = parseAgentBatchProbeOutput(
+            probeOutput.output,
+          )[definition.id];
+          if (snapshot == null) return null;
+          final rejected = _isRejectedProbeSnapshot(definition, snapshot);
+          final version = rejected || snapshot.executablePath == null
+              ? null
+              : parseAgentVersion(snapshot.versionOutput ?? '');
+          if (_probeRevision(session) == revision) {
+            _recordInstalledVersion(
+              session.connectionId,
+              definition.id,
+              version,
+            );
+          }
+          return version;
+        } on Object {
+          return null;
+        } finally {
+          if (identical(_inFlightInstalledVersionProbes[key]?.future, probe)) {
+            _inFlightInstalledVersionProbes.remove(key);
+          }
+        }
+      }();
+      _inFlightInstalledVersionProbes[key] = (
+        revision: revision,
+        future: probe,
+      );
+      final result = await probe;
+      if (_probeRevision(session) == revision) {
+        return result;
+      }
+      // `invalidateResolvedPath` advanced the session revision while this
+      // probe was pending (for example an update finished and published a
+      // verified version). Re-check the post-invalidation cache or re-probe
+      // against the current revision rather than returning a stale result.
+      nextForceRefresh = false;
+    }
+    final cached = _installedVersionCache[key];
+    if (cached != null &&
+        _now().difference(cached.checkedAt) < _installedVersionTtl) {
+      return cached.version;
+    }
+    return null;
   }
 
   void _recordInstalledVersion(

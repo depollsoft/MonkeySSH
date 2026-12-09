@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/agent_outdated_restart.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -485,6 +486,129 @@ void main() {
         '2.1.55',
         null,
       ]);
+    });
+
+    test('retries obsolete probe results after invalidateResolvedPath and update publish', () async {
+      final client = MockSshClient();
+      final firstProbeGate = Completer<void>();
+      var probeCalls = 0;
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            probeCalls++;
+            if (probeCalls == 1) {
+              await firstProbeGate.future;
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:claude\n'
+                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+                '__monkeyssh_agent_version__=2.1.50 (Claude Code)\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            return _execOutput(
+              '__monkeyssh_agent_runtime__=cli:claude\n'
+              '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+              '__monkeyssh_agent_version__=2.1.55 (Claude Code)\n'
+              '__monkeyssh_agent_runtime_end__\n',
+            );
+          });
+
+      final service = AgentManagementService(
+        _MockDiscovery(),
+        canManageAgents: () async => false,
+      );
+      final session = SshSession(
+        connectionId: 43,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'host.example.com',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      final claude = agentCliRuntimeDefinitionForTool(
+        AgentLaunchTool.claudeCode,
+      )!;
+
+      // Start an initial probe before an upgrade invalidates PATH/revision.
+      final firstProbeFuture = service.probeInstalledVersion(session, claude);
+      await Future<void>.delayed(Duration.zero);
+      expect(probeCalls, 1);
+
+      // Invalidate revision while the first probe is still pending.
+      service.invalidateResolvedPath(session);
+
+      // A caller arriving after invalidation must NOT join the obsolete probe;
+      // it starts a fresh probe at the new revision and publishes 2.1.55.
+      final postInvalidation = await service.probeInstalledVersion(
+        session,
+        claude,
+      );
+      expect(postInvalidation, '2.1.55');
+      expect(probeCalls, 2);
+
+      // Now let the obsolete first probe return 2.1.50. It must not return the
+      // stale version or overwrite the cache — it retries against the current
+      // revision and returns the published 2.1.55.
+      firstProbeGate.complete();
+      final firstProbeResult = await firstProbeFuture;
+      expect(firstProbeResult, '2.1.55');
+      expect(service.cachedInstalledVersion(session, claude), '2.1.55');
+      expect(probeCalls, 2);
+    });
+
+    test('re-probes against the new revision when cache is still empty after invalidation', () async {
+      final client = MockSshClient();
+      final firstProbeGate = Completer<void>();
+      var probeCalls = 0;
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            probeCalls++;
+            if (probeCalls == 1) {
+              await firstProbeGate.future;
+              return _execOutput(
+                '__monkeyssh_agent_runtime__=cli:claude\n'
+                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+                '__monkeyssh_agent_version__=2.1.50 (Claude Code)\n'
+                '__monkeyssh_agent_runtime_end__\n',
+              );
+            }
+            return _execOutput(
+              '__monkeyssh_agent_runtime__=cli:claude\n'
+              '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
+              '__monkeyssh_agent_version__=2.1.56 (Claude Code)\n'
+              '__monkeyssh_agent_runtime_end__\n',
+            );
+          });
+
+      final service = AgentManagementService(
+        _MockDiscovery(),
+        canManageAgents: () async => false,
+      );
+      final session = SshSession(
+        connectionId: 44,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'host.example.com',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      final claude = agentCliRuntimeDefinitionForTool(
+        AgentLaunchTool.claudeCode,
+      )!;
+
+      final firstProbeFuture = service.probeInstalledVersion(session, claude);
+      await Future<void>.delayed(Duration.zero);
+      service.invalidateResolvedPath(session);
+      firstProbeGate.complete();
+
+      expect(await firstProbeFuture, '2.1.56');
+      expect(probeCalls, 2);
+      expect(service.cachedInstalledVersion(session, claude), '2.1.56');
     });
   });
 
@@ -1203,7 +1327,7 @@ void main() {
         expect(executedCommands[0], contains('command -v'));
         expect(
           executedCommands[1],
-          contains("respawn-pane -k -t '@2' -c '/srv/app'"),
+          contains("respawn-pane -k -t '@2' -c '/srv/app' /bin/sh -c "),
         );
         expect(executedCommands[1], contains(r'exec "$s" -l'));
         expect(executedCommands[1], isNot(contains('claude')));
@@ -1328,7 +1452,7 @@ void main() {
       expect(executedCommands, isEmpty);
     });
 
-    test('preserves explicit Hermes profile in both resume and fallback launch commands', () async {
+    test('preserves explicit Hermes profile across initial and subsequent respawns', () async {
       final executedCommands = <String>[];
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
@@ -1367,13 +1491,232 @@ void main() {
         startInYoloMode: true,
       );
 
-      expect(executedCommands, hasLength(3));
+      expect(executedCommands, hasLength(4));
+      expect(
+        executedCommands[1],
+        contains("@flutty_agent_launch_profile 'hermes/work'"),
+      );
+      expect(
+        executedCommands[1],
+        contains("@flutty_agent_session_id '20250305_091523_a1b2'"),
+      );
       expect(
         executedCommands[2],
+        contains("respawn-pane -k -t '@5' -c '/srv/app' /bin/sh -c "),
+      );
+      expect(
+        executedCommands[3],
         contains(
           r"hermes --profile '\''work'\'' --yolo --resume '\''20250305_091523_a1b2'\'' || hermes --profile '\''work'\'' --yolo",
         ),
       );
+
+      // Subsequent snapshot reports tmux's login-shell bootstrap in
+      // pane_start_command alongside @flutty_agent_launch_profile.
+      const sep = tmuxWindowFieldSeparator;
+      final postRespawn = TmuxWindow.fromTmuxFormat(
+        '5${sep}Hermes · work${sep}1${sep}hermes$sep/srv/app$sep*$sep$sep'
+        '1700000000$sep'
+        r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"'
+        '${sep}hermes$sep@5${sep}605${sep}20250305_091523_a1b2$sep${sep}high${sep}hermes/work',
+      );
+      expect(isTerminalWindowResumableForRestart(postRespawn), isTrue);
+
+      executedCommands.clear();
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: postRespawn,
+        startInYoloMode: true,
+      );
+      expect(executedCommands, hasLength(4));
+      expect(executedCommands[0], contains('command -v'));
+      expect(
+        executedCommands[1],
+        contains("@flutty_agent_launch_profile 'hermes/work'"),
+      );
+      expect(
+        executedCommands[2],
+        contains("respawn-pane -k -t '@5' -c '/srv/app' /bin/sh -c "),
+      );
+      expect(
+        executedCommands[3],
+        contains(
+          r"hermes --profile '\''work'\'' --yolo --resume '\''20250305_091523_a1b2'\'' || hermes --profile '\''work'\'' --yolo",
+        ),
+      );
+    });
+
+    test('preserves default Hermes profile across respawn and subsequent restart', () async {
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        executedCommands.add(invocation.positionalArguments.first as String);
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 96,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: const TmuxWindow(
+          id: '@8',
+          index: 8,
+          name: 'Hermes',
+          isActive: true,
+          currentCommand: 'hermes',
+          currentPath: '/srv/app',
+          paneStartCommand: 'hermes --resume 20250305_091523_def0',
+        ),
+        startInYoloMode: false,
+      );
+
+      expect(
+        executedCommands[1],
+        contains("@flutty_agent_launch_profile 'hermes/'"),
+      );
+
+      const sep = tmuxWindowFieldSeparator;
+      final postRespawn = TmuxWindow.fromTmuxFormat(
+        '8${sep}Hermes${sep}1${sep}hermes$sep/srv/app$sep*$sep$sep'
+        '1700000000$sep'
+        r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"'
+        '${sep}hermes$sep@8${sep}608${sep}20250305_091523_def0$sep${sep}high${sep}hermes/',
+      );
+      expect(isTerminalWindowResumableForRestart(postRespawn), isTrue);
+
+      executedCommands.clear();
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: postRespawn,
+        startInYoloMode: false,
+      );
+      expect(
+        executedCommands.last,
+        contains(r"hermes --resume '\''20250305_091523_def0'\'' || hermes"),
+      );
+      expect(executedCommands.last, isNot(contains('--profile')));
+    });
+
+    test('empty live metadata probe clears activeAgentProcessPid through watch snapshot merge', () async {
+      for (final title in <String?>[null, 'Existing Session Title']) {
+        final client = MockSshClient();
+        when(() => client.isClosed).thenReturn(false);
+        const sep = tmuxWindowFieldSeparator;
+        final paneLine =
+            '0${sep}claude${sep}1${sep}node$sep/srv/app$sep*$sep$sep'
+            '1700000000$sep${sep}claude$sep@9${sep}420${sep}sess-node-1'
+            '$sep${title ?? ''}${sep}high$sep';
+        var probeCall = 0;
+        final probe1Done = Completer<void>();
+        final probe2Done = Completer<void>();
+
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          final cmd = invocation.positionalArguments.first as String;
+          if (cmd.contains('attach-session')) {
+            // Leave control channel failing fast so metadata polling runs on
+            // the cached window snapshot and emits directly to the watcher.
+            return _execOutput('');
+          }
+          if (cmd.contains('list-windows')) {
+            return _execOutput('$paneLine\n__flutty_tmux_exec_done__:0\n');
+          }
+          if (cmd.contains('ps ')) {
+            probeCall++;
+            if (probeCall == 1) {
+              if (!probe1Done.isCompleted) probe1Done.complete();
+              return _execOutput(
+                'claude${sep}sess-node-1${sep}9123${sep}420${sep}high$sep'
+                '${title ?? ''}\n__flutty_tmux_exec_done__:0\n',
+              );
+            }
+            if (!probe2Done.isCompleted) probe2Done.complete();
+            return _execOutput('__flutty_tmux_exec_done__:0\n');
+          }
+          return _execOutput('__flutty_tmux_exec_done__:0\n');
+        });
+
+        final connectionId = title == null ? 97 : 98;
+        final session = SshSession(
+          connectionId: connectionId,
+          hostId: 7,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'dev.example.com',
+            port: 22,
+            username: 'alice',
+          ),
+        );
+        const tmux = TmuxService(
+          agentSessionMetadataRefreshDebounce: Duration(milliseconds: 5),
+          agentSessionMetadataPeriodicRefreshInterval: Duration(
+            milliseconds: 30,
+          ),
+        );
+        addTearDown(() => tmux.clearCache(connectionId));
+
+        final emittedSnapshots = <TmuxWindowSnapshotEvent>[];
+        var mergedWindows = const <TmuxWindow>[];
+        final sub = tmux.watchWindowChanges(session, 'work').listen((event) {
+          if (event is TmuxWindowSnapshotEvent) {
+            emittedSnapshots.add(event);
+          }
+          if (mergedWindows.isNotEmpty) {
+            mergedWindows = applyTmuxWindowChangeEvent(mergedWindows, event);
+          }
+        });
+        addTearDown(sub.cancel);
+
+        mergedWindows = await tmux.listWindows(session, 'work');
+        await probe1Done.future.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+
+        expect(mergedWindows.single.activeAgentProcessPid, 9123);
+        expect(
+          confirmedLiveTerminalAgentTool(mergedWindows.single),
+          AgentLaunchTool.claudeCode,
+        );
+
+        // Second probe returns empty: the agent exited while `node` stayed in
+        // the foreground. The emitted snapshot carries authoritative metadata
+        // invalidation so `applyTmuxWindowChangeEvent` keeps the PID cleared.
+        await probe2Done.future.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+
+        expect(
+          emittedSnapshots.any((event) => event.authoritativeAgentMetadata),
+          isTrue,
+        );
+        expect(mergedWindows.single.activeAgentProcessPid, isNull);
+        expect(mergedWindows.single.activeAgentSessionId, 'sess-node-1');
+        expect(mergedWindows.single.agentSessionTitle, title);
+        expect(confirmedLiveTerminalAgentTool(mergedWindows.single), isNull);
+        expect(
+          evaluateTerminalWindowOutdatedRestart(
+            window: mergedWindows.single,
+            installedVersion: '2.1.60',
+            fallbackRunningVersion: '2.1.50',
+          ),
+          isNull,
+        );
+      }
     });
 
     test('refuses to respawn plain-tmux Hermes when its launch profile cannot be determined', () async {

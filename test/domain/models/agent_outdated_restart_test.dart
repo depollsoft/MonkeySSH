@@ -857,5 +857,173 @@ void main() {
       );
       expect(isTerminalWindowResumableForRestart(envHomeHermes), isFalse);
     });
+
+    test('preserves recorded launch profile across login-shell bootstrap respawns', () {
+      const sep = tmuxWindowFieldSeparator;
+      const respawnedStartCommand =
+          r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"';
+
+      expect(isTmuxRestartLoginShellCommand(respawnedStartCommand), isTrue);
+      expect(
+        isTmuxRestartLoginShellCommand(
+          "/bin/sh -c '$tmuxRestartLoginShellBootstrap'",
+        ),
+        isTrue,
+      );
+      expect(isTmuxRestartLoginShellCommand('/bin/zsh'), isFalse);
+      expect(
+        isTmuxRestartLoginShellCommand('HERMES_HOME=/tmp hermes --resume s1'),
+        isFalse,
+      );
+
+      final parsedNamed = TmuxWindow.fromTmuxFormat(
+        '0${sep}Hermes$sep'
+        '1${sep}hermes$sep/srv/app$sep*$sep$sep'
+        '1700000000$sep$respawnedStartCommand${sep}hermes$sep@5$sep'
+        '505${sep}sess-1$sep${sep}high${sep}hermes/work',
+      );
+      expect(
+        parsedNamed.agentLaunchProfile,
+        const TmuxAgentLaunchProfile(
+          tool: AgentLaunchTool.hermes,
+          profile: 'work',
+        ),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          parsedNamed.paneStartCommand,
+          fallbackLaunchProfile: parsedNamed.agentLaunchProfile,
+        ),
+        (determinable: true, launchProfile: 'work'),
+      );
+      expect(isTerminalWindowResumableForRestart(parsedNamed), isTrue);
+
+      final parsedDefault = TmuxWindow.fromTmuxFormat(
+        '1${sep}Hermes$sep'
+        '1${sep}hermes$sep/srv/app$sep*$sep$sep'
+        '1700000000$sep$respawnedStartCommand${sep}hermes$sep@6$sep'
+        '506${sep}sess-2$sep${sep}high${sep}hermes/',
+      );
+      expect(
+        parsedDefault.agentLaunchProfile,
+        const TmuxAgentLaunchProfile(tool: AgentLaunchTool.hermes),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          parsedDefault.paneStartCommand,
+          fallbackLaunchProfile: parsedDefault.agentLaunchProfile,
+        ),
+        (determinable: true, launchProfile: null),
+      );
+      expect(isTerminalWindowResumableForRestart(parsedDefault), isTrue);
+
+      // Explicit pane_start_command overrides any stale stored profile.
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile personal --resume sess-1',
+          fallbackLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.hermes,
+            profile: 'work',
+          ),
+        ),
+        (determinable: true, launchProfile: 'personal'),
+      );
+
+      // Stored profile for a different tool or non-bootstrap start command is
+      // rejected so profiles never leak across tools or custom wrappers.
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.openclaw,
+          respawnedStartCommand,
+          fallbackLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.hermes,
+            profile: 'work',
+          ),
+        ),
+        (determinable: false, launchProfile: null),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'HERMES_HOME=/tmp/custom hermes --resume sess-1',
+          fallbackLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.hermes,
+            profile: 'work',
+          ),
+        ),
+        (determinable: false, launchProfile: null),
+      );
+      expect(TmuxAgentLaunchProfile.tryParse(''), isNull);
+      expect(TmuxAgentLaunchProfile.tryParse('hermes/ '), isNull);
+      expect(TmuxAgentLaunchProfile.tryParse('hermes/-bad'), isNull);
+      expect(TmuxAgentLaunchProfile.tryParse('hermes/a/b'), isNull);
+      expect(TmuxAgentLaunchProfile.tryParse('claude/work'), isNull);
+    });
   });
+
+  group(
+    'authoritative activeAgentProcessPid invalidation through snapshot merge',
+    () {
+      test('does not restore cleared activeAgentProcessPid on node panes with or without title', () {
+        for (final title in <String?>[null, 'Existing Session Title']) {
+          final before = TmuxWindow(
+            index: 0,
+            id: '@1',
+            panePid: 400,
+            name: 'claude',
+            isActive: true,
+            currentCommand: 'node',
+            agentTool: AgentLaunchTool.claudeCode,
+            activeAgentSessionId: 'sess-node-1',
+            agentSessionTitle: title,
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            activeAgentProcessPid: 9123,
+            idleSeconds: 30,
+          );
+          expect(
+            confirmedLiveTerminalAgentTool(before),
+            AgentLaunchTool.claudeCode,
+          );
+
+          final cleared = before.copyWith(clearActiveAgentProcessPid: true);
+          expect(cleared.activeAgentProcessPid, isNull);
+
+          // Plain-tmux snapshot event from live metadata probe.
+          final mergedSnapshot = applyTmuxWindowChangeEvent(
+            [before],
+            TmuxWindowSnapshotEvent(cleared, authoritativeAgentMetadata: true),
+          );
+          expect(mergedSnapshot.single.activeAgentProcessPid, isNull);
+          expect(mergedSnapshot.single.activeAgentSessionId, 'sess-node-1');
+          expect(mergedSnapshot.single.agentSessionTitle, title);
+          expect(confirmedLiveTerminalAgentTool(mergedSnapshot.single), isNull);
+          expect(
+            evaluateTerminalWindowOutdatedRestart(
+              window: mergedSnapshot.single,
+              installedVersion: '2.1.60',
+              fallbackRunningVersion: '2.1.50',
+            ),
+            isNull,
+          );
+
+          // MonkeyMux list event from live metadata probe.
+          final mergedList = applyTmuxWindowChangeEvent([
+            before,
+          ], TmuxWindowListEvent([cleared], authoritativeAgentMetadata: true));
+          expect(mergedList.single.activeAgentProcessPid, isNull);
+          expect(confirmedLiveTerminalAgentTool(mergedList.single), isNull);
+
+          // Non-authoritative raw snapshots still preserve PID while the agent
+          // is alive.
+          final mergedRaw = applyTmuxWindowChangeEvent([
+            before,
+          ], TmuxWindowSnapshotEvent(cleared));
+          expect(mergedRaw.single.activeAgentProcessPid, 9123);
+        }
+      });
+    },
+  );
 }

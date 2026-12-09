@@ -15662,6 +15662,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _terminalInstalledAgentVersions.clear();
       _terminalBaselineTracker.clear();
       _dismissedTerminalOutdatedOfferKey = null;
+      _terminalOutdatedRefreshTimer?.cancel();
+      _terminalOutdatedRefreshTimer = null;
+      _terminalIdleOfferTimer?.cancel();
+      _terminalIdleOfferTimer = null;
     }
     _terminalMuxWindows = windows;
     final active = activeTmuxWindow(windows);

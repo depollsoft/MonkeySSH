@@ -1246,7 +1246,12 @@ class TmuxService implements RemoteMultiplexerService {
         if (currentWindow == enrichedWindow) {
           continue;
         }
-        observer._emitEvent(TmuxWindowSnapshotEvent(enrichedWindow));
+        observer._emitEvent(
+          TmuxWindowSnapshotEvent(
+            enrichedWindow,
+            authoritativeAgentMetadata: true,
+          ),
+        );
       }
     }
   }
@@ -1630,8 +1635,13 @@ class TmuxService implements RemoteMultiplexerService {
         command,
         tool: agentTool,
       );
+      final launchProfile = agentTool.supportsLaunchProfiles
+          ? resolveTerminalAgentLaunchProfile(agentTool, command)
+          : null;
       final optionCommands = <String>[
         'set-option -w -t ${shellEscapePosix(target)} @flutty_agent_tool ${shellEscapePosix(agentTool.commandName)}',
+        if (launchProfile != null && launchProfile.determinable)
+          'set-option -w -t ${shellEscapePosix(target)} @flutty_agent_launch_profile ${shellEscapePosix(TmuxAgentLaunchProfile(tool: agentTool, profile: launchProfile.launchProfile).encode())}',
         if (agentSessionId != null)
           'set-option -w -t ${shellEscapePosix(target)} @flutty_agent_session_id ${shellEscapePosix(agentSessionId)}',
         if (agentSessionId != null)
@@ -1639,31 +1649,13 @@ class TmuxService implements RemoteMultiplexerService {
         if (agentSessionId != null)
           'set-option -w -t ${shellEscapePosix(target)} @flutty_agent_session_updated_at ${_now().millisecondsSinceEpoch ~/ 1000}',
       ];
-      // The control channel hands each string to tmux unchanged, where an
-      // escaped `\;` is an argument rather than a separator (and a bare `;`
-      // would answer with several reply blocks), so send one command per
-      // request there. A shell-built exec command can still chain them.
-      var sent = 0;
-      for (; sent < optionCommands.length; sent += 1) {
-        final output = await _tryControlCommand(
-          session,
-          sessionName,
-          optionCommands[sent],
-          extraFlags: extraFlags,
-        );
-        _requireState(session.connectionId, state);
-        if (output == null) break;
-      }
-      if (sent < optionCommands.length) {
-        await _exec(
-          session,
-          _tmuxCommand(
-            optionCommands.sublist(sent).join(r' \; '),
-            extraFlags: extraFlags,
-          ),
-        );
-        _requireState(session.connectionId, state);
-      }
+      await _setWindowOptions(
+        session,
+        sessionName,
+        state,
+        optionCommands,
+        extraFlags: extraFlags,
+      );
     }
     DiagnosticsLogService.instance.info(
       'tmux.action',
@@ -1891,6 +1883,41 @@ class TmuxService implements RemoteMultiplexerService {
     );
   }
 
+  Future<void> _setWindowOptions(
+    SshSession session,
+    String sessionName,
+    _TmuxConnectionState state,
+    List<String> optionCommands, {
+    String? extraFlags,
+  }) async {
+    if (optionCommands.isEmpty) return;
+    // The control channel hands each string to tmux unchanged, where an
+    // escaped `\;` is an argument rather than a separator (and a bare `;`
+    // would answer with several reply blocks), so send one command per
+    // request there. A shell-built exec command can still chain them.
+    var sent = 0;
+    for (; sent < optionCommands.length; sent += 1) {
+      final output = await _tryControlCommand(
+        session,
+        sessionName,
+        optionCommands[sent],
+        extraFlags: extraFlags,
+      );
+      _requireState(session.connectionId, state);
+      if (output == null) break;
+    }
+    if (sent < optionCommands.length) {
+      await _exec(
+        session,
+        _tmuxCommand(
+          optionCommands.sublist(sent).join(r' \; '),
+          extraFlags: extraFlags,
+        ),
+      );
+      _requireState(session.connectionId, state);
+    }
+  }
+
   /// Restarts a resumable agent pane in place with `tmux respawn-pane -k` so
   /// it opens a fresh login shell and relaunches the currently installed binary
   /// to resume its session.
@@ -1909,12 +1936,14 @@ class TmuxService implements RemoteMultiplexerService {
     final launchProfile = resolveTerminalAgentLaunchProfile(
       tool,
       window.paneStartCommand,
+      fallbackLaunchProfile: window.agentLaunchProfile,
     );
     if (!launchProfile.determinable) {
       throw StateError(
         'Window launch profile could not be determined for restart.',
       );
     }
+    final state = _stateFor(session.connectionId);
     final targetWindowId = window.id?.trim();
     final target = targetWindowId != null && isValidTmuxWindowId(targetWindowId)
         ? shellEscapePosix(targetWindowId)
@@ -1957,16 +1986,54 @@ class TmuxService implements RemoteMultiplexerService {
         ? resumeCommand
         : '$resumeCommand || $launchCommand';
     final cwd = window.currentPath?.trim();
-    // Pass an explicit login-shell command so panes created directly with an
-    // agent command (`tmux new-window claude`) respawn into a fresh shell
-    // rather than rerunning their original pane_start_command ahead of
-    // send-keys.
-    const loginShellCommand =
-        r's="${SHELL:-/bin/sh}"; [ -x "$s" ] || s=/bin/sh; exec "$s" -l';
+    // Preserve resolved launch profile and start-command-derived session ID
+    // as tmux window options before `respawn-pane` replaces `pane_start_command`
+    // with the login-shell bootstrap, so subsequent snapshots remain eligible
+    // for future restarts without losing profile isolation.
+    final optionCommands = <String>[
+      if (tool.supportsLaunchProfiles)
+        'set-option -w -t $target @flutty_agent_launch_profile ${shellEscapePosix(TmuxAgentLaunchProfile(tool: tool, profile: launchProfile.launchProfile).encode())}',
+      if (window.activeAgentSessionId == null ||
+          window.activeAgentSessionId != sessionId) ...[
+        'set-option -w -t $target @flutty_agent_tool ${shellEscapePosix(tool.commandName)}',
+        'set-option -w -t $target @flutty_agent_session_id ${shellEscapePosix(sessionId)}',
+        'set-option -w -t $target @flutty_agent_session_confidence ${shellEscapePosix(AgentSessionConfidence.high.name)}',
+        'set-option -w -t $target @flutty_agent_session_updated_at ${_now().millisecondsSinceEpoch ~/ 1000}',
+      ],
+    ];
+    if (optionCommands.isNotEmpty) {
+      try {
+        await _setWindowOptions(
+          session,
+          sessionName,
+          state,
+          optionCommands,
+          extraFlags: extraFlags,
+        );
+      } on Object catch (error) {
+        DiagnosticsLogService.instance.debug(
+          'tmux.action',
+          'restart_agent_window_metadata_failed',
+          fields: {
+            'connectionId': session.connectionId,
+            'windowIndex': window.index,
+            'errorType': error.runtimeType,
+          },
+        );
+      }
+    }
+    // Pass `/bin/sh -c` as separate argv entries so tmux execs `/bin/sh`
+    // directly instead of routing the POSIX bootstrap through `default-shell`
+    // (which may be a non-POSIX shell such as fish), and so panes created
+    // directly with an agent command (`tmux new-window claude`) respawn into a
+    // fresh login shell rather than rerunning their original pane_start_command
+    // ahead of send-keys.
     final parts = <String>[
       'respawn-pane -k -t $target',
       if (cwd != null && cwd.isNotEmpty) '-c ${shellEscapePosix(cwd)}',
-      shellEscapePosix(loginShellCommand),
+      '/bin/sh',
+      '-c',
+      shellEscapePosix(tmuxRestartLoginShellBootstrap),
     ];
     DiagnosticsLogService.instance.info(
       'tmux.action',
@@ -2142,6 +2209,8 @@ class TmuxService implements RemoteMultiplexerService {
     TmuxWindowSnapshotEvent event,
   ) => TmuxWindowSnapshotEvent(
     _suppressWindowSwitchRedrawActivity(key, [event.window]).single,
+    orderRevision: event.orderRevision,
+    authoritativeAgentMetadata: event.authoritativeAgentMetadata,
   );
 
   void _applyCachedWindowSnapshot(
@@ -3501,7 +3570,8 @@ const _tmuxWindowSubscriptionFormat =
     '#{pane_pid}$tmuxWindowFieldSeparator'
     '#{@flutty_agent_session_id}$tmuxWindowFieldSeparator'
     '#{@flutty_agent_session_title}$tmuxWindowFieldSeparator'
-    '#{@flutty_agent_session_confidence}';
+    '#{@flutty_agent_session_confidence}$tmuxWindowFieldSeparator'
+    '#{@flutty_agent_launch_profile}';
 
 const _tmuxControlModeClientFlags = 'ignore-size,no-output';
 const _tmuxControlModeDetachInput = 'detach-client -P\n\n';

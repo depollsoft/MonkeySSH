@@ -657,6 +657,34 @@ List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
   return words;
 }
 
+/// POSIX shell bootstrap executed under `/bin/sh -c` when restarting a
+/// plain-tmux agent pane so non-POSIX `default-shell` settings (such as fish)
+/// still exec into the user's login shell cleanly.
+const tmuxRestartLoginShellBootstrap =
+    r's="${SHELL:-/bin/sh}"; [ -x "$s" ] || s=/bin/sh; exec "$s" -l';
+
+/// Returns whether [paneStartCommand] is the login-shell bootstrap that
+/// `TmuxService.restartAgentWindow` passes to `tmux respawn-pane`.
+bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
+  final trimmed = paneStartCommand?.trim();
+  if (trimmed == null || trimmed.isEmpty) return false;
+  var remaining = trimmed;
+  if (remaining.length >= 2 &&
+      ((remaining.startsWith('"') && remaining.endsWith('"')) ||
+          (remaining.startsWith("'") && remaining.endsWith("'")))) {
+    final outerWords = _splitShellWords(remaining);
+    if (outerWords.length == 1 &&
+        _whitespacePattern.hasMatch(outerWords.single)) {
+      remaining = outerWords.single.trim();
+    }
+  }
+  final words = _splitShellWords(remaining);
+  return words.length == 3 &&
+      words[0] == '/bin/sh' &&
+      words[1] == '-c' &&
+      words[2] == tmuxRestartLoginShellBootstrap;
+}
+
 /// Resolves the launch profile to preserve when restarting a plain-tmux
 /// [tool] pane from its [paneStartCommand].
 ///
@@ -665,18 +693,32 @@ List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
 /// OpenClaw), returns `determinable: true` only when [paneStartCommand]
 /// directly invokes [tool] without shell chaining, leading environment
 /// assignments, unresolved shell expansions, or ambiguous/invalid profile
-/// flags; otherwise returns `determinable: false` so callers withhold restart
-/// rather than dropping or misreading a profile.
+/// flags — or when [paneStartCommand] is blank or the restart login-shell
+/// bootstrap and [fallbackLaunchProfile] recorded a valid profile for [tool].
+/// Otherwise returns `determinable: false` so callers withhold restart rather
+/// than dropping or misreading a profile.
 ({bool determinable, String? launchProfile}) resolveTerminalAgentLaunchProfile(
   AgentLaunchTool tool,
-  String? paneStartCommand,
-) {
+  String? paneStartCommand, {
+  TmuxAgentLaunchProfile? fallbackLaunchProfile,
+}) {
   final profileConfig = agentDescriptorFor(tool).launchProfile;
   if (profileConfig == null) {
     return (determinable: true, launchProfile: null);
   }
   final trimmed = paneStartCommand?.trim();
-  if (trimmed == null || trimmed.isEmpty) {
+  if (trimmed == null ||
+      trimmed.isEmpty ||
+      isTmuxRestartLoginShellCommand(trimmed)) {
+    if (fallbackLaunchProfile != null && fallbackLaunchProfile.tool == tool) {
+      final profile = fallbackLaunchProfile.profile;
+      if (profile == null ||
+          (profile.trim() == profile &&
+              !profile.startsWith('-') &&
+              isValidAgentLaunchProfileName(profile))) {
+        return (determinable: true, launchProfile: profile);
+      }
+    }
     return (determinable: false, launchProfile: null);
   }
 

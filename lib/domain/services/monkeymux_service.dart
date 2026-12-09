@@ -2548,6 +2548,7 @@ class MonkeyMuxService
         state.observer?.emitProjectedWindowList(
           displayed,
           orderRevision: state.layoutController.confirmedOrderRevision,
+          authoritativeAgentMetadata: true,
         );
       }
     });
@@ -3370,6 +3371,7 @@ class _MonkeyMuxWindowChangeObserver {
     int? orderRevision,
     String? appliedRequestId,
     bool allowEmpty = false,
+    bool authoritativeAgentMetadata = false,
   }) {
     if (_disposed || _controller.isClosed || (!allowEmpty && windows.isEmpty)) {
       return;
@@ -3379,6 +3381,7 @@ class _MonkeyMuxWindowChangeObserver {
         windows,
         orderRevision: orderRevision,
         appliedRequestId: appliedRequestId,
+        authoritativeAgentMetadata: authoritativeAgentMetadata,
       ),
     );
   }
