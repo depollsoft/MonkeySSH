@@ -409,7 +409,7 @@ class _MockMonetizationService extends Mock implements MonetizationService {}
 class _MockAgentManagementService extends Mock
     implements AgentManagementService {
   @override
-  Stream<({int connectionId, Map<String, String> versions})>
+  Stream<({int connectionId, Map<String, String?> versions})>
   get installedVersionsStream => const Stream.empty();
 
   @override

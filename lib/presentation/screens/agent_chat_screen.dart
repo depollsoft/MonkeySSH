@@ -470,7 +470,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   bool _restartingSession = false;
   String? _installedAgentVersion;
   String? _dismissedOutdatedOfferKey;
-  StreamSubscription<({int connectionId, Map<String, String> versions})>?
+  StreamSubscription<({int connectionId, Map<String, String?> versions})>?
   _installedVersionsSub;
   Timer? _outdatedVersionRefreshTimer;
 
@@ -661,6 +661,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
     _openChats
       ..remove(_key, _isOnScreen)
       ..add(next, _isOnScreen);
+    if (next.hostId != _key.hostId || next.providerId != _key.providerId) {
+      _installedAgentVersion = null;
+    }
     _key = next;
     _syncProviderChatAdapter();
     _stickyPromptVisible = false;
@@ -4658,15 +4661,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
   }
 
   void _onInstalledVersionsEvent(
-    ({int connectionId, Map<String, String> versions}) event,
+    ({int connectionId, Map<String, String?> versions}) event,
   ) {
     if (!mounted) return;
     final connectionId = _currentConnectionId();
     if (connectionId == null || event.connectionId != connectionId) return;
     final definition = agentAcpRuntimeDefinitionForProviderId(_key.providerId);
-    if (definition == null) return;
+    if (definition == null || !event.versions.containsKey(definition.id)) {
+      return;
+    }
     final nextVersion = event.versions[definition.id];
-    if (nextVersion != null && nextVersion != _installedAgentVersion) {
+    if (nextVersion != _installedAgentVersion) {
       setState(() => _installedAgentVersion = nextVersion);
     }
   }
@@ -4727,7 +4732,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           .then((probed) {
             if (!mounted ||
                 _key != keySnapshot ||
-                probed == null ||
                 probed == _installedAgentVersion) {
               return;
             }

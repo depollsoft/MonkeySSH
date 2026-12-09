@@ -467,10 +467,11 @@ class TmuxService implements RemoteMultiplexerService {
   Future<Set<AgentLaunchTool>> _refreshInstalledAgentTools(
     SshSession session, {
     SshExecPriority priority = SshExecPriority.normal,
+    bool forceRefresh = false,
   }) {
     final state = _stateFor(session.connectionId);
     final existingRequest = state.installedAgentToolsRequest;
-    if (existingRequest != null) {
+    if (existingRequest != null && !forceRefresh) {
       DiagnosticsLogService.instance.debug(
         'tmux.agent',
         'tool_detection_join',
@@ -1888,6 +1889,10 @@ class TmuxService implements RemoteMultiplexerService {
       startInYoloMode: startInYoloMode,
     );
     if (tool.needsExecutableProbe) {
+      // Refresh executable detection while the original pane is still intact so
+      // an upgrade that installs a newer preferred alias (e.g. opencode2) is
+      // picked up instead of reusing the pre-upgrade cached command name.
+      await _refreshInstalledAgentTools(session, forceRefresh: true);
       final executable = _cachedPreferredAgentToolExecutable(session, tool);
       if (executable != null && executable != tool.commandName) {
         if (hasDefaultAgentExecutable(resumeCommand, tool)) {

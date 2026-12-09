@@ -29,16 +29,16 @@ import '../support/memory_settings_service.dart';
 
 class _FakeAgentManagementService extends Fake
     implements AgentManagementService {
-  final StreamController<({int connectionId, Map<String, String> versions})>
+  final StreamController<({int connectionId, Map<String, String?> versions})>
   controller =
       StreamController<
-        ({int connectionId, Map<String, String> versions})
+        ({int connectionId, Map<String, String?> versions})
       >.broadcast();
 
   String? installedVersion;
 
   @override
-  Stream<({int connectionId, Map<String, String> versions})>
+  Stream<({int connectionId, Map<String, String?> versions})>
   get installedVersionsStream => controller.stream;
 
   @override
@@ -55,7 +55,7 @@ class _FakeAgentManagementService extends Fake
     SshExecPriority priority = SshExecPriority.low,
   }) async => installedVersion;
 
-  void emitVersion(int connectionId, String definitionId, String version) {
+  void emitVersion(int connectionId, String definitionId, String? version) {
     installedVersion = version;
     controller.add((
       connectionId: connectionId,
@@ -459,6 +459,22 @@ void main() {
         );
 
         // An even newer installed version re-offers gently.
+        agentManagement.emitVersion(9, 'cli:copilot', '0.0.420');
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('agent-outdated-restart-banner')),
+          findsOneWidget,
+        );
+
+        // Removing the executable emits null and hides the restart offer.
+        agentManagement.emitVersion(9, 'cli:copilot', null);
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('agent-outdated-restart-banner')),
+          findsNothing,
+        );
+
+        // Reinstalling the newer version restores the offer.
         agentManagement.emitVersion(9, 'cli:copilot', '0.0.420');
         await tester.pump();
         expect(

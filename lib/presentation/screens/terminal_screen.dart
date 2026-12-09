@@ -1384,7 +1384,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   final _terminalBaselineTracker = TerminalAgentVersionBaselineTracker();
   String? _dismissedTerminalOutdatedOfferKey;
   bool _restartingTerminalWindow = false;
-  StreamSubscription<({int connectionId, Map<String, String> versions})>?
+  StreamSubscription<({int connectionId, Map<String, String?> versions})>?
   _terminalInstalledVersionsSub;
   Timer? _terminalIdleOfferTimer;
   Timer? _terminalOutdatedRefreshTimer;
@@ -15467,24 +15467,36 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _agentUpdateRuntimes[session] = List.unmodifiable(runtimes);
     if (_connectionId == session.connectionId) {
       for (final runtime in runtimes) {
+        if (runtime.status == AgentRuntimeStatus.checking ||
+            runtime.status == AgentRuntimeStatus.failed) {
+          continue;
+        }
         final version = parseAgentVersion(runtime.installedVersion ?? '');
         if (version != null) {
           _terminalInstalledAgentVersions[runtime.definition.id] = version;
+        } else {
+          _terminalInstalledAgentVersions.remove(runtime.definition.id);
         }
       }
+      _syncTerminalBaselines();
       _evaluateAndProbeActiveTerminalWindow(session, _activeTerminalMuxWindow);
     }
     if (mounted && _connectionId == session.connectionId) setState(() {});
   }
 
   void _onTerminalInstalledVersionsEvent(
-    ({int connectionId, Map<String, String> versions}) event,
+    ({int connectionId, Map<String, String?> versions}) event,
   ) {
     if (!mounted || _connectionId != event.connectionId) return;
     var changed = false;
     for (final entry in event.versions.entries) {
-      if (_terminalInstalledAgentVersions[entry.key] != entry.value) {
-        _terminalInstalledAgentVersions[entry.key] = entry.value;
+      final next = entry.value;
+      if (next == null) {
+        if (_terminalInstalledAgentVersions.remove(entry.key) != null) {
+          changed = true;
+        }
+      } else if (_terminalInstalledAgentVersions[entry.key] != next) {
+        _terminalInstalledAgentVersions[entry.key] = next;
         changed = true;
       }
     }
@@ -15605,12 +15617,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               forceRefresh: forceProbe,
             )
             .then((probed) {
-              if (!mounted || _connectionId != connectionId || probed == null) {
+              if (!mounted || _connectionId != connectionId) {
                 return;
               }
-              final changed =
-                  _terminalInstalledAgentVersions[definition.id] != probed;
-              _terminalInstalledAgentVersions[definition.id] = probed;
+              final bool changed;
+              if (probed == null) {
+                changed =
+                    _terminalInstalledAgentVersions.remove(definition.id) !=
+                    null;
+              } else {
+                changed =
+                    _terminalInstalledAgentVersions[definition.id] != probed;
+                _terminalInstalledAgentVersions[definition.id] = probed;
+              }
               _syncTerminalBaselines();
               if (changed) {
                 setState(() {});
@@ -15727,13 +15746,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           extraFlags: _activeTmuxExtraFlags,
         );
       }
-      _terminalBaselineTracker.invalidateWindow(active.stableKey);
+      if (_terminalOutdatedConnectionId == session.connectionId) {
+        _terminalBaselineTracker.invalidateWindow(active.stableKey);
+      }
       if (!mounted) return;
+      final stillOnOriginalWindow =
+          _connectionId == session.connectionId &&
+          _activeTerminalMuxWindow?.stableKey == active.stableKey;
       setState(() {
-        if (restartedWindow != null) {
+        if (restartedWindow != null &&
+            restartedWindow.isActive &&
+            stillOnOriginalWindow) {
           _activeTerminalMuxWindow = restartedWindow;
         }
-        _dismissedTerminalOutdatedOfferKey = null;
+        if (stillOnOriginalWindow ||
+            _dismissedTerminalOutdatedOfferKey == offer.dismissalKey) {
+          _dismissedTerminalOutdatedOfferKey = null;
+        }
         _restartingTerminalWindow = false;
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -15743,7 +15772,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ),
         ),
       );
-      _focusKeyboardInput();
+      if (_connectionId == session.connectionId &&
+          _activeNativeAcpSessionKey == null) {
+        _focusKeyboardInput();
+      }
     } on Object {
       if (!mounted) return;
       setState(() => _restartingTerminalWindow = false);

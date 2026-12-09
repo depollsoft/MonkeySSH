@@ -907,15 +907,16 @@ class AgentManagementService {
   _installedVersionCache = {};
   final Map<(int, String), Future<String?>> _inFlightInstalledVersionProbes =
       {};
-  final StreamController<({int connectionId, Map<String, String> versions})>
+  final StreamController<({int connectionId, Map<String, String?> versions})>
   _installedVersionsController =
       StreamController<
-        ({int connectionId, Map<String, String> versions})
+        ({int connectionId, Map<String, String?> versions})
       >.broadcast();
 
-  /// Emits normalized installed versions whenever a runtime probe or update
-  /// refreshes one or more runtimes on a connection.
-  Stream<({int connectionId, Map<String, String> versions})>
+  /// Emits normalized installed versions (or `null` when a confirmed probe
+  /// finds an executable removed or unparseable) whenever a runtime probe or
+  /// update refreshes one or more runtimes on a connection.
+  Stream<({int connectionId, Map<String, String?> versions})>
   get installedVersionsStream => _installedVersionsController.stream;
   final Map<int, AgentHostRuntimeSnapshot> _hostRuntimeCache = {};
   final Map<
@@ -1908,10 +1909,10 @@ class AgentManagementService {
       checkedAt: _now(),
       version: normalized,
     );
-    if (normalized != null && !_installedVersionsController.isClosed) {
+    if (!_installedVersionsController.isClosed) {
       _installedVersionsController.add((
         connectionId: connectionId,
-        versions: Map<String, String>.unmodifiable({definitionId: normalized}),
+        versions: Map<String, String?>.unmodifiable({definitionId: normalized}),
       ));
     }
   }
@@ -1921,7 +1922,7 @@ class AgentManagementService {
     List<AgentRuntimeInfo> runtimes,
   ) {
     final checkedAt = _now();
-    final versions = <String, String>{};
+    final versions = <String, String?>{};
     for (final runtime in runtimes) {
       if (runtime.status == AgentRuntimeStatus.checking ||
           runtime.status == AgentRuntimeStatus.failed) {
@@ -1932,14 +1933,12 @@ class AgentManagementService {
         checkedAt: checkedAt,
         version: normalized,
       );
-      if (normalized != null) {
-        versions[runtime.definition.id] = normalized;
-      }
+      versions[runtime.definition.id] = normalized;
     }
     if (versions.isNotEmpty && !_installedVersionsController.isClosed) {
       _installedVersionsController.add((
         connectionId: connectionId,
-        versions: Map<String, String>.unmodifiable(versions),
+        versions: Map<String, String?>.unmodifiable(versions),
       ));
     }
   }

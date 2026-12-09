@@ -341,18 +341,20 @@ void main() {
     test('probes locally without Pro gate, caches, and emits stream', () async {
       final client = MockSshClient();
       var execCount = 0;
+      String? reportedPath = '/usr/local/bin/claude';
       var reportedVersion = '2.1.50';
       when(() => client.isClosed).thenReturn(false);
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((_) async {
-            execCount++;
-            return _execOutput(
-              '__monkeyssh_agent_runtime__=cli:claude\n'
-              '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-              '__monkeyssh_agent_version__=$reportedVersion (Claude Code)\n'
-              '__monkeyssh_agent_runtime_end__\n',
-            );
-          });
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        _,
+      ) async {
+        execCount++;
+        return _execOutput(
+          '__monkeyssh_agent_runtime__=cli:claude\n'
+          '__monkeyssh_agent_path__=${reportedPath ?? ''}\n'
+          '__monkeyssh_agent_version__=${reportedPath == null ? '' : '$reportedVersion (Claude Code)'}\n'
+          '__monkeyssh_agent_runtime_end__\n',
+        );
+      });
 
       final service = AgentManagementService(
         _MockDiscovery(),
@@ -372,7 +374,7 @@ void main() {
       final claude = agentCliRuntimeDefinitionForTool(
         AgentLaunchTool.claudeCode,
       )!;
-      final events = <({int connectionId, Map<String, String> versions})>[];
+      final events = <({int connectionId, Map<String, String?> versions})>[];
       final sub = service.installedVersionsStream.listen(events.add);
       addTearDown(sub.cancel);
 
@@ -395,8 +397,29 @@ void main() {
       );
       expect(refreshed, '2.1.55');
       expect(execCount, 2);
+
+      // Removing the executable emits a null invalidation so screens clear
+      // stale restart offers.
+      reportedPath = null;
+      final removed = await service.probeInstalledVersion(
+        session,
+        claude,
+        forceRefresh: true,
+      );
+      expect(removed, isNull);
+      expect(service.cachedInstalledVersion(session, claude), isNull);
+      expect(execCount, 3);
       await Future<void>.delayed(Duration.zero);
-      expect(events.map((e) => e.versions['cli:claude']), ['2.1.50', '2.1.55']);
+      expect(events.map((e) => e.versions.containsKey('cli:claude')), [
+        true,
+        true,
+        true,
+      ]);
+      expect(events.map((e) => e.versions['cli:claude']), [
+        '2.1.50',
+        '2.1.55',
+        null,
+      ]);
     });
   });
 
@@ -730,23 +753,87 @@ void main() {
           startInYoloMode: false,
         );
 
-        expect(executedCommands, hasLength(2));
+        expect(executedCommands, hasLength(3));
+        expect(executedCommands[0], contains('command -v'));
         expect(
-          executedCommands.first,
+          executedCommands[1],
           contains("respawn-pane -k -t '@2' -c '/srv/app'"),
         );
-        expect(executedCommands.first, contains(r'exec "$s" -l'));
-        expect(executedCommands.first, isNot(contains('claude')));
-        expect(executedCommands.last, contains("send-keys -t '@2'"));
-        expect(executedCommands.last, contains('claude --resume'));
+        expect(executedCommands[1], contains(r'exec "$s" -l'));
+        expect(executedCommands[1], isNot(contains('claude')));
+        expect(executedCommands[2], contains("send-keys -t '@2'"));
+        expect(executedCommands[2], contains('claude --resume'));
         expect(
-          executedCommands.last,
+          executedCommands[2],
           contains('11111111-1111-4111-8111-111111111111'),
         );
-        expect(executedCommands.last, contains('|| claude'));
-        expect(executedCommands.last, contains('Enter'));
+        expect(executedCommands[2], contains('|| claude'));
+        expect(executedCommands[2], contains('Enter'));
       },
     );
+
+    test('refreshes executable detection before respawn-pane for probeable tools', () async {
+      final executedCommands = <String>[];
+      var detectedBinaries = '/usr/local/bin/opencode\n';
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final cmd = invocation.positionalArguments.first as String;
+            executedCommands.add(cmd);
+            if (cmd.contains('command -v')) {
+              return _execOutput(
+                '$detectedBinaries\n__flutty_tmux_exec_done__:0\n',
+              );
+            }
+            return _execOutput('__flutty_tmux_exec_done__:0\n');
+          });
+      final session = SshSession(
+        connectionId: 92,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      // Populate cache before upgrade (only v1 `opencode` is installed).
+      await tmux.detectInstalledAgentTools(session);
+      executedCommands.clear();
+
+      // Upgrade installs preferred `opencode2`.
+      detectedBinaries = '/usr/local/bin/opencode\n/usr/local/bin/opencode2\n';
+
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: const TmuxWindow(
+          id: '@3',
+          index: 3,
+          name: 'opencode',
+          isActive: true,
+          currentPath: '/srv/app',
+          agentTool: AgentLaunchTool.openCode,
+          activeAgentSessionId: 'ses_abc123',
+        ),
+        startInYoloMode: false,
+      );
+
+      expect(executedCommands, hasLength(3));
+      // Fresh executable detection runs BEFORE respawn-pane destroys the pane.
+      expect(executedCommands[0], contains('command -v'));
+      expect(
+        executedCommands[1],
+        contains("respawn-pane -k -t '@3' -c '/srv/app'"),
+      );
+      expect(executedCommands[2], contains("send-keys -t '@3'"));
+      expect(executedCommands[2], contains('opencode2'));
+      expect(executedCommands[2], contains('ses_abc123'));
+    });
   });
 
   group('resolveBuiltinAcpRestartLaunchArgv', () {
