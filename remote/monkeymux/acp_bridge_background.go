@@ -335,8 +335,10 @@ func (t *acpBackgroundTracker) observeTerminalExit(sessionID, terminalID string)
 		}
 	}
 	// A command whose call aged out of the tracked calls: its terminal
-	// carries the call's id.
-	if !matched && t.removeCommand(acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}) {
+	// carries the call's id. A call still tracked showed another terminal,
+	// so this exit is not its own.
+	fallback := acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}
+	if _, tracked := t.calls[fallback]; !matched && !tracked && t.removeCommand(fallback) {
 		changed = true
 	}
 	return changed

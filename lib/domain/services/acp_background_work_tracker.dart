@@ -420,8 +420,10 @@ class AcpBackgroundWorkTracker {
           id,
     ];
     // A command whose call aged out of the tracked calls: its terminal
-    // carries the call's id.
-    if (ids.isEmpty) ids.add(acpScopedToolId(scope, terminalId));
+    // carries the call's id. A call still tracked showed another terminal,
+    // so this exit is not its own.
+    final fallback = acpScopedToolId(scope, terminalId);
+    if (ids.isEmpty && !_calls.containsKey(fallback)) ids.add(fallback);
     final commands = Map.of(_state.commands);
     for (final id in ids) {
       if (commands.remove(id) != null) {

@@ -164,6 +164,40 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         );
         expect(harness.tracker.state.commands.keys, ['toolu_bg']);
       });
+
+      test('ends only on the terminal its call names', () {
+        Map<String, Object?> exitOf(String terminalId) => {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': terminalId,
+          'exitStatus': <String, Object?>{},
+        };
+        final harness = _Harness()
+          ..feed([
+            {
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'call-1',
+              'name': 'Bash',
+              'status': 'pending',
+              'kind': 'execute',
+              'content': [
+                {'type': 'terminal', 'terminalId': 'display-2'},
+              ],
+              'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+            },
+            {
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'call-1',
+              'status': 'completed',
+            },
+          ], promptOpen: true);
+        expect(harness.tracker.state.commands.keys, ['call-1']);
+
+        expect(harness.feed([exitOf('call-1')]), isFalse);
+        expect(harness.tracker.state.commands.keys, ['call-1']);
+
+        expect(harness.feed([exitOf('display-2')]), isTrue);
+        expect(harness.tracker.state.commands, isEmpty);
+      });
     });
 
     test('a stop request naming the task ends the command', () {

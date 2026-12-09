@@ -920,4 +920,19 @@ func TestAcpBackgroundWorkEndsCommandOnDisplayTerminalExit(t *testing.T) {
 			t.Fatalf("a cleared exit or another terminal's exit must not end the command, got %v", got)
 		}
 	})
+
+	t.Run("only the terminal a call names ends it", func(t *testing.T) {
+		t.Parallel()
+		bridge := newBridge("bg-term-named")
+		bgPublish(t, bridge, update("root", `{"toolCallId":"call-1","name":"Bash","status":"pending","kind":"execute","content":[{"type":"terminal","terminalId":"display-2"}],"rawInput":{"command":"sleep 8","run_in_background":true},"sessionUpdate":"tool_call_update"}`))
+		bgPublish(t, bridge, update("root", `{"toolCallId":"call-1","status":"completed","sessionUpdate":"tool_call_update"}`))
+		bgPublish(t, bridge, update("root", `{"sessionUpdate":"terminal_update","terminalId":"call-1","exitStatus":{}}`))
+		if got := commandIDs(bridge); len(got) != 1 || got[0] != "root/call-1" {
+			t.Fatalf("an exit of a terminal the call does not show must not end it, got %v", got)
+		}
+		bgPublish(t, bridge, update("root", `{"sessionUpdate":"terminal_update","terminalId":"display-2","exitStatus":{}}`))
+		if got := commandIDs(bridge); len(got) != 0 {
+			t.Fatalf("the exit of the call's own terminal should end it, got %v", got)
+		}
+	})
 }
