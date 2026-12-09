@@ -33,8 +33,12 @@ import 'windows_remote_powershell.dart';
 export '../models/monkeymux_acp_bridge.dart' show isValidMonkeyMuxAcpBridgeId;
 
 const _metadataMaxBytes = 64 * 1024;
+const _helperErrorStderrMaxBytes = 4 * 1024;
 const _maxBridgeListEntries = 1024;
 const _helperTimeout = Duration(seconds: 15);
+const _defaultLegacyStopWaitTimeout = Duration(seconds: 5);
+const _defaultLegacyStopWaitPollInterval = Duration(milliseconds: 100);
+const _acpBridgeStopTimeoutMessage = 'ACP bridge did not stop';
 const _wireInputByteBudget = 32 * 1024;
 const _wireInputTimeBudget = Duration(milliseconds: 4);
 
@@ -981,17 +985,23 @@ final class MonkeyMuxAcpBridgeService {
     DiagnosticsLogger? diagnostics,
     String? deviceLabel,
     String? clientToken,
+    Duration legacyStopWaitTimeout = _defaultLegacyStopWaitTimeout,
+    Duration legacyStopWaitPollInterval = _defaultLegacyStopWaitPollInterval,
   }) : _installer = installer,
        _monkeyMuxService = monkeyMuxService,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance,
        _deviceLabel = deviceLabel,
-       _clientToken = clientToken ?? _newClientToken();
+       _clientToken = clientToken ?? _newClientToken(),
+       _legacyStopWaitTimeout = legacyStopWaitTimeout,
+       _legacyStopWaitPollInterval = legacyStopWaitPollInterval;
 
   final MonkeyMuxInstallerService _installer;
   final MonkeyMuxService? _monkeyMuxService;
   final DiagnosticsLogger _diagnostics;
   String? _deviceLabel;
   final String _clientToken;
+  final Duration _legacyStopWaitTimeout;
+  final Duration _legacyStopWaitPollInterval;
 
   String get _resolvedDeviceLabel => _deviceLabel ??= currentAcpDeviceLabel();
 
@@ -1197,12 +1207,97 @@ final class MonkeyMuxAcpBridgeService {
   }
 
   /// Explicitly stops the remote provider and bridge.
-  Future<void> stop(SshSession session, String bridgeId) async {
+  ///
+  /// When [waitForExit] is true, waits until the remote bridge and its
+  /// provider process have exited and released their runtime lock before
+  /// returning, throwing [MonkeyMuxAcpBridgeErrorKind.stopTimeout] if the old
+  /// process does not exit in time.
+  Future<void> stop(
+    SshSession session,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {
     _validateBridgeId(bridgeId);
     final installation = await _installer.ensureInstalled(
       session,
       priority: SshExecPriority.normal,
     );
+    if (!waitForExit) {
+      await _sendStopRequest(session, installation, bridgeId);
+      _diagnostics.info(
+        'acp.bridge',
+        'stop_success',
+        fields: {'connectionId': session.connectionId, 'bridgeId': bridgeId},
+      );
+      return;
+    }
+
+    final result = await _runCommandResult(
+      session,
+      _buildHelperCommand(installation, ['acp', 'stop', '--wait', bridgeId]),
+    );
+    if (result.timedOut) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+        'The previous agent process did not finish stopping in time.',
+      );
+    }
+    final succeeded =
+        result.exitCode == 0 ||
+        (result.exitCode == null && result.stdout.isNotEmpty);
+    if (succeeded) {
+      if (result.stdout.isEmpty) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperProcess,
+          'The helper closed without a response.',
+        );
+      }
+      final message = _decodeSingleFrame(
+        result.stdout,
+        maxBytes: _metadataMaxBytes,
+      );
+      _requireType(message, 'stopped');
+      if (_readBridgeId(message['bridgeId']) != bridgeId) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.invalidFrame,
+          'The helper stopped a different bridge.',
+        );
+      }
+      _diagnostics.info(
+        'acp.bridge',
+        'stop_success',
+        fields: {
+          'connectionId': session.connectionId,
+          'bridgeId': bridgeId,
+          'waited': true,
+        },
+      );
+      return;
+    }
+    if (_isLegacyStopWaitUsageError(
+      result,
+      isWindows: installation.isWindows,
+    )) {
+      await _stopAndWaitLegacy(session, installation, bridgeId);
+      return;
+    }
+    if (result.stderr.contains(_acpBridgeStopTimeoutMessage)) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+        'The previous agent process did not finish stopping in time.',
+      );
+    }
+    throw const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.helperProcess,
+      'The helper command failed.',
+    );
+  }
+
+  Future<void> _sendStopRequest(
+    SshSession session,
+    MonkeyMuxInstallation installation,
+    String bridgeId,
+  ) async {
     final message = await _runHelper(session, installation, [
       'acp',
       'stop',
@@ -1215,11 +1310,69 @@ final class MonkeyMuxAcpBridgeService {
         'The helper stopped a different bridge.',
       );
     }
-    _diagnostics.info(
-      'acp.bridge',
-      'stop_success',
-      fields: {'connectionId': session.connectionId, 'bridgeId': bridgeId},
+  }
+
+  Future<void> _stopAndWaitLegacy(
+    SshSession session,
+    MonkeyMuxInstallation installation,
+    String bridgeId,
+  ) async {
+    await _sendStopRequest(session, installation, bridgeId);
+    final probeCommand = _buildLegacyBridgeFilesProbeCommand(
+      bridgeId,
+      isWindows: installation.isWindows,
     );
+    final elapsed = Stopwatch()..start();
+    while (true) {
+      final result = await _runCommandResult(session, probeCommand);
+      if (!result.timedOut &&
+          (result.exitCode == 0 ||
+              (result.exitCode == null && result.stdout.isNotEmpty))) {
+        final status = const Utf8Decoder(allowMalformed: true)
+            .convert(result.stdout)
+            .trim();
+        if (status == 'gone') {
+          _diagnostics.info(
+            'acp.bridge',
+            'stop_success',
+            fields: {
+              'connectionId': session.connectionId,
+              'bridgeId': bridgeId,
+              'waited': true,
+              'legacyWait': true,
+            },
+          );
+          return;
+        }
+        if (status != 'present') {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.helperProcess,
+            'The remote runtime check returned an unexpected status.',
+          );
+        }
+      } else if (!result.timedOut) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperProcess,
+          'Could not verify that the previous agent process exited.',
+        );
+      }
+      final remaining = _legacyStopWaitTimeout - elapsed.elapsed;
+      if (remaining <= Duration.zero) {
+        _diagnostics.warning(
+          'acp.bridge',
+          'legacy_stop_wait_timeout',
+          fields: {'connectionId': session.connectionId, 'bridgeId': bridgeId},
+        );
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+          'The previous agent process did not finish stopping in time.',
+        );
+      }
+      final pollDelay = _legacyStopWaitPollInterval > Duration.zero
+          ? _legacyStopWaitPollInterval
+          : const Duration(milliseconds: 1);
+      await Future<void>.delayed(remaining < pollDelay ? remaining : pollDelay);
+    }
   }
 
   /// Creates a reconnecting ACP byte transport for an existing bridge.
@@ -1345,6 +1498,218 @@ final class MonkeyMuxAcpBridgeService {
       channel.close();
     }
   }
+
+  Future<_HelperExecResult> _runCommandResult(
+    SshSession session,
+    String command, {
+    SshExecPriority priority = SshExecPriority.normal,
+    Duration timeout = _helperTimeout,
+  }) async {
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final mux = _monkeyMuxService;
+    try {
+      if (workspace != null && mux != null) {
+        final result = await mux.runClientCommand(
+          session,
+          workspace,
+          command,
+          priority: priority,
+        );
+        if (result.timedOut) {
+          return (
+            stdout: const <int>[],
+            stderr: _boundUtf8Text(result.output, _helperErrorStderrMaxBytes),
+            exitCode: null,
+            timedOut: true,
+          );
+        }
+        if (result.exitCode != null && result.exitCode != 0) {
+          return (
+            stdout: const <int>[],
+            stderr: _boundUtf8Text(result.output, _helperErrorStderrMaxBytes),
+            exitCode: result.exitCode,
+            timedOut: false,
+          );
+        }
+        final bytes = utf8.encode(result.output);
+        if (bytes.length > _metadataMaxBytes) {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
+            'The helper response exceeded the metadata limit.',
+          );
+        }
+        return (
+          stdout: bytes,
+          stderr: '',
+          exitCode: result.exitCode,
+          timedOut: false,
+        );
+      }
+      return await session.runQueuedExec(
+        () => _readHelperExecResult(session, command, timeout: timeout),
+        priority: priority,
+      );
+    } on MonkeyMuxAcpBridgeException {
+      rethrow;
+    } on Object catch (error) {
+      throw MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'The helper command failed (${error.runtimeType}).',
+      );
+    }
+  }
+
+  Future<_HelperExecResult> _readHelperExecResult(
+    SshSession session,
+    String command, {
+    Duration timeout = _helperTimeout,
+  }) async {
+    final channel = await openSshExec(session.execute(command), timeout);
+    final stdoutBytes = BytesBuilder(copy: false);
+    final stderrBytes = BytesBuilder(copy: false);
+    final stdoutDone = Completer<void>();
+    final stderrDone = Completer<void>();
+    final stdoutSub = channel.stdout.listen(
+      (chunk) {
+        if (stdoutBytes.length + chunk.length > _metadataMaxBytes) {
+          if (!stdoutDone.isCompleted) {
+            stdoutDone.completeError(
+              const MonkeyMuxAcpBridgeException(
+                MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
+                'The helper response exceeded the metadata limit.',
+              ),
+            );
+          }
+          return;
+        }
+        stdoutBytes.add(chunk);
+      },
+      onDone: () {
+        if (!stdoutDone.isCompleted) stdoutDone.complete();
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!stdoutDone.isCompleted) {
+          stdoutDone.completeError(error, stackTrace);
+        }
+      },
+      cancelOnError: true,
+    );
+    final stderrSub = channel.stderr.listen(
+      (chunk) {
+        final remaining = _helperErrorStderrMaxBytes - stderrBytes.length;
+        if (remaining <= 0) return;
+        if (chunk.length <= remaining) {
+          stderrBytes.add(chunk);
+        } else {
+          stderrBytes.add(Uint8List.sublistView(chunk, 0, remaining));
+        }
+      },
+      onDone: () {
+        if (!stderrDone.isCompleted) stderrDone.complete();
+      },
+      onError: (Object _) {
+        if (!stderrDone.isCompleted) stderrDone.complete();
+      },
+      cancelOnError: true,
+    );
+    var finished = false;
+    try {
+      await Future.wait<void>([
+        stdoutDone.future,
+        stderrDone.future,
+        channel.done,
+      ], eagerError: true).timeout(timeout);
+      finished = true;
+    } on TimeoutException {
+      return (
+        stdout: stdoutBytes.takeBytes(),
+        stderr: const Utf8Decoder(allowMalformed: true)
+            .convert(stderrBytes.takeBytes()),
+        exitCode: null,
+        timedOut: true,
+      );
+    } finally {
+      await stdoutSub.cancel();
+      await stderrSub.cancel();
+      if (finished) {
+        channel.close();
+      } else {
+        await closeAbandonedSshExec(channel, grace: Duration.zero);
+      }
+    }
+    return (
+      stdout: stdoutBytes.takeBytes(),
+      stderr: const Utf8Decoder(allowMalformed: true)
+          .convert(stderrBytes.takeBytes()),
+      exitCode: channel.exitCode,
+      timedOut: false,
+    );
+  }
+}
+
+typedef _HelperExecResult = ({
+  List<int> stdout,
+  String stderr,
+  int? exitCode,
+  bool timedOut,
+});
+
+bool _isLegacyStopWaitUsageError(
+  _HelperExecResult result, {
+  required bool isWindows,
+}) =>
+    result.stdout.isEmpty &&
+    (result.exitCode == null ||
+        result.exitCode == 2 ||
+        (isWindows && result.exitCode == 1)) &&
+    result.stderr.contains('usage: monkeymux acp') &&
+    !result.stderr.contains('stop [--wait]');
+
+String _boundUtf8Text(String text, int maxBytes) {
+  final bytes = utf8.encode(text);
+  if (bytes.length <= maxBytes) return text;
+  return const Utf8Decoder(allowMalformed: true)
+      .convert(Uint8List.sublistView(bytes, 0, maxBytes));
+}
+
+String _buildLegacyBridgeFilesProbeCommand(
+  String bridgeId, {
+  required bool isWindows,
+}) {
+  if (isWindows) {
+    final socketName = 'monkeymux-acp-$bridgeId.sock';
+    final lifetimeName = 'monkeymux-acp-$bridgeId.alive';
+    final script = [
+      r"$ErrorActionPreference='Stop';",
+      r'$r=$env:XDG_RUNTIME_DIR;',
+      r"if(-not [string]::IsNullOrWhiteSpace($r)){$d=Join-Path (Join-Path $r 'monkeyssh') 'monkeymux'}",
+      r" elseif(-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)){$d=Join-Path (Join-Path $env:USERPROFILE '.monkeyssh') 'run'}",
+      ' else{exit 2};',
+      r'if(-not (Test-Path -LiteralPath $d -PathType Container)){exit 3};',
+      '\$s=${powerShellSingleQuote(socketName)};',
+      '\$l=${powerShellSingleQuote(lifetimeName)};',
+      r'$names=@(Get-ChildItem -LiteralPath $d -Force -Name);',
+      r"if(($names -contains $s) -or ($names -contains $l)){'present'}else{'gone'}",
+    ].join();
+    return buildWindowsPowerShellCommand(script);
+  }
+  const script =
+      r'case "${XDG_RUNTIME_DIR:-}" in '
+      r'*[![:space:]]*) d="$XDG_RUNTIME_DIR/monkeyssh/monkeymux" ;; '
+      r'*) [ -n "${HOME:-}" ] || exit 2; d="$HOME/.monkeyssh/run" ;; '
+      'esac; '
+      r'[ -d "$d" ] && [ -x "$d" ] || exit 3; '
+      r's="$d/monkeymux-acp-$1.sock"; '
+      r'l="$d/monkeymux-acp-$1.alive"; '
+      r'if [ -e "$s" ] || [ -L "$s" ] || [ -e "$l" ] || [ -L "$l" ]; then '
+      r"printf 'present\n'; else printf 'gone\n'; fi";
+  return buildMonkeyMuxLoginShellSafeCommand([
+    '/bin/sh',
+    '-c',
+    script,
+    'monkeyssh',
+    bridgeId,
+  ]);
 }
 
 /// The byte pipe a transport attachment uses to reach its bridge.

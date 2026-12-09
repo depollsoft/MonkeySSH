@@ -415,7 +415,11 @@ final class _FakeConnector implements AcpBridgeConnector {
   ) async => _bridgeMetadata(bridgeId);
 
   @override
-  Future<void> stopBridge(int hostId, String bridgeId) async {}
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {}
 
   @override
   Future<String> resolveWorkingDirectory(

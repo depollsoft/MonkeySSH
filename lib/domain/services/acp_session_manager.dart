@@ -251,8 +251,6 @@ class AcpSessionManager {
     DateTime Function() clock = DateTime.now,
     Duration detachedTurnPollInterval = const Duration(seconds: 3),
     Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
-    Duration legacyBridgeStopTimeout = const Duration(seconds: 5),
-    Duration legacyBridgeStopPollInterval = const Duration(milliseconds: 100),
     Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
@@ -270,8 +268,6 @@ class AcpSessionManager {
        _clock = clock,
        _detachedTurnPollInterval = detachedTurnPollInterval,
        _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
-       _legacyBridgeStopTimeout = legacyBridgeStopTimeout,
-       _legacyBridgeStopPollInterval = legacyBridgeStopPollInterval,
        _authStatusRefreshWait = authStatusRefreshWait,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
@@ -292,8 +288,6 @@ class AcpSessionManager {
   final DateTime Function() _clock;
   final Duration _detachedTurnPollInterval;
   final Duration? _sessionLoadReplayIdleGap;
-  final Duration _legacyBridgeStopTimeout;
-  final Duration _legacyBridgeStopPollInterval;
   final Duration _authStatusRefreshWait;
   final String Function() _idempotencyKeyFactory;
 
@@ -1987,10 +1981,11 @@ class AcpSessionManager {
           }
         }
         try {
-          await _stopAll([key], stopRemoteBridges: !replaceInPlace);
-          if (!replaceInPlace) {
-            await _waitForRemoteBridgeExit(key.hostId, key.bridgeId);
-          }
+          await _stopAll(
+            [key],
+            stopRemoteBridges: !replaceInPlace,
+            waitForRemoteBridgeExit: !replaceInPlace,
+          );
         } on Object catch (error) {
           controller._endReplacement();
           reservation.release();
@@ -2180,10 +2175,11 @@ class AcpSessionManager {
           }
         }
         try {
-          await _stopAll([key], stopRemoteBridges: !replaceInPlace);
-          if (!replaceInPlace) {
-            await _waitForRemoteBridgeExit(key.hostId, key.bridgeId);
-          }
+          await _stopAll(
+            [key],
+            stopRemoteBridges: !replaceInPlace,
+            waitForRemoteBridgeExit: !replaceInPlace,
+          );
         } on Object catch (error) {
           reservation.release();
           return AcpSessionLaunchFailed(key, _mapBridgeError(error));
@@ -3932,6 +3928,7 @@ class AcpSessionManager {
   Future<void> _stopAll(
     List<AcpSessionKey> requested, {
     bool stopRemoteBridges = true,
+    bool waitForRemoteBridgeExit = false,
   }) async {
     final keys = [for (final key in requested) _currentKey(key)];
     for (final key in keys) {
@@ -3950,7 +3947,11 @@ class AcpSessionManager {
         );
         if (stopRemoteBridges && !bridgeStillUsed) {
           try {
-            await _connector.stopBridge(key.hostId, key.bridgeId);
+            await _connector.stopBridge(
+              key.hostId,
+              key.bridgeId,
+              waitForExit: waitForRemoteBridgeExit,
+            );
           } on Object catch (error) {
             _diagnostics.warning(
               'acp.manager',
@@ -3985,61 +3986,6 @@ class AcpSessionManager {
       // Sessions stopped before a later failure are already gone; publish
       // that even when the caller sees the error.
       _emit();
-    }
-  }
-
-  /// Waits until [bridgeId] disappears from `acp list` after a legacy
-  /// `acp stop` so the old provider has exited before a replacement starts on
-  /// the same session.
-  ///
-  /// `acp stop` returns once the stop command is delivered, while the bridge
-  /// keeps serving status (reporting `stopped`) until the provider process
-  /// group has finished shutting down and the bridge socket closes.
-  Future<void> _waitForRemoteBridgeExit(int hostId, String bridgeId) async {
-    final elapsed = Stopwatch()..start();
-    Object? lastError;
-    StackTrace? lastStackTrace;
-    while (true) {
-      if (_disposed) throw const AcpConnectionClosedException();
-      try {
-        final bridges = await _connector.listBridges(hostId);
-        if (_disposed) throw const AcpConnectionClosedException();
-        final stillPresent = bridges.any((bridge) => bridge.id == bridgeId);
-        if (!stillPresent) {
-          return;
-        }
-        lastError = null;
-        lastStackTrace = null;
-      } on MonkeyMuxInstallConfirmationRequiredException {
-        rethrow;
-      } on MonkeyMuxInstallDeclinedException {
-        rethrow;
-      } on Object catch (error, stackTrace) {
-        if (_disposed) throw const AcpConnectionClosedException();
-        lastError = error;
-        lastStackTrace = stackTrace;
-      }
-      final remaining = _legacyBridgeStopTimeout - elapsed.elapsed;
-      if (remaining <= Duration.zero) {
-        _diagnostics.warning(
-          'acp.manager',
-          'legacy_bridge_stop_wait_failed',
-          fields: {
-            'hostId': hostId,
-            'timedOut': lastError == null,
-            if (lastError != null) 'errorType': lastError.runtimeType,
-          },
-        );
-        if (lastError != null) {
-          Error.throwWithStackTrace(lastError, lastStackTrace!);
-        }
-        throw const _AcpBridgeStopTimeoutException();
-      }
-      final pollDelay = _legacyBridgeStopPollInterval > Duration.zero
-          ? _legacyBridgeStopPollInterval
-          : const Duration(milliseconds: 1);
-      final delay = remaining < pollDelay ? remaining : pollDelay;
-      await Future<void>.delayed(delay);
     }
   }
 
@@ -4615,15 +4561,6 @@ class AcpSessionManager {
   }
 
   AcpSessionError _mapBridgeError(Object error) {
-    if (error is _AcpBridgeStopTimeoutException) {
-      return const AcpSessionError(
-        kind: AcpSessionErrorKind.timeout,
-        message:
-            'The previous agent process did not finish stopping in time. '
-            'Reopen this chat to try again.',
-        retryable: true,
-      );
-    }
     if (error is AcpProviderSupportUnavailable) {
       return AcpSessionError(
         kind: error.probeFailed
@@ -4663,6 +4600,8 @@ class AcpSessionManager {
             AcpSessionErrorKind.keychainLocked,
           MonkeyMuxAcpBridgeErrorKind.providerExited =>
             AcpSessionErrorKind.providerExited,
+          MonkeyMuxAcpBridgeErrorKind.stopTimeout =>
+            AcpSessionErrorKind.timeout,
           MonkeyMuxAcpBridgeErrorKind.replayOverflow ||
           MonkeyMuxAcpBridgeErrorKind.sequenceGap ||
           MonkeyMuxAcpBridgeErrorKind.sshChannel ||
@@ -4677,6 +4616,7 @@ class AcpSessionManager {
             AcpSessionErrorKind.bridgeUnavailable,
         },
         retryable: switch (error.kind) {
+          MonkeyMuxAcpBridgeErrorKind.stopTimeout ||
           MonkeyMuxAcpBridgeErrorKind.sshChannel ||
           MonkeyMuxAcpBridgeErrorKind.closed => true,
           _ => false,
@@ -4693,6 +4633,9 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.providerExited ||
           MonkeyMuxAcpBridgeErrorKind.providerUnavailable =>
             'The native agent process exited.',
+          MonkeyMuxAcpBridgeErrorKind.stopTimeout =>
+            'The previous agent process did not finish stopping in time. '
+                'Try again in a moment.',
           MonkeyMuxAcpBridgeErrorKind.helperUnavailable ||
           MonkeyMuxAcpBridgeErrorKind.helperProcess => 'MonkeyMux could not start the native agent bridge. Reconnect and try again.',
           _ => 'The native agent connection was interrupted.',
@@ -4704,10 +4647,6 @@ class AcpSessionManager {
       message: 'Failed to start the agent session.',
     );
   }
-}
-
-final class _AcpBridgeStopTimeoutException implements Exception {
-  const _AcpBridgeStopTimeoutException();
 }
 
 typedef _SetupRestart = Future<AcpSessionLaunchResult> Function({

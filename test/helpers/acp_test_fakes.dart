@@ -424,7 +424,11 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   }
 
   @override
-  Future<void> stopBridge(int hostId, String bridgeId) async {
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {
     stoppedBridges.add(bridgeId);
     availableBridges.remove(bridgeId);
     runningLabels.remove(bridgeId);

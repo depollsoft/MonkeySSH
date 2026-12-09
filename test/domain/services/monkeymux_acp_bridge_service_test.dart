@@ -5322,4 +5322,425 @@ touch "$HOME/installed"
       },
     );
   });
+
+  group('stop with waitForExit', () {
+    test('runs acp stop --wait and verifies stopped response', () async {
+      final commands = <String>[];
+      final client = MockSshClient();
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        commands.add(invocation.positionalArguments.first as String);
+        final channel = _TestChannel();
+        when(() => channel.session.exitCode).thenReturn(0);
+        scheduleMicrotask(() async {
+          channel.addText(
+            _frame({'version': 1, 'type': 'stopped', 'bridgeId': _bridgeId}),
+          );
+          await channel.remoteClose();
+        });
+        return channel.session;
+      });
+      final service = _bridgeService();
+
+      await service.stop(_sshSession(client), _bridgeId, waitForExit: true);
+
+      expect(commands, hasLength(1));
+      expect(decodeMonkeyMuxLoginShellSafeCommand(commands.single), [
+        '/helper',
+        'acp',
+        'stop',
+        '--wait',
+        _bridgeId,
+      ]);
+    });
+
+    test(
+      'maps acp stop --wait timeout stderr to stopTimeout without falling back',
+      () async {
+        final commands = <String>[];
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              commands.add(invocation.positionalArguments.first as String);
+              final channel = _TestChannel();
+              when(() => channel.session.exitCode).thenReturn(1);
+              scheduleMicrotask(() async {
+                channel.stderr.add(
+                  Uint8List.fromList(
+                    utf8.encode('monkeymux: ACP bridge did not stop\n'),
+                  ),
+                );
+                await channel.remoteClose();
+              });
+              return channel.session;
+            });
+        final service = _bridgeService();
+
+        await expectLater(
+          service.stop(_sshSession(client), _bridgeId, waitForExit: true),
+          throwsA(
+            isA<MonkeyMuxAcpBridgeException>().having(
+              (e) => e.kind,
+              'kind',
+              MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+            ),
+          ),
+        );
+        expect(commands, hasLength(1));
+      },
+    );
+
+    test('does not fall back to plain stop when acp stop --wait fails with non-usage error', () async {
+      final commands = <String>[];
+      final client = MockSshClient();
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            commands.add(invocation.positionalArguments.first as String);
+            final channel = _TestChannel();
+            when(() => channel.session.exitCode).thenReturn(1);
+            scheduleMicrotask(() async {
+              channel.stderr.add(
+                Uint8List.fromList(
+                  utf8.encode('monkeymux: unable to stop ACP bridge\n'),
+                ),
+              );
+              await channel.remoteClose();
+            });
+            return channel.session;
+          });
+      final service = _bridgeService();
+
+      await expectLater(
+        service.stop(_sshSession(client), _bridgeId, waitForExit: true),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperProcess,
+          ),
+        ),
+      );
+      expect(commands, hasLength(1));
+    });
+
+    test('maps timed out workspace runClientCommand to stopTimeout', () async {
+      final client = MockSshClient();
+      final mux = _MockMonkeyMuxService();
+      final session = _sshSession(client)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      when(
+        () => mux.runClientCommand(
+          session,
+          'work',
+          any(),
+          priority: any(named: 'priority'),
+        ),
+      ).thenAnswer(
+        (_) async =>
+            const TerminalClientCommandResult(output: '', timedOut: true),
+      );
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/home/demo/.monkeyssh/monkeymux',
+            platform: 'linux-amd64',
+            version: 'test',
+          ),
+        ),
+        monkeyMuxService: mux,
+      );
+
+      await expectLater(
+        service.stop(session, _bridgeId, waitForExit: true),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+          ),
+        ),
+      );
+    });
+
+    test('falls back on older POSIX helper usage error and polls runtime files until gone', () async {
+      final commands = <String>[];
+      final client = MockSshClient();
+      var call = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        commands.add(invocation.positionalArguments.first as String);
+        call += 1;
+        final channel = _TestChannel();
+        if (call == 1) {
+          when(() => channel.session.exitCode).thenReturn(2);
+          scheduleMicrotask(() async {
+            channel.stderr.add(
+              Uint8List.fromList(
+                utf8.encode(
+                  'usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR | stop <bridge-id> | gc\n',
+                ),
+              ),
+            );
+            await channel.remoteClose();
+          });
+        } else if (call == 2) {
+          when(() => channel.session.exitCode).thenReturn(0);
+          scheduleMicrotask(() async {
+            channel.addText(
+              _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
+            );
+            await channel.remoteClose();
+          });
+        } else if (call == 3) {
+          when(() => channel.session.exitCode).thenReturn(0);
+          scheduleMicrotask(() async {
+            channel.addText('present\n');
+            await channel.remoteClose();
+          });
+        } else {
+          when(() => channel.session.exitCode).thenReturn(0);
+          scheduleMicrotask(() async {
+            channel.addText('gone\n');
+            await channel.remoteClose();
+          });
+        }
+        return channel.session;
+      });
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/home/demo/.monkeyssh/monkeymux',
+            platform: 'linux-amd64',
+            version: 'test',
+          ),
+        ),
+        legacyStopWaitTimeout: const Duration(milliseconds: 500),
+        legacyStopWaitPollInterval: const Duration(milliseconds: 5),
+      );
+
+      await service.stop(_sshSession(client), _bridgeId, waitForExit: true);
+
+      expect(commands, hasLength(4));
+      expect(decodeMonkeyMuxLoginShellSafeCommand(commands[0]), [
+        '/home/demo/.monkeyssh/monkeymux',
+        'acp',
+        'stop',
+        '--wait',
+        _bridgeId,
+      ]);
+      expect(decodeMonkeyMuxLoginShellSafeCommand(commands[1]), [
+        '/home/demo/.monkeyssh/monkeymux',
+        'acp',
+        'stop',
+        _bridgeId,
+      ]);
+      final probeArgv = decodeMonkeyMuxLoginShellSafeCommand(commands[2]);
+      expect(probeArgv.sublist(0, 2), ['/bin/sh', '-c']);
+      expect(probeArgv[2], contains(r'monkeymux-acp-$1.sock'));
+      expect(probeArgv[2], contains(r'monkeymux-acp-$1.alive'));
+      expect(probeArgv.last, _bridgeId);
+    });
+
+    test('legacy POSIX fallback throws stopTimeout when runtime files stay present', () async {
+      final client = MockSshClient();
+      var call = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        _,
+      ) async {
+        call += 1;
+        final channel = _TestChannel();
+        if (call == 1) {
+          when(() => channel.session.exitCode).thenReturn(2);
+          scheduleMicrotask(() async {
+            channel.stderr.add(
+              Uint8List.fromList(
+                utf8.encode(
+                  'usage: monkeymux acp start ... | stop <bridge-id> | gc\n',
+                ),
+              ),
+            );
+            await channel.remoteClose();
+          });
+        } else if (call == 2) {
+          when(() => channel.session.exitCode).thenReturn(0);
+          scheduleMicrotask(() async {
+            channel.addText(
+              _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
+            );
+            await channel.remoteClose();
+          });
+        } else {
+          when(() => channel.session.exitCode).thenReturn(0);
+          scheduleMicrotask(() async {
+            channel.addText('present\n');
+            await channel.remoteClose();
+          });
+        }
+        return channel.session;
+      });
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/home/demo/.monkeyssh/monkeymux',
+            platform: 'linux-amd64',
+            version: 'test',
+          ),
+        ),
+        legacyStopWaitTimeout: const Duration(milliseconds: 25),
+        legacyStopWaitPollInterval: const Duration(milliseconds: 5),
+      );
+
+      await expectLater(
+        service.stop(_sshSession(client), _bridgeId, waitForExit: true),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+          ),
+        ),
+      );
+      expect(call, greaterThanOrEqualTo(3));
+    });
+
+    test('legacy POSIX fallback fails closed when runtime dir probe exits non-zero', () async {
+      final client = MockSshClient();
+      var call = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        _,
+      ) async {
+        call += 1;
+        final channel = _TestChannel();
+        if (call == 1) {
+          when(() => channel.session.exitCode).thenReturn(2);
+          scheduleMicrotask(() async {
+            channel.stderr.add(
+              Uint8List.fromList(
+                utf8.encode(
+                  'usage: monkeymux acp start ... | stop <bridge-id> | gc\n',
+                ),
+              ),
+            );
+            await channel.remoteClose();
+          });
+        } else if (call == 2) {
+          when(() => channel.session.exitCode).thenReturn(0);
+          scheduleMicrotask(() async {
+            channel.addText(
+              _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
+            );
+            await channel.remoteClose();
+          });
+        } else {
+          when(() => channel.session.exitCode).thenReturn(3);
+          scheduleMicrotask(channel.remoteClose);
+        }
+        return channel.session;
+      });
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/home/demo/.monkeyssh/monkeymux',
+            platform: 'linux-amd64',
+            version: 'test',
+          ),
+        ),
+        legacyStopWaitTimeout: const Duration(milliseconds: 500),
+        legacyStopWaitPollInterval: const Duration(milliseconds: 5),
+      );
+
+      await expectLater(
+        service.stop(_sshSession(client), _bridgeId, waitForExit: true),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperProcess,
+          ),
+        ),
+      );
+      expect(call, 3);
+    });
+
+    test('falls back on older Windows helper PowerShell exit 1 usage error and polls Windows runtime files', () async {
+      final commands = <String>[];
+      final client = MockSshClient();
+      final mux = _MockMonkeyMuxService();
+      final session = _sshSession(client, windows: true)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      var call = 0;
+      when(
+        () => mux.runClientCommand(
+          session,
+          'work',
+          any(),
+          priority: any(named: 'priority'),
+        ),
+      ).thenAnswer((invocation) async {
+        commands.add(invocation.positionalArguments[2] as String);
+        call += 1;
+        if (call == 1) {
+          return const TerminalClientCommandResult(
+            output: 'monkeymux.exe : usage: monkeymux acp start ... | stop <bridge-id> | gc\n',
+            exitCode: 1,
+          );
+        }
+        if (call == 2) {
+          return TerminalClientCommandResult(
+            output: _frame({
+              'version': 1,
+              'type': 'stopping',
+              'bridgeId': _bridgeId,
+            }),
+            exitCode: 0,
+          );
+        }
+        if (call == 3) {
+          return const TerminalClientCommandResult(
+            output: 'present\r\n',
+            exitCode: 0,
+          );
+        }
+        return const TerminalClientCommandResult(
+          output: 'gone\r\n',
+          exitCode: 0,
+        );
+      });
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: r'C:\Users\demo\.monkeyssh\monkeymux.exe',
+            platform: 'windows-amd64',
+            version: 'test',
+          ),
+        ),
+        monkeyMuxService: mux,
+        legacyStopWaitTimeout: const Duration(milliseconds: 500),
+        legacyStopWaitPollInterval: const Duration(milliseconds: 5),
+      );
+
+      await service.stop(session, _bridgeId, waitForExit: true);
+
+      expect(commands, hasLength(4));
+      expect(
+        decodeEncodedPowerShell(commands[0]),
+        contains("\$__flAcpArgs=@('acp','stop','--wait','$_bridgeId')"),
+      );
+      expect(
+        decodeEncodedPowerShell(commands[1]),
+        contains("\$__flAcpArgs=@('acp','stop','$_bridgeId')"),
+      );
+      final probeScript = decodeEncodedPowerShell(commands[2]);
+      expect(probeScript, contains('monkeymux-acp-$_bridgeId.sock'));
+      expect(probeScript, contains('monkeymux-acp-$_bridgeId.alive'));
+      expect(
+        probeScript,
+        contains(r'Get-ChildItem -LiteralPath $d -Force -Name'),
+      );
+    });
+  });
 }

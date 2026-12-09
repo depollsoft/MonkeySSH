@@ -207,7 +207,14 @@ abstract interface class AcpBridgeConnector {
   Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(int hostId, String bridgeId);
 
   /// Explicitly stops the remote provider and bridge [bridgeId] on [hostId].
-  Future<void> stopBridge(int hostId, String bridgeId);
+  ///
+  /// When [waitForExit] is true, waits until the remote bridge and provider
+  /// process have exited and released their runtime lock before returning.
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  });
 
   /// Attaches to an existing bridge, returning a live ACP client bound to a
   /// reconnecting transport.
@@ -515,9 +522,13 @@ final class MonkeyMuxAcpBridgeConnector
   }
 
   @override
-  Future<void> stopBridge(int hostId, String bridgeId) async {
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {
     final session = await _sessionResolver(hostId);
-    await _bridgeService.stop(session, bridgeId);
+    await _bridgeService.stop(session, bridgeId, waitForExit: waitForExit);
   }
 
   @override
