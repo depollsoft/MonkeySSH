@@ -664,6 +664,56 @@ void main() {
       );
     });
 
+    test('advances epoch watermark for accepted unversioned connections and rejects older unversioned frames', () {
+      final controller = MonkeyMuxWindowLayoutController();
+
+      // Accept an unversioned epoch-5 snapshot when no versioned daemon was
+      // ever active.
+      final epoch5 = controller.applyConfirmedWindowList([
+        _win('@1', 0, 'epoch-5', active: true),
+        _win('@2', 1, 'two'),
+      ], connectionEpoch: 5);
+      expect(epoch5.accepted, isTrue);
+      expect(controller.activeServerId, isNull);
+      expect(controller.displayedWindows!.first.name, 'epoch-5');
+
+      // A delayed epoch-4 unversioned response must be rejected rather than
+      // overwriting the newer epoch-5 snapshot.
+      final staleEpoch4 = controller.applyConfirmedWindowList([
+        _win('@1', 0, 'stale-epoch-4', active: true),
+      ], connectionEpoch: 4);
+      expect(staleEpoch4.accepted, isFalse);
+      expect(staleEpoch4.changed, isFalse);
+      expect(controller.displayedWindows!.length, 2);
+      expect(controller.displayedWindows!.first.name, 'epoch-5');
+      expect(
+        controller
+            .applyWindowSnapshot(
+              _win('@1', 0, 'stale-epoch-4', active: true, paneTitle: 'old'),
+              connectionEpoch: 4,
+            )
+            .accepted,
+        isFalse,
+      );
+      expect(controller.acceptServerIncarnation(connectionEpoch: 4), isFalse);
+
+      // Same-epoch frames remain accepted.
+      final sameEpochUpdate = controller.applyWindowSnapshot(
+        _win('@1', 0, 'epoch-5', active: true, paneTitle: 'fresh'),
+        connectionEpoch: 5,
+      );
+      expect(sameEpochUpdate.accepted, isTrue);
+      expect(controller.displayedWindows!.first.paneTitle, 'fresh');
+
+      // A strictly newer unversioned epoch advances the watermark further.
+      final epoch6 = controller.applyConfirmedWindowList([
+        _win('@1', 0, 'epoch-6', active: true),
+      ], connectionEpoch: 6);
+      expect(epoch6.accepted, isTrue);
+      expect(controller.displayedWindows!.single.name, 'epoch-6');
+      expect(controller.acceptServerIncarnation(connectionEpoch: 5), isFalse);
+    });
+
     test('rejects lower stateRevision frames at the same orderRevision', () {
       final controller = MonkeyMuxWindowLayoutController()
         ..applyConfirmedWindowList(
@@ -1481,6 +1531,138 @@ void main() {
 
       await sub.cancel();
       await oneShotStdout.close();
+      await watcherStdout.close();
+      await service.clearCache(session.connectionId);
+    });
+
+    test('one-shot waiting on ensureInstalled delegates to newly started unversioned watcher', () async {
+      final client = MockSshClient();
+      final installer = _MockMonkeyMuxInstaller();
+      final session = _buildSession(client, connectionId: 91006);
+
+      final oneShotInstallCompleter = Completer<MonkeyMuxInstallation>();
+      var installCallCount = 0;
+      when(
+        () => installer.ensureInstalled(
+          session,
+          priority: any(named: 'priority'),
+        ),
+      ).thenAnswer((_) {
+        installCallCount += 1;
+        if (installCallCount == 1) {
+          return oneShotInstallCompleter.future;
+        }
+        return Future<MonkeyMuxInstallation>.value(_fakeInstallation);
+      });
+
+      final watcherStdout = StreamController<Uint8List>();
+      final watcherControl = MockSSHSession();
+      final watcherStdin = _MockStreamSink();
+      String? delegatedRequestId;
+      when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
+      when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => watcherControl.done)
+          .thenAnswer((_) => Completer<void>().future);
+      when(() => watcherControl.stdin).thenReturn(watcherStdin);
+      when(watcherStdin.close).thenAnswer((_) async {});
+      when(watcherControl.close).thenAnswer((_) {});
+      when(() => watcherControl.write(any())).thenAnswer((invocation) {
+        final bytes = invocation.positionalArguments.single as List<int>;
+        final req =
+            jsonDecode(utf8.decode(bytes).trim()) as Map<String, Object?>;
+        if (req['type'] == 'list_windows') {
+          delegatedRequestId = req['id'] as String?;
+        }
+      });
+
+      var execCount = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            execCount += 1;
+            return watcherControl;
+          });
+
+      final service = MonkeyMuxService(
+        installer: installer,
+        agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+      );
+
+      // Start listWindows before any watcher exists; it pauses on ensureInstalled.
+      final listFuture = service.listWindows(session, 'work');
+      await pumpEventQueue();
+      expect(execCount, 0);
+
+      // Start the watcher against an unversioned daemon while listWindows is
+      // still awaiting ensureInstalled.
+      final emitted = <TmuxWindowChangeEvent>[];
+      final sub = service
+          .watchWindowChanges(session, 'work')
+          .listen(emitted.add);
+      await pumpEventQueue();
+      expect(execCount, 1);
+
+      watcherStdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '${jsonEncode({
+              'type': 'hello',
+              'version': '0.1.290',
+              'capabilities': ['control-json-v1'],
+            })}\n'
+            '${jsonEncode({
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': [_wireWin('@1', 0, 'one', active: true)],
+            })}\n',
+          ),
+        ),
+      );
+      await pumpEventQueue();
+      expect(_ids((emitted.last as TmuxWindowListEvent).windows), ['@1']);
+
+      // Unblock the earlier listWindows call: it must delegate to the active
+      // watcher rather than opening a second one-shot exec with a higher epoch.
+      oneShotInstallCompleter.complete(_fakeInstallation);
+      await pumpEventQueue();
+      expect(execCount, 1);
+      expect(delegatedRequestId, isNotNull);
+
+      watcherStdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '${jsonEncode({
+              'id': delegatedRequestId,
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': [_wireWin('@1', 0, 'one', active: true), _wireWin('@2', 1, 'two')],
+            })}\n',
+          ),
+        ),
+      );
+      final listed = await listFuture;
+      await pumpEventQueue();
+      expect(_ids(listed), ['@1', '@2']);
+
+      // Subsequent events on the live unversioned watcher must remain accepted.
+      watcherStdout.add(
+        Uint8List.fromList(
+          utf8.encode(
+            '${jsonEncode({
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': [_wireWin('@1', 0, 'one'), _wireWin('@2', 1, 'two', active: true), _wireWin('@3', 2, 'three')],
+            })}\n',
+          ),
+        ),
+      );
+      await pumpEventQueue();
+      expect(_ids((emitted.last as TmuxWindowListEvent).windows), [
+        '@1',
+        '@2',
+        '@3',
+      ]);
+
+      await sub.cancel();
       await watcherStdout.close();
       await service.clearCache(session.connectionId);
     });

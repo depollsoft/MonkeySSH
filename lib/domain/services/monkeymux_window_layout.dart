@@ -303,11 +303,11 @@ class MonkeyMuxWindowLayoutController {
           connectionEpoch < _activeServerEpoch) {
         return false;
       }
-      if (connectionEpoch != null &&
-          connectionEpoch > _activeServerEpoch &&
-          _activeServerId != null) {
-        _recordRetiredServerId(_activeServerId!);
-        _activeServerId = null;
+      if (connectionEpoch != null && connectionEpoch > _activeServerEpoch) {
+        if (_activeServerId != null) {
+          _recordRetiredServerId(_activeServerId!);
+          _activeServerId = null;
+        }
         _activeServerEpoch = connectionEpoch;
         _confirmedOrderRevision = null;
         _confirmedStateRevision = null;

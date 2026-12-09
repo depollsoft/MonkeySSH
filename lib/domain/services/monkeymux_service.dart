@@ -2264,33 +2264,63 @@ class MonkeyMuxService
       session,
       priority: priority,
     );
+    final activeObserver = _states[key]?.observer;
+    if (!forceOneShot && activeObserver != null && !activeObserver.isDisposed) {
+      return activeObserver.runCommand(
+        command,
+        requestId: requestId,
+        priority: priority,
+        onChunk: onChunk,
+      );
+    }
     final controlCommand = _buildMonkeyMuxControlCommand(
       installation,
       sessionName,
     );
     final commandId = requestId ?? _nextControlRequestId();
     final request = <String, Object?>{'id': commandId, ...command};
-    return session.runQueuedExec(() {
-      final state = _stateFor(key);
-      final connectionEpoch = state.nextConnectionEpoch();
-      return _runOneShotControlCommand(
-        session,
-        controlCommand,
-        request,
-        connectionEpoch: connectionEpoch,
-        onServerStatus: (status) {
-          final currentState = _stateFor(key);
-          if (!currentState.layoutController.acceptServerIncarnation(
-            serverId: status.serverId,
-            connectionEpoch: connectionEpoch,
-          )) {
-            return;
-          }
-          currentState.serverStatus = status;
-        },
+    _MonkeyMuxWindowChangeObserver? delegatedObserver;
+    final response = await session.runQueuedExec<_MonkeyMuxControlResponse?>(
+      () {
+        final currentObserver = _states[key]?.observer;
+        if (!forceOneShot &&
+            currentObserver != null &&
+            !currentObserver.isDisposed) {
+          delegatedObserver = currentObserver;
+          return Future<_MonkeyMuxControlResponse?>.value();
+        }
+        final state = _stateFor(key);
+        final connectionEpoch = state.nextConnectionEpoch();
+        return _runOneShotControlCommand(
+          session,
+          controlCommand,
+          request,
+          connectionEpoch: connectionEpoch,
+          onServerStatus: (status) {
+            final currentState = _stateFor(key);
+            if (!currentState.layoutController.acceptServerIncarnation(
+              serverId: status.serverId,
+              connectionEpoch: connectionEpoch,
+            )) {
+              return;
+            }
+            currentState.serverStatus = status;
+          },
+          onChunk: onChunk,
+        );
+      },
+      priority: priority,
+    );
+    final delegated = delegatedObserver;
+    if (delegated != null) {
+      return delegated.runCommand(
+        command,
+        requestId: requestId,
+        priority: priority,
         onChunk: onChunk,
       );
-    }, priority: priority);
+    }
+    return response!;
   }
 
   Future<Map<int, _MonkeyMuxAgentSessionMetadata>?> _loadAgentMetadata(
