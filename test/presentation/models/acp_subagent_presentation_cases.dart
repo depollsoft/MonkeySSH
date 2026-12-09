@@ -1116,7 +1116,48 @@ void registerAcpSubagentPresentationTests() {
               {'type': 'text', 'text': 'Also check deep links'},
             ],
           }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'steer-1',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'copilot-task:tc-follow',
+            'content': [
+              {'type': 'text', 'text': 'Also check deep links'},
+            ],
+          }),
           childSessionId: 'copilot-task:tc-follow',
+        )
+        // A different incoming follow-up arriving before the child's first
+        // reply or tool call must not suppress the rawInput launch prompt.
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'tc-early',
+            'title': 'Audit guards',
+            'status': 'in_progress',
+            'rawInput': {'prompt': 'Check router auth guards'},
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'copilot-task:tc-early',
+            'title': 'Early Scout',
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'early-steer',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'copilot-task:tc-early',
+            'content': [
+              {'type': 'text', 'text': 'Also check deep links'},
+            ],
+          }),
+          childSessionId: 'copilot-task:tc-early',
         )
         ..apply(
           AcpActivityUpdate({
@@ -1198,9 +1239,93 @@ void registerAcpSubagentPresentationTests() {
         'Peer → Scout',
       );
 
+      final earlyScout = byId['copilot-task:tc-early']!;
+      final earlyPrompts = earlyScout.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(earlyPrompts, [
+        'Check router auth guards',
+        'Also check deep links',
+      ]);
+
       final lateOnly = byId['late-only']!;
       expect(lateOnly.entries.first, isA<p.AcpAssistantMessageEntry>());
       expect(lateOnly.entries.whereType<p.AcpUserPromptEntry>(), hasLength(1));
+    });
+
+    test('keeps sibling messages as status entries after child announcement '
+        'is evicted while still mapping root prompts', () {
+      final builder =
+          AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 3))
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'scout',
+                'title': 'Scout',
+              }),
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'peer',
+                'title': 'Peer',
+              }),
+            )
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Working'},
+              }),
+              childSessionId: 'scout',
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'session_message',
+                'messageId': 'from-peer',
+                'senderSessionId': 'peer',
+                'recipientSessionId': 'scout',
+                'content': [
+                  {'type': 'text', 'text': 'Sibling note'},
+                ],
+              }),
+              childSessionId: 'scout',
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'session_message',
+                'messageId': 'from-root',
+                'senderSessionId': 'root',
+                'recipientSessionId': 'scout',
+                'content': [
+                  {'type': 'text', 'text': 'Root follow-up'},
+                ],
+              }),
+              childSessionId: 'scout',
+            );
+
+      final snapshot = builder.snapshot();
+      expect(snapshot.overflowed, isTrue);
+      expect(
+        snapshot.entries.whereType<AcpActivityRecord>().where(
+          (r) => r.kind == 'child',
+        ),
+        isEmpty,
+      );
+
+      final mapped = mapAcpSessionTimeline(_session(snapshot));
+      final scout = mapped
+          .whereType<p.AcpSubagentTranscriptEntry>()
+          .singleWhere((agent) => agent.sessionId == 'scout');
+      final prompts = scout.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(prompts, ['Root follow-up']);
+      expect(
+        scout.entries.whereType<p.AcpStatusEntry>().single.message,
+        'Peer → Scout',
+      );
     });
   });
 }

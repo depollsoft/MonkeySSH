@@ -438,14 +438,11 @@ AcpTimelineEntry? _mapActivity(
       final isReplyFromChild =
           hasSender &&
           _isDescendantChild(senderId, scope, announcedParentScope);
-      final knownScope = announcedParentScope.containsKey(scope);
       final expectedParent = announcedParentScope[scope] ?? rootSessionId;
       final senderAllowed = !hasSender
           ? recipientId == scope
           : senderId != scope &&
-                (knownScope
-                    ? senderId == expectedParent || senderId == rootSessionId
-                    : !isReplyFromChild);
+                (senderId == expectedParent || senderId == rootSessionId);
       final recipientAllowed =
           recipientId == scope || (recipientId == null && hasSender);
       if (senderAllowed && recipientAllowed && !isReplyFromChild) {
@@ -639,11 +636,19 @@ bool _hasDuplicatePrompt(
   AcpUserPromptEntry candidate,
 ) {
   final candidateText = _promptPlainText(candidate.parts);
-  if (candidateText.isEmpty) return false;
   for (final entry in entries) {
-    if (entry is AcpUserPromptEntry &&
-        _promptPlainText(entry.parts) == candidateText) {
-      return true;
+    if (entry is! AcpUserPromptEntry) continue;
+    if (candidateText.isNotEmpty) {
+      if (_promptPlainText(entry.parts) == candidateText) return true;
+    } else if (entry.parts.length == candidate.parts.length) {
+      var equal = true;
+      for (var i = 0; i < entry.parts.length; i++) {
+        if (entry.parts[i] != candidate.parts[i]) {
+          equal = false;
+          break;
+        }
+      }
+      if (equal) return true;
     }
   }
   return false;
@@ -718,10 +723,15 @@ String? _extractSubagentPromptFromRawInput(
 }
 
 final class _SubagentPromptResolver {
-  _SubagentPromptResolver(this._domainEntries, this._announcedRecords);
+  _SubagentPromptResolver(
+    this._domainEntries,
+    this._announcedRecords, {
+    required String rootSessionId,
+  }) : _rootSessionId = rootSessionId;
 
   final List<d.AcpTimelineEntry> _domainEntries;
   final Map<String, d.AcpActivityRecord> _announcedRecords;
+  final String _rootSessionId;
 
   ({
     Map<String, d.AcpToolCallEntry> toolsById,
@@ -802,20 +812,30 @@ final class _SubagentPromptResolver {
     required AcpTimelineEntry? owner,
     required List<AcpTimelineEntry> entries,
   }) {
-    if (_hasInitialPrompt(entries)) return null;
-    final candidate = _resolveCandidate(
+    final launchCandidate = _resolveLaunchCandidate(
       group: group,
       childSessionId: childSessionId,
       parentSession: parentSession,
       owner: owner,
     );
-    if (candidate == null || _hasDuplicatePrompt(entries, candidate)) {
+    if (launchCandidate != null) {
+      if (_hasDuplicatePrompt(entries, launchCandidate)) return null;
+      return launchCandidate;
+    }
+    if (_hasInitialPrompt(entries)) return null;
+    final outgoingCandidate = _resolveOutgoingMessageCandidate(
+      group: group,
+      childSessionId: childSessionId,
+      parentSession: parentSession,
+    );
+    if (outgoingCandidate == null ||
+        _hasDuplicatePrompt(entries, outgoingCandidate)) {
       return null;
     }
-    return candidate;
+    return outgoingCandidate;
   }
 
-  AcpUserPromptEntry? _resolveCandidate({
+  AcpUserPromptEntry? _resolveLaunchCandidate({
     required String group,
     required String? childSessionId,
     required String? parentSession,
@@ -830,31 +850,6 @@ final class _SubagentPromptResolver {
     }
 
     final index = _ensureIndex();
-
-    if (childSessionId != null) {
-      final outgoing = index.messagesByRecipient[childSessionId];
-      if (outgoing != null) {
-        for (final record in outgoing) {
-          if (record.scope != parentSession) continue;
-          if (record.fields['senderSessionId'] == childSessionId) continue;
-          final cached = _sharedFallbackSubagentPrompts[record]?[group];
-          if (cached != null) return cached;
-          final parts = _mapPromptParts(record.body.content);
-          if (_hasVisiblePromptParts(parts)) {
-            return _remember(
-              record,
-              group,
-              AcpUserPromptEntry(
-                id: 'subagent-prompt-$group',
-                parentToolCallId: group,
-                parts: parts,
-                startedAt: record.body.startedAt,
-              ),
-            );
-          }
-        }
-      }
-    }
 
     if (owner is AcpToolCallEntry) {
       final tool = index.toolsById[owner.toolCall.id];
@@ -916,6 +911,43 @@ final class _SubagentPromptResolver {
 
     return null;
   }
+
+  AcpUserPromptEntry? _resolveOutgoingMessageCandidate({
+    required String group,
+    required String? childSessionId,
+    required String? parentSession,
+  }) {
+    if (childSessionId == null) return null;
+    final outgoing = _ensureIndex().messagesByRecipient[childSessionId];
+    if (outgoing == null) return null;
+    final expectedSender = parentSession ?? _rootSessionId;
+    for (final record in outgoing) {
+      if (record.scope != parentSession) continue;
+      final senderId = record.fields['senderSessionId'];
+      if (senderId is String &&
+          senderId.isNotEmpty &&
+          senderId != expectedSender &&
+          senderId != _rootSessionId) {
+        continue;
+      }
+      final cached = _sharedFallbackSubagentPrompts[record]?[group];
+      if (cached != null) return cached;
+      final parts = _mapPromptParts(record.body.content);
+      if (_hasVisiblePromptParts(parts)) {
+        return _remember(
+          record,
+          group,
+          AcpUserPromptEntry(
+            id: 'subagent-prompt-$group',
+            parentToolCallId: group,
+            parts: parts,
+            startedAt: record.body.startedAt,
+          ),
+        );
+      }
+    }
+    return null;
+  }
 }
 
 List<AcpTimelineEntry> _nestSubagentEntries(
@@ -927,6 +959,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
   final promptResolver = _SubagentPromptResolver(
     state.timeline.entries,
     announcedRecords,
+    rootSessionId: state.key.acpSessionId,
   );
   final childrenByParent = <String, List<AcpTimelineEntry>>{};
   final topLevel = <AcpTimelineEntry>[];
