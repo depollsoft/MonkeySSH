@@ -35,6 +35,9 @@ const _maxSwarmGroupMembers = 16;
 /// Maximum shell exit identifiers kept per tool call.
 const _maxExitedShellIds = 16;
 
+/// Maximum display terminal identifiers kept per tool call.
+const _maxTerminalIds = 8;
+
 /// Input fields that say how a tool call runs or waits in the background.
 const _inputKeys = <String>[
   'run_in_background',
@@ -340,6 +343,7 @@ final class AcpBackgroundToolView {
     this.status,
     this.input = const <String, Object?>{},
     this.hasTerminal = false,
+    this.terminalIds = const <String>[],
     this.terminalOutput = '',
     this.contentText = '',
     this.contentTail = '',
@@ -374,6 +378,7 @@ final class AcpBackgroundToolView {
       hasTerminal:
           entry.content.any((item) => item is AcpToolTerminal) ||
           entry.streamedTerminalId != null,
+      terminalIds: _terminalIdsOf(entry.content, const <String>[]),
       terminalOutput: _head(entry.streamedTerminalOutput ?? ''),
       contentText: _head(contentFull),
       contentTail: _tail(contentFull),
@@ -413,6 +418,9 @@ final class AcpBackgroundToolView {
 
   /// Whether the call shows a terminal.
   final bool hasTerminal;
+
+  /// Display terminals the call's content names.
+  final List<String> terminalIds;
 
   /// Start of the output streamed to the call's terminal.
   final String terminalOutput;
@@ -497,6 +505,9 @@ final class AcpBackgroundToolView {
           hasTerminal ||
           meta['terminal_info'] is Map ||
           (content?.any((item) => item is AcpToolTerminal) ?? false),
+      terminalIds: content == null
+          ? terminalIds
+          : _terminalIdsOf(content, terminalIds),
       terminalOutput:
           chunk == null || terminalOutput.length >= _maxResultTextChars
           ? terminalOutput
@@ -519,6 +530,58 @@ final class AcpBackgroundToolView {
       listedExitedShellIds: mergedListedExitedShellIds,
     );
   }
+
+  /// Whether the call shows the display terminal [terminalId]: its content
+  /// names that terminal, or, when it names none, the terminal carries the
+  /// call's own id, as Claude Agent ACP names them.
+  bool showsTerminal(String terminalId) => terminalIds.isEmpty
+      ? toolCallId == terminalId
+      : terminalIds.contains(terminalId);
+
+  /// Returns this view with its terminal exited.
+  ///
+  /// An agent that streams a command through an ACP v2 display terminal
+  /// reports the command's end only on the terminal (`terminal_update` with an
+  /// `exitStatus`), not on the call.
+  AcpBackgroundToolView withTerminalExit() =>
+      exited ? this : _copy(exited: true);
+
+  /// Returns this view showing the display terminal [terminalId], which an
+  /// ACP v2 agent can attach after the call with a `tool_call_content_chunk`.
+  AcpBackgroundToolView withTerminal(String terminalId) {
+    final ids = _terminalIdsOf([
+      AcpToolTerminal(terminalId: terminalId),
+    ], terminalIds);
+    return hasTerminal && ids == terminalIds
+        ? this
+        : _copy(hasTerminal: true, terminalIds: ids);
+  }
+
+  AcpBackgroundToolView _copy({
+    bool? hasTerminal,
+    List<String>? terminalIds,
+    bool? exited,
+  }) => AcpBackgroundToolView(
+    toolCallId: toolCallId,
+    name: name,
+    title: title,
+    kind: kind,
+    status: status,
+    input: input,
+    hasTerminal: hasTerminal ?? this.hasTerminal,
+    terminalIds: terminalIds ?? this.terminalIds,
+    terminalOutput: terminalOutput,
+    contentText: contentText,
+    contentTail: contentTail,
+    rawOutputText: rawOutputText,
+    rawOutputTail: rawOutputTail,
+    rawOutputMap: rawOutputMap,
+    toolResponse: toolResponse,
+    exited: exited ?? this.exited,
+    hasShellExit: hasShellExit,
+    exitedShellIds: exitedShellIds,
+    listedExitedShellIds: listedExitedShellIds,
+  );
 
   String get _resultText => [
     terminalOutput,
@@ -1062,6 +1125,7 @@ final class AcpBackgroundToolView {
           kind == other.kind &&
           status == other.status &&
           hasTerminal == other.hasTerminal &&
+          const ListEquality<String>().equals(terminalIds, other.terminalIds) &&
           terminalOutput == other.terminalOutput &&
           contentText == other.contentText &&
           contentTail == other.contentTail &&
@@ -1095,6 +1159,7 @@ final class AcpBackgroundToolView {
     kind,
     status,
     hasTerminal,
+    const ListEquality<String>().hash(terminalIds),
     terminalOutput,
     contentText,
     contentTail,
@@ -1575,6 +1640,20 @@ AcpJsonMap _slimResponseMap(AcpJsonMap response) {
     hasShellExit: hasShellExit,
     shellIds: shellIds.isEmpty ? const <String>[] : List.unmodifiable(shellIds),
   );
+}
+
+/// [known] with the display terminals [content] names added.
+List<String> _terminalIdsOf(List<AcpToolContent> content, List<String> known) {
+  List<String>? merged;
+  for (final item in content) {
+    if (item is! AcpToolTerminal || item.terminalId.isEmpty) continue;
+    final ids = merged ?? known;
+    if (ids.contains(item.terminalId) || ids.length >= _maxTerminalIds) {
+      continue;
+    }
+    (merged ??= List<String>.of(known)).add(item.terminalId);
+  }
+  return merged == null ? known : List<String>.unmodifiable(merged);
 }
 
 List<String> _mergeUniqueIds(List<String> existing, List<String> added) {

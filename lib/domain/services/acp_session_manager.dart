@@ -4538,7 +4538,15 @@ class _BridgeAttachment {
     }
     if (notification.isReplay) return;
     final update = notification.update;
-    if (update is! AcpToolCallUpdate) return;
+    // A display terminal's exit (or a cleared one) is the only end some agents
+    // report for a command they run in the background, and a content chunk
+    // can attach that terminal to its call.
+    if (update is! AcpToolCallUpdate &&
+        !(update is AcpTerminalUpdate && update.hasExitStatus) &&
+        !(update is AcpToolCallContentChunkUpdate &&
+            update.content is AcpToolTerminal)) {
+      return;
+    }
     final sessionId = notification.sessionId;
     final root = _rootSessionOf(sessionId);
     if (client.connection.isLoadingSession(sessionId) ||

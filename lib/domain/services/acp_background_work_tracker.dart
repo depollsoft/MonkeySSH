@@ -56,6 +56,10 @@ class AcpBackgroundWorkTracker {
   final _stoppedSpawnCallIds = <String>{};
   final _appliedStopCallIds = <String>{};
   final _rootCalls = <String>{};
+
+  /// Scoped display terminals that reported an exit, kept so a call that names
+  /// its terminal only after the exit still counts as exited.
+  final _exitedTerminals = <String>{};
   AcpBackgroundWork _state = AcpBackgroundWork.none;
   DateTime? _lastAgentOutputAt;
   var _holdingCapabilityRequest = false;
@@ -87,8 +91,18 @@ class AcpBackgroundWorkTracker {
         if (root && (update.isInitial || _state.agentTurn)) {
           _agentOutput(promptOpen: promptOpen);
         }
-      case AcpToolCallContentChunkUpdate() when root:
-        _agentOutput(promptOpen: promptOpen);
+      case AcpToolCallContentChunkUpdate(:final toolCallId, :final content):
+        if (content case AcpToolTerminal(:final terminalId)) {
+          _observeTerminalReference(scope, toolCallId, terminalId);
+        }
+        if (root) _agentOutput(promptOpen: promptOpen);
+      // An ACP v2 display terminal reports its end with an `exitStatus`; a
+      // `null` one clears it. Claude Agent ACP reports a background command's
+      // end only this way.
+      case AcpTerminalUpdate(:final terminalId, exitStatus: _?):
+        _observeTerminalExit(scope, terminalId);
+      case AcpTerminalUpdate(:final terminalId, hasExitStatus: true):
+        _exitedTerminals.remove(acpScopedToolId(scope, terminalId));
       case AcpContentChunkUpdate(:final kind)
           when root &&
               (kind == 'agent_message_chunk' || kind == 'agent_thought_chunk'):
@@ -361,6 +375,7 @@ class AcpBackgroundWorkTracker {
     _stoppedSpawnCallIds.clear();
     _appliedStopCallIds.clear();
     _rootCalls.clear();
+    _exitedTerminals.clear();
     _lastAgentOutputAt = null;
     _holdingCapabilityRequest = false;
     final changed = !_state.isEmpty;
@@ -401,6 +416,76 @@ class AcpBackgroundWorkTracker {
     return true;
   }
 
+  /// Records that the tracked call [toolCallId] in [scope] shows the display
+  /// terminal [terminalId], attached by an ACP v2 `tool_call_content_chunk`,
+  /// and ends its command when that terminal already exited.
+  void _observeTerminalReference(
+    String? scope,
+    String toolCallId,
+    String terminalId,
+  ) {
+    if (toolCallId.isEmpty || terminalId.isEmpty) return;
+    final id = acpScopedToolId(scope, toolCallId);
+    final view = _calls[id];
+    if (view == null) return;
+    _calls[id] = view.withTerminal(terminalId);
+    if (_exitedTerminals.contains(acpScopedToolId(scope, terminalId))) {
+      _observeTerminalExit(scope, terminalId);
+    }
+  }
+
+  /// Whether [view] in [scope] shows a display terminal that already exited.
+  bool _showsExitedTerminal(String? scope, AcpBackgroundToolView view) {
+    final ids = view.terminalIds.isEmpty
+        ? [?view.toolCallId]
+        : view.terminalIds;
+    return ids.any(
+      (id) => _exitedTerminals.contains(acpScopedToolId(scope, id)),
+    );
+  }
+
+  /// Ends the background commands in [scope] whose call shows the display
+  /// terminal [terminalId], which exited. The call keeps the exit while it is
+  /// still running, so the update that completes it later does not start the
+  /// command again. The exit is also remembered for a call that names the
+  /// terminal later.
+  void _observeTerminalExit(String? scope, String terminalId) {
+    if (terminalId.isEmpty) return;
+    _recordExcluded(_exitedTerminals, acpScopedToolId(scope, terminalId));
+    final ids = [
+      for (final MapEntry(key: id, value: view) in _calls.entries)
+        if (view.toolCallId case final callId?
+            when id == acpScopedToolId(scope, callId) &&
+                view.showsTerminal(terminalId))
+          id,
+    ];
+    // A command whose call aged out of the tracked calls: its terminal
+    // carries the call's id. A call still tracked showed another terminal,
+    // so this exit is not its own.
+    final fallback = acpScopedToolId(scope, terminalId);
+    if (ids.isEmpty && !_calls.containsKey(fallback)) ids.add(fallback);
+    final commands = Map.of(_state.commands);
+    for (final id in ids) {
+      if (commands.remove(id) != null) {
+        _recordExcluded(_excludedCommandIds, id);
+      }
+      final view = _calls[id]?.withTerminalExit();
+      if (view == null) continue;
+      final finished =
+          view.status == AcpToolStatus.completed ||
+          view.status == AcpToolStatus.failed ||
+          view.status == AcpToolStatus.cancelled;
+      if (finished && !_hasWatchForCall(_state.watches, id)) {
+        _calls.remove(id);
+        _rootCalls.remove(id);
+      } else {
+        _calls[id] = view;
+      }
+    }
+    _pruneWireToolIds(commands, _state.watches);
+    _replace(commands: commands, watches: _state.watches);
+  }
+
   void _observeTool(
     String? scope,
     String sessionId,
@@ -411,7 +496,11 @@ class AcpBackgroundWorkTracker {
     final id = acpScopedToolId(scope, update.toolCallId);
     final previousView = _calls.remove(id);
     final previousStatus = previousView?.status;
-    final view = (previousView ?? const AcpBackgroundToolView()).merge(update);
+    var view = (previousView ?? const AcpBackgroundToolView()).merge(update);
+    // The terminal this call names may have exited before the call named it.
+    if (!view.exited && _showsExitedTerminal(scope, view)) {
+      view = view.withTerminalExit();
+    }
     final commands = Map.of(_state.commands);
     final watches = Map.of(_state.watches);
     final status = view.status;
