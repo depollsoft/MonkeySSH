@@ -185,14 +185,39 @@ taken for the new request's answer. An answer already on its way from another
 device could still arrive after such a request. A sharing client therefore
 puts `"ack":N` on each `input` frame that answers a provider request, where N
 is the last sequence it had committed when it wrote the answer, and the bridge
-drops an answer to one of these requests that was written before the request
-was published. Every other request (files,
+drops an answer written before its device was sent the request it would
+answer. For a request that goes to one device, that is the event the device
+was sent the request in, which is a later one when the request moved to it
+from a device that was lost. Every other request (files,
 terminals, MCP) goes to one device: the one that created the terminal or MCP
-connection the request names, or else the primary. The other sharing clients
+connection the request names, or else one that has the request's chat open, or
+else the primary. The other sharing clients
 receive that event as `{"type":"output","sequence":N,"passive":true}` with no
 `data`, which they commit and acknowledge like any other. Only that device's
-answer is sent on; one from another sharing client is dropped. Before a sharing
-client's prompt or steer is written to the provider, the bridge publishes
+answer is sent on; one from another sharing client is dropped.
+
+One provider can run several chats, such as a fork beside the chat it was made
+from, and a client shows its user only the requests of a chat it has open. A
+file write sent to a device without that chat would wait for an approval
+nobody is asked for. The bridge therefore records, for each session, which
+sharing devices set it up (`session/new`, `session/load`, `session/resume`,
+`session/fork`) and which last sent it a prompt or a steer, or answered a
+request about it that went to every device. A request that names a
+`sessionId`, and no terminal or MCP connection a device holds, goes to the
+attached device that last prompted, steered or answered in the request's chat.
+A subagent's session counts as its parent's chat. If no attached device did, the
+request goes to the primary when the primary set the chat up, and otherwise to
+the device that set it up last. The primary serves the request in two more
+cases: when no attached device is known to have the chat open, and when the
+bridge has seen the primary set up or send to no session at all. A client that
+joins a chat whose agent can neither load nor resume sessions sends nothing
+about it, so the bridge cannot tell what such a primary has open. The record
+only grows. A device that closes one chat and keeps another open on the same
+bridge still counts as having the first, and a request already given to an
+attached device stays with it.
+
+Before a sharing client's prompt or steer is written to the provider, the
+bridge publishes
 `{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
 (content blocks up to 1 MiB in total, so `prompt` is empty when none fits;
 the sender's copy is passive). The status counts that prompt as in flight
@@ -228,9 +253,10 @@ starts on a request before it acknowledges it. If the provider's
 input queue has no room for that error, the provider is failed with
 `protocol_error`, as it is when it cannot be told a request was cancelled:
 no device could answer the request any more. Two kinds of request are handed
-to the new primary instead: one that arrived while there was no primary, and
+on instead, to the new primary or to another device the rule above picks for
+the request's chat: one that arrived while there was no primary, and
 an `fs/read_text_file` the lost device never acknowledged, which is safe to do
-twice. The new primary was sent a passive frame at the request's place in
+twice. That device was sent a passive frame at the request's place in
 the sequence, so the bridge publishes the request again as a new sequenced
 `output` event, passive for every other sharing client. A resume replays that
 event like any other, until the request is answered or handed on, and replays

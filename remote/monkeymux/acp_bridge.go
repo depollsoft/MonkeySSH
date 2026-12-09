@@ -320,6 +320,12 @@ type acpBridge struct {
 	loadChanged    chan struct{}
 	sharedLoadWait time.Duration
 	loadClients    map[string]string
+	// sessionDevices maps each session to the sharing devices that opened
+	// it or sent to it, and setupDevices the session setups in flight to
+	// the device that sent each. sessionMark counts what they did, in order.
+	sessionDevices map[string]map[string]acpSessionDevice
+	setupDevices   map[string]string
+	sessionMark    uint64
 	notices        []acpQueuedNotice
 	// owedResolutions maps the requests every device was given, whose answer
 	// the provider is being sent, to the device that answered each.
@@ -1173,6 +1179,8 @@ func (b *acpBridge) waitForProvider() {
 	b.loadClients = nil
 	b.loadDevices = nil
 	b.loadReserved = nil
+	b.sessionDevices = nil
+	b.setupDevices = nil
 	b.signalLoadChangedLocked()
 	b.push.clearActiveTurnsLocked()
 	b.forgetSubagentsLocked()
@@ -1761,6 +1769,15 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
+		if client := b.clients[clientID]; client != nil && client.shared {
+			// It has the session it names open from here on, and then the
+			// one the provider names in its answer.
+			b.noteSessionDeviceLocked(client.identity(), acpSessionID(envelope.Params), false)
+			if b.setupDevices == nil {
+				b.setupDevices = make(map[string]string)
+			}
+			b.setupDevices[id] = client.identity()
+		}
 	}
 	if envelope.method == "session/set_title" {
 		if req, ok := parseAcpSetTitleRequest(envelope.Params); ok && len(b.setTitleRequests) < acpMaxSetTitleRequests {
@@ -1827,6 +1844,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
 	delete(b.sessionSetupRequests, id)
+	delete(b.setupDevices, id)
 	delete(b.setTitleRequests, id)
 	delete(b.stagedLoadTitles, id)
 	b.finishLoadingSessionLocked(id)
@@ -1920,8 +1938,16 @@ func (b *acpBridge) claimClientResponseFrom(
 	// A request one device serves takes that device's answer only. Another
 	// that had it before answers late, with what it may never have done.
 	if request := b.directed[key]; request != nil {
-		if client != nil && client.shared && request.owner != client.identity() {
-			return acpClaimDuplicate
+		if client != nil && client.shared {
+			if request.owner != client.identity() {
+				return acpClaimDuplicate
+			}
+			if seen > 0 && (request.handover || seen < request.sequence) {
+				// Its own answer, written before it was sent this request:
+				// it answers an earlier request under the same ID. Taking
+				// it would end this one with a result that is not its own.
+				return acpClaimDuplicate
+			}
 		}
 	} else if client != nil && client.shared && seen > 0 && b.requestSentAfterLocked(key, seen) {
 		// Every device was asked, and this one answered before it had the
@@ -2514,6 +2540,10 @@ func (b *acpBridge) publishRouted(
 				} else if validAcpSessionID(requestedSessionID) {
 					b.sessionID = requestedSessionID
 				}
+			}
+			if device, shared := b.setupDevices[providerResponseID]; shared {
+				delete(b.setupDevices, providerResponseID)
+				b.noteSessionDeviceLocked(device, resultSessionID, false)
 			}
 			b.completeHandoffSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
 			failedMcpUiEntries = b.completeMcpUiSessionSetupLocked(

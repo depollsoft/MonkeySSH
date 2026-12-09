@@ -1463,3 +1463,268 @@ func TestAcpSharedAttachLoneDeviceTakesACommandNoDeviceAcknowledged(t *testing.T
 		t.Fatalf("frame = %#v (data %s), want the command", pending, pending.Data)
 	}
 }
+
+const testSessionCancel = `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}`
+
+func TestAcpSharedAttachDropsADevicesAnswerWrittenBeforeItWasSentTheRequest(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	// The iPad makes a terminal, so requests about it are the iPad's.
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"create-1","method":"terminal/create","params":{"sessionId":"s","command":"ls"}}`)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedPassive(t, iphoneReader, iphone, 1)
+	const created = `{"jsonrpc":"2.0","id":"create-1","result":{"terminalId":"term-1"}}`
+	sendSharedAnswer(t, ipad, created, 1)
+	if line := nextProviderLine(t, lines); line != created {
+		t.Fatalf("provider input = %s, want the terminal", line)
+	}
+
+	// Both devices allow a permission request, and the provider has the
+	// iPhone's answer first. It then uses the request's ID again, for the
+	// terminal's output, while the iPad's answer is on its way.
+	publishTestProviderFrame(t, bridge, testPermissionRequest)
+	readSharedOutput(t, ipadReader, ipad, 2)
+	readSharedOutput(t, iphoneReader, iphone, 2)
+	sendSharedAnswer(t, iphone, testAllowAnswer, 2)
+	if line := nextProviderLine(t, lines); line != testAllowAnswer {
+		t.Fatalf("provider input = %s, want the iPhone's answer", line)
+	}
+	readSharedOutput(t, ipadReader, ipad, 3)
+	readSharedPassive(t, iphoneReader, iphone, 3)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"permission-1","method":"terminal/output","params":{"sessionId":"s","terminalId":"term-1"}}`)
+	readSharedPassive(t, iphoneReader, iphone, 4)
+
+	// The iPad serves that request, but wrote this answer before it had it.
+	sendSharedAnswer(t, ipad, testAllowAnswer, 2)
+	sendTestClientInput(t, ipad, testSessionCancel)
+	if line := nextProviderLine(t, lines); line != testSessionCancel {
+		t.Fatalf("provider input = %s, want only the cancel", line)
+	}
+
+	// A connection that drops changes nothing: the answer is sent again as
+	// it was written.
+	_ = ipad.Close()
+	waitForSharedClients(t, bridge, 1)
+	ipad, ipadReader, _ = attachSharedClient(t, bridge, "iPad", testTokenIPad, 3)
+	if frame := readSharedOutput(t, ipadReader, ipad, 4); frame.Method != "terminal/output" {
+		t.Fatalf("frame = %#v, want the terminal request", frame)
+	}
+	sendSharedAnswer(t, ipad, testAllowAnswer, 2)
+	sendTestClientInput(t, ipad, testSessionCancel)
+	if line := nextProviderLine(t, lines); line != testSessionCancel {
+		t.Fatalf("provider input = %s, want only the cancel", line)
+	}
+
+	// The answer it writes with the request in hand counts.
+	const output = `{"jsonrpc":"2.0","id":"permission-1","result":{"output":"notes","truncated":false}}`
+	sendSharedAnswer(t, ipad, output, 4)
+	if line := nextProviderLine(t, lines); line != output {
+		t.Fatalf("provider input = %s, want the terminal's output", line)
+	}
+}
+
+func TestAcpSharedAttachDropsAnAnswerWrittenBeforeItsRequestWasHandedOver(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	clock := newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	// The provider has the iPad's answer to a permission request, and uses
+	// the request's ID again to read a file, which the iPad serves.
+	publishTestProviderFrame(t, bridge, testPermissionRequest)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	sendSharedAnswer(t, ipad, testAllowAnswer, 1)
+	if line := nextProviderLine(t, lines); line != testAllowAnswer {
+		t.Fatalf("provider input = %s, want the iPad's answer", line)
+	}
+	readSharedOutput(t, iphoneReader, iphone, 2)
+	const read = `{"jsonrpc":"2.0","id":"permission-1","method":"fs/read_text_file","params":{"sessionId":"s","path":"/notes"}}`
+	publishTestProviderFrame(t, bridge, read)
+	readSharedPassive(t, iphoneReader, iphone, 3)
+
+	// The iPad is lost before it has the read, which moves to the iPhone.
+	_ = ipad.Close()
+	waitForSharedClients(t, bridge, 1)
+	clock.Advance(acpSharedDetachGrace)
+	bridge.settleAfterGrace()
+	readSharedPassive(t, iphoneReader, iphone, 4)
+	if frame := readSharedOutput(t, iphoneReader, iphone, 5); frame.Method != "fs/read_text_file" {
+		t.Fatalf("frame = %#v, want the read request", frame)
+	}
+
+	// The iPhone wrote its own answer to the permission request after the
+	// read's first place in the sequence, where it was sent nothing, and
+	// before the read was handed to it.
+	sendSharedAnswer(t, iphone, testAllowAnswer, 4)
+	sendTestClientInput(t, iphone, testSessionCancel)
+	if line := nextProviderLine(t, lines); line != testSessionCancel {
+		t.Fatalf("provider input = %s, want only the cancel", line)
+	}
+	const content = `{"jsonrpc":"2.0","id":"permission-1","result":{"content":"notes"}}`
+	sendSharedAnswer(t, iphone, content, 5)
+	if line := nextProviderLine(t, lines); line != content {
+		t.Fatalf("provider input = %s, want the file", line)
+	}
+}
+
+const (
+	testForkPrompt = `{"jsonrpc":"2.0","id":"prompt-fork","method":"session/prompt","params":{"sessionId":"fork","prompt":[{"type":"text","text":"in the fork"}]}}`
+	testWriteInS   = `{"jsonrpc":"2.0","id":"write-s","method":"fs/write_text_file","params":{"sessionId":"s","path":"/notes","content":"new"}}`
+	testWriteFork  = `{"jsonrpc":"2.0","id":"write-fork","method":"fs/write_text_file","params":{"sessionId":"fork","path":"/notes","content":"new"}}`
+)
+
+func TestAcpSharedAttachGivesAChatsRequestToTheDeviceThatActedInIt(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	// The iPad is in one chat and the iPhone in a fork of it, on the same
+	// provider. The iPhone sent last, so it is primary.
+	sendTestClientInput(t, ipad, testPromptInput)
+	nextProviderLine(t, lines)
+	readSharedPassive(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	sendTestClientInput(t, iphone, testForkPrompt)
+	nextProviderLine(t, lines)
+	readSharedOutput(t, ipadReader, ipad, 2)
+	readSharedPassive(t, iphoneReader, iphone, 2)
+	assertPrimary(t, bridge, "iPhone")
+
+	// A write needs approving where its chat is open: the iPhone does not
+	// show the iPad's.
+	publishTestProviderFrame(t, bridge, testWriteInS)
+	if frame := readSharedOutput(t, ipadReader, ipad, 3); frame.Method != "fs/write_text_file" {
+		t.Fatalf("frame = %#v, want the write", frame)
+	}
+	readSharedPassive(t, iphoneReader, iphone, 3)
+	publishTestProviderFrame(t, bridge, testWriteFork)
+	readSharedPassive(t, ipadReader, ipad, 4)
+	readSharedOutput(t, iphoneReader, iphone, 4)
+	// A chat no device is known to have open is the primary's, as before.
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"write-other","method":"fs/write_text_file","params":{"sessionId":"other","path":"/notes","content":"new"}}`)
+	readSharedPassive(t, ipadReader, ipad, 5)
+	readSharedOutput(t, iphoneReader, iphone, 5)
+	assertPrimary(t, bridge, "iPhone")
+
+	const written = `{"jsonrpc":"2.0","id":"write-s","result":null}`
+	sendTestClientInput(t, ipad, written)
+	if line := nextProviderLine(t, lines); line != written {
+		t.Fatalf("provider input = %s, want the iPad's answer", line)
+	}
+
+	// Answering a request about the first chat puts the iPhone's user in
+	// it, and its next write goes there.
+	publishTestProviderFrame(t, bridge, testPermissionRequest)
+	readSharedOutput(t, ipadReader, ipad, 6)
+	readSharedOutput(t, iphoneReader, iphone, 6)
+	sendTestClientInput(t, iphone, testAllowAnswer)
+	nextProviderLine(t, lines)
+	readSharedOutput(t, ipadReader, ipad, 7)
+	readSharedPassive(t, iphoneReader, iphone, 7)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"write-again","method":"fs/write_text_file","params":{"sessionId":"s","path":"/notes","content":"newer"}}`)
+	readSharedPassive(t, ipadReader, ipad, 8)
+	readSharedOutput(t, iphoneReader, iphone, 8)
+}
+
+func TestAcpSharedAttachGivesAChatsRequestToADeviceThatOpenedIt(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	// Both devices open the chat, and the iPhone forks it. Neither sends
+	// anything, so the iPad stays primary.
+	for sequence, step := range []struct {
+		conn   net.Conn
+		input  string
+		answer string
+	}{
+		{ipad, `{"jsonrpc":"2.0","id":"resume-pad","method":"session/resume","params":{"sessionId":"s","cwd":"/","mcpServers":[]}}`,
+			`{"jsonrpc":"2.0","id":"resume-pad","result":{}}`},
+		{iphone, `{"jsonrpc":"2.0","id":"resume-phone","method":"session/resume","params":{"sessionId":"s","cwd":"/","mcpServers":[]}}`,
+			`{"jsonrpc":"2.0","id":"resume-phone","result":{}}`},
+		{iphone, `{"jsonrpc":"2.0","id":"fork-1","method":"session/fork","params":{"sessionId":"s","cwd":"/","mcpServers":[]}}`,
+			`{"jsonrpc":"2.0","id":"fork-1","result":{"sessionId":"fork"}}`},
+	} {
+		sendTestClientInput(t, step.conn, step.input)
+		nextProviderLine(t, lines)
+		publishTestProviderFrame(t, bridge, step.answer)
+		readSharedOutput(t, ipadReader, ipad, uint64(sequence+1))
+		readSharedOutput(t, iphoneReader, iphone, uint64(sequence+1))
+	}
+	assertPrimary(t, bridge, "iPad")
+
+	// Only the iPhone has the fork open.
+	publishTestProviderFrame(t, bridge, testWriteFork)
+	readSharedPassive(t, ipadReader, ipad, 4)
+	if frame := readSharedOutput(t, iphoneReader, iphone, 4); frame.Method != "fs/write_text_file" {
+		t.Fatalf("frame = %#v, want the fork's write", frame)
+	}
+	// Both have the first chat open, and the primary serves it.
+	publishTestProviderFrame(t, bridge, testWriteInS)
+	readSharedOutput(t, ipadReader, ipad, 5)
+	readSharedPassive(t, iphoneReader, iphone, 5)
+	assertPrimary(t, bridge, "iPad")
+}
+
+func TestAcpSharedAttachHandsARequestToADeviceThatHasItsChatOpen(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	clock := newTestLeaseClock(bridge)
+	ipad, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	mac, macReader, _ := attachSharedClient(t, bridge, "Mac", testTokenMac, 0)
+
+	// The Mac and then the iPad send to one chat, and the iPhone to a fork.
+	const macPrompt = `{"jsonrpc":"2.0","id":"prompt-mac","method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":"from the Mac"}]}}`
+	for sequence, step := range []struct {
+		conn  net.Conn
+		input string
+	}{{mac, macPrompt}, {ipad, testPromptInput}, {iphone, testForkPrompt}} {
+		sendTestClientInput(t, step.conn, step.input)
+		nextProviderLine(t, lines)
+		for _, device := range []struct {
+			conn   net.Conn
+			reader *bufio.Reader
+		}{{iphone, iphoneReader}, {mac, macReader}} {
+			if device.conn == step.conn {
+				readSharedPassive(t, device.reader, device.conn, uint64(sequence+1))
+			} else {
+				readSharedOutput(t, device.reader, device.conn, uint64(sequence+1))
+			}
+		}
+	}
+	assertPrimary(t, bridge, "iPhone")
+
+	// A read in the first chat is the iPad's, which is lost before it has
+	// the request.
+	publishTestProviderFrame(t, bridge, testReadRequest)
+	readSharedPassive(t, iphoneReader, iphone, 4)
+	readSharedPassive(t, macReader, mac, 4)
+	_ = ipad.Close()
+	waitForSharedClients(t, bridge, 2)
+	clock.Advance(acpSharedDetachGrace)
+	bridge.settleAfterGrace()
+
+	// It moves to the Mac, which has that chat open, not to the primary.
+	readSharedPassive(t, iphoneReader, iphone, 5)
+	readSharedPassive(t, macReader, mac, 5)
+	readSharedPassive(t, iphoneReader, iphone, 6)
+	if frame := readSharedOutput(t, macReader, mac, 6); string(frame.ID) != `"read-1"` {
+		t.Fatalf("frame = %#v, want the read request", frame)
+	}
+	sendTestClientInput(t, mac, testReadAnswer)
+	if line := nextProviderLine(t, lines); line != testReadAnswer {
+		t.Fatalf("provider input = %s, want the Mac's answer", line)
+	}
+	assertPrimary(t, bridge, "iPhone")
+}
