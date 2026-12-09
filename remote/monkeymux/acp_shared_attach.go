@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -81,6 +82,10 @@ type acpEventRoute struct {
 	// that now serves it: the frame it was sent at the request's own place
 	// in the sequence was passive.
 	handover string
+	// resolves names the request this event tells the other devices was
+	// answered. It is published once, by whichever comes first: the answer
+	// reaching the provider, or the provider's next request under that ID.
+	resolves string
 }
 
 // acpDirectedRequest is an unanswered provider request that one device
@@ -718,6 +723,12 @@ func (b *acpBridge) noteRequestAnswer(client *acpBridgeClient, envelope acpEnvel
 	defer b.mu.Unlock()
 	request := b.directed[key]
 	if request == nil {
+		// Every device was asked. The others are told once the provider has
+		// this answer, and before it can ask again under the same ID.
+		if b.owedResolutions == nil {
+			b.owedResolutions = make(map[string]string)
+		}
+		b.owedResolutions[key] = client.identity()
 		return true
 	}
 	if request.resource != "" &&
@@ -868,6 +879,31 @@ func acpRequestResolvedNotice(id json.RawMessage) json.RawMessage {
 	return data
 }
 
+// publishOwedResolution tells the other devices that a request they were
+// all given has its answer, unless they were told already.
+func (b *acpBridge) publishOwedResolution(key string) {
+	b.mu.Lock()
+	answerer, owed := b.owedResolutions[key]
+	b.mu.Unlock()
+	if !owed {
+		return
+	}
+	// publishRouted looks again under its own lock, so two callers cannot
+	// both announce it.
+	b.publishNotice(
+		acpRequestResolvedNotice(json.RawMessage(key)),
+		acpEventRoute{except: answerer, resolves: key},
+	)
+}
+
+// forgetOwedResolution takes back a resolution whose answer the provider did
+// not get: the request is pending again, on every device.
+func (b *acpBridge) forgetOwedResolution(key string) {
+	b.mu.Lock()
+	delete(b.owedResolutions, key)
+	b.mu.Unlock()
+}
+
 // publishNotice publishes a notification of the bridge's own in sequence, so
 // a client that resumes later replays it in order with the output around it.
 func (b *acpBridge) publishNotice(data json.RawMessage, route acpEventRoute) {
@@ -880,18 +916,38 @@ func (b *acpBridge) publishNotice(data json.RawMessage, route acpEventRoute) {
 // bridge gives the provider for a device that is gone, the notices, then
 // the requests handed to another device. Publishing one can queue more,
 // when it finds a client that stopped reading.
+//
+// A provider whose input queue is full has stopped reading. An answer that
+// could not be queued is the only one its request will get, so the provider
+// is failed, as it is when it cannot be told a request was cancelled.
 func (b *acpBridge) flushSettled() {
+	if b.flushSettledQueues() {
+		return
+	}
+	b.mu.Lock()
+	running := b.state == "running"
+	b.mu.Unlock()
+	if running {
+		b.failProviderProtocol()
+	}
+}
+
+// flushSettledQueues does the work of flushSettled, and reports false when
+// the provider's input queue had no room for an answer.
+func (b *acpBridge) flushSettledQueues() bool {
+	queued := true
 	for {
 		b.mu.Lock()
 		notices, replies, handovers := b.notices, b.providerReplies, b.handovers
 		b.notices, b.providerReplies, b.handovers = nil, nil, nil
 		b.mu.Unlock()
 		if len(notices) == 0 && len(replies) == 0 && len(handovers) == 0 {
-			return
+			return queued
 		}
 		for _, reply := range replies {
-			// A provider whose input queue is full has stopped reading.
-			_ = b.queueProviderInput(reply, nil)
+			if errors.Is(b.queueProviderInput(reply, nil), errAcpProviderInputFull) {
+				queued = false
+			}
 		}
 		for _, notice := range notices {
 			b.publishNotice(notice.data, notice.route)

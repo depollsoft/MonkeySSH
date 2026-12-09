@@ -145,6 +145,20 @@ func evictSharedReplayEvent(t *testing.T, bridge *acpBridge, sequence uint64) {
 	t.Fatalf("no retained event %d", sequence)
 }
 
+// sharedTestClient returns the attached client of the app process with token.
+func sharedTestClient(t *testing.T, bridge *acpBridge, token string) *acpBridgeClient {
+	t.Helper()
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	for _, client := range bridge.clients {
+		if client.token == token {
+			return client
+		}
+	}
+	t.Fatalf("no client attached with token %s", token)
+	return nil
+}
+
 func waitForSharedClients(t *testing.T, bridge *acpBridge, want int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -1146,5 +1160,99 @@ func TestAcpSharedAttachStatusNamesTheSessionsThatAreBusy(t *testing.T) {
 	// bridge that cannot say.
 	if info.InFlightTurn != 0 || !bytes.Contains(encoded, []byte(`"inFlightSessionRefs":[]`)) {
 		t.Fatalf("status = %s, want no session in flight", encoded)
+	}
+}
+
+func TestAcpSharedAttachAnnouncesAnAnswerBeforeTheProviderReusesItsRequestID(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	publishTestProviderFrame(t, bridge, testPermissionRequest)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+
+	// The provider has the iPad's answer, and asks again under the same ID
+	// before the bridge has told the iPhone of that answer. The steps are
+	// the input loop's, with the provider's request between the last two.
+	answer := parseAcpEnvelope(json.RawMessage(testAllowAnswer))
+	client := sharedTestClient(t, bridge, testTokenIPad)
+	if bridge.claimClientResponseFrom(client, answer) != acpClaimForward ||
+		!bridge.observeSharedInput(client, answer) {
+		t.Fatal("the iPad's answer was not taken as the one for every device")
+	}
+	if err := bridge.forwardInputFromClient(client.id, json.RawMessage(testAllowAnswer), answer); err != nil {
+		t.Fatal(err)
+	}
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, testPermissionRequest)
+	bridge.publishOwedResolution(acpRequestKey(answer.ID))
+
+	// Told of the answer after the new request, the iPhone would drop the
+	// new request with it.
+	if resolved := readSharedOutput(t, iphoneReader, iphone, 2); resolved.Method != acpPeerRequestResolvedMethod {
+		t.Fatalf("frame = %#v, want the answer announced first", resolved)
+	}
+	if again := readSharedOutput(t, iphoneReader, iphone, 3); again.Method != acpPermissionRequestMethod ||
+		string(again.ID) != `"permission-1"` {
+		t.Fatalf("frame = %#v, want the provider's new request", again)
+	}
+	readSharedPassive(t, ipadReader, ipad, 2)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	// And told once.
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	if update := readSharedOutput(t, iphoneReader, iphone, 4); update.Method != "session/update" {
+		t.Fatalf("frame = %#v, want the agent's update", update)
+	}
+}
+
+func TestAcpSharedAttachFailsAProviderThatCannotBeToldItsRequestFailed(t *testing.T) {
+	t.Parallel()
+	bridge := newTestAcpBridge()
+	// The provider never reads its input.
+	providerInput, providerPeer := net.Pipe()
+	defer providerPeer.Close()
+	bridge.stdin = providerInput
+	clock := newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	publishTestProviderFrame(t, bridge, testReadRequest)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedPassive(t, iphoneReader, iphone, 1)
+	ackShared(t, bridge, ipad, testTokenIPad, 1)
+	// The writer takes one frame and blocks writing it. Filling the queue
+	// before it has would leave room for one more once it does.
+	if err := bridge.queueProviderInput(json.RawMessage(`{}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		bridge.mu.Lock()
+		taken := len(bridge.providerInput) == 0
+		bridge.mu.Unlock()
+		if taken {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the provider input writer did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for bridge.queueProviderInput(json.RawMessage(`{}`), nil) == nil {
+	}
+
+	// The iPad is gone with a request it may have acted on. The error the
+	// bridge answers for it is the only answer that request will get, and
+	// the provider has no room for it.
+	_ = ipad.Close()
+	waitForSharedClients(t, bridge, 1)
+	clock.Advance(acpSharedDetachGrace)
+	bridge.settleAfterGrace()
+	bridge.mu.Lock()
+	state := bridge.state
+	bridge.mu.Unlock()
+	if state != "protocol_error" {
+		t.Fatalf("state = %q, want the provider failed rather than left waiting", state)
 	}
 }

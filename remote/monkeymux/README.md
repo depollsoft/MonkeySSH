@@ -179,7 +179,9 @@ Provider requests are routed by kind. `session/request_permission` and
 `elicitation/create` go to every client. The first answer is the one sent on,
 and the bridge then publishes
 `{"method":"monkeyssh/peer/request_resolved","params":{"requestId":...}}` so
-the others drop the request without answering. Every other request (files,
+the others drop the request without answering. That notice always comes
+before a later request the provider sends under the same ID, so it cannot be
+taken for the new request's answer. Every other request (files,
 terminals, MCP) goes to one device: the one that created the terminal or MCP
 connection the request names, or else the primary. The other sharing clients
 receive that event as `{"type":"output","sequence":N,"passive":true}` with no
@@ -214,7 +216,10 @@ back by then, the sharing client heard from most recently becomes primary, and
 each request the lost device left unanswered is settled by whether that device
 acknowledged it. One it acknowledged is answered to the provider with an
 error (`-32603`, or `-33001` for `mcp/*`), because the device may have acted
-on it and a second device would, say, run the command again. One it never
+on it and a second device would, say, run the command again. If the provider's
+input queue has no room for that error, the provider is failed with
+`protocol_error`, as it is when it cannot be told a request was cancelled:
+no device could answer the request any more. One it never
 acknowledged, such as a request written to an app the OS had suspended, is
 handed to the new primary, as is a request that arrived while there was no
 primary. The new primary was sent a passive frame at the request's place in

@@ -321,6 +321,9 @@ type acpBridge struct {
 	sharedLoadWait time.Duration
 	loadClients    map[string]string
 	notices        []acpQueuedNotice
+	// owedResolutions maps the requests every device was given, whose answer
+	// the provider is being sent, to the device that answered each.
+	owedResolutions map[string]string
 	// announcedSteers maps the steers the other devices were shown, and the
 	// provider has yet to answer, to the device that sent each.
 	announcedSteers map[string]acpAnnouncedSteer
@@ -1161,6 +1164,7 @@ func (b *acpBridge) waitForProvider() {
 	b.inFlightTurns = map[string]struct{}{}
 	b.inFlightSessions = nil
 	b.announcedSteers = nil
+	b.owedResolutions = nil
 	b.inFlightAuthRequests = map[string]struct{}{}
 	b.privateResponseClients = map[string]string{}
 	b.directed = nil
@@ -2297,6 +2301,24 @@ func (b *acpBridge) publishRouted(
 		b.mu.Unlock()
 		return true
 	}
+	if route.resolves != "" {
+		if _, owed := b.owedResolutions[route.resolves]; !owed {
+			// Announced already, ahead of the provider's next request.
+			b.mu.Unlock()
+			return true
+		}
+		delete(b.owedResolutions, route.resolves)
+	}
+	if pendingID != "" && !notice {
+		if _, owed := b.owedResolutions[pendingID]; owed {
+			// The provider asks again under an ID it has just been answered
+			// on. The other devices hear of that answer first, or they would
+			// take it for the answer to this request and drop it.
+			b.mu.Unlock()
+			b.publishOwedResolution(pendingID)
+			b.mu.Lock()
+		}
+	}
 	if pendingID != "" && isAcpMcpOverAcpRequestMethod(envelope.method) && len(b.clients) == 0 && b.hostRelay == nil {
 		// No client is attached to serve MCP-over-ACP requests; fail fast so
 		// the agent degrades gracefully instead of blocking indefinitely.
@@ -3194,6 +3216,9 @@ func (b *acpBridge) handleAttach(
 			}
 			answeredForAll := b.observeSharedInput(client, envelope)
 			if err := b.forwardInputFromClient(clientID, message.Data, envelope); err != nil {
+				if answeredForAll {
+					b.forgetOwedResolution(acpRequestKey(envelope.ID))
+				}
 				b.refuseClientInput(client)
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,
@@ -3205,10 +3230,7 @@ func (b *acpBridge) handleAttach(
 			b.observeHandoffClientInput(message.Data)
 			if answeredForAll {
 				// The other devices were asked too, and need not answer.
-				b.publishNotice(
-					acpRequestResolvedNotice(envelope.ID),
-					acpEventRoute{except: client.identity()},
-				)
+				b.publishOwedResolution(acpRequestKey(envelope.ID))
 			}
 		case "status":
 			info := b.snapshot()
