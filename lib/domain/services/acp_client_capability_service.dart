@@ -990,6 +990,9 @@ final class AcpClientCapabilityService {
     return notifier;
   }
 
+  /// Whether this capability service has been permanently closed.
+  bool get isClosed => _closed;
+
   /// Starts routing server requests from [client].
   ///
   /// Detaching only cancels the stream subscription. It deliberately keeps

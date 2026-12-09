@@ -124,12 +124,19 @@ class _InMemoryBridge {
     required this.version,
     this.loadSession = true,
     this.holdPrompt,
+    this.authMethods = const <Map<String, Object?>>[],
   });
 
   final String id;
   final String version;
   final bool loadSession;
   final Completer<void>? holdPrompt;
+  final List<Map<String, Object?>> authMethods;
+
+  MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running;
+  int connectCount = 0;
+  int promptCount = 0;
+  bool failPromptsWithAuthRequired = false;
 
   final List<String> loadedSessionIds = <String>[];
   // ignore: close_sinks
@@ -139,7 +146,21 @@ class _InMemoryBridge {
   final StreamController<MonkeyMuxAcpBridgeException> transportErrors =
       StreamController<MonkeyMuxAcpBridgeException>.broadcast();
 
+  MonkeyMuxAcpBridgeMetadata metadata() => MonkeyMuxAcpBridgeMetadata(
+    id: id,
+    provider: 'Copilot CLI',
+    commandHash: 'a' * 64,
+    state: state,
+    clientCount: 1,
+    pendingRequestCount: 0,
+    inFlightTurnCount: 0,
+    lastActivity: DateTime.utc(2026, 12, 8),
+    startedAt: DateTime.utc(2026, 12, 8),
+    nextSequence: 1,
+  );
+
   AcpBridgeSession createSession() {
+    connectCount++;
     final c2a = StreamController<List<int>>();
     final a2c = StreamController<List<int>>();
     Future<void> closePair() async {
@@ -171,6 +192,7 @@ class _InMemoryBridge {
               'version': version,
             },
             'agentCapabilities': <String, Object?>{'loadSession': loadSession},
+            if (authMethods.isNotEmpty) 'authMethods': authMethods,
           });
         case 'session/new':
           await request.respond(<String, Object?>{'sessionId': 'sess-1'});
@@ -180,6 +202,11 @@ class _InMemoryBridge {
           loadedSessionIds.add(id);
           await request.respond(<String, Object?>{'sessionId': id});
         case 'session/prompt':
+          if (failPromptsWithAuthRequired) {
+            await request.respondError(-32000, 'Authentication required');
+            return;
+          }
+          promptCount++;
           final gate = holdPrompt;
           if (gate != null) {
             await gate.future;
@@ -192,18 +219,7 @@ class _InMemoryBridge {
     final client = AcpClient(clientConn);
     return AcpBridgeSession(
       client: client,
-      readStatus: () async => MonkeyMuxAcpBridgeMetadata(
-        id: id,
-        provider: 'Copilot CLI',
-        commandHash: 'a' * 64,
-        state: MonkeyMuxAcpProviderState.running,
-        clientCount: 1,
-        pendingRequestCount: 0,
-        inFlightTurnCount: 0,
-        lastActivity: DateTime.utc(2026, 12, 8),
-        startedAt: DateTime.utc(2026, 12, 8),
-        nextSequence: 1,
-      ),
+      readStatus: () async => metadata(),
       transportStates: transportStates.stream,
       transportErrors: transportErrors.stream,
       onClose: () async {
@@ -224,6 +240,7 @@ class _RestartTestConnector
   final List<String> versionsToLaunch = <String>['0.0.410', '0.0.415'];
   bool loadSession = true;
   Completer<void>? holdPrompt;
+  List<Map<String, Object?>> authMethods = const <Map<String, Object?>>[];
 
   final Map<String, _InMemoryBridge> bridges = <String, _InMemoryBridge>{};
   final List<String> stoppedBridges = <String>[];
@@ -246,6 +263,7 @@ class _RestartTestConnector
   onResolveRestartLaunchArgv;
   Future<void> Function(int hostId, String? cwd)?
   onAcquireLegacyRestartWorkspaceGuard;
+  Future<void> Function(int hostId, String replaceBridgeId)? onReplaceBridge;
   Future<void> Function(int hostId, String bridgeId, bool waitForExit)?
   onStopBridge;
   FutureOr<List<MonkeyMuxAcpBridgeMetadata>> Function(int hostId)?
@@ -264,6 +282,7 @@ class _RestartTestConnector
       version: version,
       loadSession: loadSession,
       holdPrompt: holdPrompt,
+      authMethods: authMethods,
     );
     bridges[id] = bridge;
     return bridge;
@@ -344,6 +363,11 @@ class _RestartTestConnector
     replacedBridges.add(replaceBridgeId);
     replacedArgvs.add(List<String>.of(launchArgv));
     replaceRefreshFlags.add(refreshExecutable);
+    final handler = onReplaceBridge;
+    if (handler != null) {
+      await handler(hostId, replaceBridgeId);
+    }
+    bridges[replaceBridgeId]?.state = MonkeyMuxAcpProviderState.stopped;
     return MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
   }
 
@@ -360,6 +384,7 @@ class _RestartTestConnector
     if (handler != null) {
       await handler(hostId, bridgeId, waitForExit);
     }
+    bridges[bridgeId]?.state = MonkeyMuxAcpProviderState.stopped;
   }
 
   @override
@@ -388,7 +413,7 @@ class _RestartTestConnector
     if (handler != null) {
       return await handler(hostId);
     }
-    return const [];
+    return [for (final bridge in bridges.values) bridge.metadata()];
   }
 
   @override
@@ -1152,6 +1177,278 @@ void main() {
         'releaseLegacyGuard:false',
       ]);
       expect(connector.startedArgvs, hasLength(1));
+    });
+
+    test('in-place restart restores original attachment when replaceBridge fails while old bridge remains live', () async {
+      final connector = _RestartTestConnector();
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldBridge = connector.bridges[oldKey.bridgeId]!;
+      expect(oldBridge.connectCount, 1);
+
+      connector.onReplaceBridge = (hostId, replaceBridgeId) async {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+          'Timed out stopping old bridge',
+        );
+      };
+
+      final failed = await manager.restartSession(oldKey);
+      expect(failed, isA<AcpSessionLaunchFailed>());
+      expect((failed as AcpSessionLaunchFailed).key, oldKey);
+      expect(failed.error.kind, AcpSessionErrorKind.timeout);
+      expect(connector.listBridgesCalls, 1);
+      expect(oldBridge.connectCount, 2);
+
+      final tracked = manager.state.byKeyValue(oldKey.value);
+      expect(tracked, isNotNull);
+      expect(tracked!.status, AcpConnectionStatus.ready);
+      expect(tracked.attached, isTrue);
+
+      // Restored attachment still accepts prompts on the original bridge.
+      await manager.prompt(oldKey, const []);
+      expect(oldBridge.promptCount, 1);
+
+      // Retrying restart after the transient failure succeeds in place.
+      connector.onReplaceBridge = null;
+      final retried = await manager.restartSession(oldKey);
+      expect(retried, isA<AcpSessionLaunchStarted>());
+      final nextKey = (retried as AcpSessionLaunchStarted).key;
+      expect(nextKey.bridgeId, isNot(oldKey.bridgeId));
+      expect(manager.state.byKeyValue(oldKey.value), isNull);
+      expect(
+        manager.state.byKeyValue(nextKey.value)?.status,
+        AcpConnectionStatus.ready,
+      );
+    });
+
+    test('in-place restart retires local controller when replaceBridge fails after stopping old bridge', () async {
+      final connector = _RestartTestConnector();
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldBridge = connector.bridges[oldKey.bridgeId]!;
+
+      connector.onReplaceBridge = (hostId, replaceBridgeId) async {
+        // Simulate server stopping the old bridge before failing to start
+        // its replacement.
+        oldBridge.state = MonkeyMuxAcpProviderState.stopped;
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperProcess,
+          'Replacement bridge failed to start',
+        );
+      };
+
+      final failed = await manager.restartSession(oldKey);
+      expect(failed, isA<AcpSessionLaunchFailed>());
+      expect((failed as AcpSessionLaunchFailed).key, isNull);
+      expect(connector.listBridgesCalls, 1);
+      expect(oldBridge.connectCount, 1);
+      expect(manager.state.byKeyValue(oldKey.value), isNull);
+    });
+
+    test('in-place restart keeps session tracked as detached when replaceBridge and liveness probe both fail', () async {
+      final connector = _RestartTestConnector();
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldBridge = connector.bridges[oldKey.bridgeId]!;
+
+      connector
+        ..onReplaceBridge = (hostId, replaceBridgeId) async {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.sshChannel,
+            'SSH dropped during replacement',
+          );
+        }
+        ..onListBridges = (hostId) async {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.sshChannel,
+            'SSH still down during probe',
+          );
+        };
+
+      final failed = await manager.restartSession(oldKey);
+      expect(failed, isA<AcpSessionLaunchFailed>());
+      expect((failed as AcpSessionLaunchFailed).key, oldKey);
+      expect(oldBridge.connectCount, 1);
+
+      final tracked = manager.state.byKeyValue(oldKey.value);
+      expect(tracked, isNotNull);
+      expect(tracked!.status, AcpConnectionStatus.detached);
+      expect(tracked.detachReason, AcpDetachReason.connectionLost);
+      expect(tracked.attached, isFalse);
+
+      // Once SSH recovers, reconnecting reattaches to the still-live bridge.
+      connector.onListBridges = null;
+      final reconnected = await manager.reconnectSession(
+        hostId: oldKey.hostId,
+        providerId: oldKey.providerId,
+        bridgeId: oldKey.bridgeId,
+        acpSessionId: oldKey.acpSessionId,
+        cwd: '/work',
+      );
+      expect(reconnected, isA<AcpSessionLaunchStarted>());
+      expect(
+        manager.state.byKeyValue(oldKey.value)?.status,
+        AcpConnectionStatus.ready,
+      );
+      expect(oldBridge.connectCount, 2);
+    });
+
+    test('restartAfterSignIn in-place failure while old bridge remains live restores attachment and preserves auth failure', () async {
+      final connector = _RestartTestConnector()
+        ..authMethods = const [
+          {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
+        ];
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldBridge = connector.bridges[oldKey.bridgeId]!
+        ..failPromptsWithAuthRequired = true;
+
+      await expectLater(
+        manager.prompt(oldKey, const []),
+        throwsA(isA<AcpRemoteException>()),
+      );
+      expect(
+        manager.state.byKeyValue(oldKey.value)?.status,
+        AcpConnectionStatus.authenticationRequired,
+      );
+
+      connector.onReplaceBridge = (hostId, replaceBridgeId) async {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.stopTimeout,
+          'Timed out stopping old bridge',
+        );
+      };
+
+      final failed = await manager.restartAfterSignIn(
+        oldKey,
+        requireRestart: true,
+      );
+      expect(failed, isA<AcpSessionLaunchFailed>());
+      expect((failed as AcpSessionLaunchFailed).key, oldKey);
+      expect(oldBridge.connectCount, 2);
+
+      final tracked = manager.state.byKeyValue(oldKey.value);
+      expect(tracked, isNotNull);
+      expect(tracked!.status, AcpConnectionStatus.authenticationRequired);
+      expect(tracked.attached, isTrue);
+      expect(tracked.error?.kind, AcpSessionErrorKind.authenticationRequired);
+
+      // Retrying after the failure resolves moves to the new bridge.
+      connector.onReplaceBridge = null;
+      final retried = await manager.restartAfterSignIn(
+        oldKey,
+        requireRestart: true,
+      );
+      expect(retried, isA<AcpSessionLaunchStarted>());
+      final nextKey = (retried as AcpSessionLaunchStarted).key;
+      expect(nextKey.bridgeId, isNot(oldKey.bridgeId));
+      expect(manager.state.byKeyValue(oldKey.value), isNull);
+      expect(
+        manager.state.byKeyValue(nextKey.value)?.status,
+        AcpConnectionStatus.ready,
+      );
+    });
+
+    test('restartAfterSignIn in-place failure retires controller when old bridge is gone and keeps detached when probe fails', () async {
+      final connector = _RestartTestConnector();
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldBridge = connector.bridges[oldKey.bridgeId]!;
+
+      // 1) Transient probe failure keeps controller tracked as detached.
+      connector
+        ..onReplaceBridge = (hostId, replaceBridgeId) async {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.sshChannel,
+            'SSH dropped',
+          );
+        }
+        ..onListBridges = (hostId) async {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.sshChannel,
+            'Probe failed',
+          );
+        };
+
+      final detachedFailure = await manager.restartAfterSignIn(oldKey);
+      expect(detachedFailure, isA<AcpSessionLaunchFailed>());
+      expect((detachedFailure as AcpSessionLaunchFailed).key, oldKey);
+      expect(
+        manager.state.byKeyValue(oldKey.value)?.status,
+        AcpConnectionStatus.detached,
+      );
+
+      // 2) Confirmed stopped old bridge retires controller cleanly.
+      connector
+        ..onListBridges = null
+        ..onReplaceBridge = (hostId, replaceBridgeId) async {
+          oldBridge.state = MonkeyMuxAcpProviderState.stopped;
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.helperProcess,
+            'Failed to launch replacement',
+          );
+        };
+
+      final retiredFailure = await manager.restartAfterSignIn(oldKey);
+      expect(retiredFailure, isA<AcpSessionLaunchFailed>());
+      expect((retiredFailure as AcpSessionLaunchFailed).key, isNull);
+      expect(manager.state.byKeyValue(oldKey.value), isNull);
     });
   });
 

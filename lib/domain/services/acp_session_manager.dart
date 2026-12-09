@@ -1963,7 +1963,22 @@ class AcpSessionManager {
       AcpLegacyRestartWorkspaceRelease? releaseLegacyWorkspaceGuard;
       var replacementStarted = false;
       try {
-        if (!replaceInPlace) {
+        final AcpSessionLaunchResult restarted;
+        if (replaceInPlace) {
+          restarted = await _replaceBridgeAndSession(
+            key: key,
+            controller: controller,
+            launch: restart,
+            cwd: cwd,
+            permissionPolicy: permissionPolicy,
+            workspace: workspace,
+            chooseAuthentication: chooseAuthentication,
+            onSessionPublished: onSessionPublished,
+            reservation: reservation,
+            refreshBridgeExecutable: !refreshedExecutable,
+            recheckBeforeSuspend: () => checkPreconditions()?.value,
+          );
+        } else {
           try {
             releaseLegacyWorkspaceGuard =
                 await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
@@ -1979,32 +1994,26 @@ class AcpSessionManager {
             reservation.release();
             return failure.value;
           }
-        }
-        try {
-          await _stopAll(
-            [key],
-            stopRemoteBridges: !replaceInPlace,
-            waitForRemoteBridgeExit: !replaceInPlace,
+          try {
+            await _stopAll([key], waitForRemoteBridgeExit: true);
+          } on Object catch (error) {
+            controller._endReplacement();
+            reservation.release();
+            return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+          }
+          restarted = await _startBridgeAndSession(
+            hostId: key.hostId,
+            launch: restart,
+            cwd: cwd,
+            confirmInstall: null,
+            existingSessionId: key.acpSessionId,
+            permissionPolicy: permissionPolicy,
+            workspace: workspace,
+            chooseAuthentication: chooseAuthentication,
+            onSessionPublished: onSessionPublished,
+            reservation: reservation,
           );
-        } on Object catch (error) {
-          controller._endReplacement();
-          reservation.release();
-          return AcpSessionLaunchFailed(key, _mapBridgeError(error));
         }
-        final restarted = await _startBridgeAndSession(
-          hostId: key.hostId,
-          launch: restart,
-          cwd: cwd,
-          confirmInstall: null,
-          existingSessionId: key.acpSessionId,
-          permissionPolicy: permissionPolicy,
-          workspace: workspace,
-          chooseAuthentication: chooseAuthentication,
-          onSessionPublished: onSessionPublished,
-          reservation: reservation,
-          replaceBridgeId: replaceInPlace ? key.bridgeId : null,
-          refreshBridgeExecutable: !refreshedExecutable,
-        );
         if (restarted case AcpSessionLaunchStarted(key: final nextKey)) {
           replacementStarted = true;
           final resumed = _controllers[nextKey.value];
@@ -2146,6 +2155,12 @@ class AcpSessionManager {
       controller.clearAuthenticationRequired();
       return _Done(AcpSessionLaunchStarted(key));
     }
+    if (!identical(_controllers[key.value], controller)) {
+      return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
+    }
+    // Prevent prompts from racing into the stopping controller before the
+    // bridge shuts down.
+    controller._replacementSessionId = key.acpSessionId;
     final cwd = controller._cwd;
     final workspace = controller._workspace;
     final permissionPolicy = controller._permissionPolicy;
@@ -2162,39 +2177,67 @@ class AcpSessionManager {
       final replaceInPlace = await _supportsInPlaceBridgeReplacement(
         key.hostId,
       );
+      if (_disposed || !identical(_controllers[key.value], controller)) {
+        controller._endReplacement();
+        reservation.release();
+        return AcpSessionLaunchFailed(
+          key,
+          _disposed
+              ? _mapBridgeError(const AcpConnectionClosedException())
+              : _untrackedSessionError,
+        );
+      }
       AcpLegacyRestartWorkspaceRelease? releaseLegacyWorkspaceGuard;
       var replacementStarted = false;
       try {
-        if (!replaceInPlace) {
+        final AcpSessionLaunchResult restarted;
+        if (replaceInPlace) {
+          restarted = await _replaceBridgeAndSession(
+            key: key,
+            controller: controller,
+            launch: restart,
+            cwd: cwd,
+            permissionPolicy: permissionPolicy,
+            workspace: workspace,
+            reservation: reservation,
+          );
+        } else {
           try {
             releaseLegacyWorkspaceGuard =
                 await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
           } on Object catch (error) {
+            controller._endReplacement();
             reservation.release();
             return AcpSessionLaunchFailed(key, _mapBridgeError(error));
           }
-        }
-        try {
-          await _stopAll(
-            [key],
-            stopRemoteBridges: !replaceInPlace,
-            waitForRemoteBridgeExit: !replaceInPlace,
+          if (_disposed || !identical(_controllers[key.value], controller)) {
+            controller._endReplacement();
+            reservation.release();
+            return AcpSessionLaunchFailed(
+              key,
+              _disposed
+                  ? _mapBridgeError(const AcpConnectionClosedException())
+                  : _untrackedSessionError,
+            );
+          }
+          try {
+            await _stopAll([key], waitForRemoteBridgeExit: true);
+          } on Object catch (error) {
+            controller._endReplacement();
+            reservation.release();
+            return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+          }
+          restarted = await _startBridgeAndSession(
+            hostId: key.hostId,
+            launch: restart,
+            cwd: cwd,
+            confirmInstall: null,
+            existingSessionId: key.acpSessionId,
+            permissionPolicy: permissionPolicy,
+            workspace: workspace,
+            reservation: reservation,
           );
-        } on Object catch (error) {
-          reservation.release();
-          return AcpSessionLaunchFailed(key, _mapBridgeError(error));
         }
-        final restarted = await _startBridgeAndSession(
-          hostId: key.hostId,
-          launch: restart,
-          cwd: cwd,
-          confirmInstall: null,
-          existingSessionId: key.acpSessionId,
-          permissionPolicy: permissionPolicy,
-          workspace: workspace,
-          reservation: reservation,
-          replaceBridgeId: replaceInPlace ? key.bridgeId : null,
-        );
         if (restarted is AcpSessionLaunchStarted) {
           replacementStarted = true;
           await _recentSessions.remove(key);
@@ -3301,6 +3344,328 @@ class AcpSessionManager {
     }
   }
 
+  static bool _isBridgeLive(MonkeyMuxAcpBridgeMetadata bridge) =>
+      bridge.state != MonkeyMuxAcpProviderState.exited &&
+      bridge.state != MonkeyMuxAcpProviderState.stopped &&
+      bridge.state != MonkeyMuxAcpProviderState.protocolError;
+
+  /// Atomically replaces [key]'s remote bridge in place while keeping
+  /// [controller] tracked and recoverable until replacement is confirmed.
+  ///
+  /// The local attachment is softly suspended before invoking `replaceBridge`
+  /// so stopping the old bridge on the host does not trigger reconnect backoff
+  /// or spurious exit errors. If replacement fails while the old bridge is
+  /// still live, [controller]'s attachment is restored; if the liveness probe
+  /// fails transiently, [controller] stays tracked in a recoverable detached
+  /// state. Only once replacement succeeds or the old bridge is confirmed gone
+  /// is [controller] removed and permanently disposed.
+  Future<AcpSessionLaunchResult> _replaceBridgeAndSession({
+    required AcpSessionKey key,
+    required _SessionController controller,
+    required _ResolvedLaunch launch,
+    required String cwd,
+    required AcpPermissionPolicy permissionPolicy,
+    required _ResolvedWorkspace workspace,
+    required _SlotReservation reservation,
+    AcpAuthenticationChooser? chooseAuthentication,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool refreshBridgeExecutable = true,
+    AcpSessionLaunchResult? Function()? recheckBeforeSuspend,
+  }) async {
+    final Object connector = _connector;
+    if (connector is! AcpInPlaceBridgeReplacementConnector) {
+      controller._endReplacement();
+      reservation.release();
+      return AcpSessionLaunchFailed(
+        key,
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.bridgeUnavailable,
+          message: 'In-place bridge replacement is not supported.',
+        ),
+      );
+    }
+
+    var releaseReservationInFinally = true;
+    try {
+      final startedAt = _clock();
+      final resumeResolver = acpBuiltinProviderForId(launch.providerId)
+          ?.resolveLegacyResumeSessionId;
+      final sessionId = resumeResolver != null && key.acpSessionId.isNotEmpty
+          ? await _resolveLegacyResumeSessionId(
+              key.hostId,
+              key.acpSessionId,
+              resumeResolver,
+            ).timeout(
+              const AcpClientCapabilityLimits().fileTimeout,
+              onTimeout: () => key.acpSessionId,
+            )
+          : key.acpSessionId;
+
+      if (_disposed || !identical(_controllers[key.value], controller)) {
+        controller._endReplacement();
+        return AcpSessionLaunchFailed(
+          key,
+          _disposed
+              ? _mapBridgeError(const AcpConnectionClosedException())
+              : _untrackedSessionError,
+        );
+      }
+      if (recheckBeforeSuspend?.call() case final failure?) {
+        controller._endReplacement();
+        return failure;
+      }
+
+      final wasAttached = controller._holdsAttachment;
+      final priorStatus = controller.state.status;
+      final priorError = controller.state.error;
+      final priorCapabilityService =
+          (wasAttached && !controller.attachment.isTerminated) ||
+              priorStatus == AcpConnectionStatus.detached
+          ? controller.attachment.capabilityService
+          : null;
+      final priorInitialization =
+          controller.attachment.initialization ??
+          controller.state.initialization;
+
+      await controller._suspendForBridgeReplacement();
+      if (_disposed || !identical(_controllers[key.value], controller)) {
+        return AcpSessionLaunchFailed(
+          key,
+          _disposed
+              ? _mapBridgeError(const AcpConnectionClosedException())
+              : _untrackedSessionError,
+        );
+      }
+
+      MonkeyMuxAcpBridgeStartResult startResult;
+      try {
+        startResult = await connector.replaceBridge(
+          hostId: key.hostId,
+          replaceBridgeId: key.bridgeId,
+          providerId: launch.providerId,
+          providerLabel: launch.label,
+          launchArgv: launch.argv,
+          cwd: cwd,
+          refreshExecutable: refreshBridgeExecutable,
+        );
+      } on Object catch (error) {
+        _diagnostics.error(
+          'acp.manager',
+          'bridge_start_failed',
+          fields: {'hostId': key.hostId, 'errorType': error.runtimeType},
+        );
+        final mapped = _mapBridgeError(error);
+        if (_disposed || !identical(_controllers[key.value], controller)) {
+          return AcpSessionLaunchFailed(
+            _disposed ? null : key,
+            _disposed
+                ? _mapBridgeError(const AcpConnectionClosedException())
+                : mapped,
+          );
+        }
+        await _recoverAfterFailedBridgeReplacement(
+          key: key,
+          controller: controller,
+          wasAttached: wasAttached,
+          priorStatus: priorStatus,
+          priorError: priorError,
+          priorCapabilityService: priorCapabilityService,
+          priorInitialization: priorInitialization,
+        );
+        return AcpSessionLaunchFailed(
+          identical(_controllers[key.value], controller) ? key : null,
+          mapped,
+        );
+      }
+
+      if (_disposed) {
+        await _maybeStopOrphanBridge(
+          startedBridge: true,
+          hostId: key.hostId,
+          bridgeId: startResult.bridgeId,
+        );
+        return AcpSessionLaunchFailed(
+          null,
+          _mapBridgeError(const AcpConnectionClosedException()),
+        );
+      }
+
+      // Replacement succeeded on the host: the old bridge is stopped and the
+      // new bridge owns the window, so permanently retire the old controller
+      // before publishing the new one.
+      await _retireReplacedController(
+        key,
+        controller,
+        priorCapabilityService: priorCapabilityService,
+        emit: false,
+      );
+      if (_disposed) {
+        await _maybeStopOrphanBridge(
+          startedBridge: true,
+          hostId: key.hostId,
+          bridgeId: startResult.bridgeId,
+        );
+        return AcpSessionLaunchFailed(
+          null,
+          _mapBridgeError(const AcpConnectionClosedException()),
+        );
+      }
+
+      releaseReservationInFinally = false;
+      try {
+        return await _attachAndOpen(
+          hostId: key.hostId,
+          launch: launch,
+          bridgeId: startResult.bridgeId,
+          cwd: cwd,
+          existingSessionId: sessionId,
+          confirmInstall: null,
+          chooseAuthentication: chooseAuthentication,
+          startedBridge: true,
+          bridgeStartedAt: startedAt,
+          permissionPolicy: permissionPolicy,
+          workspace: workspace,
+          onSessionPublished: onSessionPublished,
+          reservation: reservation,
+        );
+      } finally {
+        reservation.release();
+      }
+    } finally {
+      if (releaseReservationInFinally) {
+        reservation.release();
+      }
+    }
+  }
+
+  Future<void> _recoverAfterFailedBridgeReplacement({
+    required AcpSessionKey key,
+    required _SessionController controller,
+    required bool wasAttached,
+    required AcpConnectionStatus priorStatus,
+    required AcpSessionError? priorError,
+    required AcpClientCapabilityService? priorCapabilityService,
+    required AcpInitializeResult? priorInitialization,
+  }) async {
+    if (_closedWindowBridges.contains(key.bridge.value)) {
+      await _retireReplacedController(
+        key,
+        controller,
+        priorCapabilityService: priorCapabilityService,
+        emit: true,
+      );
+      return;
+    }
+
+    MonkeyMuxAcpBridgeMetadata? liveBridge;
+    var probeFailed = false;
+    try {
+      final remoteBridges = await _connector.listBridges(key.hostId);
+      final found = remoteBridges.firstWhereOrNull(
+        (bridge) => bridge.id == key.bridgeId,
+      );
+      if (found != null && _isBridgeLive(found)) {
+        liveBridge = found;
+      }
+    } on Object catch (probeError) {
+      probeFailed = true;
+      _diagnostics.warning(
+        'acp.manager',
+        'restart_recovery_probe_failed',
+        fields: {'hostId': key.hostId, 'errorType': probeError.runtimeType},
+      );
+    }
+
+    if (_disposed || !identical(_controllers[key.value], controller)) {
+      return;
+    }
+    if (_closedWindowBridges.contains(key.bridge.value)) {
+      await _retireReplacedController(
+        key,
+        controller,
+        priorCapabilityService: priorCapabilityService,
+        emit: true,
+      );
+      return;
+    }
+
+    if (!probeFailed && liveBridge == null) {
+      // The host confirmed the old bridge is no longer running (for example,
+      // replaceBridge stopped the old bridge before failing to start the new
+      // one). Permanently retire the dead local controller.
+      await _retireReplacedController(
+        key,
+        controller,
+        priorCapabilityService: priorCapabilityService,
+        emit: true,
+      );
+      return;
+    }
+
+    var shouldDrainPrompts = false;
+    if (liveBridge != null && wasAttached && !_appLocked) {
+      shouldDrainPrompts = await controller
+          ._restoreAfterFailedBridgeReplacement(
+            remoteBridge: liveBridge,
+            priorStatus: priorStatus,
+            priorError: priorError,
+            priorCapabilityService: priorCapabilityService,
+            priorInitialization: priorInitialization,
+          );
+    } else if (wasAttached) {
+      // Either the liveness probe failed transiently (the old bridge may still
+      // be running) or the app locked while restarting: keep the session
+      // tracked in a recoverable detached state so reconnecting restores it.
+      controller._markDetachedForReplacementRecovery(
+        reason: _appLocked
+            ? AcpDetachReason.authLock
+            : AcpDetachReason.connectionLost,
+      );
+    }
+
+    if (!_disposed && identical(_controllers[key.value], controller)) {
+      controller._endReplacement();
+      if (shouldDrainPrompts) {
+        unawaited(controller._drainPromptQueue());
+      }
+    }
+  }
+
+  Future<void> _retireReplacedController(
+    AcpSessionKey key,
+    _SessionController controller, {
+    required AcpClientCapabilityService? priorCapabilityService,
+    required bool emit,
+  }) async {
+    if (identical(_controllers[key.value], controller)) {
+      _controllers.remove(key.value);
+    }
+    try {
+      await controller._cancelSubscriptions();
+      final service =
+          priorCapabilityService ?? controller.attachment.capabilityService;
+      if (service != null) {
+        await Future.wait(
+          [
+            ...controller._childParents.keys,
+            key.acpSessionId,
+          ].map(service.closeSession),
+        );
+        final bridgeStillUsed = _controllers.values.any(
+          (other) =>
+              !identical(other, controller) && other.bridgeKey == key.bridge,
+        );
+        if (!bridgeStillUsed) {
+          await service.close();
+        }
+      }
+    } finally {
+      await controller.disposeLocal();
+    }
+    _telemetry.sessionEnded(reason: 'stopped');
+    if (emit) _emit();
+  }
+
   Future<AcpSessionLaunchResult> _startBridgeAndSession({
     required int hostId,
     required _ResolvedLaunch launch,
@@ -3313,8 +3678,6 @@ class AcpSessionManager {
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
-    String? replaceBridgeId,
-    bool refreshBridgeExecutable = true,
   }) async {
     try {
       return await _startBridgeAndOpen(
@@ -3329,8 +3692,6 @@ class AcpSessionManager {
         chooseAuthentication: chooseAuthentication,
         onSessionPublished: onSessionPublished,
         reservation: reservation,
-        replaceBridgeId: replaceBridgeId,
-        refreshBridgeExecutable: refreshBridgeExecutable,
       );
     } finally {
       reservation?.release();
@@ -3349,8 +3710,6 @@ class AcpSessionManager {
     required AcpAuthenticationChooser? chooseAuthentication,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
-    String? replaceBridgeId,
-    bool refreshBridgeExecutable = true,
   }) async {
     final startedAt = _clock();
     final resumeResolver = acpBuiltinProviderForId(launch.providerId)
@@ -3368,29 +3727,14 @@ class AcpSessionManager {
     MonkeyMuxAcpBridgeStartResult startResult;
     try {
       if (_disposed) throw const AcpConnectionClosedException();
-      final Object connector = _connector;
-      if (replaceBridgeId != null &&
-          connector is AcpInPlaceBridgeReplacementConnector) {
-        startResult = await connector.replaceBridge(
-          hostId: hostId,
-          replaceBridgeId: replaceBridgeId,
-          providerId: launch.providerId,
-          providerLabel: launch.label,
-          launchArgv: launch.argv,
-          cwd: cwd,
-          confirmInstall: confirmInstall,
-          refreshExecutable: refreshBridgeExecutable,
-        );
-      } else {
-        startResult = await _connector.startBridge(
-          hostId: hostId,
-          providerId: launch.providerId,
-          providerLabel: launch.label,
-          launchArgv: launch.argv,
-          cwd: cwd,
-          confirmInstall: confirmInstall,
-        );
-      }
+      startResult = await _connector.startBridge(
+        hostId: hostId,
+        providerId: launch.providerId,
+        providerLabel: launch.label,
+        launchArgv: launch.argv,
+        cwd: cwd,
+        confirmInstall: confirmInstall,
+      );
     } on Object catch (error) {
       _diagnostics.error(
         'acp.manager',
@@ -11665,6 +12009,180 @@ class _SessionController {
       'detached',
       fields: {'bridgeReleased': closed},
     );
+  }
+
+  /// Closes only the local attachment and stream subscriptions while keeping
+  /// this controller tracked and its capability registry recoverable across an
+  /// in-place bridge replacement request.
+  Future<void> _suspendForBridgeReplacement() async {
+    _stopDetachedTurnMonitor();
+    _failPendingV2Turn(const AcpConnectionClosedException());
+    _liveRootExecutionState = null;
+    _appliedRootExecutionState = null;
+    _unpromptedTurnGeneration++;
+    _copilotBridge?.reset();
+    await _cancelSubscriptions();
+    await _releaseLease();
+  }
+
+  /// Marks this controller detached while keeping its capability registry
+  /// intact so reconnecting can recover the original remote bridge.
+  void _markDetachedForReplacementRecovery({required AcpDetachReason reason}) {
+    if (_disposed) return;
+    _update(
+      (s) => s.copyWith(
+        status: AcpConnectionStatus.detached,
+        attached: false,
+        detachReason: reason,
+      ),
+    );
+  }
+
+  /// Restores this controller's live attachment to its original bridge after an
+  /// in-place bridge replacement failed while that bridge remained alive.
+  ///
+  /// Returns whether the attachment was restored live with no active remote
+  /// turn so the caller can drain queued prompts after ending replacement mode.
+  Future<bool> _restoreAfterFailedBridgeReplacement({
+    required MonkeyMuxAcpBridgeMetadata remoteBridge,
+    required AcpConnectionStatus priorStatus,
+    required AcpSessionError? priorError,
+    required AcpClientCapabilityService? priorCapabilityService,
+    required AcpInitializeResult? priorInitialization,
+  }) async {
+    _stopDetachedTurnMonitor();
+    await _cancelSubscriptions();
+    await _releaseLease();
+    if (_disposed || _manager._disposed) {
+      return false;
+    }
+
+    final hostId = _key.hostId;
+    final providerId = _key.providerId;
+    final bridgeId = _key.bridgeId;
+    final bridgeKey = AcpBridgeKey(
+      host: AcpHostKey(hostId),
+      bridgeId: bridgeId,
+    );
+    final usableCapabilityService =
+        priorCapabilityService != null && !priorCapabilityService.isClosed
+        ? priorCapabilityService
+        : null;
+
+    try {
+      final existing = _manager._attachments[bridgeKey.value];
+      final _BridgeAttachment target;
+      if (existing != null && !existing.isTerminated) {
+        target = existing;
+      } else {
+        if (existing != null) {
+          _manager._attachments.remove(bridgeKey.value);
+          if (usableCapabilityService == null) {
+            await existing.forceClose();
+          }
+        }
+        if (_disposed || _manager._disposed) {
+          return false;
+        }
+        target = _BridgeAttachment(
+          bridgeKey: bridgeKey,
+          providerId: providerId,
+          session: _manager._connector.connect(
+            hostId: hostId,
+            bridgeId: bridgeId,
+            providerId: providerId,
+            lastAcknowledgedSequence: _lastAcknowledgedBridgeSequence,
+          ),
+          capabilityServiceFactory: _manager._capabilityServiceFactory(
+            hostId: hostId,
+            cwd: _cwd,
+            permissionPolicy: _permissionPolicy,
+            existingRegistry: usableCapabilityService?.registry,
+          ),
+          clock: _clock,
+          initialization: priorInitialization,
+          capabilityService: usableCapabilityService,
+          diagnostics: _diagnostics,
+        );
+        _manager._attachments[bridgeKey.value] = target;
+      }
+      _acquireLease(target);
+      _subscribeTransport();
+      _subscribeSessionNotifications();
+      final init = await attachment.ensureInitialized();
+      await attachment.waitForReplay();
+      if (_disposed || _manager._disposed) {
+        return false;
+      }
+      if (!_holdsAttachment || isHeldElsewhere || attachment.isTerminated) {
+        return false;
+      }
+      if (_manager._appLocked) {
+        await detach(AcpDetachReason.authLock);
+        return false;
+      }
+      unawaited(_configureHandoff());
+      unawaited(attachment.authStatus.refresh());
+      _syncAllowedRoots();
+      _subscribeCapabilityRequests();
+      final remoteTurnRunning = remoteBridge.inFlightTurnCount > 0;
+      if (remoteTurnRunning) _activeTurnToken++;
+      final restoredStatus =
+          priorStatus == AcpConnectionStatus.authenticationRequired
+          ? AcpConnectionStatus.authenticationRequired
+          : AcpConnectionStatus.ready;
+      _update(
+        (s) => s.copyWith(
+          initialization: init,
+          status:
+              s.status == AcpConnectionStatus.reconnecting ||
+                  s.status == AcpConnectionStatus.providerExited ||
+                  s.status == AcpConnectionStatus.failed ||
+                  s.status == AcpConnectionStatus.closed
+              ? s.status
+              : restoredStatus,
+          attached: true,
+          promptStatus: remoteTurnRunning
+              ? AcpPromptStatus.streaming
+              : AcpPromptStatus.idle,
+          activeTurnToken: remoteTurnRunning
+              ? _activeTurnToken
+              : s.activeTurnToken,
+          error: restoredStatus == AcpConnectionStatus.authenticationRequired
+              ? priorError
+              : null,
+          clearError:
+              restoredStatus != AcpConnectionStatus.authenticationRequired,
+          clearDetachReason: true,
+        ),
+      );
+      _syncBackgroundWork();
+      if (remoteTurnRunning) {
+        _startDetachedTurnMonitor();
+        return false;
+      }
+      return _state.status == AcpConnectionStatus.ready;
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.session',
+        'restart_restore_attachment_failed',
+        fields: {'hostId': hostId, 'errorType': error.runtimeType},
+      );
+      _stopDetachedTurnMonitor();
+      await _cancelSubscriptions();
+      final heldElsewhere = isHeldElsewhere;
+      final providerExited =
+          _state.status == AcpConnectionStatus.providerExited;
+      await _releaseLease(permanent: heldElsewhere || providerExited);
+      if (!heldElsewhere && !providerExited && !_disposed) {
+        _markDetachedForReplacementRecovery(
+          reason: _manager._appLocked
+              ? AcpDetachReason.authLock
+              : AcpDetachReason.connectionLost,
+        );
+      }
+      return false;
+    }
   }
 
   /// Re-attaches a detached session and resumes/loads it.

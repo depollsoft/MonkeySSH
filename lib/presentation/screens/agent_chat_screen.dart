@@ -5194,6 +5194,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         // A failure after follow() already moved this view to the new key,
         // where the setup-failure state with Retry is shown.
         if (_key == oldKey) {
+          if (manager.state.byKeyValue(_key.value) == null &&
+              manager.setupFailure(_key) == null) {
+            setState(() => _connectError = error);
+          }
           _showSnack(error.message);
         }
       case AcpSessionLaunchBlocked():
