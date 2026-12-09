@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"slices"
 	"time"
@@ -28,6 +29,13 @@ const (
 // that changes networks is back well inside it; one that left is not, and
 // another attached device then becomes primary.
 const acpSharedDetachGrace = 15 * time.Second
+
+// acpSharedLoadWait is how long a sharing client's load or prompt waits for
+// another device's load of the same session to end. A provider may answer
+// two loads, or a load and a prompt, in any order, and their output does not
+// say which it belongs to; sent one after the other it does. It stays well
+// inside acpWriterStaleAfter, since a client that waits is not heard from.
+const acpSharedLoadWait = 20 * time.Second
 
 // acpResourceOwnersMax bounds the terminals and MCP connections whose device
 // the bridge remembers.
@@ -255,6 +263,12 @@ func (b *acpBridge) replayPassiveLocked(
 		} else if event.clientRequest && !skip {
 			_, pending := b.pendingRequests[event.pendingID]
 			skip = !pending
+			if request := b.directed[event.pendingID]; pending && event.route.directed &&
+				request != nil && request.sequence != event.message.Sequence {
+				// Handed to it later: it is sent the request there, and
+				// acting on this copy too would do the work twice.
+				skip = true
+			}
 		}
 		if !skip {
 			continue
@@ -352,6 +366,7 @@ func (b *acpBridge) giveDirectedLocked(
 		request.owner = identity
 		request.received = false
 		given = append(given, key)
+		b.signalLoadChangedLocked()
 		if previous != "" {
 			// Its acknowledgement may be what was lost: should that device
 			// come back holding the request, it drops it.
@@ -484,6 +499,12 @@ func (b *acpBridge) removeClientLocked(client *acpBridgeClient, now time.Time, k
 	delete(b.clients, client.id)
 	if b.writerClientID == client.id {
 		b.writerClientID = ""
+	}
+	for session, holder := range b.loadReserved {
+		if holder == client.id {
+			delete(b.loadReserved, session)
+			b.signalLoadChangedLocked()
+		}
 	}
 	if client.shared {
 		identity := client.identity()
@@ -793,9 +814,168 @@ func (b *acpBridge) promptInFlightLocked(sessionID string) bool {
 		return true
 	}
 	for _, prompt := range b.push.prompts {
-		if prompt.sessionID == sessionID {
+		if prompt.sessionID == sessionID && !prompt.settled {
 			return true
 		}
 	}
 	return false
+}
+
+func (b *acpBridge) sharedLoadWaitDuration() time.Duration {
+	if b.sharedLoadWait > 0 {
+		return b.sharedLoadWait
+	}
+	return acpSharedLoadWait
+}
+
+func (b *acpBridge) sameSessionTreeLocked(first, second string) bool {
+	return b.sessionInTreeLocked(first, second) || b.sessionInTreeLocked(second, first)
+}
+
+// signalLoadChangedLocked wakes the frames admitSharedInput holds: a load
+// ended, or the provider asked a client something.
+func (b *acpBridge) signalLoadChangedLocked() {
+	if b.loadChanged != nil {
+		close(b.loadChanged)
+		b.loadChanged = nil
+	}
+}
+
+// shareLoadsLocked sends every device what the loads in flight of
+// sessionID's tree replay from here on, and reports whether there are any.
+func (b *acpBridge) shareLoadsLocked(sessionID string) bool {
+	found := false
+	for id, root := range b.loadingSessions {
+		if b.sameSessionTreeLocked(sessionID, root) {
+			delete(b.loadClients, id)
+			found = true
+		}
+	}
+	return found
+}
+
+// loadBusyLocked reports whether another device is loading sessionID, or is
+// about to.
+func (b *acpBridge) loadBusyLocked(sessionID string, client *acpBridgeClient) bool {
+	for id, root := range b.loadingSessions {
+		if b.loadDevices[id] != client.identity() && b.sameSessionTreeLocked(sessionID, root) {
+			return true
+		}
+	}
+	for reserved, holder := range b.loadReserved {
+		if holder != client.id && b.sameSessionTreeLocked(sessionID, reserved) {
+			return true
+		}
+	}
+	return false
+}
+
+// acpSerializedInput names the session a load, a prompt or a steer in data
+// is for, and reports whether it is a load.
+func acpSerializedInput(data json.RawMessage) (session string, load bool) {
+	// Most frames are answers and notifications; only these are parsed twice.
+	named := bytes.Contains(data, []byte(`"session/`)) ||
+		bytes.Contains(data, []byte(acpSteeringMethod))
+	if len(data) == 0 || len(data) > acpMaxFrameBytes || !named || !json.Valid(data) {
+		return "", false
+	}
+	envelope := parseAcpEnvelope(data)
+	if len(envelope.ID) == 0 {
+		return "", false
+	}
+	switch {
+	case isAcpReplayingLoadRequest(envelope.method, envelope.Params):
+		load = true
+	case envelope.method != acpPromptMethod && envelope.method != acpSteeringMethod:
+		return "", false
+	}
+	if session = acpSessionID(envelope.Params); !validAcpSessionID(session) {
+		return "", false
+	}
+	return session, load
+}
+
+// answerOwedLocked reports whether the provider waits on a request client
+// may be the one to answer.
+func (b *acpBridge) answerOwedLocked(client *acpBridgeClient) bool {
+	for key := range b.pendingRequests {
+		request := b.directed[key]
+		if request == nil || request.owner == "" || request.owner == client.identity() {
+			return true
+		}
+	}
+	return false
+}
+
+// admitSharedInput holds a sharing client's load, prompt or steer while
+// another device loads the same session, so the provider is sent one after
+// the other, and reserves the session for a load until the bridge has
+// registered it. It reports false when the client was detached meanwhile,
+// and its frame is not taken. The client's later frames wait behind this
+// one, its answers among them, so the frame goes on at once when the
+// provider asks the client something: the load may need that answer to end.
+// It goes on after acpSharedLoadWait too. Every device is then sent what the
+// overlap produces.
+func (b *acpBridge) admitSharedInput(client *acpBridgeClient, data json.RawMessage) bool {
+	if !client.shared {
+		return true
+	}
+	session, load := acpSerializedInput(data)
+	if session == "" {
+		return true
+	}
+	deadline := time.NewTimer(b.sharedLoadWaitDuration())
+	defer deadline.Stop()
+	for {
+		b.mu.Lock()
+		if b.clients[client.id] != client {
+			b.mu.Unlock()
+			return false
+		}
+		busy := b.loadBusyLocked(session, client)
+		if busy && b.answerOwedLocked(client) {
+			b.mu.Unlock()
+			return true
+		}
+		if !busy {
+			if load {
+				if b.loadReserved == nil {
+					b.loadReserved = make(map[string]string)
+				}
+				b.loadReserved[session] = client.id
+				client.reservedLoad = session
+			}
+			b.mu.Unlock()
+			return true
+		}
+		if b.loadChanged == nil {
+			b.loadChanged = make(chan struct{})
+		}
+		changed := b.loadChanged
+		b.mu.Unlock()
+		select {
+		case <-changed:
+		case <-client.done:
+			return false
+		case <-deadline.C:
+			return true
+		}
+	}
+}
+
+// releaseLoadReservation ends the reservation a client's last frame made,
+// if the load it was for did not register: the frame was refused or was not
+// sent on.
+func (b *acpBridge) releaseLoadReservation(client *acpBridgeClient) {
+	session := client.reservedLoad
+	if session == "" {
+		return
+	}
+	client.reservedLoad = ""
+	b.mu.Lock()
+	if b.loadReserved[session] == client.id {
+		delete(b.loadReserved, session)
+		b.signalLoadChangedLocked()
+	}
+	b.mu.Unlock()
 }

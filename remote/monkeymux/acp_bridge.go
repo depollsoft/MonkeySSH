@@ -229,8 +229,11 @@ type acpBridgeClient struct {
 	// shared is set for a client that attaches beside others; replayPassive
 	// lists the retained events it is sent without their content. See
 	// acp_shared_attach.go.
-	shared         bool
-	replayPassive  map[uint64]struct{}
+	shared        bool
+	replayPassive map[uint64]struct{}
+	// reservedLoad is the session this client is about to send a load of.
+	// Only the goroutine reading its frames touches it.
+	reservedLoad   string
 	backgroundWork bool
 	openURLAware   bool
 	lastSeen       time.Time
@@ -304,6 +307,13 @@ type acpBridge struct {
 	resourceOrder  []string
 	detached       map[string]time.Time
 	detachGrace    time.Duration
+	// loadDevices maps the history loads in flight to the sharing device
+	// that sent each, and loadReserved a session to the client about to send
+	// a load of it. loadChanged is closed when either lets go.
+	loadDevices    map[string]string
+	loadReserved   map[string]string
+	loadChanged    chan struct{}
+	sharedLoadWait time.Duration
 	loadClients    map[string]string
 	notices        []acpQueuedNotice
 	// providerReplies are answers the bridge owes the provider, and
@@ -1146,6 +1156,9 @@ func (b *acpBridge) waitForProvider() {
 	b.resourceOwners = nil
 	b.resourceOrder = nil
 	b.loadClients = nil
+	b.loadDevices = nil
+	b.loadReserved = nil
+	b.signalLoadChangedLocked()
 	b.push.clearActiveTurnsLocked()
 	b.forgetSubagentsLocked()
 	b.forgetBackgroundWorkLocked()
@@ -1519,6 +1532,8 @@ func (b *acpBridge) finishLoadingSessionLocked(id string) {
 	}
 	delete(b.loadingSessions, id)
 	delete(b.loadClients, id)
+	delete(b.loadDevices, id)
+	b.signalLoadChangedLocked()
 	for index := range b.childAssociations {
 		if b.childAssociations[index].discoveredInLoad == id {
 			b.childAssociations[index].discoveredInLoad = ""
@@ -1736,20 +1751,36 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	}
 	replayingLoad := isAcpReplayingLoadRequest(envelope.method, envelope.Params)
 	if replayingLoad {
+		session := acpSessionID(envelope.Params)
+		// The history a load replays is for the device that asked. Beside
+		// another load of the session, or while the agent works on a prompt
+		// in it, what arrives cannot be told apart, and every device takes
+		// all of it.
+		ambiguous := b.shareLoadsLocked(session) || b.promptInFlightLocked(session)
 		if b.loadingSessions == nil {
 			b.loadingSessions = make(map[string]string)
 		}
-		b.loadingSessions[id] = acpSessionID(envelope.Params)
-		// The history a load replays is for the device that asked. While
-		// the agent works on a prompt its output cannot be told from that
-		// history, and every device needs it.
-		if client := b.clients[clientID]; client != nil && client.shared &&
-			!b.promptInFlightLocked(acpSessionID(envelope.Params)) {
-			if b.loadClients == nil {
-				b.loadClients = make(map[string]string)
+		b.loadingSessions[id] = session
+		if client := b.clients[clientID]; client != nil && client.shared {
+			if b.loadDevices == nil {
+				b.loadDevices = make(map[string]string)
 			}
-			b.loadClients[id] = client.identity()
+			b.loadDevices[id] = client.identity()
+			if !ambiguous {
+				if b.loadClients == nil {
+					b.loadClients = make(map[string]string)
+				}
+				b.loadClients[id] = client.identity()
+			}
+			if b.loadReserved[session] == clientID {
+				delete(b.loadReserved, session)
+			}
 		}
+	}
+	if envelope.method == acpPromptMethod || envelope.method == acpSteeringMethod {
+		// The device that sent it must not miss the reply for another's
+		// load.
+		b.shareLoadsLocked(acpSessionID(envelope.Params))
 	}
 	if replayingLoad || envelope.method == "session/new" {
 		b.startTranscriptLoadLocked(id, envelope.method, envelope.Params)
@@ -2308,6 +2339,7 @@ func (b *acpBridge) publishRouted(
 	}
 	if pendingID != "" {
 		b.pendingRequests[pendingID] = struct{}{}
+		b.signalLoadChangedLocked()
 		if isAcpMcpOverAcpRequestMethod(envelope.method) {
 			if b.pendingMcpRequests == nil {
 				b.pendingMcpRequests = map[string]json.RawMessage{}
@@ -2985,6 +3017,12 @@ func (b *acpBridge) handleAttach(
 			if b.passiveForLocked(client, event.route, event.pendingID) {
 				continue
 			}
+			if request := b.directed[event.pendingID]; request != nil && client.shared {
+				// This is its copy of the request: a handover still owed
+				// would be a second one.
+				request.handover = false
+				request.sequence = event.message.Sequence
+			}
 			primed = append(primed, acpWireMessage{
 				Version:  acpBridgeProtocolVersion,
 				Type:     "pending",
@@ -3049,7 +3087,7 @@ func (b *acpBridge) handleAttach(
 	b.flushSettled()
 	go b.writeClient(client)
 
-	for {
+	for ; ; b.releaseLoadReservation(client) {
 		message, err := readAcpWireFrame(reader)
 		if err != nil {
 			b.detachClient(clientID)
@@ -3075,6 +3113,11 @@ func (b *acpBridge) handleAttach(
 					Type:    "error",
 					Error:   "ACP provider is unavailable",
 				})
+				continue
+			}
+			// Before the frame counts as taken: a client detached while it
+			// waits is told how many of its frames went on.
+			if !b.admitSharedInput(client, message.Data) {
 				continue
 			}
 			if !b.clientCanSend(clientID) {

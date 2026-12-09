@@ -529,6 +529,35 @@ func TestAcpSharedAttachHandsARequestOverInSequence(t *testing.T) {
 	}
 }
 
+func TestAcpSharedAttachResumeFromBeforeAHandedOverRequestDeliversItOnce(t *testing.T) {
+	t.Parallel()
+	bridge, _ := newCancelTestBridge(t)
+	clock := newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	_ = ipad.Close()
+	waitForSharedClients(t, bridge, 1)
+	publishTestProviderFrame(t, bridge,
+		`{"jsonrpc":"2.0","id":"term-1","method":"terminal/create","params":{"sessionId":"s","command":"make"}}`)
+	clock.Advance(acpSharedDetachGrace)
+	bridge.settleAfterGrace()
+	assertPrimary(t, bridge, "iPhone")
+
+	// The iPhone's connection drops before it reads either frame. Both the
+	// request's own place and the handover are now its to replay; acting on
+	// both would run the command twice.
+	_ = iphone.Close()
+	waitForSharedClients(t, bridge, 0)
+	iphone, iphoneReader, _ = attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 1)
+	readSharedPassive(t, iphoneReader, iphone, 2)
+	if frame := readSharedOutput(t, iphoneReader, iphone, 3); string(frame.ID) != `"term-1"` {
+		t.Fatalf("frame = %#v, want the terminal request", frame)
+	}
+}
+
 func TestAcpSharedAttachFailsAHandedOverRequestItsNewDeviceReceived(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)
@@ -710,6 +739,145 @@ func TestAcpSharedAttachSendsALoadsHistoryToTheDeviceThatAsked(t *testing.T) {
 	publishTestProviderFrame(t, bridge, testAgentUpdate)
 	readSharedOutput(t, ipadReader, ipad, 4)
 	readSharedOutput(t, iphoneReader, iphone, 4)
+}
+
+func TestAcpSharedAttachSendsOneLoadOfASessionAtATime(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	sendTestClientInput(t, iphone, testLoadInput)
+	nextProviderLine(t, lines)
+	// A provider may answer two loads in either order, and their history
+	// does not say whose it is: the iPad's waits for the iPhone's to end.
+	const second = `{"jsonrpc":"2.0","id":"load-2","method":"session/load","params":{"sessionId":"s","cwd":"/","mcpServers":[]}}`
+	sendTestClientInput(t, ipad, second)
+	expectNoProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedPassive(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","result":{}}`)
+	readSharedOutput(t, ipadReader, ipad, 2)
+	readSharedOutput(t, iphoneReader, iphone, 2)
+	if line := nextProviderLine(t, lines); line != second {
+		t.Fatalf("provider input = %s, want the iPad's load", line)
+	}
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	readSharedPassive(t, iphoneReader, iphone, 3)
+}
+
+func TestAcpSharedAttachHoldsAPromptUntilAnotherDevicesLoadEnds(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	sendTestClientInput(t, iphone, testLoadInput)
+	nextProviderLine(t, lines)
+	sendTestClientInput(t, ipad, testPromptInput)
+	expectNoProviderLine(t, lines)
+
+	// The prompt follows the load, so the load's history cannot hold it and
+	// the reply cannot be taken for history.
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","result":{}}`)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	if line := nextProviderLine(t, lines); line != testPromptInput {
+		t.Fatalf("provider input = %s, want the iPad's prompt", line)
+	}
+	readSharedPassive(t, ipadReader, ipad, 2)
+	if announced := readSharedOutput(t, iphoneReader, iphone, 2); announced.Method != acpPeerPromptMethod {
+		t.Fatalf("frame = %#v, want the prompt announced", announced)
+	}
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	readSharedOutput(t, iphoneReader, iphone, 3)
+}
+
+func TestAcpSharedAttachSendsOnAHeldPromptWhenTheProviderAsksItsDevice(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	sendTestClientInput(t, iphone, testLoadInput)
+	nextProviderLine(t, lines)
+	sendTestClientInput(t, ipad, testPromptInput)
+	expectNoProviderLine(t, lines)
+
+	// The load may not end before the iPad answers, and its answer waits
+	// behind its prompt.
+	publishTestProviderFrame(t, bridge, testReadRequest)
+	if line := nextProviderLine(t, lines); line != testPromptInput {
+		t.Fatalf("provider input = %s, want the iPad's prompt", line)
+	}
+	if request := readSharedOutput(t, ipadReader, ipad, 1); request.Method != "fs/read_text_file" {
+		t.Fatalf("frame = %#v, want the read request", request)
+	}
+	readSharedPassive(t, iphoneReader, iphone, 1)
+	sendTestClientInput(t, ipad, testReadAnswer)
+	if line := nextProviderLine(t, lines); line != testReadAnswer {
+		t.Fatalf("provider input = %s, want the iPad's answer", line)
+	}
+}
+
+func TestAcpSharedAttachSendsEveryDeviceWhatOverlapsALoadThatOutlastsTheWait(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	bridge.sharedLoadWait = 20 * time.Millisecond
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	mac, macReader, _ := attachSharedClient(t, bridge, "Mac", testTokenMac, 0)
+
+	sendTestClientInput(t, iphone, testLoadInput)
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedPassive(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	readSharedPassive(t, macReader, mac, 1)
+
+	// The iPad's prompt goes on once it has waited. Its reply and the
+	// iPhone's history now arrive together, and no device may miss either.
+	sendTestClientInput(t, ipad, testPromptInput)
+	if line := nextProviderLine(t, lines); line != testPromptInput {
+		t.Fatalf("provider input = %s, want the iPad's prompt", line)
+	}
+	readSharedPassive(t, ipadReader, ipad, 2)
+	readSharedOutput(t, iphoneReader, iphone, 2)
+	readSharedOutput(t, macReader, mac, 2)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	readSharedOutput(t, iphoneReader, iphone, 3)
+	readSharedOutput(t, macReader, mac, 3)
+
+}
+
+func TestAcpSharedAttachSendsEveryDeviceTwoLoadsThatOverlap(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	bridge.sharedLoadWait = 20 * time.Millisecond
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	sendTestClientInput(t, iphone, testLoadInput)
+	nextProviderLine(t, lines)
+	// The iPhone's load outlasts the wait, so the iPad's runs beside it.
+	// Whose history each frame is cannot be told: neither device is sent
+	// only the other's.
+	sendTestClientInput(t, ipad,
+		`{"jsonrpc":"2.0","id":"load-2","method":"session/load","params":{"sessionId":"s","cwd":"/","mcpServers":[]}}`)
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
 }
 
 func TestAcpSharedAttachSendsEveryDeviceWhatArrivesWhenALoadCrossesAPrompt(t *testing.T) {

@@ -187,13 +187,22 @@ receive that event as `{"type":"output","sequence":N,"passive":true}` with no
 answer is sent on; one from another sharing client is dropped. Before a sharing
 client's prompt or steer is written to the provider, the bridge publishes
 `{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
-(content blocks up to 1 MiB in total; the sender's copy is passive). While a
-history load is in flight, the `session/update` frames it replays go only to
-the client that asked for it. Two things still go to every client: a
-`state_update`, and everything from a load that began while a prompt was in
-flight in that session, since the bridge cannot tell that load's history from
-the agent's reply. These notices are sequenced, so a client that resumes later
-replays them in order.
+(content blocks up to 1 MiB in total, so `prompt` is empty when none fits;
+the sender's copy is passive). These notices are sequenced, so a client that
+resumes later replays them in order.
+
+While a history load is in flight, the `session/update` frames it replays go
+only to the client that asked for it. So that the bridge can tell one device's
+history from another's, and from the agent's reply to a prompt, a sharing
+client's load, prompt or steer is held while another device loads the same
+session, and written to the provider once that load is answered. A prompt
+held this way is announced after the load's answer, which tells the loading
+device that the history it received does not include it. The client's later
+frames wait behind the held one. The wait ends early when the provider sends a
+request that client may have to answer, since the load may depend on it, and
+after 20 seconds in any case. Two things go to every client: a `state_update`,
+and everything a load replays while a prompt or another load of that session
+is in flight, whether the load began during it or the wait ran out.
 
 A sharing client whose connection drops keeps its place for 15 seconds: the
 primary role, its unanswered requests and its terminals. If it has not come
@@ -207,7 +216,9 @@ handed to the new primary, as is a request that arrived while there was no
 primary. The new primary was sent a passive frame at the request's place in
 the sequence, so the bridge publishes the request again as a new sequenced
 `output` event, passive for every other sharing client. A resume replays that
-event like any other, until the request is answered or handed on. Either way
+event like any other, until the request is answered or handed on, and replays
+the request's earlier place in the sequence as passive, so the device receives
+the request once. Either way
 the device that had the request is told `request_resolved` when it returns,
 and an answer it sends later is dropped. A client that attaches when no other
 is attached settles them the same way at once, and a sharing client silent
