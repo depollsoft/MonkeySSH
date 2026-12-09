@@ -68,6 +68,7 @@ TmuxWindow _terminalWindow({
   AgentLaunchTool? agentTool = AgentLaunchTool.claudeCode,
   String? currentCommand = 'claude',
   String? activeAgentSessionId = '11111111-1111-4111-8111-111111111111',
+  AgentSessionConfidence? activeAgentSessionConfidence,
   String? agentVersion = '2.1.50',
   bool? agentResumable = true,
   String? flags,
@@ -86,6 +87,7 @@ TmuxWindow _terminalWindow({
   currentCommand: currentCommand,
   agentTool: agentTool,
   activeAgentSessionId: activeAgentSessionId,
+  activeAgentSessionConfidence: activeAgentSessionConfidence,
   agentVersion: agentVersion,
   agentResumable: agentResumable,
   flags: flags,
@@ -353,6 +355,43 @@ void main() {
         );
       },
     );
+
+    test('rejects low-confidence plain-tmux session matches before offering restart', () {
+      final lowConfidenceCodex = _terminalWindow(
+        agentTool: AgentLaunchTool.codex,
+        currentCommand: 'codex',
+        agentVersion: null,
+        agentResumable: null,
+        activeAgentSessionConfidence: AgentSessionConfidence.low,
+      );
+      expect(isTerminalWindowResumableForRestart(lowConfidenceCodex), isFalse);
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: lowConfidenceCodex,
+          installedVersion: '0.118.0',
+          fallbackRunningVersion: '0.117.0',
+        ),
+        isNull,
+      );
+
+      for (final confidence in const [
+        AgentSessionConfidence.medium,
+        AgentSessionConfidence.high,
+      ]) {
+        final trustedCodex = lowConfidenceCodex.copyWith(
+          activeAgentSessionConfidence: confidence,
+        );
+        expect(isTerminalWindowResumableForRestart(trustedCodex), isTrue);
+        expect(
+          evaluateTerminalWindowOutdatedRestart(
+            window: trustedCodex,
+            installedVersion: '0.118.0',
+            fallbackRunningVersion: '0.117.0',
+          ),
+          isNotNull,
+        );
+      }
+    });
 
     test('supports fallbackRunningVersion when server omits agentVersion', () {
       final offer = evaluateTerminalWindowOutdatedRestart(

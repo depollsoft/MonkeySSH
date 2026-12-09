@@ -2846,6 +2846,103 @@ void main() {
       );
       expect(executedCommands, isEmpty);
     });
+
+    test('refuses to respawn plain-tmux windows with low-confidence session matches', () async {
+      final executedCommands = <String>[];
+      const sep = tmuxWindowFieldSeparator;
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        final cmd = invocation.positionalArguments.first as String;
+        executedCommands.add(cmd);
+        if (cmd.contains('flutty_codex_recent_session_match')) {
+          return _execOutput(
+            'codex${sep}22222222-2222-4222-8222-222222222222${sep}8101${sep}612${sep}low${sep}Guessed thread\n'
+            '__flutty_tmux_exec_done__:0\n',
+          );
+        }
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 96,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      final idleEpoch = idleEpochSeconds();
+      // 1) Reject low-confidence snapshots immediately before running any SSH
+      // commands.
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: TmuxWindow(
+            id: '@9',
+            index: 9,
+            panePid: 612,
+            name: 'codex',
+            isActive: true,
+            currentCommand: 'codex',
+            currentPath: '/srv/app',
+            agentTool: AgentLaunchTool.codex,
+            activeAgentSessionId: '22222222-2222-4222-8222-222222222222',
+            activeAgentSessionConfidence: AgentSessionConfidence.low,
+            activeAgentProcessPid: 8101,
+            lastActivityEpochSeconds: idleEpoch,
+          ),
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(executedCommands, isEmpty);
+
+      // 2) Reject when the live metadata probe downgrades to low confidence
+      // even if tool, PID, and session ID still match.
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: TmuxWindow(
+            id: '@9',
+            index: 9,
+            panePid: 612,
+            name: 'codex',
+            isActive: true,
+            currentCommand: 'codex',
+            currentPath: '/srv/app',
+            agentTool: AgentLaunchTool.codex,
+            activeAgentSessionId: '22222222-2222-4222-8222-222222222222',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            activeAgentProcessPid: 8101,
+            lastActivityEpochSeconds: idleEpoch,
+          ),
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(
+        executedCommands.any(
+          (cmd) => cmd.contains('flutty_codex_recent_session_match'),
+        ),
+        isTrue,
+      );
+      expect(
+        executedCommands.any(
+          (cmd) =>
+              cmd.contains('display-message') || cmd.contains('respawn-pane'),
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('resolveBuiltinAcpRestartLaunchArgv', () {

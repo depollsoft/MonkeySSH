@@ -1948,7 +1948,10 @@ class TmuxService implements RemoteMultiplexerService {
   }) async {
     final tool = confirmedLiveTerminalAgentTool(window);
     final sessionId = window.agentSessionId?.trim();
-    if (tool == null || sessionId == null || sessionId.isEmpty) {
+    if (tool == null ||
+        sessionId == null ||
+        sessionId.isEmpty ||
+        !isTerminalWindowResumableForRestart(window)) {
       throw StateError('Window is not a resumable agent session.');
     }
     if (!isTerminalWindowIdleForRestart(window)) {
@@ -2051,6 +2054,7 @@ class TmuxService implements RemoteMultiplexerService {
       })[panePid];
       if (liveMetadata == null ||
           liveMetadata.tool != tool ||
+          liveMetadata.confidence == AgentSessionConfidence.low ||
           (window.activeAgentProcessPid != null &&
               liveMetadata.processPid != window.activeAgentProcessPid) ||
           liveMetadata.sessionId != sessionId ||
@@ -2109,6 +2113,11 @@ class TmuxService implements RemoteMultiplexerService {
     if (confirmedLiveTerminalAgentTool(liveWindow) != tool) {
       throw StateError(
         'Target tmux window is no longer running ${tool.label}.',
+      );
+    }
+    if (!isTerminalWindowResumableForRestart(liveWindow)) {
+      throw StateError(
+        'Target tmux window is no longer a resumable agent session.',
       );
     }
     if (!isTerminalWindowIdleForRestart(liveWindow)) {
@@ -5974,6 +5983,9 @@ $_agentSessionMetadataAwkToolMatchers
             session_id=\$(flutty_arg_value --conversation "\$command_text")
             if [ -z "\$session_id" ]; then
               recent_match=\$(flutty_antigravity_recent_session_match "\$process_cwd" "\$process_start_epoch" || true)
+              if [ -n "\$recent_match" ]; then
+                confidence=low
+              fi
             else
               recent_match=
             fi

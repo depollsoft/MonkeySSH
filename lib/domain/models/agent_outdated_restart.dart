@@ -167,6 +167,9 @@ bool isTerminalWindowResumableForRestart(TmuxWindow window) {
   final tool = confirmedLiveTerminalAgentTool(window);
   if (tool == null) return false;
   if (window.agentResumable case final reported?) return reported;
+  if (window.activeAgentSessionConfidence == AgentSessionConfidence.low) {
+    return false;
+  }
   final sessionId = window.agentSessionId;
   if (sessionId == null ||
       sessionId.isEmpty ||

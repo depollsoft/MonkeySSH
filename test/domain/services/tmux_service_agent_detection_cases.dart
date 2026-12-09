@@ -773,7 +773,44 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
         );
         metadata = await probe();
         expect(metadata?.sessionId, conversation);
+        expect(metadata?.confidence, AgentSessionConfidence.medium);
         expect(metadata?.title, 'Stabilize "CI"');
+
+        // Without a presence lock or explicit --conversation flag, falling back
+        // to workspace history is a low-confidence guess.
+        await File('$root/history.jsonl').writeAsString(
+          '${jsonEncode({'display': 'Workspace fallback', 'conversationId': conversation, 'workspace': '/workspace'})}\n',
+        );
+        await fakeLsof.writeAsString(
+          [
+            '#!/bin/sh',
+            r'for arg in "$@"; do',
+            r'  if [ "$arg" = cwd ]; then',
+            r"    printf 'n/workspace\n'",
+            '    exit 0',
+            '  fi',
+            'done',
+            'exit 0',
+            '',
+          ].join('\n'),
+        );
+        await fakePs.writeAsString(
+          [
+            '#!/bin/sh',
+            r'case "$*" in',
+            '  "-eo pid=,ppid=,comm=,args=")',
+            r"    printf '%s\n' '42 1 zsh zsh' '501 42 agy agy'",
+            '    ;;',
+            '  *"-o etime="*)',
+            '    echo 00:10',
+            '    ;;',
+            'esac',
+            '',
+          ].join('\n'),
+        );
+        metadata = await probe();
+        expect(metadata?.sessionId, conversation);
+        expect(metadata?.confidence, AgentSessionConfidence.low);
       }, skip: Platform.isWindows ? 'Requires a POSIX shell.' : false);
 
       test('parses live session titles by matched pane PID', () {
