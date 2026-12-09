@@ -105,12 +105,12 @@ func BenchmarkAcpReplayFullBufferStreaming(b *testing.B) {
 				if pinned && i == 0 {
 					pendingID = "permission"
 				}
-				bridge.appendReplayLocked(message, pendingID)
+				bridge.appendReplayLocked(message, pendingID, acpEventRoute{})
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				bridge.appendReplayLocked(message, "")
+				bridge.appendReplayLocked(message, "", acpEventRoute{})
 			}
 		})
 	}

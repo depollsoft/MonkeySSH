@@ -136,6 +136,10 @@ type acpWireMessage struct {
 	// Input frames the bridge took on the connection the hello's
 	// PreviousClientID names, in a hello.
 	PreviousAcceptedInputs *uint64 `json:"previousAcceptedInputs,omitempty"`
+	// Passive marks an output frame sent for its sequence alone, to a client
+	// sharing the chat that has nothing to do with the event; see
+	// acp_shared_attach.go.
+	Passive bool `json:"passive,omitempty"`
 	// Browser-open interception fields; see acp_browser.go.
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
@@ -202,6 +206,7 @@ type acpReplayEvent struct {
 	bytes         int
 	pendingID     string
 	clientRequest bool
+	route         acpEventRoute
 }
 
 type acpBridgeClient struct {
@@ -218,9 +223,14 @@ type acpBridgeClient struct {
 	replay      []acpReplayEvent
 	replayAfter uint64
 	// Writer lease details from the hello, guarded by the bridge's mu.
-	label          string
-	token          string
-	leaseAware     bool
+	label      string
+	token      string
+	leaseAware bool
+	// shared is set for a client that attaches beside others; replayPassive
+	// lists the retained events it is sent without their content. See
+	// acp_shared_attach.go.
+	shared         bool
+	replayPassive  map[uint64]struct{}
 	backgroundWork bool
 	openURLAware   bool
 	lastSeen       time.Time
@@ -284,10 +294,29 @@ type acpBridge struct {
 	lastWriterLabel      string
 	lastWriterToken      string
 	leaseEverHeld        bool
-	now                  func() time.Time
-	leaseLinger          time.Duration
-	clientWriteTimeout   time.Duration
-	pendingRequests      map[string]struct{}
+	// Shared attach state; see acp_shared_attach.go. directed maps the keys
+	// of provider requests one device serves to that device, resourceOwners
+	// the terminals and MCP connections to the device that created them,
+	// detached the devices whose connection just dropped to when it did, and
+	// loadClients the history loads in flight to the device that asked.
+	directed       map[string]*acpDirectedRequest
+	resourceOwners map[string]string
+	resourceOrder  []string
+	detached       map[string]time.Time
+	detachGrace    time.Duration
+	loadClients    map[string]string
+	notices        []acpQueuedNotice
+	// providerReplies are answers the bridge owes the provider, sent by
+	// flushSettled once b.mu is released.
+	providerReplies []json.RawMessage
+	// exclusiveInputSeq is the sequence at the last input from a client
+	// that does not share, once exclusiveInput is set.
+	exclusiveInput     bool
+	exclusiveInputSeq  uint64
+	now                func() time.Time
+	leaseLinger        time.Duration
+	clientWriteTimeout time.Duration
+	pendingRequests    map[string]struct{}
 	// pendingMcpRequests maps canonical keys of unanswered provider mcp/*
 	// requests to their original JSON-RPC id so the bridge can fail them fast
 	// with -33001 if the last serving client disappears.
@@ -1111,6 +1140,10 @@ func (b *acpBridge) waitForProvider() {
 	b.inFlightTurns = map[string]struct{}{}
 	b.inFlightAuthRequests = map[string]struct{}{}
 	b.privateResponseClients = map[string]string{}
+	b.directed = nil
+	b.resourceOwners = nil
+	b.resourceOrder = nil
+	b.loadClients = nil
 	b.push.clearActiveTurnsLocked()
 	b.forgetSubagentsLocked()
 	b.forgetBackgroundWorkLocked()
@@ -1483,6 +1516,7 @@ func (b *acpBridge) finishLoadingSessionLocked(id string) {
 		return
 	}
 	delete(b.loadingSessions, id)
+	delete(b.loadClients, id)
 	for index := range b.childAssociations {
 		if b.childAssociations[index].discoveredInLoad == id {
 			b.childAssociations[index].discoveredInLoad = ""
@@ -1704,6 +1738,12 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 			b.loadingSessions = make(map[string]string)
 		}
 		b.loadingSessions[id] = acpSessionID(envelope.Params)
+		if client := b.clients[clientID]; client != nil && client.shared {
+			if b.loadClients == nil {
+				b.loadClients = make(map[string]string)
+			}
+			b.loadClients[id] = client.identity()
+		}
 	}
 	if replayingLoad || envelope.method == "session/new" {
 		b.startTranscriptLoadLocked(id, envelope.method, envelope.Params)
@@ -1769,6 +1809,7 @@ func (b *acpBridge) observeClientMessage(envelope acpEnvelope) {
 		delete(b.pendingRequests, id)
 		delete(b.pendingMcpRequests, id)
 		delete(b.claimedRequests, id)
+		delete(b.directed, id)
 		b.releasePendingReplayLocked(id)
 	}
 	b.lastActivity = time.Now()
@@ -1886,6 +1927,7 @@ func (b *acpBridge) cancelPendingRequestLocked(key string) json.RawMessage {
 	}
 	delete(b.pendingRequests, key)
 	delete(b.pendingMcpRequests, key)
+	delete(b.directed, key)
 	b.releasePendingReplayLocked(key)
 	b.rememberCancelledRequestLocked(key)
 	return response
@@ -2126,12 +2168,29 @@ func (b *acpBridge) publish(
 	state string,
 	exitCode *int,
 ) bool {
+	published := b.publishRouted(eventType, data, state, exitCode, acpEventRoute{}, false)
+	b.flushSettled()
+	return published
+}
+
+// publishRouted publishes one event in sequence. route says which of the
+// clients sharing the chat take it. A notice is the bridge's own message to
+// them and no part of the provider's protocol, so nothing about the provider
+// is read from it.
+func (b *acpBridge) publishRouted(
+	eventType string,
+	data json.RawMessage,
+	state string,
+	exitCode *int,
+	route acpEventRoute,
+	notice bool,
+) bool {
 	pendingID := ""
 	providerResponseID := ""
 	cancelledID := ""
 	hostApprove := false
 	var envelope acpEnvelope
-	if eventType == "output" {
+	if eventType == "output" && !notice {
 		envelope, cancelledID = parseAcpProviderOutput(data)
 		if len(envelope.ID) > 0 {
 			if len(envelope.Method) > 0 {
@@ -2207,6 +2266,7 @@ func (b *acpBridge) publish(
 		return false
 	}
 	now := b.clock()
+	var staleClients []*acpBridgeClient
 	if len(b.subagents) > 0 && len(envelope.Method) > 0 {
 		// Traffic for a working child shows it is still observed. History a
 		// load replays for it shows nothing about now.
@@ -2248,6 +2308,19 @@ func (b *acpBridge) publish(
 			envelope.method == acpPermissionRequestMethod
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
+		if acpBroadcastRequestMethod(envelope.method) {
+			// Every device may answer; the first answer is the one sent on.
+			delete(b.directed, pendingID)
+		} else {
+			// One device serves it, and not one that has gone silent while
+			// another is here.
+			staleClients = b.reapStaleSharedLocked(now, nil)
+			b.directRequestLocked(pendingID, envelope, now)
+			route.directed = true
+		}
+	}
+	if envelope.method == "session/update" && len(b.loadClients) > 0 {
+		route.only = b.loadOwnerLocked(acpSessionID(envelope.Params))
 	}
 	var cancelResponse json.RawMessage
 	if cancelledID != "" {
@@ -2260,7 +2333,7 @@ func (b *acpBridge) publish(
 		}
 	}
 	var hostRelay func(acpHostRelayFrame)
-	if eventType == "output" {
+	if eventType == "output" && !notice {
 		hostRelay = b.hostRelay
 	}
 	// A load replays the tool call that started a handed-off agent; that
@@ -2360,11 +2433,7 @@ func (b *acpBridge) publish(
 		if privateClientID != "" {
 			if client, ok := b.clients[privateClientID]; ok {
 				if !tryEnqueueAcpClient(client, privateMessage) {
-					b.rememberAcceptedInputsLocked(client)
-					delete(b.clients, privateClientID)
-					if b.writerClientID == privateClientID {
-						b.writerClientID = ""
-					}
+					b.removeClientLocked(client, now, true)
 					detachedClient = client
 					if len(b.clients) == 0 {
 						detachedMcpResponses = b.failPendingMcpRequestsLocked()
@@ -2396,7 +2465,10 @@ func (b *acpBridge) publish(
 		State:             state,
 		ExitCode:          exitCode,
 	}
-	b.appendReplayLocked(message, pendingID)
+	b.appendReplayLocked(message, pendingID, route)
+	if request := b.directed[pendingID]; route.directed && request != nil {
+		request.sequence = message.Sequence
+	}
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
 			b.push.observeStateUpdateLocked(
@@ -2451,17 +2523,22 @@ func (b *acpBridge) publish(
 		b.beforePublishVisible(message)
 	}
 	detached := make([]*acpBridgeClient, 0)
-	for clientID, client := range b.clients {
-		if !tryEnqueueAcpClient(client, message) ||
+	for _, client := range b.clients {
+		frame := message
+		if b.passiveForLocked(client, route, pendingID) {
+			frame = passiveAcpFrame(message)
+		}
+		if !tryEnqueueAcpClient(client, frame) ||
 			(hasBgSnapshot && client.backgroundWork && !tryEnqueueAcpClient(client, bgSnapshotFrame)) {
-			b.rememberAcceptedInputsLocked(client)
-			delete(b.clients, clientID)
-			if b.writerClientID == clientID {
-				b.writerClientID = ""
-			}
 			detached = append(detached, client)
 		}
 	}
+	// Once every client has the event: detaching one can hand its requests
+	// to another, outside the sequence.
+	for _, client := range detached {
+		b.removeClientLocked(client, now, true)
+	}
+	detached = append(detached, staleClients...)
 	var detachedMcpResponses []json.RawMessage
 	if len(detached) > 0 && len(b.clients) == 0 {
 		detachedMcpResponses = b.failPendingMcpRequestsLocked()
@@ -2537,13 +2614,18 @@ func (b *acpBridge) failProviderProtocol() {
 	b.stopProviderProcess()
 }
 
-func (b *acpBridge) appendReplayLocked(message acpWireMessage, pendingID string) {
+func (b *acpBridge) appendReplayLocked(
+	message acpWireMessage,
+	pendingID string,
+	route acpEventRoute,
+) {
 	size := len(message.Data) + acpReplayEventOverheadBytes
 	b.replay = append(b.replay, acpReplayEvent{
 		message:       message,
 		bytes:         size,
 		pendingID:     pendingID,
 		clientRequest: pendingID != "",
+		route:         route,
 	})
 	b.replayBytes += size
 	if pendingID != "" {
@@ -2715,6 +2797,7 @@ func (b *acpBridge) handleAttach(
 		label:          lease.label,
 		token:          lease.token,
 		leaseAware:     lease.aware,
+		shared:         lease.shared,
 		backgroundWork: slices.Contains(hello.Capabilities, acpBackgroundWorkCapability),
 		openURLAware:   slices.Contains(hello.Capabilities, acpOpenURLCapability),
 		lastSeen:       now,
@@ -2727,12 +2810,16 @@ func (b *acpBridge) handleAttach(
 		b.mu.Unlock()
 		return
 	}
+	// A device that went silent does not stand between this one and the
+	// chat, or keep what it was serving.
+	disconnect := b.reapStaleSharedLocked(now, client)
 	var displaced *acpBridgeClient
 	freshAttachRequired := b.resumeNeedsFreshAttachLocked(hello, lease)
 	if !freshAttachRequired {
 		displaced = b.claimWriterOnAttachLocked(client, lease, now)
 	}
-	canSend := b.writerClientID == clientID
+	canSend := b.writerClientID == clientID ||
+		(!freshAttachRequired && b.sharesInputLocked(client))
 	b.lastActivity = time.Now()
 	if !canSend && lease.aware {
 		snapshot := b.snapshotLocked()
@@ -2750,12 +2837,39 @@ func (b *acpBridge) handleAttach(
 		}
 		linger := b.leaseLingerDuration()
 		b.mu.Unlock()
+		for _, old := range disconnect {
+			old.cancel()
+		}
+		b.flushSettled()
 		answerLeaseProbe(conn, reader, probe, linger)
 		return
 	}
-	var disconnect *acpBridgeClient
 	if displaced != nil {
-		disconnect = b.displaceWriterLocked(displaced, client)
+		if old := b.displaceWriterLocked(displaced, client); old != nil {
+			disconnect = append(disconnect, old)
+		}
+	}
+	// given lists the requests this client now serves and was never sent.
+	var given []string
+	switch {
+	case client.shared:
+		if hello.LastAck <= b.nextSequence {
+			// It resumes with what it committed, acknowledged or not.
+			b.noteReceivedLocked(client.identity(), hello.LastAck)
+		}
+		disconnect = append(disconnect, b.dropEarlierConnectionsLocked(client, now)...)
+		if b.writerClientID == clientID {
+			if len(b.clients) == 0 {
+				// The only device here serves everything at once; nothing
+				// waits for one that left.
+				clear(b.detached)
+			}
+			given = b.giveDirectedLocked(client, now, true)
+		}
+	case b.writerClientID == clientID:
+		// It expects to be the only writer.
+		disconnect = append(disconnect, b.displaceSharedLocked(client)...)
+		b.giveDirectedLocked(client, now, true)
 	}
 	replay := b.replay
 	retainedFrom := b.nextSequence + 1
@@ -2827,6 +2941,10 @@ func (b *acpBridge) handleAttach(
 			if _, pending := b.pendingRequests[event.pendingID]; !pending {
 				continue
 			}
+			// Another device serves it.
+			if b.passiveForLocked(client, event.route, event.pendingID) {
+				continue
+			}
 			primed = append(primed, acpWireMessage{
 				Version:  acpBridgeProtocolVersion,
 				Type:     "pending",
@@ -2852,6 +2970,20 @@ func (b *acpBridge) handleAttach(
 				RetainedFrom: retainedFrom,
 			})
 		}
+		// A request it now serves that it already passed in the sequence,
+		// without its content.
+		for _, key := range given {
+			event := b.pendingRequestEventLocked(key)
+			if event == nil || event.message.Sequence > hello.LastAck {
+				continue
+			}
+			primed = append(primed, acpWireMessage{
+				Version:  acpBridgeProtocolVersion,
+				Type:     "output",
+				BridgeID: b.id,
+				Data:     event.message.Data,
+			})
+		}
 	}
 	client.primed = primed
 	if !pendingOnly {
@@ -2862,6 +2994,7 @@ func (b *acpBridge) handleAttach(
 		// published from here on reach the client through send, after it.
 		client.replay = replay
 		client.replayAfter = hello.LastAck
+		client.replayPassive = b.replayPassiveLocked(client, replay, hello.LastAck)
 		if replay != nil {
 			// writeClientReplay releases the hold only for a non-nil
 			// snapshot; an attach before any provider output has nothing
@@ -2873,10 +3006,12 @@ func (b *acpBridge) handleAttach(
 		b.beforeClientVisible()
 	}
 	b.clients[clientID] = client
+	delete(b.detached, client.identity())
 	b.mu.Unlock()
-	if disconnect != nil {
-		disconnect.cancel()
+	for _, old := range disconnect {
+		old.cancel()
 	}
+	b.flushSettled()
 	go b.writeClient(client)
 
 	for {
@@ -2955,6 +3090,7 @@ func (b *acpBridge) handleAttach(
 				continue
 			case acpClaimForward:
 			}
+			answeredForAll := b.observeSharedInput(client, envelope)
 			if err := b.forwardInputFromClient(clientID, message.Data, envelope); err != nil {
 				b.refuseClientInput(client)
 				b.enqueue(client, acpWireMessage{
@@ -2965,6 +3101,13 @@ func (b *acpBridge) handleAttach(
 				continue
 			}
 			b.observeHandoffClientInput(message.Data)
+			if answeredForAll {
+				// The other devices were asked too, and need not answer.
+				b.publishNotice(
+					acpRequestResolvedNotice(envelope.ID),
+					acpEventRoute{except: client.identity()},
+				)
+			}
 		case "status":
 			info := b.snapshot()
 			b.enqueue(client, acpWireMessage{
@@ -3267,6 +3410,9 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer)
 			continue
 		}
 		message := replay[index].message
+		if _, passive := client.replayPassive[message.Sequence]; passive {
+			message = passiveAcpFrame(message)
+		}
 		if message.childAnnouncement {
 			// Its current policy was primed before replay. A past directory
 			// patch cannot authorize requests interleaved with replay frames.
@@ -3301,11 +3447,7 @@ func (b *acpBridge) detachClient(clientID string) {
 	client, ok := b.clients[clientID]
 	var detachedMcpResponses []json.RawMessage
 	if ok {
-		b.rememberAcceptedInputsLocked(client)
-		delete(b.clients, clientID)
-		if b.writerClientID == clientID {
-			b.writerClientID = ""
-		}
+		b.removeClientLocked(client, b.clock(), true)
 		b.lastActivity = time.Now()
 		if len(b.clients) == 0 {
 			detachedMcpResponses = b.failPendingMcpRequestsLocked()
@@ -3318,22 +3460,32 @@ func (b *acpBridge) detachClient(clientID string) {
 	for _, response := range detachedMcpResponses {
 		_ = b.queueProviderInput(response, nil)
 	}
+	b.flushSettled()
 }
 
 func (b *acpBridge) clientCanSend(clientID string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, attached := b.clients[clientID]; !attached {
+	client, attached := b.clients[clientID]
+	if !attached {
 		return false
 	}
-	if b.writerClientID == "" {
-		b.setWriterLocked(b.clients[clientID], b.clock())
+	now := b.clock()
+	// A free lease goes to the first client that writes, unless clients
+	// sharing the chat are here: one of them is, or is about to be, primary.
+	if b.writerClientID == "" && !client.shared && !b.sharedAttachedLocked() {
+		b.setWriterLocked(client, now)
 	}
-	if b.writerClientID != clientID {
+	if b.writerClientID != clientID && !b.sharesInputLocked(client) {
 		return false
 	}
-	b.writerLastInput = b.clock()
-	b.clients[clientID].acceptedInputs++
+	if b.writerClientID == clientID {
+		b.writerLastInput = now
+	}
+	if !client.shared {
+		b.exclusiveInput, b.exclusiveInputSeq = true, b.nextSequence
+	}
+	client.acceptedInputs++
 	return true
 }
 
@@ -3412,6 +3564,9 @@ func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 		b.lastActivity = time.Now()
 		if sequence > client.ackedSequence {
 			client.ackedSequence = sequence
+			if client.shared {
+				b.noteReceivedLocked(client.identity(), sequence)
+			}
 			b.trimAckedReplayLocked()
 		}
 	}

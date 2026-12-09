@@ -248,7 +248,7 @@ func TestAcpAuditOversizedFrameDoesNotDrain(t *testing.T) {
 func TestAcpAuditReplayTrimWithinBudgetDoesNotAllocate(t *testing.T) {
 	bridge := newTestAcpBridge()
 	for i := 0; i < 1000; i++ {
-		bridge.appendReplayLocked(acpWireMessage{Sequence: uint64(i + 1)}, "")
+		bridge.appendReplayLocked(acpWireMessage{Sequence: uint64(i + 1)}, "", acpEventRoute{})
 	}
 	if allocations := testing.AllocsPerRun(100, bridge.trimReplayLocked); allocations != 0 {
 		t.Fatalf("trimming unchanged replay allocates %.0f times per call", allocations)

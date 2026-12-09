@@ -1,0 +1,732 @@
+package main
+
+import (
+	"encoding/json"
+	"slices"
+	"time"
+)
+
+// acpSharedAttachCapability is advertised in every bridge hello. Clients that
+// list it in their own hello stay attached together: each receives the output
+// and may send input, where one used to hold the input lease and the others
+// were turned away. The lease holder is then the primary, the one device that
+// serves the provider requests only one device should act on.
+const acpSharedAttachCapability = "shared_attach"
+
+const (
+	// acpPeerPromptMethod tells the other devices sharing a chat that one of
+	// them sent a prompt or a steer.
+	acpPeerPromptMethod = "monkeyssh/peer/prompt"
+	// acpPeerRequestResolvedMethod tells a device to drop a provider request
+	// it may hold, because another device answered it or now serves it.
+	acpPeerRequestResolvedMethod = "monkeyssh/peer/request_resolved"
+	acpSteeringMethod            = "_session/steering"
+)
+
+// acpSharedDetachGrace is how long a shared client whose connection dropped
+// keeps the primary role, its unanswered requests and its terminals. A device
+// that changes networks is back well inside it; one that left is not, and
+// another attached device then becomes primary.
+const acpSharedDetachGrace = 15 * time.Second
+
+// acpResourceOwnersMax bounds the terminals and MCP connections whose device
+// the bridge remembers.
+const acpResourceOwnersMax = 512
+
+const (
+	acpDeviceLostErrorCode    = -32603
+	acpDeviceLostErrorMessage = "The device serving this request disconnected before answering"
+)
+
+// acpEventRoute says which shared clients take a sequenced event. The others
+// are sent it as a passive frame: the sequence, to commit and acknowledge,
+// with nothing to act on. Clients that do not share always get the event.
+type acpEventRoute struct {
+	// only names the one device that takes the event: the history its own
+	// load replays, which the others already show.
+	only string
+	// except names the one device that does not: the prompt it sent itself.
+	except string
+	// directed marks a provider request one device serves, named by the
+	// bridge's record of the request.
+	directed bool
+}
+
+// acpDirectedRequest is an unanswered provider request that one device
+// serves: a file read or write, a terminal or an MCP call. Permission
+// requests and questions go to every device instead.
+type acpDirectedRequest struct {
+	// owner is the device the request was given to, or empty while none has
+	// it.
+	owner  string
+	method string
+	// resource is the terminal or MCP connection the request is about.
+	resource string
+	// sequence is where the request sits in the event sequence.
+	sequence uint64
+	// received is set once owner is known to have the request: it
+	// acknowledged the sequence, or was sent the request outside it.
+	received bool
+}
+
+type acpQueuedNotice struct {
+	data  json.RawMessage
+	route acpEventRoute
+}
+
+// identity names the device behind a connection across its reconnects: the
+// token of its app process, or the connection itself for a client that sends
+// none.
+func (c *acpBridgeClient) identity() string {
+	if c.token != "" {
+		return c.token
+	}
+	return "client:" + c.id
+}
+
+func acpBroadcastRequestMethod(method string) bool {
+	return method == acpPermissionRequestMethod || method == acpElicitationMethod
+}
+
+// acpRequestResource names the terminal or MCP connection a provider request
+// is about, which lives on the device that created it.
+func acpRequestResource(method string, params json.RawMessage) string {
+	var fields struct {
+		TerminalID   string `json:"terminalId"`
+		ConnectionID string `json:"connectionId"`
+	}
+	switch method {
+	case "terminal/output", "terminal/wait_for_exit", "terminal/kill", "terminal/release":
+		if json.Unmarshal(params, &fields) == nil && fields.TerminalID != "" {
+			return "terminal:" + fields.TerminalID
+		}
+	case acpMcpMessageMethod, acpMcpDisconnectMethod:
+		if json.Unmarshal(params, &fields) == nil && fields.ConnectionID != "" {
+			return "mcp:" + fields.ConnectionID
+		}
+	}
+	return ""
+}
+
+// acpCreatedResource names the terminal or MCP connection a device created by
+// answering request method with result.
+func acpCreatedResource(method string, result json.RawMessage) string {
+	var fields struct {
+		TerminalID   string `json:"terminalId"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if len(result) == 0 || json.Unmarshal(result, &fields) != nil {
+		return ""
+	}
+	switch {
+	case method == "terminal/create" && fields.TerminalID != "":
+		return "terminal:" + fields.TerminalID
+	case method == acpMcpConnectMethod && fields.ConnectionID != "":
+		return "mcp:" + fields.ConnectionID
+	}
+	return ""
+}
+
+func (b *acpBridge) detachGraceDuration() time.Duration {
+	if b.detachGrace > 0 {
+		return b.detachGrace
+	}
+	return acpSharedDetachGrace
+}
+
+func (b *acpBridge) clientForLocked(identity string) *acpBridgeClient {
+	if identity == "" {
+		return nil
+	}
+	for _, client := range b.clients {
+		if client.identity() == identity {
+			return client
+		}
+	}
+	return nil
+}
+
+func (b *acpBridge) inGraceLocked(identity string, now time.Time) bool {
+	at, detached := b.detached[identity]
+	return detached && now.Sub(at) < b.detachGraceDuration()
+}
+
+// identityHoldsLocked reports whether a device still has what it was given:
+// it is attached, or dropped so recently that it may be back.
+func (b *acpBridge) identityHoldsLocked(identity string, now time.Time) bool {
+	return identity != "" &&
+		(b.clientForLocked(identity) != nil || b.inGraceLocked(identity, now))
+}
+
+// primaryReservedLocked names the device the vacant primary role is kept
+// for, because it held the role until its connection dropped moments ago.
+func (b *acpBridge) primaryReservedLocked(now time.Time) string {
+	if b.clients[b.writerClientID] != nil || b.lastWriterToken == "" ||
+		!b.inGraceLocked(b.lastWriterToken, now) {
+		return ""
+	}
+	return b.lastWriterToken
+}
+
+func (b *acpBridge) sharedAttachedLocked() bool {
+	for _, client := range b.clients {
+		if client.shared {
+			return true
+		}
+	}
+	return false
+}
+
+// sharesInputLocked reports whether client may send beside the lease holder.
+// A holder that knows nothing of sharing expects to be the only writer.
+func (b *acpBridge) sharesInputLocked(client *acpBridgeClient) bool {
+	if !client.shared {
+		return false
+	}
+	holder := b.clients[b.writerClientID]
+	return holder == nil || holder.shared
+}
+
+// passiveForLocked reports whether client is sent an event as a passive
+// frame. pendingID is the request the event carries, when it is one.
+func (b *acpBridge) passiveForLocked(
+	client *acpBridgeClient,
+	route acpEventRoute,
+	pendingID string,
+) bool {
+	if !client.shared {
+		return false
+	}
+	identity := client.identity()
+	if route.only != "" && route.only != identity {
+		return true
+	}
+	if route.except != "" && route.except == identity {
+		return true
+	}
+	if route.directed {
+		request := b.directed[pendingID]
+		return request != nil && request.owner != identity
+	}
+	return false
+}
+
+func passiveAcpFrame(message acpWireMessage) acpWireMessage {
+	return acpWireMessage{
+		Version:  message.Version,
+		Type:     message.Type,
+		BridgeID: message.BridgeID,
+		Sequence: message.Sequence,
+		Passive:  true,
+	}
+}
+
+// replayPassiveLocked lists the retained events after sequence that a shared
+// client resuming there is sent as passive frames: what was never meant for
+// it, and provider requests answered while it was away.
+func (b *acpBridge) replayPassiveLocked(
+	client *acpBridgeClient,
+	replay []acpReplayEvent,
+	after uint64,
+) map[uint64]struct{} {
+	if !client.shared {
+		return nil
+	}
+	var passive map[uint64]struct{}
+	for index := range replay {
+		event := &replay[index]
+		if event.message.Sequence <= after {
+			continue
+		}
+		skip := b.passiveForLocked(client, event.route, event.pendingID)
+		if event.clientRequest && !skip {
+			_, pending := b.pendingRequests[event.pendingID]
+			skip = !pending
+		}
+		if !skip {
+			continue
+		}
+		if passive == nil {
+			passive = make(map[uint64]struct{})
+		}
+		passive[event.message.Sequence] = struct{}{}
+	}
+	return passive
+}
+
+// directRequestLocked records which device serves a provider request: the one
+// that has the terminal or MCP connection it is about, or else the primary.
+func (b *acpBridge) directRequestLocked(key string, envelope acpEnvelope, now time.Time) {
+	request := &acpDirectedRequest{
+		method:   envelope.method,
+		resource: acpRequestResource(envelope.method, envelope.Params),
+	}
+	if owner := b.resourceOwners[request.resource]; request.resource != "" &&
+		b.identityHoldsLocked(owner, now) {
+		request.owner = owner
+	} else if primary := b.clients[b.writerClientID]; primary != nil {
+		request.owner = primary.identity()
+	}
+	if b.directed == nil {
+		b.directed = make(map[string]*acpDirectedRequest)
+	}
+	b.directed[key] = request
+}
+
+// pendingRequestEventLocked returns the retained frame of an unanswered
+// provider request, which the replay buffer pins while it is pending.
+func (b *acpBridge) pendingRequestEventLocked(key string) *acpReplayEvent {
+	for index := range b.replay {
+		if b.replay[index].pendingID == key {
+			return &b.replay[index]
+		}
+	}
+	return nil
+}
+
+// noteReceivedLocked records that the device named identity has the directed
+// requests given to it up to sequence, which it acknowledged.
+func (b *acpBridge) noteReceivedLocked(identity string, sequence uint64) {
+	for _, request := range b.directed {
+		if request.owner == identity && request.sequence != 0 && request.sequence <= sequence {
+			request.received = true
+		}
+	}
+}
+
+// giveDirectedLocked settles the directed requests no device has, now that
+// primary serves them. One that no device received is handed to it: it
+// arrived while there was no primary, or its device never acknowledged it,
+// as when the app was killed in the background before the request came. One
+// that a device received and left unanswered is answered to the provider
+// with an error instead: that device may have acted on it, and a second
+// device running the same command would run it twice.
+//
+// It returns the requests handed to a shared primary, which has yet to see
+// them. Unless that client is attaching, in which case its attach delivers
+// them, they are sent to it now, outside the sequence: the frame it was sent
+// in sequence was passive.
+func (b *acpBridge) giveDirectedLocked(
+	primary *acpBridgeClient,
+	now time.Time,
+	attaching bool,
+) []string {
+	identity := primary.identity()
+	var given []string
+	for key, request := range b.directed {
+		if _, pending := b.pendingRequests[key]; !pending {
+			if _, claimed := b.claimedRequests[key]; !claimed {
+				delete(b.directed, key)
+			}
+			continue
+		}
+		if request.owner == identity || b.identityHoldsLocked(request.owner, now) {
+			continue
+		}
+		if !primary.shared {
+			// It was sent every request as it arrived, and answers them as
+			// the writer that takes a lease over always has.
+			request.owner = identity
+			continue
+		}
+		previous := request.owner
+		if previous != "" && request.received {
+			b.failLostRequestLocked(key, request)
+			continue
+		}
+		request.owner = identity
+		given = append(given, key)
+		if previous != "" {
+			// Its acknowledgement may be what was lost: should that device
+			// come back holding the request, it drops it.
+			b.notices = append(b.notices, acpQueuedNotice{
+				data:  acpRequestResolvedNotice(json.RawMessage(key)),
+				route: acpEventRoute{only: previous},
+			})
+		}
+		if attaching {
+			// It acknowledges the request with the rest of its replay.
+			continue
+		}
+		if event := b.pendingRequestEventLocked(key); event != nil {
+			// A full queue detaches the client at the next event, and the
+			// request is answered for it after the grace.
+			tryEnqueueAcpClient(primary, acpWireMessage{
+				Version:  acpBridgeProtocolVersion,
+				Type:     "output",
+				BridgeID: b.id,
+				Data:     event.message.Data,
+			})
+			// Sent outside the sequence, it is never acknowledged.
+			request.received = true
+		}
+	}
+	return given
+}
+
+// failLostRequestLocked answers a directed request with an error on behalf
+// of the device that had it and is gone, and tells that device to drop the
+// request should it come back. Its late answer is dropped like one to a
+// request the provider cancelled.
+func (b *acpBridge) failLostRequestLocked(key string, request *acpDirectedRequest) {
+	var response json.RawMessage
+	if rawID, isMcp := b.pendingMcpRequests[key]; isMcp {
+		response = buildAcpDetachedMcpErrorResponse(rawID)
+	} else {
+		response, _ = json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(key),
+			"error": map[string]any{
+				"code":    acpDeviceLostErrorCode,
+				"message": acpDeviceLostErrorMessage,
+			},
+		})
+	}
+	if response == nil {
+		return
+	}
+	delete(b.pendingRequests, key)
+	delete(b.pendingMcpRequests, key)
+	delete(b.directed, key)
+	b.releasePendingReplayLocked(key)
+	b.rememberCancelledRequestLocked(key)
+	b.providerReplies = append(b.providerReplies, response)
+	b.notices = append(b.notices, acpQueuedNotice{
+		data:  acpRequestResolvedNotice(json.RawMessage(key)),
+		route: acpEventRoute{only: request.owner},
+	})
+}
+
+func (b *acpBridge) settleDirectedLocked(now time.Time) {
+	if primary := b.clients[b.writerClientID]; primary != nil {
+		b.giveDirectedLocked(primary, now, false)
+	}
+}
+
+// promotePrimaryLocked makes the shared client heard from most recently the
+// primary when the role is vacant and kept for no one.
+func (b *acpBridge) promotePrimaryLocked(now time.Time) {
+	if b.clients[b.writerClientID] != nil || b.primaryReservedLocked(now) != "" {
+		return
+	}
+	var next *acpBridgeClient
+	for _, client := range b.clients {
+		if !client.shared {
+			continue
+		}
+		if next == nil || client.lastSeen.After(next.lastSeen) ||
+			(client.lastSeen.Equal(next.lastSeen) && client.id < next.id) {
+			next = client
+		}
+	}
+	if next != nil {
+		b.setWriterLocked(next, now)
+	}
+}
+
+// removeClientLocked detaches client. A shared client whose connection
+// dropped keeps its place for acpSharedDetachGrace; one that is gone for
+// good (it went silent long ago) leaves it at once.
+func (b *acpBridge) removeClientLocked(client *acpBridgeClient, now time.Time, keepPlace bool) {
+	b.rememberAcceptedInputsLocked(client)
+	delete(b.clients, client.id)
+	if b.writerClientID == client.id {
+		b.writerClientID = ""
+	}
+	if client.shared {
+		identity := client.identity()
+		switch {
+		case b.clientForLocked(identity) != nil:
+			// Another connection of the same device is attached.
+		case keepPlace:
+			if b.detached == nil {
+				b.detached = make(map[string]time.Time)
+			}
+			b.detached[identity] = now
+			// A timer that fires before the bridge's clock agrees settles
+			// nothing; the next frame from any client does.
+			time.AfterFunc(b.detachGraceDuration(), b.settleAfterGrace)
+		default:
+			delete(b.detached, identity)
+		}
+	}
+	b.promotePrimaryLocked(now)
+	b.settleDirectedLocked(now)
+}
+
+// expireDetachedLocked ends the places kept for devices that did not come
+// back, and gives another device what they had.
+func (b *acpBridge) expireDetachedLocked(now time.Time) {
+	expired := false
+	for identity, at := range b.detached {
+		if now.Sub(at) >= b.detachGraceDuration() {
+			delete(b.detached, identity)
+			expired = true
+		}
+	}
+	if expired {
+		b.promotePrimaryLocked(now)
+		b.settleDirectedLocked(now)
+	}
+}
+
+func (b *acpBridge) settleAfterGrace() {
+	b.mu.Lock()
+	b.expireDetachedLocked(b.clock())
+	b.mu.Unlock()
+	b.flushSettled()
+}
+
+// displaceSharedLocked detaches the clients sharing the chat once writer,
+// which does not share, holds the lease: they could no longer send. Each is
+// told who has the chat, like any writer that lost the lease, and its user
+// may take it back. The caller disconnects what is returned after releasing
+// b.mu.
+func (b *acpBridge) displaceSharedLocked(writer *acpBridgeClient) []*acpBridgeClient {
+	var shared []*acpBridgeClient
+	for _, client := range b.clients {
+		if client.shared && client != writer {
+			shared = append(shared, client)
+		}
+	}
+	var disconnect []*acpBridgeClient
+	for _, client := range shared {
+		if old := b.displaceWriterLocked(client, writer); old != nil {
+			disconnect = append(disconnect, old)
+		}
+	}
+	clear(b.detached)
+	return disconnect
+}
+
+// reapStaleSharedLocked detaches shared clients silent past
+// acpWriterStaleAfter while another client is here to notice: they send a
+// heartbeat well inside it, so their device is asleep or its connection is
+// half-open. It reattaches when it wakes. The caller cancels what is
+// returned after releasing b.mu.
+func (b *acpBridge) reapStaleSharedLocked(
+	now time.Time,
+	attaching *acpBridgeClient,
+) []*acpBridgeClient {
+	live := attaching != nil
+	var stale []*acpBridgeClient
+	for _, client := range b.clients {
+		if client.shared && b.writerStaleLocked(client, now) {
+			stale = append(stale, client)
+		} else {
+			live = true
+		}
+	}
+	if !live {
+		return nil
+	}
+	for _, client := range stale {
+		b.removeClientLocked(client, now, false)
+	}
+	return stale
+}
+
+// dropEarlierConnectionsLocked detaches the other connections of the app
+// process that client belongs to, which it has replaced. The lease holder is
+// left to the lease's own rules.
+func (b *acpBridge) dropEarlierConnectionsLocked(
+	client *acpBridgeClient,
+	now time.Time,
+) []*acpBridgeClient {
+	if !client.shared {
+		return nil
+	}
+	var earlier []*acpBridgeClient
+	for _, other := range b.clients {
+		if other.token == client.token && other.id != b.writerClientID {
+			earlier = append(earlier, other)
+		}
+	}
+	for _, other := range earlier {
+		b.removeClientLocked(other, now, true)
+	}
+	return earlier
+}
+
+// makePrimary gives client the primary role. The device a prompt, a steer or
+// an answer came from is the one its user is at, so the requests that need a
+// person, such as approving a file write, should reach it.
+func (b *acpBridge) makePrimary(client *acpBridgeClient) {
+	now := b.clock()
+	b.mu.Lock()
+	holder := b.clients[b.writerClientID]
+	if current := b.clients[client.id]; current == client && client.shared &&
+		holder != client && (holder == nil || holder.shared) {
+		b.setWriterLocked(client, now)
+		b.giveDirectedLocked(client, now, false)
+	}
+	b.mu.Unlock()
+	b.flushSettled()
+}
+
+// observeSharedInput acts on an input frame a shared client sent, before it
+// is forwarded. It reports whether the frame answers a request every device
+// was given, which they are told once the provider has the answer.
+func (b *acpBridge) observeSharedInput(client *acpBridgeClient, envelope acpEnvelope) bool {
+	if !client.shared || len(envelope.ID) == 0 {
+		return false
+	}
+	if len(envelope.Method) > 0 {
+		if envelope.method == acpPromptMethod || envelope.method == acpSteeringMethod {
+			b.makePrimary(client)
+			// Before the prompt reaches the provider, so no reply to it can
+			// reach the other devices first.
+			b.publishPeerPrompt(client, envelope)
+		}
+		return false
+	}
+	if !b.noteRequestAnswer(client, envelope) {
+		return false
+	}
+	b.makePrimary(client)
+	return true
+}
+
+// noteRequestAnswer records what a device's answer to a provider request
+// says about its terminals and MCP connections, and reports whether the
+// request was one every device was given.
+func (b *acpBridge) noteRequestAnswer(client *acpBridgeClient, envelope acpEnvelope) bool {
+	key := acpRequestKey(envelope.ID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	request := b.directed[key]
+	if request == nil {
+		return true
+	}
+	if request.resource != "" &&
+		(request.method == "terminal/release" || request.method == acpMcpDisconnectMethod) {
+		b.forgetResourceLocked(request.resource)
+	}
+	if resource := acpCreatedResource(request.method, envelope.Result); resource != "" {
+		if b.resourceOwners == nil {
+			b.resourceOwners = make(map[string]string)
+		}
+		if _, known := b.resourceOwners[resource]; !known {
+			for len(b.resourceOrder) >= acpResourceOwnersMax {
+				delete(b.resourceOwners, b.resourceOrder[0])
+				b.resourceOrder = b.resourceOrder[1:]
+			}
+			b.resourceOrder = append(b.resourceOrder, resource)
+		}
+		b.resourceOwners[resource] = client.identity()
+	}
+	return false
+}
+
+func (b *acpBridge) forgetResourceLocked(resource string) {
+	if _, known := b.resourceOwners[resource]; !known {
+		return
+	}
+	delete(b.resourceOwners, resource)
+	if index := slices.Index(b.resourceOrder, resource); index >= 0 {
+		b.resourceOrder = slices.Delete(b.resourceOrder, index, index+1)
+	}
+}
+
+// publishPeerPrompt tells the other devices what client is sending the
+// agent. The sender shows its own prompt, so its copy is passive.
+func (b *acpBridge) publishPeerPrompt(client *acpBridgeClient, envelope acpEnvelope) {
+	var prompt struct {
+		SessionID string            `json:"sessionId"`
+		Prompt    []json.RawMessage `json:"prompt"`
+	}
+	if json.Unmarshal(envelope.Params, &prompt) != nil || !validAcpSessionID(prompt.SessionID) {
+		return
+	}
+	// Bounded like the transcript's copy of a prompt: a block that does not
+	// fit, such as a large image, shows only on the device that sent it
+	// until the conversation is next loaded.
+	blocks := make([]json.RawMessage, 0, len(prompt.Prompt))
+	remaining := acpPromptTranscriptMaxBytes
+	for _, block := range prompt.Prompt {
+		if len(block) > remaining {
+			continue
+		}
+		remaining -= len(block)
+		blocks = append(blocks, block)
+	}
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpPeerPromptMethod,
+		"params": map[string]any{
+			"sessionId": prompt.SessionID,
+			"requestId": envelope.ID,
+			"prompt":    blocks,
+		},
+	})
+	if err != nil {
+		return
+	}
+	b.publishNotice(data, acpEventRoute{except: client.identity()})
+}
+
+func acpRequestResolvedNotice(id json.RawMessage) json.RawMessage {
+	data, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpPeerRequestResolvedMethod,
+		"params":  map[string]any{"requestId": id},
+	})
+	return data
+}
+
+// publishNotice publishes a notification of the bridge's own in sequence, so
+// a client that resumes later replays it in order with the output around it.
+func (b *acpBridge) publishNotice(data json.RawMessage, route acpEventRoute) {
+	if len(data) > 0 {
+		b.publishRouted("output", data, "", nil, route, true)
+	}
+}
+
+// flushSettled sends what was queued while b.mu was held: the answers the
+// bridge gives the provider for a device that is gone, then the notices.
+// Publishing a notice can queue more, when it finds a client that stopped
+// reading.
+func (b *acpBridge) flushSettled() {
+	for {
+		b.mu.Lock()
+		notices, replies := b.notices, b.providerReplies
+		b.notices, b.providerReplies = nil, nil
+		b.mu.Unlock()
+		if len(notices) == 0 && len(replies) == 0 {
+			return
+		}
+		for _, reply := range replies {
+			// A provider whose input queue is full has stopped reading.
+			_ = b.queueProviderInput(reply, nil)
+		}
+		for _, notice := range notices {
+			b.publishNotice(notice.data, notice.route)
+		}
+	}
+}
+
+// loadOwnerLocked names the device whose history load is replaying
+// sessionID, so the others are not shown a conversation they already have
+// a second time. Notifications do not say which load they answer; a provider
+// works through its requests in order, so they belong to the oldest one
+// still unanswered.
+func (b *acpBridge) loadOwnerLocked(sessionID string) string {
+	if len(b.loadingSessions) == 0 || !validAcpSessionID(sessionID) {
+		return ""
+	}
+	oldest := ""
+	var oldestOrder uint64
+	for id, root := range b.loadingSessions {
+		if !b.sessionInTreeLocked(sessionID, root) {
+			continue
+		}
+		var order uint64
+		if load := b.transcript.loads[id]; load != nil {
+			order = load.order
+		}
+		if oldest == "" || order < oldestOrder || (order == oldestOrder && id < oldest) {
+			oldest, oldestOrder = id, order
+		}
+	}
+	return b.loadClients[oldest]
+}

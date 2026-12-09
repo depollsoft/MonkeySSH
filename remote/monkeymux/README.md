@@ -117,9 +117,9 @@ an `overflow` frame with `retainedFrom` before the retained events. State change
 are sequenced `state` frames. Client-to-provider ACP messages use
 `{"version":1,"type":"input","data":{...}}`.
 
-Multiple clients may attach safely as readers. Only one attached client holds
-the input writer lease at a time; another client can take the lease after that
-writer disconnects. Provider-originated JSON-RPC requests, including permission
+Multiple clients may attach safely as readers. Unless they share the chat (see
+`shared_attach` below), only one attached client holds the input writer lease
+at a time; another client can take the lease after that writer disconnects. Provider-originated JSON-RPC requests, including permission
 requests, remain pending while no client is attached. MonkeyMux never creates a
 permission response.
 
@@ -165,6 +165,56 @@ first answer cannot be written. If the provider cancels the request while
 that answer is being written and the write then fails, the bridge answers it
 as cancelled instead of replaying it. A resuming client without a token is always
 sent to a fresh attach, since the bridge cannot tell it wrote last.
+
+The hello also advertises `shared_attach`. Clients that list it, together with
+`writer_lease` and a `clientToken`, attach to a chat at the same time: each gets
+`canSend:true`, receives the provider's output and may send input. Between them
+the lease only names the primary, the one device that serves the requests a
+single device must act on. `writer` carries `shared:true` for such a holder, a
+sharing client that attaches joins it, and `takeover` moves nothing. The
+primary becomes whichever device last sent `session/prompt` or
+`_session/steering`, or answered a request sent to every device.
+
+Provider requests are routed by kind. `session/request_permission` and
+`elicitation/create` go to every client. The first answer is the one sent on,
+and the bridge then publishes
+`{"method":"monkeyssh/peer/request_resolved","params":{"requestId":...}}` so
+the others drop the request without answering. Every other request (files,
+terminals, MCP) goes to one device: the one that created the terminal or MCP
+connection the request names, or else the primary. The other sharing clients
+receive that event as `{"type":"output","sequence":N,"passive":true}` with no
+`data`, which they commit and acknowledge like any other. Before a sharing
+client's prompt or steer is written to the provider, the bridge publishes
+`{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
+(content blocks up to 1 MiB in total; the sender's copy is passive). While a
+history load is in flight, the `session/update` frames it replays go only to
+the client that asked for it. These notices are sequenced, so a client that
+resumes later replays them in order.
+
+A sharing client whose connection drops keeps its place for 15 seconds: the
+primary role, its unanswered requests and its terminals. If it has not come
+back by then, the sharing client heard from most recently becomes primary, and
+each request the lost device left unanswered is settled by whether that device
+acknowledged it. One it acknowledged is answered to the provider with an
+error (`-32603`, or `-33001` for `mcp/*`), because the device may have acted
+on it and a second device would, say, run the command again. One it never
+acknowledged, such as a request written to an app the OS had suspended, is
+sent to the new primary as an unsequenced `output` frame, as is a request
+that arrived while there was no primary. Either way the device that had the
+request is told `request_resolved` when it returns, and an answer it sends
+later is dropped. A client that attaches when no other is attached settles
+them the same way at once, and a sharing client silent for 90 seconds while
+another client is attached is disconnected without the wait. A
+sharing client may resume from its `lastAck` after another one was primary:
+the replay marks as passive what was never for it and the requests answered
+meanwhile. The exception is input from a client that does not share, which is
+not announced, so a resume from before it is sent to a fresh attach.
+
+A client that does not share sees `writer` as before and gets `canSend:false`.
+When it takes the lease, by `takeover` or because the lease is free, every
+sharing client is sent the `lease` frame and disconnected, since it could no
+longer write. A sharing client cannot join a writer that does not share; it
+gets `canSend:false` and may take over.
 
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
