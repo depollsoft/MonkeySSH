@@ -319,6 +319,9 @@ func TestRestoreAgentWindowSurvivesFailedResume(t *testing.T) {
 	// then blocks so the window stays alive.
 	fake := "#!/bin/sh\n" +
 		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"--version\" ]; then\n" +
+		"    exit 0\n" +
+		"  fi\n" +
 		"  if [ \"$arg\" = \"--resume\" ]; then\n" +
 		"    echo 'No session, task, or name matched' 1>&2\n" +
 		"    exit 1\n" +

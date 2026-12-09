@@ -443,7 +443,7 @@ func acpCommand(args []string) {
 }
 
 func acpUsageAndExit() {
-	fmt.Fprintln(os.Stderr, "usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR | attach <bridge-id> | connect <bridge-id> | list | status <bridge-id> | wait <bridge-id> | stop <bridge-id> | gc")
+	fmt.Fprintln(os.Stderr, "usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR | attach <bridge-id> | connect <bridge-id> | list | status <bridge-id> | wait <bridge-id> | stop [--wait] <bridge-id> | gc")
 	os.Exit(2)
 }
 
@@ -699,7 +699,19 @@ func acpBridgeSocketGone(socket string, err error) bool {
 var (
 	errAcpBridgeUnreachable     = errors.New("ACP bridge is running but unreachable")
 	errAcpBridgeLivenessUnknown = errors.New("ACP bridge liveness could not be checked")
+	errAcpBridgeStopTimeout     = errors.New("ACP bridge did not stop")
 )
+
+var acpStopWaitTimeout = 5 * time.Second
+
+func isAcpConnectionResetError(err error) bool {
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	return runtime.GOOS == "windows" &&
+		(errors.Is(err, syscall.Errno(10054)) || // WSAECONNRESET
+			errors.Is(err, syscall.Errno(10053))) // WSAECONNABORTED
+}
 
 // requestAcpBridgeStopIfRunning asks bridge id to stop and reports whether a
 // running bridge took the request, with the bridge's resolved socket path.
@@ -769,30 +781,82 @@ func requestAcpBridgeStopAndWait(id string) error {
 	if err != nil || !running {
 		return err
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.Now().Add(acpStopWaitTimeout)
+	var refusedSince time.Time
+	for {
 		if _, err := acpBridgeStatus(id); err != nil {
-			if acpBridgeSocketGone(socket, err) {
-				return nil
-			}
-			// A stopping bridge can accept a connection and close it before
-			// it answers. That is the stop in progress, not a failure: keep
-			// waiting for its socket to go.
-			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			refused := isStaleUnixSocketError(err)
+			if refused || acpBridgeSocketGone(socket, err) {
+				switch probeAcpBridgeLifetime(socket) {
+				case acpBridgeLifetimeFree:
+					removeAcpBridgeResidue(socket)
+					return nil
+				case acpBridgeLifetimeAbsent:
+					if !refused {
+						return nil
+					}
+					// A bridge without a lifetime file can briefly refuse on
+					// macOS while its accept queue is full. Wait out the
+					// refusal window before treating the socket as abandoned.
+					if refusedSince.IsZero() {
+						refusedSince = time.Now()
+					} else if time.Since(refusedSince) >= acpStopRetryWindow {
+						_ = os.Remove(socket)
+						return nil
+					}
+				case acpBridgeLifetimeHeld, acpBridgeLifetimeUnknown:
+					// A held or unreadable lifetime lock means the bridge has
+					// not confirmed exit yet; keep waiting until it releases.
+					refusedSince = time.Time{}
+				}
+			} else if errors.Is(err, io.EOF) ||
+				errors.Is(err, io.ErrUnexpectedEOF) ||
+				isAcpConnectionResetError(err) {
+				// A stopping bridge can accept a connection and close or reset
+				// it before answering. That is stop in progress, not a
+				// failure: keep waiting for socket removal and lock release.
+				refusedSince = time.Time{}
+			} else {
 				return err
 			}
+		} else {
+			refusedSince = time.Time{}
+		}
+		if !time.Now().Before(deadline) {
+			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return errors.New("ACP bridge did not stop")
+	return errAcpBridgeStopTimeout
 }
 
 // acpStopCommand is how the app closes the native sessions it owns. A bridge
 // that already exited reports stopping like a running one, or the app could
-// never drop a session whose provider is gone.
+// never drop a session whose provider is gone. With --wait, the command waits
+// until the bridge confirms exit (socket gone and lifetime lock released) and
+// reports stopped.
 func acpStopCommand(args []string) {
+	wait := false
+	if len(args) > 0 && args[0] == "--wait" {
+		wait = true
+		args = args[1:]
+	}
 	if len(args) != 1 || !validAcpBridgeID(args[0]) {
 		acpUsageAndExit()
+	}
+	if wait {
+		if err := requestAcpBridgeStopAndWait(args[0]); err != nil {
+			if errors.Is(err, errAcpBridgeStopTimeout) {
+				fatal(errAcpBridgeStopTimeout)
+			}
+			fatal(errors.New("unable to stop ACP bridge"))
+		}
+		printAcpJSON(acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     "stopped",
+			BridgeID: args[0],
+		})
+		return
 	}
 	if _, _, err := requestAcpBridgeStopIfRunning(args[0]); err != nil {
 		fatal(errors.New("unable to stop ACP bridge"))

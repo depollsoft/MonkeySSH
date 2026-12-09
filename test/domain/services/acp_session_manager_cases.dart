@@ -869,7 +869,11 @@ class _FakeConnector implements AcpBridgeConnector {
   );
 
   @override
-  Future<void> stopBridge(int hostId, String bridgeId) async {
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {
     stoppedBridges.add(bridgeId);
     if (stopError case final error?) throw error;
     await stopGate;

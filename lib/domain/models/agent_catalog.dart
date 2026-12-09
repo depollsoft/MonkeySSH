@@ -175,6 +175,7 @@ final class AgentLaunchProfileConfig {
     this.nestedProfilesDirectory,
     this.activeProfileFile,
     this.profileOption = '--profile',
+    this.shortProfileOption,
     this.defaultProfileArgument,
   });
 
@@ -200,6 +201,9 @@ final class AgentLaunchProfileConfig {
   /// Global CLI option placed before the agent subcommand.
   final String profileOption;
 
+  /// Optional short alias for [profileOption] (for example `-p` on Hermes).
+  final String? shortProfileOption;
+
   /// Explicit argument selecting the base profile, or `null` when omitting the
   /// option is the only way to select it.
   final String? defaultProfileArgument;
@@ -216,6 +220,7 @@ final class AgentLaunchProfileConfig {
           nestedProfilesDirectory == other.nestedProfilesDirectory &&
           activeProfileFile == other.activeProfileFile &&
           profileOption == other.profileOption &&
+          shortProfileOption == other.shortProfileOption &&
           defaultProfileArgument == other.defaultProfileArgument;
 
   @override
@@ -227,6 +232,7 @@ final class AgentLaunchProfileConfig {
     nestedProfilesDirectory,
     activeProfileFile,
     profileOption,
+    shortProfileOption,
     defaultProfileArgument,
   );
 }
@@ -989,6 +995,7 @@ final _hermesDescriptor = AgentDescriptor(
     defaultProfileHomeDirectory: '.hermes',
     nestedProfilesDirectory: 'profiles',
     activeProfileFile: 'active_profile',
+    shortProfileOption: '-p',
     defaultProfileArgument: 'default',
   ),
   yolo: const AgentYoloSpec(arguments: ['--yolo'], permissiveFlags: ['--yolo']),

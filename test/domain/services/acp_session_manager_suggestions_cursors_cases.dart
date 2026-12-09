@@ -199,7 +199,11 @@ class _Connector implements AcpBridgeConnector {
   ) async => _metadata(bridgeId);
 
   @override
-  Future<void> stopBridge(int hostId, String bridgeId) async {
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {
     bridges.remove(bridgeId);
   }
 
