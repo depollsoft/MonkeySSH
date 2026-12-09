@@ -335,6 +335,25 @@ func (b *acpBridge) pendingRequestEventLocked(key string) *acpReplayEvent {
 	return nil
 }
 
+// requestSentAfterLocked reports whether the unanswered request key was
+// published after sequence. A provider may use an ID again as soon as it has
+// an answer, so the newest request under key is the one that counts.
+func (b *acpBridge) requestSentAfterLocked(key string, sequence uint64) bool {
+	for index := len(b.replay) - 1; index >= 0; index-- {
+		if b.replay[index].pendingID == key {
+			return b.replay[index].message.Sequence > sequence
+		}
+	}
+	return false
+}
+
+// acpRepeatableRequest reports whether doing a provider request a second
+// time changes nothing, so it can move to another device whatever the first
+// one did with it.
+func acpRepeatableRequest(method string) bool {
+	return method == "fs/read_text_file"
+}
+
 // noteReceivedLocked records that the device named identity has the directed
 // requests given to it up to sequence, which it acknowledged.
 func (b *acpBridge) noteReceivedLocked(identity string, sequence uint64) {
@@ -346,12 +365,20 @@ func (b *acpBridge) noteReceivedLocked(identity string, sequence uint64) {
 }
 
 // giveDirectedLocked settles the directed requests no device has, now that
-// primary serves them. One that no device received is handed to it: it
-// arrived while there was no primary, or its device never acknowledged it,
-// as when the app was killed in the background before the request came. One
-// that a device received and left unanswered is answered to the provider
-// with an error instead: that device may have acted on it, and a second
-// device running the same command would run it twice.
+// primary serves them. One that arrived while there was no primary is handed
+// to it. One that was sent to a device which is gone is answered to the
+// provider with an error instead: that device may have acted on it, and a
+// second device running the same command would run it twice. An
+// acknowledgement is not needed for that, since a device starts on a request
+// before it acknowledges it.
+//
+// Two kinds of request are handed on although a device was sent them, when
+// that device never acknowledged them. One is a request that only reads,
+// which is safe to do twice. The other is any request, when primary attaches
+// to a chat no other client has open: an app the system killed in the
+// background never read what was written to it, and the app that replaces it
+// takes that over, as a writer taking a free lease takes every pending
+// request.
 //
 // It returns the requests handed to a shared primary, which has yet to see
 // them. An attaching client is sent them by its attach, which queues a
@@ -364,6 +391,8 @@ func (b *acpBridge) giveDirectedLocked(
 	attaching bool,
 ) []string {
 	identity := primary.identity()
+	// An attaching client is added to b.clients once its attach is composed.
+	alone := attaching && len(b.clients) == 0
 	var given []string
 	for key, request := range b.directed {
 		if _, pending := b.pendingRequests[key]; !pending {
@@ -383,7 +412,8 @@ func (b *acpBridge) giveDirectedLocked(
 			continue
 		}
 		previous := request.owner
-		if previous != "" && request.received {
+		if previous != "" &&
+			(request.received || (!alone && !acpRepeatableRequest(request.method))) {
 			b.failLostRequestLocked(key, request)
 			continue
 		}

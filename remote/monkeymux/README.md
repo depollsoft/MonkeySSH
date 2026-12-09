@@ -181,7 +181,12 @@ and the bridge then publishes
 `{"method":"monkeyssh/peer/request_resolved","params":{"requestId":...}}` so
 the others drop the request without answering. That notice always comes
 before a later request the provider sends under the same ID, so it cannot be
-taken for the new request's answer. Every other request (files,
+taken for the new request's answer. An answer already on its way from another
+device could still arrive after such a request. A sharing client therefore
+puts `"ack":N` on each `input` frame that answers a provider request, where N
+is the last sequence it had committed when it wrote the answer, and the bridge
+drops an answer to one of these requests that was written before the request
+was published. Every other request (files,
 terminals, MCP) goes to one device: the one that created the terminal or MCP
 connection the request names, or else the primary. The other sharing clients
 receive that event as `{"type":"output","sequence":N,"passive":true}` with no
@@ -215,16 +220,17 @@ is in flight, whether the load began during it or the wait ran out.
 A sharing client whose connection drops keeps its place for 15 seconds: the
 primary role, its unanswered requests and its terminals. If it has not come
 back by then, the sharing client heard from most recently becomes primary, and
-each request the lost device left unanswered is settled by whether that device
-acknowledged it. One it acknowledged is answered to the provider with an
-error (`-32603`, or `-33001` for `mcp/*`), because the device may have acted
-on it and a second device would, say, run the command again. If the provider's
+each request the lost device was sent and left unanswered is answered to the
+provider with an error (`-32603`, or `-33001` for `mcp/*`), because the device
+may have acted on it and a second device would, say, run the command again.
+That holds whether or not the device acknowledged the request, since a client
+starts on a request before it acknowledges it. If the provider's
 input queue has no room for that error, the provider is failed with
 `protocol_error`, as it is when it cannot be told a request was cancelled:
-no device could answer the request any more. One it never
-acknowledged, such as a request written to an app the OS had suspended, is
-handed to the new primary, as is a request that arrived while there was no
-primary. The new primary was sent a passive frame at the request's place in
+no device could answer the request any more. Two kinds of request are handed
+to the new primary instead: one that arrived while there was no primary, and
+an `fs/read_text_file` the lost device never acknowledged, which is safe to do
+twice. The new primary was sent a passive frame at the request's place in
 the sequence, so the bridge publishes the request again as a new sequenced
 `output` event, passive for every other sharing client. A resume replays that
 event like any other, until the request is answered or handed on, and replays
@@ -234,11 +240,16 @@ resumes, the bridge publishes the request once more. Either way
 the device that had the request is told `request_resolved` when it returns,
 and an answer it sends later is dropped. The bridge puts that notice in the
 sequence before it sends the provider the error, so a request the provider
-then sends under the same ID comes after it. A client that attaches when no other
-is attached settles them the same way at once, and a sharing client silent
-for 90 seconds while another client is attached is disconnected without the
-wait. A
-sharing client may resume from its `lastAck` after another one was primary:
+then sends under the same ID comes after it. A sharing client silent for 90
+seconds while another client is attached is disconnected without the wait.
+
+A client that attaches when no other is attached settles the requests at once,
+with one difference: it is handed every request the last device never
+acknowledged, not only reads. An app the OS killed in the background never
+read what was written to it, and the app that replaces it takes that over,
+the way a writer taking a free lease takes every pending request.
+
+A sharing client may resume from its `lastAck` after another one was primary:
 the replay marks as passive what was never for it and the requests answered
 meanwhile. The exception is input from a client that does not share, which is
 not announced, so a resume from before it is sent to a fresh attach.

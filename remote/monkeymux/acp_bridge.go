@@ -1897,12 +1897,16 @@ const (
 // again. Any other response claims its request before the write, so a racing
 // provider cancellation cannot also answer it.
 func (b *acpBridge) claimClientResponse(envelope acpEnvelope) acpResponseClaim {
-	return b.claimClientResponseFrom(nil, envelope)
+	return b.claimClientResponseFrom(nil, envelope, 0)
 }
 
+// claimClientResponseFrom is claimClientResponse for an answer client sent.
+// seen is the sequence a sharing client says it had committed when it wrote
+// the answer, or zero when it does not say.
 func (b *acpBridge) claimClientResponseFrom(
 	client *acpBridgeClient,
 	envelope acpEnvelope,
+	seen uint64,
 ) acpResponseClaim {
 	if len(envelope.ID) == 0 || len(envelope.Method) > 0 {
 		return acpClaimForward
@@ -1915,8 +1919,15 @@ func (b *acpBridge) claimClientResponseFrom(
 	}
 	// A request one device serves takes that device's answer only. Another
 	// that had it before answers late, with what it may never have done.
-	if request := b.directed[key]; request != nil && client != nil && client.shared &&
-		request.owner != client.identity() {
+	if request := b.directed[key]; request != nil {
+		if client != nil && client.shared && request.owner != client.identity() {
+			return acpClaimDuplicate
+		}
+	} else if client != nil && client.shared && seen > 0 && b.requestSentAfterLocked(key, seen) {
+		// Every device was asked, and this one answered before it had the
+		// request: its answer is to an earlier request under the same ID,
+		// which another device answered first. Taking it would decide a
+		// request nobody was asked about.
 		return acpClaimDuplicate
 	}
 	// Only one answer per request reaches the provider. A second one comes
@@ -3201,7 +3212,7 @@ func (b *acpBridge) handleAttach(
 				b.publish("output", response, "", nil)
 				continue
 			}
-			switch b.claimClientResponseFrom(client, envelope) {
+			switch b.claimClientResponseFrom(client, envelope, message.Ack) {
 			case acpClaimCancelled:
 				// The provider already received -32800 for this request.
 				b.observeClientMessage(envelope)
