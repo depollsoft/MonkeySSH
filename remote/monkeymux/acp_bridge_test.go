@@ -401,6 +401,186 @@ func TestAcpStopCommandReportsExitedBridgesStopping(t *testing.T) {
 	}
 }
 
+func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
+	t.Run("waits until held lifetime lock releases", func(t *testing.T) {
+		t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+		previousWait := acpStopWaitTimeout
+		acpStopWaitTimeout = 2 * time.Second
+		t.Cleanup(func() { acpStopWaitTimeout = previousWait })
+
+		const bridgeID = "1234567890abcdef1234567890abcdef"
+		socket, err := acpSocketPath(bridgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := holdAcpBridgeLifetime(socket)
+		released := make(chan struct{})
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			release()
+			t.Fatal(err)
+		}
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = readAcpWireFrame(bufio.NewReader(conn))
+			_ = conn.Close()
+			// Remove the socket before releasing the lifetime lock, mirroring
+			// a provider still shutting down or a deleted socket on a live bridge.
+			_ = listener.Close()
+			_ = os.Remove(socket)
+			time.Sleep(120 * time.Millisecond)
+			release()
+			close(released)
+		}()
+
+		err = requestAcpBridgeStopAndWait(bridgeID)
+		if err != nil {
+			t.Fatalf("requestAcpBridgeStopAndWait = %v, want nil after lock release", err)
+		}
+		select {
+		case <-released:
+		default:
+			t.Fatal("requestAcpBridgeStopAndWait returned before lifetime lock was released")
+		}
+	})
+
+	t.Run("times out while lifetime lock remains held", func(t *testing.T) {
+		t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+		previousWait := acpStopWaitTimeout
+		acpStopWaitTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { acpStopWaitTimeout = previousWait })
+
+		const bridgeID = "abcdef1234567890abcdef1234567890"
+		socket, err := acpSocketPath(bridgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := holdAcpBridgeLifetime(socket)
+		t.Cleanup(release)
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = readAcpWireFrame(bufio.NewReader(conn))
+			_ = conn.Close()
+			_ = listener.Close()
+			_ = os.Remove(socket)
+		}()
+
+		if err := requestAcpBridgeStopAndWait(bridgeID); !errors.Is(err, errAcpBridgeStopTimeout) {
+			t.Fatalf("requestAcpBridgeStopAndWait = %v, want %v", err, errAcpBridgeStopTimeout)
+		}
+	})
+
+	t.Run("times out when lifetime lock cannot be checked", func(t *testing.T) {
+		t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+		previousWait := acpStopWaitTimeout
+		acpStopWaitTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { acpStopWaitTimeout = previousWait })
+
+		const bridgeID = "fedcba0987654321fedcba0987654321"
+		socket, err := acpSocketPath(bridgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lifetime := acpBridgeLifetimePath(socket)
+		if err := os.WriteFile(lifetime, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(lifetime, 0o600)
+			_ = os.Remove(lifetime)
+		})
+		if file, err := os.OpenFile(lifetime, os.O_RDWR, 0); err == nil {
+			_ = file.Close()
+			t.Skip("current user bypasses file permissions")
+		}
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = readAcpWireFrame(bufio.NewReader(conn))
+			_ = conn.Close()
+			_ = listener.Close()
+			_ = os.Remove(socket)
+		}()
+
+		if err := requestAcpBridgeStopAndWait(bridgeID); !errors.Is(err, errAcpBridgeStopTimeout) {
+			t.Fatalf("requestAcpBridgeStopAndWait = %v, want %v", err, errAcpBridgeStopTimeout)
+		}
+	})
+}
+
+func TestAcpStopWaitCommandWaitsForProviderExit(t *testing.T) {
+	if id, ok := os.LookupEnv("MONKEYMUX_ACP_STOP_WAIT_CLI_BRIDGE"); ok {
+		acpCommand([]string{"stop", "--wait", id})
+		os.Exit(0)
+	}
+	tempDir := t.TempDir()
+	ready := filepath.Join(tempDir, "provider-ready")
+	marker := filepath.Join(tempDir, "provider-exited")
+	bridge, cleanup := startTestAcpBridge(
+		t,
+		fmt.Sprintf("trap 'sleep 0.15; touch %s; exit 0' TERM; touch %s; while :; do sleep 0.05; done", marker, ready),
+	)
+	t.Cleanup(cleanup)
+	runtimeRoot := os.Getenv("XDG_RUNTIME_DIR")
+	readyDeadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if !time.Now().Before(readyDeadline) {
+			t.Fatal("provider did not install TERM trap in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	socket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAcpStopWaitCommandWaitsForProviderExit$")
+	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeRoot, "MONKEYMUX_ACP_STOP_WAIT_CLI_BRIDGE="+bridge.id)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("acp stop --wait %s = %v, stdout %q; want success", bridge.id, err, stdout.String())
+	}
+	var message acpWireMessage
+	if err := json.Unmarshal(stdout.Bytes(), &message); err != nil {
+		t.Fatalf("acp stop --wait stdout %q: %v", stdout.String(), err)
+	}
+	if message.Version != acpBridgeProtocolVersion || message.Type != "stopped" || message.BridgeID != bridge.id {
+		t.Fatalf("acp stop --wait = %+v, want stopped", message)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("provider exit marker missing after acp stop --wait returned: %v", err)
+	}
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket still exists after acp stop --wait: %v", err)
+	}
+	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
+		t.Fatalf("lifetime probe after acp stop --wait = %v, want absent", got)
+	}
+}
+
 func TestRequestAcpBridgeStopAndWaitPreservesStatusFailures(t *testing.T) {
 	previousTimeout := acpRequestTimeout
 	acpRequestTimeout = 150 * time.Millisecond
