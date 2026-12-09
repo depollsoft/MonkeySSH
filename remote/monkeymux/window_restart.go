@@ -82,6 +82,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		ID:                        window.id,
 		Index:                     window.index,
 		Name:                      window.name,
+		Pinned:                    window.pinned,
 		Cwd:                       window.cwd,
 		CurrentCommand:            window.currentCommandLocked(),
 		LaunchCommand:             window.launchCommand,
@@ -163,6 +164,9 @@ func (s *muxServer) activateFallbackAfterFailedReplace(removedWindowID string, w
 		}
 	}
 	s.refreshWindowVisibilityLocked()
+	serverID := s.serverIDLocked()
+	orderRevision := s.bumpOrderRevisionLocked()
+	stateRevision := s.stateRevisionLocked()
 	snapshots := s.snapshotsLocked()
 	s.mu.Unlock()
 	redrew := false
@@ -172,20 +176,29 @@ func (s *muxServer) activateFallbackAfterFailedReplace(removedWindowID string, w
 	s.attachMu.Unlock()
 
 	s.broadcast(controlResponse{
-		Type:    "window_removed",
-		Session: s.session,
-		Window:  &windowSnapshot{ID: removedWindowID},
+		Type:          "window_removed",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        &windowSnapshot{ID: removedWindowID},
 	})
 	s.broadcast(controlResponse{
-		Type:    "window_list",
-		Session: s.session,
-		Windows: snapshots,
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
 	})
 	if activeChanged {
 		s.broadcast(controlResponse{
-			Type:    "active_window_changed",
-			Session: s.session,
-			Windows: snapshots,
+			Type:          "active_window_changed",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Windows:       snapshots,
 		})
 		if redrew {
 			signalForegroundResize(foregroundProcessGroup)
@@ -470,6 +483,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	var (
 		hasOldWindow bool
 		oldOrder     uint64
+		oldPinned    bool
 		wasActive    bool
 		oldProc      muxProcess
 		oldPty       muxPty
@@ -485,6 +499,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
 			hasOldWindow = true
 			oldOrder = s.windowOrderLocked(current)
+			oldPinned = current.pinned
 			wasActive = s.activeID == current.id
 			oldWindowName = firstNonEmptyString(current.name, request.Provider)
 			oldProc = current.proc
@@ -535,6 +550,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	}
 	options := createWindowOptions{
 		name:                firstNonEmptyString(oldWindowName, request.Provider),
+		pinned:              oldPinned,
 		cwd:                 request.Cwd,
 		args:                windowArgs,
 		nativeAcpBridgeID:   bridgeID,

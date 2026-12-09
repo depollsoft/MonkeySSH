@@ -253,6 +253,7 @@ class AcpSessionManager {
     Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
     Duration legacyBridgeStopTimeout = const Duration(seconds: 5),
     Duration legacyBridgeStopPollInterval = const Duration(milliseconds: 100),
+    Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
        _recentSessions = recentSessions,
@@ -271,6 +272,7 @@ class AcpSessionManager {
        _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
        _legacyBridgeStopTimeout = legacyBridgeStopTimeout,
        _legacyBridgeStopPollInterval = legacyBridgeStopPollInterval,
+       _authStatusRefreshWait = authStatusRefreshWait,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
   final AcpBridgeConnector _connector;
@@ -292,6 +294,7 @@ class AcpSessionManager {
   final Duration? _sessionLoadReplayIdleGap;
   final Duration _legacyBridgeStopTimeout;
   final Duration _legacyBridgeStopPollInterval;
+  final Duration _authStatusRefreshWait;
   final String Function() _idempotencyKeyFactory;
 
   final Map<String, _SessionController> _controllers =
@@ -2065,45 +2068,86 @@ class AcpSessionManager {
   }
 
   /// Restarts [key]'s agent after a `terminal` sign-in finished outside the
-  /// ACP connection.
+  /// ACP connection, or when refreshing authentication on an agent that does
+  /// not advertise `auth.status`.
   ///
   /// The running agent may keep the authentication state it started with, so
   /// the spec's terminal flow ends by reconnecting and reinitializing. This
   /// stops the session's bridge and resumes the same ACP session in a fresh
   /// agent process with the same launch command, directory, and workspace;
-  /// the result carries the new key. When another live session shares the
-  /// bridge, stopping it would end that session too, so the session is only
-  /// marked signed in.
-  Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) =>
-      _runOnBridges(
-        [key.bridge],
-        // The session may have been named while its setup was awaited.
-        () => _restartAfterSignIn(_currentKey(key)),
-      );
+  /// the result carries the new key.
+  ///
+  /// When [requireRestart] is `false` (after a completed sign-in) and another
+  /// live session shares the bridge or the launch command is unavailable, the
+  /// session is only marked signed in because stopping the bridge would end
+  /// the sibling session. When [requireRestart] is `true` (an unverified
+  /// refresh), the authentication failure is preserved and restarting fails or
+  /// is blocked instead of clearing authentication without verifying it.
+  Future<AcpSessionLaunchResult> restartAfterSignIn(
+    AcpSessionKey key, {
+    bool requireRestart = false,
+  }) => _runOnBridges(
+    [key.bridge],
+    // The session may have been named while its setup was awaited.
+    () => _restartAfterSignIn(_currentKey(key), requireRestart: requireRestart),
+  );
 
   Future<_LaneStep<AcpSessionLaunchResult>> _restartAfterSignIn(
-    AcpSessionKey key,
-  ) async {
+    AcpSessionKey key, {
+    required bool requireRestart,
+  }) async {
     final controller = _controllers[key.value];
     if (controller == null) {
       return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
     }
-    final shared = _controllers.values.any(
-      (other) => !identical(other, controller) && other.bridgeKey == key.bridge,
-    );
+    final sharingKeys = [
+      for (final entry in _controllers.entries)
+        if (!identical(entry.value, controller) &&
+            entry.value.bridgeKey == key.bridge)
+          entry.key,
+    ]..sort();
+    final shared = sharingKeys.isNotEmpty;
     _ResolvedLaunch? launch = _ResolvedLaunch(
       providerId: key.providerId,
       label: controller._providerLabel,
       argv: controller._launchArgv,
     );
+    AcpSessionError? launchError;
     if (!isAcpAppDefinedProviderId(key.providerId)) {
       // A custom agent restarts only with the name and command approved
-      // now; if its definition changed or went away, it is just marked
-      // signed in.
+      // now; if its definition changed or went away, a completed sign-in
+      // only marks the session signed in while a refresh preserves the
+      // authentication failure.
       final current = await _resolveLaunch(key.providerId);
-      launch = current is _ResolvedLaunch ? current : null;
+      if (current is _ResolvedLaunch) {
+        launch = current;
+      } else {
+        launch = null;
+        if (current is _LaunchError) launchError = current.error;
+      }
     }
     if (shared || launch == null || launch.argv.isEmpty) {
+      if (requireRestart) {
+        if (shared) {
+          return _Done(
+            AcpSessionLaunchBlocked(
+              AcpConcurrencyRequiresChoice(blockingSessionKeys: sharingKeys),
+            ),
+          );
+        }
+        return _Done(
+          AcpSessionLaunchFailed(
+            key,
+            launchError ??
+                const AcpSessionError(
+                  kind: AcpSessionErrorKind.unknown,
+                  message:
+                      'Could not refresh sign-in because this agent cannot be '
+                      'restarted.',
+                ),
+          ),
+        );
+      }
       controller.clearAuthenticationRequired();
       return _Done(AcpSessionLaunchStarted(key));
     }
@@ -2180,6 +2224,23 @@ class AcpSessionManager {
     final controller = _controllerFor(key);
     if (controller == null) return _untrackedSessionError;
     return controller.logout();
+  }
+
+  /// Asks [key]'s live agent to refresh its sign-in state through `auth/status`.
+  ///
+  /// When [waitForChange] is set, waits up to that duration for a follow-up
+  /// `auth/status_update` push if the immediate answer is still
+  /// unauthenticated or unknown. Returns `null` when the session is not live
+  /// or the agent does not advertise `auth.status`. Never throws.
+  Future<AcpAuthStatus?> refreshAuthStatus(
+    AcpSessionKey key, {
+    Duration? waitForChange,
+  }) async {
+    final controller = _controllerFor(key);
+    if (controller == null) return null;
+    return controller.refreshAuthStatus(
+      waitForChange: waitForChange ?? _authStatusRefreshWait,
+    );
   }
 
   /// Retitles [key]'s session through unstable `session/set_title`, when the
@@ -4869,7 +4930,15 @@ class _BridgeAttachment {
     }
     if (notification.isReplay) return;
     final update = notification.update;
-    if (update is! AcpToolCallUpdate) return;
+    // A display terminal's exit (or a cleared one) is the only end some agents
+    // report for a command they run in the background, and a content chunk
+    // can attach that terminal to its call.
+    if (update is! AcpToolCallUpdate &&
+        !(update is AcpTerminalUpdate && update.hasExitStatus) &&
+        !(update is AcpToolCallContentChunkUpdate &&
+            update.content is AcpToolTerminal)) {
+      return;
+    }
     final sessionId = notification.sessionId;
     final root = _rootSessionOf(sessionId);
     if (client.connection.isLoadingSession(sessionId) ||
@@ -6276,6 +6345,8 @@ class _SessionController {
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
   StreamSubscription<AcpAuthStatus>? _authStatusSub;
+  int? _authRequiredQuerySequence;
+  int? _authRequiredUpdateCount;
   final LinkedHashMap<String, McpUiModelContext> _mcpUiModelContexts =
       LinkedHashMap<String, McpUiModelContext>();
 
@@ -6867,6 +6938,7 @@ class _SessionController {
           providerLabel: _providerLabel,
           methods: methods,
           authenticate: authenticateWithMethod,
+          refreshAuthentication: _refreshAuthenticationForChooser,
         ),
       );
       if (_disposed) rethrow;
@@ -7252,6 +7324,55 @@ class _SessionController {
     _applyWorkspaceNotice([?_workspaceNotice, notice].join(' '));
   }
 
+  /// Re-checks sign-in state via `auth/status` when the agent advertises
+  /// `auth.status`, or returns `null` otherwise.
+  Future<AcpAuthStatus?> refreshAuthStatus({Duration? waitForChange}) async {
+    if (_disposed || !_holdsAttachment) return null;
+    if (!attachment.authStatus.supported) return null;
+    _diagnostics.info(
+      'acp.session',
+      'auth_status_refresh_requested',
+      fields: {'hostId': _key.hostId},
+    );
+    final needsRecovery =
+        _state.status == AcpConnectionStatus.authenticationRequired ||
+        (_state.error?.kind.requiresAuthentication ?? false);
+    return attachment.authStatus.refresh(
+      waitForChange: waitForChange,
+      waitWhenUnchangedSignedIn: needsRecovery,
+    );
+  }
+
+  /// Refreshes sign-in state from the launch-time auth chooser.
+  ///
+  /// When the agent advertises `auth.status`, queries it first so the chooser
+  /// stays open if the agent still reports unauthenticated. Otherwise returns
+  /// `null` so setup retries once directly on the connection.
+  Future<AcpSessionError?> _refreshAuthenticationForChooser() async {
+    if (_disposed || !_holdsAttachment) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.transport,
+        message: 'The agent connection closed.',
+        retryable: true,
+      );
+    }
+    if (!attachment.authStatus.supported) {
+      return null;
+    }
+    final status = await refreshAuthStatus(
+      waitForChange: _manager._authStatusRefreshWait,
+    );
+    if (status?.state == AcpAuthState.unauthenticated) {
+      return AcpSessionError(
+        kind: AcpSessionErrorKind.authenticationRequired,
+        message:
+            '$_providerLabel still requires sign-in. Complete sign-in and try '
+            'again.',
+      );
+    }
+    return null;
+  }
+
   /// Follows the attachment's sign-in state, starting from what it knows.
   void _subscribeAuthStatus() {
     unawaited(_authStatusSub?.cancel());
@@ -7259,13 +7380,50 @@ class _SessionController {
     _authStatusSub = tracker.changes.listen(_onAuthStatus);
     final known = tracker.current;
     if (known != null && !identical(known, _state.authStatus)) {
-      _onAuthStatus(known);
+      _update((s) => s.copyWith(authStatus: known));
     }
   }
 
   void _onAuthStatus(AcpAuthStatus status) {
     if (_disposed) return;
-    _update((s) => s.copyWith(authStatus: status));
+    final previousState = _state.authStatus?.state;
+    final tracker = _holdsAttachment ? attachment.authStatus : null;
+    final isSignedIn =
+        status.state == AcpAuthState.authenticated ||
+        status.state == AcpAuthState.notRequired;
+    final wasSignedIn =
+        previousState == AcpAuthState.authenticated ||
+        previousState == AcpAuthState.notRequired;
+    final queryWatermark = _authRequiredQuerySequence;
+    final updateWatermark = _authRequiredUpdateCount;
+    final pushedSinceFailure =
+        tracker != null &&
+        tracker.lastPublicationWasPush &&
+        (updateWatermark == null || tracker.updateCount > updateWatermark);
+    final freshQuery =
+        tracker == null ||
+        queryWatermark == null ||
+        tracker.lastPublicationQuerySequence > queryWatermark;
+    // Preserve a newer authentication failure until a fresh pushed update or
+    // an actual transition into a signed-in state confirms recovery; an
+    // unchanged cached `authenticated` query reply or an earlier in-flight
+    // query is not sufficient.
+    final cleared =
+        isSignedIn && (pushedSinceFailure || (!wasSignedIn && freshQuery));
+    _update(
+      (s) => s.copyWith(
+        authStatus: status,
+        status:
+            cleared &&
+                _holdsAttachment &&
+                _key.acpSessionId.isNotEmpty &&
+                s.status == AcpConnectionStatus.authenticationRequired
+            ? AcpConnectionStatus.ready
+            : null,
+        pendingAuthentication: cleared ? false : null,
+        clearError: cleared && (s.error?.kind.requiresAuthentication ?? false),
+      ),
+    );
   }
 
   /// After initialize: asks for the sign-in state without delaying session
@@ -12216,7 +12374,24 @@ class _SessionController {
     bool notifyManager = true,
   }) {
     final previousStatus = _state.status;
+    final previousNeedsAuth =
+        _state.status == AcpConnectionStatus.authenticationRequired ||
+        (_state.error?.kind.requiresAuthentication ?? false);
     _state = transform(_state);
+    final nextNeedsAuth =
+        _state.status == AcpConnectionStatus.authenticationRequired ||
+        (_state.error?.kind.requiresAuthentication ?? false);
+    if (!nextNeedsAuth) {
+      _authRequiredQuerySequence = null;
+      _authRequiredUpdateCount = null;
+    } else if (!previousNeedsAuth) {
+      _authRequiredQuerySequence = _holdsAttachment
+          ? attachment.authStatus.querySequence
+          : 0;
+      _authRequiredUpdateCount = _holdsAttachment
+          ? attachment.authStatus.updateCount
+          : 0;
+    }
     if ((_state.childStates.isNotEmpty ||
             _state.childUsages.isNotEmpty ||
             _state.liveTools.isNotEmpty ||

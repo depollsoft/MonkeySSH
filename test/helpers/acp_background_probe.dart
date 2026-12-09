@@ -2,8 +2,11 @@
 
 /// Synthetic `session/update` payloads shaped like the ones claude-agent-acp
 /// 0.113 sends for background work (recorded with MonkeySSH's client
-/// capabilities). Ids and paths are made up.
+/// capabilities), and the display terminal form 0.115 sends instead. Ids and
+/// paths are made up.
 library;
+
+import 'dart:convert';
 
 const probeOutputPath = '/tmp/acp-probe/tasks/bk1.output';
 
@@ -100,6 +103,78 @@ Map<String, Object?> probeBackgroundBashExit({String id = 'toolu_bg'}) => {
     'terminal_exit': {'terminal_id': id, 'exit_code': null, 'signal': null},
   },
 };
+
+/// A Bash call with `run_in_background` as claude-agent-acp 0.115.1 sends it
+/// to MonkeySSH: the command streams through an ACP v2 display terminal named
+/// after the call (`terminal_update`), and the call's updates carry no
+/// `_meta`. The command's end comes later, as [probeDisplayTerminalExit].
+List<Map<String, Object?>> probeDisplayTerminalBackgroundBash({
+  String id = 'toolu_bg',
+  String command = 'sleep 8; echo done',
+}) => [
+  {
+    'sessionUpdate': 'tool_call_update',
+    'toolCallId': id,
+    'name': 'Bash',
+    'rawInput': <String, Object?>{},
+    'status': 'pending',
+    'kind': 'execute',
+    'content': [
+      {'type': 'terminal', 'terminalId': id},
+    ],
+  },
+  {
+    'sessionUpdate': 'tool_call_update',
+    'toolCallId': id,
+    'rawInput': {
+      'command': command,
+      'description': 'Wait, then print a marker',
+      'run_in_background': true,
+    },
+  },
+  {'sessionUpdate': 'terminal_update', 'terminalId': id, 'command': command},
+  {
+    'sessionUpdate': 'terminal_update',
+    'terminalId': id,
+    'output': {
+      'data': base64Encode(
+        utf8.encode(
+          'Command running in background with ID: bk1. Output is being '
+          'written to: $probeOutputPath.',
+        ),
+      ),
+    },
+  },
+  {
+    'sessionUpdate': 'tool_call_update',
+    'toolCallId': id,
+    'status': 'completed',
+  },
+  {
+    'sessionUpdate': 'terminal_update',
+    'terminalId': id,
+    'command': command,
+    'capabilities': {'cancel': <String, Object?>{}},
+  },
+];
+
+/// The end of a [probeDisplayTerminalBackgroundBash] command: its last
+/// output, then an `exitStatus` with no exit code or signal. No tool call
+/// update follows.
+List<Map<String, Object?>> probeDisplayTerminalExit({String id = 'toolu_bg'}) =>
+    [
+      {
+        'sessionUpdate': 'terminal_update',
+        'terminalId': id,
+        'output': {'data': base64Encode(utf8.encode('done\r\n'))},
+      },
+      {
+        'sessionUpdate': 'terminal_update',
+        'terminalId': id,
+        'exitStatus': <String, Object?>{},
+        'capabilities': null,
+      },
+    ];
 
 /// A Monitor call, completed as soon as its watch starts.
 List<Map<String, Object?>> probeMonitor({

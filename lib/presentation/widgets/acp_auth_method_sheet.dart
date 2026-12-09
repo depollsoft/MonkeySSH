@@ -17,20 +17,30 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/router.dart';
 import '../../app/theme.dart';
+import '../../data/database/database.dart';
+import '../../data/repositories/snippet_repository.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/monetization.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
+import '../../domain/models/terminal_theme.dart';
+import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/acp_auth_browser_service.dart';
 import '../../domain/services/acp_json_rpc_connection.dart';
 import '../../domain/services/acp_provider_service.dart';
+import '../../domain/services/monetization_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_service.dart';
+import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/terminal_theme_service.dart';
+import '../providers/entity_list_providers.dart';
 import 'acp_connection_support.dart';
 import 'acp_sign_in_terminal.dart';
 import 'cursor_block.dart';
+import 'keyboard_toolbar.dart';
 
 /// What the user picked in the sign-in method sheet.
 @immutable
@@ -55,6 +65,14 @@ final class AcpAuthProviderCommandChosen extends AcpAuthMethodSelection {
   const AcpAuthProviderCommandChosen();
 }
 
+/// The user asked to refresh sign-in status by restarting the live session
+/// outside this sheet (for agents that do not advertise `auth.status`).
+@immutable
+final class AcpAuthRefreshRequested extends AcpAuthMethodSelection {
+  /// Creates a refresh-by-restart choice.
+  const AcpAuthRefreshRequested();
+}
+
 /// Shows the sign-in method sheet for [request].
 ///
 /// Picking an `agent` method calls [AcpAuthenticationRequest.authenticate]
@@ -62,11 +80,15 @@ final class AcpAuthProviderCommandChosen extends AcpAuthMethodSelection {
 /// [AcpAuthenticationCompleted]. Picking a `terminal` method resolves to
 /// [AcpAuthenticationInTerminal] without calling `authenticate`. When
 /// [offerProviderCommand] is true, the provider's own sign-in command is
-/// offered as a fallback. Dismissing or canceling resolves to `null`.
+/// offered as a fallback. When [offerRefreshAction] is true without
+/// [AcpAuthenticationRequest.refreshAuthentication], tapping refresh closes
+/// the sheet with [AcpAuthRefreshRequested]. Dismissing or canceling resolves
+/// to `null`.
 Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   BuildContext context, {
   required AcpAuthenticationRequest request,
   bool offerProviderCommand = false,
+  bool offerRefreshAction = false,
 }) => showModalBottomSheet<AcpAuthMethodSelection>(
   context: context,
   isScrollControlled: true,
@@ -75,6 +97,7 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   builder: (context) => AcpAuthMethodSheet(
     request: request,
     offerProviderCommand: offerProviderCommand,
+    offerRefreshAction: offerRefreshAction,
   ),
 );
 
@@ -82,10 +105,13 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
 ///
 /// [onProviderCommand] runs after the sheet closes when the user prefers the
 /// provider's own sign-in command; the launch is then declined.
+/// [onRefreshRequested] runs after the sheet closes when the user asks to
+/// refresh sign-in outside the sheet; the launch is then declined.
 AcpAuthenticationChooser acpAuthenticationChooser(
   BuildContext context, {
   bool offerProviderCommand = false,
   VoidCallback? onProviderCommand,
+  VoidCallback? onRefreshRequested,
 }) => (request) async {
   // A launch outlives the sheet or screen that started it, and its agent can
   // ask while the user is elsewhere. Ask over whatever is on screen then.
@@ -95,12 +121,16 @@ AcpAuthenticationChooser acpAuthenticationChooser(
     host,
     request: request,
     offerProviderCommand: offerProviderCommand,
+    offerRefreshAction: onRefreshRequested != null,
   );
   switch (selection) {
     case AcpAuthMethodChosen(:final choice):
       return choice;
     case AcpAuthProviderCommandChosen():
       onProviderCommand?.call();
+      return null;
+    case AcpAuthRefreshRequested():
+      onRefreshRequested?.call();
       return null;
     case null:
       return null;
@@ -118,12 +148,20 @@ String _generateSignInBrowserNonce() {
 
 /// Runs [launch] in the in-app sign-in terminal on [session] (or the host's
 /// active SSH connection when [session] is omitted), resolving to `true` only
-/// after a zero exit status.
+/// after a zero exit status or when the user confirms completion.
 Future<bool> runAcpTerminalSignIn(
   BuildContext context,
   WidgetRef ref,
   AcpTerminalAuthLaunch requested, {
   SshSession? session,
+  TerminalThemeData? terminalTheme,
+  String? fontFamily,
+  double? fontSize,
+  bool? tapToShowKeyboard,
+  List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
+  List<KeyboardToolbarSnippetFolder> snippetFolders =
+      const <KeyboardToolbarSnippetFolder>[],
+  bool? snippetKeyTokensReady,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   var launch = requested;
@@ -186,18 +224,205 @@ Future<bool> runAcpTerminalSignIn(
     return false;
   }
   if (!context.mounted) return false;
+  final brightness = Theme.of(context).brightness;
+  final prefs = _resolveSignInTerminalPreferences(
+    ref,
+    hostId: launch.hostId,
+    brightness: brightness,
+    terminalTheme: terminalTheme,
+    fontFamily: fontFamily,
+    fontSize: fontSize,
+    tapToShowKeyboard: tapToShowKeyboard,
+  );
+  final snippetRepo =
+      ref.read(databaseProvider.exists) ||
+          ref.read(snippetRepositoryProvider.exists)
+      ? ref.read(snippetRepositoryProvider)
+      : null;
+  var resolvedSnippetKeyTokensReady = snippetKeyTokensReady ?? false;
+  if (snippetKeyTokensReady == null &&
+      snippets.isNotEmpty &&
+      snippetRepo != null) {
+    try {
+      resolvedSnippetKeyTokensReady = await snippetRepo.keyTokensReady();
+    } on Object {
+      resolvedSnippetKeyTokensReady = false;
+    }
+    if (!context.mounted) return false;
+  }
   return showAcpSignInTerminal(
     context,
     launch: launch,
     browserNonce: browserNonce,
     createBrowserSession: () =>
         AcpAuthBrowserSession(sshSession: activeSession),
+    terminalTheme: prefs.terminalTheme,
+    fontFamily: prefs.fontFamily,
+    fontSize: prefs.fontSize,
+    tapToShowKeyboard: prefs.tapToShowKeyboard,
+    snippets: snippets,
+    snippetFolders: snippetFolders,
+    snippetKeyTokensReady: resolvedSnippetKeyTokensReady,
+    onLoadSnippets: snippetRepo != null
+        ? () => _loadSignInTerminalSnippets(snippetRepo)
+        : null,
     start: ({required columns, required rows}) => startAcpSignInOverSsh(
       activeSession,
       command,
       columns: columns,
       rows: rows,
     ),
+  );
+}
+
+({
+  TerminalThemeData? terminalTheme,
+  String? fontFamily,
+  double? fontSize,
+  bool tapToShowKeyboard,
+})
+_resolveSignInTerminalPreferences(
+  WidgetRef ref, {
+  required int hostId,
+  required Brightness brightness,
+  TerminalThemeData? terminalTheme,
+  String? fontFamily,
+  double? fontSize,
+  bool? tapToShowKeyboard,
+}) {
+  Host? host;
+  if (ref.read(allHostsProvider.exists)) {
+    final hosts = ref.read(allHostsProvider).asData?.value;
+    if (hosts != null) {
+      for (final candidate in hosts) {
+        if (candidate.id == hostId) {
+          host = candidate;
+          break;
+        }
+      }
+    }
+  }
+
+  final hasSettings = ref.read(settingsServiceProvider.exists);
+
+  var resolvedTheme = terminalTheme;
+  if (resolvedTheme == null) {
+    final isDark = brightness == Brightness.dark;
+    final appOverride = ref.read(terminalAppThemeOverrideProvider.exists)
+        ? ref.read(terminalAppThemeOverrideProvider)
+        : null;
+    if (appOverride?.previewTheme case final preview?) {
+      resolvedTheme = preview;
+    } else {
+      final hostThemeId = isDark
+          ? host?.terminalThemeDarkId
+          : host?.terminalThemeLightId;
+      var allowHostOverride = false;
+      if (hostThemeId != null &&
+          (ref.read(monetizationStateProvider.exists) ||
+              ref.read(monetizationServiceProvider.exists))) {
+        final monetizationState = ref.read(monetizationStateProvider.exists)
+            ? ref.read(monetizationStateProvider).asData?.value
+            : ref.read(monetizationServiceProvider).currentState;
+        allowHostOverride =
+            monetizationState?.allowsFeature(
+              MonetizationFeature.hostSpecificThemes,
+            ) ??
+            false;
+      }
+      final overrideThemeId = isDark
+          ? appOverride?.darkThemeId
+          : appOverride?.lightThemeId;
+      String? globalThemeId;
+      var additionalThemes = TerminalThemes.all;
+      if (ref.read(terminalThemeSettingsProvider.exists) || hasSettings) {
+        final themeSettings = ref.read(terminalThemeSettingsProvider);
+        globalThemeId = isDark
+            ? themeSettings.darkThemeId
+            : themeSettings.lightThemeId;
+        final loadedThemes = ref.read(allTerminalThemesProvider.exists)
+            ? ref.read(allTerminalThemesProvider).asData?.value
+            : null;
+        if (loadedThemes != null) {
+          additionalThemes = loadedThemes;
+        } else if (hasSettings) {
+          final settings = ref.read(settingsServiceProvider);
+          if (settings.isPreloaded) {
+            final custom = decodeCustomTerminalThemes(
+              settings.peekString(SettingKeys.customTerminalThemes),
+            );
+            if (custom.isNotEmpty) {
+              additionalThemes = [...TerminalThemes.all, ...custom];
+            }
+          }
+        }
+      }
+      final chosenThemeId =
+          overrideThemeId ??
+          (allowHostOverride ? hostThemeId : null) ??
+          globalThemeId;
+      if (chosenThemeId != null) {
+        resolvedTheme = TerminalThemes.resolveById(
+          brightness: brightness,
+          themeId: chosenThemeId,
+          additionalThemes: additionalThemes,
+        );
+      }
+    }
+  }
+
+  var resolvedFontFamily = fontFamily ?? host?.terminalFontFamily;
+  if (resolvedFontFamily == null &&
+      (ref.read(fontFamilyNotifierProvider.exists) || hasSettings)) {
+    resolvedFontFamily = ref.read(fontFamilyNotifierProvider);
+  }
+
+  var resolvedFontSize = fontSize;
+  if (resolvedFontSize == null &&
+      (ref.read(fontSizeNotifierProvider.exists) || hasSettings)) {
+    resolvedFontSize = ref.read(fontSizeNotifierProvider);
+  }
+
+  var resolvedTapToShowKeyboard = tapToShowKeyboard ?? true;
+  if (tapToShowKeyboard == null &&
+      (ref.read(tapToShowKeyboardNotifierProvider.exists) || hasSettings)) {
+    resolvedTapToShowKeyboard = ref.read(tapToShowKeyboardNotifierProvider);
+  }
+
+  return (
+    terminalTheme: resolvedTheme,
+    fontFamily: resolvedFontFamily,
+    fontSize: resolvedFontSize,
+    tapToShowKeyboard: resolvedTapToShowKeyboard,
+  );
+}
+
+Future<
+  ({
+    List<KeyboardToolbarSnippet> snippets,
+    List<KeyboardToolbarSnippetFolder> folders,
+    bool keyTokensReady,
+  })
+>
+_loadSignInTerminalSnippets(SnippetRepository snippetRepo) async {
+  final keyTokensReady = await snippetRepo.keyTokensReady();
+  final loadedSnippets = await snippetRepo.getAll();
+  final loadedFolders = await snippetRepo.getAllFolders();
+  return (
+    snippets: [
+      for (final snippet in loadedSnippets)
+        KeyboardToolbarSnippet(
+          id: snippet.id,
+          name: snippet.name,
+          command: snippet.command,
+          folderId: snippet.folderId,
+        ),
+    ],
+    folders: [
+      for (final folder in loadedFolders)
+        KeyboardToolbarSnippetFolder(id: folder.id, name: folder.name),
+    ],
+    keyTokensReady: keyTokensReady,
   );
 }
 
@@ -217,6 +442,14 @@ Future<bool?> runAcpProviderTerminalSignIn(
   String workingDirectory = '~',
   AcpSessionErrorKind? errorKind,
   SshSession? session,
+  TerminalThemeData? terminalTheme,
+  String? fontFamily,
+  double? fontSize,
+  bool? tapToShowKeyboard,
+  List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
+  List<KeyboardToolbarSnippetFolder> snippetFolders =
+      const <KeyboardToolbarSnippetFolder>[],
+  bool? snippetKeyTokensReady,
 }) async {
   final activeSession =
       session ??
@@ -249,7 +482,19 @@ Future<bool?> runAcpProviderTerminalSignIn(
         ? '~'
         : workingDirectory.trim(),
   );
-  return runAcpTerminalSignIn(context, ref, launch, session: activeSession);
+  return runAcpTerminalSignIn(
+    context,
+    ref,
+    launch,
+    session: activeSession,
+    terminalTheme: terminalTheme,
+    fontFamily: fontFamily,
+    fontSize: fontSize,
+    tapToShowKeyboard: tapToShowKeyboard,
+    snippets: snippets,
+    snippetFolders: snippetFolders,
+    snippetKeyTokensReady: snippetKeyTokensReady,
+  );
 }
 
 /// The sign-in method chooser surface.
@@ -258,6 +503,7 @@ class AcpAuthMethodSheet extends StatefulWidget {
   const AcpAuthMethodSheet({
     required this.request,
     this.offerProviderCommand = false,
+    this.offerRefreshAction = false,
     this.onOpenLink,
     super.key,
   });
@@ -267,6 +513,11 @@ class AcpAuthMethodSheet extends StatefulWidget {
 
   /// Whether to offer the provider's own command-line sign-in.
   final bool offerProviderCommand;
+
+  /// Whether to offer a refresh button that closes the sheet with
+  /// [AcpAuthRefreshRequested] when [AcpAuthenticationRequest.refreshAuthentication]
+  /// is not set.
+  final bool offerRefreshAction;
 
   /// Optional external link opener override for `env_var` documentation links.
   final Future<bool> Function(Uri uri)? onOpenLink;
@@ -279,6 +530,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   AcpAuthMethod? _authenticating;
   AcpAuthBrowserLaunch? _browserLaunch;
   AcpSessionError? _error;
+  var _refreshing = false;
   var _generation = 0;
   AcpRequestCancellation? _pendingSignIn;
 
@@ -290,7 +542,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   }
 
   Future<void> _choose(AcpAuthMethod method) async {
-    if (method.isEnvVar) return;
+    if (method.isEnvVar || _refreshing) return;
     if (method.isTerminal) {
       Navigator.of(context)
           .pop(AcpAuthMethodChosen(AcpAuthenticationInTerminal(method)));
@@ -321,6 +573,27 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     setState(() {
       _authenticating = null;
       _browserLaunch = null;
+      _error = error;
+    });
+  }
+
+  Future<void> _refreshAuthentication() async {
+    final refresh = widget.request.refreshAuthentication;
+    if (refresh == null || _refreshing || _authenticating != null) return;
+    final generation = ++_generation;
+    setState(() {
+      _refreshing = true;
+      _error = null;
+    });
+    final error = await refresh();
+    if (!mounted || generation != _generation) return;
+    if (error == null) {
+      Navigator.of(context)
+          .pop(const AcpAuthMethodChosen(AcpAuthenticationCompleted()));
+      return;
+    }
+    setState(() {
+      _refreshing = false;
       _error = error;
     });
   }
@@ -465,10 +738,35 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
       const SizedBox(height: FluttyTheme.spacingSm),
       if (widget.offerProviderCommand) ...[
         OutlinedButton.icon(
-          onPressed: () =>
-              Navigator.of(context).pop(const AcpAuthProviderCommandChosen()),
+          onPressed: _refreshing
+              ? null
+              : () =>
+                    Navigator.of(context)
+                        .pop(const AcpAuthProviderCommandChosen()),
           icon: const Icon(Icons.terminal),
           label: const Text('Sign in in terminal'),
+        ),
+        const SizedBox(height: FluttyTheme.spacingSm),
+      ],
+      if (widget.request.refreshAuthentication != null ||
+          widget.offerRefreshAction) ...[
+        OutlinedButton.icon(
+          onPressed: _refreshing
+              ? null
+              : widget.request.refreshAuthentication != null
+              ? () => unawaited(_refreshAuthentication())
+              : () =>
+                    Navigator.of(context).pop(const AcpAuthRefreshRequested()),
+          icon: _refreshing
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.refresh),
+          label: Text(
+            _refreshing ? 'Checking sign-in…' : 'Refresh sign-in status',
+          ),
         ),
         const SizedBox(height: FluttyTheme.spacingSm),
       ],

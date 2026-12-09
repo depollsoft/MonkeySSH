@@ -105,6 +105,197 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       },
     );
 
+    group('a command shown in a display terminal', () {
+      test('runs until the terminal reports an exit status', () {
+        final harness = _Harness()
+          ..feed(probeDisplayTerminalBackgroundBash(), promptOpen: true);
+        final command = harness.tracker.state.commands['toolu_bg']!;
+        expect(command.command, 'sleep 8; echo done');
+        expect(command.description, 'Wait, then print a marker');
+
+        expect(harness.feed(probeDisplayTerminalExit()), isTrue);
+        expect(harness.tracker.state.isEmpty, isTrue);
+      });
+
+      test('that exited before its call completed never starts', () {
+        final harness = _Harness();
+        final updates = probeDisplayTerminalBackgroundBash();
+        final completed = updates.indexWhere(
+          (update) => update['status'] == 'completed',
+        );
+        harness
+          ..feed(updates.sublist(0, completed), promptOpen: true)
+          ..feed(probeDisplayTerminalExit(), promptOpen: true)
+          ..feed(updates.sublist(completed), promptOpen: true);
+        expect(harness.tracker.state.commands, isEmpty);
+      });
+
+      test('ends only in the scope whose terminal exited', () {
+        final harness = _Harness()
+          ..feed(probeDisplayTerminalBackgroundBash(), promptOpen: true)
+          ..feed(
+            probeDisplayTerminalBackgroundBash(),
+            scope: 'child',
+            promptOpen: true,
+          );
+        expect(harness.tracker.state.commands, hasLength(2));
+
+        harness.feed(probeDisplayTerminalExit(), scope: 'child');
+        expect(harness.tracker.state.commands.keys, ['toolu_bg']);
+      });
+
+      test('keeps running through a cleared exit or another terminal', () {
+        final harness = _Harness()
+          ..feed(probeDisplayTerminalBackgroundBash(), promptOpen: true);
+        expect(
+          harness.feed([
+            {
+              'sessionUpdate': 'terminal_update',
+              'terminalId': 'toolu_bg',
+              'exitStatus': null,
+            },
+            {
+              'sessionUpdate': 'terminal_update',
+              'terminalId': 'toolu_other',
+              'exitStatus': {'exitCode': 0},
+            },
+          ]),
+          isFalse,
+        );
+        expect(harness.tracker.state.commands.keys, ['toolu_bg']);
+      });
+
+      // A call names its terminal in its content, or attaches it with an ACP
+      // v2 content chunk.
+      final attachments = <String, List<Map<String, Object?>>>{
+        'content': [
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call-1',
+            'name': 'Bash',
+            'status': 'pending',
+            'kind': 'execute',
+            'content': [
+              {'type': 'terminal', 'terminalId': 'display-2'},
+            ],
+            'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+          },
+        ],
+        'content chunk': [
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call-1',
+            'name': 'Bash',
+            'status': 'pending',
+            'kind': 'execute',
+            'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+          },
+          {
+            'sessionUpdate': 'tool_call_content_chunk',
+            'toolCallId': 'call-1',
+            'content': {'type': 'terminal', 'terminalId': 'display-2'},
+          },
+        ],
+      };
+      for (final MapEntry(key: how, value: attach) in attachments.entries) {
+        test('ends only on the terminal its call names in its $how', () {
+          Map<String, Object?> exitOf(String terminalId) => {
+            'sessionUpdate': 'terminal_update',
+            'terminalId': terminalId,
+            'exitStatus': <String, Object?>{},
+          };
+          final harness = _Harness()
+            ..feed([
+              ...attach,
+              {
+                'sessionUpdate': 'tool_call_update',
+                'toolCallId': 'call-1',
+                'status': 'completed',
+              },
+            ], promptOpen: true);
+          expect(harness.tracker.state.commands.keys, ['call-1']);
+
+          expect(harness.feed([exitOf('call-1')]), isFalse);
+          expect(harness.tracker.state.commands.keys, ['call-1']);
+
+          expect(harness.feed([exitOf('display-2')]), isTrue);
+          expect(harness.tracker.state.commands, isEmpty);
+        });
+      }
+
+      group('whose terminal exits before the call names it', () {
+        const start = <String, Object?>{
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call-1',
+          'name': 'Bash',
+          'status': 'pending',
+          'kind': 'execute',
+          'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+        };
+        const complete = <String, Object?>{
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call-1',
+          'status': 'completed',
+        };
+        Map<String, Object?> exitStatusOf(Object? exitStatus) => {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'display-2',
+          'exitStatus': exitStatus,
+        };
+        final names = <String, Map<String, Object?>>{
+          'content': {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call-1',
+            'content': [
+              {'type': 'terminal', 'terminalId': 'display-2'},
+            ],
+          },
+          'content chunk': {
+            'sessionUpdate': 'tool_call_content_chunk',
+            'toolCallId': 'call-1',
+            'content': {'type': 'terminal', 'terminalId': 'display-2'},
+          },
+        };
+        for (final MapEntry(key: how, value: name) in names.entries) {
+          test('never starts when its $how names it before completion', () {
+            final harness = _Harness()
+              ..feed([
+                start,
+                exitStatusOf(<String, Object?>{}),
+                name,
+                complete,
+              ], promptOpen: true);
+            expect(harness.tracker.state.commands, isEmpty);
+          });
+
+          test('ends when its $how names it after completion', () {
+            final harness = _Harness()
+              ..feed([
+                start,
+                exitStatusOf(<String, Object?>{}),
+                complete,
+              ], promptOpen: true);
+            expect(harness.tracker.state.commands.keys, ['call-1']);
+
+            expect(harness.feed([name]), isTrue);
+            expect(harness.tracker.state.commands, isEmpty);
+          });
+        }
+
+        test('keeps running when the exit was cleared first', () {
+          final harness = _Harness()
+            ..feed([
+              start,
+              exitStatusOf(<String, Object?>{}),
+              exitStatusOf(null),
+              names['content chunk']!,
+              complete,
+            ], promptOpen: true);
+          expect(harness.tracker.state.commands.keys, ['call-1']);
+        });
+      });
+    });
+
     test('a stop request naming the task ends the command', () {
       final harness = _Harness()
         ..feed(probeBackgroundBash(taskId: 'b5'), promptOpen: true);

@@ -28,6 +28,7 @@ import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../data/repositories/snippet_repository.dart';
 import '../../domain/models/acp_native_preview.dart';
+import '../../domain/models/acp_protocol.dart' show AcpAuthState;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -76,6 +77,7 @@ import '../../domain/services/monetization_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/monkeymux_offer_service.dart';
 import '../../domain/services/monkeymux_service.dart';
+import '../../domain/services/monkeymux_window_layout.dart';
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../../domain/services/port_forward_runtime_service.dart';
@@ -136,6 +138,7 @@ import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
+import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/snippet_key_sender.dart';
@@ -1049,6 +1052,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _activatingInitialTmuxWindow = false;
   bool _showTmuxBar = true;
   bool _isTmuxBarExpanded = false;
+  bool _isTmuxBarArranging = false;
   // Whether a fold layout keeps the mux navigator open on its own page.
   bool _tmuxNavigatorPinned = false;
   // Whether the keyboard leaves a propped fold's navigator page too short
@@ -1893,6 +1897,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           action: 'fork_chat',
         ),
     ];
+    final sessionNeedsSignIn =
+        sessionState != null &&
+        (sessionState.status == AcpConnectionStatus.authenticationRequired ||
+            sessionState.authStatus?.state == AcpAuthState.unauthenticated ||
+            (sessionState.error?.kind.requiresAuthentication ?? false));
+    final canRefreshAuth =
+        (sessionState?.isLive ?? false) &&
+        ((sessionState?.capabilities.auth.status ?? false) ||
+            sessionNeedsSignIn);
+    final refreshAuthItem = canRefreshAuth
+        ? _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.refresh,
+            label: 'Refresh sign-in status',
+            action: 'refresh_auth_chat',
+          )
+        : null;
     final canSignOut =
         (sessionState?.isLive ?? false) &&
         (sessionState?.capabilities.auth.logout ?? false);
@@ -1905,8 +1926,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             destructive: true,
           )
         : null;
+    final submenuRefreshAuthItem = sessionNeedsSignIn ? null : refreshAuthItem;
     final totalLifecycleCount =
-        lifecycleItems.length + (signOutItem == null ? 0 : 1);
+        lifecycleItems.length +
+        (submenuRefreshAuthItem == null ? 0 : 1) +
+        (signOutItem == null ? 0 : 1);
 
     return [
       if (sessionState != null &&
@@ -1918,6 +1942,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Reconnect agent',
           action: 'reconnect_chat',
         ),
+      if (sessionNeedsSignIn && refreshAuthItem != null) refreshAuthItem,
       _terminalOverflowMenuItem(
         context: context,
         icon: Icons.search_rounded,
@@ -1959,13 +1984,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Manage session',
           menuChildren: [
             ...lifecycleItems,
-            if (lifecycleItems.isNotEmpty && signOutItem != null)
+            if (lifecycleItems.isNotEmpty &&
+                (submenuRefreshAuthItem != null || signOutItem != null))
               _terminalOverflowMenuDivider(context),
+            ?submenuRefreshAuthItem,
             ?signOutItem,
           ],
         )
       else ...[
         ...lifecycleItems,
+        ?submenuRefreshAuthItem,
         ?signOutItem,
       ],
     ];
@@ -7583,6 +7611,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _activeMuxBackend = RemoteMuxBackend.tmux;
     _tmuxStateConnectionId = null;
     _isTmuxBarExpanded = false;
+    _isTmuxBarArranging = false;
     _tmuxSidebarDragOffset.value = 0;
     _autoOpenedNativeAcpBridgeId = null;
     _remoteMuxStartupTool = null;
@@ -8336,6 +8365,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _isTmuxActive = false;
     _tmuxOwnershipConfirmed = false;
     _isTmuxBarExpanded = false;
+    _isTmuxBarArranging = false;
     _tmuxSidebarDragOffset.value = 0;
     _muxVersion = null;
     if (_activeNativeAcpSessionKey == null && _nativeAcpLaunchState != null) {
@@ -9087,6 +9117,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ref: ref,
       onAction: _handleTmuxAction,
       onExpandedChanged: _handleTmuxBarExpandedChanged,
+      onArrangingChanged: _handleTmuxBarArrangingChanged,
       onSidebarDragOffsetChanged: _handleTmuxSidebarDragOffsetChanged,
       onWindowsChanged: (windows) {
         if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
@@ -9299,13 +9330,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!expanded) {
       _handleTmuxBarCollapsedForKeyboard();
     }
-    if (_isTmuxBarExpanded == expanded && _tmuxSidebarDragOffset.value == 0) {
+    if (_isTmuxBarExpanded == expanded &&
+        _tmuxSidebarDragOffset.value == 0 &&
+        (expanded || !_isTmuxBarArranging)) {
       return;
     }
     _tmuxSidebarDragOffset.value = 0;
-    if (_isTmuxBarExpanded != expanded) {
+    if (_isTmuxBarExpanded != expanded || (!expanded && _isTmuxBarArranging)) {
       setState(() {
         _isTmuxBarExpanded = expanded;
+        if (!expanded) {
+          _isTmuxBarArranging = false;
+        }
       });
     }
   }
@@ -9317,6 +9353,28 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxSidebarDragOffset.value = dragOffset;
   }
 
+  void _handleTmuxBarArrangingChanged(bool arranging) {
+    if (!mounted || _isTmuxBarArranging == arranging) {
+      return;
+    }
+    setState(() {
+      _isTmuxBarArranging = arranging;
+    });
+  }
+
+  bool _exitTmuxBarArrangeIfArranging() {
+    final exited = _tmuxBarKey.currentState?.exitArrangeIfArranging() ?? false;
+    if (!exited && !_isTmuxBarArranging) {
+      return false;
+    }
+    if (_isTmuxBarArranging && mounted) {
+      setState(() {
+        _isTmuxBarArranging = false;
+      });
+    }
+    return true;
+  }
+
   bool _collapseTmuxBarIfExpanded() {
     if (!_isTmuxBarExpanded || _tmuxNavigatorPinned) {
       return false;
@@ -9326,6 +9384,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _tmuxSidebarDragOffset.value = 0;
       setState(() {
         _isTmuxBarExpanded = false;
+        _isTmuxBarArranging = false;
       });
     }
     return true;
@@ -10110,6 +10169,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (publishedKey case final published?) {
         if (mounted && result is AcpSessionLaunchFailed) {
           final terminalSignIn = result.terminalAuthentication;
+          final signInFontSize = resolveTerminalFontSize(
+            globalFontSize: ref.read(fontSizeNotifierProvider),
+            sessionFontSize: _sessionFontSizeOverride,
+          );
+          final signInFontFamily =
+              _host?.terminalFontFamily ?? ref.read(fontFamilyNotifierProvider);
           bool? signedIn;
           if (terminalSignIn != null) {
             signedIn = await runAcpTerminalSignIn(
@@ -10117,6 +10182,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               ref,
               terminalSignIn,
               session: session,
+              terminalTheme: _currentTheme,
+              fontFamily: signInFontFamily,
+              fontSize: signInFontSize,
+              tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+              snippets: _keyboardToolbarSnippets,
+              snippetFolders: _keyboardToolbarSnippetFolders,
             );
           } else if (providerCommandRequested) {
             signedIn = await runAcpProviderTerminalSignIn(
@@ -10128,6 +10199,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               workingDirectory: cwd,
               errorKind: result.error.kind,
               session: session,
+              terminalTheme: _currentTheme,
+              fontFamily: signInFontFamily,
+              fontSize: signInFontSize,
+              tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+              snippets: _keyboardToolbarSnippets,
+              snippetFolders: _keyboardToolbarSnippetFolders,
             );
           }
           if (signedIn == true && mounted) {
@@ -10150,6 +10227,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       if (!mounted) return;
+      final signInFontSize = resolveTerminalFontSize(
+        globalFontSize: ref.read(fontSizeNotifierProvider),
+        sessionFontSize: _sessionFontSizeOverride,
+      );
+      final signInFontFamily =
+          _host?.terminalFontFamily ?? ref.read(fontFamilyNotifierProvider);
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           _openNativeAcpSession(key);
@@ -10161,6 +10244,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ref,
             terminalSignIn,
             session: session,
+            terminalTheme: _currentTheme,
+            fontFamily: signInFontFamily,
+            fontSize: signInFontSize,
+            tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+            snippets: _keyboardToolbarSnippets,
+            snippetFolders: _keyboardToolbarSnippetFolders,
           );
           if (signedIn && mounted) {
             await finishLaunch();
@@ -10176,6 +10265,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               workingDirectory: cwd,
               errorKind: error.kind,
               session: session,
+              terminalTheme: _currentTheme,
+              fontFamily: signInFontFamily,
+              fontSize: signInFontSize,
+              tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+              snippets: _keyboardToolbarSnippets,
+              snippetFolders: _keyboardToolbarSnippetFolders,
             );
             if (signedIn == true && mounted) {
               await finishLaunch();
@@ -10230,6 +10325,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                             workingDirectory: cwd,
                             errorKind: error.kind,
                             session: session,
+                            terminalTheme: _currentTheme,
+                            fontFamily: signInFontFamily,
+                            fontSize: signInFontSize,
+                            tapToShowKeyboard: ref.read(
+                              tapToShowKeyboardNotifierProvider,
+                            ),
+                            snippets: _keyboardToolbarSnippets,
+                            snippetFolders: _keyboardToolbarSnippetFolders,
                           );
                           if (signedIn == true && mounted) {
                             await finishLaunch();
@@ -13787,6 +13890,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return PopScope(
       canPop: resolveTerminalScreenCanPop(
         isTmuxBarExpanded: _isTmuxBarExpanded && !_tmuxNavigatorPinned,
+        isTmuxBarArranging: _isTmuxBarArranging,
         isFindBarOpen: showsFindBar,
       ),
       onPopInvokedWithResult: (didPop, _) {
@@ -13800,9 +13904,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _offerAppReviewAfterLeaving();
           return;
         }
-        // One layer per Back: the find bar, then the mux bar.
+        // One layer per Back: the find bar, Arrange mode, then the mux bar.
         if (showsFindBar) {
           _closeScrollbackSearch();
+          return;
+        }
+        if (_exitTmuxBarArrangeIfArranging()) {
           return;
         }
         _collapseTmuxBarIfExpanded();
@@ -15877,6 +15984,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'fork_chat':
         _nativeChatActions.forkSession();
+        break;
+      case 'refresh_auth_chat':
+        _nativeChatActions.refreshAuth();
         break;
       case 'sign_out_chat':
         _nativeChatActions.signOut();

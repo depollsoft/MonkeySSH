@@ -10,6 +10,12 @@ import 'diagnostics_log_service.dart';
 /// first one only after its CLI probe finishes, which it bounds at 5 seconds.
 const acpAuthStatusTimeout = Duration(seconds: 10);
 
+/// How long an explicit auth-status refresh waits for a follow-up
+/// `auth/status_update` push when `auth/status` immediately returns an
+/// unchanged unauthenticated/unknown snapshot (for example, `claude-agent-acp`
+/// answers from cache while starting an async CLI probe bounded at 5 seconds).
+const acpAuthStatusRefreshWait = Duration(seconds: 5);
+
 /// Follows one ACP connection's sign-in state (unstable `auth/status`).
 ///
 /// Sign-in state belongs to the connection, so every session sharing a
@@ -39,17 +45,35 @@ final class AcpAuthStatusTracker {
   final DiagnosticsLogger _diagnostics;
   final Duration _timeout;
   final _changes = StreamController<AcpAuthStatus>.broadcast(sync: true);
+  final _pendingWaiters = <Completer<void>>[];
   late final StreamSubscription<AcpAuthStatus> _updates;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transport;
   AcpAuthStatus? _current;
   var _updateCount = 0;
   var _querySequence = 0;
   var _appliedQuery = 0;
+  var _lastPublicationWasPush = false;
+  var _lastPublicationQuerySequence = 0;
   var _recovering = false;
   var _closed = false;
 
   /// The latest snapshot, or `null` before the agent reported one.
   AcpAuthStatus? get current => _current;
+
+  /// Monotonic count of `auth/status` queries started by this tracker.
+  int get querySequence => _querySequence;
+
+  /// Monotonic count of pushed `auth/status_update` notifications applied by
+  /// this tracker.
+  int get updateCount => _updateCount;
+
+  /// Whether the most recently published snapshot arrived via a pushed
+  /// `auth/status_update` notification rather than an `auth/status` reply.
+  bool get lastPublicationWasPush => _lastPublicationWasPush;
+
+  /// The [querySequence] of the query that published the latest snapshot
+  /// (or the current sequence at the time a push arrived).
+  int get lastPublicationQuerySequence => _lastPublicationQuerySequence;
 
   /// Every new snapshot, from a query or a pushed update.
   Stream<AcpAuthStatus> get changes => _changes.stream;
@@ -60,18 +84,29 @@ final class AcpAuthStatusTracker {
 
   /// Queries `auth/status` when [supported] and returns the latest snapshot.
   ///
+  /// When [waitForChange] is provided and the immediate answer leaves the
+  /// snapshot in an unauthenticated or unknown state without a live update
+  /// having arrived (or in an unchanged signed-in state when
+  /// [waitWhenUnchangedSignedIn] is true), waits up to [waitForChange] for a
+  /// follow-up `auth/status_update` push, returning early as soon as one
+  /// arrives.
+  ///
   /// Never throws. A failed query keeps the last snapshot. An answer is
   /// dropped when an update arrived after the query was sent, or when a
   /// later query already answered: both are newer.
-  Future<AcpAuthStatus?> refresh() async {
+  Future<AcpAuthStatus?> refresh({
+    Duration? waitForChange,
+    bool waitWhenUnchangedSignedIn = false,
+  }) async {
     if (_closed || !supported) return _current;
     final query = ++_querySequence;
     final updatesBefore = _updateCount;
+    final stateBefore = _current?.state;
     try {
       final status = await _client.authStatus(timeout: _timeout);
       if (!_closed && _updateCount == updatesBefore && query > _appliedQuery) {
         _appliedQuery = query;
-        _publish(status);
+        _publish(status, fromPush: false, querySequence: query);
       }
     } on Object catch (error) {
       _diagnostics.debug(
@@ -82,14 +117,53 @@ final class AcpAuthStatusTracker {
           if (error is AcpRemoteException) 'errorCode': error.code,
         },
       );
+      return _current;
+    }
+    final unchangedSignedIn =
+        waitWhenUnchangedSignedIn &&
+        _isSignedIn(stateBefore) &&
+        _isSignedIn(_current?.state);
+    if (waitForChange != null &&
+        waitForChange > Duration.zero &&
+        !_closed &&
+        _updateCount == updatesBefore &&
+        (_current?.state == AcpAuthState.unauthenticated ||
+            _current?.state == AcpAuthState.unknown ||
+            unchangedSignedIn)) {
+      await _waitForUpdate(waitForChange);
     }
     return _current;
+  }
+
+  Future<void> _waitForUpdate(Duration timeout) async {
+    if (_closed) return;
+    final waiter = Completer<void>();
+    _pendingWaiters.add(waiter);
+    final timer = Timer(timeout, () {
+      if (!waiter.isCompleted) waiter.complete();
+    });
+    try {
+      await waiter.future;
+    } finally {
+      timer.cancel();
+      _pendingWaiters.remove(waiter);
+    }
+  }
+
+  void _completeWaiters() {
+    if (_pendingWaiters.isEmpty) return;
+    final waiters = List<Completer<void>>.of(_pendingWaiters);
+    _pendingWaiters.clear();
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
   }
 
   /// Stops following the connection.
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _completeWaiters();
     await _updates.cancel();
     await _transport?.cancel();
     await _changes.close();
@@ -98,7 +172,8 @@ final class AcpAuthStatusTracker {
   void _onUpdate(AcpAuthStatus status) {
     if (_closed) return;
     _updateCount++;
-    _publish(status);
+    _publish(status, fromPush: true, querySequence: _querySequence);
+    _completeWaiters();
   }
 
   void _onTransportState(MonkeyMuxAcpTransportState state) {
@@ -118,8 +193,14 @@ final class AcpAuthStatusTracker {
     }
   }
 
-  void _publish(AcpAuthStatus status) {
+  void _publish(
+    AcpAuthStatus status, {
+    required bool fromPush,
+    required int querySequence,
+  }) {
     _current = status;
+    _lastPublicationWasPush = fromPush;
+    _lastPublicationQuerySequence = querySequence;
     _diagnostics.debug(
       'acp.auth',
       'status_changed',
@@ -130,6 +211,9 @@ final class AcpAuthStatusTracker {
     );
     _changes.add(status);
   }
+
+  static bool _isSignedIn(AcpAuthState? state) =>
+      state == AcpAuthState.authenticated || state == AcpAuthState.notRequired;
 
   static String _stateCategory(AcpAuthState state) => switch (state) {
     AcpAuthState.authenticated => 'authenticated',

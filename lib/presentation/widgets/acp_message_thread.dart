@@ -1318,10 +1318,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
       final position = _controller.position;
       final target = position.maxScrollExtent;
-      if ((position.pixels - target).abs() > 0.5) {
+      final jumped = (position.pixels - target).abs() > 0.5;
+      if (jumped) {
         position.jumpTo(target);
       }
-      if (_awaitingInitialTailJump && (target > 0.5 || !_hasEarlierChildren)) {
+      final clearedInitialJump =
+          _awaitingInitialTailJump && (target > 0.5 || !_hasEarlierChildren);
+      if (clearedInitialJump) {
         setState(() => _awaitingInitialTailJump = false);
       }
       final priorExtent = _lastTailMaxExtent;
@@ -1329,11 +1332,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _lastTailMaxExtent = target;
       _tailAnchorStableFrames = stable ? _tailAnchorStableFrames + 1 : 0;
       _tailAnchorAttempts += 1;
-      if (_tailAnchorStableFrames < 2) _scheduleTailAnchor();
+      if ((jumped || clearedInitialJump) && _tailAnchorStableFrames < 2) {
+        _scheduleTailAnchor();
+      }
     });
   }
 
   bool _anchorsViewportEnd() => !_targetAtViewportTop;
+
+  bool _followsContentEnd() =>
+      widget.followTail && !_userOwnsScrollPosition && !_targetAtViewportTop;
 
   void _setTargetAtViewportTop(bool value) {
     if (_targetAtViewportTop == value) return;
@@ -2687,6 +2695,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         : ViewportEndAnchoredScrollPhysics(
                             parent: widget.physics,
                             anchorsEnd: _anchorsViewportEnd,
+                            followsContentEnd: _followsContentEnd,
                             takeBottomInsetDelta: _takeBottomInsetDelta,
                             // The keyboard closing pulled the view back to the
                             // content's end, moving the target down from the

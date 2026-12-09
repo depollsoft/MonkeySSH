@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/terminal_backend.dart';
@@ -8,6 +9,57 @@ import '../models/tmux_state.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'tmux_service.dart';
+
+/// User-facing failure raised when a MonkeyMux window layout edit cannot be
+/// applied or confirmed.
+@immutable
+class MonkeyMuxWindowLayoutException implements Exception {
+  /// Creates a layout exception with a concise user-facing [message].
+  const MonkeyMuxWindowLayoutException(
+    this.message, {
+    this.isTransportError = false,
+  });
+
+  /// Concise explanation suitable for transient UI feedback.
+  final String message;
+
+  /// Whether the failure came from a timeout or dropped connection rather than
+  /// a definitive server rejection.
+  final bool isTransportError;
+
+  @override
+  String toString() => 'MonkeyMuxWindowLayoutException: $message';
+}
+
+/// Optional window pinning and manual ordering capability for multiplexers
+/// that advertise `window-layout-v1`.
+abstract interface class RemoteMultiplexerWindowLayoutService {
+  /// Returns a listenable tracking whether the live server for [sessionName]
+  /// supports window pinning and reordering, or null when unsupported.
+  ValueListenable<bool>? windowLayoutSupportListenable(
+    SshSession session,
+    String sessionName,
+  );
+
+  /// Pins or unpins [windowId], updating the displayed list optimistically and
+  /// reconciling with the server.
+  Future<void> pinWindow(
+    SshSession session,
+    String sessionName, {
+    required String windowId,
+    required bool pinned,
+  });
+
+  /// Moves [windowId] within its [expectedPinned] partition to sit immediately
+  /// before [beforeWindowId], or at the end of that partition when null.
+  Future<void> moveWindow(
+    SshSession session,
+    String sessionName, {
+    required String windowId,
+    required bool expectedPinned,
+    required String? beforeWindowId,
+  });
+}
 
 /// Common app-side surface for remote terminal multiplexers.
 abstract interface class RemoteMultiplexerService {

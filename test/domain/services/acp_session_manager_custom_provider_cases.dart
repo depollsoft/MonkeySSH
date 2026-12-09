@@ -3,10 +3,12 @@
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -21,12 +23,14 @@ import '../../helpers/acp_test_fakes.dart';
 // Set to fail the next session/new, as a setup that fails after its chat
 // opened.
 var _failNextNewSession = false;
+var _failNextPromptWithAuthRequired = false;
 
 class _Connector extends FakeAcpBridgeConnector {
   _Connector()
     : super(
         defaultProviderLabel: 'Goose',
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          autoReplyPrompt: true,
           onRequest: (transport, id, method, _) {
             if (method == 'session/new') {
               if (_failNextNewSession) {
@@ -35,6 +39,11 @@ class _Connector extends FakeAcpBridgeConnector {
                 return true;
               }
               transport.reply(id, const {'sessionId': 'custom-session'});
+              return true;
+            }
+            if (method == 'session/prompt' && _failNextPromptWithAuthRequired) {
+              _failNextPromptWithAuthRequired = false;
+              transport.replyError(id, -32000, 'Authentication required');
               return true;
             }
             return false;
@@ -121,6 +130,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
 
     setUp(() {
       _failNextNewSession = false;
+      _failNextPromptWithAuthRequired = false;
       database = AppDatabase.forTesting(NativeDatabase.memory());
       connector = _Connector();
       lookup = _Lookup();
@@ -461,6 +471,74 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
           expect(connector.stopped, isEmpty);
         },
       );
+
+      test('requireRestart fails and preserves auth failure when definition is no longer approved', () async {
+        _failNextPromptWithAuthRequired = true;
+        final firstPrompt = manager.prompt(key, const [
+          AcpTextContent('first'),
+        ]);
+        final queuedPrompt = manager.prompt(key, const [
+          AcpTextContent('queued'),
+        ]);
+        await expectLater(firstPrompt, throwsA(isA<AcpRemoteException>()));
+        await pumpAcpEventLoop();
+
+        final wire = connector.agents[key.bridgeId]!;
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          wire.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        lookup.definitions['goose'] = lookup.definitions['goose']!.edit(
+          launchCommand: AcpLaunchCommand(executable: '/bin/sh'),
+        );
+
+        final result = await manager.restartAfterSignIn(
+          key,
+          requireRestart: true,
+        );
+
+        expect(
+          result,
+          isA<AcpSessionLaunchFailed>().having(
+            (r) => r.error.kind,
+            'error.kind',
+            AcpSessionErrorKind.commandNotApproved,
+          ),
+        );
+        expect(connector.started, hasLength(1));
+        expect(connector.stopped, isEmpty);
+        expect(
+          manager.state.byKeyValue(key.value)!.status,
+          AcpConnectionStatus.authenticationRequired,
+        );
+        expect(
+          wire.methods.where((method) => method == 'session/prompt'),
+          hasLength(1),
+        );
+
+        // Cleanup the still-held queued prompt so tearDown finishes cleanly.
+        expect(
+          manager.cancelQueuedPrompt(
+            key,
+            manager.state
+                .byKeyValue(key.value)!
+                .timeline
+                .queuedPrompts
+                .single
+                .messageId!,
+          ),
+          isTrue,
+        );
+        await expectLater(
+          queuedPrompt,
+          throwsA(isA<AcpQueuedPromptCancelledException>()),
+        );
+      });
     });
 
     group('starting again after a failed setup', () {

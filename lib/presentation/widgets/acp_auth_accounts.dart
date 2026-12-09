@@ -4,6 +4,8 @@
 /// shown here and never logged or sent to telemetry.
 library;
 
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -79,12 +81,14 @@ AcpSignedInSummary? acpSignedInSummary(AcpAuthStatus? status) {
 }
 
 /// Opens the list of [sessionKey]'s signed-in accounts. The list follows
-/// `auth/status_update` while it is open. [onSignOut], when given, adds a
-/// sign-out button that closes the sheet first.
+/// `auth/status_update` while it is open. [onRefresh], when given, adds a
+/// header action to re-query the agent's auth status. [onSignOut], when given,
+/// adds a sign-out button that closes the sheet first.
 Future<void> showAcpAuthAccountsSheet(
   BuildContext context, {
   required AcpSessionKey sessionKey,
   required String providerLabel,
+  Future<void> Function()? onRefresh,
   VoidCallback? onSignOut,
 }) => showModalBottomSheet<void>(
   context: context,
@@ -102,6 +106,7 @@ Future<void> showAcpAuthAccountsSheet(
       return AcpAuthAccountsList(
         providerLabel: providerLabel,
         status: status,
+        onRefresh: onRefresh,
         onSignOut: onSignOut == null
             ? null
             : () {
@@ -114,11 +119,12 @@ Future<void> showAcpAuthAccountsSheet(
 );
 
 /// The accounts [status] lists, with the ones in use marked.
-class AcpAuthAccountsList extends StatelessWidget {
+class AcpAuthAccountsList extends StatefulWidget {
   /// Creates the account list.
   const AcpAuthAccountsList({
     required this.providerLabel,
     required this.status,
+    this.onRefresh,
     this.onSignOut,
     super.key,
   });
@@ -129,8 +135,29 @@ class AcpAuthAccountsList extends StatelessWidget {
   /// Latest sign-in state.
   final AcpAuthStatus? status;
 
+  /// Re-queries the agent's sign-in state, when supported.
+  final Future<void> Function()? onRefresh;
+
   /// Signs the agent out, when it supports that.
   final VoidCallback? onSignOut;
+
+  @override
+  State<AcpAuthAccountsList> createState() => _AcpAuthAccountsListState();
+}
+
+class _AcpAuthAccountsListState extends State<AcpAuthAccountsList> {
+  var _refreshing = false;
+
+  Future<void> _refresh() async {
+    final onRefresh = widget.onRefresh;
+    if (onRefresh == null || _refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      await onRefresh();
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -138,8 +165,10 @@ class AcpAuthAccountsList extends StatelessWidget {
     final muted = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
     );
-    final signedIn = status?.state == AcpAuthState.authenticated;
-    final accounts = signedIn ? status!.accounts : const <AcpAuthAccount>[];
+    final signedIn = widget.status?.state == AcpAuthState.authenticated;
+    final accounts = signedIn
+        ? widget.status!.accounts
+        : const <AcpAuthAccount>[];
     return SafeArea(
       top: false,
       child: SingleChildScrollView(
@@ -151,12 +180,32 @@ class AcpAuthAccountsList extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(
                 FluttyTheme.spacingMd,
                 FluttyTheme.spacingSm,
-                FluttyTheme.spacingMd,
+                FluttyTheme.spacingSm,
                 FluttyTheme.spacingSm,
               ),
-              child: Text(
-                '$providerLabel account${accounts.length == 1 ? '' : 's'}',
-                style: theme.textTheme.titleMedium,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${widget.providerLabel} account${accounts.length == 1 ? '' : 's'}',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                  ),
+                  if (widget.onRefresh != null)
+                    IconButton(
+                      tooltip: 'Refresh sign-in status',
+                      onPressed: _refreshing
+                          ? null
+                          : () => unawaited(_refresh()),
+                      icon: _refreshing
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.refresh),
+                    ),
+                ],
               ),
             ),
             if (accounts.isEmpty)
@@ -169,13 +218,13 @@ class AcpAuthAccountsList extends StatelessWidget {
               ),
             for (final account in accounts)
               _AccountTile(account: account, muted: muted),
-            if (onSignOut != null)
+            if (widget.onSignOut != null)
               Padding(
                 padding: const EdgeInsets.all(FluttyTheme.spacingMd),
                 child: OutlinedButton.icon(
-                  onPressed: onSignOut,
+                  onPressed: widget.onSignOut,
                   icon: const Icon(Icons.logout),
-                  label: Text('Sign out of $providerLabel'),
+                  label: Text('Sign out of ${widget.providerLabel}'),
                 ),
               ),
           ],
