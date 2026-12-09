@@ -749,6 +749,10 @@ func killCommandProcessGroup(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
+func processStartTime(pid int) time.Time {
+	return inspectProcess(pid).started
+}
+
 func processExecutablePath(pid int) string {
 	return queryWindowsProcessExecutable(pid)
 }

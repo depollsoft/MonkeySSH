@@ -9,7 +9,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
+
+func processStartTime(pid int) time.Time {
+	return inspectProcess(pid).started
+}
 
 // processExecutablePath returns the resolved executable path of pid from
 // /proc/<pid>/exe, stripping Linux's " (deleted)" suffix when the binary was

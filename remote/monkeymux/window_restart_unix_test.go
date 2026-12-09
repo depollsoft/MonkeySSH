@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -247,5 +250,362 @@ func TestReplaceAcpBridgeWindowGuardsInvalidAndConcurrentRequests(t *testing.T) 
 	})
 	if !handled || err == nil || !strings.Contains(err.Error(), "already restarting") {
 		t.Fatalf("expected concurrent replace to be rejected, got handled=%v err=%v", handled, err)
+	}
+}
+
+func TestReplaceAcpBridgeWindowRejectsConcurrentAfterRetireAndPreservesFocus(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	origArgs := nativeAcpWindowArguments
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+		nativeAcpWindowArguments = origArgs
+	})
+	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	nativeAcpWindowArguments = func(string) ([]string, error) {
+		return []string{"/bin/sh", "-c", "sleep 60"}, nil
+	}
+
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var startCalls atomic.Int32
+	startAcpBridgeForReplace = func(
+		ctx context.Context,
+		providerID string,
+		providerLabel string,
+		command string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		startCalls.Add(1)
+		close(startedCh)
+		<-releaseCh
+		return &acpBridge{id: "fedcba9876543210fedcba9876543210"}, nil
+	}
+
+	server := newMuxServer("replace-concurrent-focus")
+	t.Cleanup(server.close)
+
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	w0, err := server.createWindow(createWindowOptions{name: "shell", cwd: home, command: "sleep 60"})
+	if err != nil {
+		t.Fatalf("create w0: %v", err)
+	}
+	w1, err := server.createWindow(createWindowOptions{
+		name:                "Custom Chat",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeID,
+		nativeAcpProviderID: "copilot-cli",
+	})
+	if err != nil {
+		t.Fatalf("create w1: %v", err)
+	}
+	if err := server.selectWindow(w1.id); err != nil {
+		t.Fatalf("select w1: %v", err)
+	}
+
+	client := &controlClient{}
+	req := controlMessage{
+		ID:              "req-1",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: bridgeID,
+		ProviderID:      "copilot-cli",
+		Provider:        "Copilot",
+		Command:         "copilot --acp",
+		Cwd:             home,
+	}
+
+	type replaceResult struct {
+		handled bool
+		err     error
+	}
+	firstDone := make(chan replaceResult, 1)
+	go func() {
+		handled, err := client.replaceAcpBridgeWindow(context.Background(), server, req)
+		firstDone <- replaceResult{handled: handled, err: err}
+	}()
+
+	<-startedCh
+
+	// Old window has now been retired; a second replacement request for the
+	// same bridge ID must still be rejected instead of starting a duplicate.
+	dupHandled, dupErr := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-2",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: bridgeID,
+		ProviderID:      "copilot-cli",
+		Provider:        "Copilot",
+		Command:         "copilot --acp",
+		Cwd:             home,
+	})
+	if !dupHandled || dupErr == nil || !strings.Contains(dupErr.Error(), "already restarting") {
+		t.Fatalf("expected second replace after retire to be rejected, got handled=%v err=%v", dupHandled, dupErr)
+	}
+
+	// User switches focus to w0 while replacement bridge startup is pending.
+	if err := server.selectWindow(w0.id); err != nil {
+		t.Fatalf("select w0 during replace: %v", err)
+	}
+	close(releaseCh)
+
+	res := <-firstDone
+	if !res.handled || res.err != nil {
+		t.Fatalf("first replace failed: handled=%v err=%v", res.handled, res.err)
+	}
+	if got := startCalls.Load(); got != 1 {
+		t.Fatalf("startAcpBridgeForReplace calls = %d, want 1", got)
+	}
+	snaps := server.snapshots()
+	if len(snaps) != 2 {
+		t.Fatalf("window count = %d, want 2", len(snaps))
+	}
+	if snaps[0].ID != w0.id || !snaps[0].Active {
+		t.Fatalf("expected user-selected w0 to stay active, snaps=%+v", snaps)
+	}
+	if snaps[1].Index != 1 || snaps[1].Active || snaps[1].NativeAcpBridgeID != "fedcba9876543210fedcba9876543210" {
+		t.Fatalf("unexpected replacement snapshot: %+v", snaps[1])
+	}
+}
+
+func TestReplaceAcpBridgeWindowPropagatesStopErrorAndPreservesWindow(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+	})
+
+	stopErr := errors.New("bridge busy")
+	stopNativeAcpBridgeForWindow = func(string) error { return stopErr }
+	var startCalls atomic.Int32
+	startAcpBridgeForReplace = func(
+		ctx context.Context,
+		providerID string,
+		providerLabel string,
+		command string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		startCalls.Add(1)
+		return nil, errors.New("unexpected start")
+	}
+
+	server := newMuxServer("replace-stop-error")
+	t.Cleanup(server.close)
+
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	win, err := server.createWindow(createWindowOptions{
+		name:                "Chat",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeID,
+		nativeAcpProviderID: "copilot-cli",
+	})
+	if err != nil {
+		t.Fatalf("create native window: %v", err)
+	}
+
+	client := &controlClient{}
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-stop-fail",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: bridgeID,
+		ProviderID:      "copilot-cli",
+		Provider:        "Copilot",
+		Command:         "copilot --acp",
+		Cwd:             home,
+	})
+	if !handled || !errors.Is(err, stopErr) {
+		t.Fatalf("expected stop error to propagate, got handled=%v err=%v", handled, err)
+	}
+	if startCalls.Load() != 0 {
+		t.Fatalf("replacement bridge must not start when stop fails; calls=%d", startCalls.Load())
+	}
+	snaps := server.snapshots()
+	if len(snaps) != 1 || snaps[0].ID != win.id {
+		t.Fatalf("old window should remain open for retry after stop error, got %+v", snaps)
+	}
+	server.mu.Lock()
+	restarting := win.restarting
+	closing := win.closing
+	server.mu.Unlock()
+	if restarting || closing {
+		t.Fatalf("old window flags should reset after stop error: restarting=%v closing=%v", restarting, closing)
+	}
+
+	// Missing-window fallback must also propagate bridge stop errors.
+	handled, err = client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-missing-stop-fail",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ProviderID:      "copilot-cli",
+		Provider:        "Copilot",
+		Command:         "copilot --acp",
+		Cwd:             home,
+	})
+	if !handled || !errors.Is(err, stopErr) {
+		t.Fatalf("expected missing-window fallback to propagate stop error, got handled=%v err=%v", handled, err)
+	}
+	if startCalls.Load() != 0 {
+		t.Fatalf("missing-window fallback must not start replacement when stop fails; calls=%d", startCalls.Load())
+	}
+}
+
+func TestReplaceSoleAcpBridgeWindowFailureTriggersIdleShutdown(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+	})
+	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	startAcpBridgeForReplace = func(
+		ctx context.Context,
+		providerID string,
+		providerLabel string,
+		command string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		return nil, errors.New("start failed")
+	}
+
+	server := newMuxServer("replace-sole-fail")
+	t.Cleanup(server.close)
+
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	if _, err := server.createWindow(createWindowOptions{
+		name:                "Solo Chat",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeID,
+		nativeAcpProviderID: "copilot-cli",
+	}); err != nil {
+		t.Fatalf("create sole native window: %v", err)
+	}
+
+	client := &controlClient{}
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-sole-fail",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: bridgeID,
+		ProviderID:      "copilot-cli",
+		Provider:        "Copilot",
+		Command:         "copilot --acp",
+		Cwd:             home,
+	})
+	if !handled || err == nil {
+		t.Fatalf("expected failed sole replacement, got handled=%v err=%v", handled, err)
+	}
+
+	waitUntil(t, 3*time.Second, 10*time.Millisecond, func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return server.closed
+	}, func() {
+		t.Fatal("server stayed open with zero windows after sole replacement failed")
+	})
+}
+
+func TestRefreshProcessMetadataSkipsProcessStartLookupForShellsAndUnchangedAgents(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStarted := processStartedAtForMetadata
+	origVersion := detectRunningAgentVersionForMetadata
+	t.Cleanup(func() {
+		processStartedAtForMetadata = origStarted
+		detectRunningAgentVersionForMetadata = origVersion
+	})
+
+	var startedCalls atomic.Int32
+	fixedStart := time.Now().Add(-time.Minute).Truncate(time.Second)
+	processStartedAtForMetadata = func(pid int) time.Time {
+		startedCalls.Add(1)
+		return fixedStart
+	}
+	detectRunningAgentVersionForMetadata = func(tool string, pid int, pidStarted time.Time, command string) string {
+		return "2.1.50"
+	}
+
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("look up sleep: %v", err)
+	}
+
+	server := newMuxServer("metadata-start-skip")
+	t.Cleanup(server.close)
+
+	shellWin, err := server.createWindow(createWindowOptions{
+		name: "shell",
+		cwd:  home,
+		args: []string{sleepPath, "60"},
+	})
+	if err != nil {
+		t.Fatalf("create shell window: %v", err)
+	}
+	server.mu.Lock()
+	shellWin.lastProcessMetadataRefresh = time.Time{}
+	server.mu.Unlock()
+	server.refreshProcessMetadata(shellWin.id)
+	if got := startedCalls.Load(); got != 0 {
+		t.Fatalf("shell window should not trigger process start lookup; calls=%d", got)
+	}
+
+	agentWin, err := server.createWindow(createWindowOptions{
+		name:               "claude",
+		cwd:                home,
+		args:               []string{sleepPath, "60"},
+		agentTool:          "claude",
+		agentToolConfirmed: true,
+	})
+	if err != nil {
+		t.Fatalf("create agent window: %v", err)
+	}
+
+	// First refresh probes the agent process start time and version.
+	server.mu.Lock()
+	agentWin.lastProcessMetadataRefresh = time.Time{}
+	server.mu.Unlock()
+	server.refreshProcessMetadata(agentWin.id)
+	if got := startedCalls.Load(); got != 1 {
+		t.Fatalf("initial agent refresh should query process start once; calls=%d", got)
+	}
+
+	// Second refresh within processCommandRecheckInterval with unchanged pgrp
+	// must reuse the cached start time without calling processStartedAtForMetadata again.
+	server.mu.Lock()
+	agentWin.lastProcessMetadataRefresh = time.Now().Add(-time.Second)
+	agentWin.lastForegroundCommandRefresh = time.Now()
+	server.mu.Unlock()
+	server.refreshProcessMetadata(agentWin.id)
+	if got := startedCalls.Load(); got != 1 {
+		t.Fatalf("unchanged agent refresh should reuse cached start time; calls=%d", got)
+	}
+
+	// Once processCommandRecheckInterval elapses, the periodic recheck queries
+	// the start time again so exec-in-place isn't missed.
+	server.mu.Lock()
+	agentWin.lastProcessMetadataRefresh = time.Now().Add(-time.Second)
+	agentWin.lastProcessStartRefresh = time.Now().Add(-processCommandRecheckInterval - time.Second)
+	server.mu.Unlock()
+	server.refreshProcessMetadata(agentWin.id)
+	if got := startedCalls.Load(); got != 2 {
+		t.Fatalf("periodic recheck should query process start again; calls=%d", got)
 	}
 }

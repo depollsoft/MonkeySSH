@@ -2,6 +2,12 @@
 
 package main
 
+import "time"
+
+func processStartTime(pid int) time.Time {
+	return inspectProcess(pid).started
+}
+
 // processCommandLine is not implemented here: the process table joins the
 // arguments with spaces, so they cannot be told apart again. Agents without a
 // launch entry restore as a shell.

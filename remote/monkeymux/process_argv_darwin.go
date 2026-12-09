@@ -5,9 +5,16 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// processStartTime reads a process's start timestamp directly from the kernel
+// via kern.proc.pid, avoiding a ps subprocess on every metadata lookup.
+func processStartTime(pid int) time.Time {
+	return inspectReplacementProcess(pid).started
+}
 
 // processCommandLine returns a process's argument vector from
 // kern.procargs2, with every argument boundary, empty arguments included. The

@@ -98,10 +98,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 func (s *muxServer) releasePendingStartReservation() {
 	s.mu.Lock()
 	s.pendingWindowStartCount--
-	var teardown func()
-	if s.idleShutdownDeferred {
-		teardown = s.beginIdleShutdownLocked()
-	}
+	teardown := s.beginIdleShutdownLocked()
 	s.mu.Unlock()
 	s.pendingWindowStarts.Done()
 	if teardown != nil {
@@ -276,13 +273,13 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	}
 
 	options.insertAt = &oldPos
-	options.activate = &wasActive
+	options.activateOnlyIfNoActive = true
 	newWindow, err := s.createWindow(options)
 	if err != nil && options.programResume != nil {
 		target.ProgramResume = nil
 		options = createWindowOptionsForRestore(target, startInYoloMode)
 		options.insertAt = &oldPos
-		options.activate = &wasActive
+		options.activateOnlyIfNoActive = true
 		newWindow, err = s.createWindow(options)
 	}
 	if err != nil {
@@ -292,7 +289,10 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
 		lifecycle.postRestoreWatch(s, newWindow, options)
 	}
-	if wasActive && s.windowUsesForegroundRedraw(newWindow.id) {
+	s.mu.Lock()
+	newWindowActive := s.activeID == newWindow.id
+	s.mu.Unlock()
+	if newWindowActive && s.windowUsesForegroundRedraw(newWindow.id) {
 		s.markRestoreRedrawPending([]string{newWindow.id})
 		s.scheduleRestoreRedrawFollowUps(newWindow.id)
 	}
@@ -334,6 +334,8 @@ func (c *controlClient) restartWindowAsync(s *muxServer, request controlMessage)
 	}()
 }
 
+var startAcpBridgeForReplace = startAcpBridgeInProcess
+
 // replaceAcpBridgeWindow stops replaceBridgeID and starts a fresh ACP bridge
 // in the same window slot without allowing zero-window idle shutdown.
 func (c *controlClient) replaceAcpBridgeWindow(
@@ -352,12 +354,14 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		return true, err
 	}
 
-	s.attachMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		s.attachMu.Unlock()
 		return true, errServerClosed
+	}
+	if _, active := s.replacingBridges[replaceBridgeID]; active {
+		s.mu.Unlock()
+		return true, errors.New("bridge is already restarting")
 	}
 	var oldWindow *muxWindow
 	for _, candidate := range s.windows {
@@ -366,51 +370,103 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		}
 		if candidate.closing || candidate.restarting {
 			s.mu.Unlock()
-			s.attachMu.Unlock()
 			return true, errors.New("bridge is already restarting")
 		}
 		oldWindow = candidate
 		break
 	}
-	if oldWindow == nil {
-		s.mu.Unlock()
-		s.attachMu.Unlock()
-		_ = stopNativeAcpBridgeForWindow(replaceBridgeID)
-		return false, nil
+	if s.replacingBridges == nil {
+		s.replacingBridges = map[string]struct{}{}
 	}
-	oldWindow.closing = true
-	oldWindow.restarting = true
-	s.pendingWindowStarts.Add(1)
-	s.pendingWindowStartCount++
-	oldWindowID := oldWindow.id
-	oldWindowName := firstNonEmptyString(oldWindow.name, request.Provider)
-	oldPos := s.windowPositionLocked(oldWindow)
-	wasActive := s.activeID == oldWindow.id
-	oldProc := oldWindow.proc
-	oldPty := oldWindow.pty
-	s.retireWindowLocked(oldWindow)
-	if s.lastActiveID == oldWindowID {
-		s.lastActiveID = ""
-	}
-	if wasActive {
-		s.activeID = ""
+	s.replacingBridges[replaceBridgeID] = struct{}{}
+	var oldWindowID string
+	var oldWindowName string
+	reservedPendingStart := false
+	if oldWindow != nil {
+		oldWindow.closing = true
+		oldWindow.restarting = true
+		oldWindowID = oldWindow.id
+		oldWindowName = firstNonEmptyString(oldWindow.name, request.Provider)
+		s.pendingWindowStarts.Add(1)
+		s.pendingWindowStartCount++
+		reservedPendingStart = true
 	}
 	s.mu.Unlock()
-	s.attachMu.Unlock()
 
-	defer s.releasePendingStartReservation()
-
-	_ = stopNativeAcpBridgeForWindow(replaceBridgeID)
-	if oldProc != nil {
-		oldProc.Hangup()
+	defer func() {
+		s.mu.Lock()
+		delete(s.replacingBridges, replaceBridgeID)
+		s.mu.Unlock()
+	}()
+	if reservedPendingStart {
+		defer s.releasePendingStartReservation()
 	}
-	if oldPty != nil {
-		_ = oldWindow.closePty(oldPty)
+
+	// Confirm the old bridge has stopped before retiring its window or starting
+	// a replacement, so two provider processes never contend for session files
+	// or locks and a failed stop leaves the existing window retryable.
+	if err := stopNativeAcpBridgeForWindow(replaceBridgeID); err != nil {
+		if oldWindow != nil {
+			exited := false
+			s.mu.Lock()
+			if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
+				current.restarting = false
+				current.closing = false
+				exited = current.exitedDuringRestart
+				current.exitedDuringRestart = false
+			}
+			s.mu.Unlock()
+			if exited {
+				s.markWindowClosed(oldWindowID)
+			}
+		}
+		return true, fmt.Errorf("stop native ACP bridge: %w", err)
+	}
+
+	var (
+		hasOldWindow bool
+		oldPos       int
+		wasActive    bool
+		oldProc      muxProcess
+		oldPty       muxPty
+	)
+	if oldWindow != nil {
+		s.attachMu.Lock()
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			s.attachMu.Unlock()
+			return true, errServerClosed
+		}
+		if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
+			hasOldWindow = true
+			oldPos = s.windowPositionLocked(current)
+			wasActive = s.activeID == current.id
+			oldWindowName = firstNonEmptyString(current.name, request.Provider)
+			oldProc = current.proc
+			oldPty = current.pty
+			s.retireWindowLocked(current)
+			if s.lastActiveID == oldWindowID {
+				s.lastActiveID = ""
+			}
+			if wasActive {
+				s.activeID = ""
+			}
+		}
+		s.mu.Unlock()
+		s.attachMu.Unlock()
+
+		if oldProc != nil {
+			oldProc.Hangup()
+		}
+		if oldPty != nil {
+			_ = oldWindow.closePty(oldPty)
+		}
 	}
 
 	startCtx, startCancel := context.WithTimeout(ctx, socketTimeout)
 	defer startCancel()
-	bridge, err := startAcpBridgeInProcess(
+	bridge, err := startAcpBridgeForReplace(
 		startCtx,
 		request.ProviderID,
 		request.Provider,
@@ -419,28 +475,37 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		offerAgentHandoff,
 	)
 	if err != nil {
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		if hasOldWindow {
+			s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		}
 		return true, err
 	}
 	bridgeID := bridge.id
 	windowArgs, err := nativeAcpWindowArguments(bridgeID)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		if hasOldWindow {
+			s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		}
 		return true, errors.New("unable to create native agent window")
 	}
-	window, err := s.createWindow(createWindowOptions{
-		name:                oldWindowName,
+	options := createWindowOptions{
+		name:                firstNonEmptyString(oldWindowName, request.Provider),
 		cwd:                 request.Cwd,
 		args:                windowArgs,
 		nativeAcpBridgeID:   bridgeID,
 		nativeAcpProviderID: request.ProviderID,
-		insertAt:            &oldPos,
-		activate:            &wasActive,
-	})
+	}
+	if hasOldWindow {
+		options.insertAt = &oldPos
+		options.activateOnlyIfNoActive = true
+	}
+	window, err := s.createWindow(options)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		if hasOldWindow {
+			s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		}
 		return true, errors.New("unable to create native agent window")
 	}
 	frame, err := json.Marshal(acpWireMessage{
