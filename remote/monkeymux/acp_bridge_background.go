@@ -146,6 +146,11 @@ type acpBackgroundTracker struct {
 	stoppedSpawnCallOrder []acpBackgroundKey
 	appliedStopCalls      map[acpBackgroundStopKey]struct{}
 	appliedStopCallOrder  []acpBackgroundStopKey
+	// exitedTerminals holds display terminals (keyed by session and terminal
+	// id) that reported an exit, so a call that names its terminal only after
+	// the exit still counts as exited.
+	exitedTerminals     map[acpBackgroundKey]struct{}
+	exitedTerminalOrder []acpBackgroundKey
 }
 
 func (b *acpBridge) sessionInAnyLoadLocked(sessionID string) bool {
@@ -199,7 +204,14 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 		// An ACP v2 display terminal reports its end with an `exitStatus`
 		// object; `null` clears it and an update without one leaves it.
 		// Claude Agent ACP reports a background command's end only this way.
-		if params.Update.TerminalID == "" || !acpJSONObject(params.Update.ExitStatus) {
+		if params.Update.TerminalID == "" {
+			return false
+		}
+		if string(params.Update.ExitStatus) == "null" {
+			b.background.forgetTerminalExit(params.SessionID, params.Update.TerminalID)
+			return false
+		}
+		if !acpJSONObject(params.Update.ExitStatus) {
 			return false
 		}
 		return b.background.observeTerminalExit(params.SessionID, params.Update.TerminalID)
@@ -209,7 +221,7 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 		if params.Update.ToolCallID != "" && json.Unmarshal(params.Update.Content, &item) == nil {
 			if itemType, _ := item["type"].(string); itemType == "terminal" {
 				terminalID, _ := item["terminalId"].(string)
-				b.background.observeTerminalReference(params.SessionID, params.Update.ToolCallID, terminalID)
+				return b.background.observeTerminalReference(params.SessionID, params.Update.ToolCallID, terminalID)
 			}
 		}
 		return false
@@ -300,6 +312,8 @@ func (t *acpBackgroundTracker) reset() {
 	t.stoppedSpawnCallOrder = nil
 	t.appliedStopCalls = nil
 	t.appliedStopCallOrder = nil
+	t.exitedTerminals = nil
+	t.exitedTerminalOrder = nil
 }
 
 func (t *acpBackgroundTracker) snapshot(now time.Time) ([]acpBackgroundCommandItem, []acpBackgroundWatchItem) {
@@ -327,18 +341,70 @@ func acpJSONObject(raw json.RawMessage) bool {
 
 // observeTerminalReference records that the tracked call toolCallID of
 // sessionID shows the display terminal terminalID, which an ACP v2
-// `tool_call_content_chunk` attached to it. It changes no live work.
-func (t *acpBackgroundTracker) observeTerminalReference(sessionID, toolCallID, terminalID string) {
-	if view := t.calls[acpBackgroundKey{sessionID: sessionID, toolCallID: toolCallID}]; view != nil {
-		view.addTerminal(terminalID)
+// `tool_call_content_chunk` attached to it, and ends its command when that
+// terminal already exited.
+func (t *acpBackgroundTracker) observeTerminalReference(sessionID, toolCallID, terminalID string) bool {
+	view := t.calls[acpBackgroundKey{sessionID: sessionID, toolCallID: toolCallID}]
+	if view == nil {
+		return false
+	}
+	view.addTerminal(terminalID)
+	if _, exited := t.exitedTerminals[acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}]; exited {
+		return t.observeTerminalExit(sessionID, terminalID)
+	}
+	return false
+}
+
+// showsExitedTerminal reports whether view, a call of sessionID, shows a
+// display terminal that already exited.
+func (t *acpBackgroundTracker) showsExitedTerminal(sessionID string, view *acpBackgroundToolView) bool {
+	ids := view.terminalIDs
+	if len(ids) == 0 {
+		ids = []string{view.toolCallID}
+	}
+	for _, id := range ids {
+		if _, exited := t.exitedTerminals[acpBackgroundKey{sessionID: sessionID, toolCallID: id}]; exited {
+			return true
+		}
+	}
+	return false
+}
+
+// recordTerminalExit remembers that the display terminal terminalID of
+// sessionID exited, keeping the most recent exits.
+func (t *acpBackgroundTracker) recordTerminalExit(sessionID, terminalID string) {
+	key := acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}
+	if t.exitedTerminals == nil {
+		t.exitedTerminals = make(map[acpBackgroundKey]struct{})
+	}
+	if _, exists := t.exitedTerminals[key]; exists {
+		t.exitedTerminalOrder = slices.DeleteFunc(t.exitedTerminalOrder, func(k acpBackgroundKey) bool { return k == key })
+	}
+	t.exitedTerminals[key] = struct{}{}
+	t.exitedTerminalOrder = append(t.exitedTerminalOrder, key)
+	for len(t.exitedTerminalOrder) > acpBackgroundMaxTrackedCalls {
+		delete(t.exitedTerminals, t.exitedTerminalOrder[0])
+		t.exitedTerminalOrder = t.exitedTerminalOrder[1:]
+	}
+}
+
+// forgetTerminalExit drops a recorded exit of the display terminal
+// terminalID of sessionID, whose exit status was cleared.
+func (t *acpBackgroundTracker) forgetTerminalExit(sessionID, terminalID string) {
+	key := acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}
+	if _, exists := t.exitedTerminals[key]; exists {
+		delete(t.exitedTerminals, key)
+		t.exitedTerminalOrder = slices.DeleteFunc(t.exitedTerminalOrder, func(k acpBackgroundKey) bool { return k == key })
 	}
 }
 
 // observeTerminalExit ends the background commands of sessionID whose call
 // shows the display terminal terminalID, which exited. The call keeps the
 // exit while it is still running, so the update that completes it later does
-// not start the command again.
+// not start the command again. The exit is also remembered for a call that
+// names the terminal later.
 func (t *acpBackgroundTracker) observeTerminalExit(sessionID, terminalID string) bool {
+	t.recordTerminalExit(sessionID, terminalID)
 	changed := false
 	matched := false
 	for _, key := range slices.Clone(t.callOrder) {
@@ -401,6 +467,10 @@ func (t *acpBackgroundTracker) observeTool(
 		}
 	}
 	view.merge(name, title, kind, status, rawInput, rawOutput, content, meta)
+	// The terminal this call names may have exited before the call named it.
+	if !view.exited && t.showsExitedTerminal(sessionID, view) {
+		view.exited = true
+	}
 
 	finished := view.status == "completed" || view.status == "failed" || view.status == "cancelled"
 

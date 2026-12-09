@@ -222,6 +222,78 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
           expect(harness.tracker.state.commands, isEmpty);
         });
       }
+
+      group('whose terminal exits before the call names it', () {
+        const start = <String, Object?>{
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call-1',
+          'name': 'Bash',
+          'status': 'pending',
+          'kind': 'execute',
+          'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+        };
+        const complete = <String, Object?>{
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'call-1',
+          'status': 'completed',
+        };
+        Map<String, Object?> exitStatusOf(Object? exitStatus) => {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'display-2',
+          'exitStatus': exitStatus,
+        };
+        final names = <String, Map<String, Object?>>{
+          'content': {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call-1',
+            'content': [
+              {'type': 'terminal', 'terminalId': 'display-2'},
+            ],
+          },
+          'content chunk': {
+            'sessionUpdate': 'tool_call_content_chunk',
+            'toolCallId': 'call-1',
+            'content': {'type': 'terminal', 'terminalId': 'display-2'},
+          },
+        };
+        for (final MapEntry(key: how, value: name) in names.entries) {
+          test('never starts when its $how names it before completion', () {
+            final harness = _Harness()
+              ..feed([
+                start,
+                exitStatusOf(<String, Object?>{}),
+                name,
+                complete,
+              ], promptOpen: true);
+            expect(harness.tracker.state.commands, isEmpty);
+          });
+
+          test('ends when its $how names it after completion', () {
+            final harness = _Harness()
+              ..feed([
+                start,
+                exitStatusOf(<String, Object?>{}),
+                complete,
+              ], promptOpen: true);
+            expect(harness.tracker.state.commands.keys, ['call-1']);
+
+            expect(harness.feed([name]), isTrue);
+            expect(harness.tracker.state.commands, isEmpty);
+          });
+        }
+
+        test('keeps running when the exit was cleared first', () {
+          final harness = _Harness()
+            ..feed([
+              start,
+              exitStatusOf(<String, Object?>{}),
+              exitStatusOf(null),
+              names['content chunk']!,
+              complete,
+            ], promptOpen: true);
+          expect(harness.tracker.state.commands.keys, ['call-1']);
+        });
+      });
     });
 
     test('a stop request naming the task ends the command', () {

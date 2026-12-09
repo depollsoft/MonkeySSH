@@ -949,4 +949,57 @@ func TestAcpBackgroundWorkEndsCommandOnDisplayTerminalExit(t *testing.T) {
 			}
 		})
 	}
+
+	// The terminal can exit before the call names it, in either form.
+	const (
+		startCall    = `{"toolCallId":"call-1","name":"Bash","status":"pending","kind":"execute","rawInput":{"command":"sleep 8","run_in_background":true},"sessionUpdate":"tool_call_update"}`
+		completeCall = `{"toolCallId":"call-1","status":"completed","sessionUpdate":"tool_call_update"}`
+		exitTerminal = `{"sessionUpdate":"terminal_update","terminalId":"display-2","exitStatus":{}}`
+	)
+	for name, names := range map[string]string{
+		"content":       `{"toolCallId":"call-1","content":[{"type":"terminal","terminalId":"display-2"}],"sessionUpdate":"tool_call_update"}`,
+		"content chunk": `{"toolCallId":"call-1","content":{"type":"terminal","terminalId":"display-2"},"sessionUpdate":"tool_call_content_chunk"}`,
+	} {
+		t.Run("an exit before the "+name+" names the terminal stops the call starting", func(t *testing.T) {
+			t.Parallel()
+			bridge := newBridge("bg-term-early")
+			for _, body := range []string{startCall, exitTerminal, names, completeCall} {
+				bgPublish(t, bridge, update("root", body))
+			}
+			if got := commandIDs(bridge); len(got) != 0 {
+				t.Fatalf("a call naming an exited terminal must not start, got %v", got)
+			}
+		})
+		t.Run("an exit before the "+name+" names the terminal ends a completed call", func(t *testing.T) {
+			t.Parallel()
+			bridge := newBridge("bg-term-early-done")
+			for _, body := range []string{startCall, exitTerminal, completeCall} {
+				bgPublish(t, bridge, update("root", body))
+			}
+			if got := commandIDs(bridge); len(got) != 1 || got[0] != "root/call-1" {
+				t.Fatalf("the call should run until it names its terminal, got %v", got)
+			}
+			bgPublish(t, bridge, update("root", names))
+			if got := commandIDs(bridge); len(got) != 0 {
+				t.Fatalf("naming an exited terminal should end the call, got %v", got)
+			}
+		})
+	}
+
+	t.Run("a cleared exit no longer ends a call that names the terminal", func(t *testing.T) {
+		t.Parallel()
+		bridge := newBridge("bg-term-cleared")
+		for _, body := range []string{
+			startCall,
+			exitTerminal,
+			`{"sessionUpdate":"terminal_update","terminalId":"display-2","exitStatus":null}`,
+			`{"toolCallId":"call-1","content":{"type":"terminal","terminalId":"display-2"},"sessionUpdate":"tool_call_content_chunk"}`,
+			completeCall,
+		} {
+			bgPublish(t, bridge, update("root", body))
+		}
+		if got := commandIDs(bridge); len(got) != 1 || got[0] != "root/call-1" {
+			t.Fatalf("a cleared exit should not end the call, got %v", got)
+		}
+	})
 }
