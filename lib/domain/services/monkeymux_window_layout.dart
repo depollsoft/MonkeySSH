@@ -317,7 +317,6 @@ class MonkeyMuxWindowLayoutController {
     if (connectionEpoch != null &&
         _activeServerEpoch > 0 &&
         connectionEpoch < _activeServerEpoch) {
-      _recordRetiredServerId(trimmed);
       return false;
     }
     _recordRetiredServerId(active);

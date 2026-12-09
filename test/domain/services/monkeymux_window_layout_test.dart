@@ -554,6 +554,51 @@ void main() {
       expect(controller.displayedWindows!.single.name, 'daemon-a-fresh');
     });
 
+    test('lower-epoch frame from unseen daemon is rejected without permanently retiring it', () {
+      final controller = MonkeyMuxWindowLayoutController()
+        ..applyConfirmedWindowList(
+          [_win('@1', 0, 'daemon-a', active: true)],
+          serverId: 'srv-a',
+          connectionEpoch: 2,
+          orderRevision: 10,
+          stateRevision: 10,
+        );
+
+      // Delayed epoch-1 channel opens after daemon A restarts as daemon B:
+      // frame is rejected, but srv-b must not be permanently retired.
+      final delayedEpoch1 = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'replacement-b-e1', active: true)],
+        serverId: 'srv-b',
+        connectionEpoch: 1,
+        orderRevision: 1,
+        stateRevision: 1,
+      );
+      expect(delayedEpoch1.accepted, isFalse);
+      expect(controller.activeServerId, 'srv-a');
+
+      // Fresh epoch-3 connection to replacement daemon B succeeds and retires A.
+      final freshEpoch3 = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'replacement-b-e3', active: true)],
+        serverId: 'srv-b',
+        connectionEpoch: 3,
+        orderRevision: 2,
+        stateRevision: 2,
+      );
+      expect(freshEpoch3.accepted, isTrue);
+      expect(controller.activeServerId, 'srv-b');
+      expect(controller.displayedWindows!.single.name, 'replacement-b-e3');
+
+      final lateA = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'ghost-a', active: true)],
+        serverId: 'srv-a',
+        connectionEpoch: 3,
+        orderRevision: 99,
+        stateRevision: 99,
+      );
+      expect(lateA.accepted, isFalse);
+      expect(controller.activeServerId, 'srv-b');
+    });
+
     test('rejects lower stateRevision frames at the same orderRevision', () {
       final controller = MonkeyMuxWindowLayoutController()
         ..applyConfirmedWindowList(
@@ -1102,6 +1147,143 @@ void main() {
       await stdout.close();
       await service.clearCache(session.connectionId);
       await pinError;
+    });
+
+    test('snapshot recovery publishes corrected window lists including empty lists when overtaking delayed broadcasts', () async {
+      final client = MockSshClient();
+      final installer = _MockMonkeyMuxInstaller();
+      final session = _buildSession(client, connectionId: 91004);
+      final stdout = StreamController<Uint8List>();
+      final control = MockSSHSession();
+      final stdin = _MockStreamSink();
+      final pendingListRequests = <String>[];
+
+      when(() => control.stdout).thenAnswer((_) => stdout.stream);
+      when(() => control.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => control.done).thenAnswer((_) => Completer<void>().future);
+      when(() => control.stdin).thenReturn(stdin);
+      when(stdin.close).thenAnswer((_) async {});
+      when(control.close).thenAnswer((_) {});
+      when(() => control.write(any())).thenAnswer((invocation) {
+        final bytes = invocation.positionalArguments.single as List<int>;
+        final req =
+            jsonDecode(utf8.decode(bytes).trim()) as Map<String, Object?>;
+        if (req['type'] == 'list_windows') {
+          pendingListRequests.add(req['id']! as String);
+        }
+      });
+      when(
+        () => installer.ensureInstalled(
+          session,
+          priority: any(named: 'priority'),
+        ),
+      ).thenAnswer((_) async => _fakeInstallation);
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => control);
+
+      void sendFrame(Map<String, Object?> frame) {
+        stdout.add(Uint8List.fromList(utf8.encode('${jsonEncode(frame)}\n')));
+      }
+
+      final service = MonkeyMuxService(
+        installer: installer,
+        agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+      );
+      final emitted = <TmuxWindowChangeEvent>[];
+      final sub = service
+          .watchWindowChanges(session, 'work')
+          .listen(emitted.add);
+      await pumpEventQueue();
+
+      sendFrame({
+        'type': 'hello',
+        'version': '0.1.295',
+        'serverId': 'srv-rec',
+        'orderRevision': 1,
+        'stateRevision': 1,
+        'capabilities': ['control-json-v1', 'window-layout-v1'],
+      });
+      sendFrame({
+        'type': 'window_list',
+        'status': 'ok',
+        'serverId': 'srv-rec',
+        'orderRevision': 1,
+        'stateRevision': 1,
+        'windows': [_wireWin('@1', 0, 'one', active: true)],
+      });
+      await pumpEventQueue();
+      expect(_ids((emitted.last as TmuxWindowListEvent).windows), ['@1']);
+
+      // Single-row update for an unknown window triggers snapshot recovery.
+      sendFrame({
+        'type': 'window_updated',
+        'serverId': 'srv-rec',
+        'orderRevision': 2,
+        'stateRevision': 2,
+        'window': _wireWin('@2', 1, 'two'),
+      });
+      await pumpEventQueue();
+      expect(pendingListRequests, hasLength(1));
+
+      // Recovery response overtakes the delayed rev-2 creation broadcast.
+      sendFrame({
+        'id': pendingListRequests.removeAt(0),
+        'type': 'window_list',
+        'status': 'ok',
+        'serverId': 'srv-rec',
+        'orderRevision': 3,
+        'stateRevision': 3,
+        'windows': [
+          _wireWin('@1', 0, 'one', active: true),
+          _wireWin('@2', 1, 'two'),
+        ],
+      });
+      await pumpEventQueue();
+
+      expect(emitted.last, isA<TmuxWindowListEvent>());
+      expect(_ids((emitted.last as TmuxWindowListEvent).windows), ['@1', '@2']);
+
+      // Delayed rev-2 broadcast is rejected and leaves subscribers on [@1, @2].
+      final eventCountBeforeStale = emitted.length;
+      sendFrame({
+        'type': 'window_list',
+        'status': 'ok',
+        'serverId': 'srv-rec',
+        'orderRevision': 2,
+        'stateRevision': 2,
+        'windows': [_wireWin('@1', 0, 'one', active: true)],
+      });
+      await pumpEventQueue();
+      expect(emitted.length, eventCountBeforeStale);
+
+      // Snapshot recovery returning an authoritative empty list also publishes.
+      sendFrame({
+        'type': 'window_updated',
+        'serverId': 'srv-rec',
+        'orderRevision': 4,
+        'stateRevision': 4,
+        'window': _wireWin('@3', 2, 'gone'),
+      });
+      await pumpEventQueue();
+      expect(pendingListRequests, hasLength(1));
+
+      sendFrame({
+        'id': pendingListRequests.removeAt(0),
+        'type': 'window_list',
+        'status': 'ok',
+        'serverId': 'srv-rec',
+        'orderRevision': 4,
+        'stateRevision': 4,
+        'windows': const <Map<String, Object?>>[],
+      });
+      await pumpEventQueue();
+
+      expect(emitted.last, isA<TmuxWindowListEvent>());
+      expect((emitted.last as TmuxWindowListEvent).windows, isEmpty);
+
+      await sub.cancel();
+      await stdout.close();
+      await service.clearCache(session.connectionId);
     });
   });
 

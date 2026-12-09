@@ -664,6 +664,15 @@ class MonkeyMuxService
           key,
           state.layoutController.confirmedWindows ?? response.windows,
         );
+        final displayed = result.displayed;
+        if (result.changed && displayed != null) {
+          state.observer?.emitProjectedWindowList(
+            displayed,
+            orderRevision: response.orderRevision,
+            appliedRequestId: response.appliedRequestId,
+            allowEmpty: true,
+          );
+        }
       }
     }
     return state.windows ?? response.windows;
@@ -767,14 +776,14 @@ class MonkeyMuxService
               stateRevision: stateRevision,
               appliedRequestId: appliedRequestId,
             );
-            if (result.accepted) {
-              _scheduleAgentMetadataRefresh(
-                session,
-                sessionName,
-                key,
-                state.layoutController.confirmedWindows ?? windows,
-              );
-            }
+            if (!result.accepted) return null;
+            _scheduleAgentMetadataRefresh(
+              session,
+              sessionName,
+              key,
+              state.layoutController.confirmedWindows ?? windows,
+            );
+            return result.changed ? result.displayed : null;
           },
       onWindowRemoved: (windowId) {
         String? bridgeId;
@@ -3110,7 +3119,7 @@ class _MonkeyMuxWindowChangeObserver {
     String? appliedRequestId,
   })
   onWindowList;
-  final void Function(
+  final List<TmuxWindow>? Function(
     List<TmuxWindow> windows, {
     String? serverId,
     int? connectionEpoch,
@@ -3219,11 +3228,22 @@ class _MonkeyMuxWindowChangeObserver {
     }
   }
 
-  void emitProjectedWindowList(List<TmuxWindow> windows, {int? orderRevision}) {
-    if (_disposed || _controller.isClosed || windows.isEmpty) {
+  void emitProjectedWindowList(
+    List<TmuxWindow> windows, {
+    int? orderRevision,
+    String? appliedRequestId,
+    bool allowEmpty = false,
+  }) {
+    if (_disposed || _controller.isClosed || (!allowEmpty && windows.isEmpty)) {
       return;
     }
-    _controller.add(TmuxWindowListEvent(windows, orderRevision: orderRevision));
+    _controller.add(
+      TmuxWindowListEvent(
+        windows,
+        orderRevision: orderRevision,
+        appliedRequestId: appliedRequestId,
+      ),
+    );
   }
 
   Duration _responseTimeoutFor(_MonkeyMuxControlRequest request) =>
@@ -3551,7 +3571,7 @@ class _MonkeyMuxWindowChangeObserver {
           // later unsolicited frame in the same SSH chunk (for example
           // `active_window_changed`) is applied after it rather than overwritten
           // when the Future continuation runs.
-          onSolicitedWindowList(
+          final displayed = onSolicitedWindowList(
             response.windows,
             serverId: effectiveServerId,
             connectionEpoch: _connectionEpoch,
@@ -3559,6 +3579,15 @@ class _MonkeyMuxWindowChangeObserver {
             stateRevision: response.stateRevision,
             appliedRequestId: response.appliedRequestId,
           );
+          if (displayed != null && !_controller.isClosed) {
+            _controller.add(
+              TmuxWindowListEvent(
+                displayed,
+                orderRevision: response.orderRevision,
+                appliedRequestId: response.appliedRequestId,
+              ),
+            );
+          }
         }
         pendingCommand.complete(
           response.copyWithTransport(
