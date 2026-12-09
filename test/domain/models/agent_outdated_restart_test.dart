@@ -386,4 +386,122 @@ void main() {
       );
     });
   });
+
+  group('TerminalAgentVersionBaselineTracker', () {
+    TmuxWindow plainWindow({
+      String id = '@1',
+      int panePid = 4242,
+      AgentLaunchTool? agentTool = AgentLaunchTool.claudeCode,
+      String? currentCommand = 'claude',
+      String? activeAgentSessionId = '11111111-1111-4111-8111-111111111111',
+      int? activeAgentProcessPid,
+      String? agentVersion,
+    }) => TmuxWindow(
+      index: 0,
+      id: id,
+      panePid: panePid,
+      name: currentCommand ?? 'zsh',
+      isActive: true,
+      currentCommand: currentCommand,
+      agentTool: agentTool,
+      activeAgentSessionId: activeAgentSessionId,
+      activeAgentProcessPid: activeAgentProcessPid,
+      agentVersion: agentVersion,
+      idleSeconds: 30,
+    );
+
+    test('keeps baseline across upgrades and enriches missing process pid', () {
+      final tracker = TerminalAgentVersionBaselineTracker();
+      var installed = '2.1.50';
+
+      final initial = plainWindow();
+      tracker.syncWindows([initial], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(initial), '2.1.50');
+
+      // Metadata probe fills in the foreground agent PID after initial sync.
+      final enriched = plainWindow(activeAgentProcessPid: 9100);
+      tracker.syncWindows([
+        enriched,
+      ], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(enriched), '2.1.50');
+
+      // Installed version upgrades while the same agent process keeps running.
+      installed = '2.1.55';
+      tracker.syncWindows([
+        enriched,
+      ], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(enriched), '2.1.50');
+    });
+
+    test('invalidates baseline when agent exits to shell or spawns new process pid', () {
+      final tracker = TerminalAgentVersionBaselineTracker();
+      var installed = '2.1.50';
+
+      final running = plainWindow(activeAgentProcessPid: 9100);
+      tracker.syncWindows([running], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(running), '2.1.50');
+
+      installed = '2.1.55';
+
+      // Direct restart inside the same pane changes foreground process PID
+      // without changing panePid.
+      final relaunched = plainWindow(activeAgentProcessPid: 9555);
+      expect(tracker.baselineFor(relaunched), isNull);
+      tracker.syncWindows([
+        relaunched,
+      ], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(relaunched), '2.1.55');
+
+      // Exiting back to the shell drops the baseline immediately.
+      final shell = plainWindow(
+        agentTool: null,
+        currentCommand: 'zsh',
+        activeAgentSessionId: null,
+      );
+      tracker.syncWindows([shell], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(shell), isNull);
+
+      // Relaunching after another upgrade seeds the latest version.
+      installed = '2.1.60';
+      final reopened = plainWindow(activeAgentProcessPid: 9900);
+      tracker.syncWindows([
+        reopened,
+      ], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(reopened), '2.1.60');
+    });
+
+    test('invalidates when session changes without pid, window closes, or server reports version', () {
+      final tracker = TerminalAgentVersionBaselineTracker();
+      var installed = '2.1.50';
+
+      final first = plainWindow(activeAgentSessionId: 'sess-a');
+      tracker.syncWindows([first], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(first), '2.1.50');
+
+      installed = '2.1.55';
+      final differentSession = plainWindow(activeAgentSessionId: 'sess-b');
+      expect(tracker.baselineFor(differentSession), isNull);
+      tracker.syncWindows([
+        differentSession,
+      ], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(differentSession), '2.1.55');
+
+      // Closing the window prunes its entry.
+      tracker.syncWindows(const [], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(differentSession), isNull);
+
+      // Authoritative agentVersion from MonkeyMux clears plain-tmux baseline.
+      tracker.syncWindows([
+        differentSession,
+      ], installedVersionForTool: (_) => '2.1.50');
+      final withServerVersion = plainWindow(
+        activeAgentSessionId: 'sess-b',
+        agentVersion: '2.1.50',
+      );
+      tracker.syncWindows([
+        withServerVersion,
+      ], installedVersionForTool: (_) => '2.1.55');
+      expect(tracker.baselineFor(differentSession), isNull);
+    });
+  });
 }

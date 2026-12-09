@@ -1377,10 +1377,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   AgentLaunchTool? _remoteMuxStartupTool;
   Timer? _agentUpdateCheckTimer;
   TmuxWindow? _activeTerminalMuxWindow;
+  List<TmuxWindow> _terminalMuxWindows = const <TmuxWindow>[];
   int? _terminalOutdatedConnectionId;
   final Map<String, String> _terminalInstalledAgentVersions =
       <String, String>{};
-  final Map<String, String> _terminalBaselineAgentVersions = <String, String>{};
+  final _terminalBaselineTracker = TerminalAgentVersionBaselineTracker();
   String? _dismissedTerminalOutdatedOfferKey;
   bool _restartingTerminalWindow = false;
   StreamSubscription<({int connectionId, Map<String, String> versions})>?
@@ -15490,28 +15491,34 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (changed) {
       final session = _activeSession();
       if (session != null) {
-        _seedTerminalBaselineIfNeeded(_activeTerminalMuxWindow);
+        _syncTerminalBaselines();
       }
       setState(() {});
     }
   }
 
-  String _terminalBaselineKey(TmuxWindow window, AgentLaunchTool tool) =>
-      '${window.stableKey}:${window.panePid ?? 0}:${tool.name}';
+  String? _installedVersionForTerminalTool(AgentLaunchTool tool) {
+    final definition = agentCliRuntimeDefinitionForTool(tool);
+    if (definition == null) return null;
+    return _terminalInstalledAgentVersions[definition.id];
+  }
 
-  void _seedTerminalBaselineIfNeeded(TmuxWindow? window) {
-    if (window == null || window.isNativeAcp || window.agentVersion != null) {
+  void _syncTerminalBaselines() {
+    if (_terminalMuxWindows.isNotEmpty) {
+      _terminalBaselineTracker.syncWindows(
+        _terminalMuxWindows,
+        installedVersionForTool: _installedVersionForTerminalTool,
+      );
       return;
     }
-    final tool = window.foregroundAgentTool;
-    if (tool == null) return;
-    final definition = agentCliRuntimeDefinitionForTool(tool);
-    if (definition == null) return;
-    final installed = _terminalInstalledAgentVersions[definition.id];
-    if (installed == null) return;
-    _terminalBaselineAgentVersions.putIfAbsent(
-      _terminalBaselineKey(window, tool),
-      () => installed,
+    final active = _activeTerminalMuxWindow;
+    if (active == null) return;
+    final tool = active.foregroundAgentTool;
+    _terminalBaselineTracker.syncWindow(
+      active,
+      installedVersion: tool == null
+          ? null
+          : _installedVersionForTerminalTool(tool),
     );
   }
 
@@ -15537,12 +15544,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_terminalOutdatedConnectionId != session.connectionId) {
       _terminalOutdatedConnectionId = session.connectionId;
       _terminalInstalledAgentVersions.clear();
-      _terminalBaselineAgentVersions.clear();
+      _terminalBaselineTracker.clear();
       _dismissedTerminalOutdatedOfferKey = null;
     }
+    _terminalMuxWindows = windows;
     final active = activeTmuxWindow(windows);
     final activeChanged = _activeTerminalMuxWindow != active;
     _activeTerminalMuxWindow = active;
+    _terminalBaselineTracker.syncWindows(
+      windows,
+      installedVersionForTool: _installedVersionForTerminalTool,
+    );
     _evaluateAndProbeActiveTerminalWindow(session, active);
     if (activeChanged && mounted && _connectionId == session.connectionId) {
       setState(() {});
@@ -15581,7 +15593,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (cached != null) {
       _terminalInstalledAgentVersions[definition.id] = cached;
     }
-    _seedTerminalBaselineIfNeeded(active);
+    _syncTerminalBaselines();
 
     if (isTerminalWindowIdleForRestart(active)) {
       final connectionId = session.connectionId;
@@ -15599,7 +15611,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               final changed =
                   _terminalInstalledAgentVersions[definition.id] != probed;
               _terminalInstalledAgentVersions[definition.id] = probed;
-              _seedTerminalBaselineIfNeeded(_activeTerminalMuxWindow);
+              _syncTerminalBaselines();
               if (changed) {
                 setState(() {});
               }
@@ -15664,11 +15676,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final tool = active.foregroundAgentTool;
     if (tool == null) return null;
-    final definition = agentCliRuntimeDefinitionForTool(tool);
-    if (definition == null) return null;
-    final installed = _terminalInstalledAgentVersions[definition.id];
-    final baseline =
-        _terminalBaselineAgentVersions[_terminalBaselineKey(active, tool)];
+    final installed = _installedVersionForTerminalTool(tool);
+    final baseline = _terminalBaselineTracker.baselineFor(active);
     final offer = evaluateTerminalWindowOutdatedRestart(
       window: active,
       installedVersion: installed,
@@ -15688,14 +15697,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final session = _activeSession();
     final sessionName = _tmuxSessionName;
     final active = _activeTerminalMuxWindow;
+    final currentOffer = _currentTerminalOutdatedRestartOffer();
     if (session == null ||
         sessionName == null ||
         sessionName.trim().isEmpty ||
         active == null ||
-        active.isNativeAcp) {
+        active.isNativeAcp ||
+        currentOffer == null ||
+        currentOffer.dismissalKey != offer.dismissalKey) {
       return;
     }
-    final tool = active.foregroundAgentTool;
     setState(() => _restartingTerminalWindow = true);
     try {
       TmuxWindow? restartedWindow;
@@ -15716,11 +15727,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           extraFlags: _activeTmuxExtraFlags,
         );
       }
-      if (tool != null) {
-        _terminalBaselineAgentVersions.remove(
-          _terminalBaselineKey(active, tool),
-        );
-      }
+      _terminalBaselineTracker.invalidateWindow(active.stableKey);
       if (!mounted) return;
       setState(() {
         if (restartedWindow != null) {

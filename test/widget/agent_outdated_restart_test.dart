@@ -116,6 +116,7 @@ Widget _wrapChat(
   SshService? sshService,
   bool embedded = false,
   ValueChanged<AcpSessionKey>? onSessionChanged,
+  void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
 }) {
   final effectiveAgentManagement =
       agentManagement ?? _FakeAgentManagementService();
@@ -139,6 +140,7 @@ Widget _wrapChat(
         embedded: embedded,
         connectOnMount: false,
         onSessionChanged: onSessionChanged,
+        onSessionRekeyed: onSessionRekeyed,
       ),
     ),
   );
@@ -260,13 +262,17 @@ void main() {
 
   group('AgentChatScreen /restart and outdated banner', () {
     testWidgets(
-      '/restart restarts a resumable idle session and notifies host',
+      '/restart rekeys embedded host immediately on publish and resumes session',
       (tester) async {
         final oldKey = _key();
         final nextKey = _key(bridgeId: 'fedcba9876543210fedcba9876543210');
+        final gate = Completer<void>();
         final manager = FakeAcpSessionManager(sessions: [_session(key: oldKey)])
+          ..restartPublishedKey = nextKey
+          ..restartSessionGate = gate
           ..restartSessionState = _session(key: nextKey, version: '0.0.415');
         final changed = <AcpSessionKey>[];
+        final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
 
         await tester.pumpWidget(
           _wrapChat(
@@ -274,6 +280,54 @@ void main() {
             key: oldKey,
             embedded: true,
             onSessionChanged: changed.add,
+            onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await _sendDraft(tester, '/restart');
+        await tester.pump();
+
+        // Embedded host is rekeyed in place as soon as the new session is
+        // published, before restart completion.
+        expect(rekeyed, [(oldKey, nextKey)]);
+        expect(changed, isEmpty);
+
+        gate.complete();
+        await tester.pumpAndSettle();
+
+        expect(manager.restartedSessions, [oldKey]);
+        expect(manager.sentPrompts, isEmpty);
+        expect(rekeyed, [(oldKey, nextKey)]);
+        expect(changed, isEmpty);
+        expect(find.text('Restarted Copilot CLI (0.0.415).'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '/restart failure after publish shows setup failure with retry on new key',
+      (tester) async {
+        final oldKey = _key();
+        final nextKey = _key(bridgeId: '11223344556677881122334455667788');
+        const error = AcpSessionError(
+          kind: AcpSessionErrorKind.protocol,
+          message: 'Session load failed.',
+        );
+        final manager = FakeAcpSessionManager(sessions: [_session(key: oldKey)])
+          ..restartPublishedKey = nextKey
+          ..restartSessionError = error;
+        manager.setupFailures[nextKey.value] = const AcpSetupFailure(
+          providerLabel: 'Copilot CLI',
+          error: error,
+        );
+        final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
+
+        await tester.pumpWidget(
+          _wrapChat(
+            manager,
+            key: oldKey,
+            embedded: true,
+            onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
           ),
         );
         await tester.pumpAndSettle();
@@ -281,10 +335,9 @@ void main() {
         await _sendDraft(tester, '/restart');
         await tester.pumpAndSettle();
 
-        expect(manager.restartedSessions, [oldKey]);
-        expect(manager.sentPrompts, isEmpty);
-        expect(changed, [nextKey]);
-        expect(find.text('Restarted Copilot CLI (0.0.415).'), findsOneWidget);
+        expect(rekeyed, [(oldKey, nextKey)]);
+        expect(find.text('Session load failed.'), findsOneWidget);
+        expect(find.text('Retry'), findsOneWidget);
       },
     );
 

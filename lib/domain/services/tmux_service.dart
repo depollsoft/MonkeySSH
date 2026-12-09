@@ -63,6 +63,7 @@ class _TmuxExecChannelCoolingDownException implements Exception {
 typedef _ActiveAgentSessionMetadata = ({
   AgentLaunchTool tool,
   String sessionId,
+  int? processPid,
   String? title,
   AgentSessionConfidence confidence,
 });
@@ -1117,7 +1118,8 @@ class TmuxService implements RemoteMultiplexerService {
           if (panePid != null && foregroundAgentTool == null) {
             if (window.activeAgentSessionId != null ||
                 window.agentSessionTitle != null ||
-                window.activeAgentSessionConfidence != null) {
+                window.activeAgentSessionConfidence != null ||
+                window.activeAgentProcessPid != null) {
               changed = true;
               return window.copyWith(clearActiveAgentSessionMetadata: true);
             }
@@ -1129,7 +1131,8 @@ class TmuxService implements RemoteMultiplexerService {
               metadata.tool != foregroundAgentTool) {
             if (window.activeAgentSessionId != null ||
                 window.agentSessionTitle != null ||
-                window.activeAgentSessionConfidence != null) {
+                window.activeAgentSessionConfidence != null ||
+                window.activeAgentProcessPid != null) {
               changed = true;
               return window.copyWith(clearActiveAgentSessionMetadata: true);
             }
@@ -1141,7 +1144,8 @@ class TmuxService implements RemoteMultiplexerService {
                 refreshedPanePids.contains(panePid) &&
                 (window.activeAgentSessionId != null ||
                     window.agentSessionTitle != null ||
-                    window.activeAgentSessionConfidence != null)) {
+                    window.activeAgentSessionConfidence != null ||
+                    window.activeAgentProcessPid != null)) {
               if (window.activeAgentSessionConfidence ==
                   AgentSessionConfidence.high) {
                 return window;
@@ -1153,15 +1157,19 @@ class TmuxService implements RemoteMultiplexerService {
           }
           if (window.activeAgentSessionId == metadata.sessionId &&
               window.agentSessionTitle == metadata.title &&
-              window.activeAgentSessionConfidence == metadata.confidence) {
+              window.activeAgentSessionConfidence == metadata.confidence &&
+              window.activeAgentProcessPid == metadata.processPid) {
             return window;
           }
           changed = true;
-          return window.copyWith(
-            activeAgentSessionId: metadata.sessionId,
-            agentSessionTitle: metadata.title,
-            activeAgentSessionConfidence: metadata.confidence,
-          );
+          return window
+              .copyWith(clearActiveAgentSessionMetadata: true)
+              .copyWith(
+                activeAgentSessionId: metadata.sessionId,
+                agentSessionTitle: metadata.title,
+                activeAgentSessionConfidence: metadata.confidence,
+                activeAgentProcessPid: metadata.processPid,
+              );
         })
         .toList(growable: false);
     return (windows: changed ? enriched : windows, changed: changed);
@@ -1902,9 +1910,16 @@ class TmuxService implements RemoteMultiplexerService {
         ? resumeCommand
         : '$resumeCommand || $launchCommand';
     final cwd = window.currentPath?.trim();
+    // Pass an explicit login-shell command so panes created directly with an
+    // agent command (`tmux new-window claude`) respawn into a fresh shell
+    // rather than rerunning their original pane_start_command ahead of
+    // send-keys.
+    const loginShellCommand =
+        r's="${SHELL:-/bin/sh}"; [ -x "$s" ] || s=/bin/sh; exec "$s" -l';
     final parts = <String>[
       'respawn-pane -k -t $target',
       if (cwd != null && cwd.isNotEmpty) '-c ${shellEscapePosix(cwd)}',
+      shellEscapePosix(loginShellCommand),
     ];
     DiagnosticsLogService.instance.info(
       'tmux.action',
@@ -5675,6 +5690,7 @@ Map<
   ({
     AgentLaunchTool tool,
     String sessionId,
+    int? processPid,
     String? title,
     AgentSessionConfidence confidence,
   })
@@ -5686,6 +5702,7 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
       ({
         AgentLaunchTool tool,
         String sessionId,
+        int? processPid,
         String? title,
         AgentSessionConfidence confidence,
       })
@@ -5698,6 +5715,7 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
         ({
           AgentLaunchTool tool,
           String sessionId,
+          int? processPid,
           String? title,
           AgentSessionConfidence confidence,
         })
@@ -5713,6 +5731,10 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
     final sessionId = _activeSessionMetadataField(fields[1]);
     if (sessionId.isEmpty) continue;
 
+    final parsedProcessPid = int.tryParse(fields[2].trim());
+    final processPid = parsedProcessPid != null && parsedProcessPid > 0
+        ? parsedProcessPid
+        : null;
     final panePid = int.tryParse(fields[3].trim());
     if (panePid == null || !panePids.contains(panePid)) continue;
 
@@ -5723,6 +5745,7 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
     final metadata = (
       tool: tool,
       sessionId: sessionId,
+      processPid: processPid,
       title: title,
       confidence: confidence,
     );

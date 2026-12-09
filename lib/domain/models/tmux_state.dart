@@ -99,6 +99,7 @@ class TmuxWindow {
     this.agentModelProvider,
     this.agentSessionTitle,
     this.activeAgentSessionConfidence,
+    this.activeAgentProcessPid,
     this.agentVersion,
     this.agentResumable,
     this.nativeAcpBridgeId,
@@ -216,6 +217,10 @@ class TmuxWindow {
 
   /// Confidence level for [activeAgentSessionId] and [agentSessionTitle].
   final AgentSessionConfidence? activeAgentSessionConfidence;
+
+  /// Foreground coding-agent process ID observed from process metadata, if
+  /// available.
+  final int? activeAgentProcessPid;
 
   /// Running version of the foreground coding-agent CLI process, when reported
   /// by the multiplexer.
@@ -336,6 +341,7 @@ class TmuxWindow {
     String? activeAgentSessionId,
     String? agentSessionTitle,
     AgentSessionConfidence? activeAgentSessionConfidence,
+    int? activeAgentProcessPid,
     String? agentVersion,
     bool? agentResumable,
     bool clearActiveAgentSessionMetadata = false,
@@ -363,6 +369,9 @@ class TmuxWindow {
     activeAgentSessionConfidence: clearActiveAgentSessionMetadata
         ? null
         : activeAgentSessionConfidence ?? this.activeAgentSessionConfidence,
+    activeAgentProcessPid: clearActiveAgentSessionMetadata
+        ? null
+        : activeAgentProcessPid ?? this.activeAgentProcessPid,
     agentVersion: agentVersion ?? this.agentVersion,
     agentResumable: agentResumable ?? this.agentResumable,
     agentModelProvider: agentModelProvider,
@@ -702,6 +711,7 @@ class TmuxWindow {
           agentModelProvider == other.agentModelProvider &&
           agentSessionTitle == other.agentSessionTitle &&
           activeAgentSessionConfidence == other.activeAgentSessionConfidence &&
+          activeAgentProcessPid == other.activeAgentProcessPid &&
           agentVersion == other.agentVersion &&
           agentResumable == other.agentResumable &&
           nativeAcpBridgeId == other.nativeAcpBridgeId &&
@@ -735,6 +745,7 @@ class TmuxWindow {
     agentModelProvider,
     agentSessionTitle,
     activeAgentSessionConfidence,
+    activeAgentProcessPid,
     agentVersion,
     agentResumable,
     nativeAcpBridgeId,
@@ -862,7 +873,20 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
   TmuxWindow existing,
   TmuxWindow updated,
 ) {
-  if (updated.hasUnsupportedAgentTool || updated.agentSessionTitle != null) {
+  if (updated.hasUnsupportedAgentTool) {
+    return updated;
+  }
+  if (updated.agentSessionTitle != null) {
+    if (updated.activeAgentProcessPid == null &&
+        existing.activeAgentProcessPid != null &&
+        existing.panePid == updated.panePid &&
+        existing.foregroundAgentTool == updated.foregroundAgentTool &&
+        (updated.activeAgentSessionId == null ||
+            updated.activeAgentSessionId == existing.activeAgentSessionId)) {
+      return updated.copyWith(
+        activeAgentProcessPid: existing.activeAgentProcessPid,
+      );
+    }
     return updated;
   }
   // MonkeyMux snapshots can report the live session ID but omit its title,
@@ -870,7 +894,10 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
   // session so each snapshot does not switch the UI back to the terminal
   // title. The probe always reports a session ID with a title. A title
   // without one came from the snapshot itself, so its absence clears it.
-  if (existing.activeAgentSessionId == null) return updated;
+  if (existing.activeAgentSessionId == null &&
+      existing.activeAgentProcessPid == null) {
+    return updated;
+  }
   if (updated.activeAgentSessionId != null &&
       updated.activeAgentSessionId != existing.activeAgentSessionId) {
     return updated;
@@ -885,6 +912,8 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
     activeAgentSessionConfidence:
         updated.activeAgentSessionConfidence ??
         existing.activeAgentSessionConfidence,
+    activeAgentProcessPid:
+        updated.activeAgentProcessPid ?? existing.activeAgentProcessPid,
   );
 }
 

@@ -168,6 +168,158 @@ AgentOutdatedRestartOffer? evaluateTerminalWindowOutdatedRestart({
     runningVersion: running,
     installedVersion: installed,
     dismissalKey:
-        'term:${window.stableKey}:${window.panePid ?? 0}:$running->$installed',
+        'term:${window.stableKey}:${window.panePid ?? 0}:${tool.name}:'
+        '${window.activeAgentProcessPid ?? 0}:$running->$installed',
   );
+}
+
+@immutable
+final class _TerminalAgentBaselineEntry {
+  const _TerminalAgentBaselineEntry({
+    required this.panePid,
+    required this.tool,
+    required this.agentProcessPid,
+    required this.sessionId,
+    required this.version,
+  });
+
+  final int? panePid;
+  final AgentLaunchTool tool;
+  final int? agentProcessPid;
+  final String? sessionId;
+  final String version;
+}
+
+/// Tracks best-effort running-version baselines for plain-tmux agent windows
+/// (where the multiplexer does not report the agent's exact running version).
+///
+/// Baselines are invalidated whenever a window closes, returns to a non-agent
+/// shell, switches tools, changes pane PID, spawns a new foreground agent
+/// process PID, or (when no process PID is available) switches session IDs.
+final class TerminalAgentVersionBaselineTracker {
+  final Map<String, _TerminalAgentBaselineEntry> _entries =
+      <String, _TerminalAgentBaselineEntry>{};
+
+  /// Drops all tracked baselines (for example when switching SSH connections).
+  void clear() => _entries.clear();
+
+  /// Removes any baseline stored for [windowStableKey].
+  void invalidateWindow(String windowStableKey) =>
+      _entries.remove(windowStableKey);
+
+  /// Reconciles baselines against the full [windows] snapshot, pruning closed
+  /// windows and updating or clearing entries for every open window.
+  void syncWindows(
+    Iterable<TmuxWindow> windows, {
+    required String? Function(AgentLaunchTool tool) installedVersionForTool,
+  }) {
+    final openKeys = <String>{};
+    for (final window in windows) {
+      openKeys.add(window.stableKey);
+      final tool = window.foregroundAgentTool;
+      syncWindow(
+        window,
+        installedVersion: tool == null ? null : installedVersionForTool(tool),
+      );
+    }
+    _entries.removeWhere((key, _) => !openKeys.contains(key));
+  }
+
+  /// Updates the baseline entry for a single [window].
+  void syncWindow(TmuxWindow window, {required String? installedVersion}) {
+    final key = window.stableKey;
+    final tool = window.foregroundAgentTool;
+    if (window.isNativeAcp || window.agentVersion != null || tool == null) {
+      _entries.remove(key);
+      return;
+    }
+
+    final processPid = window.activeAgentProcessPid;
+    final sessionId = _normalizedSessionId(window.agentSessionId);
+    final existing = _entries[key];
+    if (existing != null) {
+      final sameProcess = _matchesTrackedProcess(
+        existing,
+        panePid: window.panePid,
+        tool: tool,
+        processPid: processPid,
+        sessionId: sessionId,
+      );
+      if (sameProcess) {
+        if ((existing.agentProcessPid == null && processPid != null) ||
+            (existing.sessionId == null && sessionId != null)) {
+          _entries[key] = _TerminalAgentBaselineEntry(
+            panePid: existing.panePid,
+            tool: existing.tool,
+            agentProcessPid: existing.agentProcessPid ?? processPid,
+            sessionId: existing.sessionId ?? sessionId,
+            version: existing.version,
+          );
+        }
+        return;
+      }
+      _entries.remove(key);
+    }
+
+    final normalizedInstalled = parseAgentVersion(installedVersion ?? '');
+    if (normalizedInstalled == null) return;
+    _entries[key] = _TerminalAgentBaselineEntry(
+      panePid: window.panePid,
+      tool: tool,
+      agentProcessPid: processPid,
+      sessionId: sessionId,
+      version: normalizedInstalled,
+    );
+  }
+
+  /// Returns the tracked baseline version for [window] when its current
+  /// process still matches the tracked entry, or `null` otherwise.
+  String? baselineFor(TmuxWindow window) {
+    final tool = window.foregroundAgentTool;
+    if (window.isNativeAcp || window.agentVersion != null || tool == null) {
+      return null;
+    }
+    final existing = _entries[window.stableKey];
+    if (existing == null) return null;
+    if (!_matchesTrackedProcess(
+      existing,
+      panePid: window.panePid,
+      tool: tool,
+      processPid: window.activeAgentProcessPid,
+      sessionId: _normalizedSessionId(window.agentSessionId),
+    )) {
+      return null;
+    }
+    return existing.version;
+  }
+
+  static bool _matchesTrackedProcess(
+    _TerminalAgentBaselineEntry existing, {
+    required int? panePid,
+    required AgentLaunchTool tool,
+    required int? processPid,
+    required String? sessionId,
+  }) {
+    if (existing.panePid != panePid || existing.tool != tool) {
+      return false;
+    }
+    if (existing.agentProcessPid != null &&
+        processPid != null &&
+        existing.agentProcessPid != processPid) {
+      return false;
+    }
+    if (existing.agentProcessPid == null &&
+        processPid == null &&
+        existing.sessionId != null &&
+        sessionId != null &&
+        existing.sessionId != sessionId) {
+      return false;
+    }
+    return true;
+  }
+
+  static String? _normalizedSessionId(String? value) {
+    final trimmed = value?.trim();
+    return trimmed == null || trimmed.isEmpty ? null : trimmed;
+  }
 }

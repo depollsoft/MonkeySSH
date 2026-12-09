@@ -232,18 +232,22 @@ abstract interface class AcpBridgeConnector {
 /// live MonkeyMux workspace ACP bridge window in place without dropping the
 /// workspace window count to zero.
 abstract interface class AcpInPlaceBridgeReplacementConnector {
-  /// Clears any cached remote executable paths for [hostId] so a restarted
-  /// bridge resolves the currently installed binary even when falling back to
-  /// stop-and-start.
-  Future<void> invalidateExecutableCache(int hostId);
+  /// Clears cached remote executable lookups for [hostId] and re-resolves
+  /// approved built-in launch commands so restarts pick up newly installed
+  /// binaries on both in-place replacement and stop-and-start fallback.
+  Future<List<String>> resolveRestartLaunchArgv({
+    required int hostId,
+    required String providerId,
+    required List<String> launchArgv,
+  });
 
   /// Whether [hostId]'s active MonkeyMux workspace supports atomic in-place
   /// bridge replacement.
   Future<bool> supportsInPlaceBridgeReplacement(int hostId);
 
   /// Stops [replaceBridgeId] and starts a fresh bridge in the same workspace
-  /// window slot, refreshing executable discovery so a newly installed agent
-  /// binary is picked up.
+  /// window slot, refreshing executable discovery when [refreshExecutable] is
+  /// true so a newly installed agent binary is picked up.
   Future<MonkeyMuxAcpBridgeStartResult> replaceBridge({
     required int hostId,
     required String replaceBridgeId,
@@ -252,6 +256,7 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool refreshExecutable = true,
   });
 }
 
@@ -321,13 +326,23 @@ final class MonkeyMuxAcpBridgeConnector
   }
 
   @override
-  Future<void> invalidateExecutableCache(int hostId) async {
-    try {
-      final session = await _sessionResolver(hostId);
+  Future<List<String>> resolveRestartLaunchArgv({
+    required int hostId,
+    required String providerId,
+    required List<String> launchArgv,
+  }) async {
+    final session = await _sessionResolver(hostId);
+    final builtin = acpBuiltinProviderForId(providerId);
+    if (builtin == null) {
       invalidateAcpRemoteExecutables(session);
-    } on Object {
-      // Best-effort cache invalidation.
+      return launchArgv;
     }
+    return resolveBuiltinAcpRestartLaunchArgv(
+      session,
+      builtin,
+      launchArgv,
+      monkeyMux: _monkeyMux,
+    );
   }
 
   @override
@@ -353,22 +368,17 @@ final class MonkeyMuxAcpBridgeConnector
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool refreshExecutable = true,
   }) async {
     final session = await _sessionResolver(hostId);
-    invalidateAcpRemoteExecutables(session);
     final builtin = acpBuiltinProviderForId(providerId);
-    final command =
-        builtin != null &&
-            (builtin.supportCheck?.failClosed ?? false) &&
-            launchArgv.firstOrNull == builtin.launchCommand.executable
-        ? [
-            await resolveBuiltinAcpExecutable(
-              session,
-              builtin,
-              monkeyMux: _monkeyMux,
-            ),
-            ...launchArgv.skip(1),
-          ]
+    final command = builtin != null && refreshExecutable
+        ? await resolveBuiltinAcpRestartLaunchArgv(
+            session,
+            builtin,
+            launchArgv,
+            monkeyMux: _monkeyMux,
+          )
         : launchArgv;
     return _bridgeService.start(
       session: session,

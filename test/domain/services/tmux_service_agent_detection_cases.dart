@@ -713,6 +713,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
           ({
             AgentLaunchTool tool,
             String sessionId,
+            int? processPid,
             String? title,
             AgentSessionConfidence confidence,
           })?

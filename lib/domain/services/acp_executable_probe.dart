@@ -1,6 +1,9 @@
 import 'dart:convert';
 
+import 'package:collection/collection.dart';
+
 import '../models/acp_provider.dart';
+import '../models/command_names.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_service.dart';
@@ -130,8 +133,11 @@ Future<Map<String, String>> loadAcpRemoteExecutables(
 ///
 /// The whole entry is dropped, not emptied: a lookup still running started
 /// before the install, and must neither be joined nor fill the new entry.
+/// Cached ACP support verifications are cleared alongside the path map so an
+/// upgraded binary is re-checked.
 void invalidateAcpRemoteExecutables(SshSession session) {
   _acpExecutableProbeCaches[session] = null;
+  _acpSupportedExecutables[session] = null;
 }
 
 /// Whether the last lookup for [session] ran to completion. When it did not,
@@ -353,4 +359,135 @@ Future<String> resolveBuiltinAcpExecutable(
         probeFailed ||
         (!installed && !acpRemoteExecutableProbeCompleted(session)),
   );
+}
+
+const _acpLaunchArgsEquality = ListEquality<String>();
+
+/// Re-resolves the executable in [launchArgv] for a built-in ACP [provider]
+/// after clearing cached lookups, while preserving approved profile, YOLO, and
+/// base arguments.
+///
+/// Non-approved or custom commands are returned unchanged. Fail-closed
+/// providers propagate [AcpProviderSupportUnavailable] when no verified binary
+/// can be resolved; other built-ins fall back to [launchArgv] when a refresh
+/// probe fails or finds no candidate.
+Future<List<String>> resolveBuiltinAcpRestartLaunchArgv(
+  SshSession? session,
+  AcpBuiltinProvider provider,
+  List<String> launchArgv, {
+  MonkeyMuxService? monkeyMux,
+  bool invalidateCache = true,
+  Future<Map<String, String>> Function()? loadExecutables,
+  Future<String> Function(Map<String, String> found)? resolveExecutable,
+}) async {
+  if (launchArgv.isEmpty) return launchArgv;
+  final current = AcpLaunchCommand(
+    executable: launchArgv.first,
+    arguments: launchArgv.sublist(1),
+  );
+  final fallback = provider.adapterFallbackCommand;
+  final isFallbackMatch =
+      fallback != null &&
+      (current == fallback ||
+          (isApprovedAcpBuiltinLaunchOverride(provider, current) &&
+              _acpLaunchArgsEquality.equals(
+                current.arguments,
+                fallback.arguments,
+              ) &&
+              normalizeCommandBasename(
+                    current.executable.replaceAll(r'\', '/').split('/').last,
+                  )?.toLowerCase() ==
+                  fallback.executable.toLowerCase()));
+  final isCandidateMatch =
+      !isFallbackMatch &&
+      (isApprovedAcpBuiltinLaunchOverride(provider, current) ||
+          (current.executable == provider.launchCommand.executable &&
+              isApprovedAcpBuiltinLaunchOverride(
+                provider,
+                AcpLaunchCommand(
+                  executable: '/${current.executable}',
+                  arguments: current.arguments,
+                ),
+              )));
+  if (!isFallbackMatch && !isCandidateMatch) {
+    return launchArgv;
+  }
+
+  if (invalidateCache && session != null) {
+    invalidateAcpRemoteExecutables(session);
+  }
+
+  final failClosed = provider.supportCheck?.failClosed ?? false;
+  Map<String, String> found;
+  try {
+    found = loadExecutables != null
+        ? await loadExecutables()
+        : await loadAcpRemoteExecutables(session!, monkeyMux: monkeyMux);
+  } on Object {
+    if (failClosed) {
+      throw AcpProviderSupportUnavailable(
+        provider: provider,
+        probeFailed: true,
+      );
+    }
+    return launchArgv;
+  }
+
+  Future<String> resolveFromFound() => resolveExecutable != null
+      ? resolveExecutable(found)
+      : resolveBuiltinAcpExecutable(
+          session!,
+          provider,
+          monkeyMux: monkeyMux,
+          preloadedExecutables: found,
+        );
+
+  if (isFallbackMatch) {
+    try {
+      final resolved = await resolveFromFound();
+      final candidate = AcpLaunchCommand(
+        executable: resolved,
+        arguments: provider.launchCommand.arguments,
+      );
+      if (isApprovedAcpBuiltinLaunchOverride(provider, candidate)) {
+        return candidate.argv;
+      }
+    } on AcpProviderSupportUnavailable {
+      // No directly installed candidate is available; keep using the adapter
+      // fallback and refresh its executable path if present.
+    }
+    final refreshedFallback = found[fallback.executable];
+    if (refreshedFallback != null && refreshedFallback.isNotEmpty) {
+      final candidate = AcpLaunchCommand(
+        executable: refreshedFallback,
+        arguments: fallback.arguments,
+      );
+      if (isApprovedAcpBuiltinLaunchOverride(provider, candidate)) {
+        return candidate.argv;
+      }
+    }
+    return launchArgv;
+  }
+
+  try {
+    final resolved = await resolveFromFound();
+    final withCurrentArgs = AcpLaunchCommand(
+      executable: resolved,
+      arguments: current.arguments,
+    );
+    if (isApprovedAcpBuiltinLaunchOverride(provider, withCurrentArgs)) {
+      return withCurrentArgs.argv;
+    }
+    final withBaseArgs = AcpLaunchCommand(
+      executable: resolved,
+      arguments: provider.launchCommand.arguments,
+    );
+    if (isApprovedAcpBuiltinLaunchOverride(provider, withBaseArgs)) {
+      return withBaseArgs.argv;
+    }
+    return launchArgv;
+  } on AcpProviderSupportUnavailable {
+    if (failClosed) rethrow;
+    return launchArgv;
+  }
 }

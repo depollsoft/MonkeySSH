@@ -29,6 +29,7 @@ part 'monkeymux_service_demo.dart';
 typedef _MonkeyMuxAgentSessionMetadata = ({
   AgentLaunchTool tool,
   String sessionId,
+  int? processPid,
   String? title,
   AgentSessionConfidence confidence,
 });
@@ -2349,7 +2350,8 @@ class _MonkeyMuxSessionState {
         }
         if (window.activeAgentSessionId == metadata.sessionId &&
             window.agentSessionTitle == metadata.title &&
-            window.activeAgentSessionConfidence == metadata.confidence) {
+            window.activeAgentSessionConfidence == metadata.confidence &&
+            window.activeAgentProcessPid == metadata.processPid) {
           return window;
         }
         changed = true;
@@ -2359,6 +2361,7 @@ class _MonkeyMuxSessionState {
               activeAgentSessionId: metadata.sessionId,
               agentSessionTitle: metadata.title,
               activeAgentSessionConfidence: metadata.confidence,
+              activeAgentProcessPid: metadata.processPid,
             );
       })
       .toList(growable: false);

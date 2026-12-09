@@ -487,6 +487,10 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Optional error returned by [restartSession].
   AcpSessionError? restartSessionError;
 
+  /// Optional key published via `onSessionPublished` before [restartSessionGate]
+  /// completes (and retained if [restartSessionError] fails after publish).
+  AcpSessionKey? restartPublishedKey;
+
   /// Optional gate delaying completion of [restartSession].
   Completer<void>? restartSessionGate;
 
@@ -504,23 +508,30 @@ class FakeAcpSessionManager extends AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     restartedSessions.add(key);
+    final publishedKey = restartPublishedKey ?? restartSessionState?.key;
+    final remaining = _current.sessions
+        .where((session) => session.key != key)
+        .toList();
+    if (restartPublishedKey != null) {
+      emit(AcpSessionManagerState(sessions: remaining));
+      onSessionPublished?.call(restartPublishedKey!);
+    }
     final gate = restartSessionGate;
     if (gate != null) {
       await gate.future;
     }
     final error = restartSessionError;
     if (error != null) {
-      return AcpSessionLaunchFailed(key, error);
+      return AcpSessionLaunchFailed(publishedKey ?? key, error);
     }
     final next = restartSessionState;
     if (next == null) {
       return AcpSessionLaunchStarted(key);
     }
-    final remaining = _current.sessions
-        .where((session) => session.key != key)
-        .toList();
     emit(AcpSessionManagerState(sessions: [...remaining, next]));
-    onSessionPublished?.call(next.key);
+    if (restartPublishedKey == null) {
+      onSessionPublished?.call(next.key);
+    }
     return AcpSessionLaunchStarted(next.key);
   }
 

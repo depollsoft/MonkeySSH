@@ -4794,15 +4794,38 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       _showSnack('Wait for the current turn to finish before restarting.');
       return;
     }
+    final router = GoRouter.maybeOf(context);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
     final providerLabel = session.providerLabel;
-    final key = _key;
+    final oldKey = _key;
+    AcpSessionKey? publishedKey;
+    var providerCommandRequested = false;
+    AcpTerminalAuthLaunch? terminalSignIn;
+    AcpSessionErrorKind? providerAuthErrorKind;
+
+    void follow(AcpSessionKey next) {
+      publishedKey = next;
+      if (!mounted || _key != oldKey) return;
+      final nextSession = manager.state.byKeyValue(next.value);
+      setState(() {
+        _dismissedOutdatedOfferKey = null;
+        _moveTo(next, nextSession);
+      });
+      if (widget.embedded) widget.onSessionRekeyed?.call(oldKey, next);
+    }
+
     setState(() => _restartingSession = true);
     _composer.sendingPaused = true;
     final AcpSessionLaunchResult restarted;
     try {
       restarted = await manager.restartSession(
-        key,
-        chooseAuthentication: acpAuthenticationChooser(context),
+        oldKey,
+        chooseAuthentication: acpAuthenticationChooser(
+          context,
+          offerProviderCommand: _hasProviderSignInCommand,
+          onProviderCommand: () => providerCommandRequested = true,
+        ),
+        onSessionPublished: follow,
       );
     } finally {
       if (mounted) {
@@ -4810,7 +4833,56 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
       }
       _composer.sendingPaused = false;
     }
+
+    if (mounted && restarted is AcpSessionLaunchFailed) {
+      if (restarted.terminalAuthentication case final signIn?) {
+        terminalSignIn = signIn;
+      } else if (providerCommandRequested) {
+        providerAuthErrorKind = restarted.error.kind;
+      }
+    }
+
+    if (terminalSignIn == null && providerAuthErrorKind == null) {
+      if ((restarted, publishedKey) case (
+        AcpSessionLaunchFailed(),
+        final AcpSessionKey nextKey,
+      )) {
+        notifyNativeAcpSetupFailed(
+          openChats: _openChats,
+          manager: manager,
+          key: nextKey,
+          show: () {
+            if (openEmbedded != null && mounted) {
+              openEmbedded(nextKey);
+              return;
+            }
+            unawaited(
+              router?.push<void>(
+                buildAgentChatLocation(
+                  hostId: nextKey.hostId,
+                  providerId: nextKey.providerId,
+                  bridgeId: nextKey.bridgeId,
+                  acpSessionId: nextKey.acpSessionId,
+                ),
+              ),
+            );
+          },
+        );
+      }
+    }
+
     if (!mounted) return;
+    if (terminalSignIn != null) {
+      await _signInAndRetry(terminalSignIn);
+      return;
+    }
+    if (providerAuthErrorKind != null) {
+      await _openTerminalForAuth(
+        errorKind: providerAuthErrorKind,
+        retrySetup: true,
+      );
+      return;
+    }
     switch (restarted) {
       case AcpSessionLaunchStarted(key: final next):
         final nextSession = manager.state.byKeyValue(next.value);
@@ -4818,13 +4890,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
           nextSession?.initialization?.agentInfo?.version ?? '',
         );
         if (next != _key) {
+          final previousKey = _key;
           setState(() {
             _dismissedOutdatedOfferKey = null;
             _moveTo(next, nextSession);
           });
-          if (widget.embedded) widget.onSessionChanged?.call(next);
-        } else if (_dismissedOutdatedOfferKey != null) {
-          setState(() => _dismissedOutdatedOfferKey = null);
+          if (widget.embedded) {
+            widget.onSessionRekeyed?.call(previousKey, next);
+          }
+        } else {
+          if (_dismissedOutdatedOfferKey != null) {
+            setState(() => _dismissedOutdatedOfferKey = null);
+          }
+          _syncInstalledAgentVersion(nextSession);
         }
         _showSnack(
           nextVersion != null
@@ -4832,7 +4910,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> {
               : 'Restarted $providerLabel.',
         );
       case AcpSessionLaunchFailed(:final error):
-        _showSnack(error.message);
+        // A failure after follow() already moved this view to the new key,
+        // where the setup-failure state with Retry is shown.
+        if (_key == oldKey) {
+          _showSnack(error.message);
+        }
       case AcpSessionLaunchBlocked():
         _showSnack('Restart cancelled. Reopen this chat to continue.');
     }

@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -15,7 +16,9 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
@@ -216,7 +219,14 @@ class _RestartTestConnector
   final Map<String, _InMemoryBridge> bridges = <String, _InMemoryBridge>{};
   final List<String> stoppedBridges = <String>[];
   final List<String> replacedBridges = <String>[];
-  final List<int> invalidatedHosts = <int>[];
+  final List<List<String>> startedArgvs = <List<String>>[];
+  final List<List<String>> replacedArgvs = <List<String>>[];
+  final List<bool> replaceRefreshFlags = <bool>[];
+  final List<({int hostId, String providerId, List<String> launchArgv})>
+  resolvedRestartArgvs =
+      <({int hostId, String providerId, List<String> launchArgv})>[];
+  List<String>? Function(int hostId, String providerId, List<String> argv)?
+  onResolveRestartLaunchArgv;
 
   String _allocateBridgeId() => (_nextId++).toRadixString(16).padLeft(32, '0');
 
@@ -243,11 +253,27 @@ class _RestartTestConnector
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async => MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
+  }) async {
+    startedArgvs.add(List<String>.of(launchArgv));
+    return MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
+  }
 
   @override
-  Future<void> invalidateExecutableCache(int hostId) async {
-    invalidatedHosts.add(hostId);
+  Future<List<String>> resolveRestartLaunchArgv({
+    required int hostId,
+    required String providerId,
+    required List<String> launchArgv,
+  }) async {
+    resolvedRestartArgvs.add((
+      hostId: hostId,
+      providerId: providerId,
+      launchArgv: List<String>.of(launchArgv),
+    ));
+    final handler = onResolveRestartLaunchArgv;
+    if (handler != null) {
+      return handler(hostId, providerId, launchArgv) ?? launchArgv;
+    }
+    return launchArgv;
   }
 
   @override
@@ -263,8 +289,11 @@ class _RestartTestConnector
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    bool refreshExecutable = true,
   }) async {
     replacedBridges.add(replaceBridgeId);
+    replacedArgvs.add(List<String>.of(launchArgv));
+    replaceRefreshFlags.add(refreshExecutable);
     return MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
   }
 
@@ -375,7 +404,11 @@ void main() {
     test(
       'restarts in place and resumes the same ACP session on new version',
       () async {
-        final connector = _RestartTestConnector();
+        final connector = _RestartTestConnector()
+          ..onResolveRestartLaunchArgv = (hostId, providerId, argv) => [
+            '/new/bin/copilot',
+            ...argv.skip(1),
+          ];
         final recents = _MemoryRecentSessions();
         final manager = AcpSessionManager(
           connector: connector,
@@ -406,8 +439,11 @@ void main() {
         expect(nextKey.bridgeId, isNot(oldKey.bridgeId));
         expect(nextKey.acpSessionId, oldKey.acpSessionId);
 
-        // In-place replacement avoided an out-of-band stopBridge call.
+        // In-place replacement avoided an out-of-band stopBridge call and
+        // passed the already-refreshed argv without re-probing.
         expect(connector.replacedBridges, [oldKey.bridgeId]);
+        expect(connector.replacedArgvs.single.first, '/new/bin/copilot');
+        expect(connector.replaceRefreshFlags, [false]);
         expect(connector.stoppedBridges, isEmpty);
         expect(connector.bridges[nextKey.bridgeId]!.loadedSessionIds, [
           'sess-1',
@@ -424,10 +460,46 @@ void main() {
       },
     );
 
+    test('falls back to stopBridge + startBridge when in-place unsupported and uses refreshed argv', () async {
+      final connector = _RestartTestConnector(inPlaceSupported: false)
+        ..onResolveRestartLaunchArgv = (hostId, providerId, argv) => [
+          '/opt/homebrew/bin/copilot',
+          ...argv.skip(1),
+        ];
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+
+      final restarted = await manager.restartSession(oldKey);
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      expect(connector.replacedBridges, isEmpty);
+      expect(connector.stoppedBridges, [oldKey.bridgeId]);
+      expect(connector.resolvedRestartArgvs, hasLength(1));
+      expect(connector.startedArgvs.last.first, '/opt/homebrew/bin/copilot');
+    });
+
     test(
-      'falls back to stopBridge + startBridge when in-place unsupported',
+      'keeps live session intact when executable refresh fails before stopping',
       () async {
-        final connector = _RestartTestConnector(inPlaceSupported: false);
+        final copilot = acpBuiltinProviderForId(
+          AcpBuiltinProviderIds.copilotCli,
+        )!;
+        final connector = _RestartTestConnector()
+          ..onResolveRestartLaunchArgv = (_, _, _) =>
+              throw AcpProviderSupportUnavailable(
+                provider: copilot,
+                probeFailed: false,
+              );
         final manager = AcpSessionManager(
           connector: connector,
           recentSessions: _MemoryRecentSessions(),
@@ -442,13 +514,77 @@ void main() {
         );
         final oldKey = (started as AcpSessionLaunchStarted).key;
 
-        final restarted = await manager.restartSession(oldKey);
-        expect(restarted, isA<AcpSessionLaunchStarted>());
+        final result = await manager.restartSession(oldKey);
+        expect(result, isA<AcpSessionLaunchFailed>());
         expect(connector.replacedBridges, isEmpty);
-        expect(connector.stoppedBridges, [oldKey.bridgeId]);
-        expect(connector.invalidatedHosts, [1]);
+        expect(connector.stoppedBridges, isEmpty);
+        expect(manager.state.byKeyValue(oldKey.value), isNotNull);
       },
     );
+
+    test('refuses custom provider restart if a prompt starts while resolving launch', () async {
+      final promptGate = Completer<void>();
+      final lookupStarted = Completer<void>();
+      final lookupGate = Completer<void>();
+      final custom = AcpCustomProviderDefinition.create(
+        id: 'goose',
+        label: 'Goose',
+        launchCommand: AcpLaunchCommand(
+          executable: '/opt/goose/bin/goose',
+          arguments: const ['acp'],
+        ),
+      ).approve();
+      var lookupCalls = 0;
+      final lookup = _GatedCustomProviderLookup(
+        custom,
+        onLookup: () async {
+          lookupCalls++;
+          if (lookupCalls == 2) {
+            lookupStarted.complete();
+            await lookupGate.future;
+          }
+        },
+      );
+      final connector = _RestartTestConnector()..holdPrompt = promptGate;
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        customProviders: lookup,
+        isProUnlocked: () => true,
+      );
+      addTearDown(() async {
+        if (!lookupGate.isCompleted) lookupGate.complete();
+        if (!promptGate.isCompleted) promptGate.complete();
+        await manager.dispose();
+      });
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: custom.id,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+
+      final restartFuture = manager.restartSession(key);
+      await lookupStarted.future;
+
+      // A prompt arrives while _resolveLaunch is awaiting custom lookup.
+      final promptFuture = manager.prompt(key, const []);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      lookupGate.complete();
+
+      final result = await restartFuture;
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(
+        (result as AcpSessionLaunchFailed).error.message,
+        contains('Wait for the current turn'),
+      );
+      expect(connector.replacedBridges, isEmpty);
+      expect(connector.stoppedBridges, isEmpty);
+
+      promptGate.complete();
+      await promptFuture;
+    });
 
     test('refuses restart while a turn is streaming', () async {
       final gate = Completer<void>();
@@ -599,6 +735,7 @@ void main() {
           executedCommands.first,
           contains("respawn-pane -k -t '@2' -c '/srv/app'"),
         );
+        expect(executedCommands.first, contains(r'exec "$s" -l'));
         expect(executedCommands.first, isNot(contains('claude')));
         expect(executedCommands.last, contains("send-keys -t '@2'"));
         expect(executedCommands.last, contains('claude --resume'));
@@ -611,4 +748,164 @@ void main() {
       },
     );
   });
+
+  group('resolveBuiltinAcpRestartLaunchArgv', () {
+    test('re-resolves approved absolute overrides while keeping YOLO and base args', () async {
+      final copilot = acpBuiltinProviderForId(
+        AcpBuiltinProviderIds.copilotCli,
+      )!;
+      final claude = acpBuiltinProviderForId(
+        AcpBuiltinProviderIds.claudeAgent,
+      )!;
+
+      // Fail-closed built-in with an absolute override and YOLO flags.
+      final copilotYolo = applyAcpAgentLaunchSettings(
+        provider: copilot,
+        command: AcpLaunchCommand(
+          executable: '/old/nvm/bin/copilot',
+          arguments: copilot.launchCommand.arguments,
+        ),
+        startInYoloMode: true,
+      );
+      final copilotArgv = await resolveBuiltinAcpRestartLaunchArgv(
+        null,
+        copilot,
+        copilotYolo.argv,
+        loadExecutables: () async => const {'copilot': '/new/nvm/bin/copilot'},
+        resolveExecutable: (found) async => found['copilot']!,
+      );
+      expect(copilotArgv, ['/new/nvm/bin/copilot', ...copilotYolo.arguments]);
+
+      // Non-fail-closed built-in with an absolute override refreshes too.
+      final claudeArgv = await resolveBuiltinAcpRestartLaunchArgv(
+        null,
+        claude,
+        const ['/old/bin/claude-agent-acp'],
+        loadExecutables: () async => const {
+          'claude-agent-acp': '/opt/homebrew/bin/claude-agent-acp',
+        },
+        resolveExecutable: (found) async => found['claude-agent-acp']!,
+      );
+      expect(claudeArgv, ['/opt/homebrew/bin/claude-agent-acp']);
+
+      // Adapter fallback refreshes npx path when no global adapter exists.
+      final fallback = claude.adapterFallbackCommand!;
+      final refreshedFallback = await resolveBuiltinAcpRestartLaunchArgv(
+        null,
+        claude,
+        ['/old/bin/${fallback.executable}', ...fallback.arguments],
+        loadExecutables: () async => {
+          fallback.executable: '/new/bin/${fallback.executable}',
+        },
+        resolveExecutable: (_) => throw AcpProviderSupportUnavailable(
+          provider: claude,
+          probeFailed: false,
+        ),
+      );
+      expect(refreshedFallback, [
+        '/new/bin/${fallback.executable}',
+        ...fallback.arguments,
+      ]);
+
+      // Unapproved argv is returned unchanged without probing.
+      var probed = false;
+      final unapproved = await resolveBuiltinAcpRestartLaunchArgv(
+        null,
+        claude,
+        const ['/custom/wrapper', '--flag'],
+        loadExecutables: () async {
+          probed = true;
+          return const {};
+        },
+      );
+      expect(probed, isFalse);
+      expect(unapproved, ['/custom/wrapper', '--flag']);
+
+      // Fail-closed provider propagates unavailability errors.
+      final failClosedProvider = acpBuiltinProviders.firstWhere(
+        (provider) => provider.supportCheck?.failClosed ?? false,
+      );
+      await expectLater(
+        resolveBuiltinAcpRestartLaunchArgv(
+          null,
+          failClosedProvider,
+          [
+            '/old/bin/${failClosedProvider.launchCommand.executable}',
+            ...failClosedProvider.launchCommand.arguments,
+          ],
+          loadExecutables: () async => const {},
+          resolveExecutable: (_) => throw AcpProviderSupportUnavailable(
+            provider: failClosedProvider,
+            probeFailed: false,
+          ),
+        ),
+        throwsA(isA<AcpProviderSupportUnavailable>()),
+      );
+    });
+  });
+
+  group('activeAgentProcessPid parsing and preservation', () {
+    test('parses foreground process pid from metadata output and preserves/clears on snapshots', () {
+      final parsed = parseAgentActiveSessionMetadataOutput(
+        'claude\x1fsess-1\x1f8123\x1f4242\x1fhigh\x1fRefactor\n',
+        const {4242},
+      );
+      expect(parsed[4242]?.processPid, 8123);
+
+      const initial = TmuxWindow(
+        id: '@1',
+        index: 0,
+        panePid: 4242,
+        name: 'claude',
+        isActive: true,
+        currentCommand: 'claude',
+        agentTool: AgentLaunchTool.claudeCode,
+        activeAgentSessionId: 'sess-1',
+        activeAgentProcessPid: 8123,
+      );
+
+      // Routine tmux snapshot omits activeAgentProcessPid; merge preserves it.
+      const routineSnapshot = TmuxWindow(
+        id: '@1',
+        index: 0,
+        panePid: 4242,
+        name: 'claude',
+        isActive: true,
+        currentCommand: 'claude',
+        agentTool: AgentLaunchTool.claudeCode,
+      );
+      final preserved = applyTmuxWindowChangeEvent(const [
+        initial,
+      ], const TmuxWindowSnapshotEvent(routineSnapshot));
+      expect(preserved.single.activeAgentProcessPid, 8123);
+
+      // Exiting the agent back to a shell drops the stale process PID.
+      const shellSnapshot = TmuxWindow(
+        id: '@1',
+        index: 0,
+        panePid: 4242,
+        name: 'zsh',
+        isActive: true,
+        currentCommand: 'zsh',
+      );
+      final cleared = applyTmuxWindowChangeEvent(
+        preserved,
+        const TmuxWindowSnapshotEvent(shellSnapshot),
+      );
+      expect(cleared.single.activeAgentProcessPid, isNull);
+    });
+  });
+}
+
+class _GatedCustomProviderLookup implements AcpCustomProviderLookup {
+  _GatedCustomProviderLookup(this.definition, {required this.onLookup});
+
+  final AcpCustomProviderDefinition definition;
+  final Future<void> Function() onLookup;
+
+  @override
+  Future<AcpCustomProviderDefinition?> getCustomProvider(String id) async {
+    await onLookup();
+    return id == definition.id ? definition : null;
+  }
 }
