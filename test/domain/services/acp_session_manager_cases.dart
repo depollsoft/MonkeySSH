@@ -3023,6 +3023,114 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(fileSystem.writes['/repo/mine.txt'], 'mine');
       });
 
+      test('asks about a chat it detached while a fork keeps the connection, '
+          'on a bridge other devices share', () async {
+        isPro = true;
+        for (final shares in [true, false]) {
+          final fileSystem = _FakeCapabilityFileSystem();
+          final custom = _FakeConnector(
+            capabilityBinding: AcpHostCapabilityBinding(
+              fileSystem: fileSystem,
+              terminalExecutor: _FakeCapabilityTerminalExecutor(),
+            ),
+          )..sharesAttach = shares;
+          final target = buildManagerWith(custom);
+          final started = await target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+            autoApprovePermissions: true,
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          final fork = await target.forkSession(key);
+          final forkKey = (fork as AcpSessionLaunchStarted).key;
+          final server = custom.servers[key.bridgeId]!;
+          await target.detachSession(key);
+
+          // Another device may have the detached chat open, set to ask.
+          final permission = server.requestPermission(key.acpSessionId, 't1');
+          final write = server.pushServerRequest('fs/write_text_file', {
+            'sessionId': key.acpSessionId,
+            'path': '/repo/detached.txt',
+            'content': 'detached',
+          });
+          // The fork is still open here, and follows its own choice.
+          final forkPermission = server.requestPermission(
+            forkKey.acpSessionId,
+            't2',
+          );
+          await _pump();
+
+          expect(server.permissionResponses, contains(forkPermission));
+          expect(
+            server.permissionResponses,
+            shares ? isNot(contains(permission)) : contains(permission),
+          );
+          expect(
+            server.permissionResponses,
+            shares ? isNot(contains(write)) : contains(write),
+          );
+          expect(fileSystem.writes.containsKey('/repo/detached.txt'), !shares);
+          if (!shares) continue;
+
+          // Both wait for the chat to be opened again, here or elsewhere.
+          final reattached = await target.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+          expect(reattached, isA<AcpSessionLaunchStarted>());
+          await _pump();
+          final state = target.state.byKeyValue(key.value)!;
+          expect(state.pendingPermissions, hasLength(1));
+          expect(state.pendingWrites, hasLength(1));
+        }
+      });
+
+      test('a decision on a request another device answered does not answer '
+          'the next request under its ID', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          .._pushPermission('reused', key.acpSessionId, 't1');
+        await _pump();
+        final stale = manager.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(stale, hasLength(1));
+
+        // Another device answers it, and the agent uses the ID again for a
+        // request with the same options before this card is redrawn.
+        server.pushNotification('monkeyssh/peer/request_resolved', {
+          'requestId': 'reused',
+        });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          isEmpty,
+        );
+        server._pushPermission('reused', key.acpSessionId, 't2');
+        await _pump();
+        final current = manager.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(current.single.toolCallId, 't2');
+
+        await expectLater(
+          manager.respondToPermission(key, stale.single.requestKey, 'allow'),
+          throwsStateError,
+        );
+        expect(server.permissionResponses, isNot(contains('reused')));
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          hasLength(1),
+        );
+
+        await manager.respondToPermission(
+          key,
+          current.single.requestKey,
+          'allow',
+        );
+        expect(server.permissionResponses, contains('reused'));
+      });
+
       test(
         'rejectWrite declines without writing and clears the pending state',
         () async {

@@ -141,7 +141,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       await _pump();
 
       final pending = stateOf(key).pendingElicitations.single;
-      expect(pending.requestKey, 's:elicit-1');
+      expect(pending.requestKey, startsWith('s:elicit-1#'));
       expect(pending.request, isA<AcpFormElicitation>());
 
       await manager.acceptElicitation(
@@ -218,7 +218,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       final session = manager.state.sessions.single;
       expect(session.status, isNot(AcpConnectionStatus.ready));
       final pending = session.pendingElicitations.single;
-      expect(pending.requestKey, 's:elicit-load');
+      expect(pending.requestKey, startsWith('s:elicit-load#'));
 
       await manager.acceptElicitation(
         session.key,
@@ -274,7 +274,10 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         expect(stateOf(key).pendingElicitations.single.isRequestScoped, isTrue);
         expect(stateOf(fork).pendingElicitations, hasLength(1));
 
-        await manager.declineElicitation(fork, 's:scoped');
+        await manager.declineElicitation(
+          fork,
+          stateOf(fork).pendingElicitations.single.requestKey,
+        );
         await _pump();
         expect(stateOf(key).pendingElicitations, isEmpty);
         expect(stateOf(fork).pendingElicitations, isEmpty);

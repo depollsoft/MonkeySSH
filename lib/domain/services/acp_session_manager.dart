@@ -3716,7 +3716,7 @@ class AcpSessionManager {
   Future<bool> _releaseAttachment(
     _BridgeAttachment attachment, {
     bool permanent = false,
-    Object? holder,
+    _SessionController? holder,
   }) async {
     final closed = await attachment.release(
       permanent: permanent,
@@ -4644,7 +4644,13 @@ class _BridgeAttachment {
   void retain() => _refCount++;
 
   // The session each controller leasing this attachment has open.
-  final _openSessions = <Object, String>{};
+  final _openSessions = <_SessionController, String>{};
+
+  /// Whether a chat this device has open on this attachment shows requests
+  /// about [sessionId]. A chat that was detached does not, even while another
+  /// chat keeps the connection.
+  bool hasChatFor(String sessionId) =>
+      _openSessions.keys.any((chat) => chat._showsRequestsFor(sessionId));
 
   /// Records that [holder], a controller leasing this attachment, has
   /// [sessionId] open, or with `null` that it has none, and tells the bridge
@@ -4654,7 +4660,7 @@ class _BridgeAttachment {
   /// a device that has that chat open. It cannot tell from what this device
   /// sends the agent: joining a chat whose turn is running sends nothing, and
   /// neither does closing a chat.
-  void setOpenSession(Object holder, String? sessionId) {
+  void setOpenSession(_SessionController holder, String? sessionId) {
     if (sessionId == null || sessionId.isEmpty) {
       if (_openSessions.remove(holder) == null) return;
     } else {
@@ -4673,7 +4679,10 @@ class _BridgeAttachment {
   /// on the next reconnect) from a genuinely final teardown such as an
   /// explicit stop or app disposal, where outstanding requests are cancelled
   /// because no one will ever answer them.
-  Future<bool> release({bool permanent = false, Object? holder}) async {
+  Future<bool> release({
+    bool permanent = false,
+    _SessionController? holder,
+  }) async {
     if (_refCount <= 0) return false;
     _refCount--;
     if (_refCount > 0) {
@@ -4732,7 +4741,8 @@ class _BridgeAttachment {
       // Read on each request: the bridge says whether it shares in its
       // hello, and a service kept from an earlier attachment follows this
       // one.
-      ..sharesBridge = () => _session.sharesAttach;
+      ..sharesBridge = (() => _session.sharesAttach)
+      ..hasChatFor = hasChatFor;
     final retainedInitialization = _initialization;
     if (retainedInitialization != null) {
       service.attach(client);
@@ -9390,7 +9400,7 @@ class _SessionController {
           }
           permissions.add(
             AcpPendingPermission(
-              requestKey: request.id,
+              requestKey: request.decisionKey,
               sessionId: request.sessionId,
               toolCallId: acpScopedToolId(
                 _childScope(request.sessionId),
@@ -9409,7 +9419,7 @@ class _SessionController {
         case cap.AcpPendingFileWrite(:final path, :final content):
           writes.add(
             AcpPendingWrite(
-              requestKey: request.id,
+              requestKey: request.decisionKey,
               sessionId: request.sessionId,
               path: path,
               contentByteLength: utf8.encode(content).length,
@@ -9506,7 +9516,7 @@ class _SessionController {
       if (request is cap.AcpPendingElicitation &&
           (request.isRequestScoped || _showsRequestsFor(request.sessionId)))
         AcpSessionElicitation(
-          requestKey: request.id,
+          requestKey: request.decisionKey,
           request: request.elicitation,
           requestedAt: request.requestedAt,
         ),
@@ -9520,25 +9530,40 @@ class _SessionController {
         awaiting,
   ];
 
+  /// The registry ID of the request whose card the user decided on.
+  ///
+  /// [requestKey] names that one request. Since the card was drawn, another
+  /// device may have answered the request and the agent used its ID again:
+  /// the decision is not for the later request, and nothing is answered.
+  static String _decidedRequestId(
+    AcpClientCapabilityService service,
+    String requestKey,
+  ) =>
+      service.registry.forDecision(requestKey)?.id ??
+      (throw StateError('No pending request for this decision'));
+
   Future<void> acceptElicitation(
     String requestKey,
     Map<String, Object?>? content,
   ) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.acceptElicitation(requestKey, content: content);
+    await service.acceptElicitation(
+      _decidedRequestId(service, requestKey),
+      content: content,
+    );
   }
 
   Future<void> declineElicitation(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.declineElicitation(requestKey);
+    await service.declineElicitation(_decidedRequestId(service, requestKey));
   }
 
   Future<void> cancelElicitation(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.cancelElicitation(requestKey);
+    await service.cancelElicitation(_decidedRequestId(service, requestKey));
   }
 
   void dismissAwaitingElicitation(String elicitationId) =>
@@ -9547,7 +9572,10 @@ class _SessionController {
   Future<void> respondToPermission(String requestKey, String optionId) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.selectPermission(requestKey, optionId);
+    await service.selectPermission(
+      _decidedRequestId(service, requestKey),
+      optionId,
+    );
     _diagnostics.debug(
       'acp.session',
       'permission_resolved',
@@ -9559,7 +9587,7 @@ class _SessionController {
   Future<void> cancelPermission(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.cancelPermission(requestKey);
+    await service.cancelPermission(_decidedRequestId(service, requestKey));
     _diagnostics.debug(
       'acp.session',
       'permission_resolved',
@@ -9568,13 +9596,17 @@ class _SessionController {
     _manager._telemetry.permissionOutcome(outcome: 'cancelled');
   }
 
-  String? pendingWriteContent(String requestKey) =>
-      attachment.capabilityService?.pendingWriteContent(requestKey);
+  String? pendingWriteContent(String requestKey) {
+    final pending = attachment.capabilityService?.registry.forDecision(
+      requestKey,
+    );
+    return pending is cap.AcpPendingFileWrite ? pending.content : null;
+  }
 
   Future<void> approveWrite(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.approveWrite(requestKey);
+    await service.approveWrite(_decidedRequestId(service, requestKey));
     _diagnostics.debug(
       'acp.session',
       'write_resolved',
@@ -9586,7 +9618,7 @@ class _SessionController {
   Future<void> rejectWrite(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.rejectWrite(requestKey);
+    await service.rejectWrite(_decidedRequestId(service, requestKey));
     _diagnostics.debug(
       'acp.session',
       'write_resolved',

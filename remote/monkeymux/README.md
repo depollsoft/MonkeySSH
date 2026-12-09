@@ -228,10 +228,19 @@ even after that device closes the chat.
 Permission requests go to every client whichever chat they are about, so a
 client must not approve one on its own for a chat it does not have open. The
 app keeps a permission policy for each session it has set up and for their
-subagents. On a bridge that advertises `shared_attach` it treats a request
-about any other session as one to ask about, and shows that request in no
-chat, which leaves the answer to a device that has the chat. The same goes
-for a file write that reaches it for such a session.
+subagents. On a bridge that advertises `shared_attach` it applies that policy
+only while one of its attached chats shows the session, which is the same
+record it sends as `sessions`. It treats a request about any other session as
+one to ask about: a session it never set up, and one whose chat it detached
+while another chat keeps the connection. It shows such a request in no chat,
+which leaves the answer to a device that has the chat, and keeps the request
+for when its own chat is attached again. The same goes for a file write that
+reaches it for such a session.
+
+A request ID can be used again as soon as its request is answered, and another
+device may be the one that answered. The app therefore names each pending
+request by a key of its own when it shows it, and a decision made on a card
+whose request is gone answers nothing, even if a new request has the same ID.
 
 Before a sharing client's prompt or steer is written to the provider, the
 bridge publishes

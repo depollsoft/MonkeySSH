@@ -13,7 +13,10 @@ sealed class AcpPendingClientRequest {
   /// Creates a retained client request.
   AcpPendingClientRequest(this.request, {DateTime? requestedAt})
     : retainedContentBytes = utf8.encode(jsonEncode(request.params)).length,
-      requestedAt = requestedAt ?? DateTime.now();
+      requestedAt = requestedAt ?? DateTime.now(),
+      decisionKey = '${acpPendingRequestKey(request.id)}#${_created++}';
+
+  static var _created = 0;
 
   /// Current transport-bound request responder.
   AcpJsonRpcServerRequest request;
@@ -24,6 +27,15 @@ sealed class AcpPendingClientRequest {
   /// outstanding simultaneously. The tag prevents registry collisions while
   /// retaining a compact UI-safe key.
   String get id => acpPendingRequestKey(request.id);
+
+  /// Names this one request to whatever shows it for a decision.
+  ///
+  /// An agent may use a request ID again once the request is answered, and
+  /// on a shared bridge another device can answer it. The later request has
+  /// the same [id] and a different key, so a decision made on the earlier
+  /// request's card cannot answer it. Stable across a reconnect rebind, like
+  /// [requestedAt].
+  final String decisionKey;
 
   /// ACP session that owns this request, if supplied by the agent.
   String get sessionId;
