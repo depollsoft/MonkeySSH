@@ -330,7 +330,87 @@ func storeAgentBinaryVersionCache(key agentBinaryVersionCacheKey, version string
 	agentBinaryVersionCache.entries[key] = version
 }
 
+var (
+	processExecutablePathForVersion            = processExecutablePath
+	processExecutableIdentityForVersion        = processExecutableIdentity
+	processExecutableMatchesDiskPathForVersion = processExecutableMatchesDiskPath
+	processExecutableDirectProbePathForVersion = processExecutableDirectProbePath
+	processCommandLineForVersion               = processCommandLine
+	processGroupMembersForVersion              = processGroupMembers
+)
+
+func runAgentVersionProbeCommand(tool string, execPath string, argv0 string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), agentVersionProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, execPath, "--version")
+	if argv0 != "" {
+		cmd.Args[0] = argv0
+	}
+	setCommandProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killCommandProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = agentVersionProbeWaitDelay
+	env := withProgramResumeToken(os.Environ(), "")
+	env = withoutAgentLaunchEnvironment(env, "MONKEYMUX_AGENT_PID")
+	if tool == "muse" {
+		env = withAgentLaunchEnvironment(env, "MUSE_NO_AUTO_UPDATE", "1")
+	}
+	cmd.Env = env
+	// Drain both streams through boundedCommandOutput so a noisy or broken
+	// launcher cannot consume unbounded memory before truncation.
+	output := newBoundedCommandOutput(agentVersionMaxOutputReadBytes, nil, true)
+	cmd.Stdout = output
+	cmd.Stderr = output
+	err := cmd.Run()
+	captured := output.String()
+	if ctx.Err() != nil || (err != nil && len(captured) == 0) {
+		return ""
+	}
+	return parseAgentVersionString(captured)
+}
+
+func probeRunningExecutableAgentVersion(tool string, pid int, argv0 string) string {
+	probePath := processExecutableDirectProbePathForVersion(pid)
+	if tool == "" || probePath == "" {
+		return ""
+	}
+	info, err := os.Stat(probePath)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	identity := processExecutableIdentityForVersion(pid)
+	if identity == "" {
+		identity = probePath
+	}
+	cacheKey := agentBinaryVersionCacheKey{
+		tool:        tool,
+		resolved:    "proc:" + identity,
+		modTimeNano: info.ModTime().UnixNano(),
+		size:        info.Size(),
+	}
+	if cached, ok := lookupAgentBinaryVersionCache(cacheKey); ok {
+		return cached
+	}
+	version := runAgentVersionProbeCommand(tool, probePath, argv0)
+	if version != "" {
+		storeAgentBinaryVersionCache(cacheKey, version)
+	}
+	return version
+}
+
 func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Time) string {
+	return probeBinaryAgentVersionForProcess(tool, executable, pidStarted, 0, false)
+}
+
+func probeBinaryAgentVersionForProcess(
+	tool string,
+	executable string,
+	pidStarted time.Time,
+	procPID int,
+	allowDirectImageProbe bool,
+) string {
 	executable = strings.TrimSpace(executable)
 	if tool == "" || executable == "" {
 		return ""
@@ -344,16 +424,32 @@ func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Tim
 	if !filepath.IsAbs(path) && !strings.ContainsRune(filepath.ToSlash(path), '/') {
 		lookedUp, err := exec.LookPath(path)
 		if err != nil {
+			if procPID > 0 && allowDirectImageProbe {
+				if matched, checked := processExecutableMatchesDiskPathForVersion(procPID, path); checked && !matched {
+					return probeRunningExecutableAgentVersion(tool, procPID, executable)
+				}
+			}
 			return ""
 		}
 		path = lookedUp
 	}
-	if !pidStarted.IsZero() && pathOrSymlinkModifiedAfter(path, pidStarted.Add(agentVersionModTimeGrace)) {
-		return ""
-	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		resolved = path
+	}
+	// When the kernel exposes the running binary inode (Linux /proc/<pid>/exe),
+	// refuse to inspect a replaced or unlinked disk binary even if its archive
+	// mtime predates launch; probe the running image directly when safe.
+	if procPID > 0 {
+		if matched, checked := processExecutableMatchesDiskPathForVersion(procPID, resolved); checked && !matched {
+			if allowDirectImageProbe {
+				return probeRunningExecutableAgentVersion(tool, procPID, executable)
+			}
+			return ""
+		}
+	}
+	if !pidStarted.IsZero() && pathOrSymlinkModifiedAfter(path, pidStarted.Add(agentVersionModTimeGrace)) {
+		return ""
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || info.IsDir() {
@@ -384,29 +480,7 @@ func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Tim
 	if cached, ok := lookupAgentBinaryVersionCache(cacheKey); ok {
 		return cached
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), agentVersionProbeTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, resolved, "--version")
-	setCommandProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		killCommandProcessGroup(cmd)
-		return nil
-	}
-	cmd.WaitDelay = agentVersionProbeWaitDelay
-	env := withProgramResumeToken(os.Environ(), "")
-	env = withoutAgentLaunchEnvironment(env, "MONKEYMUX_AGENT_PID")
-	if tool == "muse" {
-		env = withAgentLaunchEnvironment(env, "MUSE_NO_AUTO_UPDATE", "1")
-	}
-	cmd.Env = env
-	output, err := cmd.CombinedOutput()
-	if ctx.Err() != nil || (err != nil && len(output) == 0) {
-		return ""
-	}
-	if len(output) > agentVersionMaxOutputReadBytes {
-		output = output[:agentVersionMaxOutputReadBytes]
-	}
-	version := parseAgentVersionString(string(output))
+	version := runAgentVersionProbeCommand(tool, resolved, "")
 	if version != "" {
 		storeAgentBinaryVersionCache(cacheKey, version)
 	}
@@ -452,15 +526,19 @@ func detectRunningAgentVersion(
 		pids = append(pids, pid)
 	}
 	addPID(pgrp)
-	for _, member := range processGroupMembers(pgrp) {
+	for _, member := range processGroupMembersForVersion(pgrp) {
 		addPID(member)
 	}
 
 	var candidatePath string
+	var candidatePID int
+	var candidateDirectImageProbe bool
 	var candidateScript string
+	var fallbackPID int
+	var sawGenericRuntime bool
 	for _, pid := range pids {
-		exe := processExecutablePath(pid)
-		argv := processCommandLine(pid)
+		exe := processExecutablePathForVersion(pid)
+		argv := processCommandLineForVersion(pid)
 		if version := extractAgentVersionFromPath(tool, exe); version != "" {
 			return version
 		}
@@ -472,6 +550,7 @@ func detectRunningAgentVersion(
 		}
 		exeName := cleanProcessCommandName(exe)
 		if isGenericRuntimeCommandName(exeName) {
+			sawGenericRuntime = true
 			for i := 1; i < limit; i++ {
 				if looksLikeScriptOrExecutablePath(argv[i]) && candidateScript == "" {
 					candidateScript = argv[i]
@@ -479,8 +558,13 @@ func detectRunningAgentVersion(
 			}
 		} else if agentToolFromCommandName(exe) == tool && candidatePath == "" {
 			candidatePath = exe
-		} else if len(argv) > 0 && agentToolFromCommandName(argv[0]) == tool && candidatePath == "" {
+			candidatePID = pid
+			candidateDirectImageProbe = true
+		} else if len(argv) > 0 && !isShellCommandName(exeName) && agentToolFromCommandName(argv[0]) == tool && candidatePath == "" {
 			candidatePath = argv[0]
+			candidatePID = pid
+		} else if pid == pgrp && exeName != "" && !isShellCommandName(exeName) && fallbackPID == 0 {
+			fallbackPID = pid
 		}
 	}
 
@@ -493,9 +577,17 @@ func detectRunningAgentVersion(
 	}
 	if candidatePath == "" && candidateScript != "" && agentToolFromCommandName(candidateScript) == tool {
 		candidatePath = candidateScript
+		candidatePID = 0
+		candidateDirectImageProbe = false
 	}
 	if candidatePath != "" {
-		return probeBinaryAgentVersion(tool, candidatePath, pidStarted)
+		return probeBinaryAgentVersionForProcess(
+			tool,
+			candidatePath,
+			pidStarted,
+			candidatePID,
+			candidateDirectImageProbe,
+		)
 	}
 	// Fallback: resolve the agent command on PATH only when we know its
 	// process start time (so probeBinaryAgentVersion's modTime guard protects
@@ -504,22 +596,26 @@ func detectRunningAgentVersion(
 	if pidStarted.IsZero() {
 		return ""
 	}
+	pathFallbackPID := 0
+	if !sawGenericRuntime {
+		pathFallbackPID = fallbackPID
+	}
 	if fallback := strings.TrimSpace(fallbackCommand); fallback != "" {
 		if agentToolFromCommandName(fallback) != tool {
 			return ""
 		}
-		if version := probeBinaryAgentVersion(tool, fallback, pidStarted); version != "" {
+		if version := probeBinaryAgentVersionForProcess(tool, fallback, pidStarted, pathFallbackPID, false); version != "" {
 			return version
 		}
 	}
 	if spec, ok := agentRegistry[tool]; ok {
 		for _, candidate := range spec.launch.executableSearchOrder {
-			if version := probeBinaryAgentVersion(tool, candidate, pidStarted); version != "" {
+			if version := probeBinaryAgentVersionForProcess(tool, candidate, pidStarted, pathFallbackPID, false); version != "" {
 				return version
 			}
 		}
 		if spec.launch.executable != "" {
-			return probeBinaryAgentVersion(tool, spec.launch.executable, pidStarted)
+			return probeBinaryAgentVersionForProcess(tool, spec.launch.executable, pidStarted, pathFallbackPID, false)
 		}
 	}
 	return ""

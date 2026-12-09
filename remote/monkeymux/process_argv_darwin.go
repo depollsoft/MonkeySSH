@@ -47,6 +47,14 @@ func processExecutableIdentity(pid int) string {
 	return processExecutablePath(pid)
 }
 
+func processExecutableMatchesDiskPath(pid int, resolvedDiskPath string) (bool, bool) {
+	return false, false
+}
+
+func processExecutableDirectProbePath(pid int) string {
+	return ""
+}
+
 // parseProcArgs2ExecPath reads the NUL-terminated executable path right after
 // argc in a kern.procargs2 buffer.
 func parseProcArgs2ExecPath(data []byte) string {

@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_session_activity.dart';
 import 'acp_session_state.dart';
 import 'agent_catalog.dart';
+import 'agent_launch_preset.dart';
 import 'agent_version.dart';
 import 'command_names.dart';
 import 'terminal_program_status.dart';
@@ -167,9 +168,15 @@ bool isTerminalWindowResumableForRestart(TmuxWindow window) {
   if (tool == null) return false;
   if (window.agentResumable case final reported?) return reported;
   final sessionId = window.agentSessionId;
-  return sessionId != null &&
-      sessionId.isNotEmpty &&
-      agentToolSupportsTerminalResume(tool);
+  if (sessionId == null ||
+      sessionId.isEmpty ||
+      !agentToolSupportsTerminalResume(tool)) {
+    return false;
+  }
+  return resolveTerminalAgentLaunchProfile(
+    tool,
+    window.paneStartCommand,
+  ).determinable;
 }
 
 /// Evaluates whether a terminal [window] should gently offer a restart onto

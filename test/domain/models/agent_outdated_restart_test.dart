@@ -5,6 +5,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_outdated_restart.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
@@ -623,6 +624,152 @@ void main() {
         withServerVersion,
       ], installedVersionForTool: (_) => '2.1.55');
       expect(tracker.baselineFor(differentSession), isNull);
+    });
+  });
+
+  group('resolveTerminalAgentLaunchProfile and profile-aware restart', () {
+    test('extracts explicit profiles for Hermes and OpenClaw and withholds ambiguous launches', () {
+      expect(
+        resolveTerminalAgentLaunchProfile(AgentLaunchTool.claudeCode, null),
+        (determinable: true, launchProfile: null),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile work --resume 20250305_091523_a1b2',
+        ),
+        (determinable: true, launchProfile: 'work'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes -p work --resume 20250305_091523_a1b2',
+        ),
+        (determinable: true, launchProfile: 'work'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile=work --resume 20250305_091523_a1b2',
+        ),
+        (determinable: true, launchProfile: 'work'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          '"hermes --profile \'work & team\' --resume 20250305_091523_a1b2"',
+        ),
+        (determinable: true, launchProfile: 'work & team'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          "cd '/srv/app' && /opt/homebrew/bin/hermes --profile default --resume sess-1",
+        ),
+        (determinable: true, launchProfile: 'default'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --resume sess-1',
+        ),
+        (determinable: true, launchProfile: null),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.openclaw,
+          'openclaw --profile ops tui --session main',
+        ),
+        (determinable: true, launchProfile: 'ops'),
+      );
+
+      for (final ambiguous in [
+        null,
+        '',
+        '/bin/zsh',
+        'HERMES_HOME=/tmp/work hermes --resume sess-1',
+        'env HERMES_HOME=/tmp/work hermes --resume sess-1',
+        'hermes --profile',
+        'hermes --profile -r sess-1',
+        'hermes --profile=../bad --resume sess-1',
+        'hermes -pwork --resume sess-1',
+        'hermes --profile work --resume sess-1; echo done',
+        'python3 /venv/bin/hermes --profile work --resume sess-1',
+      ]) {
+        expect(
+          resolveTerminalAgentLaunchProfile(AgentLaunchTool.hermes, ambiguous),
+          (determinable: false, launchProfile: null),
+          reason: 'hermes paneStartCommand: $ambiguous',
+        );
+      }
+
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.openclaw,
+          'openclaw --dev tui --session main',
+        ),
+        (determinable: false, launchProfile: null),
+      );
+    });
+
+    test('buildAgentResumeCommand preserves launchProfile before subcommands and YOLO flags', () {
+      expect(
+        buildAgentResumeCommand(
+          AgentLaunchTool.hermes,
+          'sess-1',
+          launchProfile: 'work',
+          startInYoloMode: true,
+        ),
+        "hermes --profile 'work' --yolo --resume 'sess-1'",
+      );
+      expect(
+        buildAgentResumeCommand(
+          AgentLaunchTool.openclaw,
+          'main',
+          launchProfile: 'ops',
+        ),
+        "openclaw --profile 'ops' tui --session 'main'",
+      );
+    });
+
+    test('isTerminalWindowResumableForRestart withholds plain-tmux Hermes when profile cannot be determined', () {
+      const explicitProfile = TmuxWindow(
+        index: 0,
+        id: '@10',
+        panePid: 500,
+        name: 'Hermes · work',
+        isActive: true,
+        currentCommand: 'hermes',
+        paneStartCommand: 'hermes --profile work --resume sess-1',
+        idleSeconds: 30,
+      );
+      expect(isTerminalWindowResumableForRestart(explicitProfile), isTrue);
+
+      const shellLaunchedHermes = TmuxWindow(
+        index: 1,
+        id: '@11',
+        panePid: 501,
+        name: 'hermes',
+        isActive: true,
+        currentCommand: 'hermes',
+        paneStartCommand: '/bin/zsh',
+        agentTool: AgentLaunchTool.hermes,
+        activeAgentSessionId: 'sess-1',
+        idleSeconds: 30,
+      );
+      expect(isTerminalWindowResumableForRestart(shellLaunchedHermes), isFalse);
+
+      const envHomeHermes = TmuxWindow(
+        index: 2,
+        id: '@12',
+        panePid: 502,
+        name: 'hermes',
+        isActive: true,
+        currentCommand: 'hermes',
+        paneStartCommand: 'HERMES_HOME=/tmp/work hermes --resume sess-1',
+        idleSeconds: 30,
+      );
+      expect(isTerminalWindowResumableForRestart(envHomeHermes), isFalse);
     });
   });
 }

@@ -1165,6 +1165,99 @@ void main() {
       );
       expect(executedCommands, isEmpty);
     });
+
+    test('preserves explicit Hermes profile in both resume and fallback launch commands', () async {
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        executedCommands.add(invocation.positionalArguments.first as String);
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 94,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      await tmux.restartAgentWindow(
+        session,
+        'work',
+        window: const TmuxWindow(
+          id: '@5',
+          index: 5,
+          name: 'Hermes · work',
+          isActive: true,
+          currentCommand: 'hermes',
+          currentPath: '/srv/app',
+          paneStartCommand:
+              'hermes --profile work --resume 20250305_091523_a1b2',
+        ),
+        startInYoloMode: true,
+      );
+
+      expect(executedCommands, hasLength(3));
+      expect(
+        executedCommands[2],
+        contains(
+          r"hermes --profile '\''work'\'' --yolo --resume '\''20250305_091523_a1b2'\'' || hermes --profile '\''work'\'' --yolo",
+        ),
+      );
+    });
+
+    test('refuses to respawn plain-tmux Hermes when its launch profile cannot be determined', () async {
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        executedCommands.add(invocation.positionalArguments.first as String);
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 95,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: const TmuxWindow(
+            id: '@6',
+            index: 6,
+            name: 'hermes',
+            isActive: true,
+            currentCommand: 'hermes',
+            currentPath: '/srv/app',
+            paneStartCommand: '/bin/zsh',
+            agentTool: AgentLaunchTool.hermes,
+            activeAgentSessionId: '20250305_091523_a1b2',
+          ),
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(executedCommands, isEmpty);
+    });
   });
 
   group('resolveBuiltinAcpRestartLaunchArgv', () {

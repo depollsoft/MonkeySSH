@@ -15543,10 +15543,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
       return _monkeyMuxService.supportsWindowRestart(session, sessionName);
     }
-    final sessionId = window.agentSessionId;
-    return sessionId != null &&
-        sessionId.isNotEmpty &&
-        agentToolSupportsTerminalResume(tool);
+    return isTerminalWindowResumableForRestart(window);
   }
 
   void _syncTerminalOutdatedAgentOffer(

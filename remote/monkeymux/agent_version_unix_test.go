@@ -99,3 +99,123 @@ func TestProbeBinaryAgentVersionTimeoutKillsDescendantsAndHonorsWaitDelay(t *tes
 		t.Fatalf("probeBinaryAgentVersion(leaking) took %v, want WaitDelay bound", elapsed)
 	}
 }
+
+func TestProbeBinaryAgentVersionBoundsOutputMemory(t *testing.T) {
+	clearAgentBinaryVersionCacheForTest()
+	t.Cleanup(clearAgentBinaryVersionCacheForTest)
+
+	dir := t.TempDir()
+
+	// Noisy launcher: prints a valid version up front followed by >128 KiB
+	// across stdout and stderr. The bounded writer must keep draining both
+	// streams without blocking while still parsing the retained prefix.
+	noisyPrefix := filepath.Join(dir, "noisy-prefix-codex")
+	noisyPrefixScript := "#!/bin/sh\n" +
+		"echo 'codex-cli 0.155.0'\n" +
+		"awk 'BEGIN { s = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"; for (i = 0; i < 2048; i++) { print s; print s > \"/dev/stderr\" } }'\n"
+	if err := os.WriteFile(noisyPrefix, []byte(noisyPrefixScript), 0o755); err != nil {
+		t.Fatalf("write noisy-prefix launcher: %v", err)
+	}
+	if got := probeBinaryAgentVersion("codex", noisyPrefix, time.Time{}); got != "0.155.0" {
+		t.Fatalf("probeBinaryAgentVersion(noisy-prefix) = %q, want 0.155.0", got)
+	}
+
+	// Noisy launcher where the version only appears past the 16 KiB retention
+	// limit: boundedCommandOutput drops bytes after agentVersionMaxOutputReadBytes
+	// instead of buffering the full stream in memory first.
+	noisyLate := filepath.Join(dir, "noisy-late-codex")
+	noisyLateScript := "#!/bin/sh\n" +
+		"awk 'BEGIN { s = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"; for (i = 0; i < 400; i++) print s }'\n" +
+		"echo 'codex-cli 0.155.0'\n"
+	if err := os.WriteFile(noisyLate, []byte(noisyLateScript), 0o755); err != nil {
+		t.Fatalf("write noisy-late launcher: %v", err)
+	}
+	if got := probeBinaryAgentVersion("codex", noisyLate, time.Time{}); got != "" {
+		t.Fatalf("probeBinaryAgentVersion(noisy-late) = %q, want empty past 16 KiB bound", got)
+	}
+}
+
+func TestDetectRunningAgentVersionRejectsReplacedDiskBinaryAndProbesRunningImage(t *testing.T) {
+	clearAgentBinaryVersionCacheForTest()
+	prevExePath := processExecutablePathForVersion
+	prevExeID := processExecutableIdentityForVersion
+	prevMatches := processExecutableMatchesDiskPathForVersion
+	prevDirect := processExecutableDirectProbePathForVersion
+	prevCmdLine := processCommandLineForVersion
+	prevMembers := processGroupMembersForVersion
+	t.Cleanup(func() {
+		processExecutablePathForVersion = prevExePath
+		processExecutableIdentityForVersion = prevExeID
+		processExecutableMatchesDiskPathForVersion = prevMatches
+		processExecutableDirectProbePathForVersion = prevDirect
+		processCommandLineForVersion = prevCmdLine
+		processGroupMembersForVersion = prevMembers
+		clearAgentBinaryVersionCacheForTest()
+	})
+
+	dir := t.TempDir()
+	// Replacement binary at the original path on disk AND on PATH, with a
+	// backdated archive timestamp predating process start so the mtime guard
+	// alone would accept it.
+	diskPath := filepath.Join(dir, "codex")
+	if err := os.WriteFile(diskPath, []byte("#!/bin/sh\necho 'codex-cli 0.160.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldArchiveTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(diskPath, oldArchiveTime, oldArchiveTime); err != nil {
+		t.Fatal(err)
+	}
+	runningImage := filepath.Join(dir, "running-codex-image")
+	if err := os.WriteFile(runningImage, []byte("#!/bin/sh\necho 'codex-cli 0.155.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	const fakePID = 4242
+	pidStarted := time.Now().Add(-5 * time.Minute)
+	processGroupMembersForVersion = func(int) []int { return nil }
+	processCommandLineForVersion = func(pid int) []string {
+		if pid == fakePID {
+			return []string{diskPath}
+		}
+		return nil
+	}
+	processExecutablePathForVersion = func(pid int) string {
+		if pid == fakePID {
+			return diskPath
+		}
+		return ""
+	}
+	processExecutableIdentityForVersion = func(pid int) string {
+		if pid == fakePID {
+			return diskPath + "\x001:1001"
+		}
+		return ""
+	}
+	processExecutableMatchesDiskPathForVersion = func(pid int, resolved string) (bool, bool) {
+		if pid == fakePID {
+			return false, true
+		}
+		return false, false
+	}
+
+	// When the running image can be probed directly (/proc/<pid>/exe), report
+	// the running 0.155.0 version instead of the replacement 0.160.0 file.
+	processExecutableDirectProbePathForVersion = func(pid int) string {
+		if pid == fakePID {
+			return runningImage
+		}
+		return ""
+	}
+	if got := detectRunningAgentVersion("codex", fakePID, pidStarted, "codex"); got != "0.155.0" {
+		t.Fatalf("detectRunningAgentVersion(direct probe) = %q, want 0.155.0", got)
+	}
+
+	// When the running image cannot be probed directly, reject disk and PATH
+	// fallback instead of stamping the replacement binary's 0.160.0 version.
+	clearAgentBinaryVersionCacheForTest()
+	processExecutableDirectProbePathForVersion = func(int) string { return "" }
+	if got := detectRunningAgentVersion("codex", fakePID, pidStarted, "codex"); got != "" {
+		t.Fatalf("detectRunningAgentVersion(no direct probe) = %q, want empty", got)
+	}
+}

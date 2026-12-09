@@ -28,6 +28,14 @@ func processExecutableIdentity(pid int) string {
 	return ""
 }
 
+func processExecutableMatchesDiskPath(pid int, resolvedDiskPath string) (bool, bool) {
+	return false, false
+}
+
+func processExecutableDirectProbePath(pid int) string {
+	return ""
+}
+
 func processGroupMembers(group int) []int {
 	return nil
 }

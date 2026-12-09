@@ -555,11 +555,123 @@ bool _chainsOutsideQuotes(String command) {
   return quote != null;
 }
 
+/// Resolves the launch profile to preserve when restarting a plain-tmux
+/// [tool] pane from its [paneStartCommand].
+///
+/// For tools without isolated launch profiles, returns `(determinable: true,
+/// launchProfile: null)`. For profile-aware tools (such as Hermes and
+/// OpenClaw), returns `determinable: true` only when [paneStartCommand]
+/// directly invokes [tool] without shell chaining, leading environment
+/// assignments, or ambiguous/invalid profile flags; otherwise returns
+/// `determinable: false` so callers withhold restart rather than dropping a
+/// profile.
+({bool determinable, String? launchProfile}) resolveTerminalAgentLaunchProfile(
+  AgentLaunchTool tool,
+  String? paneStartCommand,
+) {
+  final profileConfig = agentDescriptorFor(tool).launchProfile;
+  if (profileConfig == null) {
+    return (determinable: true, launchProfile: null);
+  }
+  final trimmed = paneStartCommand?.trim();
+  if (trimmed == null || trimmed.isEmpty) {
+    return (determinable: false, launchProfile: null);
+  }
+
+  var remaining = trimmed;
+  // tmux's `#{pane_start_command}` may wrap a single shell-command argument
+  // containing spaces in outer quotes (e.g. `"hermes --profile work"`).
+  if (remaining.length >= 2 &&
+      ((remaining.startsWith('"') && remaining.endsWith('"')) ||
+          (remaining.startsWith("'") && remaining.endsWith("'")))) {
+    final outerWords = _splitShellWords(remaining);
+    if (outerWords.length == 1 &&
+        _whitespacePattern.hasMatch(outerWords.single) &&
+        !_isSingleToolExecutablePath(outerWords.single, tool)) {
+      remaining = outerWords.single.trim();
+    }
+  }
+
+  while (true) {
+    final cdMatch = _leadingCdCommandPattern.firstMatch(remaining);
+    if (cdMatch == null) break;
+    remaining = remaining.substring(cdMatch.end).trimLeft();
+  }
+  if (remaining.isEmpty ||
+      _leadingEnvironmentAssignmentPattern.hasMatch(remaining) ||
+      _chainsOutsideQuotes(remaining)) {
+    return (determinable: false, launchProfile: null);
+  }
+
+  final words = _splitShellWords(remaining);
+  if (words.isEmpty || !_matchesSingleToolExecutableToken(words.first, tool)) {
+    return (determinable: false, launchProfile: null);
+  }
+
+  final longOption = profileConfig.profileOption;
+  final shortOption = profileConfig.shortProfileOption;
+  final longPrefix = '$longOption=';
+  String? profile;
+  for (var index = 1; index < words.length; index++) {
+    final word = words[index];
+    if (word == '--') break;
+    if (tool == AgentLaunchTool.openclaw && word == '--dev') {
+      return (determinable: false, launchProfile: null);
+    }
+    if (word == longOption || (shortOption != null && word == shortOption)) {
+      if (index + 1 >= words.length) {
+        return (determinable: false, launchProfile: null);
+      }
+      final value = words[++index].trim();
+      if (value.isEmpty ||
+          value.startsWith('-') ||
+          !isValidAgentLaunchProfileName(value)) {
+        return (determinable: false, launchProfile: null);
+      }
+      profile = value;
+      continue;
+    }
+    if (word.startsWith(longPrefix)) {
+      final value = word.substring(longPrefix.length).trim();
+      if (value.isEmpty ||
+          value.startsWith('-') ||
+          !isValidAgentLaunchProfileName(value)) {
+        return (determinable: false, launchProfile: null);
+      }
+      profile = value;
+      continue;
+    }
+    if (shortOption != null &&
+        word.startsWith(shortOption) &&
+        word.length > shortOption.length &&
+        !word.startsWith('--')) {
+      return (determinable: false, launchProfile: null);
+    }
+  }
+  return (determinable: true, launchProfile: profile);
+}
+
+bool _isSingleToolExecutablePath(String token, AgentLaunchTool tool) {
+  final slashIndex = token.lastIndexOf(RegExp(r'[\\/]'));
+  if (slashIndex < 0) return false;
+  final basename = token.substring(slashIndex + 1);
+  if (basename.isEmpty || _whitespacePattern.hasMatch(basename)) return false;
+  return agentLaunchToolForCommandName(basename) == tool;
+}
+
+bool _matchesSingleToolExecutableToken(String token, AgentLaunchTool tool) {
+  if (!_whitespacePattern.hasMatch(token)) {
+    return agentLaunchToolForCommandName(token) == tool;
+  }
+  return _isSingleToolExecutablePath(token, tool);
+}
+
 /// Builds the base shell command for resuming a saved [tool] session.
 String buildAgentResumeCommand(
   AgentLaunchTool tool,
   String sessionId, {
   bool startInYoloMode = false,
+  String? launchProfile,
   bool windows = false,
   String? executable,
 }) {
@@ -597,8 +709,13 @@ String buildAgentResumeCommand(
       _formatWindowsExecutableToken(effectiveExecutable)
     else
       _quoteShellArgument(effectiveExecutable),
+    ...buildAgentGlobalLaunchArguments(
+      tool,
+      startInYoloMode: startInYoloMode,
+      launchProfile: launchProfile,
+      windows: windows,
+    ),
     ...tool.launchArguments,
-    if (startInYoloMode) ...tool.yoloArguments,
     ...descriptor.resume.buildArguments(sessionId, quoteArg: quoteArg),
   ];
   final command = commandParts.join(' ');

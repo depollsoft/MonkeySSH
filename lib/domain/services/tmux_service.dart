@@ -1906,6 +1906,15 @@ class TmuxService implements RemoteMultiplexerService {
     if (tool == null || sessionId == null || sessionId.isEmpty) {
       throw StateError('Window is not a resumable agent session.');
     }
+    final launchProfile = resolveTerminalAgentLaunchProfile(
+      tool,
+      window.paneStartCommand,
+    );
+    if (!launchProfile.determinable) {
+      throw StateError(
+        'Window launch profile could not be determined for restart.',
+      );
+    }
     final targetWindowId = window.id?.trim();
     final target = targetWindowId != null && isValidTmuxWindowId(targetWindowId)
         ? shellEscapePosix(targetWindowId)
@@ -1914,10 +1923,12 @@ class TmuxService implements RemoteMultiplexerService {
       tool,
       sessionId,
       startInYoloMode: startInYoloMode,
+      launchProfile: launchProfile.launchProfile,
     );
     var launchCommand = buildAgentToolCommand(
       tool,
       startInYoloMode: startInYoloMode,
+      launchProfile: launchProfile.launchProfile,
     );
     if (tool.needsExecutableProbe) {
       // Refresh executable detection while the original pane is still intact so

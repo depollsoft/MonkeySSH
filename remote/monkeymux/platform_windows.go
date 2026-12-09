@@ -761,6 +761,14 @@ func processExecutableIdentity(pid int) string {
 	return processExecutablePath(pid)
 }
 
+func processExecutableMatchesDiskPath(pid int, resolvedDiskPath string) (bool, bool) {
+	return false, false
+}
+
+func processExecutableDirectProbePath(pid int) string {
+	return ""
+}
+
 func processGroupAlive(pgid int) bool { return false }
 
 // processIDAlive reports whether a process with this pid exists. An access
