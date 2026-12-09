@@ -828,12 +828,13 @@ TerminalFoldLayout resolveTerminalFoldLayout(
 /// Whether Back should leave the connection screen.
 ///
 /// Native ACP focus replaces the terminal viewport but does not create a new
-/// navigation level. An open find bar and expanded mux chrome each consume a
-/// Back action first, the find bar before the mux chrome.
+/// navigation level. An open find bar, Arrange mode, and expanded mux chrome
+/// each consume a Back action first, in that order.
 bool resolveTerminalScreenCanPop({
   required bool isTmuxBarExpanded,
+  bool isTmuxBarArranging = false,
   bool isFindBarOpen = false,
-}) => !isTmuxBarExpanded && !isFindBarOpen;
+}) => !isTmuxBarExpanded && !isTmuxBarArranging && !isFindBarOpen;
 
 /// Whether the terminal shell should resize for the system keyboard.
 ///
@@ -1182,19 +1183,25 @@ activeTmuxWindowTerminalModeSignature(Iterable<TmuxWindow>? windows) {
 List<TmuxWindow>? resolveTmuxBarDisplayedWindows(
   Iterable<TmuxWindow>? windows, {
   int? pendingSelectedWindowIndex,
+  String? pendingSelectedWindowKey,
 }) {
   final windowList = windows?.toList(growable: false);
-  if (windowList == null || pendingSelectedWindowIndex == null) {
+  if (windowList == null ||
+      (pendingSelectedWindowKey == null &&
+          pendingSelectedWindowIndex == null)) {
     return windowList;
   }
-  if (!windowList.any((window) => window.index == pendingSelectedWindowIndex)) {
+  bool matchesPending(TmuxWindow window) => pendingSelectedWindowKey != null
+      ? window.stableKey == pendingSelectedWindowKey
+      : window.index == pendingSelectedWindowIndex;
+  if (!windowList.any(matchesPending)) {
     return windowList;
   }
 
   var didChangeActiveWindow = false;
   final displayedWindows = <TmuxWindow>[];
   for (final window in windowList) {
-    final shouldBeActive = window.index == pendingSelectedWindowIndex;
+    final shouldBeActive = matchesPending(window);
     if (window.isActive != shouldBeActive) {
       didChangeActiveWindow = true;
       displayedWindows.add(window.copyWith(isActive: shouldBeActive));
@@ -1222,6 +1229,27 @@ int? resolveTmuxBarPendingSelectedWindowIndex(
     return null;
   }
   return pendingSelectedWindowIndex;
+}
+
+/// Resolves whether the tmux bar should keep or clear its key-based optimistic
+/// selection after the multiplexer reports a new window list.
+String? resolveTmuxBarPendingSelectedWindowKey(
+  Iterable<TmuxWindow>? windows, {
+  String? pendingSelectedWindowKey,
+}) {
+  if (pendingSelectedWindowKey == null || windows == null) {
+    return pendingSelectedWindowKey;
+  }
+  final windowList = windows.toList(growable: false);
+  if (!windowList.any(
+    (window) => window.stableKey == pendingSelectedWindowKey,
+  )) {
+    return null;
+  }
+  if (activeTmuxWindow(windowList)?.stableKey == pendingSelectedWindowKey) {
+    return null;
+  }
+  return pendingSelectedWindowKey;
 }
 
 /// Resolves the compact label shown in the tmux bar handle.
@@ -3542,8 +3570,7 @@ bool didDisplayedMuxWindowChange(
 ({
   String? currentCommand,
   AgentLaunchTool? foregroundAgentTool,
-  String? id,
-  int index,
+  String stableKey,
   bool isActive,
   int? panePid,
   String? paneStartCommand,
@@ -3551,8 +3578,7 @@ bool didDisplayedMuxWindowChange(
 _tmuxWindowRefreshIdentity(TmuxWindow window) => (
   currentCommand: window.currentCommand,
   foregroundAgentTool: window.foregroundAgentTool,
-  id: window.id,
-  index: window.index,
+  stableKey: window.stableKey,
   isActive: window.isActive,
   panePid: window.panePid,
   paneStartCommand: window.paneStartCommand,
