@@ -22,11 +22,10 @@ final class AcpPeerPrompt {
   final String sessionId;
 
   /// What the agent was sent. A block too large for the notification, such
-  /// as a big image, is left out.
+  /// as a big image, is left out, so a prompt of only such blocks is empty.
   final List<AcpContentBlock> content;
 
-  /// Parses notification params, or returns `null` when they are malformed
-  /// or carry nothing to show.
+  /// Parses notification params, or returns `null` when they are malformed.
   static AcpPeerPrompt? tryFromJson(AcpJsonMap json) {
     final sessionId = json['sessionId'];
     if (sessionId is! String || sessionId.isEmpty) return null;
@@ -36,7 +35,6 @@ final class AcpPeerPrompt {
     } on Object {
       return null;
     }
-    if (content.isEmpty) return null;
     return AcpPeerPrompt(sessionId: sessionId, content: content);
   }
 }

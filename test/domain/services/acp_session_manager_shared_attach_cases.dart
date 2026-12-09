@@ -29,12 +29,14 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
     var turnsInFlight = 0;
     var statusReadsFail = false;
     void Function(FakeAcpTransport wire)? onLoad;
+    void Function(FakeAcpTransport wire)? afterLoad;
 
     setUp(() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       turnsInFlight = 0;
       statusReadsFail = false;
       onLoad = null;
+      afterLoad = null;
       promptIds = <Object>[];
       connector = FakeAcpBridgeConnector(
         metadataBuilder: (bridgeId) {
@@ -46,7 +48,14 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         },
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
           onRequest: (wire, id, method, _) {
-            if (method == 'session/load') onLoad?.call(wire);
+            if (method == 'session/load') {
+              onLoad?.call(wire);
+              if (afterLoad case final after?) {
+                wire.reply(id, const <String, Object?>{});
+                after(wire);
+                return true;
+              }
+            }
             if (method != 'session/prompt') return false;
             // The test ends this device's turns itself.
             promptIds.add(id);
@@ -141,6 +150,24 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
+    test('a prompt too large to announce shows nothing, and the chat is '
+        'busy until its turn ends', () async {
+      final key = await start();
+      turnsInFlight = 1;
+      wireOf(key).notify(kAcpPeerPromptMethod, {
+        'sessionId': key.acpSessionId,
+        'requestId': 'prompt-phone',
+        'prompt': const <Object?>[],
+      });
+      await _pump();
+      expect(stateOf(key).timeline.entries, isEmpty);
+      expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
+
+      turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
     test('a prompt another device sent another session is ignored', () async {
       final key = await start();
       wireOf(key).notify(kAcpPeerPromptMethod, {
@@ -193,6 +220,51 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       await _pump();
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
       expect(stateOf(key).lastStopReason, AcpStopReason.endTurn);
+    });
+
+    test("a queued prompt waits for another device's turn that outlasts "
+        "this one's", () async {
+      final key = await start();
+      final wire = wireOf(key);
+      final first = manager.prompt(key, const [AcpTextContent('start')]);
+      await _pump();
+      final second = manager.prompt(key, const [AcpTextContent('next')]);
+      await _pump();
+      expect(promptIds, hasLength(1));
+      // The other device stops this turn and starts its own.
+      turnsInFlight = 1;
+      peerPrompt(key, 'do this instead');
+      await _pump();
+      wire.reply(promptIds.single, const {'stopReason': 'cancelled'});
+      await first;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(promptIds, hasLength(1));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
+
+      turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(promptIds, hasLength(2));
+      wire.reply(promptIds.last, const {'stopReason': 'end_turn'});
+      await second;
+      await _pump();
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test("a queued prompt follows another device's steer that ended with "
+        "this one's turn", () async {
+      final key = await start();
+      final wire = wireOf(key);
+      final first = manager.prompt(key, const [AcpTextContent('start')]);
+      await _pump();
+      final second = manager.prompt(key, const [AcpTextContent('next')]);
+      peerPrompt(key, 'and also this');
+      await _pump();
+      wire.reply(promptIds.single, const {'stopReason': 'end_turn'});
+      await first;
+      await _pump();
+      expect(promptIds, hasLength(2));
+      wire.reply(promptIds.last, const {'stopReason': 'end_turn'});
+      await second;
     });
 
     test("another device's prompt keeps the chat busy when the bridge "
@@ -259,6 +331,31 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
 
       expect(userMessages(key), hasLength(1));
       // The turn it started still runs.
+      expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
+
+      turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test('a prompt sent after the conversation loaded shows, though the '
+        'last one loaded reads the same', () async {
+      final key = await start();
+      onLoad = (wire) => wire.notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {
+          'sessionUpdate': 'user_message_chunk',
+          'content': {'type': 'text', 'text': 'continue'},
+        },
+      });
+      afterLoad = (wire) {
+        turnsInFlight = 1;
+        peerPrompt(key, 'continue', on: wire);
+      };
+      await reopen(key);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+
+      expect(userMessages(key), hasLength(2));
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;

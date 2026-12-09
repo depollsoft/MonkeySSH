@@ -559,7 +559,8 @@ final class AcpClient {
   /// Loads a stored ACP session and requests history replay.
   ///
   /// In ACP v2, calls `session/resume` with `replayFrom: {'type': 'start'}`;
-  /// in ACP v1, calls `session/load`.
+  /// in ACP v1, calls `session/load`. [onAnswered] runs as the agent's
+  /// result is read, before any output that follows it.
   Future<AcpSessionSetupResult> loadSession({
     required String sessionId,
     required String cwd,
@@ -570,6 +571,7 @@ final class AcpClient {
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
+    void Function()? onAnswered,
   }) {
     _requireCapability(
       'session/load',
@@ -594,6 +596,7 @@ final class AcpClient {
       },
       timeout,
       noTimeout: timeout == null,
+      onAnswered: onAnswered,
     );
   }
 
@@ -1103,12 +1106,14 @@ final class AcpClient {
     AcpJsonMap params,
     Duration? timeout, {
     bool noTimeout = false,
+    void Function()? onAnswered,
   }) async {
     final result = await connection.request(
       method,
       params: params,
       timeout: timeout,
       noTimeout: noTimeout,
+      onResult: onAnswered == null ? null : (_) => onAnswered(),
     );
     return AcpSessionSetupResult.fromJson(_requireObject(result));
   }

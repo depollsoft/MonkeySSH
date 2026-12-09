@@ -5951,11 +5951,16 @@ class _SessionController {
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
   StreamSubscription<AcpPeerPrompt>? _peerPromptsSub;
-  // A prompt from outside this client arrived while its own turn ran.
+  // A prompt from outside this client arrived while its own turn ran. Queued
+  // prompts wait until its turn is known to have ended.
   var _remotePromptCrossedOwnTurn = false;
-  // Prompts other devices sent while this one was loading the conversation,
-  // which may or may not include them.
+  // Questions to the bridge, still unanswered, about whether such a turn runs.
+  var _crossedRemotePromptChecks = 0;
+  // Prompts other devices sent while this one was loading the conversation.
   final _heldPeerPrompts = <List<AcpContentBlock>>[];
+  // How many of them came before a load was answered. The conversation the
+  // load brought may include those, and cannot include the later ones.
+  var _heldPeerPromptsBeforeLoad = 0;
   static const _maxHeldPeerPrompts = 16;
   StreamSubscription<void>? _backgroundWorkChangesSub;
   var _handoffConfigGeneration = 0;
@@ -6239,6 +6244,14 @@ class _SessionController {
     if (_historyReplayPublicationHeld) return;
     _historyReplayPublicationHeld = true;
     _heldPeerPrompts.clear();
+    _heldPeerPromptsBeforeLoad = 0;
+  }
+
+  /// A load of the conversation was answered, or its replay ended.
+  void _noteHistoryLoadAnswered() {
+    if (_historyReplayPublicationHeld) {
+      _heldPeerPromptsBeforeLoad = _heldPeerPrompts.length;
+    }
   }
 
   /// Shows the prompts other devices sent while the conversation loaded.
@@ -6249,19 +6262,29 @@ class _SessionController {
       return;
     }
     final held = List.of(_heldPeerPrompts);
+    final beforeLoad = _heldPeerPromptsBeforeLoad;
     _heldPeerPrompts.clear();
-    // A load that began after a prompt was sent replays that prompt, and
-    // the ones before it.
+    _heldPeerPromptsBeforeLoad = 0;
+    // A load replays the prompts the agent had when it began. The bridge
+    // makes a prompt wait for another device's load, so only a prompt
+    // announced before the load's answer can be among them. It is announced
+    // before the agent names it, which leaves its text to find it by: the
+    // load has that prompt, and the ones before it, when its last one reads
+    // the same.
     var firstNew = 0;
-    final loaded = _timelineBuilder
-        .snapshot()
-        .entries
-        .whereType<AcpMessageEntry>()
-        .where((entry) => entry.role == AcpMessageRole.user && !entry.queued)
-        .lastOrNull;
+    final loaded = beforeLoad == 0
+        ? null
+        : _timelineBuilder
+              .snapshot()
+              .entries
+              .whereType<AcpMessageEntry>()
+              .where(
+                (entry) => entry.role == AcpMessageRole.user && !entry.queued,
+              )
+              .lastOrNull;
     if (loaded != null) {
       final loadedText = _promptText(loaded.content);
-      for (var index = held.length - 1; index >= 0; index--) {
+      for (var index = beforeLoad - 1; index >= 0; index--) {
         if (loadedText.isNotEmpty && _promptText(held[index]) == loadedText) {
           firstNew = index + 1;
           break;
@@ -6290,7 +6313,9 @@ class _SessionController {
       return;
     }
     _applyReceivedSessionUpdates();
-    _timelineBuilder.appendLocalUserPrompt(content);
+    // A prompt whose blocks were all too large to announce has nothing to
+    // show, and its turn runs all the same.
+    if (content.isNotEmpty) _timelineBuilder.appendLocalUserPrompt(content);
     final ownTurnRunning = _promptActive;
     if (!ownTurnRunning) _activeTurnToken++;
     _update(
@@ -6313,9 +6338,9 @@ class _SessionController {
     _startDetachedTurnMonitor(refreshSetup: false);
   }
 
-  /// After this client's own turns ended: keeps the agent shown as working
-  /// when a prompt from outside, which arrived during them, still has a turn
-  /// in flight.
+  /// After one of this client's own turns ended: keeps the agent shown as
+  /// working, and the queued prompts waiting, when a prompt from outside,
+  /// which arrived during it, still has a turn in flight.
   Future<void> _followCrossedRemotePrompt() async {
     // Another of this client's turns may have started; it ends here too.
     if (!_remotePromptCrossedOwnTurn || _promptActive) return;
@@ -6329,26 +6354,31 @@ class _SessionController {
         !_promptActive &&
         !_detachedTurnInFlight;
     if (!usable()) return;
+    // The monitor asks again when the bridge does not answer.
+    var turnInFlight = true;
+    _crossedRemotePromptChecks++;
     try {
       final status = await watched.readStatus();
-      if (!usable()) return;
-      if (status.inFlightTurnCount == 0) {
-        // The prompt marked the chat busy. This client's turn may have
-        // reported its end before that, with nothing left to clear it.
-        if (_state.promptStatus == AcpPromptStatus.streaming) {
-          _update(
-            (s) => s.copyWith(
-              promptStatus: AcpPromptStatus.idle,
-              lastActivityAt: _clock(),
-            ),
-          );
-          unawaited(_drainPromptQueue());
-        }
-        return;
-      }
+      turnInFlight = status.inFlightTurnCount > 0;
     } on Object {
-      // The monitor asks again until the bridge answers.
-      if (!usable()) return;
+      // Treated as a turn in flight.
+    } finally {
+      _crossedRemotePromptChecks--;
+    }
+    if (!usable()) return;
+    if (!turnInFlight) {
+      // The prompt marked the chat busy. This client's turn may have
+      // reported its end before that, with nothing left to clear it.
+      if (_state.promptStatus == AcpPromptStatus.streaming) {
+        _update(
+          (s) => s.copyWith(
+            promptStatus: AcpPromptStatus.idle,
+            lastActivityAt: _clock(),
+          ),
+        );
+      }
+      unawaited(_drainPromptQueue());
+      return;
     }
     _activeTurnToken++;
     _update(
@@ -7500,6 +7530,7 @@ class _SessionController {
         instructions: workspace.instructions,
         systemPromptMode: workspace.systemPromptMode,
         additionalDirectories: workspace.additionalDirectories,
+        onAnswered: _noteHistoryLoadAnswered,
       );
       // The replay is most of what a load costs, and nothing reads the
       // timeline until it ends: a worker isolate decodes the replay and
@@ -7561,6 +7592,7 @@ class _SessionController {
         void completeWithReplayIdle() {
           if (loadRace.isCompleted) return;
           replayIdleWon = true;
+          _noteHistoryLoadAnswered();
           final initModeMeta = AcpJson.objectField(
             _knownInitialization?.meta ?? const <String, Object?>{},
             'modeState',
@@ -10796,6 +10828,9 @@ class _SessionController {
         _dispatchHolds > 0 ||
         _promptActive ||
         _detachedTurnInFlight ||
+        // Another device's prompt may have a turn in flight.
+        _remotePromptCrossedOwnTurn ||
+        _crossedRemotePromptChecks > 0 ||
         _disposed ||
         _historyReplayPublicationHeld ||
         _isActivelyLoadingSession ||
@@ -10812,6 +10847,7 @@ class _SessionController {
           _promptQueue.first.localMessageId != _state.editingQueuedMessageId &&
           !_disposed &&
           !_detachedTurnInFlight &&
+          !_remotePromptCrossedOwnTurn &&
           !_historyReplayPublicationHeld &&
           !_isActivelyLoadingSession &&
           _state.status == AcpConnectionStatus.ready &&
