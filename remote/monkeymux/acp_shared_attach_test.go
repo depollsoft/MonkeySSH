@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1254,5 +1255,61 @@ func TestAcpSharedAttachFailsAProviderThatCannotBeToldItsRequestFailed(t *testin
 	bridge.mu.Unlock()
 	if state != "protocol_error" {
 		t.Fatalf("state = %q, want the provider failed rather than left waiting", state)
+	}
+}
+
+// countingProviderInput is a provider's input that counts its writes.
+type countingProviderInput struct{ writes atomic.Int64 }
+
+func (p *countingProviderInput) Write(data []byte) (int, error) {
+	p.writes.Add(1)
+	return len(data), nil
+}
+
+func (p *countingProviderInput) Close() error { return nil }
+
+func TestAcpSharedAttachTellsALostDeviceBeforeTheProviderHasItsError(t *testing.T) {
+	t.Parallel()
+	bridge := newTestAcpBridge()
+	provider := &countingProviderInput{}
+	bridge.stdin = provider
+	// The provider may ask again under the request's ID once it has the
+	// error. The notice that the request is over must be in the sequence by
+	// then, or the device that comes back takes it for the new request.
+	notices, errorFirst := 0, false
+	bridge.beforePublishVisible = func(message acpWireMessage) {
+		if !bytes.Contains(message.Data, []byte(acpPeerRequestResolvedMethod)) {
+			return
+		}
+		notices++
+		errorFirst = bridge.providerInputWriting || len(bridge.providerInput) > 0 ||
+			provider.writes.Load() > 0
+	}
+	clock := newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	publishTestProviderFrame(t, bridge, testReadRequest)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedPassive(t, iphoneReader, iphone, 1)
+	ackShared(t, bridge, ipad, testTokenIPad, 1)
+	_ = ipad.Close()
+	waitForSharedClients(t, bridge, 1)
+
+	clock.Advance(acpSharedDetachGrace)
+	bridge.settleAfterGrace()
+	bridge.mu.Lock()
+	gotNotices, gotErrorFirst := notices, errorFirst
+	bridge.mu.Unlock()
+	if gotNotices != 1 || gotErrorFirst {
+		t.Fatalf("notices = %d, error sent first = %v, want one notice ahead of the error",
+			gotNotices, gotErrorFirst)
+	}
+	readSharedPassive(t, iphoneReader, iphone, 2)
+	deadline := time.Now().Add(time.Second)
+	for provider.writes.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the provider was not sent the error")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

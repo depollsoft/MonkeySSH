@@ -912,10 +912,15 @@ func (b *acpBridge) publishNotice(data json.RawMessage, route acpEventRoute) {
 	}
 }
 
-// flushSettled sends what was queued while b.mu was held: the answers the
-// bridge gives the provider for a device that is gone, the notices, then
-// the requests handed to another device. Publishing one can queue more,
-// when it finds a client that stopped reading.
+// flushSettled sends what was queued while b.mu was held: the notices, the
+// answers the bridge gives the provider for a device that is gone, then the
+// requests handed to another device. Publishing one can queue more, when it
+// finds a client that stopped reading.
+//
+// The notices go first. One of them tells the device that is gone to drop
+// its request, and the provider may ask again under that request's ID as
+// soon as it has the answer: told afterwards, the device would drop the new
+// request instead.
 //
 // A provider whose input queue is full has stopped reading. An answer that
 // could not be queued is the only one its request will get, so the provider
@@ -944,13 +949,13 @@ func (b *acpBridge) flushSettledQueues() bool {
 		if len(notices) == 0 && len(replies) == 0 && len(handovers) == 0 {
 			return queued
 		}
+		for _, notice := range notices {
+			b.publishNotice(notice.data, notice.route)
+		}
 		for _, reply := range replies {
 			if errors.Is(b.queueProviderInput(reply, nil), errAcpProviderInputFull) {
 				queued = false
 			}
-		}
-		for _, notice := range notices {
-			b.publishNotice(notice.data, notice.route)
 		}
 		for _, key := range handovers {
 			b.publishHandover(key)

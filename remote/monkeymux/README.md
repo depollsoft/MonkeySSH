@@ -230,7 +230,9 @@ the request's earlier place in the sequence as passive, so the device receives
 the request once. If the buffer has let that event go by the time the device
 resumes, the bridge publishes the request once more. Either way
 the device that had the request is told `request_resolved` when it returns,
-and an answer it sends later is dropped. A client that attaches when no other
+and an answer it sends later is dropped. The bridge puts that notice in the
+sequence before it sends the provider the error, so a request the provider
+then sends under the same ID comes after it. A client that attaches when no other
 is attached settles them the same way at once, and a sharing client silent
 for 90 seconds while another client is attached is disconnected without the
 wait. A
