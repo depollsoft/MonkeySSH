@@ -179,51 +179,34 @@ Provider requests are routed by kind. `session/request_permission` and
 `elicitation/create` go to every client. The first answer is the one sent on,
 and the bridge then publishes
 `{"method":"monkeyssh/peer/request_resolved","params":{"requestId":...}}` so
-the others drop the request without answering. That notice always comes
-before a later request the provider sends under the same ID, so it cannot be
-taken for the new request's answer. An answer already on its way from another
-device could still arrive after such a request. A sharing client therefore
-puts `"ack":N` on each `input` frame that answers a provider request, where N
-is the last sequence it had committed when it wrote the answer, and the bridge
-drops an answer written before its device was sent the request it would
-answer. For a request that goes to one device, that is the event the device
-was sent the request in, which is a later one when the request moved to it
-from a device that was lost. Every other request (files,
+the others drop the request without answering. Every other request (files,
 terminals, MCP) goes to one device: the one that created the terminal or MCP
-connection the request names, or else one that has the request's chat open, or
-else the primary. The other sharing clients
+connection the request names, or else the primary, or else a device that has
+the request's chat open when the primary does not. The other sharing clients
 receive that event as `{"type":"output","sequence":N,"passive":true}` with no
 `data`, which they commit and acknowledge like any other. Only that device's
 answer is sent on; one from another sharing client is dropped.
 
+The bridge takes a request ID to name one request. ACP SDKs count request IDs
+up, so an agent does not use one again. The bridge does not defend against an
+agent that reuses an ID while a device may still hold the earlier request: a
+late answer or a late `request_resolved` could then be taken for the new one.
+
 One provider can run several chats, such as a fork beside the chat it was made
 from, and a client shows its user only the requests of a chat it has open. A
 file write sent to a device without that chat would wait for an approval
-nobody is asked for. The bridge therefore records, for each session, which
-sharing devices have it open and which last sent it a prompt or a steer, or
-answered a request about it that went to every device.
+nobody is asked for. A sharing client therefore says which sessions it has
+open. Its hello may list their IDs as `sessions`, and it sends
+`{"type":"sessions","sessions":[...]}` when the list changes. Each list
+replaces the one before. A client has to say this itself: it joins a chat
+whose turn is running, and closes any chat, without sending the provider
+anything.
 
-A sharing client says which sessions it has open. Its hello may list their IDs
-as `sessions`, and it sends `{"type":"sessions","sessions":[...]}` when the
-list changes. Each list replaces the one before: the device has every session
-it names and no other, so an empty list in a `sessions` frame closes them all.
-A hello without `sessions` changes nothing, and the app follows one with a
-`sessions` frame to say it has none open. A client has to say this itself. It
-joins a chat whose turn is running, and closes any chat, without sending the
-provider anything. The bridge also counts a device as having a session it set
-up (`session/new`, `session/load`, `session/resume`, `session/fork`), until
-that device's next list.
-
-A request that names a `sessionId`, and no terminal or MCP connection a device
-holds, goes to the attached device that last prompted, steered or answered in
-the request's chat. A subagent's session counts as the chat of the nearest
-session above it that the device has open. If no attached device did, the
-request goes to the primary when the primary has the chat open, and otherwise
-to the device that opened it last. The primary serves the request in two more
-cases: when no attached device is known to have the chat open, and when the
-bridge knows of no session the primary has open, as it does for a client that
-has yet to say. A request already given to an attached device stays with it,
-even after that device closes the chat.
+A request that names a `sessionId` goes to the primary when the primary has
+listed that session or a session above it, since a subagent's request shows in
+its parent's chat. Otherwise it goes to the attached device heard from most
+recently that has, and to the primary when none has. A request already given
+to an attached device stays with it, even after that device closes the chat.
 
 Permission requests go to every client whichever chat they are about, so a
 client must not approve one on its own for a chat it does not have open. The
@@ -237,10 +220,8 @@ which leaves the answer to a device that has the chat, and keeps the request
 for when its own chat is attached again. The same goes for a file write that
 reaches it for such a session.
 
-A request ID can be used again as soon as its request is answered, and another
-device may be the one that answered. The app therefore names each pending
-request by a key of its own when it shows it, and a decision made on a card
-whose request is gone answers nothing, even if a new request has the same ID.
+The app names each pending request by a key of its own when it shows it, so a
+decision made on a card whose request is gone answers nothing.
 
 Before a sharing client's prompt or steer is written to the provider, the
 bridge publishes
@@ -258,50 +239,31 @@ provider, whose sender gets an `error` frame. These
 notices are sequenced, so a client that resumes later replays them in order.
 
 While a history load is in flight, the `session/update` frames it replays go
-only to the client that asked for it. So that the bridge can tell one device's
-history from another's, and from the agent's reply to a prompt, a sharing
-client's load, prompt or steer is held while another device loads the same
-session, and written to the provider once that load is answered. A prompt
-held this way is announced after the load's answer, which tells the loading
-device that the history it received does not include it. The client's later
-frames wait behind the held one. The wait ends early when the provider sends a
-request that client may have to answer, since the load may depend on it, and
-after 20 seconds in any case. Two things go to every client: a `state_update`,
-and everything a load replays while a prompt or another load of that session
-is in flight, whether the load began during it or the wait ran out.
+only to the client that asked for it. Two things go to every client: a
+`state_update`, and everything a load replays while a prompt or another load
+of that session is in flight, because the bridge cannot tell whose it is. A
+device may then show part of the conversation twice until it loads it again.
 
 A sharing client whose connection drops keeps its place for 15 seconds: the
-primary role, its unanswered requests and its terminals. If it has not come
+primary role, its unanswered requests and its terminals. While the primary's
+place is kept, a new request goes to an attached device that has the request's
+chat open, and waits for the primary when none has. If the device has not come
 back by then, the sharing client heard from most recently becomes primary, and
-each request the lost device was sent and left unanswered is answered to the
-provider with an error (`-32603`, or `-33001` for `mcp/*`), because the device
-may have acted on it and a second device would, say, run the command again.
-That holds whether or not the device acknowledged the request, since a client
-starts on a request before it acknowledges it. If the provider's
+each request the lost device was serving is answered to the provider with an
+error (`-32603`, or `-33001` for `mcp/*`), because the device may have acted
+on it and a second device would, say, run the command again. If the provider's
 input queue has no room for that error, the provider is failed with
-`protocol_error`, as it is when it cannot be told a request was cancelled:
-no device could answer the request any more. Two kinds of request are handed
-on instead, to the new primary or to another device the rule above picks for
-the request's chat: one that arrived while there was no primary, and
-an `fs/read_text_file` the lost device never acknowledged, which is safe to do
-twice. That device was sent a passive frame at the request's place in
-the sequence, so the bridge publishes the request again as a new sequenced
-`output` event, passive for every other sharing client. A resume replays that
-event like any other, until the request is answered or handed on, and replays
-the request's earlier place in the sequence as passive, so the device receives
-the request once. If the buffer has let that event go by the time the device
-resumes, the bridge publishes the request once more. Either way
-the device that had the request is told `request_resolved` when it returns,
-and an answer it sends later is dropped. The bridge puts that notice in the
-sequence before it sends the provider the error, so a request the provider
-then sends under the same ID comes after it. A sharing client silent for 90
-seconds while another client is attached is disconnected without the wait.
+`protocol_error`, as it is when it cannot be told a request was cancelled: no
+device could answer the request any more. The device that had the request is
+told `request_resolved` when it returns, and an answer it sends later is
+dropped. A sharing client silent for 90 seconds while another client is
+attached is disconnected without the wait.
 
-A client that attaches when no other is attached settles the requests at once,
-with one difference: it is handed every request the last device never
-acknowledged, not only reads. An app the OS killed in the background never
-read what was written to it, and the app that replaces it takes that over,
-the way a writer taking a free lease takes every pending request.
+A client that attaches when no other client is attached takes the pending
+requests over instead, as a writer taking a free lease does. An app the OS
+killed in the background comes back as a new process, and its user is shown
+again the approval the old process was showing. The requests reach it through
+its replay, so one it resumes past is failed as above.
 
 A sharing client may resume from its `lastAck` after another one was primary:
 the replay marks as passive what was never for it and the requests answered

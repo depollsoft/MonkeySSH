@@ -719,56 +719,6 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       );
     });
 
-    test('an answer says what this client had seen, on a bridge that '
-        'shares the chat', () async {
-      const answer = {
-        'jsonrpc': '2.0',
-        'id': 'permission-1',
-        'result': {
-          'outcome': {'outcome': 'selected', 'optionId': 'allow'},
-        },
-      };
-      for (final shares in [true, false]) {
-        final (:transport, :channels) = _open(
-          answer: (channel, _) => channel.send(
-            _hello(
-              canSend: true,
-            )..['capabilities'] = ['writer_lease', if (shares) 'shared_attach'],
-          ),
-        );
-        final delivered = <AcpDecodedFrame>[];
-        transport.incomingFrames.listen(delivered.add);
-        await _waitUntil(() => transport.isConnected);
-        for (final sequence in [1, 2]) {
-          channels.single.send({
-            'type': 'output',
-            'bridgeId': _bridgeId,
-            'sequence': sequence,
-            'data': {
-              'jsonrpc': '2.0',
-              'id': 'permission-1',
-              'method': 'session/request_permission',
-              'params': {'sessionId': 'session'},
-            },
-          });
-        }
-        await _waitUntil(() => delivered.length == 2);
-
-        // Both ways a message is written, and a prompt, which is no answer.
-        await transport.write(utf8.encode('${jsonEncode(answer)}\n'));
-        await transport.writeMessage(answer, maxPayloadBytes: 1 << 20);
-        await transport.write(utf8.encode(prompt(1, 'session')));
-        final inputs = [
-          for (final frame in channels.single.frames)
-            if (frame['type'] == 'input') frame['ack'],
-        ];
-        // The bridge drops an answer written before the request it would
-        // decide; an older bridge is sent what it always was.
-        expect(inputs, shares ? [2, 2, null] : [null, null, null]);
-        await transport.close();
-      }
-    });
-
     test('tells a bridge that shares the chat which sessions are open, in '
         'each hello and when that changes', () async {
       List<Object?> declared(_Channel channel) => [

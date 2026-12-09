@@ -1687,8 +1687,7 @@ final class MonkeyMuxAcpTransport
   var _supportsAgentHandoff = false;
 
   /// Whether the bridge's last hello advertised `shared_attach`, so other
-  /// devices may be attached to it at the same time. Each answer to a request
-  /// of the agent's then says what this client had seen.
+  /// devices may be attached to it at the same time.
   bool get sharesAttach => _bridgeSharesAttach;
   var _bridgeSharesAttach = false;
 
@@ -1742,13 +1741,6 @@ final class MonkeyMuxAcpTransport
       _handleChannelLoss(_generation, error);
     }
   }
-
-  /// The sequence to stamp an answer with: the last one committed when the
-  /// answer is written, which is at or past its request's. A bridge that
-  /// shares the chat drops an answer stamped before the request it would
-  /// decide, since that answer was written for an earlier request the agent
-  /// has since reused the ID of.
-  int get _answerStamp => _bridgeSharesAttach ? _lastDeliveredSequence : 0;
 
   /// Whether the bridge's last hello advertised `open_url` (and therefore
   /// delivers sensitive auth-URL polling responses privately without replay).
@@ -1835,7 +1827,6 @@ final class MonkeyMuxAcpTransport
       message,
       maxPayloadBytes: maxPayloadBytes,
       maxBytes: _maxFrameBytes,
-      seen: _answerStamp,
     );
   }
 
@@ -1916,11 +1907,7 @@ final class MonkeyMuxAcpTransport
       start = newline + 1;
       if (frame.isEmpty) continue;
       _enqueuePendingInput(
-        _prepareAcpInputFrame(
-          frame,
-          maxBytes: _maxFrameBytes,
-          seen: _answerStamp,
-        ),
+        _prepareAcpInputFrame(frame, maxBytes: _maxFrameBytes),
       );
     }
     _flushPendingInput();
@@ -4269,25 +4256,16 @@ int _utf8EncodedByteLength(String text) {
   return null;
 }
 
-/// Whether [message] answers a request of the agent's.
-bool _isAcpAnswer(Map<Object?, Object?> message) =>
-    message['id'] != null && !message.containsKey('method');
-
 _InputFrame? _prepareAcpInputMessage(
   AcpJsonMap message, {
   required int maxPayloadBytes,
   int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
-  int seen = 0,
 }) {
   final payloadJson = jsonEncode(message);
   final payloadBytes = _utf8EncodedByteLength(payloadJson);
   if (payloadBytes > maxPayloadBytes) return null;
-  final prefix = seen > 0 && _isAcpAnswer(message)
-      ? '{"version":$monkeyMuxAcpBridgeProtocolVersion,"type":"input",'
-            '"ack":$seen,"data":'
-      : _acpInputEnvelopePrefix;
-  final text = '$prefix$payloadJson}\n';
-  final totalBytes = prefix.length + payloadBytes + 2;
+  final text = '$_acpInputEnvelopePrefix$payloadJson}\n';
+  final totalBytes = _acpInputEnvelopePrefix.length + payloadBytes + 2;
   if (totalBytes > maxBytes) {
     throw const MonkeyMuxAcpBridgeException(
       MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
@@ -4305,7 +4283,6 @@ _InputFrame? _prepareAcpInputMessage(
 _InputFrame _prepareAcpInputFrame(
   List<int> frame, {
   int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
-  int seen = 0,
 }) {
   Object? decoded;
   try {
@@ -4325,7 +4302,6 @@ _InputFrame _prepareAcpInputFrame(
   final encoded = _encodeWire({
     'version': monkeyMuxAcpBridgeProtocolVersion,
     'type': 'input',
-    if (seen > 0 && _isAcpAnswer(decoded)) 'ack': seen,
     'data': decoded,
   }, maxBytes: maxBytes);
   return (

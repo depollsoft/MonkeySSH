@@ -6338,12 +6338,11 @@ class _SessionController {
     final beforeLoad = _heldPeerPromptsBeforeLoad;
     _heldPeerPrompts.clear();
     _heldPeerPromptsBeforeLoad = 0;
-    // A load replays the prompts the agent had when it began. The bridge
-    // makes a prompt wait for another device's load, so only a prompt
-    // announced before the load's answer can be among them. It is announced
-    // before the agent names it, which leaves its text to find it by: the
-    // load has that prompt, and the ones before it, when its last one reads
-    // the same.
+    // A load replays the prompts the agent had when it answered, so only a
+    // prompt announced before the load's answer can be among them. It is
+    // announced before the agent names it, which leaves its text to find it
+    // by: the load has that prompt, and the ones before it, when its last
+    // one reads the same.
     var firstNew = 0;
     final loaded = beforeLoad == 0
         ? null

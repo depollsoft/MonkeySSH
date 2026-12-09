@@ -284,7 +284,7 @@ func (b *acpBridge) touchClient(clientID string) {
 	}
 	stale := b.reapStaleSharedLocked(now, nil)
 	b.expireDetachedLocked(now)
-	queued := len(b.notices) > 0
+	queued := len(b.notices) > 0 || len(b.providerReplies) > 0
 	b.mu.Unlock()
 	for _, client := range stale {
 		client.cancel()
