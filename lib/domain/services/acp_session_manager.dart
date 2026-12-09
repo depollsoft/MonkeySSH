@@ -5953,6 +5953,10 @@ class _SessionController {
   StreamSubscription<AcpPeerPrompt>? _peerPromptsSub;
   // A prompt from outside this client arrived while its own turn ran.
   var _remotePromptCrossedOwnTurn = false;
+  // Prompts other devices sent while this one was loading the conversation,
+  // which may or may not include them.
+  final _heldPeerPrompts = <List<AcpContentBlock>>[];
+  static const _maxHeldPeerPrompts = 16;
   StreamSubscription<void>? _backgroundWorkChangesSub;
   var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
@@ -6218,8 +6222,63 @@ class _SessionController {
       _showRemotePrompt(prompt.sessionId, [AcpTextContent(prompt.text)]);
 
   /// Another device sharing this chat sent the agent a prompt or a steer.
-  void _onPeerPrompt(AcpPeerPrompt prompt) =>
+  void _onPeerPrompt(AcpPeerPrompt prompt) {
+    if (_disposed || prompt.sessionId != _key.acpSessionId) return;
+    if (!_historyReplayPublicationHeld) {
       _showRemotePrompt(prompt.sessionId, prompt.content);
+      return;
+    }
+    // Shown once the conversation has loaded, unless that already has it.
+    if (_heldPeerPrompts.length < _maxHeldPeerPrompts) {
+      _heldPeerPrompts.add(prompt.content);
+    }
+  }
+
+  /// Starts holding the conversation's publication while it loads.
+  void _holdHistoryReplayPublication() {
+    if (_historyReplayPublicationHeld) return;
+    _historyReplayPublicationHeld = true;
+    _heldPeerPrompts.clear();
+  }
+
+  /// Shows the prompts other devices sent while the conversation loaded.
+  void _showHeldPeerPrompts() {
+    if (_heldPeerPrompts.isEmpty ||
+        _disposed ||
+        _historyReplayPublicationHeld) {
+      return;
+    }
+    final held = List.of(_heldPeerPrompts);
+    _heldPeerPrompts.clear();
+    // A load that began after a prompt was sent replays that prompt, and
+    // the ones before it.
+    var firstNew = 0;
+    final loaded = _timelineBuilder
+        .snapshot()
+        .entries
+        .whereType<AcpMessageEntry>()
+        .where((entry) => entry.role == AcpMessageRole.user && !entry.queued)
+        .lastOrNull;
+    if (loaded != null) {
+      final loadedText = _promptText(loaded.content);
+      for (var index = held.length - 1; index >= 0; index--) {
+        if (loadedText.isNotEmpty && _promptText(held[index]) == loadedText) {
+          firstNew = index + 1;
+          break;
+        }
+      }
+    }
+    for (final content in held.skip(firstNew)) {
+      _showRemotePrompt(_key.acpSessionId, content);
+    }
+    if (firstNew < held.length) return;
+    // The conversation shows them all; the turn they started may still run.
+    _remotePromptCrossedOwnTurn = true;
+    unawaited(_followCrossedRemotePrompt());
+  }
+
+  static String _promptText(List<AcpContentBlock> content) =>
+      content.whereType<AcpTextContent>().map((block) => block.text).join();
 
   /// Shows a prompt this client did not send, and treats the agent as
   /// working until the bridge reports no turn in flight: no response for the
@@ -6272,9 +6331,24 @@ class _SessionController {
     if (!usable()) return;
     try {
       final status = await watched.readStatus();
-      if (!usable() || status.inFlightTurnCount == 0) return;
+      if (!usable()) return;
+      if (status.inFlightTurnCount == 0) {
+        // The prompt marked the chat busy. This client's turn may have
+        // reported its end before that, with nothing left to clear it.
+        if (_state.promptStatus == AcpPromptStatus.streaming) {
+          _update(
+            (s) => s.copyWith(
+              promptStatus: AcpPromptStatus.idle,
+              lastActivityAt: _clock(),
+            ),
+          );
+          unawaited(_drainPromptQueue());
+        }
+        return;
+      }
     } on Object {
-      return;
+      // The monitor asks again until the bridge answers.
+      if (!usable()) return;
     }
     _activeTurnToken++;
     _update(
@@ -6391,7 +6465,7 @@ class _SessionController {
     final holdHistoryReplay = existingSessionId != null;
     _needsInitialHistory = holdHistoryReplay;
     _historyRestoreUnavailable = false;
-    if (holdHistoryReplay) _historyReplayPublicationHeld = true;
+    if (holdHistoryReplay) _holdHistoryReplayPublication();
     if (existingSessionId == null) {
       attachment.client.holdRoutingForSessionSetup();
     }
@@ -6518,7 +6592,8 @@ class _SessionController {
                   s.status == AcpConnectionStatus.initializing
               ? AcpConnectionStatus.ready
               : s.status,
-          promptStatus: reattachingActiveTurn
+          // A prompt from another device may have arrived during setup.
+          promptStatus: reattachingActiveTurn || _detachedTurnInFlight
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
           activeTurnToken: reattachingActiveTurn
@@ -6543,6 +6618,7 @@ class _SessionController {
     } finally {
       _setupStatus = null;
     }
+    _showHeldPeerPrompts();
     if (reattachingActiveTurn) _startDetachedTurnMonitor();
     // SSH recovery may have restored readiness while history was still held,
     // so the readiness transition's earlier drain could not send input.
@@ -7337,7 +7413,7 @@ class _SessionController {
     // retained locally or delivered by the bridge. Pi's chunks have no message
     // IDs, so appending this replay duplicates old turns at the transcript tail.
     final wasPublicationHeld = _historyReplayPublicationHeld;
-    _historyReplayPublicationHeld = true;
+    _holdHistoryReplayPublication();
     AcpTimelineBuilder? loadingTimeline;
     AcpHistoryLoad? historyLoad;
     final replayedTail = <AcpSessionNotification>[];
@@ -7648,6 +7724,7 @@ class _SessionController {
         _update(
           (state) => state.copyWith(timeline: _timelineBuilder.snapshot()),
         );
+        _showHeldPeerPrompts();
       }
     }
   }
@@ -11503,7 +11580,7 @@ class _SessionController {
           wasDetached && remoteBridge.inFlightTurnCount > 0;
       _historyRestoreUnavailable = false;
       if (!detachedTurnRunning) {
-        _historyReplayPublicationHeld = true;
+        _holdHistoryReplayPublication();
         try {
           await _establishSessionWithSignIn(
             sessionId,
@@ -11524,7 +11601,8 @@ class _SessionController {
             s.status == AcpConnectionStatus.initializing;
         return s.copyWith(
           status: promoted ? AcpConnectionStatus.ready : s.status,
-          promptStatus: detachedTurnRunning
+          // A prompt from another device may have arrived during setup.
+          promptStatus: detachedTurnRunning || _detachedTurnInFlight
               ? AcpPromptStatus.streaming
               : AcpPromptStatus.idle,
           activeTurnToken: detachedTurnRunning
@@ -11535,6 +11613,7 @@ class _SessionController {
         );
       });
       if (_backgroundIngest) setBackgroundIngest(background: false);
+      _showHeldPeerPrompts();
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();
       } else {
