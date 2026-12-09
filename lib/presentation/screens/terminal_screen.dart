@@ -28,6 +28,7 @@ import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../data/repositories/snippet_repository.dart';
 import '../../domain/models/acp_native_preview.dart';
+import '../../domain/models/acp_protocol.dart' show AcpAuthState;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -1868,6 +1869,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           action: 'fork_chat',
         ),
     ];
+    final sessionNeedsSignIn =
+        sessionState != null &&
+        (sessionState.status == AcpConnectionStatus.authenticationRequired ||
+            sessionState.authStatus?.state == AcpAuthState.unauthenticated ||
+            (sessionState.error?.kind.requiresAuthentication ?? false));
+    final canRefreshAuth =
+        (sessionState?.isLive ?? false) &&
+        ((sessionState?.capabilities.auth.status ?? false) ||
+            sessionNeedsSignIn);
+    final refreshAuthItem = canRefreshAuth
+        ? _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.refresh,
+            label: 'Refresh sign-in status',
+            action: 'refresh_auth_chat',
+          )
+        : null;
     final canSignOut =
         (sessionState?.isLive ?? false) &&
         (sessionState?.capabilities.auth.logout ?? false);
@@ -1880,8 +1898,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             destructive: true,
           )
         : null;
+    final submenuRefreshAuthItem = sessionNeedsSignIn ? null : refreshAuthItem;
     final totalLifecycleCount =
-        lifecycleItems.length + (signOutItem == null ? 0 : 1);
+        lifecycleItems.length +
+        (submenuRefreshAuthItem == null ? 0 : 1) +
+        (signOutItem == null ? 0 : 1);
 
     return [
       if (sessionState != null &&
@@ -1893,6 +1914,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Reconnect agent',
           action: 'reconnect_chat',
         ),
+      if (sessionNeedsSignIn && refreshAuthItem != null) refreshAuthItem,
       _terminalOverflowMenuItem(
         context: context,
         icon: Icons.search_rounded,
@@ -1934,13 +1956,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Manage session',
           menuChildren: [
             ...lifecycleItems,
-            if (lifecycleItems.isNotEmpty && signOutItem != null)
+            if (lifecycleItems.isNotEmpty &&
+                (submenuRefreshAuthItem != null || signOutItem != null))
               _terminalOverflowMenuDivider(context),
+            ?submenuRefreshAuthItem,
             ?signOutItem,
           ],
         )
       else ...[
         ...lifecycleItems,
+        ?submenuRefreshAuthItem,
         ?signOutItem,
       ],
     ];
@@ -10077,6 +10102,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (publishedKey case final published?) {
         if (mounted && result is AcpSessionLaunchFailed) {
           final terminalSignIn = result.terminalAuthentication;
+          final signInFontSize = resolveTerminalFontSize(
+            globalFontSize: ref.read(fontSizeNotifierProvider),
+            sessionFontSize: _sessionFontSizeOverride,
+          );
+          final signInFontFamily =
+              _host?.terminalFontFamily ?? ref.read(fontFamilyNotifierProvider);
           bool? signedIn;
           if (terminalSignIn != null) {
             signedIn = await runAcpTerminalSignIn(
@@ -10084,6 +10115,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               ref,
               terminalSignIn,
               session: session,
+              terminalTheme: _currentTheme,
+              fontFamily: signInFontFamily,
+              fontSize: signInFontSize,
+              tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+              snippets: _keyboardToolbarSnippets,
+              snippetFolders: _keyboardToolbarSnippetFolders,
             );
           } else if (providerCommandRequested) {
             signedIn = await runAcpProviderTerminalSignIn(
@@ -10095,6 +10132,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               workingDirectory: cwd,
               errorKind: result.error.kind,
               session: session,
+              terminalTheme: _currentTheme,
+              fontFamily: signInFontFamily,
+              fontSize: signInFontSize,
+              tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+              snippets: _keyboardToolbarSnippets,
+              snippetFolders: _keyboardToolbarSnippetFolders,
             );
           }
           if (signedIn == true && mounted) {
@@ -10117,6 +10160,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       if (!mounted) return;
+      final signInFontSize = resolveTerminalFontSize(
+        globalFontSize: ref.read(fontSizeNotifierProvider),
+        sessionFontSize: _sessionFontSizeOverride,
+      );
+      final signInFontFamily =
+          _host?.terminalFontFamily ?? ref.read(fontFamilyNotifierProvider);
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           _openNativeAcpSession(key);
@@ -10128,6 +10177,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ref,
             terminalSignIn,
             session: session,
+            terminalTheme: _currentTheme,
+            fontFamily: signInFontFamily,
+            fontSize: signInFontSize,
+            tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+            snippets: _keyboardToolbarSnippets,
+            snippetFolders: _keyboardToolbarSnippetFolders,
           );
           if (signedIn && mounted) {
             await finishLaunch();
@@ -10143,6 +10198,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               workingDirectory: cwd,
               errorKind: error.kind,
               session: session,
+              terminalTheme: _currentTheme,
+              fontFamily: signInFontFamily,
+              fontSize: signInFontSize,
+              tapToShowKeyboard: ref.read(tapToShowKeyboardNotifierProvider),
+              snippets: _keyboardToolbarSnippets,
+              snippetFolders: _keyboardToolbarSnippetFolders,
             );
             if (signedIn == true && mounted) {
               await finishLaunch();
@@ -10197,6 +10258,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                             workingDirectory: cwd,
                             errorKind: error.kind,
                             session: session,
+                            terminalTheme: _currentTheme,
+                            fontFamily: signInFontFamily,
+                            fontSize: signInFontSize,
+                            tapToShowKeyboard: ref.read(
+                              tapToShowKeyboardNotifierProvider,
+                            ),
+                            snippets: _keyboardToolbarSnippets,
+                            snippetFolders: _keyboardToolbarSnippetFolders,
                           );
                           if (signedIn == true && mounted) {
                             await finishLaunch();
@@ -15528,6 +15597,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'fork_chat':
         _nativeChatActions.forkSession();
+        break;
+      case 'refresh_auth_chat':
+        _nativeChatActions.refreshAuth();
         break;
       case 'sign_out_chat':
         _nativeChatActions.signOut();

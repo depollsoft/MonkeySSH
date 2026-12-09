@@ -10555,6 +10555,104 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(afterExit.watches['toolu_mon']?.description, 'CI checks');
       });
 
+      test('a command shown in a display terminal ends when the terminal '
+          'reports an exit status', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (final update in probeDisplayTerminalBackgroundBash()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['toolu_bg'],
+        );
+
+        for (final update in probeDisplayTerminalExit()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
+      test('a display terminal attached by a content chunk ends its command '
+          'when it exits', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (final update in [
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_1',
+            'title': 'sleep 8',
+            'kind': 'execute',
+            'status': 'in_progress',
+            'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+          },
+          {
+            'sessionUpdate': 'tool_call_content_chunk',
+            'toolCallId': 'call_1',
+            'content': {'type': 'terminal', 'terminalId': 'term_1'},
+          },
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call_1',
+            'status': 'completed',
+          },
+        ]) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['call_1'],
+        );
+
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'term_1',
+          'exitStatus': {'exitCode': 0},
+        });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
+      test('a display terminal exit ends a command restored from a bridge '
+          'snapshot', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..pushNotification(kAcpBackgroundWorkSnapshotMethod, {
+            'commands': [
+              {
+                'sessionId': key.acpSessionId,
+                'toolCallId': 'toolu_bg',
+                'title': 'sleep 8; echo done',
+                'command': 'sleep 8; echo done',
+              },
+            ],
+            'watches': <Object?>[],
+          });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['toolu_bg'],
+        );
+
+        for (final update in probeDisplayTerminalExit()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
       test('Copilot CLI async bash clears active work once read_bash reports '
           'shell_exit', () async {
         final key = await startCopilot();

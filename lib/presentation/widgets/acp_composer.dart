@@ -286,6 +286,9 @@ class AcpComposerSelectorScope extends InheritedWidget {
 /// focus: the add button, the first line of the draft, and send. Focusing it
 /// opens the full editor upward from that row, and the add and send buttons
 /// stay where they were.
+///
+/// With bounded height, slash suggestions shrink before the editor does.
+/// Hosts should pass the space remaining above their keyboard and controls.
 class AcpComposer extends StatefulWidget {
   /// Creates a composer bound to [controller].
   const AcpComposer({
@@ -1200,16 +1203,18 @@ class _AcpComposerState extends State<AcpComposer>
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (_controller.isSlashActive)
-                    KeyedSubtree(
-                      key: const ValueKey('acp-slash-picker'),
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: AcpSlashCommandPicker(
-                          commands: _controller.slashCommands,
-                          highlightedIndex: _highlightedSlash,
-                          onHighlightChanged: (index) =>
-                              setState(() => _highlightedSlash = index),
-                          onSelected: _selectSlash,
+                    Flexible(
+                      child: KeyedSubtree(
+                        key: const ValueKey('acp-slash-picker'),
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: AcpSlashCommandPicker(
+                            commands: _controller.slashCommands,
+                            highlightedIndex: _highlightedSlash,
+                            onHighlightChanged: (index) =>
+                                setState(() => _highlightedSlash = index),
+                            onSelected: _selectSlash,
+                          ),
                         ),
                       ),
                     ),
