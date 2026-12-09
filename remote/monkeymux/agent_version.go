@@ -13,10 +13,14 @@ import (
 )
 
 const (
-	agentVersionProbeTimeout       = 3 * time.Second
 	agentVersionModTimeGrace       = 5 * time.Second
 	agentBinaryVersionCacheLimit   = 64
 	agentVersionMaxOutputReadBytes = 16 * 1024
+)
+
+var (
+	agentVersionProbeTimeout   = 3 * time.Second
+	agentVersionProbeWaitDelay = 250 * time.Millisecond
 )
 
 var (
@@ -383,6 +387,12 @@ func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Tim
 	ctx, cancel := context.WithTimeout(context.Background(), agentVersionProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, resolved, "--version")
+	setCommandProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killCommandProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = agentVersionProbeWaitDelay
 	env := withProgramResumeToken(os.Environ(), "")
 	env = withoutAgentLaunchEnvironment(env, "MONKEYMUX_AGENT_PID")
 	if tool == "muse" {
@@ -390,7 +400,7 @@ func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Tim
 	}
 	cmd.Env = env
 	output, err := cmd.CombinedOutput()
-	if err != nil && len(output) == 0 {
+	if ctx.Err() != nil || (err != nil && len(output) == 0) {
 		return ""
 	}
 	if len(output) > agentVersionMaxOutputReadBytes {
