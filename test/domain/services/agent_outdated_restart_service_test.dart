@@ -1029,6 +1029,7 @@ void main() {
             index: 2,
             name: 'claude',
             isActive: true,
+            currentCommand: 'claude',
             currentPath: '/srv/app',
             agentTool: AgentLaunchTool.claudeCode,
             activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
@@ -1099,6 +1100,7 @@ void main() {
           index: 3,
           name: 'opencode',
           isActive: true,
+          currentCommand: 'opencode',
           currentPath: '/srv/app',
           agentTool: AgentLaunchTool.openCode,
           activeAgentSessionId: 'ses_abc123',
@@ -1116,6 +1118,52 @@ void main() {
       expect(executedCommands[2], contains("send-keys -t '@3'"));
       expect(executedCommands[2], contains('opencode2'));
       expect(executedCommands[2], contains('ses_abc123'));
+    });
+
+    test('refuses to respawn a shell pane retaining fixed agent window name and metadata', () async {
+      final executedCommands = <String>[];
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        invocation,
+      ) async {
+        executedCommands.add(invocation.positionalArguments.first as String);
+        return _execOutput('__flutty_tmux_exec_done__:0\n');
+      });
+      final session = SshSession(
+        connectionId: 93,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'dev.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+      );
+      const tmux = TmuxService();
+      addTearDown(() => tmux.clearCache(session.connectionId));
+
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: const TmuxWindow(
+            id: '@4',
+            index: 4,
+            name: 'claude',
+            isActive: true,
+            currentCommand: 'zsh',
+            currentPath: '/srv/app',
+            agentTool: AgentLaunchTool.claudeCode,
+            activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            activeAgentProcessPid: 8123,
+          ),
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(executedCommands, isEmpty);
     });
   });
 
@@ -1249,20 +1297,50 @@ void main() {
       ], const TmuxWindowSnapshotEvent(routineSnapshot));
       expect(preserved.single.activeAgentProcessPid, 8123);
 
-      // Exiting the agent back to a shell drops the stale process PID.
+      // Exiting the agent back to a shell drops the stale process PID even
+      // when the window keeps its fixed agent name and launch metadata.
       const shellSnapshot = TmuxWindow(
         id: '@1',
         index: 0,
         panePid: 4242,
-        name: 'zsh',
+        name: 'claude',
         isActive: true,
         currentCommand: 'zsh',
+        agentTool: AgentLaunchTool.claudeCode,
       );
       final cleared = applyTmuxWindowChangeEvent(
         preserved,
         const TmuxWindowSnapshotEvent(shellSnapshot),
       );
       expect(cleared.single.activeAgentProcessPid, isNull);
+
+      // An empty live probe also clears stale activeAgentProcessPid even when
+      // high-confidence session metadata is retained (e.g. a node pane that
+      // stopped running the agent).
+      const highConfidenceNode = TmuxWindow(
+        id: '@1',
+        index: 0,
+        panePid: 4242,
+        name: 'copilot',
+        isActive: true,
+        currentCommand: 'node',
+        agentTool: AgentLaunchTool.copilotCli,
+        activeAgentSessionId: 'sess-1',
+        activeAgentSessionConfidence: AgentSessionConfidence.high,
+        activeAgentProcessPid: 8123,
+      );
+      const tmux = TmuxService();
+      final afterEmptyTmuxProbe = tmux.applyAgentSessionMetadataForTesting(
+        const [highConfidenceNode],
+        '',
+      );
+      expect(afterEmptyTmuxProbe.single.activeAgentProcessPid, isNull);
+      expect(afterEmptyTmuxProbe.single.activeAgentSessionId, 'sess-1');
+
+      final afterEmptyMuxProbe = applyMonkeyMuxAgentMetadataForTesting(const [
+        highConfidenceNode,
+      ], '');
+      expect(afterEmptyMuxProbe.single.activeAgentProcessPid, isNull);
     });
   });
 }

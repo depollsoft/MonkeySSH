@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../services/shell_quoting.dart';
 import 'agent_catalog.dart';
+import 'command_names.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
 import 'terminal_progress.dart';
@@ -345,6 +346,7 @@ class TmuxWindow {
     String? agentVersion,
     bool? agentResumable,
     bool clearActiveAgentSessionMetadata = false,
+    bool clearActiveAgentProcessPid = false,
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
   }) => TmuxWindow(
@@ -369,7 +371,8 @@ class TmuxWindow {
     activeAgentSessionConfidence: clearActiveAgentSessionMetadata
         ? null
         : activeAgentSessionConfidence ?? this.activeAgentSessionConfidence,
-    activeAgentProcessPid: clearActiveAgentSessionMetadata
+    activeAgentProcessPid:
+        clearActiveAgentSessionMetadata || clearActiveAgentProcessPid
         ? null
         : activeAgentProcessPid ?? this.activeAgentProcessPid,
     agentVersion: agentVersion ?? this.agentVersion,
@@ -672,6 +675,17 @@ class TmuxWindow {
     return agentLaunchToolForCommandText(paneStartCommand);
   }
 
+  /// Whether [currentCommand] can represent a live foreground coding-agent
+  /// process (either a supported agent binary or a generic runtime such as
+  /// `node` or `python3`), rather than a shell or unrelated command.
+  bool get canCarryLiveAgentProcessPid {
+    if (isNativeAcp) return false;
+    final command = currentCommand?.trim();
+    if (command == null || command.isEmpty) return false;
+    return agentLaunchToolForCommandName(command) != null ||
+        isGenericRuntimeCommandBasename(command);
+  }
+
   /// The agent identity to display for this window, unifying native ACP
   /// windows and interactive terminal panes.
   ///
@@ -876,8 +890,10 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
   if (updated.hasUnsupportedAgentTool) {
     return updated;
   }
+  final canPreserveProcessPid = updated.canCarryLiveAgentProcessPid;
   if (updated.agentSessionTitle != null) {
-    if (updated.activeAgentProcessPid == null &&
+    if (canPreserveProcessPid &&
+        updated.activeAgentProcessPid == null &&
         existing.activeAgentProcessPid != null &&
         existing.panePid == updated.panePid &&
         existing.foregroundAgentTool == updated.foregroundAgentTool &&
@@ -895,7 +911,7 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
   // title. The probe always reports a session ID with a title. A title
   // without one came from the snapshot itself, so its absence clears it.
   if (existing.activeAgentSessionId == null &&
-      existing.activeAgentProcessPid == null) {
+      (!canPreserveProcessPid || existing.activeAgentProcessPid == null)) {
     return updated;
   }
   if (updated.activeAgentSessionId != null &&
@@ -912,8 +928,10 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
     activeAgentSessionConfidence:
         updated.activeAgentSessionConfidence ??
         existing.activeAgentSessionConfidence,
-    activeAgentProcessPid:
-        updated.activeAgentProcessPid ?? existing.activeAgentProcessPid,
+    activeAgentProcessPid: canPreserveProcessPid
+        ? updated.activeAgentProcessPid ?? existing.activeAgentProcessPid
+        : null,
+    clearActiveAgentProcessPid: !canPreserveProcessPid,
   );
 }
 

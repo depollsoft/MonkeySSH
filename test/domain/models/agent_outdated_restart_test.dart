@@ -400,26 +400,124 @@ void main() {
         isNull,
       );
     });
+
+    test('requires confirmed live-agent identity and rejects shell panes retaining agent names or metadata', () {
+      const shellKeepingAgentIdentity = TmuxWindow(
+        index: 0,
+        id: '@1',
+        panePid: 4242,
+        name: 'claude',
+        isActive: true,
+        currentCommand: 'zsh',
+        paneTitle: 'Claude Code',
+        agentTool: AgentLaunchTool.claudeCode,
+        activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+        activeAgentSessionConfidence: AgentSessionConfidence.high,
+        activeAgentProcessPid: 9100,
+        agentVersion: '2.1.50',
+        agentResumable: true,
+        idleSeconds: 60,
+      );
+      expect(confirmedLiveTerminalAgentTool(shellKeepingAgentIdentity), isNull);
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: shellKeepingAgentIdentity,
+          installedVersion: '2.1.55',
+          fallbackRunningVersion: '2.1.50',
+        ),
+        isNull,
+      );
+
+      // Non-agent foreground commands and missing currentCommand also fail
+      // closed even when sticky window labels/options remain.
+      for (final command in ['vim', '-bash', 'pwsh.exe', null, '']) {
+        final window = TmuxWindow(
+          index: 0,
+          id: '@1',
+          panePid: 4242,
+          name: 'claude',
+          isActive: true,
+          currentCommand: command,
+          agentTool: AgentLaunchTool.claudeCode,
+          activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+          activeAgentProcessPid: 9100,
+          agentVersion: '2.1.50',
+          agentResumable: true,
+          idleSeconds: 60,
+        );
+        expect(confirmedLiveTerminalAgentTool(window), isNull);
+        expect(
+          evaluateTerminalWindowOutdatedRestart(
+            window: window,
+            installedVersion: '2.1.55',
+            fallbackRunningVersion: '2.1.50',
+          ),
+          isNull,
+        );
+      }
+
+      // Generic runtimes (e.g. node/python3) require live process evidence
+      // (process PID or server-confirmed version) rather than sticky labels.
+      const unconfirmedNodeWindow = TmuxWindow(
+        index: 0,
+        id: '@1',
+        panePid: 4242,
+        name: 'copilot',
+        isActive: true,
+        currentCommand: 'node',
+        agentTool: AgentLaunchTool.copilotCli,
+        activeAgentSessionId: 'sess-1',
+        idleSeconds: 60,
+      );
+      expect(confirmedLiveTerminalAgentTool(unconfirmedNodeWindow), isNull);
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: unconfirmedNodeWindow,
+          installedVersion: '0.0.415',
+          fallbackRunningVersion: '0.0.410',
+        ),
+        isNull,
+      );
+
+      final liveNodeWithPid = unconfirmedNodeWindow.copyWith(
+        activeAgentProcessPid: 9200,
+      );
+      expect(
+        confirmedLiveTerminalAgentTool(liveNodeWithPid),
+        AgentLaunchTool.copilotCli,
+      );
+      expect(
+        evaluateTerminalWindowOutdatedRestart(
+          window: liveNodeWithPid,
+          installedVersion: '0.0.415',
+          fallbackRunningVersion: '0.0.410',
+        ),
+        isNotNull,
+      );
+    });
   });
 
   group('TerminalAgentVersionBaselineTracker', () {
     TmuxWindow plainWindow({
       String id = '@1',
       int panePid = 4242,
+      String? name,
       AgentLaunchTool? agentTool = AgentLaunchTool.claudeCode,
       String? currentCommand = 'claude',
       String? activeAgentSessionId = '11111111-1111-4111-8111-111111111111',
+      AgentSessionConfidence? activeAgentSessionConfidence,
       int? activeAgentProcessPid,
       String? agentVersion,
     }) => TmuxWindow(
       index: 0,
       id: id,
       panePid: panePid,
-      name: currentCommand ?? 'zsh',
+      name: name ?? currentCommand ?? 'zsh',
       isActive: true,
       currentCommand: currentCommand,
       agentTool: agentTool,
       activeAgentSessionId: activeAgentSessionId,
+      activeAgentSessionConfidence: activeAgentSessionConfidence,
       activeAgentProcessPid: activeAgentProcessPid,
       agentVersion: agentVersion,
       idleSeconds: 30,
@@ -467,14 +565,22 @@ void main() {
       ], installedVersionForTool: (_) => installed);
       expect(tracker.baselineFor(relaunched), '2.1.55');
 
-      // Exiting back to the shell drops the baseline immediately.
-      final shell = plainWindow(
-        agentTool: null,
+      // Exiting back to a shell drops the baseline immediately even when the
+      // window retains the fixed agent name, launch metadata, and stale PID.
+      final shellWithStickyName = plainWindow(
+        name: 'claude',
         currentCommand: 'zsh',
-        activeAgentSessionId: null,
+        activeAgentSessionConfidence: AgentSessionConfidence.high,
+        activeAgentProcessPid: 9555,
       );
-      tracker.syncWindows([shell], installedVersionForTool: (_) => installed);
-      expect(tracker.baselineFor(shell), isNull);
+      expect(tracker.baselineFor(shellWithStickyName), isNull);
+      tracker.syncWindows([
+        shellWithStickyName,
+      ], installedVersionForTool: (_) => installed);
+      expect(tracker.baselineFor(shellWithStickyName), isNull);
+      // Returning to a live agent snapshot after the shell snapshot must not
+      // resurrect the pre-exit baseline.
+      expect(tracker.baselineFor(relaunched), isNull);
 
       // Relaunching after another upgrade seeds the latest version.
       installed = '2.1.60';

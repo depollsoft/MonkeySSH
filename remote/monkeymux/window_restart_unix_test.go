@@ -579,22 +579,50 @@ func TestRefreshProcessMetadataSkipsProcessStartLookupForShellsAndUnchangedAgent
 		t.Fatalf("shell window should not trigger process start lookup; calls=%d", got)
 	}
 
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	claudePath := filepath.Join(binDir, "claude")
+	writeFakeClaudeBinary(t, claudePath, "2.1.50", filepath.Join(home, "claude.log"))
+
 	agentWin, err := server.createWindow(createWindowOptions{
-		name:               "claude",
-		cwd:                home,
-		args:               []string{sleepPath, "60"},
-		agentTool:          "claude",
-		agentToolConfirmed: true,
+		name:                      "claude",
+		cwd:                       home,
+		args:                      []string{claudePath},
+		agentTool:                 "claude",
+		agentToolConfirmed:        true,
+		agentSessionID:            "11111111-1111-4111-8111-111111111111",
+		agentSessionIdentityExact: true,
 	})
 	if err != nil {
 		t.Fatalf("create agent window: %v", err)
 	}
+	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
+		data, _ := os.ReadFile(filepath.Join(home, "claude.log"))
+		return strings.Contains(string(data), "2.1.50|")
+	}, func() {
+		t.Fatal("timed out waiting for fake claude process to start")
+	})
+	// Prime the session-binding watch so later refreshes only count
+	// refreshProcessMetadata's own start-time lookups.
+	server.refreshAgentSessionBinding(agentWin.id)
 
 	// First refresh probes the agent process start time and version.
 	server.mu.Lock()
 	agentWin.lastProcessMetadataRefresh = time.Time{}
+	agentWin.lastForegroundCommandRefresh = time.Time{}
+	agentWin.lastProcessStartRefresh = time.Time{}
+	agentWin.agentVersionProbed = false
+	agentWin.agentVersion = ""
+	agentWin.agentVersionTool = ""
+	agentWin.agentVersionPid = 0
+	agentWin.agentVersionStarted = time.Time{}
+	agentWin.agentVersionImage = ""
 	server.mu.Unlock()
-	server.refreshProcessMetadata(agentWin.id)
+	startedCalls.Store(0)
+	versionCalls.Store(0)
+	server.refreshProcessMetadataForce(agentWin.id)
 	if got := startedCalls.Load(); got != 1 {
 		t.Fatalf("initial agent refresh should query process start once; calls=%d", got)
 	}
@@ -850,4 +878,50 @@ func TestRestartRejectedAfterDeferredExitClosesSoleWindow(t *testing.T) {
 		t.Fatalf("sole dead window remained open after rejected restart: closed=%v windows=%d",
 			server.closed, len(server.windows))
 	})
+}
+
+func TestRestartWindowRejectsShellPaneRetainingAgentMetadata(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatalf("look up sh: %v", err)
+	}
+
+	server := newMuxServer("shell-retaining-agent")
+	t.Cleanup(server.close)
+
+	win, err := server.createWindow(createWindowOptions{
+		name:                      "claude",
+		cwd:                       home,
+		args:                      []string{shPath, "-c", "sleep 60"},
+		agentTool:                 "claude",
+		agentToolConfirmed:        true,
+		agentSessionID:            "11111111-1111-4111-8111-111111111111",
+		agentSessionIdentityExact: true,
+	})
+	if err != nil {
+		t.Fatalf("create window: %v", err)
+	}
+
+	server.mu.Lock()
+	win.foregroundCommand = "zsh"
+	win.lastProcessMetadataRefresh = time.Now()
+	resumable := win.agentResumableLocked()
+	server.mu.Unlock()
+	if resumable {
+		t.Fatal("expected shell window retaining agent metadata to report agentResumable=false")
+	}
+
+	if _, err := server.restartWindow(win.id, false); err == nil {
+		t.Fatal("expected restartWindow to reject shell window retaining stale agent metadata")
+	}
+
+	server.mu.Lock()
+	stillOpen := server.windowByIDLocked(win.id) == win && !win.closed && !win.restarting && !win.closing
+	server.mu.Unlock()
+	if !stillOpen {
+		t.Fatal("rejected shell restart should leave the shell window intact")
+	}
 }

@@ -4338,9 +4338,17 @@ var processOpenFilePathsForMetadata = defaultProcessOpenFilePathsForMetadata
 var processWorkingDirectoryForMetadata = defaultProcessWorkingDirectoryForMetadata
 
 func cachedProcessTable(now time.Time) map[int]processInfo {
+	return processTableSnapshot(now, false)
+}
+
+func refreshCachedProcessTable(now time.Time) map[int]processInfo {
+	return processTableSnapshot(now, true)
+}
+
+func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
 	commandProcessTableCache.mu.Lock()
 	defer commandProcessTableCache.mu.Unlock()
-	if !commandProcessTableCache.loadedAt.IsZero() &&
+	if !force && !commandProcessTableCache.loadedAt.IsZero() &&
 		now.Sub(commandProcessTableCache.loadedAt) < processMetadataInterval {
 		return commandProcessTableCache.processes
 	}
@@ -17445,6 +17453,14 @@ func (s *muxServer) refreshAllProcessMetadata() {
 }
 
 func (s *muxServer) refreshProcessMetadata(windowID string) {
+	s.refreshProcessMetadataWithForce(windowID, false)
+}
+
+func (s *muxServer) refreshProcessMetadataForce(windowID string) {
+	s.refreshProcessMetadataWithForce(windowID, true)
+}
+
+func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool) {
 	s.mu.Lock()
 	if windowID == "" {
 		windowID = s.activeID
@@ -17452,7 +17468,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	w := s.windowByIDLocked(windowID)
 	now := time.Now()
 	if w == nil || w.closed || w.pty == nil ||
-		(!w.lastProcessMetadataRefresh.IsZero() &&
+		(!force && !w.lastProcessMetadataRefresh.IsZero() &&
 			now.Sub(w.lastProcessMetadataRefresh) < processMetadataInterval) {
 		s.mu.Unlock()
 		return
@@ -17487,7 +17503,8 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	prevPersisted := w.agentSessionPersisted
 	// Skip exec'ing `ps` when the foreground process group is unchanged and we
 	// already know its command, rechecking periodically for exec-in-place.
-	needCommandLookup := wasInitialRefresh ||
+	needCommandLookup := force ||
+		wasInitialRefresh ||
 		pgrp <= 0 ||
 		pgrp != w.foregroundCommandPid ||
 		w.foregroundCommand == "" ||
@@ -17498,11 +17515,21 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 
 	command := existingCommand
 	if needCommandLookup {
-		command = commandNameForProcessGroup(pgrp)
+		if force {
+			command = commandNameForProcessGroupWithProcesses(pgrp, refreshCachedProcessTable(now))
+		} else {
+			command = commandNameForProcessGroup(pgrp)
+		}
 	}
 	tool := identity.agentTool
 	if bridgeID == "" && command != "" {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
+	}
+	versionTool := tool
+	if bridgeID == "" && command != "" &&
+		agentToolFromCommandName(command) == "" &&
+		!isGenericRuntimeCommandName(command) {
+		versionTool = ""
 	}
 	sessionTitle := w.readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID, now)
 	var pidStarted time.Time
@@ -17515,13 +17542,13 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		sessions.periodicFallback != nil &&
 		pgrp > 0
 	needStartLookup := false
-	if bridgeID == "" && tool != "" && pgrp > 0 {
-		needStartLookup = !prevVersionProbed ||
-			prevVersionTool != tool ||
+	if bridgeID == "" && (versionTool != "" || needPeriodicFallback) && pgrp > 0 {
+		needStartLookup = (versionTool != "" && (!prevVersionProbed ||
+			prevVersionTool != versionTool ||
 			prevVersionPid != pgrp ||
-			(needPeriodicFallback && prevVersionStarted.IsZero()) ||
 			prevStartRefresh.IsZero() ||
-			now.Sub(prevStartRefresh) >= processCommandRecheckInterval
+			now.Sub(prevStartRefresh) >= processCommandRecheckInterval)) ||
+			(needPeriodicFallback && prevVersionStarted.IsZero())
 		if !needStartLookup {
 			pidStarted = prevVersionStarted
 			pidImage = prevVersionImage
@@ -17530,7 +17557,9 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 			if pidStarted.IsZero() && pgrp == procPid {
 				pidStarted = windowCreatedAt
 			}
-			pidImage = processImageIdentityForMetadata(pgrp)
+			if versionTool != "" {
+				pidImage = processImageIdentityForMetadata(pgrp)
+			}
 		}
 	}
 	if needPeriodicFallback && !pidStarted.IsZero() {
@@ -17539,11 +17568,11 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	var probedVersion string
 	shouldUpdateVersion := false
 	if bridgeID == "" {
-		if tool == "" || pgrp <= 0 {
+		if versionTool == "" || pgrp <= 0 {
 			shouldUpdateVersion = prevVersionProbed || prevVersionTool != "" || prevVersionPid != 0
 		} else {
 			sameProcess := prevVersionProbed &&
-				prevVersionTool == tool &&
+				prevVersionTool == versionTool &&
 				prevVersionPid == pgrp &&
 				prevVersionStarted.Equal(pidStarted)
 			// An exec-in-place upgrade preserves PID and start timestamp but
@@ -17560,7 +17589,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 				if imageChanged {
 					versionRefTime = now
 				}
-				probedVersion = detectRunningAgentVersionForMetadata(tool, pgrp, versionRefTime, command)
+				probedVersion = detectRunningAgentVersionForMetadata(versionTool, pgrp, versionRefTime, command)
 				shouldUpdateVersion = true
 			}
 		}
@@ -17603,7 +17632,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 		w.agentSessionIdentityExact = true
 	}
 	if shouldUpdateVersion {
-		if tool == "" || pgrp <= 0 {
+		if versionTool == "" || pgrp <= 0 {
 			w.agentVersion = ""
 			w.agentVersionTool = ""
 			w.agentVersionPid = 0
@@ -17613,7 +17642,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 			w.lastProcessStartRefresh = time.Time{}
 		} else {
 			w.agentVersion = probedVersion
-			w.agentVersionTool = tool
+			w.agentVersionTool = versionTool
 			w.agentVersionPid = pgrp
 			w.agentVersionStarted = pidStarted
 			w.agentVersionImage = pidImage
@@ -17622,7 +17651,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 				w.lastProcessStartRefresh = now
 			}
 		}
-	} else if needStartLookup && bridgeID == "" && tool != "" && pgrp > 0 {
+	} else if needStartLookup && bridgeID == "" && versionTool != "" && pgrp > 0 {
 		if w.agentVersionImage == "" && pidImage != "" {
 			w.agentVersionImage = pidImage
 		}
@@ -17697,10 +17726,13 @@ func (w *muxWindow) focusModeActiveLocked() bool {
 }
 
 func commandNameForProcessGroup(pgrp int) string {
+	return commandNameForProcessGroupWithProcesses(pgrp, cachedProcessTable(time.Now()))
+}
+
+func commandNameForProcessGroupWithProcesses(pgrp int, processes map[int]processInfo) string {
 	if pgrp <= 0 {
 		return ""
 	}
-	processes := cachedProcessTable(time.Now())
 	info := processes[pgrp]
 	directCommand := commandNameFromProcessFields(info.comm, info.args)
 	if directCommand != "" &&

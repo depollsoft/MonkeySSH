@@ -10,15 +10,35 @@ import (
 	"time"
 )
 
+// liveAgentToolForRestartLocked identifies the coding agent currently running
+// live in the window, rejecting panes whose foreground process returned to a
+// shell or another non-agent command while retaining stale metadata.
+func (w *muxWindow) liveAgentToolForRestartLocked() string {
+	if w == nil || w.closed || w.nativeAcpBridgeID != "" {
+		return ""
+	}
+	cmd := strings.TrimSpace(w.currentCommandLocked())
+	if tool := agentToolFromCommandName(cmd); tool != "" {
+		return tool
+	}
+	if cmd != "" && !isGenericRuntimeCommandName(cmd) {
+		return ""
+	}
+	return w.agentToolLocked()
+}
+
 func (w *muxWindow) agentResumableLocked() bool {
 	if w == nil || w.closed || w.nativeAcpBridgeID != "" {
+		return false
+	}
+	tool := w.liveAgentToolForRestartLocked()
+	if tool == "" {
 		return false
 	}
 	if len(w.programResume) > 0 && programResumeEnabled() {
 		return true
 	}
-	tool := w.agentToolLocked()
-	if tool == "" || !agentToolResumable(tool) {
+	if !agentToolResumable(tool) {
 		return false
 	}
 	sessionID := strings.TrimSpace(w.agentSessionID)
@@ -181,7 +201,7 @@ var enrichRestoreForRestart = func(restore *serverRestore) {
 // restartWindow gracefully stops a resumable terminal window's running process
 // and relaunches it in the same slot using the currently installed agent binary.
 func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWindow, error) {
-	s.refreshProcessMetadata(windowID)
+	s.refreshProcessMetadataForce(windowID)
 
 	s.mu.Lock()
 	if s.closed {
@@ -226,6 +246,11 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 
 	target := restore.Windows[0]
 	targetTool := agentToolForRestore(target)
+	if cmd := strings.TrimSpace(target.CurrentCommand); cmd != "" &&
+		agentToolFromCommandName(cmd) == "" &&
+		!isGenericRuntimeCommandName(cmd) {
+		targetTool = ""
+	}
 	resumable := programResumeForRestore(target, targetTool) != nil ||
 		(targetTool != "" && agentToolResumable(targetTool) && strings.TrimSpace(target.AgentSessionID) != "")
 	if !resumable {

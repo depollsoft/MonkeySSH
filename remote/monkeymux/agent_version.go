@@ -491,17 +491,23 @@ func detectRunningAgentVersion(
 			return version
 		}
 	}
+	if candidatePath == "" && candidateScript != "" && agentToolFromCommandName(candidateScript) == tool {
+		candidatePath = candidateScript
+	}
 	if candidatePath != "" {
 		return probeBinaryAgentVersion(tool, candidatePath, pidStarted)
 	}
 	// Fallback: resolve the agent command on PATH only when we know its
 	// process start time (so probeBinaryAgentVersion's modTime guard protects
-	// against misattributing a post-launch upgrade).
+	// against misattributing a post-launch upgrade) and the foreground command
+	// itself confirms the agent rather than a shell or unidentified runtime.
 	if pidStarted.IsZero() {
 		return ""
 	}
-	if fallback := strings.TrimSpace(fallbackCommand); fallback != "" &&
-		agentToolFromCommandName(fallback) == tool {
+	if fallback := strings.TrimSpace(fallbackCommand); fallback != "" {
+		if agentToolFromCommandName(fallback) != tool {
+			return ""
+		}
 		if version := probeBinaryAgentVersion(tool, fallback, pidStarted); version != "" {
 			return version
 		}

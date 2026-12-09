@@ -4,6 +4,7 @@ import 'acp_session_activity.dart';
 import 'acp_session_state.dart';
 import 'agent_catalog.dart';
 import 'agent_version.dart';
+import 'command_names.dart';
 import 'terminal_program_status.dart';
 import 'tmux_state.dart';
 
@@ -122,9 +123,34 @@ AgentOutdatedRestartOffer? evaluateNativeAcpOutdatedRestart({
   );
 }
 
+/// Returns the coding agent confirmed to be running live in a terminal
+/// [window], or `null` when the pane is at a shell prompt, running an
+/// unrelated command, or only retaining stale metadata from an exited agent.
+///
+/// Unlike [TmuxWindow.foregroundAgentTool], which falls back to window names,
+/// pane titles, and sticky launch options for UI labelling, outdated-agent
+/// restart eligibility and version baselines require live foreground evidence:
+/// either `currentCommand` directly names a supported agent CLI, or
+/// `currentCommand` is a generic runtime (`node`, `python3`, etc.) backed by
+/// a live agent process PID or a server-confirmed running agent version.
+AgentLaunchTool? confirmedLiveTerminalAgentTool(TmuxWindow window) {
+  if (window.isNativeAcp) return null;
+  final command = window.currentCommand?.trim();
+  if (command == null || command.isEmpty) return null;
+  final commandTool = agentLaunchToolForCommandName(command);
+  if (commandTool != null) return commandTool;
+  if (isShellCommandBasename(command)) return null;
+  if (!isGenericRuntimeCommandBasename(command)) return null;
+  final hasLiveProcessEvidence =
+      window.activeAgentProcessPid != null ||
+      (window.agentVersion != null && window.agentVersion!.trim().isNotEmpty);
+  if (!hasLiveProcessEvidence) return null;
+  return window.foregroundAgentTool;
+}
+
 /// Whether a terminal [window] running an agent is idle and safe to restart.
 bool isTerminalWindowIdleForRestart(TmuxWindow window) {
-  if (window.isNativeAcp || window.foregroundAgentTool == null) return false;
+  if (confirmedLiveTerminalAgentTool(window) == null) return false;
   if (window.hasAlert) return false;
   if (window.programStatus case final status?) {
     return status.state == TerminalProgramState.idle ||
@@ -137,8 +163,7 @@ bool isTerminalWindowIdleForRestart(TmuxWindow window) {
 
 /// Whether a terminal [window] can be restarted and resumed with its session.
 bool isTerminalWindowResumableForRestart(TmuxWindow window) {
-  if (window.isNativeAcp) return false;
-  final tool = window.foregroundAgentTool;
+  final tool = confirmedLiveTerminalAgentTool(window);
   if (tool == null) return false;
   if (window.agentResumable case final reported?) return reported;
   final sessionId = window.agentSessionId;
@@ -156,7 +181,7 @@ AgentOutdatedRestartOffer? evaluateTerminalWindowOutdatedRestart({
 }) {
   if (!isTerminalWindowIdleForRestart(window)) return null;
   if (!isTerminalWindowResumableForRestart(window)) return null;
-  final tool = window.foregroundAgentTool;
+  final tool = confirmedLiveTerminalAgentTool(window);
   if (tool == null) return null;
   final running = parseAgentVersion(
     window.agentVersion ?? fallbackRunningVersion ?? '',
@@ -217,7 +242,7 @@ final class TerminalAgentVersionBaselineTracker {
     final openKeys = <String>{};
     for (final window in windows) {
       openKeys.add(window.stableKey);
-      final tool = window.foregroundAgentTool;
+      final tool = confirmedLiveTerminalAgentTool(window);
       syncWindow(
         window,
         installedVersion: tool == null ? null : installedVersionForTool(tool),
@@ -229,7 +254,7 @@ final class TerminalAgentVersionBaselineTracker {
   /// Updates the baseline entry for a single [window].
   void syncWindow(TmuxWindow window, {required String? installedVersion}) {
     final key = window.stableKey;
-    final tool = window.foregroundAgentTool;
+    final tool = confirmedLiveTerminalAgentTool(window);
     if (window.isNativeAcp || window.agentVersion != null || tool == null) {
       _entries.remove(key);
       return;
@@ -276,7 +301,7 @@ final class TerminalAgentVersionBaselineTracker {
   /// Returns the tracked baseline version for [window] when its current
   /// process still matches the tracked entry, or `null` otherwise.
   String? baselineFor(TmuxWindow window) {
-    final tool = window.foregroundAgentTool;
+    final tool = confirmedLiveTerminalAgentTool(window);
     if (window.isNativeAcp || window.agentVersion != null || tool == null) {
       return null;
     }

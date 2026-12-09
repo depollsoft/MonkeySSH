@@ -58,3 +58,27 @@ const shellCommandBasenames = <String>{
 /// Whether [command] (a command line, path or basename) names a shell.
 bool isShellCommandBasename(String? command) =>
     shellCommandBasenames.contains(normalizeCommandBasename(command));
+
+/// Basenames of generic language runtimes that can host a coding agent CLI
+/// without identifying the agent from the process name alone.
+const genericRuntimeCommandBasenames = <String>{
+  'node',
+  'nodejs',
+  'npm',
+  'npx',
+  'bun',
+  'deno',
+  'python',
+  'python3',
+};
+
+final _versionedPythonBasenamePattern = RegExp(r'^python\d+(?:\.\d+)*$');
+
+/// Whether [command] (a command line, path or basename) names a generic
+/// language runtime such as `node` or `python3`.
+bool isGenericRuntimeCommandBasename(String? command) {
+  final basename = normalizeCommandBasename(command);
+  if (basename == null) return false;
+  return genericRuntimeCommandBasenames.contains(basename) ||
+      _versionedPythonBasenamePattern.hasMatch(basename);
+}

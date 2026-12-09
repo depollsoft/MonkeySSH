@@ -15525,7 +15525,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final active = _activeTerminalMuxWindow;
     if (active == null) return;
-    final tool = active.foregroundAgentTool;
+    final tool = confirmedLiveTerminalAgentTool(active);
     _terminalBaselineTracker.syncWindow(
       active,
       installedVersion: tool == null
@@ -15538,13 +15538,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (window.isNativeAcp) return false;
     final sessionName = _tmuxSessionName;
     if (sessionName == null || sessionName.trim().isEmpty) return false;
+    final tool = confirmedLiveTerminalAgentTool(window);
+    if (tool == null) return false;
     if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
       return _monkeyMuxService.supportsWindowRestart(session, sessionName);
     }
-    final tool = window.foregroundAgentTool;
     final sessionId = window.agentSessionId;
-    return tool != null &&
-        sessionId != null &&
+    return sessionId != null &&
         sessionId.isNotEmpty &&
         agentToolSupportsTerminalResume(tool);
   }
@@ -15588,7 +15588,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _terminalOutdatedRefreshTimer = null;
       return;
     }
-    final tool = active.foregroundAgentTool;
+    final tool = confirmedLiveTerminalAgentTool(active);
     final definition = tool == null
         ? null
         : agentCliRuntimeDefinitionForTool(tool);
@@ -15693,7 +15693,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !_canRestartTerminalWindow(session, active)) {
       return null;
     }
-    final tool = active.foregroundAgentTool;
+    final tool = confirmedLiveTerminalAgentTool(active);
     if (tool == null) return null;
     final installed = _installedVersionForTerminalTool(tool);
     final baseline = _terminalBaselineTracker.baselineFor(active);

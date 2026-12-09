@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
+import '../models/agent_outdated_restart.dart';
 import '../models/command_names.dart';
 import '../models/terminal_backend.dart';
 import '../models/terminal_theme.dart';
@@ -1139,6 +1140,7 @@ class TmuxService implements RemoteMultiplexerService {
             }
             return window;
           }
+          final canCarryLiveProcessPid = window.canCarryLiveAgentProcessPid;
           if (metadata == null) {
             if (panePid != null &&
                 refreshedPanePids != null &&
@@ -1149,17 +1151,29 @@ class TmuxService implements RemoteMultiplexerService {
                     window.activeAgentProcessPid != null)) {
               if (window.activeAgentSessionConfidence ==
                   AgentSessionConfidence.high) {
+                if (window.activeAgentProcessPid != null) {
+                  changed = true;
+                  return window.copyWith(clearActiveAgentProcessPid: true);
+                }
                 return window;
               }
               changed = true;
               return window.copyWith(clearActiveAgentSessionMetadata: true);
             }
+            if (!canCarryLiveProcessPid &&
+                window.activeAgentProcessPid != null) {
+              changed = true;
+              return window.copyWith(clearActiveAgentProcessPid: true);
+            }
             return window;
           }
+          final effectiveProcessPid = canCarryLiveProcessPid
+              ? metadata.processPid
+              : null;
           if (window.activeAgentSessionId == metadata.sessionId &&
               window.agentSessionTitle == metadata.title &&
               window.activeAgentSessionConfidence == metadata.confidence &&
-              window.activeAgentProcessPid == metadata.processPid) {
+              window.activeAgentProcessPid == effectiveProcessPid) {
             return window;
           }
           changed = true;
@@ -1169,11 +1183,28 @@ class TmuxService implements RemoteMultiplexerService {
                 activeAgentSessionId: metadata.sessionId,
                 agentSessionTitle: metadata.title,
                 activeAgentSessionConfidence: metadata.confidence,
-                activeAgentProcessPid: metadata.processPid,
+                activeAgentProcessPid: effectiveProcessPid,
               );
         })
         .toList(growable: false);
     return (windows: changed ? enriched : windows, changed: changed);
+  }
+
+  /// Applies live agent session metadata output to [windows] for tests.
+  @visibleForTesting
+  List<TmuxWindow> applyAgentSessionMetadataForTesting(
+    List<TmuxWindow> windows,
+    String output, {
+    Set<int>? refreshedPanePids,
+  }) {
+    final panePids =
+        refreshedPanePids ??
+        windows.map((window) => window.panePid).nonNulls.toSet();
+    return _applyAgentSessionMetadataToWindows(
+      windows,
+      parseAgentActiveSessionMetadataOutput(output, panePids),
+      refreshedPanePids: panePids,
+    ).windows;
   }
 
   void _applyActiveAgentSessionMetadataToCachedWindows(
@@ -1870,7 +1901,7 @@ class TmuxService implements RemoteMultiplexerService {
     required bool startInYoloMode,
     String? extraFlags,
   }) async {
-    final tool = window.foregroundAgentTool;
+    final tool = confirmedLiveTerminalAgentTool(window);
     final sessionId = window.agentSessionId?.trim();
     if (tool == null || sessionId == null || sessionId.isEmpty) {
       throw StateError('Window is not a resumable agent session.');

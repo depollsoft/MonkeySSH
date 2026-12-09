@@ -236,6 +236,23 @@ func TestWindowAgentResumableLocked(t *testing.T) {
 	if !w.agentResumableLocked() {
 		t.Fatal("window with OSC 7577 programResume should be resumable")
 	}
+	// A pane whose foreground process returned to a shell (or unrelated
+	// command) must not report resumable even when stale agent metadata or
+	// OSC 7577 records remain on the window.
+	w.agentSessionID = "11111111-1111-4111-8111-111111111111"
+	w.agentSessionIdentityExact = true
+	w.foregroundCommand = "zsh"
+	if w.agentResumableLocked() {
+		t.Fatal("shell pane retaining agent metadata should not be marked resumable")
+	}
+	w.foregroundCommand = "vim"
+	if w.agentResumableLocked() {
+		t.Fatal("non-agent pane retaining agent metadata should not be marked resumable")
+	}
+	w.foregroundCommand = "claude"
+	if !w.agentResumableLocked() {
+		t.Fatal("live agent pane should be marked resumable")
+	}
 	w.nativeAcpBridgeID = "0123456789abcdef0123456789abcdef"
 	if w.agentResumableLocked() {
 		t.Fatal("native ACP window should not set terminal agentResumable")

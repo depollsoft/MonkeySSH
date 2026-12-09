@@ -2079,6 +2079,7 @@ class MonkeyMuxService implements RemoteMultiplexerService {
       final result = _applyMonkeyMuxAgentSessionMetadata(
         previousWindows,
         metadataByPanePid,
+        refreshedPanePids: panePids,
       );
       if (!result.changed) {
         if (state.agentMetadataUnchangedCount < 3) {
@@ -2357,27 +2358,47 @@ class _MonkeyMuxSessionState {
 
 ({List<TmuxWindow> windows, bool changed}) _applyMonkeyMuxAgentSessionMetadata(
   List<TmuxWindow> windows,
-  Map<int, _MonkeyMuxAgentSessionMetadata> metadataByPanePid,
-) {
+  Map<int, _MonkeyMuxAgentSessionMetadata> metadataByPanePid, {
+  Set<int>? refreshedPanePids,
+}) {
   var changed = false;
   final enriched = windows
       .map((window) {
         final panePid = window.panePid;
+        final canCarryLiveProcessPid = window.canCarryLiveAgentProcessPid;
         final metadata = panePid == null ? null : metadataByPanePid[panePid];
         if (metadata == null || metadata.tool != window.foregroundAgentTool) {
+          final clearStaleProcessPid =
+              window.activeAgentProcessPid != null &&
+              (!canCarryLiveProcessPid ||
+                  metadata != null ||
+                  (panePid != null &&
+                      refreshedPanePids != null &&
+                      refreshedPanePids.contains(panePid)));
+          if (clearStaleProcessPid) {
+            changed = true;
+            return window.copyWith(clearActiveAgentProcessPid: true);
+          }
           return window;
         }
+        final effectiveProcessPid = canCarryLiveProcessPid
+            ? metadata.processPid
+            : null;
         // The server bound this pane to an exact session file; a ps/lsof or
         // cwd guess from the probe must not displace that identity.
         if (window.activeAgentSessionConfidence ==
                 AgentSessionConfidence.high &&
             metadata.confidence != AgentSessionConfidence.high) {
+          if (!canCarryLiveProcessPid && window.activeAgentProcessPid != null) {
+            changed = true;
+            return window.copyWith(clearActiveAgentProcessPid: true);
+          }
           return window;
         }
         if (window.activeAgentSessionId == metadata.sessionId &&
             window.agentSessionTitle == metadata.title &&
             window.activeAgentSessionConfidence == metadata.confidence &&
-            window.activeAgentProcessPid == metadata.processPid) {
+            window.activeAgentProcessPid == effectiveProcessPid) {
           return window;
         }
         changed = true;
@@ -2387,7 +2408,7 @@ class _MonkeyMuxSessionState {
               activeAgentSessionId: metadata.sessionId,
               agentSessionTitle: metadata.title,
               activeAgentSessionConfidence: metadata.confidence,
-              activeAgentProcessPid: metadata.processPid,
+              activeAgentProcessPid: effectiveProcessPid,
             );
       })
       .toList(growable: false);
@@ -3670,6 +3691,7 @@ List<TmuxWindow> applyMonkeyMuxAgentMetadataForTesting(
   return _applyMonkeyMuxAgentSessionMetadata(
     windows,
     parseAgentActiveSessionMetadataOutput(output, panePids),
+    refreshedPanePids: panePids,
   ).windows;
 }
 
