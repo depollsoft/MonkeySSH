@@ -2596,47 +2596,51 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                             _ownComposerFocusController)
                                         .requestFocus(),
                               ),
-                            Visibility(
-                              key: const ValueKey('acp-chat-composer-slot'),
-                              visible: composerVisible,
-                              maintainState: true,
-                              maintainFocusability: true,
-                              child: Focus(
-                                canRequestFocus: false,
-                                skipTraversal: true,
-                                onFocusChange: (focused) {
-                                  if (focused != _composerFocused) {
-                                    setState(() => _composerFocused = focused);
-                                  }
-                                },
-                                child: Padding(
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: gutter,
-                                  ),
-                                  child: AcpComposer(
-                                    controller: _composer,
-                                    attachmentActions: _attachmentActions(
-                                      session,
+                            Flexible(
+                              child: Visibility(
+                                key: const ValueKey('acp-chat-composer-slot'),
+                                visible: composerVisible,
+                                maintainState: true,
+                                maintainFocusability: true,
+                                child: Focus(
+                                  canRequestFocus: false,
+                                  skipTraversal: true,
+                                  onFocusChange: (focused) {
+                                    if (focused != _composerFocused) {
+                                      setState(
+                                        () => _composerFocused = focused,
+                                      );
+                                    }
+                                  },
+                                  child: Padding(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: gutter,
                                     ),
-                                    focusController:
-                                        widget.composerFocusController ??
-                                        _ownComposerFocusController,
-                                    controls: _buildQuickConfigControls(
-                                      session,
-                                    ),
-                                    onSteerQueuedPrompt:
-                                        (key, id, {expectedTurnToken}) =>
-                                            unawaited(
-                                              _steerQueuedPrompt(
-                                                key,
-                                                id,
-                                                expectedTurnToken:
-                                                    expectedTurnToken,
+                                    child: AcpComposer(
+                                      controller: _composer,
+                                      attachmentActions: _attachmentActions(
+                                        session,
+                                      ),
+                                      focusController:
+                                          widget.composerFocusController ??
+                                          _ownComposerFocusController,
+                                      controls: _buildQuickConfigControls(
+                                        session,
+                                      ),
+                                      onSteerQueuedPrompt:
+                                          (key, id, {expectedTurnToken}) =>
+                                              unawaited(
+                                                _steerQueuedPrompt(
+                                                  key,
+                                                  id,
+                                                  expectedTurnToken:
+                                                      expectedTurnToken,
+                                                ),
                                               ),
-                                            ),
-                                    onSteerFallbackToQueue:
-                                        _notifySteerFallbackIfQueued,
-                                    useBottomSafeArea: false,
+                                      onSteerFallbackToQueue:
+                                          _notifySteerFallbackIfQueued,
+                                      useBottomSafeArea: false,
+                                    ),
                                   ),
                                 ),
                               ),
