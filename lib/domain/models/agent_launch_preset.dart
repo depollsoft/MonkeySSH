@@ -555,6 +555,108 @@ bool _chainsOutsideQuotes(String command) {
   return quote != null;
 }
 
+typedef _ShellWordToken = ({String value, bool hasShellExpansion});
+
+/// Splits [value] into POSIX shell words while tracking whether any unquoted
+/// or double-quoted shell expansion syntax appears in a word.
+///
+/// Returns `null` when [value] has unbalanced quotes, a trailing unescaped
+/// backslash, an unquoted shell comment, or an unquoted newline.
+List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
+  final words = <_ShellWordToken>[];
+  final current = StringBuffer();
+  var started = false;
+  var hasShellExpansion = false;
+  var quote = _ShellQuoteMode.none;
+  for (var index = 0; index < value.length; index++) {
+    final character = value[index];
+    switch (quote) {
+      case _ShellQuoteMode.single:
+        if (character == "'") {
+          quote = _ShellQuoteMode.none;
+        } else {
+          current.write(character);
+        }
+      case _ShellQuoteMode.double:
+        if (character == '"') {
+          quote = _ShellQuoteMode.none;
+        } else if (character.codeUnitAt(0) == _backslashCodeUnit) {
+          if (index + 1 >= value.length) {
+            return null;
+          }
+          final next = value[index + 1];
+          if (r'"\$`'.contains(next)) {
+            current.write(value[++index]);
+          } else if (next == '\n') {
+            index++;
+          } else {
+            current.write(character);
+          }
+        } else {
+          if (character == r'$' || character == '`') {
+            hasShellExpansion = true;
+          }
+          current.write(character);
+        }
+      case _ShellQuoteMode.none:
+        if (character == '\n' || character == '\r') {
+          return null;
+        }
+        if (character.trim().isEmpty) {
+          if (started) {
+            words.add((
+              value: current.toString(),
+              hasShellExpansion: hasShellExpansion,
+            ));
+            current.clear();
+            started = false;
+            hasShellExpansion = false;
+          }
+          continue;
+        }
+        final isWordStart = !started;
+        if (isWordStart && character == '#') {
+          return null;
+        }
+        started = true;
+        if (character == "'") {
+          quote = _ShellQuoteMode.single;
+        } else if (character == '"') {
+          quote = _ShellQuoteMode.double;
+        } else if (character.codeUnitAt(0) == _backslashCodeUnit) {
+          if (index + 1 >= value.length) {
+            return null;
+          }
+          final next = value[++index];
+          if (next == '\n' || next == '\r') {
+            return null;
+          }
+          current.write(next);
+        } else {
+          if (r'$`*?[]{}()'.contains(character) ||
+              (character == '~' &&
+                  (isWordStart ||
+                      (index > 0 &&
+                          (value[index - 1] == '=' ||
+                              value[index - 1] == ':'))))) {
+            hasShellExpansion = true;
+          }
+          current.write(character);
+        }
+    }
+  }
+  if (quote != _ShellQuoteMode.none) {
+    return null;
+  }
+  if (started) {
+    words.add((
+      value: current.toString(),
+      hasShellExpansion: hasShellExpansion,
+    ));
+  }
+  return words;
+}
+
 /// Resolves the launch profile to preserve when restarting a plain-tmux
 /// [tool] pane from its [paneStartCommand].
 ///
@@ -562,9 +664,9 @@ bool _chainsOutsideQuotes(String command) {
 /// launchProfile: null)`. For profile-aware tools (such as Hermes and
 /// OpenClaw), returns `determinable: true` only when [paneStartCommand]
 /// directly invokes [tool] without shell chaining, leading environment
-/// assignments, or ambiguous/invalid profile flags; otherwise returns
-/// `determinable: false` so callers withhold restart rather than dropping a
-/// profile.
+/// assignments, unresolved shell expansions, or ambiguous/invalid profile
+/// flags; otherwise returns `determinable: false` so callers withhold restart
+/// rather than dropping or misreading a profile.
 ({bool determinable, String? launchProfile}) resolveTerminalAgentLaunchProfile(
   AgentLaunchTool tool,
   String? paneStartCommand,
@@ -584,11 +686,14 @@ bool _chainsOutsideQuotes(String command) {
   if (remaining.length >= 2 &&
       ((remaining.startsWith('"') && remaining.endsWith('"')) ||
           (remaining.startsWith("'") && remaining.endsWith("'")))) {
-    final outerWords = _splitShellWords(remaining);
+    final outerWords = _tokenizeStrictShellWords(remaining);
+    if (outerWords == null) {
+      return (determinable: false, launchProfile: null);
+    }
     if (outerWords.length == 1 &&
-        _whitespacePattern.hasMatch(outerWords.single) &&
-        !_isSingleToolExecutablePath(outerWords.single, tool)) {
-      remaining = outerWords.single.trim();
+        _whitespacePattern.hasMatch(outerWords.single.value) &&
+        !_isSingleToolExecutablePath(outerWords.single.value, tool)) {
+      remaining = outerWords.single.value.trim();
     }
   }
 
@@ -603,8 +708,11 @@ bool _chainsOutsideQuotes(String command) {
     return (determinable: false, launchProfile: null);
   }
 
-  final words = _splitShellWords(remaining);
-  if (words.isEmpty || !_matchesSingleToolExecutableToken(words.first, tool)) {
+  final words = _tokenizeStrictShellWords(remaining);
+  if (words == null ||
+      words.isEmpty ||
+      words.first.hasShellExpansion ||
+      !_matchesSingleToolExecutableToken(words.first.value, tool)) {
     return (determinable: false, launchProfile: null);
   }
 
@@ -613,8 +721,12 @@ bool _chainsOutsideQuotes(String command) {
   final longPrefix = '$longOption=';
   String? profile;
   for (var index = 1; index < words.length; index++) {
-    final word = words[index];
-    if (word == '--') break;
+    final token = words[index];
+    final word = token.value;
+    if (word == '--' && !token.hasShellExpansion) break;
+    if (token.hasShellExpansion) {
+      return (determinable: false, launchProfile: null);
+    }
     if (tool == AgentLaunchTool.openclaw && word == '--dev') {
       return (determinable: false, launchProfile: null);
     }
@@ -622,8 +734,14 @@ bool _chainsOutsideQuotes(String command) {
       if (index + 1 >= words.length) {
         return (determinable: false, launchProfile: null);
       }
-      final value = words[++index].trim();
+      final valueToken = words[++index];
+      if (valueToken.hasShellExpansion) {
+        return (determinable: false, launchProfile: null);
+      }
+      final rawValue = valueToken.value;
+      final value = rawValue.trim();
       if (value.isEmpty ||
+          value != rawValue ||
           value.startsWith('-') ||
           !isValidAgentLaunchProfileName(value)) {
         return (determinable: false, launchProfile: null);
@@ -632,8 +750,10 @@ bool _chainsOutsideQuotes(String command) {
       continue;
     }
     if (word.startsWith(longPrefix)) {
-      final value = word.substring(longPrefix.length).trim();
+      final rawValue = word.substring(longPrefix.length);
+      final value = rawValue.trim();
       if (value.isEmpty ||
+          value != rawValue ||
           value.startsWith('-') ||
           !isValidAgentLaunchProfileName(value)) {
         return (determinable: false, launchProfile: null);

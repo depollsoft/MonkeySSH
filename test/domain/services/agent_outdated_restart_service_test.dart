@@ -1256,6 +1256,26 @@ void main() {
         ),
         throwsStateError,
       );
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: const TmuxWindow(
+            id: '@7',
+            index: 7,
+            name: 'hermes',
+            isActive: true,
+            currentCommand: 'hermes',
+            currentPath: '/srv/app',
+            paneStartCommand:
+                r'hermes --profile "$TEAM" --resume 20250305_091523_a1b2',
+            agentTool: AgentLaunchTool.hermes,
+            activeAgentSessionId: '20250305_091523_a1b2',
+          ),
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
       expect(executedCommands, isEmpty);
     });
   });
