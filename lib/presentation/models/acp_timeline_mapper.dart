@@ -611,18 +611,25 @@ const _subagentFollowUpToolNames = <String>{
 bool _hasVisiblePromptParts(List<AcpPromptPart> parts) =>
     parts.any((part) => part is! AcpTextPart || part.text.trim().isNotEmpty);
 
-bool _hasInitialPrompt(List<AcpTimelineEntry> entries) {
+int? _firstConversationOrder(
+  List<AcpTimelineEntry> entries,
+  Map<String, int> orderByEntryId,
+) {
   for (final entry in entries) {
-    if (entry is AcpUserPromptEntry) return true;
-    if (entry is AcpAssistantMessageEntry ||
-        entry is AcpThoughtEntry ||
-        entry is AcpToolCallEntry ||
-        entry is AcpSubagentTranscriptEntry ||
-        entry is AcpInlineTerminalEntry) {
-      return false;
-    }
+    final order = switch (entry) {
+      AcpUserPromptEntry() ||
+      AcpAssistantMessageEntry() ||
+      AcpThoughtEntry() ||
+      AcpToolCallEntry() ||
+      AcpInlineTerminalEntry() => orderByEntryId[entry.id],
+      AcpSubagentTranscriptEntry() =>
+        (entry.owner == null ? null : orderByEntryId[entry.owner!.id]) ??
+            _firstConversationOrder(entry.entries, orderByEntryId),
+      AcpPlanEntry() || AcpUsageEntry() || AcpStatusEntry() => null,
+    };
+    if (order != null) return order;
   }
-  return false;
+  return null;
 }
 
 String _promptPlainText(List<AcpPromptPart> parts) => parts
@@ -737,6 +744,7 @@ final class _SubagentPromptResolver {
     Map<String, d.AcpToolCallEntry> toolsById,
     Map<String, List<d.AcpToolCallEntry>> toolsBySessionRef,
     Map<String, List<d.AcpActivityRecord>> messagesByRecipient,
+    Map<String, int> orderByEntryId,
   })?
   _index;
 
@@ -744,6 +752,7 @@ final class _SubagentPromptResolver {
     Map<String, d.AcpToolCallEntry> toolsById,
     Map<String, List<d.AcpToolCallEntry>> toolsBySessionRef,
     Map<String, List<d.AcpActivityRecord>> messagesByRecipient,
+    Map<String, int> orderByEntryId,
   })
   _ensureIndex() {
     final existing = _index;
@@ -751,7 +760,9 @@ final class _SubagentPromptResolver {
     final toolsById = <String, d.AcpToolCallEntry>{};
     final toolsBySessionRef = <String, List<d.AcpToolCallEntry>>{};
     final messagesByRecipient = <String, List<d.AcpActivityRecord>>{};
+    final orderByEntryId = <String, int>{};
     for (final entry in _domainEntries) {
+      orderByEntryId[acpPresentationEntryId(entry)] = entry.order;
       switch (entry) {
         case d.AcpToolCallEntry():
           toolsById[entry.toolCallId] = entry;
@@ -774,6 +785,7 @@ final class _SubagentPromptResolver {
       toolsById: toolsById,
       toolsBySessionRef: toolsBySessionRef,
       messagesByRecipient: messagesByRecipient,
+      orderByEntryId: orderByEntryId,
     );
   }
 
@@ -812,27 +824,23 @@ final class _SubagentPromptResolver {
     required AcpTimelineEntry? owner,
     required List<AcpTimelineEntry> entries,
   }) {
-    final launchCandidate = _resolveLaunchCandidate(
-      group: group,
-      childSessionId: childSessionId,
-      parentSession: parentSession,
-      owner: owner,
-    );
-    if (launchCandidate != null) {
-      if (_hasDuplicatePrompt(entries, launchCandidate)) return null;
-      return launchCandidate;
-    }
-    if (_hasInitialPrompt(entries)) return null;
-    final outgoingCandidate = _resolveOutgoingMessageCandidate(
-      group: group,
-      childSessionId: childSessionId,
-      parentSession: parentSession,
-    );
-    if (outgoingCandidate == null ||
-        _hasDuplicatePrompt(entries, outgoingCandidate)) {
+    final candidate =
+        _resolveLaunchCandidate(
+          group: group,
+          childSessionId: childSessionId,
+          parentSession: parentSession,
+          owner: owner,
+        ) ??
+        _resolveOutgoingMessageCandidate(
+          group: group,
+          childSessionId: childSessionId,
+          parentSession: parentSession,
+          entries: entries,
+        );
+    if (candidate == null || _hasDuplicatePrompt(entries, candidate)) {
       return null;
     }
-    return outgoingCandidate;
+    return candidate;
   }
 
   AcpUserPromptEntry? _resolveLaunchCandidate({
@@ -916,12 +924,22 @@ final class _SubagentPromptResolver {
     required String group,
     required String? childSessionId,
     required String? parentSession,
+    required List<AcpTimelineEntry> entries,
   }) {
     if (childSessionId == null) return null;
-    final outgoing = _ensureIndex().messagesByRecipient[childSessionId];
+    final index = _ensureIndex();
+    final outgoing = index.messagesByRecipient[childSessionId];
     if (outgoing == null) return null;
+    final firstConversationOrder = _firstConversationOrder(
+      entries,
+      index.orderByEntryId,
+    );
     final expectedSender = parentSession ?? _rootSessionId;
     for (final record in outgoing) {
+      if (firstConversationOrder != null &&
+          record.order >= firstConversationOrder) {
+        break;
+      }
       if (record.scope != parentSession) continue;
       final senderId = record.fields['senderSessionId'];
       if (senderId is String &&

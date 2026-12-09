@@ -862,6 +862,118 @@ void registerAcpSubagentPresentationTests() {
       );
     });
 
+    test('preserves initial parent outgoing session_message when a different '
+        'incoming follow-up arrives before the child replies, without hoisting '
+        'later parent outgoing messages', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'scout',
+            'title': 'Scout',
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'out-initial',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'scout',
+            'content': [
+              {'type': 'text', 'text': 'Audit the router'},
+            ],
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'in-followup',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'scout',
+            'content': [
+              {'type': 'text', 'text': 'Also check deep links'},
+            ],
+          }),
+          childSessionId: 'scout',
+        )
+        // A child that already received its own initial prompt must not hoist
+        // a later parent-outgoing follow-up ahead of it.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child-prompt-first',
+            'title': 'Direct Scout',
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': 'Initial child prompt'},
+          }),
+          childSessionId: 'child-prompt-first',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'late-followup-only',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'child-prompt-first',
+            'content': [
+              {'type': 'text', 'text': 'Later steering note'},
+            ],
+          }),
+        )
+        // A child with no initial prompt that already started replying must
+        // not hoist a later parent-outgoing follow-up above its reply.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'replied-first',
+            'title': 'Quiet Worker',
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Already working'},
+          }),
+          childSessionId: 'replied-first',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'late-steer-after-reply',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'replied-first',
+            'content': [
+              {'type': 'text', 'text': 'Also check timeouts'},
+            ],
+          }),
+        );
+
+      final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
+      final byId = {
+        for (final agent in mapped.whereType<p.AcpSubagentTranscriptEntry>())
+          agent.sessionId: agent,
+      };
+
+      final scoutPrompts = byId['scout']!.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(scoutPrompts, ['Audit the router', 'Also check deep links']);
+
+      final directScoutPrompts = byId['child-prompt-first']!.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(directScoutPrompts, ['Initial child prompt']);
+
+      final repliedFirst = byId['replied-first']!;
+      expect(repliedFirst.entries, hasLength(1));
+      expect(repliedFirst.entries.single, isA<p.AcpAssistantMessageEntry>());
+    });
+
     test('synthesizes initial prompts for Copilot, tool-launched, '
         'session-referenced, and direct subagent_update prompts', () {
       final builder = AcpTimelineBuilder()
