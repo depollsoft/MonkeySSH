@@ -339,7 +339,7 @@ var (
 	processGroupMembersForVersion              = processGroupMembers
 )
 
-func runAgentVersionProbeCommand(tool string, execPath string, argv0 string) string {
+func runAgentVersionProbeCommand(tool string, execPath string, argv0 string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), agentVersionProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, execPath, "--version")
@@ -366,9 +366,9 @@ func runAgentVersionProbeCommand(tool string, execPath string, argv0 string) str
 	err := cmd.Run()
 	captured := output.String()
 	if ctx.Err() != nil || (err != nil && len(captured) == 0) {
-		return ""
+		return "", false
 	}
-	return parseAgentVersionString(captured)
+	return parseAgentVersionString(captured), true
 }
 
 func probeRunningExecutableAgentVersion(tool string, pid int, argv0 string) string {
@@ -393,15 +393,15 @@ func probeRunningExecutableAgentVersion(tool string, pid int, argv0 string) stri
 	if cached, ok := lookupAgentBinaryVersionCache(cacheKey); ok {
 		return cached
 	}
-	version := runAgentVersionProbeCommand(tool, probePath, argv0)
-	if version != "" {
+	version, cacheable := runAgentVersionProbeCommand(tool, probePath, argv0)
+	if cacheable {
 		storeAgentBinaryVersionCache(cacheKey, version)
 	}
 	return version
 }
 
 func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Time) string {
-	return probeBinaryAgentVersionForProcess(tool, executable, pidStarted, 0, false)
+	return probeBinaryAgentVersionForProcess(tool, executable, pidStarted, 0, false, nil)
 }
 
 func probeBinaryAgentVersionForProcess(
@@ -410,10 +410,18 @@ func probeBinaryAgentVersionForProcess(
 	pidStarted time.Time,
 	procPID int,
 	allowDirectImageProbe bool,
+	tried map[string]struct{},
 ) string {
 	executable = strings.TrimSpace(executable)
 	if tool == "" || executable == "" {
 		return ""
+	}
+	if tried != nil {
+		cmdKey := "cmd:" + executable
+		if _, seen := tried[cmdKey]; seen {
+			return ""
+		}
+		tried[cmdKey] = struct{}{}
 	}
 	// Paths that directly encode the version (for example from /proc/<pid>/exe
 	// or kern.procargs2) belong to the running process and need no disk check.
@@ -436,6 +444,13 @@ func probeBinaryAgentVersionForProcess(
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		resolved = path
+	}
+	if tried != nil {
+		pathKey := "path:" + resolved
+		if _, seen := tried[pathKey]; seen {
+			return ""
+		}
+		tried[pathKey] = struct{}{}
 	}
 	// When the kernel exposes the running binary inode (Linux /proc/<pid>/exe),
 	// refuse to inspect a replaced or unlinked disk binary even if its archive
@@ -480,8 +495,8 @@ func probeBinaryAgentVersionForProcess(
 	if cached, ok := lookupAgentBinaryVersionCache(cacheKey); ok {
 		return cached
 	}
-	version := runAgentVersionProbeCommand(tool, resolved, "")
-	if version != "" {
+	version, cacheable := runAgentVersionProbeCommand(tool, resolved, "")
+	if cacheable {
 		storeAgentBinaryVersionCache(cacheKey, version)
 	}
 	return version
@@ -587,6 +602,7 @@ func detectRunningAgentVersion(
 			pidStarted,
 			candidatePID,
 			candidateDirectImageProbe,
+			nil,
 		)
 	}
 	// Fallback: resolve the agent command on PATH only when we know its
@@ -600,22 +616,23 @@ func detectRunningAgentVersion(
 	if !sawGenericRuntime {
 		pathFallbackPID = fallbackPID
 	}
+	tried := map[string]struct{}{}
 	if fallback := strings.TrimSpace(fallbackCommand); fallback != "" {
 		if agentToolFromCommandName(fallback) != tool {
 			return ""
 		}
-		if version := probeBinaryAgentVersionForProcess(tool, fallback, pidStarted, pathFallbackPID, false); version != "" {
+		if version := probeBinaryAgentVersionForProcess(tool, fallback, pidStarted, pathFallbackPID, false, tried); version != "" {
 			return version
 		}
 	}
 	if spec, ok := agentRegistry[tool]; ok {
 		for _, candidate := range spec.launch.executableSearchOrder {
-			if version := probeBinaryAgentVersionForProcess(tool, candidate, pidStarted, pathFallbackPID, false); version != "" {
+			if version := probeBinaryAgentVersionForProcess(tool, candidate, pidStarted, pathFallbackPID, false, tried); version != "" {
 				return version
 			}
 		}
 		if spec.launch.executable != "" {
-			return probeBinaryAgentVersionForProcess(tool, spec.launch.executable, pidStarted, pathFallbackPID, false)
+			return probeBinaryAgentVersionForProcess(tool, spec.launch.executable, pidStarted, pathFallbackPID, false, tried)
 		}
 	}
 	return ""

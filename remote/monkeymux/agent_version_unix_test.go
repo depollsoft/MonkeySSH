@@ -219,3 +219,65 @@ func TestDetectRunningAgentVersionRejectsReplacedDiskBinaryAndProbesRunningImage
 		t.Fatalf("detectRunningAgentVersion(no direct probe) = %q, want empty", got)
 	}
 }
+
+func TestDetectRunningAgentVersionDeduplicatesFallbackAndCachesCleanEmptyProbe(t *testing.T) {
+	clearAgentBinaryVersionCacheForTest()
+	prevExePath := processExecutablePathForVersion
+	prevCmdLine := processCommandLineForVersion
+	prevMembers := processGroupMembersForVersion
+	t.Cleanup(func() {
+		processExecutablePathForVersion = prevExePath
+		processCommandLineForVersion = prevCmdLine
+		processGroupMembersForVersion = prevMembers
+		clearAgentBinaryVersionCacheForTest()
+	})
+
+	dir := t.TempDir()
+	counterPath := filepath.Join(dir, "invocations")
+	codexPath := filepath.Join(dir, "codex")
+	script := "#!/bin/sh\necho x >> '" + counterPath + "'\nexit 0\n"
+	if err := os.WriteFile(codexPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	processGroupMembersForVersion = func(int) []int { return nil }
+	processExecutablePathForVersion = func(int) string { return "/bin/sh" }
+	processCommandLineForVersion = func(int) []string { return []string{"/bin/sh", codexPath} }
+
+	pidStarted := time.Now().Add(time.Minute)
+	if got := detectRunningAgentVersion("codex", 4242, pidStarted, "codex"); got != "" {
+		t.Fatalf("first detectRunningAgentVersion = %q, want empty", got)
+	}
+	if got := detectRunningAgentVersion("codex", 4242, pidStarted, "codex"); got != "" {
+		t.Fatalf("second detectRunningAgentVersion = %q, want empty", got)
+	}
+	raw, err := os.ReadFile(counterPath)
+	if err != nil {
+		t.Fatalf("read invocation counter: %v", err)
+	}
+	lines := strings.Fields(string(raw))
+	if len(lines) != 1 {
+		t.Fatalf("fallback binary probed %d times across repeated calls, want 1", len(lines))
+	}
+
+	// Uncacheable probe (non-zero exit with no output) must still be invoked
+	// at most once per detectRunningAgentVersion call even when fallbackCommand
+	// matches agentRegistry[tool].launch.executable.
+	clearAgentBinaryVersionCacheForTest()
+	failCounterPath := filepath.Join(dir, "fail-invocations")
+	failScript := "#!/bin/sh\necho x >> '" + failCounterPath + "'\nexit 1\n"
+	if err := os.WriteFile(codexPath, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectRunningAgentVersion("codex", 4242, pidStarted, "codex"); got != "" {
+		t.Fatalf("failing detectRunningAgentVersion = %q, want empty", got)
+	}
+	rawFail, err := os.ReadFile(failCounterPath)
+	if err != nil {
+		t.Fatalf("read fail invocation counter: %v", err)
+	}
+	if got := len(strings.Fields(string(rawFail))); got != 1 {
+		t.Fatalf("uncacheable fallback binary probed %d times in one call, want 1", got)
+	}
+}

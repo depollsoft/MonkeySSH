@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -414,15 +415,22 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 			t.Fatal(err)
 		}
 		release := holdAcpBridgeLifetime(socket)
-		released := make(chan struct{})
+		var releasing atomic.Bool
+		done := make(chan struct{})
 		listener, err := net.Listen("unix", socket)
 		if err != nil {
 			release()
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			_ = listener.Close()
+			<-done
+		})
 		go func() {
+			defer close(done)
 			conn, err := listener.Accept()
 			if err != nil {
+				release()
 				return
 			}
 			_, _ = readAcpWireFrame(bufio.NewReader(conn))
@@ -432,19 +440,18 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 			_ = listener.Close()
 			_ = os.Remove(socket)
 			time.Sleep(120 * time.Millisecond)
+			releasing.Store(true)
 			release()
-			close(released)
 		}()
 
 		err = requestAcpBridgeStopAndWait(bridgeID)
 		if err != nil {
 			t.Fatalf("requestAcpBridgeStopAndWait = %v, want nil after lock release", err)
 		}
-		select {
-		case <-released:
-		default:
+		if !releasing.Load() {
 			t.Fatal("requestAcpBridgeStopAndWait returned before lifetime lock was released")
 		}
+		<-done
 	})
 
 	t.Run("times out while lifetime lock remains held", func(t *testing.T) {
