@@ -117,9 +117,9 @@ an `overflow` frame with `retainedFrom` before the retained events. State change
 are sequenced `state` frames. Client-to-provider ACP messages use
 `{"version":1,"type":"input","data":{...}}`.
 
-Multiple clients may attach safely as readers. Only one attached client holds
-the input writer lease at a time; another client can take the lease after that
-writer disconnects. Provider-originated JSON-RPC requests, including permission
+Multiple clients may attach safely as readers. Unless they share the chat (see
+`shared_attach` below), only one attached client holds the input writer lease
+at a time; another client can take the lease after that writer disconnects. Provider-originated JSON-RPC requests, including permission
 requests, remain pending while no client is attached. MonkeyMux never creates a
 permission response.
 
@@ -166,10 +166,125 @@ that answer is being written and the write then fails, the bridge answers it
 as cancelled instead of replaying it. A resuming client without a token is always
 sent to a fresh attach, since the bridge cannot tell it wrote last.
 
+The hello also advertises `shared_attach`. Clients that list it, together with
+`writer_lease` and a `clientToken`, attach to a chat at the same time: each gets
+`canSend:true`, receives the provider's output and may send input. Between them
+the lease only names the primary, the one device that serves the requests a
+single device must act on. `writer` carries `shared:true` for such a holder, a
+sharing client that attaches joins it, and `takeover` moves nothing. The
+primary becomes whichever device last sent `session/prompt` or
+`_session/steering`, or answered a request sent to every device.
+
+Provider requests are routed by kind. `session/request_permission` and
+`elicitation/create` go to every client. The first answer is the one sent on,
+and the bridge then publishes
+`{"method":"monkeyssh/peer/request_resolved","params":{"requestId":...}}` so
+the others drop the request without answering. Every other request (files,
+terminals, MCP) goes to one device: the one that created the terminal or MCP
+connection the request names, or else the primary, or else a device that has
+the request's chat open when the primary does not. The other sharing clients
+receive that event as `{"type":"output","sequence":N,"passive":true}` with no
+`data`, which they commit and acknowledge like any other. Only that device's
+answer is sent on; one from another sharing client is dropped.
+
+The bridge takes a request ID to name one request. ACP SDKs count request IDs
+up, so an agent does not use one again. The bridge does not defend against an
+agent that reuses an ID while a device may still hold the earlier request: a
+late answer or a late `request_resolved` could then be taken for the new one.
+
+One provider can run several chats, such as a fork beside the chat it was made
+from, and a client shows its user only the requests of a chat it has open. A
+file write sent to a device without that chat would wait for an approval
+nobody is asked for. A sharing client therefore says which sessions it has
+open. Its hello may list their IDs as `sessions`, and it sends
+`{"type":"sessions","sessions":[...]}` when the list changes. Each list
+replaces the one before. A client has to say this itself: it joins a chat
+whose turn is running, and closes any chat, without sending the provider
+anything.
+
+A request that names a `sessionId` goes to the primary when the primary has
+listed that session or a session above it, since a subagent's request shows in
+its parent's chat. Otherwise it goes to the attached device heard from most
+recently that has, and to the primary when none has. A request already given
+to an attached device stays with it, even after that device closes the chat.
+
+Permission requests go to every client whichever chat they are about, so a
+client must not approve one on its own for a chat it does not have open. The
+app keeps a permission policy for each session it has set up and for their
+subagents. On a bridge that advertises `shared_attach` it applies that policy
+only while one of its attached chats shows the session, which is the same
+record it sends as `sessions`. It treats a request about any other session as
+one to ask about: a session it never set up, and one whose chat it detached
+while another chat keeps the connection. It shows such a request in no chat,
+which leaves the answer to a device that has the chat, and keeps the request
+for when its own chat is attached again. The same goes for a file write that
+reaches it for such a session.
+
+The app names each pending request by a key of its own when it shows it, so a
+decision made on a card whose request is gone answers nothing.
+
+Before a sharing client's prompt or steer is written to the provider, the
+bridge publishes
+`{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
+(content blocks up to 1 MiB in total, so `prompt` is empty when none fits;
+the sender's copy is passive). The status counts that prompt as in flight
+from before the notice, so a client that hears of it and asks is not told the
+session is idle. A steer is announced before the provider says
+whether it took it. If the answer is an error or any outcome but `injected`,
+the sender keeps the input to send as a prompt, and the bridge publishes
+`{"method":"monkeyssh/peer/prompt_withdrawn","params":{"sessionId":...,"requestId":...}}`
+to the others, who take the announced prompt out of the conversation. It
+publishes the same notice for a prompt or a steer it could not write to the
+provider, whose sender gets an `error` frame. These
+notices are sequenced, so a client that resumes later replays them in order.
+
+While a history load is in flight, the `session/update` frames it replays go
+only to the client that asked for it. Two things go to every client: a
+`state_update`, and everything a load replays while a prompt or another load
+of that session is in flight, because the bridge cannot tell whose it is. A
+device may then show part of the conversation twice until it loads it again.
+
+A sharing client whose connection drops keeps its place for 15 seconds: the
+primary role, its unanswered requests and its terminals. While the primary's
+place is kept, a new request goes to an attached device that has the request's
+chat open, and waits for the primary when none has. If the device has not come
+back by then, the sharing client heard from most recently becomes primary, and
+each request the lost device was serving is answered to the provider with an
+error (`-32603`, or `-33001` for `mcp/*`), because the device may have acted
+on it and a second device would, say, run the command again. If the provider's
+input queue has no room for that error, the provider is failed with
+`protocol_error`, as it is when it cannot be told a request was cancelled: no
+device could answer the request any more. The device that had the request is
+told `request_resolved` when it returns, and an answer it sends later is
+dropped. A sharing client silent for 90 seconds while another client is
+attached is disconnected without the wait.
+
+A client that attaches when no other client is attached takes the pending
+requests over instead, as a writer taking a free lease does. An app the OS
+killed in the background comes back as a new process, and its user is shown
+again the approval the old process was showing. The requests reach it through
+its replay, so one it resumes past is failed as above.
+
+A sharing client may resume from its `lastAck` after another one was primary:
+the replay marks as passive what was never for it and the requests answered
+meanwhile. The exception is input from a client that does not share, which is
+not announced, so a resume from before it is sent to a fresh attach.
+
+A client that does not share sees `writer` as before and gets `canSend:false`.
+When it takes the lease, by `takeover` or because the lease is free, every
+sharing client is sent the `lease` frame and disconnected, since it could no
+longer write. A sharing client cannot join a writer that does not share; it
+gets `canSend:false` and may take over.
+
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
 counts, timing, and a command hash so clients can rediscover native windows; it
 never contains the command, stderr, prompts, responses, or other ACP payload.
+`inFlightTurnCount` covers every session on the bridge. `inFlightSessionRefs`
+lists the sessions it counts a request or a turn for, each as the hex SHA-256
+of its ID, so a client showing one chat can tell whether that chat is the busy
+one. It is `null` when more than 64 sessions are busy, and absent from older
+bridges; a client then falls back to the count.
 Explicit `stop` terminates the provider process tree. Bridges persist until
 explicitly stopped, like MonkeyMux terminal windows. `gc` performs deliberate
 idle cleanup and removes stale socket artifacts. ACP children use ordinary

@@ -2076,6 +2076,62 @@ final class MonkeyMuxAcpTransport
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
 
+  /// Whether the bridge's last hello advertised `shared_attach`, so other
+  /// devices may be attached to it at the same time.
+  bool get sharesAttach => _bridgeSharesAttach;
+  var _bridgeSharesAttach = false;
+
+  /// Says which sessions this client has open, in place of what it said
+  /// before. A bridge that shares the chat gives the agent's request about
+  /// one chat to a device that has that chat open. It cannot work that out
+  /// from what a client sends the agent: a client joins a chat whose turn is
+  /// running, and closes any chat, without sending the agent anything.
+  void setOpenSessions(Iterable<String> sessions) {
+    final next = SplayTreeSet<String>.of(
+      sessions.where(
+        (session) =>
+            session.isNotEmpty &&
+            !session.contains('\u0000') &&
+            utf8.encode(session).length <= _maxOpenSessionIdBytes,
+      ),
+    ).take(_maxOpenSessions).toList(growable: false);
+    if (listEquals(next, _openSessions)) return;
+    _openSessions = next;
+    _declareOpenSessions();
+  }
+
+  var _openSessions = const <String>[];
+  // The sessions the hello on this channel named.
+  var _helloSessions = const <String>[];
+  // What the bridge was last told on this channel, or null when it was told
+  // nothing: a hello that names no session leaves the bridge's record as an
+  // earlier channel of this client left it.
+  List<String>? _declaredSessions;
+  // The bridge remembers this many sessions, of IDs up to this size.
+  static const _maxOpenSessions = 64;
+  static const _maxOpenSessionIdBytes = 4096;
+
+  void _declareOpenSessions() {
+    if (!_connected || !_bridgeSharesAttach || _closed || _terminalFailure) {
+      return;
+    }
+    if (_declaredSessions case final declared?
+        when listEquals(declared, _openSessions)) {
+      return;
+    }
+    final sessions = _openSessions;
+    try {
+      _sendWire({
+        'version': monkeyMuxAcpBridgeProtocolVersion,
+        'type': 'sessions',
+        'sessions': sessions,
+      });
+      _declaredSessions = sessions;
+    } on Object catch (error) {
+      _handleChannelLoss(_generation, error);
+    }
+  }
+
   /// Whether the bridge's last hello advertised `open_url` (and therefore
   /// delivers sensitive auth-URL polling responses privately without replay).
   bool get supportsPrivateAuthUrlPolling => _supportsPrivateAuthUrlPolling;
@@ -2332,15 +2388,20 @@ final class MonkeyMuxAcpTransport
         // Bridges without the writer lease ignore these fields.
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
+          monkeyMuxAcpSharedAttachCapability,
           kAcpBackgroundWorkBridgeCapability,
           monkeyMuxAcpOpenUrlCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,
         'clientToken': _clientToken,
+        // Bridges that do not share the chat ignore this field.
+        if (_openSessions.isNotEmpty) 'sessions': _openSessions,
         if (_takeOverRequested) 'takeover': true,
         'previousClientId': ?_lastWriterClientId,
       });
+      _helloSessions = _openSessions;
+      _declaredSessions = null;
       // The bridge may act on this hello even if its reply is lost, so a
       // reconnect asks again only through a deliberate take over.
       _takeOverRequested = false;
@@ -3080,6 +3141,9 @@ final class MonkeyMuxAcpTransport
     _supportsAgentHandoff =
         capabilities is List &&
         capabilities.contains(kAcpAgentHandoffCapability);
+    _bridgeSharesAttach =
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpSharedAttachCapability);
     _supportsPrivateAuthUrlPolling =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpOpenUrlCapability);
@@ -3209,6 +3273,10 @@ final class MonkeyMuxAcpTransport
     if (directReplay) _finishDirectReplayIfComplete();
     if (!pendingOnly && !directReplay) _flushPendingInput();
     _requestStatus();
+    // The hello said so already unless it named no session, or the set has
+    // changed since.
+    if (_helloSessions.isNotEmpty) _declaredSessions = _helloSessions;
+    _declareOpenSessions();
   }
 
   void _finishDirectReplayIfComplete() {
@@ -3289,6 +3357,17 @@ final class MonkeyMuxAcpTransport
           'The helper returned an invalid output sequence.',
         ),
       );
+      return;
+    }
+    if (message['passive'] == true) {
+      // An event for another device sharing this chat: a request it serves,
+      // history it asked for, or the echo of what this one sent. Only its
+      // place in the sequence is for this client.
+      if (sequence == 0) return;
+      if (!_sequenceIsAcceptable(sequence)) return;
+      _commitSequence(sequence);
+      _pendingAckSequence = sequence;
+      _finishDirectReplayIfComplete();
       return;
     }
     final data = message['data'];
@@ -4390,6 +4469,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     clientCount: clientCount,
     pendingRequestCount: pendingCount,
     inFlightTurnCount: inFlightCount,
+    inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,
@@ -4404,6 +4484,20 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
   );
 }
 
+final _sessionRefPattern = RegExp(r'^[a-f0-9]{64}$');
+
+/// Reads the busy sessions a status lists, or `null` when it lists none it
+/// can be trusted on.
+Set<String>? _readSessionRefs(Object? value) {
+  if (value is! List || value.length > 256) return null;
+  final refs = <String>{};
+  for (final ref in value) {
+    if (ref is! String || !_sessionRefPattern.hasMatch(ref)) return null;
+    refs.add(ref);
+  }
+  return refs;
+}
+
 MonkeyMuxAcpLeaseHolder _parseLeaseHolder(Map<Object?, Object?> writer) {
   final label = writer['label'];
   final idle = _readNonNegativeInt(writer['idleSeconds']) ?? 0;
@@ -4413,6 +4507,7 @@ MonkeyMuxAcpLeaseHolder _parseLeaseHolder(Map<Object?, Object?> writer) {
       Duration(seconds: math.min(idle, _maxReportedIdleSeconds)),
     ),
     stale: writer['stale'] == true,
+    shared: writer['shared'] == true,
   );
 }
 

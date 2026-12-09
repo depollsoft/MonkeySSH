@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -18,9 +19,9 @@ const acpWriterLeaseCapability = "writer_lease"
 // capabilities is what the bridge's hello advertises.
 func (b *acpBridge) capabilities() []string {
 	if b.offersHandoff() {
-		return []string{acpWriterLeaseCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
+		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
 	}
-	return []string{acpWriterLeaseCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
+	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
 }
 
 const acpDeviceLabelMaxRunes = 48
@@ -49,6 +50,9 @@ type acpWriterInfo struct {
 	// Stale marks a writer silent long enough that the next attach takes
 	// its lease without asking.
 	Stale bool `json:"stale,omitempty"`
+	// Shared marks a writer that shares the chat: a client that shares too
+	// attaches beside it instead of taking over. See acp_shared_attach.go.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // acpLeaseRequest is the lease part of an attach hello, already sanitized.
@@ -57,6 +61,9 @@ type acpLeaseRequest struct {
 	label    string
 	token    string
 	takeover bool
+	// shared is set for a client that attaches beside others. It needs a
+	// token, which is how the bridge tells the devices apart.
+	shared bool
 	// previousClientID is the client's last connection whose hello it read.
 	previousClientID string
 }
@@ -78,6 +85,8 @@ func acpLeaseRequestFromHello(hello acpWireMessage) acpLeaseRequest {
 	}
 	// Only a client that can be told it lost the lease may take one over.
 	request.takeover = request.aware && hello.Takeover
+	request.shared = request.aware && request.token != "" &&
+		slices.Contains(hello.Capabilities, acpSharedAttachCapability)
 	return request
 }
 
@@ -131,6 +140,14 @@ func (b *acpBridge) resumeNeedsFreshAttachLocked(
 	hello acpWireMessage,
 	request acpLeaseRequest,
 ) bool {
+	if request.shared {
+		// Its replay leaves out what other devices answered and announces
+		// what they sent. Input from a client that does not share is not
+		// announced, so a replay across it would show replies to a prompt
+		// the client never saw.
+		return hello.LastAck > 0 && b.exclusiveInput &&
+			hello.LastAck <= b.exclusiveInputSeq
+	}
 	// Without a token the bridge cannot tell who wrote last, so it assumes
 	// someone else did.
 	return request.aware && hello.LastAck > 0 && b.leaseEverHeld &&
@@ -142,6 +159,10 @@ func (b *acpBridge) resumeNeedsFreshAttachLocked(
 // when it is free, when the client asks to take it over, when the same app
 // process reattaches (its old connection may be half-open), or when the
 // writer has been silent past acpWriterStaleAfter.
+//
+// Clients that share the chat do not take the lease from each other: the
+// one attaching joins the holder, and takes the lease only when it is free
+// or held by an earlier connection of its own app process.
 func (b *acpBridge) claimWriterOnAttachLocked(
 	client *acpBridgeClient,
 	request acpLeaseRequest,
@@ -150,6 +171,16 @@ func (b *acpBridge) claimWriterOnAttachLocked(
 	current := b.clients[b.writerClientID]
 	switch {
 	case current == nil:
+		// A free lease may be kept for the device that just dropped, while
+		// another device is here to see it come back.
+		if reserved := b.primaryReservedLocked(now); client.shared &&
+			len(b.clients) > 0 && reserved != "" && reserved != client.identity() {
+			return nil
+		}
+	case client.shared && current.shared:
+		if request.token != current.token && !b.writerStaleLocked(current, now) {
+			return nil
+		}
 	case request.takeover:
 	case request.token != "" && request.token == current.token:
 	case b.writerStaleLocked(current, now):
@@ -218,6 +249,7 @@ func (b *acpBridge) writerInfoLocked(now time.Time) *acpWriterInfo {
 		Label:       writer.label,
 		IdleSeconds: b.writerIdleSecondsLocked(now),
 		Stale:       b.writerStaleLocked(writer, now),
+		Shared:      writer.shared,
 	}
 }
 
@@ -242,13 +274,23 @@ func (b *acpBridge) writerIdleSecondsLocked(now time.Time) int64 {
 }
 
 // touchClient records that clientID is still alive, which keeps its lease
-// from going stale.
+// from going stale. A frame from one client is also when the bridge notices
+// that another one sharing the chat has gone silent or stayed away.
 func (b *acpBridge) touchClient(clientID string) {
 	now := b.clock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if client := b.clients[clientID]; client != nil {
 		client.lastSeen = now
+	}
+	stale := b.reapStaleSharedLocked(now, nil)
+	b.expireDetachedLocked(now)
+	queued := len(b.notices) > 0 || len(b.providerReplies) > 0
+	b.mu.Unlock()
+	for _, client := range stale {
+		client.cancel()
+	}
+	if queued {
+		b.flushSettled()
 	}
 }
 

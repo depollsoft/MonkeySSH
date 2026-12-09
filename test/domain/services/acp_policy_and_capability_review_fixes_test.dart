@@ -704,6 +704,60 @@ void main() {
       expect(registry.requests, hasLength(1));
     });
 
+    test('prompts instead of auto-approving when its chat is detached mid-validation', () async {
+      final gate = Completer<void>();
+      final started = Completer<void>();
+      final files = _ControlledFileSystem()
+        ..writeCanonicalGate = gate
+        ..writeCanonicalStarted = started;
+      final transport = _DirectTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      final registry = AcpPendingRequestRegistry();
+      var chatOpen = true;
+      final service =
+          AcpClientCapabilityService(
+              fileSystem: files,
+              terminalExecutor: null,
+              allowedRoots: const ['/workspace'],
+              registry: registry,
+              permissionPolicy: AcpPermissionPolicy.ask,
+            )
+            ..sharesBridge = (() => true)
+            ..hasChatFor = ((_) => chatOpen)
+            ..setSessionPermissionPolicy(
+              's1',
+              AcpPermissionPolicy.autoAcceptEdits,
+            )
+            ..attach(client);
+      addTearDown(() async {
+        await service.close();
+        await client.close();
+      });
+
+      transport.sendRequest('p-race-detach', 'session/request_permission', {
+        'sessionId': 's1',
+        'toolCall': {
+          'toolCallId': 'edit-race-detach',
+          'kind': 'edit',
+          'locations': [
+            {'path': '/workspace/a.dart'},
+          ],
+        },
+        'options': [
+          {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
+        ],
+      });
+      await started.future;
+
+      // Another device sharing the bridge may have the chat open by now.
+      chatOpen = false;
+      gate.complete();
+      await _settle();
+
+      expect(transport.responseFor('p-race-detach'), isNull);
+      expect(registry.requests, hasLength(1));
+    });
+
     test('prompts instead of auto-approving when workspace roots change mid-validation', () async {
       final gate = Completer<void>();
       final started = Completer<void>();

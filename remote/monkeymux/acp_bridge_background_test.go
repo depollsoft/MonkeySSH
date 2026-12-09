@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,14 +19,25 @@ func bgPublish(t *testing.T, bridge *acpBridge, raw string) {
 
 func TestAcpBackgroundWorkTracksCommandsMonitorsSchedulesAndPrimesAttach(t *testing.T) {
 	t.Parallel()
+	// The bridge reads the clock as a client detaches, on its own goroutine.
+	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		now = now.Add(d)
+	}
 	bridge := &acpBridge{
 		id:        "bg-bridge",
 		state:     "running",
 		clients:   map[string]*acpBridgeClient{},
 		done:      make(chan struct{}),
 		startedAt: now,
-		now:       func() time.Time { return now },
+		now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
 	}
 	t.Cleanup(func() { close(bridge.done) })
 
@@ -59,7 +71,7 @@ func TestAcpBackgroundWorkTracksCommandsMonitorsSchedulesAndPrimesAttach(t *test
 	_ = peerNoCap.Close()
 
 	// Advance clock by 1 minute and attach WITH background_work capability.
-	now = now.Add(1 * time.Minute)
+	advance(1 * time.Minute)
 	peer, reader := attachTestClient(t, bridge, acpWireMessage{
 		ReplayMode:   "pending",
 		Capabilities: []string{acpBackgroundWorkCapability},
@@ -113,7 +125,7 @@ func TestAcpBackgroundWorkTracksCommandsMonitorsSchedulesAndPrimesAttach(t *test
 	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"kill_agy","name":"manage_task","status":"completed","rawInput":{"Action":"kill","TaskId":"agy1"}}}}`)
 
 	// Advance past the 2m monitor expiry (leaving only the 5m wakeup).
-	now = now.Add(2 * time.Minute)
+	advance(2 * time.Minute)
 	bridge.mu.Lock()
 	cmds, watches := bridge.background.snapshot(now)
 	bridge.mu.Unlock()

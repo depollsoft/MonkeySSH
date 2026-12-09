@@ -2552,16 +2552,26 @@ touch "$HOME/installed"
         await replay;
         expect(finished, isTrue);
         await transport.waitForReplay();
+        // The helper's name for the session "s".
+        const sessionRef =
+            '043a718774c572bd8a25adbeb1bfcd5c'
+            '0256ae11cecf9f9c3f925d0e52beaf89';
         final status = transport.readStatus();
         final concurrentPoll = transport.readStatus();
         channel.addText(
           _frame({
             'version': 1,
             'type': 'status',
-            'bridge': {..._metadata(nextSequence: 26), 'inFlightTurnCount': 1},
+            'bridge': {
+              ..._metadata(nextSequence: 26),
+              'inFlightTurnCount': 1,
+              'inFlightSessionRefs': [sessionRef],
+            },
           }),
         );
         expect((await status).inFlightTurnCount, 1);
+        expect((await status).hasTurnInFlightFor('s'), isTrue);
+        expect((await status).hasTurnInFlightFor('another chat'), isFalse);
         expect((await concurrentPoll).nextSequence, 26);
         expect(
           channel.writes

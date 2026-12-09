@@ -5,6 +5,7 @@ import '../models/acp_background_work.dart';
 import '../models/acp_content.dart';
 import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
+import '../models/acp_peer.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_updates.dart';
 import '../models/mcp_ui.dart';
@@ -63,6 +64,9 @@ final class AcpClient {
     sync: true,
   );
   final _hostPrompts = StreamController<AcpHostPrompt>.broadcast(sync: true);
+  final _peerPrompts = StreamController<AcpPeerPrompt>.broadcast(sync: true);
+  final _peerPromptWithdrawals =
+      StreamController<AcpPeerPromptWithdrawn>.broadcast(sync: true);
   final _backgroundWorkSnapshots =
       StreamController<AcpBackgroundWorkSnapshot>.broadcast(sync: true);
   AcpBackgroundWorkSnapshot? _latestBackgroundWorkSnapshot;
@@ -161,6 +165,15 @@ final class AcpClient {
 
   /// Prompts the bridge sent a session itself (`monkeyssh/host/prompt`).
   Stream<AcpHostPrompt> get hostPrompts => _hostPrompts.stream;
+
+  /// Prompts other devices sharing the chat sent (`monkeyssh/peer/prompt`).
+  Stream<AcpPeerPrompt> get peerPrompts => _peerPrompts.stream;
+
+  /// Steers from other devices that the agent declined, and their prompts
+  /// and steers that it never got (`monkeyssh/peer/prompt_withdrawn`), each
+  /// announced earlier on [peerPrompts].
+  Stream<AcpPeerPromptWithdrawn> get peerPromptWithdrawals =>
+      _peerPromptWithdrawals.stream;
 
   /// Live background-work snapshots primed by a running MonkeyMux bridge on
   /// attach (`monkeyssh/background_work/snapshot`).
@@ -554,7 +567,8 @@ final class AcpClient {
   /// Loads a stored ACP session and requests history replay.
   ///
   /// In ACP v2, calls `session/resume` with `replayFrom: {'type': 'start'}`;
-  /// in ACP v1, calls `session/load`.
+  /// in ACP v1, calls `session/load`. [onAnswered] runs as the agent's
+  /// result is read, before any output that follows it.
   Future<AcpSessionSetupResult> loadSession({
     required String sessionId,
     required String cwd,
@@ -565,6 +579,7 @@ final class AcpClient {
     List<AcpJsonMap> mcpServers = const <AcpJsonMap>[],
     AcpJsonMap meta = const <String, Object?>{},
     Duration? timeout,
+    void Function()? onAnswered,
   }) {
     _requireCapability(
       'session/load',
@@ -589,6 +604,7 @@ final class AcpClient {
       },
       timeout,
       noTimeout: timeout == null,
+      onAnswered: onAnswered,
     );
   }
 
@@ -1087,6 +1103,8 @@ final class AcpClient {
     await _elicitationCompletions.close();
     await _mcpUiToolEvents.close();
     await _hostPrompts.close();
+    await _peerPrompts.close();
+    await _peerPromptWithdrawals.close();
     await _backgroundWorkSnapshots.close();
     await _authStatusUpdates.close();
     await _extensionNotifications.close();
@@ -1097,12 +1115,14 @@ final class AcpClient {
     AcpJsonMap params,
     Duration? timeout, {
     bool noTimeout = false,
+    void Function()? onAnswered,
   }) async {
     final result = await connection.request(
       method,
       params: params,
       timeout: timeout,
       noTimeout: noTimeout,
+      onResult: onAnswered == null ? null : (_) => onAnswered(),
     );
     return AcpSessionSetupResult.fromJson(_requireObject(result));
   }
@@ -1148,6 +1168,30 @@ final class AcpClient {
             ? null
             : AcpHostPrompt.tryFromJson(params);
         if (prompt != null) _hostPrompts.add(prompt);
+        return;
+      case kAcpPeerPromptMethod:
+        final params = AcpJson.object(notification.params);
+        final prompt = params == null
+            ? null
+            : AcpPeerPrompt.tryFromJson(params);
+        if (prompt != null) _peerPrompts.add(prompt);
+        return;
+      case kAcpPeerPromptWithdrawnMethod:
+        final params = AcpJson.object(notification.params);
+        final withdrawn = params == null
+            ? null
+            : AcpPeerPromptWithdrawn.tryFromJson(params);
+        if (withdrawn != null) _peerPromptWithdrawals.add(withdrawn);
+        return;
+      case kAcpPeerRequestResolvedMethod:
+        final requestId = AcpJson.object(notification.params)?['requestId'];
+        if (requestId is String || requestId is int) {
+          // The bridge has the request's answer from another device, or
+          // gave the request to one, so this client sends none. Whatever
+          // waited on it here is dropped like a cancelled request.
+          connection.withdrawInboundRequest(requestId!);
+          _emitRouterEvent(_RequestCancelled(requestId));
+        }
         return;
       case kAcpBackgroundWorkSnapshotMethod:
         final params = AcpJson.object(notification.params);

@@ -2056,7 +2056,7 @@ func TestAcpReplayOverflowSignalsRetainedSequence(t *testing.T) {
 		BridgeID: bridge.id,
 		Sequence: 2,
 		Data:     json.RawMessage(`{"jsonrpc":"2.0","method":"update"}`),
-	}, "")
+	}, "", acpEventRoute{})
 	bridge.mu.Unlock()
 	conn, err := dialAcpBridge(bridge.id)
 	if err != nil {

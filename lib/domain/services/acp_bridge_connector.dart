@@ -74,14 +74,17 @@ final class AcpBridgeSession {
     promptDeliveryByRequestId,
     Future<void> Function()? waitForReplay,
     bool Function()? supportsAgentHandoff,
+    bool Function()? sharesAttach,
     bool Function()? supportsPrivateAuthUrlPolling,
     bool Function()? isTransportConnected,
     bool Function({bool resetAttempts})? reconnectNow,
     void Function({required bool background})? setBackgroundIngest,
+    void Function(Set<String> sessions)? setOpenSessions,
     this.beginHistoryLoad,
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
        _onClose = onClose,
        _supportsAgentHandoff = supportsAgentHandoff,
+       _sharesAttach = sharesAttach,
        _supportsPrivateAuthUrlPolling = supportsPrivateAuthUrlPolling,
        _isTransportConnected = isTransportConnected,
        _reconnectNow = reconnectNow,
@@ -90,7 +93,8 @@ final class AcpBridgeSession {
        _promptDelivery = promptDelivery,
        _promptDeliveryByRequestId = promptDeliveryByRequestId,
        _waitForReplay = waitForReplay,
-       _setBackgroundIngest = setBackgroundIngest;
+       _setBackgroundIngest = setBackgroundIngest,
+       _setOpenSessions = setOpenSessions;
 
   /// Requests current bridge metadata over the attached transport.
   final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
@@ -115,6 +119,7 @@ final class AcpBridgeSession {
   _promptDeliveryByRequestId;
   final Future<void> Function()? _waitForReplay;
   final bool Function()? _supportsAgentHandoff;
+  final bool Function()? _sharesAttach;
   final bool Function()? _supportsPrivateAuthUrlPolling;
   final bool Function()? _isTransportConnected;
   final bool Function({bool resetAttempts})? _reconnectNow;
@@ -122,6 +127,10 @@ final class AcpBridgeSession {
   /// Whether the bridge can serve the agent handoff tools to a session set
   /// up over this attachment. Known once the bridge has said hello.
   bool get supportsAgentHandoff => _supportsAgentHandoff?.call() ?? false;
+
+  /// Whether other devices may be attached to this bridge at the same time,
+  /// each with chats of its own. Known once the bridge has said hello.
+  bool get sharesAttach => _sharesAttach?.call() ?? false;
 
   /// Whether sensitive auth-URL polling responses (such as `_x.ai/auth/get_url`)
   /// are delivered privately without entering bridge replay. Defaults to `true`
@@ -137,6 +146,13 @@ final class AcpBridgeSession {
       _reconnectNow?.call(resetAttempts: resetAttempts) ?? false;
 
   final void Function({required bool background})? _setBackgroundIngest;
+  final void Function(Set<String> sessions)? _setOpenSessions;
+
+  /// Says which sessions this device has open on the bridge, in place of what
+  /// it said before. A bridge other devices share gives the agent's request
+  /// about one chat to a device that has that chat open.
+  void setOpenSessions(Set<String> sessions) =>
+      _setOpenSessions?.call(sessions);
 
   /// Starts a worker isolate that builds a loading session's transcript, on
   /// transports that can hand their output to one.
@@ -573,12 +589,14 @@ final class MonkeyMuxAcpBridgeConnector
       waitForReplay: () =>
           transport.waitForReplay(timeout: defaultRequestTimeout),
       supportsAgentHandoff: () => transport.supportsAgentHandoff,
+      sharesAttach: () => transport.sharesAttach,
       supportsPrivateAuthUrlPolling: () =>
           transport.supportsPrivateAuthUrlPolling,
       isTransportConnected: () => transport.isConnected,
       reconnectNow: transport.reconnectNow,
       setBackgroundIngest: ({required background}) =>
           transport.backgroundIngest = background,
+      setOpenSessions: transport.setOpenSessions,
       beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,
     );

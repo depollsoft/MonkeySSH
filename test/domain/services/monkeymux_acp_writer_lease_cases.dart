@@ -197,6 +197,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       final hello = channels.single.frames.first;
       expect(hello['capabilities'], [
         'writer_lease',
+        'shared_attach',
         'background_work',
         'open_url',
         'transcript_tail',
@@ -676,6 +677,98 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(transport.promptDelivery('session'), AcpInputDelivery.notSent);
       },
     );
+
+    test('a frame for another device sharing the chat keeps its place in '
+        'the sequence and delivers nothing', () async {
+      final (:transport, :channels) = _open(
+        heartbeatInterval: const Duration(milliseconds: 10),
+        answer: (channel, _) => channel.send(_hello(canSend: true)),
+      );
+      final delivered = <AcpDecodedFrame>[];
+      transport.incomingFrames.listen(delivered.add);
+      final errors = <MonkeyMuxAcpBridgeException>[];
+      transport.errors.listen(errors.add);
+      await _waitUntil(() => transport.isConnected);
+
+      channels.single
+        ..send({
+          'type': 'output',
+          'bridgeId': _bridgeId,
+          'sequence': 1,
+          'passive': true,
+        })
+        ..send({
+          'type': 'output',
+          'bridgeId': _bridgeId,
+          'sequence': 2,
+          'data': {
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {'sessionId': 'session'},
+          },
+        });
+      await _waitUntil(() => delivered.isNotEmpty);
+
+      // The second frame followed the first without a gap.
+      expect(delivered.single.message['method'], 'session/update');
+      expect(errors, isEmpty);
+      await _waitUntil(
+        () => channels.single.frames.any(
+          (frame) => frame['type'] == 'ack' && frame['ack'] == 2,
+        ),
+      );
+    });
+
+    test('tells a bridge that shares the chat which sessions are open, in '
+        'each hello and when that changes', () async {
+      List<Object?> declared(_Channel channel) => [
+        for (final frame in channel.frames)
+          if (frame['type'] == 'sessions') frame['sessions'],
+      ];
+      for (final shares in [true, false]) {
+        final (:transport, :channels) = _open(
+          answer: (channel, _) => channel.send(
+            _hello(
+              canSend: true,
+            )..['capabilities'] = ['writer_lease', if (shares) 'shared_attach'],
+          ),
+        );
+        // Named before the channel opens, so the hello says it.
+        transport.setOpenSessions({'b', 'a'});
+        await _waitUntil(() => transport.isConnected);
+        expect(channels.single.frames.first['sessions'], ['a', 'b']);
+        expect(declared(channels.single), isEmpty);
+
+        // The same sessions again say nothing new. An older bridge is never
+        // sent a frame it would refuse.
+        transport
+          ..setOpenSessions({'a', 'b'})
+          ..setOpenSessions({'b'});
+        expect(
+          declared(channels.single),
+          shares
+              ? [
+                  ['b'],
+                ]
+              : isEmpty,
+        );
+
+        await channels.single.remoteClose();
+        await _waitUntil(() => channels.length == 2 && transport.isConnected);
+        expect(channels.last.frames.first['sessions'], ['b']);
+        expect(declared(channels.last), isEmpty);
+        transport.setOpenSessions(const <String>{});
+        expect(declared(channels.last), shares ? [isEmpty] : isEmpty);
+
+        // A hello that names no session leaves the bridge's record as it
+        // was, so the client says again that it has none open.
+        await channels.last.remoteClose();
+        await _waitUntil(() => channels.length == 3 && transport.isConnected);
+        expect(channels.last.frames.first.containsKey('sessions'), isFalse);
+        expect(declared(channels.last), shares ? [isEmpty] : isEmpty);
+        await transport.close();
+      }
+    });
 
     test('an older bridge without the lease keeps the writer error', () async {
       final (:transport, channels: _) = _open(
