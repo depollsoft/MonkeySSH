@@ -1006,6 +1006,9 @@ final class MonkeyMuxAcpBridgeService {
   String get _resolvedDeviceLabel => _deviceLabel ??= currentAcpDeviceLabel();
 
   /// Starts a persistent bridge using the exact approved [launchArgv].
+  ///
+  /// When [replaceBridgeId] is provided, replaces that bridge in place inside
+  /// the active MonkeyMux workspace instead of starting a separate bridge.
   Future<MonkeyMuxAcpBridgeStartResult> start({
     required SshSession session,
     required String providerId,
@@ -1016,6 +1019,17 @@ final class MonkeyMuxAcpBridgeService {
     String? replaceBridgeId,
   }) async {
     _validateLaunch(providerId, providerLabel, cwd);
+    if (replaceBridgeId != null) {
+      _validateBridgeId(replaceBridgeId);
+      if (_monkeyMuxService == null ||
+          MonkeyMuxService.workspaceName(session) == null) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'In-place ACP bridge replacement requires an active MonkeyMux '
+          'workspace.',
+        );
+      }
+    }
     final installation = await _installer.ensureInstalled(
       session,
       priority: SshExecPriority.normal,
@@ -1109,6 +1123,13 @@ final class MonkeyMuxAcpBridgeService {
     final sessionName = MonkeyMuxService.workspaceName(session);
     final monkeyMuxService = _monkeyMuxService;
     if (monkeyMuxService == null || sessionName == null) {
+      if (replaceBridgeId != null) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'In-place ACP bridge replacement requires an active MonkeyMux '
+          'workspace.',
+        );
+      }
       return _runHelper(session, installation, arguments);
     }
 

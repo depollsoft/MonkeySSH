@@ -117,7 +117,7 @@ String _historyOutput(int sequence, Map<String, Object?> data) => _frame({
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 final class _FakeInstaller extends MonkeyMuxInstallerService {
-  _FakeInstaller(this.installation)
+  _FakeInstaller(this.installation, {this.onEnsureInstalled})
     : super(
         manifestFuture: Future.value(
           const MonkeyMuxManifest(version: 'test', entries: []),
@@ -126,6 +126,7 @@ final class _FakeInstaller extends MonkeyMuxInstallerService {
       );
 
   final MonkeyMuxInstallation installation;
+  final Future<void> Function(SshSession session)? onEnsureInstalled;
   int ensureCount = 0;
   MonkeyMuxInstallConfirmation? lastConfirmInstall;
   SshExecPriority? lastPriority;
@@ -140,6 +141,7 @@ final class _FakeInstaller extends MonkeyMuxInstallerService {
     ensureCount += 1;
     lastConfirmInstall = confirmInstall;
     lastPriority = priority;
+    await onEnsureInstalled?.call(session);
     return installation;
   }
 }
@@ -5740,6 +5742,307 @@ touch "$HOME/installed"
       expect(
         probeScript,
         contains(r'Get-ChildItem -LiteralPath $d -Force -Name'),
+      );
+    });
+  });
+
+  group('start with replaceBridgeId', () {
+    test(
+      'rejects replaceBridgeId when no active MonkeyMux workspace is attached',
+      () async {
+        final client = MockSshClient();
+        final detachedSession = _sshSession(client)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = null;
+        final attachedSession = _sshSession(client)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+        final mux = _MockMonkeyMuxService();
+        final installer = _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/home/demo/.monkeyssh/monkeymux',
+            platform: 'darwin-arm64',
+            version: 'test',
+          ),
+        );
+        final withMux = MonkeyMuxAcpBridgeService(
+          installer: installer,
+          monkeyMuxService: mux,
+        );
+        final withoutMux = MonkeyMuxAcpBridgeService(installer: installer);
+
+        await expectLater(
+          withMux.start(
+            session: detachedSession,
+            providerId: 'builtin:opencode',
+            providerLabel: 'OpenCode',
+            launchArgv: const ['opencode', 'acp'],
+            cwd: '/home/demo/project',
+            replaceBridgeId: _bridgeId,
+          ),
+          throwsA(
+            isA<MonkeyMuxAcpBridgeException>().having(
+              (error) => error.kind,
+              'kind',
+              MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+            ),
+          ),
+        );
+        await expectLater(
+          withoutMux.start(
+            session: attachedSession,
+            providerId: 'builtin:opencode',
+            providerLabel: 'OpenCode',
+            launchArgv: const ['opencode', 'acp'],
+            cwd: '/home/demo/project',
+            replaceBridgeId: _bridgeId,
+          ),
+          throwsA(
+            isA<MonkeyMuxAcpBridgeException>().having(
+              (error) => error.kind,
+              'kind',
+              MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+            ),
+          ),
+        );
+
+        expect(installer.ensureCount, 0);
+        verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+        verifyZeroInteractions(mux);
+      },
+    );
+
+    test('rejects replaceBridgeId when workspace detaches while ensureInstalled awaits', () async {
+      final client = MockSshClient();
+      final session = _sshSession(client)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      final mux = _MockMonkeyMuxService();
+      final installer = _FakeInstaller(
+        const MonkeyMuxInstallation(
+          executablePath: '/home/demo/.monkeyssh/monkeymux',
+          platform: 'darwin-arm64',
+          version: 'test',
+        ),
+        onEnsureInstalled: (currentSession) async {
+          currentSession.remoteMuxSessionName = null;
+        },
+      );
+      final service = MonkeyMuxAcpBridgeService(
+        installer: installer,
+        monkeyMuxService: mux,
+      );
+
+      await expectLater(
+        service.start(
+          session: session,
+          providerId: 'builtin:opencode',
+          providerLabel: 'OpenCode',
+          launchArgv: const ['opencode', 'acp'],
+          cwd: '/home/demo/project',
+          replaceBridgeId: _bridgeId,
+        ),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (error) => error.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          ),
+        ),
+      );
+
+      expect(installer.ensureCount, 1);
+      verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+      verifyZeroInteractions(mux);
+    });
+
+    test('rejects empty or invalid replaceBridgeId', () async {
+      final client = MockSshClient();
+      final session = _sshSession(client)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      final mux = _MockMonkeyMuxService();
+      final installer = _FakeInstaller(
+        const MonkeyMuxInstallation(
+          executablePath: '/home/demo/.monkeyssh/monkeymux',
+          platform: 'darwin-arm64',
+          version: 'test',
+        ),
+      );
+      final service = MonkeyMuxAcpBridgeService(
+        installer: installer,
+        monkeyMuxService: mux,
+      );
+
+      for (final invalidId in const ['', '   ', 'not-a-bridge-id']) {
+        await expectLater(
+          service.start(
+            session: session,
+            providerId: 'builtin:opencode',
+            providerLabel: 'OpenCode',
+            launchArgv: const ['opencode', 'acp'],
+            cwd: '/home/demo/project',
+            replaceBridgeId: invalidId,
+          ),
+          throwsA(
+            isA<MonkeyMuxAcpBridgeException>().having(
+              (error) => error.kind,
+              'kind',
+              MonkeyMuxAcpBridgeErrorKind.invalidBridgeId,
+            ),
+          ),
+        );
+      }
+
+      expect(installer.ensureCount, 0);
+      verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+      verifyZeroInteractions(mux);
+    });
+
+    test('startAcpBridge with replaceBridgeId verifies window-restart-v1 and workspace attachment on the live channel', () async {
+      final installer = _FakeInstaller(
+        const MonkeyMuxInstallation(
+          executablePath: '/bin/monkeymux',
+          platform: 'darwin-arm64',
+          version: 'test',
+        ),
+      );
+      final mux = MonkeyMuxService(installer: installer);
+      final bridge = MonkeyMuxAcpBridgeService(
+        installer: installer,
+        monkeyMuxService: mux,
+      );
+
+      Future<void> runScenario({
+        required int connectionId,
+        required List<String> capabilities,
+        required bool detachDuringPing,
+        required Future<void> Function(
+          Future<MonkeyMuxAcpBridgeStartResult> call,
+          List<Map<String, Object?>> requests,
+        )
+        verifyOutcome,
+      }) async {
+        final client = MockSshClient();
+        final session = _sshSession(client, connectionId: connectionId)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+        final requests = <Map<String, Object?>>[];
+        late final _TestChannel control;
+        control = _TestChannel(
+          onWrite: (line) {
+            final request = jsonDecode(line) as Map<String, Object?>;
+            requests.add(request);
+            if (request['type'] == 'ping') {
+              if (detachDuringPing) {
+                session.remoteMuxSessionName = null;
+              }
+              control
+                ..addText(
+                  _frame({
+                    'type': 'hello',
+                    'version': 'test',
+                    'serverId': 'srv-$connectionId',
+                    'capabilities': capabilities,
+                  }),
+                )
+                ..addText(
+                  _frame({'id': request['id'], 'type': 'pong', 'status': 'ok'}),
+                );
+              return;
+            }
+            if (request['type'] == 'start_acp_bridge') {
+              control.addText(
+                _frame({
+                  'id': request['id'],
+                  'type': 'command_output',
+                  'status': 'ok',
+                  'data': _frame({
+                    'version': 1,
+                    'type': 'started',
+                    'bridgeId': _otherBridgeId,
+                    'windowId': '@7',
+                  }),
+                }),
+              );
+            }
+          },
+        );
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control.session);
+        addTearDown(() => mux.clearCache(connectionId));
+
+        await verifyOutcome(
+          bridge.start(
+            session: session,
+            providerId: 'builtin:opencode',
+            providerLabel: 'OpenCode',
+            launchArgv: const ['/bin/opencode', 'acp'],
+            cwd: '/home/demo/project',
+            replaceBridgeId: _bridgeId,
+          ),
+          requests,
+        );
+        await control.remoteClose();
+      }
+
+      await runScenario(
+        connectionId: 1711,
+        capabilities: const ['run-command-options-v1'],
+        detachDuringPing: false,
+        verifyOutcome: (call, requests) async {
+          await expectLater(
+            call,
+            throwsA(
+              isA<MonkeyMuxAcpBridgeException>().having(
+                (error) => error.kind,
+                'kind',
+                MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+              ),
+            ),
+          );
+          expect(
+            requests.where((r) => r['type'] == 'start_acp_bridge'),
+            isEmpty,
+          );
+        },
+      );
+
+      await runScenario(
+        connectionId: 1712,
+        capabilities: const [monkeyMuxWindowRestartCapability],
+        detachDuringPing: true,
+        verifyOutcome: (call, requests) async {
+          await expectLater(
+            call,
+            throwsA(
+              isA<MonkeyMuxAcpBridgeException>().having(
+                (error) => error.kind,
+                'kind',
+                MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+              ),
+            ),
+          );
+          expect(
+            requests.where((r) => r['type'] == 'start_acp_bridge'),
+            isEmpty,
+          );
+        },
+      );
+
+      await runScenario(
+        connectionId: 1713,
+        capabilities: const [monkeyMuxWindowRestartCapability],
+        detachDuringPing: false,
+        verifyOutcome: (call, requests) async {
+          final result = await call;
+          expect(result.bridgeId, _otherBridgeId);
+          expect(result.windowId, '@7');
+          final startRequest = requests.singleWhere(
+            (r) => r['type'] == 'start_acp_bridge',
+          );
+          expect(startRequest['replaceBridgeId'], _bridgeId);
+        },
       );
     });
   });

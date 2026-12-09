@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
+import '../models/monkeymux_acp_bridge.dart';
 import '../models/remote_multiplexer.dart';
 import '../models/terminal_backend.dart';
 import '../models/terminal_program_status.dart';
@@ -2052,6 +2053,10 @@ class MonkeyMuxService
   ///
   /// This preserves the server's inherited login/security environment without
   /// spawning a second detached helper process.
+  ///
+  /// When [replaceBridgeId] is provided, verifies that the active workspace
+  /// control channel is attached and advertises `window-restart-v1` before
+  /// requesting in-place replacement.
   Future<TerminalClientCommandResult> startAcpBridge(
     SshSession session,
     String sessionName, {
@@ -2063,12 +2068,67 @@ class MonkeyMuxService
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
+      if (replaceBridgeId != null) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+          'In-place ACP bridge replacement is not available in demo mode.',
+        );
+      }
       return const TerminalClientCommandResult(
         output: '{"version":1,"type":"started","bridgeId":"00000000000000000000000000000000"}',
         exitCode: 0,
       );
     }
-    final normalizedReplaceBridgeId = replaceBridgeId?.trim();
+    if (replaceBridgeId != null) {
+      final normalizedReplaceBridgeId = replaceBridgeId.trim();
+      if (!isValidMonkeyMuxAcpBridgeId(normalizedReplaceBridgeId)) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.invalidBridgeId,
+          'The ACP bridge identifier is invalid.',
+        );
+      }
+      if (workspaceName(session) != sessionName) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'In-place ACP bridge replacement requires an active MonkeyMux '
+          'workspace.',
+        );
+      }
+      final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+      final observer = _resolveObserver(session, sessionName, key);
+      final status = await observer.ensureConnectionStatus();
+      if (observer.isDisposed ||
+          !observer.isControlChannelReady ||
+          !identical(_states[key]?.observer, observer) ||
+          workspaceName(session) != sessionName) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'In-place ACP bridge replacement requires an active MonkeyMux '
+          'workspace.',
+        );
+      }
+      if (!(status?.supportsWindowRestart ?? false)) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+          'The active MonkeyMux server does not support in-place ACP bridge '
+          'replacement.',
+        );
+      }
+      final response = await observer.runCommand({
+        'type': 'start_acp_bridge',
+        'providerId': providerId,
+        'provider': provider,
+        'command': command,
+        'cwd': cwd,
+        'replaceBridgeId': normalizedReplaceBridgeId,
+      }, priority: priority);
+      return TerminalClientCommandResult(
+        output: response.data ?? '',
+        // The server omits a zero exit code (`omitempty`), so a reply without
+        // one is a success, not an unknown status.
+        exitCode: response.exitCode ?? 0,
+      );
+    }
     final response = await _runControlCommand(
       session,
       sessionName,
@@ -2078,9 +2138,6 @@ class MonkeyMuxService
         'provider': provider,
         'command': command,
         'cwd': cwd,
-        if (normalizedReplaceBridgeId != null &&
-            normalizedReplaceBridgeId.isNotEmpty)
-          'replaceBridgeId': normalizedReplaceBridgeId,
       },
       priority: priority,
       useWorkspaceChannel: true,

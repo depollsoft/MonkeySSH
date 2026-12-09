@@ -451,6 +451,13 @@ final class MonkeyMuxAcpBridgeConnector
     bool refreshExecutable = true,
   }) async {
     final session = await _sessionResolver(hostId);
+    if (_monkeyMux == null || MonkeyMuxService.workspaceName(session) == null) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'In-place ACP bridge replacement requires an active MonkeyMux '
+        'workspace.',
+      );
+    }
     final builtin = acpBuiltinProviderForId(providerId);
     final command = builtin != null && refreshExecutable
         ? await resolveBuiltinAcpRestartLaunchArgv(
