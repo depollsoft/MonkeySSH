@@ -661,5 +661,783 @@ void registerAcpSubagentPresentationTests() {
       final legacyNode = tree.agents[2];
       expect(legacyNode.items.map((i) => i.title), ['grep lib/']);
     });
+
+    test('incoming child session_message renders as the first prompt while '
+        'keeping outgoing messages and grandchild replies as status entries', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'coord',
+            'title': 'Coordinator',
+            'description': 'general-purpose',
+          }),
+        )
+        // Parent-side outgoing view stays a status entry in root chat.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'launch-coord',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'coord',
+            'content': [
+              {'type': 'text', 'text': 'Audit the router'},
+            ],
+          }),
+        )
+        // Child-side incoming view (unlinked first, like Codex) becomes prompt.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'launch-coord',
+            'recipientSessionId': 'coord',
+            'content': [
+              {'type': 'text', 'text': 'Audit the router'},
+              {
+                'type': 'resource_link',
+                'name': 'router.dart',
+                'uri': 'file:///repo/lib/app/router.dart',
+              },
+            ],
+          }),
+          childSessionId: 'coord',
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Delegating to Worker'},
+          }),
+          childSessionId: 'coord',
+        )
+        // Nested grandchild launched by Coordinator.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'worker',
+            'title': 'Worker',
+          }),
+          childSessionId: 'coord',
+        )
+        // Outgoing message from Coordinator to Worker stays status on coord.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'launch-worker',
+            'senderSessionId': 'coord',
+            'recipientSessionId': 'worker',
+            'content': [
+              {'type': 'text', 'text': 'Check auth redirect'},
+            ],
+          }),
+          childSessionId: 'coord',
+        )
+        // Incoming message on Worker becomes Worker's first prompt.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'launch-worker',
+            'senderSessionId': 'coord',
+            'recipientSessionId': 'worker',
+            'content': [
+              {'type': 'text', 'text': 'Check auth redirect'},
+            ],
+          }),
+          childSessionId: 'worker',
+        )
+        // Outgoing handback from Worker to Coordinator stays status on worker.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'reply-worker',
+            'senderSessionId': 'worker',
+            'recipientSessionId': 'coord',
+            'content': [
+              {'type': 'text', 'text': 'Redirect looks safe'},
+            ],
+          }),
+          childSessionId: 'worker',
+        )
+        // Grandchild reply arriving on Coordinator stays status (not a prompt).
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'reply-worker',
+            'senderSessionId': 'worker',
+            'recipientSessionId': 'coord',
+            'content': [
+              {'type': 'text', 'text': 'Redirect looks safe'},
+            ],
+          }),
+          childSessionId: 'coord',
+        );
+
+      final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
+      expect(
+        mapped.whereType<p.AcpStatusEntry>().single.message,
+        'Main agent → Coordinator',
+      );
+
+      final coord = mapped.whereType<p.AcpSubagentTranscriptEntry>().single;
+      expect(coord.entries.first, isA<p.AcpUserPromptEntry>());
+      final coordPrompt = coord.entries.first as p.AcpUserPromptEntry;
+      expect(coordPrompt.parts, hasLength(2));
+      expect((coordPrompt.parts[0] as p.AcpTextPart).text, 'Audit the router');
+      expect(
+        (coordPrompt.parts[1] as p.AcpResourcePart).resource.name,
+        'router.dart',
+      );
+      expect(coord.entries.whereType<p.AcpUserPromptEntry>(), hasLength(1));
+      expect(
+        coord.entries.whereType<p.AcpStatusEntry>().map((e) => e.message),
+        ['Coordinator → Worker', 'Worker → Coordinator'],
+      );
+
+      final worker = coord.entries
+          .whereType<p.AcpSubagentTranscriptEntry>()
+          .single;
+      expect(worker.entries.first, isA<p.AcpUserPromptEntry>());
+      expect(
+        ((worker.entries.first as p.AcpUserPromptEntry).parts.single
+                as p.AcpTextPart)
+            .text,
+        'Check auth redirect',
+      );
+      expect(
+        worker.entries.whereType<p.AcpStatusEntry>().single.message,
+        'Worker → Coordinator',
+      );
+    });
+
+    test('falls back to parent outgoing session_message until incoming arrives '
+        'without duplicating', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'scout',
+            'title': 'Scout',
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'out-1',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'scout',
+            'content': [
+              {'type': 'text', 'text': 'Inspect reconnect logic'},
+            ],
+          }),
+        );
+
+      final beforeIncoming = mapAcpSessionTimeline(_session(builder.snapshot()))
+          .whereType<p.AcpSubagentTranscriptEntry>()
+          .single;
+      expect(beforeIncoming.entries.first, isA<p.AcpUserPromptEntry>());
+      expect(
+        ((beforeIncoming.entries.first as p.AcpUserPromptEntry).parts.single
+                as p.AcpTextPart)
+            .text,
+        'Inspect reconnect logic',
+      );
+
+      builder.apply(
+        AcpActivityUpdate({
+          'sessionUpdate': 'session_message',
+          'messageId': 'in-1',
+          'senderSessionId': 'root',
+          'recipientSessionId': 'scout',
+          'content': [
+            {'type': 'text', 'text': 'Inspect reconnect logic'},
+          ],
+        }),
+        childSessionId: 'scout',
+      );
+      final afterIncoming = mapAcpSessionTimeline(_session(builder.snapshot()))
+          .whereType<p.AcpSubagentTranscriptEntry>()
+          .single;
+      expect(
+        afterIncoming.entries.whereType<p.AcpUserPromptEntry>(),
+        hasLength(1),
+      );
+    });
+
+    test('preserves initial parent outgoing session_message when a different '
+        'incoming follow-up arrives before the child replies, without hoisting '
+        'later parent outgoing messages', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'scout',
+            'title': 'Scout',
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'out-initial',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'scout',
+            'content': [
+              {'type': 'text', 'text': 'Audit the router'},
+            ],
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'in-followup',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'scout',
+            'content': [
+              {'type': 'text', 'text': 'Also check deep links'},
+            ],
+          }),
+          childSessionId: 'scout',
+        )
+        // A child that already received its own initial prompt must not hoist
+        // a later parent-outgoing follow-up ahead of it.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'child-prompt-first',
+            'title': 'Direct Scout',
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': 'Initial child prompt'},
+          }),
+          childSessionId: 'child-prompt-first',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'late-followup-only',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'child-prompt-first',
+            'content': [
+              {'type': 'text', 'text': 'Later steering note'},
+            ],
+          }),
+        )
+        // A child with no initial prompt that already started replying must
+        // not hoist a later parent-outgoing follow-up above its reply.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'replied-first',
+            'title': 'Quiet Worker',
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Already working'},
+          }),
+          childSessionId: 'replied-first',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'late-steer-after-reply',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'replied-first',
+            'content': [
+              {'type': 'text', 'text': 'Also check timeouts'},
+            ],
+          }),
+        );
+
+      final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
+      final byId = {
+        for (final agent in mapped.whereType<p.AcpSubagentTranscriptEntry>())
+          agent.sessionId: agent,
+      };
+
+      final scoutPrompts = byId['scout']!.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(scoutPrompts, ['Audit the router', 'Also check deep links']);
+
+      final directScoutPrompts = byId['child-prompt-first']!.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(directScoutPrompts, ['Initial child prompt']);
+
+      final repliedFirst = byId['replied-first']!;
+      expect(repliedFirst.entries, hasLength(1));
+      expect(repliedFirst.entries.single, isA<p.AcpAssistantMessageEntry>());
+    });
+
+    test('synthesizes initial prompts for Copilot, tool-launched, '
+        'session-referenced, and direct subagent_update prompts', () {
+      final builder = AcpTimelineBuilder()
+        // 1. Copilot CLI synthetic child correlated with parent task tool_call.
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'tc-copilot',
+            'title': 'Explore widgets',
+            'status': 'in_progress',
+            'rawInput': {
+              'agent_type': 'explore',
+              'description': 'Explore widgets',
+              'prompt': 'List every subagent widget under lib/',
+            },
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'copilot-task:tc-copilot',
+            'title': 'Explore Agent',
+            'description': 'Explore widgets',
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Found three widgets'},
+          }),
+          childSessionId: 'copilot-task:tc-copilot',
+        )
+        // 2. Legacy tool-launched subagent with capital-P Prompt (Antigravity).
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'legacy-launch',
+            'title': 'invoke_subagent',
+            'status': 'in_progress',
+            'rawInput': {
+              'Role': 'Codebase Researcher',
+              'Prompt': 'Trace every caller of windowEntries',
+            },
+            '_meta': {'subagent': true},
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Traced four callers'},
+            '_meta': {'parentToolCallId': 'legacy-launch'},
+          }),
+        )
+        // 3. Session-referenced launch tool with Codex items array; follow-up
+        //    SendMessage on a child without a launch prompt is ignored.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'codex-child',
+            'title': 'Reviewer',
+          }),
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'spawn-codex',
+            'title': 'spawn_agent',
+            'status': 'completed',
+            'rawInput': {
+              'items': [
+                {'type': 'text', 'text': 'Review calc.py'},
+              ],
+            },
+            'content': [
+              {'type': 'session', 'sessionId': 'codex-child'},
+            ],
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'send-only-child',
+            'title': 'Helper',
+          }),
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'send-1',
+            'title': 'SendMessage',
+            'status': 'completed',
+            'rawInput': {'to': 'send-only-child', 'message': 'Follow-up'},
+            'content': [
+              {'type': 'session', 'sessionId': 'send-only-child'},
+            ],
+          }),
+        )
+        // 4. Direct prompt carried on subagent_update.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'direct-child',
+            'title': 'Direct Worker',
+            'prompt': 'Run targeted unit tests',
+          }),
+        );
+
+      final firstSnapshot = builder.snapshot();
+      final mapped = mapAcpSessionTimeline(_session(firstSnapshot));
+      final byId = {
+        for (final agent in mapped.whereType<p.AcpSubagentTranscriptEntry>())
+          agent.launchToolCallId: agent,
+      };
+
+      final copilot = byId[acpChildGroup('copilot-task:tc-copilot')]!;
+      expect(copilot.entries.first, isA<p.AcpUserPromptEntry>());
+      expect(
+        ((copilot.entries.first as p.AcpUserPromptEntry).parts.single
+                as p.AcpTextPart)
+            .text,
+        'List every subagent widget under lib/',
+      );
+      expect(copilot.entries[1], isA<p.AcpAssistantMessageEntry>());
+
+      final legacy = byId['legacy-launch']!;
+      expect(legacy.entries.first, isA<p.AcpUserPromptEntry>());
+      expect(
+        ((legacy.entries.first as p.AcpUserPromptEntry).parts.single
+                as p.AcpTextPart)
+            .text,
+        'Trace every caller of windowEntries',
+      );
+      expect(legacy.entries[1], isA<p.AcpAssistantMessageEntry>());
+
+      final codexChild = byId[acpChildGroup('codex-child')]!;
+      expect(codexChild.entries.first, isA<p.AcpUserPromptEntry>());
+      expect(
+        ((codexChild.entries.first as p.AcpUserPromptEntry).parts.single
+                as p.AcpTextPart)
+            .text,
+        'Review calc.py',
+      );
+
+      final sendOnly = byId[acpChildGroup('send-only-child')]!;
+      expect(sendOnly.entries.whereType<p.AcpUserPromptEntry>(), isEmpty);
+
+      final directChild = byId[acpChildGroup('direct-child')]!;
+      expect(directChild.entries.first, isA<p.AcpUserPromptEntry>());
+      expect(
+        ((directChild.entries.first as p.AcpUserPromptEntry).parts.single
+                as p.AcpTextPart)
+            .text,
+        'Run targeted unit tests',
+      );
+
+      // Re-mapping after a streamed chunk preserves fallback prompt identity.
+      builder.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'agent_message_chunk',
+          'content': {'type': 'text', 'text': ' and checked tests'},
+        }),
+        childSessionId: 'copilot-task:tc-copilot',
+      );
+      final remappedCopilot =
+          mapAcpSessionTimeline(
+            _session(builder.snapshot()),
+          ).whereType<p.AcpSubagentTranscriptEntry>().firstWhere(
+            (a) =>
+                a.launchToolCallId == acpChildGroup('copilot-task:tc-copilot'),
+          );
+      expect(
+        identical(remappedCopilot.entries.first, copilot.entries.first),
+        isTrue,
+      );
+    });
+
+    test('truncating an oversized subagent_update prompt keeps title and '
+        'description intact', () {
+      final builder =
+          AcpTimelineBuilder(
+            limits: const AcpTimelineLimits(maxEntryBytes: 256),
+          )..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'big',
+              'title': 'Audit auth',
+              'description': 'Explore',
+              'prompt': 'x' * 2000,
+            }),
+          );
+      final snapshot = builder.snapshot();
+      expect(snapshot.overflowed, isTrue);
+      final record = snapshot.entries.single as AcpActivityRecord;
+      expect(record.fields['title'], 'Audit auth');
+      expect(record.fields['description'], 'Explore');
+      expect((record.fields['prompt']! as String).length, lessThan(2000));
+
+      // When the limit cannot even fit the truncation marker, drop only the
+      // prompt while preserving title and description.
+      final tightBuilder =
+          AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntryBytes: 80))
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'tight',
+                'title': 'Audit auth',
+                'description': 'Explore',
+                'prompt': 'x' * 2000,
+              }),
+            );
+      final tightSnapshot = tightBuilder.snapshot();
+      expect(tightSnapshot.overflowed, isTrue);
+      final tightRecord = tightSnapshot.entries.single as AcpActivityRecord;
+      expect(tightRecord.fields['title'], 'Audit auth');
+      expect(tightRecord.fields['description'], 'Explore');
+      expect(tightRecord.fields.containsKey('prompt'), isFalse);
+    });
+
+    test('preserves initial prompt when a follow-up message arrives later and '
+        'keeps sibling peer messages as status entries', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'tc-follow',
+            'title': 'Audit router',
+            'status': 'in_progress',
+            'rawInput': {'prompt': 'Check router auth guards'},
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'copilot-task:tc-follow',
+            'title': 'Scout',
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Checked initial guards.'},
+          }),
+          childSessionId: 'copilot-task:tc-follow',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'steer-1',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'copilot-task:tc-follow',
+            'content': [
+              {'type': 'text', 'text': 'Also check deep links'},
+            ],
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'steer-1',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'copilot-task:tc-follow',
+            'content': [
+              {'type': 'text', 'text': 'Also check deep links'},
+            ],
+          }),
+          childSessionId: 'copilot-task:tc-follow',
+        )
+        // A different incoming follow-up arriving before the child's first
+        // reply or tool call must not suppress the rawInput launch prompt.
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'tc-early',
+            'title': 'Audit guards',
+            'status': 'in_progress',
+            'rawInput': {'prompt': 'Check router auth guards'},
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'copilot-task:tc-early',
+            'title': 'Early Scout',
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'early-steer',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'copilot-task:tc-early',
+            'content': [
+              {'type': 'text', 'text': 'Also check deep links'},
+            ],
+          }),
+          childSessionId: 'copilot-task:tc-early',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'peer',
+            'title': 'Peer',
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'peer-msg',
+            'senderSessionId': 'peer',
+            'recipientSessionId': 'copilot-task:tc-follow',
+            'content': [
+              {'type': 'text', 'text': 'Heads up on route table'},
+            ],
+          }),
+          childSessionId: 'copilot-task:tc-follow',
+        )
+        // A child without an initial prompt that only gets a later follow-up
+        // (both parent-outgoing and child-incoming) does not duplicate it at 0.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'late-only',
+            'title': 'Late Worker',
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Started working'},
+          }),
+          childSessionId: 'late-only',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'late-out',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'late-only',
+            'content': [
+              {'type': 'text', 'text': 'Check edge cases too'},
+            ],
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'session_message',
+            'messageId': 'late-in',
+            'senderSessionId': 'root',
+            'recipientSessionId': 'late-only',
+            'content': [
+              {'type': 'text', 'text': 'Check edge cases too'},
+            ],
+          }),
+          childSessionId: 'late-only',
+        );
+
+      final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
+      final byId = {
+        for (final agent in mapped.whereType<p.AcpSubagentTranscriptEntry>())
+          agent.sessionId: agent,
+      };
+
+      final scout = byId['copilot-task:tc-follow']!;
+      final scoutPrompts = scout.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(scout.entries.first, isA<p.AcpUserPromptEntry>());
+      expect(scoutPrompts, [
+        'Check router auth guards',
+        'Also check deep links',
+      ]);
+      expect(
+        scout.entries.whereType<p.AcpStatusEntry>().single.message,
+        'Peer → Scout',
+      );
+
+      final earlyScout = byId['copilot-task:tc-early']!;
+      final earlyPrompts = earlyScout.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(earlyPrompts, [
+        'Check router auth guards',
+        'Also check deep links',
+      ]);
+
+      final lateOnly = byId['late-only']!;
+      expect(lateOnly.entries.first, isA<p.AcpAssistantMessageEntry>());
+      expect(lateOnly.entries.whereType<p.AcpUserPromptEntry>(), hasLength(1));
+    });
+
+    test('keeps sibling messages as status entries after child announcement '
+        'is evicted while still mapping root prompts', () {
+      final builder =
+          AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 3))
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'scout',
+                'title': 'Scout',
+              }),
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'peer',
+                'title': 'Peer',
+              }),
+            )
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Working'},
+              }),
+              childSessionId: 'scout',
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'session_message',
+                'messageId': 'from-peer',
+                'senderSessionId': 'peer',
+                'recipientSessionId': 'scout',
+                'content': [
+                  {'type': 'text', 'text': 'Sibling note'},
+                ],
+              }),
+              childSessionId: 'scout',
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'session_message',
+                'messageId': 'from-root',
+                'senderSessionId': 'root',
+                'recipientSessionId': 'scout',
+                'content': [
+                  {'type': 'text', 'text': 'Root follow-up'},
+                ],
+              }),
+              childSessionId: 'scout',
+            );
+
+      final snapshot = builder.snapshot();
+      expect(snapshot.overflowed, isTrue);
+      expect(
+        snapshot.entries.whereType<AcpActivityRecord>().where(
+          (r) => r.kind == 'child',
+        ),
+        isEmpty,
+      );
+
+      final mapped = mapAcpSessionTimeline(_session(snapshot));
+      final scout = mapped
+          .whereType<p.AcpSubagentTranscriptEntry>()
+          .singleWhere((agent) => agent.sessionId == 'scout');
+      final prompts = scout.entries
+          .whereType<p.AcpUserPromptEntry>()
+          .map((e) => (e.parts.single as p.AcpTextPart).text)
+          .toList();
+      expect(prompts, ['Root follow-up']);
+      expect(
+        scout.entries.whereType<p.AcpStatusEntry>().single.message,
+        'Peer → Scout',
+      );
+    });
   });
 }
