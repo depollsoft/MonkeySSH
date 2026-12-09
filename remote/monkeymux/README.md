@@ -190,7 +190,9 @@ answer is sent on; one from another sharing client is dropped. Before a sharing
 client's prompt or steer is written to the provider, the bridge publishes
 `{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
 (content blocks up to 1 MiB in total, so `prompt` is empty when none fits;
-the sender's copy is passive). A steer is announced before the provider says
+the sender's copy is passive). The status counts that prompt as in flight
+from before the notice, so a client that hears of it and asks is not told the
+session is idle. A steer is announced before the provider says
 whether it took it. If the answer is an error or any outcome but `injected`,
 the sender keeps the input to send as a prompt, and the bridge publishes
 `{"method":"monkeyssh/peer/prompt_withdrawn","params":{"sessionId":...,"requestId":...}}`

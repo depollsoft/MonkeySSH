@@ -1313,3 +1313,46 @@ func TestAcpSharedAttachTellsALostDeviceBeforeTheProviderHasItsError(t *testing.
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestAcpSharedAttachCountsAPromptInFlightBeforeItIsAnnounced(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	// A device told of the prompt may ask at once whether its turn runs.
+	announced, busyThen := 0, false
+	bridge.beforePublishVisible = func(message acpWireMessage) {
+		if !bytes.Contains(message.Data, []byte(acpPeerPromptMethod)) {
+			return
+		}
+		announced++
+		busyThen = slices.Contains(bridge.inFlightSessionRefsLocked(), acpPushSessionIDRef("s"))
+	}
+	ipad, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	sendTestClientInput(t, ipad, testPromptInput)
+	nextProviderLine(t, lines)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	bridge.mu.Lock()
+	gotAnnounced, gotBusy := announced, busyThen
+	bridge.mu.Unlock()
+	if gotAnnounced != 1 || !gotBusy {
+		t.Fatalf("announced = %d, in flight by then = %v, want the turn counted first",
+			gotAnnounced, gotBusy)
+	}
+}
+
+func TestAcpSharedAttachForgetsAPromptTheProviderDidNotGet(t *testing.T) {
+	t.Parallel()
+	// The provider's input is closed, so the prompt cannot be sent on.
+	bridge := newTestAcpBridge()
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	sendTestClientInput(t, ipad, testPromptInput)
+	readSharedPassive(t, ipadReader, ipad, 1)
+	if refused := readTestAcpFrame(t, ipadReader, ipad); refused.Type != "error" {
+		t.Fatalf("frame = %#v, want the prompt refused", refused)
+	}
+	if info := bridge.snapshot(); info.InFlightTurn != 0 || len(info.InFlightSessionRefs) != 0 {
+		t.Fatalf("status = %d in flight for %v, want none", info.InFlightTurn, info.InFlightSessionRefs)
+	}
+}
