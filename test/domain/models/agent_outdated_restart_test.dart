@@ -729,7 +729,21 @@ void main() {
           AgentLaunchTool.hermes,
           'hermes --resume sess-1',
         ),
-        (determinable: true, launchProfile: null),
+        (determinable: false, launchProfile: null),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile default --resume sess-1',
+        ),
+        (determinable: true, launchProfile: 'default'),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes -p default --resume sess-1',
+        ),
+        (determinable: true, launchProfile: 'default'),
       );
       expect(
         resolveTerminalAgentLaunchProfile(
@@ -738,17 +752,28 @@ void main() {
         ),
         (determinable: true, launchProfile: 'ops'),
       );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.openclaw,
+          'openclaw tui --session main',
+        ),
+        (determinable: true, launchProfile: null),
+      );
 
       for (final ambiguous in [
         null,
         '',
         '/bin/zsh',
+        'hermes --resume sess-1',
         'HERMES_HOME=/tmp/work hermes --resume sess-1',
+        'HERMES_HOME=/tmp/work hermes --profile work --resume sess-1',
         'env HERMES_HOME=/tmp/work hermes --resume sess-1',
         'hermes --profile',
         'hermes --profile -r sess-1',
         'hermes --profile=../bad --resume sess-1',
         'hermes -pwork --resume sess-1',
+        'hermes --profile work --profile personal --resume sess-1',
+        'hermes --profile work -p personal --resume sess-1',
         'hermes --profile work --resume sess-1; echo done',
         'python3 /venv/bin/hermes --profile work --resume sess-1',
         r'hermes --profile "$TEAM" --resume sess-1',
@@ -783,6 +808,7 @@ void main() {
 
       for (final ambiguous in [
         'openclaw --dev tui --session main',
+        'openclaw --profile ops --profile prod tui --session main',
         r'openclaw --profile "$TEAM" tui --session main',
         r'openclaw --profile=$TEAM tui --session main',
         r'openclaw --profile="$TEAM" tui --session main',
@@ -831,6 +857,35 @@ void main() {
       );
       expect(isTerminalWindowResumableForRestart(explicitProfile), isTrue);
 
+      const explicitDefaultProfile = TmuxWindow(
+        index: 0,
+        id: '@13',
+        panePid: 503,
+        name: 'Hermes',
+        isActive: true,
+        currentCommand: 'hermes',
+        paneStartCommand: 'hermes --profile default --resume sess-1',
+        idleSeconds: 30,
+      );
+      expect(
+        isTerminalWindowResumableForRestart(explicitDefaultProfile),
+        isTrue,
+      );
+
+      // Omitting --profile on Hermes follows mutable active_profile, so
+      // restart is withheld even when the pane directly ran `hermes --resume`.
+      const implicitProfile = TmuxWindow(
+        index: 0,
+        id: '@14',
+        panePid: 504,
+        name: 'Hermes',
+        isActive: true,
+        currentCommand: 'hermes',
+        paneStartCommand: 'hermes --resume sess-1',
+        idleSeconds: 30,
+      );
+      expect(isTerminalWindowResumableForRestart(implicitProfile), isFalse);
+
       const shellLaunchedHermes = TmuxWindow(
         index: 1,
         id: '@11',
@@ -858,8 +913,7 @@ void main() {
       expect(isTerminalWindowResumableForRestart(envHomeHermes), isFalse);
     });
 
-    test('preserves recorded launch profile across login-shell bootstrap respawns', () {
-      const sep = tmuxWindowFieldSeparator;
+    test('binds live launch profile to live process metadata across bootstrap respawns and shell transitions', () {
       const respawnedStartCommand =
           r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"';
 
@@ -876,69 +930,98 @@ void main() {
         isFalse,
       );
 
-      final parsedNamed = TmuxWindow.fromTmuxFormat(
-        '0${sep}Hermes$sep'
-        '1${sep}hermes$sep/srv/app$sep*$sep$sep'
-        '1700000000$sep$respawnedStartCommand${sep}hermes$sep@5$sep'
-        '505${sep}sess-1$sep${sep}high${sep}hermes/work',
-      );
-      expect(
-        parsedNamed.agentLaunchProfile,
-        const TmuxAgentLaunchProfile(
+      const liveHermes = TmuxWindow(
+        index: 0,
+        id: '@5',
+        panePid: 505,
+        name: 'Hermes',
+        isActive: true,
+        currentCommand: 'hermes',
+        paneStartCommand: respawnedStartCommand,
+        agentTool: AgentLaunchTool.hermes,
+        activeAgentSessionId: 'sess-1',
+        activeAgentSessionConfidence: AgentSessionConfidence.medium,
+        activeAgentProcessPid: 7001,
+        activeAgentLaunchProfile: TmuxAgentLaunchProfile(
           tool: AgentLaunchTool.hermes,
           profile: 'work',
         ),
+        idleSeconds: 30,
       );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          parsedNamed.paneStartCommand,
-          fallbackLaunchProfile: parsedNamed.agentLaunchProfile,
-        ),
-        (determinable: true, launchProfile: 'work'),
-      );
-      expect(isTerminalWindowResumableForRestart(parsedNamed), isTrue);
+      expect(isTerminalWindowResumableForRestart(liveHermes), isTrue);
 
-      final parsedDefault = TmuxWindow.fromTmuxFormat(
-        '1${sep}Hermes$sep'
-        '1${sep}hermes$sep/srv/app$sep*$sep$sep'
-        '1700000000$sep$respawnedStartCommand${sep}hermes$sep@6$sep'
-        '506${sep}sess-2$sep${sep}high${sep}hermes/',
-      );
+      // Without a live activeAgentProcessPid, liveLaunchProfile is ignored.
       expect(
-        parsedDefault.agentLaunchProfile,
-        const TmuxAgentLaunchProfile(tool: AgentLaunchTool.hermes),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          parsedDefault.paneStartCommand,
-          fallbackLaunchProfile: parsedDefault.agentLaunchProfile,
-        ),
-        (determinable: true, launchProfile: null),
-      );
-      expect(isTerminalWindowResumableForRestart(parsedDefault), isTrue);
-
-      // Explicit pane_start_command overrides any stale stored profile.
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          'hermes --profile personal --resume sess-1',
-          fallbackLaunchProfile: const TmuxAgentLaunchProfile(
-            tool: AgentLaunchTool.hermes,
-            profile: 'work',
+        isTerminalWindowResumableForRestart(
+          const TmuxWindow(
+            index: 0,
+            id: '@5',
+            panePid: 505,
+            name: 'Hermes',
+            isActive: true,
+            currentCommand: 'hermes',
+            paneStartCommand: respawnedStartCommand,
+            agentTool: AgentLaunchTool.hermes,
+            activeAgentSessionId: 'sess-1',
+            activeAgentLaunchProfile: TmuxAgentLaunchProfile(
+              tool: AgentLaunchTool.hermes,
+              profile: 'work',
+            ),
+            idleSeconds: 30,
           ),
         ),
-        (determinable: true, launchProfile: 'personal'),
+        isFalse,
       );
 
-      // Stored profile for a different tool or non-bootstrap start command is
-      // rejected so profiles never leak across tools or custom wrappers.
+      // Implicit null profile for Hermes is rejected even when passed as a
+      // live launch profile (Hermes follows mutable active_profile).
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          respawnedStartCommand,
+          liveLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.hermes,
+          ),
+        ),
+        (determinable: false, launchProfile: null),
+      );
+      expect(TmuxAgentLaunchProfile.tryParse('hermes/'), isNull);
+
+      // OpenClaw has no mutable active_profile file, so its fixed default
+      // profile parses and resolves when observed from a live process.
+      expect(
+        TmuxAgentLaunchProfile.tryParse('openclaw/'),
+        const TmuxAgentLaunchProfile(tool: AgentLaunchTool.openclaw),
+      );
       expect(
         resolveTerminalAgentLaunchProfile(
           AgentLaunchTool.openclaw,
           respawnedStartCommand,
-          fallbackLaunchProfile: const TmuxAgentLaunchProfile(
+          liveLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.openclaw,
+          ),
+        ),
+        (determinable: true, launchProfile: null),
+      );
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.openclaw,
+          '/bin/zsh -l',
+          liveLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.openclaw,
+            profile: 'ops',
+          ),
+        ),
+        (determinable: true, launchProfile: 'ops'),
+      );
+
+      // Non-shell wrappers (such as -c commands or env overrides) never fall
+      // back to liveLaunchProfile.
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          '/bin/sh -c "HERMES_HOME=/tmp/work hermes --resume s1"',
+          liveLaunchProfile: const TmuxAgentLaunchProfile(
             tool: AgentLaunchTool.hermes,
             profile: 'work',
           ),
@@ -948,8 +1031,79 @@ void main() {
       expect(
         resolveTerminalAgentLaunchProfile(
           AgentLaunchTool.hermes,
-          'HERMES_HOME=/tmp/custom hermes --resume sess-1',
-          fallbackLaunchProfile: const TmuxAgentLaunchProfile(
+          'HERMES_HOME=/tmp/custom hermes --profile work --resume sess-1',
+          liveLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.hermes,
+            profile: 'work',
+          ),
+        ),
+        (determinable: false, launchProfile: null),
+      );
+
+      // Explicit pane_start_command overrides any live profile.
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.hermes,
+          'hermes --profile personal --resume sess-1',
+          liveLaunchProfile: const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.hermes,
+            profile: 'work',
+          ),
+        ),
+        (determinable: true, launchProfile: 'personal'),
+      );
+
+      // Exiting Hermes to a shell clears both activeAgentProcessPid and
+      // activeAgentLaunchProfile so a later Hermes launch in the same shell
+      // cannot inherit the previous profile.
+      final exitedToShell = applyTmuxWindowChangeEvent(
+        const [liveHermes],
+        const TmuxWindowSnapshotEvent(
+          TmuxWindow(
+            index: 0,
+            id: '@5',
+            panePid: 505,
+            name: 'Hermes',
+            isActive: true,
+            currentCommand: 'zsh',
+            paneStartCommand: respawnedStartCommand,
+            agentTool: AgentLaunchTool.hermes,
+            idleSeconds: 30,
+          ),
+        ),
+      ).single;
+      expect(exitedToShell.activeAgentProcessPid, isNull);
+      expect(exitedToShell.activeAgentLaunchProfile, isNull);
+
+      final relaunchedInSameShell = applyTmuxWindowChangeEvent(
+        [exitedToShell],
+        const TmuxWindowSnapshotEvent(
+          TmuxWindow(
+            index: 0,
+            id: '@5',
+            panePid: 505,
+            name: 'Hermes',
+            isActive: true,
+            currentCommand: 'hermes',
+            paneStartCommand: respawnedStartCommand,
+            agentTool: AgentLaunchTool.hermes,
+            idleSeconds: 30,
+          ),
+        ),
+      ).single;
+      expect(relaunchedInSameShell.activeAgentProcessPid, isNull);
+      expect(relaunchedInSameShell.activeAgentLaunchProfile, isNull);
+      expect(
+        isTerminalWindowResumableForRestart(relaunchedInSameShell),
+        isFalse,
+      );
+
+      // Stored profile for a different tool is rejected.
+      expect(
+        resolveTerminalAgentLaunchProfile(
+          AgentLaunchTool.openclaw,
+          respawnedStartCommand,
+          liveLaunchProfile: const TmuxAgentLaunchProfile(
             tool: AgentLaunchTool.hermes,
             profile: 'work',
           ),

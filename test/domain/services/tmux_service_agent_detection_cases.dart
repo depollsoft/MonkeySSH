@@ -716,6 +716,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
             int? processPid,
             String? title,
             AgentSessionConfidence confidence,
+            TmuxAgentLaunchProfile? launchProfile,
           })?
         >
         probe() async {

@@ -176,7 +176,9 @@ bool isTerminalWindowResumableForRestart(TmuxWindow window) {
   return resolveTerminalAgentLaunchProfile(
     tool,
     window.paneStartCommand,
-    fallbackLaunchProfile: window.agentLaunchProfile,
+    liveLaunchProfile: window.activeAgentProcessPid != null
+        ? window.activeAgentLaunchProfile
+        : null,
   ).determinable;
 }
 

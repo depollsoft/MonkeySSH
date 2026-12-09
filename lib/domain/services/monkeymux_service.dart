@@ -34,6 +34,7 @@ typedef _MonkeyMuxAgentSessionMetadata = ({
   int? processPid,
   String? title,
   AgentSessionConfidence confidence,
+  TmuxAgentLaunchProfile? launchProfile,
 });
 
 const _oneShotControlResponseTimeout = Duration(seconds: 10);

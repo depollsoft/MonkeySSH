@@ -152,8 +152,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             '#{pane_pid}$sep'
             '#{@flutty_agent_session_id}$sep'
             '#{@flutty_agent_session_title}$sep'
-            '#{@flutty_agent_session_confidence}$sep'
-            "#{@flutty_agent_launch_profile}'",
+            "#{@flutty_agent_session_confidence}'",
           );
         },
       );

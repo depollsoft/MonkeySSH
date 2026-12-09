@@ -71,29 +71,37 @@ class MuxWindowNotification {
   int get hashCode => Object.hash(seq, payload);
 }
 
-/// Launch profile recorded for a plain-tmux agent window (for example so a
-/// `respawn-pane` restart that replaces `pane_start_command` with a login-shell
-/// bootstrap preserves the resolved profile for subsequent restarts).
+/// Live launch profile observed from the running foreground process of a
+/// profile-aware plain-tmux agent window (such as Hermes or OpenClaw).
+///
+/// Unlike tmux window options, this metadata is bound to the live agent
+/// process and is cleared whenever the pane exits to a shell or switches
+/// processes.
 @immutable
 class TmuxAgentLaunchProfile {
-  /// Creates a recorded launch profile for [tool].
+  /// Creates a live launch profile for [tool].
   ///
-  /// A `null` [profile] explicitly records that [tool] launched with its
-  /// default profile (distinct from an unknown profile).
+  /// A `null` [profile] represents [tool]'s fixed default profile (only valid
+  /// for tools without a mutable active-profile file, such as OpenClaw).
   const TmuxAgentLaunchProfile({required this.tool, this.profile});
 
-  /// Parses an encoded `@flutty_agent_launch_profile` option value
-  /// (`<tool-command>/<profile>`, or `<tool-command>/` for the default
-  /// profile), returning `null` when absent or malformed.
+  /// Parses an encoded live launch profile (`<tool-command>/<profile>`, or
+  /// `<tool-command>/` for a tool whose omitted profile flag selects a fixed
+  /// default profile), returning `null` when absent, malformed, or implicit
+  /// for a tool with a mutable active-profile file (such as Hermes).
   static TmuxAgentLaunchProfile? tryParse(String? raw) {
     if (raw == null || raw.isEmpty) return null;
     final slashIndex = raw.indexOf('/');
     if (slashIndex <= 0) return null;
     final toolToken = raw.substring(0, slashIndex);
     final tool = agentLaunchToolForCommandName(toolToken);
-    if (tool == null || !tool.supportsLaunchProfiles) return null;
+    final profileConfig = tool == null
+        ? null
+        : agentDescriptorFor(tool).launchProfile;
+    if (tool == null || profileConfig == null) return null;
     final profile = raw.substring(slashIndex + 1);
     if (profile.isEmpty) {
+      if (profileConfig.activeProfileFile != null) return null;
       return TmuxAgentLaunchProfile(tool: tool);
     }
     if (profile.trim() != profile ||
@@ -104,14 +112,14 @@ class TmuxAgentLaunchProfile {
     return TmuxAgentLaunchProfile(tool: tool, profile: profile);
   }
 
-  /// The profile-aware coding agent this recorded profile belongs to.
+  /// The profile-aware coding agent this live profile belongs to.
   final AgentLaunchTool tool;
 
-  /// The explicit profile name, or `null` for [tool]'s default profile.
+  /// The explicit profile name, or `null` for [tool]'s fixed default profile.
   final String? profile;
 
-  /// Encodes this launch profile for the `@flutty_agent_launch_profile` tmux
-  /// window option (`<tool-command>/<profile>` or `<tool-command>/`).
+  /// Encodes this launch profile (`<tool-command>/<profile>` or
+  /// `<tool-command>/`).
   String encode() => '${tool.commandName}/${profile ?? ''}';
 
   @override
@@ -154,7 +162,7 @@ class TmuxWindow {
     this.paneStartCommand,
     this.agentTool,
     this.hasUnsupportedAgentTool = false,
-    this.agentLaunchProfile,
+    this.activeAgentLaunchProfile,
     this.activeAgentSessionId,
     this.agentModelProvider,
     this.agentSessionTitle,
@@ -183,7 +191,7 @@ class TmuxWindow {
   /// `index<US>name<US>active_flag<US>command<US>path<US>flags<US>`
   /// `pane_title<US>activity_epoch<US>pane_start_command<US>agent_tool<US>`
   /// `window_id<US>pane_pid<US>agent_session_id<US>agent_session_title<US>`
-  /// `agent_session_confidence<US>agent_launch_profile`
+  /// `agent_session_confidence`
   factory TmuxWindow.fromTmuxFormat(String line) {
     final fields = line.split(tmuxWindowFieldSeparator);
     if (fields.length < 3) {
@@ -213,9 +221,6 @@ class TmuxWindow {
       paneStartCommand: fields.length > 8 ? trimmedOrNull(fields[8]) : null,
       agentTool: agentTool,
       hasUnsupportedAgentTool: unsupportedTool,
-      agentLaunchProfile: !unsupportedTool && fields.length > 15
-          ? TmuxAgentLaunchProfile.tryParse(fields[15])
-          : null,
       activeAgentSessionId: !unsupportedTool && fields.length > 12
           ? trimmedOrNull(fields[12])
           : null,
@@ -273,9 +278,9 @@ class TmuxWindow {
   /// Explicit tool metadata was rejected; weak labels must not substitute a tool.
   final bool hasUnsupportedAgentTool;
 
-  /// Recorded launch profile for a profile-aware plain-tmux agent window (such
-  /// as Hermes or OpenClaw), preserved across `respawn-pane` restarts.
-  final TmuxAgentLaunchProfile? agentLaunchProfile;
+  /// Live launch profile observed from the running foreground process for a
+  /// profile-aware plain-tmux agent window (such as Hermes or OpenClaw).
+  final TmuxAgentLaunchProfile? activeAgentLaunchProfile;
 
   /// Live coding-agent session id observed from process metadata, if available.
   final String? activeAgentSessionId;
@@ -412,7 +417,7 @@ class TmuxWindow {
     bool? isActive,
     bool? isPinned,
     String? currentCommand,
-    TmuxAgentLaunchProfile? agentLaunchProfile,
+    TmuxAgentLaunchProfile? activeAgentLaunchProfile,
     String? activeAgentSessionId,
     String? agentSessionTitle,
     AgentSessionConfidence? activeAgentSessionConfidence,
@@ -421,6 +426,7 @@ class TmuxWindow {
     bool? agentResumable,
     bool clearActiveAgentSessionMetadata = false,
     bool clearActiveAgentProcessPid = false,
+    bool clearActiveAgentLaunchProfile = false,
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
   }) => TmuxWindow(
@@ -437,7 +443,12 @@ class TmuxWindow {
     paneStartCommand: paneStartCommand,
     agentTool: agentTool,
     hasUnsupportedAgentTool: hasUnsupportedAgentTool,
-    agentLaunchProfile: agentLaunchProfile ?? this.agentLaunchProfile,
+    activeAgentLaunchProfile:
+        clearActiveAgentSessionMetadata ||
+            clearActiveAgentProcessPid ||
+            clearActiveAgentLaunchProfile
+        ? null
+        : activeAgentLaunchProfile ?? this.activeAgentLaunchProfile,
     activeAgentSessionId: clearActiveAgentSessionMetadata
         ? null
         : activeAgentSessionId ?? this.activeAgentSessionId,
@@ -798,7 +809,7 @@ class TmuxWindow {
           paneStartCommand == other.paneStartCommand &&
           agentTool == other.agentTool &&
           hasUnsupportedAgentTool == other.hasUnsupportedAgentTool &&
-          agentLaunchProfile == other.agentLaunchProfile &&
+          activeAgentLaunchProfile == other.activeAgentLaunchProfile &&
           activeAgentSessionId == other.activeAgentSessionId &&
           agentModelProvider == other.agentModelProvider &&
           agentSessionTitle == other.agentSessionTitle &&
@@ -834,7 +845,7 @@ class TmuxWindow {
     paneStartCommand,
     agentTool,
     hasUnsupportedAgentTool,
-    agentLaunchProfile,
+    activeAgentLaunchProfile,
     activeAgentSessionId,
     agentModelProvider,
     agentSessionTitle,
@@ -1018,6 +1029,9 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
             updated.activeAgentSessionId == existing.activeAgentSessionId)) {
       return updated.copyWith(
         activeAgentProcessPid: existing.activeAgentProcessPid,
+        activeAgentLaunchProfile:
+            updated.activeAgentLaunchProfile ??
+            existing.activeAgentLaunchProfile,
       );
     }
     return updated;
@@ -1039,6 +1053,9 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
       existing.foregroundAgentTool != updated.foregroundAgentTool) {
     return updated;
   }
+  final sameOrUnknownProcessPid =
+      updated.activeAgentProcessPid == null ||
+      updated.activeAgentProcessPid == existing.activeAgentProcessPid;
   return updated.copyWith(
     activeAgentSessionId: existing.activeAgentSessionId,
     agentSessionTitle: existing.agentSessionTitle,
@@ -1048,7 +1065,12 @@ TmuxWindow _preserveActiveAgentSessionMetadata(
     activeAgentProcessPid: canPreserveProcessPid
         ? updated.activeAgentProcessPid ?? existing.activeAgentProcessPid
         : null,
+    activeAgentLaunchProfile: canPreserveProcessPid && sameOrUnknownProcessPid
+        ? updated.activeAgentLaunchProfile ?? existing.activeAgentLaunchProfile
+        : null,
     clearActiveAgentProcessPid: !canPreserveProcessPid,
+    clearActiveAgentLaunchProfile:
+        !canPreserveProcessPid || !sameOrUnknownProcessPid,
   );
 }
 

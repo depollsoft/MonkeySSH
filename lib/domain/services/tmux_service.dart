@@ -67,6 +67,7 @@ typedef _ActiveAgentSessionMetadata = ({
   int? processPid,
   String? title,
   AgentSessionConfidence confidence,
+  TmuxAgentLaunchProfile? launchProfile,
 });
 
 /// Introspects and controls tmux sessions on remote hosts via SSH exec
@@ -697,6 +698,14 @@ class TmuxService implements RemoteMultiplexerService {
         key,
         parsedWindows,
       );
+      final cachedMetadata = state.metadataCache;
+      if (cachedMetadata != null && cachedMetadata.isNotEmpty) {
+        for (final window in activityFilteredWindows) {
+          if (!window.canCarryLiveAgentProcessPid && window.panePid != null) {
+            cachedMetadata.remove(window.panePid);
+          }
+        }
+      }
       final enrichedWindows = _enrichWindowsWithCachedAgentSessionMetadata(
         session.connectionId,
         activityFilteredWindows,
@@ -1084,12 +1093,17 @@ class TmuxService implements RemoteMultiplexerService {
     );
   }
 
+  bool _shouldProbeAgentWindow(TmuxWindow window) {
+    final tool = window.foregroundAgentTool;
+    if (tool == null) return false;
+    return agentSessionMetadataProbeTools.contains(tool) ||
+        tool.supportsLaunchProfiles;
+  }
+
   Set<int> _agentPanePids(Iterable<TmuxWindow> windows) => {
     for (final window in windows)
       if (window.panePid case final panePid?
-          when agentSessionMetadataProbeTools.contains(
-            window.foregroundAgentTool,
-          ))
+          when _shouldProbeAgentWindow(window))
         panePid,
   };
 
@@ -1100,9 +1114,7 @@ class TmuxService implements RemoteMultiplexerService {
   ) => {
     for (final window in windows)
       if (window.panePid case final panePid?
-          when agentSessionMetadataProbeTools.contains(
-            window.foregroundAgentTool,
-          ))
+          when _shouldProbeAgentWindow(window))
         (panePid, window.currentCommand, window.foregroundAgentTool),
   };
 
@@ -1121,7 +1133,8 @@ class TmuxService implements RemoteMultiplexerService {
             if (window.activeAgentSessionId != null ||
                 window.agentSessionTitle != null ||
                 window.activeAgentSessionConfidence != null ||
-                window.activeAgentProcessPid != null) {
+                window.activeAgentProcessPid != null ||
+                window.activeAgentLaunchProfile != null) {
               changed = true;
               return window.copyWith(clearActiveAgentSessionMetadata: true);
             }
@@ -1134,7 +1147,8 @@ class TmuxService implements RemoteMultiplexerService {
             if (window.activeAgentSessionId != null ||
                 window.agentSessionTitle != null ||
                 window.activeAgentSessionConfidence != null ||
-                window.activeAgentProcessPid != null) {
+                window.activeAgentProcessPid != null ||
+                window.activeAgentLaunchProfile != null) {
               changed = true;
               return window.copyWith(clearActiveAgentSessionMetadata: true);
             }
@@ -1148,10 +1162,12 @@ class TmuxService implements RemoteMultiplexerService {
                 (window.activeAgentSessionId != null ||
                     window.agentSessionTitle != null ||
                     window.activeAgentSessionConfidence != null ||
-                    window.activeAgentProcessPid != null)) {
+                    window.activeAgentProcessPid != null ||
+                    window.activeAgentLaunchProfile != null)) {
               if (window.activeAgentSessionConfidence ==
                   AgentSessionConfidence.high) {
-                if (window.activeAgentProcessPid != null) {
+                if (window.activeAgentProcessPid != null ||
+                    window.activeAgentLaunchProfile != null) {
                   changed = true;
                   return window.copyWith(clearActiveAgentProcessPid: true);
                 }
@@ -1161,7 +1177,8 @@ class TmuxService implements RemoteMultiplexerService {
               return window.copyWith(clearActiveAgentSessionMetadata: true);
             }
             if (!canCarryLiveProcessPid &&
-                window.activeAgentProcessPid != null) {
+                (window.activeAgentProcessPid != null ||
+                    window.activeAgentLaunchProfile != null)) {
               changed = true;
               return window.copyWith(clearActiveAgentProcessPid: true);
             }
@@ -1170,10 +1187,15 @@ class TmuxService implements RemoteMultiplexerService {
           final effectiveProcessPid = canCarryLiveProcessPid
               ? metadata.processPid
               : null;
+          final effectiveLaunchProfile =
+              canCarryLiveProcessPid && effectiveProcessPid != null
+              ? metadata.launchProfile
+              : null;
           if (window.activeAgentSessionId == metadata.sessionId &&
               window.agentSessionTitle == metadata.title &&
               window.activeAgentSessionConfidence == metadata.confidence &&
-              window.activeAgentProcessPid == effectiveProcessPid) {
+              window.activeAgentProcessPid == effectiveProcessPid &&
+              window.activeAgentLaunchProfile == effectiveLaunchProfile) {
             return window;
           }
           changed = true;
@@ -1184,6 +1206,7 @@ class TmuxService implements RemoteMultiplexerService {
                 agentSessionTitle: metadata.title,
                 activeAgentSessionConfidence: metadata.confidence,
                 activeAgentProcessPid: effectiveProcessPid,
+                activeAgentLaunchProfile: effectiveLaunchProfile,
               );
         })
         .toList(growable: false);
@@ -1635,13 +1658,8 @@ class TmuxService implements RemoteMultiplexerService {
         command,
         tool: agentTool,
       );
-      final launchProfile = agentTool.supportsLaunchProfiles
-          ? resolveTerminalAgentLaunchProfile(agentTool, command)
-          : null;
       final optionCommands = <String>[
         'set-option -w -t ${shellEscapePosix(target)} @flutty_agent_tool ${shellEscapePosix(agentTool.commandName)}',
-        if (launchProfile != null && launchProfile.determinable)
-          'set-option -w -t ${shellEscapePosix(target)} @flutty_agent_launch_profile ${shellEscapePosix(TmuxAgentLaunchProfile(tool: agentTool, profile: launchProfile.launchProfile).encode())}',
         if (agentSessionId != null)
           'set-option -w -t ${shellEscapePosix(target)} @flutty_agent_session_id ${shellEscapePosix(agentSessionId)}',
         if (agentSessionId != null)
@@ -1933,17 +1951,55 @@ class TmuxService implements RemoteMultiplexerService {
     if (tool == null || sessionId == null || sessionId.isEmpty) {
       throw StateError('Window is not a resumable agent session.');
     }
-    final launchProfile = resolveTerminalAgentLaunchProfile(
+    final directLaunchProfile = resolveTerminalAgentLaunchProfile(
       tool,
       window.paneStartCommand,
-      fallbackLaunchProfile: window.agentLaunchProfile,
     );
+    final launchProfile = directLaunchProfile.determinable
+        ? directLaunchProfile
+        : resolveTerminalAgentLaunchProfile(
+            tool,
+            window.paneStartCommand,
+            liveLaunchProfile: window.activeAgentProcessPid != null
+                ? window.activeAgentLaunchProfile
+                : null,
+          );
     if (!launchProfile.determinable) {
       throw StateError(
         'Window launch profile could not be determined for restart.',
       );
     }
     final state = _stateFor(session.connectionId);
+    if (tool.supportsLaunchProfiles && !directLaunchProfile.determinable) {
+      final panePid = window.panePid;
+      final expectedProcessPid = window.activeAgentProcessPid;
+      final expectedProfile = TmuxAgentLaunchProfile(
+        tool: tool,
+        profile: launchProfile.launchProfile,
+      );
+      if (panePid == null || expectedProcessPid == null) {
+        throw StateError(
+          'Window launch profile could not be verified for restart.',
+        );
+      }
+      final liveOutput = await _exec(
+        session,
+        buildAgentActiveSessionMetadataCommand({panePid}),
+      );
+      _requireState(session.connectionId, state);
+      final liveMetadata = parseAgentActiveSessionMetadataOutput(liveOutput, {
+        panePid,
+      })[panePid];
+      if (liveMetadata == null ||
+          liveMetadata.tool != tool ||
+          liveMetadata.processPid != expectedProcessPid ||
+          liveMetadata.sessionId != sessionId ||
+          liveMetadata.launchProfile != expectedProfile) {
+        throw StateError(
+          'Window agent process or launch profile changed before restart.',
+        );
+      }
+    }
     final targetWindowId = window.id?.trim();
     final target = targetWindowId != null && isValidTmuxWindowId(targetWindowId)
         ? shellEscapePosix(targetWindowId)
@@ -1986,14 +2042,22 @@ class TmuxService implements RemoteMultiplexerService {
         ? resumeCommand
         : '$resumeCommand || $launchCommand';
     final cwd = window.currentPath?.trim();
-    // Preserve resolved launch profile and start-command-derived session ID
-    // as tmux window options before `respawn-pane` replaces `pane_start_command`
-    // with the login-shell bootstrap, so subsequent snapshots remain eligible
-    // for future restarts without losing profile isolation.
+    // Preserve agent tool metadata (and, for non-profile tools, start-command-
+    // derived session IDs) before `respawn-pane` replaces `pane_start_command`
+    // with the login-shell bootstrap. Profile-aware tools intentionally avoid
+    // persisting a launch-profile or session-ID window option that would
+    // outlive the agent process in the respawned shell; subsequent snapshots
+    // recover both from the live process probe instead.
     final optionCommands = <String>[
-      if (tool.supportsLaunchProfiles)
-        'set-option -w -t $target @flutty_agent_launch_profile ${shellEscapePosix(TmuxAgentLaunchProfile(tool: tool, profile: launchProfile.launchProfile).encode())}',
-      if (window.activeAgentSessionId == null ||
+      if (tool.supportsLaunchProfiles) ...[
+        if (window.agentTool != tool)
+          'set-option -w -t $target @flutty_agent_tool ${shellEscapePosix(tool.commandName)}',
+        if (window.activeAgentSessionId != null) ...[
+          'set-option -q -u -w -t $target @flutty_agent_session_id',
+          'set-option -q -u -w -t $target @flutty_agent_session_confidence',
+          'set-option -q -u -w -t $target @flutty_agent_session_title',
+        ],
+      ] else if (window.activeAgentSessionId == null ||
           window.activeAgentSessionId != sessionId) ...[
         'set-option -w -t $target @flutty_agent_tool ${shellEscapePosix(tool.commandName)}',
         'set-option -w -t $target @flutty_agent_session_id ${shellEscapePosix(sessionId)}',
@@ -2021,6 +2085,9 @@ class TmuxService implements RemoteMultiplexerService {
           },
         );
       }
+    }
+    if (window.panePid case final panePid?) {
+      state.metadataCache?.remove(panePid);
     }
     // Pass `/bin/sh -c` as separate argv entries so tmux execs `/bin/sh`
     // directly instead of routing the POSIX bootstrap through `default-shell`
@@ -2231,6 +2298,10 @@ class TmuxService implements RemoteMultiplexerService {
           cachedWindows ?? const <TmuxWindow>[],
           event.window,
         );
+    if (!event.window.canCarryLiveAgentProcessPid &&
+        event.window.panePid != null) {
+      state.metadataCache?.remove(event.window.panePid);
+    }
     if (cachedWindows != null && cachedWindows.isNotEmpty) {
       final updatedWindows = applyTmuxWindowChangeEvent(cachedWindows, event);
       state.windowSnapshotCache[key] = List<TmuxWindow>.unmodifiable(
@@ -3570,8 +3641,7 @@ const _tmuxWindowSubscriptionFormat =
     '#{pane_pid}$tmuxWindowFieldSeparator'
     '#{@flutty_agent_session_id}$tmuxWindowFieldSeparator'
     '#{@flutty_agent_session_title}$tmuxWindowFieldSeparator'
-    '#{@flutty_agent_session_confidence}$tmuxWindowFieldSeparator'
-    '#{@flutty_agent_launch_profile}';
+    '#{@flutty_agent_session_confidence}';
 
 const _tmuxControlModeClientFlags = 'ignore-size,no-output';
 const _tmuxControlModeDetachInput = 'detach-client -P\n\n';
@@ -4895,6 +4965,7 @@ function unquote(value, first, last, double_quote, single_quote) {
 }
 {
   for (i = 1; i <= NF; i++) {
+    if (\$i == "--") exit
     if (\$i == opt && i < NF) {
       val = unquote(\$(i + 1))
       if (val != "" && substr(val, 1, 1) != "-") print val
@@ -4906,6 +4977,163 @@ function unquote(value, first, last, double_quote, single_quote) {
       if (val != "" && substr(val, 1, 1) != "-") print val
       exit
     }
+  }
+}'
+}
+flutty_process_env_var() {
+  env_pid=\$1
+  env_name=\$2
+  if [ -r "/proc/\$env_pid/environ" ]; then
+    tr '\\0' '\\n' < "/proc/\$env_pid/environ" 2>/dev/null |
+      awk -v prefix="\${env_name}=" 'index(\$0, prefix) == 1 { print substr(\$0, length(prefix) + 1); exit }'
+    return 0
+  fi
+  env_cmd=\$(ps ww -p "\$env_pid" -o command= 2>/dev/null || true)
+  env_full=\$(ps eww -p "\$env_pid" -o command= 2>/dev/null || true)
+  [ -n "\$env_cmd" ] && [ -n "\$env_full" ] || return 0
+  printf '%s%s%s\\n' "\$(printf '%s' "\$env_cmd" | tr '\\r\\n\\037' '   ')" "\$sep" "\$(printf '%s' "\$env_full" | tr '\\r\\n\\037' '   ')" |
+    awk -F "\$sep" -v name="\$env_name" '
+{
+  cmd = \$1
+  full = \$2
+  if (cmd == "" || index(full, cmd) != 1) exit
+  tail = substr(full, length(cmd) + 1)
+  if (!match(tail, "(^|[[:space:]])" name "=")) exit
+  rest = substr(tail, RSTART + RLENGTH)
+  if (match(rest, /[[:space:]][A-Za-z_][A-Za-z0-9_]*=/)) {
+    rest = substr(rest, 1, RSTART - 1)
+  }
+  print rest
+  exit
+}'
+}
+flutty_live_launch_profile() {
+  lp_pid=\$1
+  lp_pane_pid=\$2
+  lp_tool=\$3
+  lp_cmd=\$4
+  case "\$lp_tool" in
+    hermes)
+      if [ "\$lp_pid" != "\$lp_pane_pid" ]; then
+        lp_pid_home=\$(flutty_process_env_var "\$lp_pid" HERMES_HOME)
+        lp_pane_home=\$(flutty_process_env_var "\$lp_pane_pid" HERMES_HOME)
+        [ "\$lp_pid_home" = "\$lp_pane_home" ] || return 0
+      fi
+      ;;
+    openclaw)
+      if [ "\$lp_pid" != "\$lp_pane_pid" ]; then
+        lp_pid_state=\$(flutty_process_env_var "\$lp_pid" OPENCLAW_STATE_DIR)
+        lp_pane_state=\$(flutty_process_env_var "\$lp_pane_pid" OPENCLAW_STATE_DIR)
+        [ "\$lp_pid_state" = "\$lp_pane_state" ] || return 0
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+  lp_use_sep=0
+  lp_input=\$lp_cmd
+  if [ -r "/proc/\$lp_pid/cmdline" ]; then
+    lp_proc_args=\$(tr '\\0' '\\037' < "/proc/\$lp_pid/cmdline" 2>/dev/null || true)
+    if [ -n "\$lp_proc_args" ]; then
+      lp_use_sep=1
+      lp_input=\$lp_proc_args
+    fi
+  fi
+  lp_oc_env_profile=
+  if [ "\$lp_tool" = openclaw ]; then
+    lp_oc_env_profile=\$(flutty_process_env_var "\$lp_pid" OPENCLAW_PROFILE)
+  fi
+  printf '%s\\n' "\$lp_input" | awk -v tool="\$lp_tool" -v use_sep="\$lp_use_sep" -v sep="\$sep" -v oc_env_profile="\$lp_oc_env_profile" '
+function basename(value) {
+  sub(/^.*\\//, "", value)
+  return tolower(value)
+}
+function valid_profile(value) {
+  if (value == "" || length(value) > 128) return 0
+  if (substr(value, 1, 1) == "-") return 0
+  if (value ~ /^[[:space:]]/ || value ~ /[[:space:]]\$/) return 0
+  if (value ~ /[\\/\\\\]/ || value ~ /[\\001-\\037\\177]/) return 0
+  return 1
+}
+{
+  if (use_sep == 1) {
+    argc = split(\$0, argv, sep)
+    while (argc > 0 && argv[argc] == "") argc--
+  } else {
+    argc = split(\$0, argv, /[[:space:]]+/)
+  }
+  if (argc < 1) exit
+  exe = basename(argv[1])
+  start = 0
+  if (tool == "hermes") {
+    if (exe == "hermes" || exe == "hermes-agent") {
+      start = 2
+    } else if (exe ~ /^python([0-9]+(\\.[0-9]+)*)?\$/) {
+      i = 2
+      while (i <= argc && argv[i] ~ /^-/) {
+        if (argv[i] == "-m" && i < argc) {
+          i++
+          break
+        }
+        i++
+      }
+      if (i <= argc) {
+        sub_exe = basename(argv[i])
+        if (sub_exe == "hermes" || sub_exe == "hermes-agent" || sub_exe ~ /^hermes_cli(\\.main)?\$/) {
+          start = i + 1
+        }
+      }
+    }
+  } else if (tool == "openclaw") {
+    if (exe ~ /^openclaw(\\.(js|mjs|cjs))?\$/) {
+      start = 2
+    } else if (exe == "node" || exe == "nodejs" || exe == "bun" || exe == "deno") {
+      i = 2
+      while (i <= argc && argv[i] ~ /^-/) i++
+      if (i <= argc && basename(argv[i]) ~ /^openclaw(\\.(js|mjs|cjs))?\$/) {
+        start = i + 1
+      }
+    }
+  }
+  if (start == 0) exit
+  seen = 0
+  profile = ""
+  for (i = start; i <= argc; i++) {
+    word = argv[i]
+    if (word == "--") break
+    if (tool == "openclaw" && word == "--dev") exit
+    if (word == "--profile" || (tool == "hermes" && word == "-p")) {
+      if (i >= argc) exit
+      val = argv[++i]
+      if (!valid_profile(val)) exit
+      if (seen && profile != val) exit
+      seen = 1
+      profile = val
+      continue
+    }
+    if (index(word, "--profile=") == 1) {
+      val = substr(word, 11)
+      if (!valid_profile(val)) exit
+      if (seen && profile != val) exit
+      seen = 1
+      profile = val
+      continue
+    }
+    if (tool == "hermes" && substr(word, 1, 2) == "-p" && length(word) > 2) {
+      exit
+    }
+  }
+  if (tool == "hermes") {
+    if (!seen) exit
+    print "hermes/" profile
+    exit
+  }
+  if (tool == "openclaw") {
+    if (seen) {
+      print "openclaw/" profile
+    } else if (oc_env_profile == "") {
+      print "openclaw/"
+    }
+    exit
   }
 }'
 }
@@ -5507,9 +5735,15 @@ function basename(value) {
 function is_agent_command(args, pattern,    argv, count, executable, i) {
   count = split(args, argv, /[[:space:]]+/)
   executable = basename(argv[1])
-  if (executable == "node" || executable == "bun" || executable == "deno" || executable == "python" || executable == "python3") {
+  if (executable == "node" || executable == "nodejs" || executable == "bun" || executable == "deno" || executable ~ /^python([0-9]+(\\.[0-9]+)*)?\$/) {
     i = 2
-    while (i <= count && argv[i] ~ /^-/) i++
+    while (i <= count && argv[i] ~ /^-/) {
+      if (executable ~ /^python/ && argv[i] == "-m" && i < count) {
+        i++
+        break
+      }
+      i++
+    }
     executable = basename(argv[i])
   }
   return executable ~ ("^(" pattern ")(\\\\.(js|mjs|cjs))?\$")
@@ -5535,6 +5769,7 @@ BEGIN {
   for (i in pane_values) {
     if (pane_values[i] ~ /^[0-9]+\$/) target[pane_values[i]] = 1
   }
+  pid_count = 0
 }
 {
   pid = \$1
@@ -5543,12 +5778,16 @@ BEGIN {
   if (pid !~ /^[0-9]+\$/ || ppid !~ /^[0-9]+\$/) next
   args = \$0
   sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", args)
+  if (!(pid in parent)) {
+    pid_order[++pid_count] = pid
+  }
   parent[pid] = ppid
   command[pid] = tolower(comm " " args)
   raw_command[pid] = args
 }
 END {
-  for (pid in parent) {
+  for (idx = 1; idx <= pid_count; idx++) {
+    pid = pid_order[idx]
     tool = ""
     if (is_codex(raw_command[pid])) tool = "codex"
 $_agentSessionMetadataAwkToolMatchers
@@ -5645,9 +5884,20 @@ $_agentSessionMetadataResumeFallbackCases
         esac
       fi
       [ -n "\$session_id" ] || continue
+      launch_profile=
+      case "\$tool" in
+        hermes|openclaw)
+          launch_profile=\$(flutty_live_launch_profile "\$pid" "\$pane_pid" "\$tool" "\$command_text" || true)
+          ;;
+      esac
       session_id=\$(printf '%s' "\$session_id" | tr "\\037\\r" "  ")
       title=\$(printf '%s' "\$title" | tr "\\037\\r" "  ")
-      printf '%s%s%s%s%s%s%s%s%s%s%s\\n' "\$tool" "\$sep" "\$session_id" "\$sep" "\$pid" "\$sep" "\$pane_pid" "\$sep" "\$confidence" "\$sep" "\$title"
+      launch_profile=\$(printf '%s' "\$launch_profile" | tr "\\037\\r\\n" "   ")
+      if [ -n "\$launch_profile" ]; then
+        printf '%s%s%s%s%s%s%s%s%s%s%s%s%s\\n' "\$tool" "\$sep" "\$session_id" "\$sep" "\$pid" "\$sep" "\$pane_pid" "\$sep" "\$confidence" "\$sep" "\$title" "\$sep" "\$launch_profile"
+      else
+        printf '%s%s%s%s%s%s%s%s%s%s%s\\n' "\$tool" "\$sep" "\$session_id" "\$sep" "\$pid" "\$sep" "\$pane_pid" "\$sep" "\$confidence" "\$sep" "\$title"
+      fi
   done
 fi
 ''';
@@ -5740,13 +5990,17 @@ final String _agentSessionMetadataAwkToolMatchers = agentCatalog
       final identity = descriptor.identity;
       final names = <String>[
         ...identity.candidateCommandNames,
+        if (descriptor.tool == AgentLaunchTool.hermes) r'hermes_cli(\\.main)?',
         if (descriptor.tool == AgentLaunchTool.museCode &&
             identity.binaryNamePattern != null)
           '${identity.commandName}-bin-[0-9]+',
       ];
-      // Short command names (such as `pi`) must match the process executable
-      // basename rather than any substring of the full argument list.
-      final template = names.any((name) => name.length <= 2)
+      // Short command names (such as `pi`) and profile-aware tools (Hermes,
+      // OpenClaw) must match the process executable basename rather than any
+      // substring of the full argument list.
+      final template =
+          names.any((name) => name.length <= 2) ||
+              descriptor.launchProfile != null
           ? _agentSessionMetadataAwkExactBinaryMatcher
           : _agentSessionMetadataAwkToolMatcher;
       final matcher = template
@@ -5810,6 +6064,7 @@ Map<
     int? processPid,
     String? title,
     AgentSessionConfidence confidence,
+    TmuxAgentLaunchProfile? launchProfile,
   })
 >
 parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
@@ -5822,6 +6077,7 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
         int? processPid,
         String? title,
         AgentSessionConfidence confidence,
+        TmuxAgentLaunchProfile? launchProfile,
       })
     >{};
   }
@@ -5835,6 +6091,7 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
           int? processPid,
           String? title,
           AgentSessionConfidence confidence,
+          TmuxAgentLaunchProfile? launchProfile,
         })
       >{};
   for (final rawLine in output.split('\n')) {
@@ -5859,12 +6116,20 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
     final title = fields.length > 5
         ? _activeSessionTitleFromMetadataField(fields[5])
         : null;
+    final parsedLaunchProfile = fields.length > 6
+        ? TmuxAgentLaunchProfile.tryParse(fields[6])
+        : null;
+    final launchProfile =
+        parsedLaunchProfile != null && parsedLaunchProfile.tool == tool
+        ? parsedLaunchProfile
+        : null;
     final metadata = (
       tool: tool,
       sessionId: sessionId,
       processPid: processPid,
       title: title,
       confidence: confidence,
+      launchProfile: launchProfile,
     );
     final existingMetadata = metadataByPanePid[panePid];
     if (existingMetadata == null ||

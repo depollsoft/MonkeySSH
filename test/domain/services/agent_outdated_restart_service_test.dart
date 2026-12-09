@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -1452,16 +1453,25 @@ void main() {
       expect(executedCommands, isEmpty);
     });
 
-    test('preserves explicit Hermes profile across initial and subsequent respawns', () async {
+    test('preserves explicit Hermes profile across respawn via verified live process metadata', () async {
+      const sep = tmuxWindowFieldSeparator;
       final executedCommands = <String>[];
+      var liveProbeResponse =
+          'hermes${sep}20250305_091523_a1b2${sep}7001${sep}605${sep}medium$sep'
+          '${sep}hermes/work\n';
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
-        executedCommands.add(invocation.positionalArguments.first as String);
-        return _execOutput('__flutty_tmux_exec_done__:0\n');
-      });
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final cmd = invocation.positionalArguments.first as String;
+            executedCommands.add(cmd);
+            if (cmd.contains('ps -eo pid=,ppid=,comm=,args=')) {
+              return _execOutput(
+                '${liveProbeResponse}__flutty_tmux_exec_done__:0\n',
+              );
+            }
+            return _execOutput('__flutty_tmux_exec_done__:0\n');
+          });
       final session = SshSession(
         connectionId: 94,
         hostId: 7,
@@ -1492,13 +1502,10 @@ void main() {
       );
 
       expect(executedCommands, hasLength(4));
+      expect(executedCommands[1], contains("@flutty_agent_tool 'hermes'"));
       expect(
         executedCommands[1],
-        contains("@flutty_agent_launch_profile 'hermes/work'"),
-      );
-      expect(
-        executedCommands[1],
-        contains("@flutty_agent_session_id '20250305_091523_a1b2'"),
+        isNot(contains('@flutty_agent_launch_profile')),
       );
       expect(
         executedCommands[2],
@@ -1512,42 +1519,87 @@ void main() {
       );
 
       // Subsequent snapshot reports tmux's login-shell bootstrap in
-      // pane_start_command alongside @flutty_agent_launch_profile.
-      const sep = tmuxWindowFieldSeparator;
-      final postRespawn = TmuxWindow.fromTmuxFormat(
+      // pane_start_command; live process metadata recovers both the PID and
+      // the live profile without storing a long-lived tmux window option.
+      final postRespawnRaw = TmuxWindow.fromTmuxFormat(
         '5${sep}Hermes · work${sep}1${sep}hermes$sep/srv/app$sep*$sep$sep'
         '1700000000$sep'
         r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"'
-        '${sep}hermes$sep@5${sep}605${sep}20250305_091523_a1b2$sep${sep}high${sep}hermes/work',
+        '${sep}hermes$sep@5${sep}605$sep$sep$sep',
       );
-      expect(isTerminalWindowResumableForRestart(postRespawn), isTrue);
+      expect(isTerminalWindowResumableForRestart(postRespawnRaw), isFalse);
+
+      final postRespawnLive = tmux
+          .applyAgentSessionMetadataForTesting(
+            [postRespawnRaw],
+            liveProbeResponse,
+            refreshedPanePids: const {605},
+          )
+          .single;
+      expect(postRespawnLive.activeAgentProcessPid, 7001);
+      expect(
+        postRespawnLive.activeAgentLaunchProfile,
+        const TmuxAgentLaunchProfile(
+          tool: AgentLaunchTool.hermes,
+          profile: 'work',
+        ),
+      );
+      expect(isTerminalWindowResumableForRestart(postRespawnLive), isTrue);
 
       executedCommands.clear();
       await tmux.restartAgentWindow(
         session,
         'work',
-        window: postRespawn,
+        window: postRespawnLive,
         startInYoloMode: true,
       );
-      expect(executedCommands, hasLength(4));
-      expect(executedCommands[0], contains('command -v'));
-      expect(
-        executedCommands[1],
-        contains("@flutty_agent_launch_profile 'hermes/work'"),
-      );
+      expect(executedCommands, hasLength(5));
+      expect(executedCommands[0], contains('ps -eo pid=,ppid=,comm=,args='));
+      expect(executedCommands[1], contains('command -v'));
       expect(
         executedCommands[2],
-        contains("respawn-pane -k -t '@5' -c '/srv/app' /bin/sh -c "),
+        contains('set-option -q -u -w -t \'@5\' @flutty_agent_session_id'),
       );
       expect(
         executedCommands[3],
+        contains("respawn-pane -k -t '@5' -c '/srv/app' /bin/sh -c "),
+      );
+      expect(
+        executedCommands[4],
         contains(
           r"hermes --profile '\''work'\'' --yolo --resume '\''20250305_091523_a1b2'\'' || hermes --profile '\''work'\'' --yolo",
         ),
       );
+
+      // If the user exited Hermes (`work`) and launched Hermes with profile
+      // `personal` in the resulting shell before the client snapshot refreshed,
+      // pre-respawn live verification refuses to kill the new process.
+      for (final driftedProbe in [
+        'hermes${sep}20250305_091523_other${sep}7055${sep}605${sep}medium$sep${sep}hermes/personal\n',
+        'hermes${sep}20250305_091523_a1b2${sep}7055${sep}605${sep}medium$sep${sep}hermes/personal\n',
+        'hermes${sep}20250305_091523_a1b2${sep}7055${sep}605${sep}medium$sep$sep\n',
+        '',
+      ]) {
+        liveProbeResponse = driftedProbe;
+        executedCommands.clear();
+        await expectLater(
+          tmux.restartAgentWindow(
+            session,
+            'work',
+            window: postRespawnLive,
+            startInYoloMode: true,
+          ),
+          throwsStateError,
+        );
+        expect(executedCommands, hasLength(1));
+        expect(
+          executedCommands.single,
+          contains('ps -eo pid=,ppid=,comm=,args='),
+        );
+      }
     });
 
-    test('preserves default Hermes profile across respawn and subsequent restart', () async {
+    test('withholds implicit Hermes profile and preserves explicit default Hermes profile', () async {
       final executedCommands = <String>[];
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
@@ -1570,6 +1622,29 @@ void main() {
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
+      // Omitting --profile on Hermes follows mutable active_profile and must
+      // be refused without touching tmux.
+      await expectLater(
+        tmux.restartAgentWindow(
+          session,
+          'work',
+          window: const TmuxWindow(
+            id: '@8',
+            index: 8,
+            name: 'Hermes',
+            isActive: true,
+            currentCommand: 'hermes',
+            currentPath: '/srv/app',
+            paneStartCommand: 'hermes --resume 20250305_091523_def0',
+          ),
+          startInYoloMode: false,
+        ),
+        throwsStateError,
+      );
+      expect(executedCommands, isEmpty);
+
+      // Explicit `--profile default` pins Hermes to the default profile even
+      // if active_profile later changes.
       await tmux.restartAgentWindow(
         session,
         'work',
@@ -1580,38 +1655,319 @@ void main() {
           isActive: true,
           currentCommand: 'hermes',
           currentPath: '/srv/app',
-          paneStartCommand: 'hermes --resume 20250305_091523_def0',
+          paneStartCommand:
+              'hermes --profile default --resume 20250305_091523_def0',
         ),
-        startInYoloMode: false,
-      );
-
-      expect(
-        executedCommands[1],
-        contains("@flutty_agent_launch_profile 'hermes/'"),
-      );
-
-      const sep = tmuxWindowFieldSeparator;
-      final postRespawn = TmuxWindow.fromTmuxFormat(
-        '8${sep}Hermes${sep}1${sep}hermes$sep/srv/app$sep*$sep$sep'
-        '1700000000$sep'
-        r'/bin/sh -c "s=\"\${SHELL:-/bin/sh}\"; [ -x \"\$s\" ] || s=/bin/sh; exec \"\$s\" -l"'
-        '${sep}hermes$sep@8${sep}608${sep}20250305_091523_def0$sep${sep}high${sep}hermes/',
-      );
-      expect(isTerminalWindowResumableForRestart(postRespawn), isTrue);
-
-      executedCommands.clear();
-      await tmux.restartAgentWindow(
-        session,
-        'work',
-        window: postRespawn,
         startInYoloMode: false,
       );
       expect(
         executedCommands.last,
-        contains(r"hermes --resume '\''20250305_091523_def0'\'' || hermes"),
+        contains(
+          r"hermes --profile '\''default'\'' --resume '\''20250305_091523_def0'\'' || hermes --profile '\''default'\''",
+        ),
       );
-      expect(executedCommands.last, isNot(contains('--profile')));
     });
+
+    test('buildAgentActiveSessionMetadataCommand extracts verified live profiles for Hermes and OpenClaw', () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'flutty_live_profile_probe_',
+      );
+      addTearDown(() => tempDir.delete(recursive: true));
+      final fakeBin = await Directory('${tempDir.path}/bin').create();
+
+      final psLines = [
+        '100 1 zsh /bin/zsh -l',
+        '101 100 python3 /home/demo/.hermes/venv/bin/python3 /home/demo/.local/bin/hermes --profile work --resume 20250305_091523_work',
+        '102 101 node /home/demo/hermes/tui/dist/index.js --resume wrong-child',
+        '200 1 zsh /bin/zsh -l',
+        '201 200 python3.12 /opt/homebrew/bin/python3.12 -m hermes_cli.main -p default -r 20250305_091523_def0',
+        '300 1 zsh /bin/zsh -l',
+        '301 300 python3 /home/demo/.local/bin/hermes --resume 20250305_091523_implicit',
+        '400 1 zsh /bin/zsh -l',
+        '401 400 node /opt/homebrew/bin/openclaw --profile ops tui --session main-ops',
+        '500 1 zsh /bin/zsh -l',
+        '501 500 node /opt/homebrew/bin/openclaw tui --session main-default',
+        '600 1 zsh /bin/zsh -l',
+        '601 600 node /opt/homebrew/bin/openclaw --dev tui --session main-dev',
+        '700 1 zsh /bin/zsh -l',
+        '701 700 grep grep hermes --profile work --resume fake-grep',
+      ].join('\n');
+
+      final fakePs = File('${fakeBin.path}/ps');
+      await fakePs.writeAsString(
+        '#!/bin/sh\n'
+        'if [ "\$1" = "-eo" ]; then\n'
+        "cat <<'EOF'\n"
+        '$psLines\n'
+        'EOF\n'
+        'fi\n',
+      );
+      await Process.run('chmod', ['+x', fakePs.path]);
+
+      final fakeLsof = File('${fakeBin.path}/lsof');
+      await fakeLsof.writeAsString('#!/bin/sh\nexit 0\n');
+      await Process.run('chmod', ['+x', fakeLsof.path]);
+
+      const panePids = {100, 200, 300, 400, 500, 600, 700};
+      final command = buildAgentActiveSessionMetadataCommand(panePids);
+      final result = await Process.run(
+        '/bin/sh',
+        ['-c', command],
+        environment: {
+          'HOME': tempDir.path,
+          'PATH': '${fakeBin.path}:/usr/bin:/bin',
+        },
+      );
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+
+      final metadata = parseAgentActiveSessionMetadataOutput(
+        result.stdout as String,
+        panePids,
+      );
+
+      expect(metadata[100]?.tool, AgentLaunchTool.hermes);
+      expect(metadata[100]?.processPid, 101);
+      expect(metadata[100]?.sessionId, '20250305_091523_work');
+      expect(
+        metadata[100]?.launchProfile,
+        const TmuxAgentLaunchProfile(
+          tool: AgentLaunchTool.hermes,
+          profile: 'work',
+        ),
+      );
+
+      expect(metadata[200]?.tool, AgentLaunchTool.hermes);
+      expect(metadata[200]?.processPid, 201);
+      expect(metadata[200]?.sessionId, '20250305_091523_def0');
+      expect(
+        metadata[200]?.launchProfile,
+        const TmuxAgentLaunchProfile(
+          tool: AgentLaunchTool.hermes,
+          profile: 'default',
+        ),
+      );
+
+      // Implicit Hermes profile (no --profile/-p) must yield null profile.
+      expect(metadata[300]?.tool, AgentLaunchTool.hermes);
+      expect(metadata[300]?.processPid, 301);
+      expect(metadata[300]?.sessionId, '20250305_091523_implicit');
+      expect(metadata[300]?.launchProfile, isNull);
+
+      expect(metadata[400]?.tool, AgentLaunchTool.openclaw);
+      expect(metadata[400]?.processPid, 401);
+      expect(metadata[400]?.sessionId, 'main-ops');
+      expect(
+        metadata[400]?.launchProfile,
+        const TmuxAgentLaunchProfile(
+          tool: AgentLaunchTool.openclaw,
+          profile: 'ops',
+        ),
+      );
+
+      expect(metadata[500]?.tool, AgentLaunchTool.openclaw);
+      expect(metadata[500]?.processPid, 501);
+      expect(metadata[500]?.sessionId, 'main-default');
+      expect(
+        metadata[500]?.launchProfile,
+        const TmuxAgentLaunchProfile(tool: AgentLaunchTool.openclaw),
+      );
+
+      // OpenClaw --dev must yield null profile.
+      expect(metadata[600]?.tool, AgentLaunchTool.openclaw);
+      expect(metadata[600]?.processPid, 601);
+      expect(metadata[600]?.sessionId, 'main-dev');
+      expect(metadata[600]?.launchProfile, isNull);
+
+      // `grep hermes --resume ...` must not match Hermes.
+      expect(metadata[700], isNull);
+    }, skip: Platform.isWindows);
+
+    test('buildAgentActiveSessionMetadataCommand detects live env overrides for Hermes and OpenClaw', () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'flutty_live_profile_env_',
+      );
+      addTearDown(() => tempDir.delete(recursive: true));
+      final fakeBin = await Directory('${tempDir.path}/bin').create();
+
+      final pythonPath = (await Process.run('/bin/sh', [
+        '-c',
+        'command -v python3',
+      ])).stdout.toString().trim();
+      final nodePath = (await Process.run('/bin/sh', [
+        '-c',
+        'command -v node',
+      ])).stdout.toString().trim();
+
+      // Create real stub scripts named `hermes` and `openclaw` launched via
+      // python3/node so Linux (`/proc/$pid/cmdline` + `/proc/$pid/environ`)
+      // and macOS (`ps ww` + `ps eww`) observe authentic argv and environments.
+      final stubHermes = File('${tempDir.path}/hermes');
+      await stubHermes.writeAsString('import time\ntime.sleep(30)\n');
+      final stubOpenclaw = File('${tempDir.path}/openclaw');
+      await stubOpenclaw.writeAsString('setTimeout(() => {}, 30000);\n');
+
+      final baseEnv = Map<String, String>.of(Platform.environment)
+        ..remove('HERMES_HOME')
+        ..remove('OPENCLAW_PROFILE')
+        ..remove('OPENCLAW_STATE_DIR');
+
+      final parentShell = await Process.start('/bin/sh', [
+        '-c',
+        'sleep 30',
+      ], environment: baseEnv);
+      final startedProcesses = <Process>[parentShell];
+      addTearDown(() {
+        for (final process in startedProcesses) {
+          process.kill();
+        }
+      });
+
+      final fakeLsof = File('${fakeBin.path}/lsof');
+      await fakeLsof.writeAsString('#!/bin/sh\nexit 0\n');
+      await Process.run('chmod', ['+x', fakeLsof.path]);
+
+      final fakePs = File('${fakeBin.path}/ps');
+      final parentPid = parentShell.pid;
+
+      Future<
+        ({
+          AgentLaunchTool tool,
+          String sessionId,
+          int? processPid,
+          String? title,
+          AgentSessionConfidence confidence,
+          TmuxAgentLaunchProfile? launchProfile,
+        })?
+      >
+      probeChild(int childPid, String comm, String args) async {
+        await fakePs.writeAsString(
+          '#!/bin/sh\n'
+          'if [ "\$1" = "-eo" ]; then\n'
+          "cat <<'EOF'\n"
+          '$parentPid 1 zsh /bin/zsh -l\n'
+          '$childPid $parentPid $comm $args\n'
+          'EOF\n'
+          'exit 0\n'
+          'fi\n'
+          'PATH=/usr/bin:/bin exec ps "\$@"\n',
+        );
+        await Process.run('chmod', ['+x', fakePs.path]);
+        final result = await Process.run(
+          '/bin/sh',
+          [
+            '-c',
+            buildAgentActiveSessionMetadataCommand({parentPid}),
+          ],
+          environment: {
+            'HOME': tempDir.path,
+            'PATH': '${fakeBin.path}:/usr/bin:/bin',
+          },
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return parseAgentActiveSessionMetadataOutput(result.stdout as String, {
+          parentPid,
+        })[parentPid];
+      }
+
+      if (pythonPath.isNotEmpty) {
+        final cleanHermes = await Process.start(pythonPath, [
+          stubHermes.path,
+          '--profile',
+          'work',
+          '--resume',
+          'sess-h-clean',
+        ], environment: baseEnv);
+        final overrideHermes = await Process.start(
+          pythonPath,
+          [stubHermes.path, '--profile', 'work', '--resume', 'sess-h-env'],
+          environment: {...baseEnv, 'HERMES_HOME': '/tmp/custom-hermes-root'},
+        );
+        startedProcesses.addAll([cleanHermes, overrideHermes]);
+
+        final cleanHermesMeta = await probeChild(
+          cleanHermes.pid,
+          'python3',
+          '$pythonPath ${stubHermes.path} --profile work --resume sess-h-clean',
+        );
+        expect(cleanHermesMeta?.tool, AgentLaunchTool.hermes);
+        expect(
+          cleanHermesMeta?.launchProfile,
+          const TmuxAgentLaunchProfile(
+            tool: AgentLaunchTool.hermes,
+            profile: 'work',
+          ),
+        );
+
+        final overrideHermesMeta = await probeChild(
+          overrideHermes.pid,
+          'python3',
+          '$pythonPath ${stubHermes.path} --profile work --resume sess-h-env',
+        );
+        expect(overrideHermesMeta?.tool, AgentLaunchTool.hermes);
+        expect(overrideHermesMeta?.launchProfile, isNull);
+      }
+
+      if (nodePath.isNotEmpty) {
+        final cleanOpenclaw = await Process.start(nodePath, [
+          stubOpenclaw.path,
+          'tui',
+          '--session',
+          'sess-o-clean',
+        ], environment: baseEnv);
+        final overrideOpenclaw = await Process.start(
+          nodePath,
+          [stubOpenclaw.path, 'tui', '--session', 'sess-o-env'],
+          environment: {...baseEnv, 'OPENCLAW_PROFILE': 'ops-from-env'},
+        );
+        final overrideOpenclawState = await Process.start(
+          nodePath,
+          [
+            stubOpenclaw.path,
+            '--profile',
+            'ops',
+            'tui',
+            '--session',
+            'sess-o-state',
+          ],
+          environment: {
+            ...baseEnv,
+            'OPENCLAW_STATE_DIR': '/tmp/custom-oc-state',
+          },
+        );
+        startedProcesses.addAll([
+          cleanOpenclaw,
+          overrideOpenclaw,
+          overrideOpenclawState,
+        ]);
+
+        final cleanOpenclawMeta = await probeChild(
+          cleanOpenclaw.pid,
+          'node',
+          '$nodePath ${stubOpenclaw.path} tui --session sess-o-clean',
+        );
+        expect(cleanOpenclawMeta?.tool, AgentLaunchTool.openclaw);
+        expect(
+          cleanOpenclawMeta?.launchProfile,
+          const TmuxAgentLaunchProfile(tool: AgentLaunchTool.openclaw),
+        );
+
+        final overrideOpenclawMeta = await probeChild(
+          overrideOpenclaw.pid,
+          'node',
+          '$nodePath ${stubOpenclaw.path} tui --session sess-o-env',
+        );
+        expect(overrideOpenclawMeta?.tool, AgentLaunchTool.openclaw);
+        expect(overrideOpenclawMeta?.launchProfile, isNull);
+
+        final overrideOpenclawStateMeta = await probeChild(
+          overrideOpenclawState.pid,
+          'node',
+          '$nodePath ${stubOpenclaw.path} --profile ops tui --session sess-o-state',
+        );
+        expect(overrideOpenclawStateMeta?.tool, AgentLaunchTool.openclaw);
+        expect(overrideOpenclawStateMeta?.launchProfile, isNull);
+      }
+    }, skip: Platform.isWindows);
 
     test('empty live metadata probe clears activeAgentProcessPid through watch snapshot merge', () async {
       for (final title in <String?>[null, 'Existing Session Title']) {

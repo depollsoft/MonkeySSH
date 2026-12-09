@@ -2,6 +2,7 @@ import '../services/shell_quoting.dart';
 import '../services/windows_remote_powershell.dart';
 import 'agent_catalog.dart';
 import 'agent_worktree.dart';
+import 'command_names.dart';
 import 'remote_multiplexer.dart';
 import 'tmux_flags.dart';
 import 'tmux_state.dart';
@@ -685,37 +686,76 @@ bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
       words[2] == tmuxRestartLoginShellBootstrap;
 }
 
+bool _isPlainShellStartCommand(String command) {
+  if (_leadingEnvironmentAssignmentPattern.hasMatch(command) ||
+      _chainsOutsideQuotes(command)) {
+    return false;
+  }
+  final words = _tokenizeStrictShellWords(command);
+  if (words == null || words.isEmpty) return false;
+  if (words.first.hasShellExpansion ||
+      !isShellCommandBasename(words.first.value)) {
+    return false;
+  }
+  for (final token in words.skip(1)) {
+    if (token.hasShellExpansion) return false;
+    final word = token.value;
+    if (word != '-l' &&
+        word != '-i' &&
+        word != '-il' &&
+        word != '-li' &&
+        word != '--login' &&
+        word != '--interactive') {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Resolves the launch profile to preserve when restarting a plain-tmux
-/// [tool] pane from its [paneStartCommand].
+/// [tool] pane from its [paneStartCommand] or [liveLaunchProfile].
 ///
 /// For tools without isolated launch profiles, returns `(determinable: true,
 /// launchProfile: null)`. For profile-aware tools (such as Hermes and
-/// OpenClaw), returns `determinable: true` only when [paneStartCommand]
-/// directly invokes [tool] without shell chaining, leading environment
-/// assignments, unresolved shell expansions, or ambiguous/invalid profile
-/// flags — or when [paneStartCommand] is blank or the restart login-shell
-/// bootstrap and [fallbackLaunchProfile] recorded a valid profile for [tool].
-/// Otherwise returns `determinable: false` so callers withhold restart rather
-/// than dropping or misreading a profile.
+/// OpenClaw), returns `determinable: true` only when:
+/// - [paneStartCommand] directly invokes [tool] without shell chaining,
+///   leading environment assignments, unresolved shell expansions, or
+///   ambiguous/conflicting/invalid profile flags; or
+/// - [paneStartCommand] is blank, a plain interactive/login shell, or the
+///   restart login-shell bootstrap, AND [liveLaunchProfile] observed a valid
+///   live profile for [tool] from the currently running process.
+///
+/// For tools whose omitted profile flag follows a mutable active-profile file
+/// (such as Hermes's `active_profile`), an explicit profile (for example
+/// `--profile work` or `--profile default`) is required; implicit `null`
+/// profiles return `determinable: false` so callers withhold restart rather
+/// than resuming into a different profile's session store.
 ({bool determinable, String? launchProfile}) resolveTerminalAgentLaunchProfile(
   AgentLaunchTool tool,
   String? paneStartCommand, {
-  TmuxAgentLaunchProfile? fallbackLaunchProfile,
+  TmuxAgentLaunchProfile? liveLaunchProfile,
 }) {
   final profileConfig = agentDescriptorFor(tool).launchProfile;
   if (profileConfig == null) {
     return (determinable: true, launchProfile: null);
   }
+  final requiresExplicitProfile = profileConfig.activeProfileFile != null;
   final trimmed = paneStartCommand?.trim();
   if (trimmed == null ||
       trimmed.isEmpty ||
-      isTmuxRestartLoginShellCommand(trimmed)) {
-    if (fallbackLaunchProfile != null && fallbackLaunchProfile.tool == tool) {
-      final profile = fallbackLaunchProfile.profile;
-      if (profile == null ||
-          (profile.trim() == profile &&
-              !profile.startsWith('-') &&
-              isValidAgentLaunchProfileName(profile))) {
+      isTmuxRestartLoginShellCommand(trimmed) ||
+      _isPlainShellStartCommand(trimmed)) {
+    if (liveLaunchProfile != null && liveLaunchProfile.tool == tool) {
+      final profile = liveLaunchProfile.profile;
+      if (profile == null) {
+        if (requiresExplicitProfile) {
+          return (determinable: false, launchProfile: null);
+        }
+        return (determinable: true, launchProfile: null);
+      }
+      if (profile.trim() == profile &&
+          !profile.startsWith('-') &&
+          isValidAgentLaunchProfileName(profile)) {
         return (determinable: true, launchProfile: profile);
       }
     }
@@ -762,6 +802,7 @@ bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
   final shortOption = profileConfig.shortProfileOption;
   final longPrefix = '$longOption=';
   String? profile;
+  var seenProfile = false;
   for (var index = 1; index < words.length; index++) {
     final token = words[index];
     final word = token.value;
@@ -788,6 +829,10 @@ bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
           !isValidAgentLaunchProfileName(value)) {
         return (determinable: false, launchProfile: null);
       }
+      if (seenProfile && profile != value) {
+        return (determinable: false, launchProfile: null);
+      }
+      seenProfile = true;
       profile = value;
       continue;
     }
@@ -800,6 +845,10 @@ bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
           !isValidAgentLaunchProfileName(value)) {
         return (determinable: false, launchProfile: null);
       }
+      if (seenProfile && profile != value) {
+        return (determinable: false, launchProfile: null);
+      }
+      seenProfile = true;
       profile = value;
       continue;
     }
@@ -809,6 +858,9 @@ bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
         !word.startsWith('--')) {
       return (determinable: false, launchProfile: null);
     }
+  }
+  if (profile == null && requiresExplicitProfile) {
+    return (determinable: false, launchProfile: null);
   }
   return (determinable: true, launchProfile: profile);
 }
