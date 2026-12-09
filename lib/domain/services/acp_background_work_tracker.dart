@@ -89,6 +89,11 @@ class AcpBackgroundWorkTracker {
         }
       case AcpToolCallContentChunkUpdate() when root:
         _agentOutput(promptOpen: promptOpen);
+      // An ACP v2 display terminal reports its end with an `exitStatus`; a
+      // `null` one clears it. Claude Agent ACP reports a background command's
+      // end only this way.
+      case AcpTerminalUpdate(:final terminalId, exitStatus: _?):
+        _observeTerminalExit(scope, terminalId);
       case AcpContentChunkUpdate(:final kind)
           when root &&
               (kind == 'agent_message_chunk' || kind == 'agent_thought_chunk'):
@@ -399,6 +404,44 @@ class AcpBackgroundWorkTracker {
       agentTurn: value,
     );
     return true;
+  }
+
+  /// Ends the background commands in [scope] whose call shows the display
+  /// terminal [terminalId], which exited. The call keeps the exit while it is
+  /// still running, so the update that completes it later does not start the
+  /// command again.
+  void _observeTerminalExit(String? scope, String terminalId) {
+    if (terminalId.isEmpty) return;
+    final ids = [
+      for (final MapEntry(key: id, value: view) in _calls.entries)
+        if (view.toolCallId case final callId?
+            when id == acpScopedToolId(scope, callId) &&
+                view.showsTerminal(terminalId))
+          id,
+    ];
+    // A command whose call aged out of the tracked calls: its terminal
+    // carries the call's id.
+    if (ids.isEmpty) ids.add(acpScopedToolId(scope, terminalId));
+    final commands = Map.of(_state.commands);
+    for (final id in ids) {
+      if (commands.remove(id) != null) {
+        _recordExcluded(_excludedCommandIds, id);
+      }
+      final view = _calls[id]?.withTerminalExit();
+      if (view == null) continue;
+      final finished =
+          view.status == AcpToolStatus.completed ||
+          view.status == AcpToolStatus.failed ||
+          view.status == AcpToolStatus.cancelled;
+      if (finished && !_hasWatchForCall(_state.watches, id)) {
+        _calls.remove(id);
+        _rootCalls.remove(id);
+      } else {
+        _calls[id] = view;
+      }
+    }
+    _pruneWireToolIds(commands, _state.watches);
+    _replace(commands: commands, watches: _state.watches);
   }
 
   void _observeTool(

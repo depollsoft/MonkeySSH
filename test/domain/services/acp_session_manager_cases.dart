@@ -10555,6 +10555,60 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(afterExit.watches['toolu_mon']?.description, 'CI checks');
       });
 
+      test('a command shown in a display terminal ends when the terminal '
+          'reports an exit status', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (final update in probeDisplayTerminalBackgroundBash()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['toolu_bg'],
+        );
+
+        for (final update in probeDisplayTerminalExit()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
+      test('a display terminal exit ends a command restored from a bridge '
+          'snapshot', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..pushNotification(kAcpBackgroundWorkSnapshotMethod, {
+            'commands': [
+              {
+                'sessionId': key.acpSessionId,
+                'toolCallId': 'toolu_bg',
+                'title': 'sleep 8; echo done',
+                'command': 'sleep 8; echo done',
+              },
+            ],
+            'watches': <Object?>[],
+          });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['toolu_bg'],
+        );
+
+        for (final update in probeDisplayTerminalExit()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
       test('Copilot CLI async bash clears active work once read_bash reports '
           'shell_exit', () async {
         final key = await startCopilot();

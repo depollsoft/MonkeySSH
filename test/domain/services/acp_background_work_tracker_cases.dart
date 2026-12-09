@@ -105,6 +105,67 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       },
     );
 
+    group('a command shown in a display terminal', () {
+      test('runs until the terminal reports an exit status', () {
+        final harness = _Harness()
+          ..feed(probeDisplayTerminalBackgroundBash(), promptOpen: true);
+        final command = harness.tracker.state.commands['toolu_bg']!;
+        expect(command.command, 'sleep 8; echo done');
+        expect(command.description, 'Wait, then print a marker');
+
+        expect(harness.feed(probeDisplayTerminalExit()), isTrue);
+        expect(harness.tracker.state.isEmpty, isTrue);
+      });
+
+      test('that exited before its call completed never starts', () {
+        final harness = _Harness();
+        final updates = probeDisplayTerminalBackgroundBash();
+        final completed = updates.indexWhere(
+          (update) => update['status'] == 'completed',
+        );
+        harness
+          ..feed(updates.sublist(0, completed), promptOpen: true)
+          ..feed(probeDisplayTerminalExit(), promptOpen: true)
+          ..feed(updates.sublist(completed), promptOpen: true);
+        expect(harness.tracker.state.commands, isEmpty);
+      });
+
+      test('ends only in the scope whose terminal exited', () {
+        final harness = _Harness()
+          ..feed(probeDisplayTerminalBackgroundBash(), promptOpen: true)
+          ..feed(
+            probeDisplayTerminalBackgroundBash(),
+            scope: 'child',
+            promptOpen: true,
+          );
+        expect(harness.tracker.state.commands, hasLength(2));
+
+        harness.feed(probeDisplayTerminalExit(), scope: 'child');
+        expect(harness.tracker.state.commands.keys, ['toolu_bg']);
+      });
+
+      test('keeps running through a cleared exit or another terminal', () {
+        final harness = _Harness()
+          ..feed(probeDisplayTerminalBackgroundBash(), promptOpen: true);
+        expect(
+          harness.feed([
+            {
+              'sessionUpdate': 'terminal_update',
+              'terminalId': 'toolu_bg',
+              'exitStatus': null,
+            },
+            {
+              'sessionUpdate': 'terminal_update',
+              'terminalId': 'toolu_other',
+              'exitStatus': {'exitCode': 0},
+            },
+          ]),
+          isFalse,
+        );
+        expect(harness.tracker.state.commands.keys, ['toolu_bg']);
+      });
+    });
+
     test('a stop request naming the task ends the command', () {
       final harness = _Harness()
         ..feed(probeBackgroundBash(taskId: 'b5'), promptOpen: true);
