@@ -243,6 +243,9 @@ class _RestartTestConnector
   onResolveRestartLaunchArgv;
   Future<void> Function(int hostId, String? cwd)?
   onAcquireLegacyRestartWorkspaceGuard;
+  FutureOr<List<MonkeyMuxAcpBridgeMetadata>> Function(int hostId)?
+  onListBridges;
+  int listBridgesCalls = 0;
 
   String _allocateBridgeId() => (_nextId++).toRadixString(16).padLeft(32, '0');
 
@@ -365,7 +368,14 @@ class _RestartTestConnector
   Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
     int hostId, {
     MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async => const [];
+  }) async {
+    listBridgesCalls++;
+    final handler = onListBridges;
+    if (handler != null) {
+      return await handler(hostId);
+    }
+    return const [];
+  }
 
   @override
   Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
@@ -511,6 +521,7 @@ void main() {
         expect(connector.replacedArgvs.single.first, '/new/bin/copilot');
         expect(connector.replaceRefreshFlags, [false]);
         expect(connector.stoppedBridges, isEmpty);
+        expect(connector.listBridgesCalls, 0);
         expect(connector.bridges[nextKey.bridgeId]!.loadedSessionIds, [
           'sess-1',
         ]);
@@ -865,6 +876,216 @@ void main() {
       );
       expect(connector.stoppedBridges, isEmpty);
       expect(connector.legacyGuardReleaseFlags, [false]);
+    });
+
+    test('legacy fallback waits for old bridge to disappear from listBridges before starting replacement', () async {
+      final connector = _RestartTestConnector(inPlaceSupported: false);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+        legacyBridgeStopTimeout: const Duration(milliseconds: 500),
+        legacyBridgeStopPollInterval: const Duration(milliseconds: 5),
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      var poll = 0;
+      connector.events.clear();
+      connector.onListBridges = (_) {
+        poll++;
+        connector.events.add('listBridges:$poll');
+        if (poll == 1) {
+          return [
+            MonkeyMuxAcpBridgeMetadata(
+              id: oldKey.bridgeId,
+              provider: 'Copilot CLI',
+              commandHash: 'a' * 64,
+              state: MonkeyMuxAcpProviderState.stopped,
+              clientCount: 0,
+              pendingRequestCount: 0,
+              inFlightTurnCount: 0,
+              lastActivity: DateTime.utc(2026, 12, 8),
+              startedAt: DateTime.utc(2026, 12, 8),
+              nextSequence: 1,
+            ),
+          ];
+        }
+        if (poll == 2) {
+          throw const MonkeyMuxAcpBridgeException(
+            MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+            'Transient SSH blip',
+          );
+        }
+        return const [];
+      };
+
+      final restarted = await manager.restartSession(oldKey);
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      expect(connector.events, [
+        'resolveRestartLaunchArgv',
+        'acquireLegacyGuard',
+        'stopBridge',
+        'listBridges:1',
+        'listBridges:2',
+        'listBridges:3',
+        'startBridge',
+        'releaseLegacyGuard:true',
+      ]);
+    });
+
+    test('legacy fallback fails with timeout without starting replacement if old bridge never exits', () async {
+      final connector = _RestartTestConnector(inPlaceSupported: false);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+        legacyBridgeStopTimeout: const Duration(milliseconds: 30),
+        legacyBridgeStopPollInterval: const Duration(milliseconds: 5),
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      connector.events.clear();
+      connector.onListBridges = (_) => [
+        MonkeyMuxAcpBridgeMetadata(
+          id: oldKey.bridgeId,
+          provider: 'Copilot CLI',
+          commandHash: 'a' * 64,
+          state: MonkeyMuxAcpProviderState.stopped,
+          clientCount: 0,
+          pendingRequestCount: 0,
+          inFlightTurnCount: 0,
+          lastActivity: DateTime.utc(2026, 12, 8),
+          startedAt: DateTime.utc(2026, 12, 8),
+          nextSequence: 1,
+        ),
+      ];
+
+      final result = await manager.restartSession(oldKey);
+      expect(result, isA<AcpSessionLaunchFailed>());
+      final failed = result as AcpSessionLaunchFailed;
+      expect(failed.error.kind, AcpSessionErrorKind.timeout);
+      expect(failed.error.retryable, isTrue);
+      expect(connector.listBridgesCalls, greaterThanOrEqualTo(2));
+      expect(connector.events, [
+        'resolveRestartLaunchArgv',
+        'acquireLegacyGuard',
+        'stopBridge',
+        'releaseLegacyGuard:false',
+      ]);
+      expect(connector.startedArgvs, hasLength(1));
+    });
+
+    test('restartAfterSignIn legacy fallback waits for old bridge exit before starting replacement', () async {
+      final connector = _RestartTestConnector(inPlaceSupported: false);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+        legacyBridgeStopTimeout: const Duration(milliseconds: 500),
+        legacyBridgeStopPollInterval: const Duration(milliseconds: 5),
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      var poll = 0;
+      connector.events.clear();
+      connector.onListBridges = (_) {
+        poll++;
+        connector.events.add('listBridges:$poll');
+        if (poll <= 2) {
+          return [
+            MonkeyMuxAcpBridgeMetadata(
+              id: oldKey.bridgeId,
+              provider: 'Copilot CLI',
+              commandHash: 'a' * 64,
+              state: MonkeyMuxAcpProviderState.stopped,
+              clientCount: 0,
+              pendingRequestCount: 0,
+              inFlightTurnCount: 0,
+              lastActivity: DateTime.utc(2026, 12, 8),
+              startedAt: DateTime.utc(2026, 12, 8),
+              nextSequence: 1,
+            ),
+          ];
+        }
+        return const [];
+      };
+
+      final restarted = await manager.restartAfterSignIn(oldKey);
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      expect(connector.events, [
+        'acquireLegacyGuard',
+        'stopBridge',
+        'listBridges:1',
+        'listBridges:2',
+        'listBridges:3',
+        'startBridge',
+        'releaseLegacyGuard:true',
+      ]);
+    });
+
+    test('restartAfterSignIn legacy fallback times out without starting replacement if old bridge stays alive', () async {
+      final connector = _RestartTestConnector(inPlaceSupported: false);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+        legacyBridgeStopTimeout: const Duration(milliseconds: 30),
+        legacyBridgeStopPollInterval: const Duration(milliseconds: 5),
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      connector.events.clear();
+      connector.onListBridges = (_) => [
+        MonkeyMuxAcpBridgeMetadata(
+          id: oldKey.bridgeId,
+          provider: 'Copilot CLI',
+          commandHash: 'a' * 64,
+          state: MonkeyMuxAcpProviderState.stopped,
+          clientCount: 0,
+          pendingRequestCount: 0,
+          inFlightTurnCount: 0,
+          lastActivity: DateTime.utc(2026, 12, 8),
+          startedAt: DateTime.utc(2026, 12, 8),
+          nextSequence: 1,
+        ),
+      ];
+
+      final result = await manager.restartAfterSignIn(oldKey);
+      expect(result, isA<AcpSessionLaunchFailed>());
+      final failed = result as AcpSessionLaunchFailed;
+      expect(failed.error.kind, AcpSessionErrorKind.timeout);
+      expect(failed.error.retryable, isTrue);
+      expect(connector.listBridgesCalls, greaterThanOrEqualTo(2));
+      expect(connector.events, [
+        'acquireLegacyGuard',
+        'stopBridge',
+        'releaseLegacyGuard:false',
+      ]);
+      expect(connector.startedArgvs, hasLength(1));
     });
   });
 
