@@ -21,6 +21,7 @@ const (
 	acpBackgroundMaxTailChars         = 512
 	acpBackgroundMaxFieldChars        = 512
 	acpBackgroundMaxExitedShellIDs    = 16
+	acpBackgroundMaxTerminalIDs       = 8
 	acpBackgroundOutputFileMarker     = "output is being written to:"
 )
 
@@ -89,6 +90,7 @@ type acpBackgroundToolView struct {
 	status               string
 	input                map[string]any
 	hasTerminal          bool
+	terminalIDs          []string
 	terminalOutput       string
 	contentText          string
 	contentTail          string
@@ -182,18 +184,29 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 			RawOutput     json.RawMessage  `json:"rawOutput"`
 			Content       []map[string]any `json:"content"`
 			Meta          map[string]any   `json:"_meta"`
+			TerminalID    string           `json:"terminalId"`
+			ExitStatus    json.RawMessage  `json:"exitStatus"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(envelope.Params, &params) != nil {
 		return false
 	}
-	if !validAcpSessionID(params.SessionID) || params.Update.ToolCallID == "" {
+	if !validAcpSessionID(params.SessionID) || b.sessionInAnyLoadLocked(params.SessionID) {
+		return false
+	}
+	if params.Update.SessionUpdate == "terminal_update" {
+		// An ACP v2 display terminal reports its end with an `exitStatus`
+		// object; `null` clears it and an update without one leaves it.
+		// Claude Agent ACP reports a background command's end only this way.
+		if params.Update.TerminalID == "" || !acpJSONObject(params.Update.ExitStatus) {
+			return false
+		}
+		return b.background.observeTerminalExit(params.SessionID, params.Update.TerminalID)
+	}
+	if params.Update.ToolCallID == "" {
 		return false
 	}
 	if params.Update.SessionUpdate != "tool_call" && params.Update.SessionUpdate != "tool_call_update" {
-		return false
-	}
-	if b.sessionInAnyLoadLocked(params.SessionID) {
 		return false
 	}
 	originRoot := b.rootSessionIDLocked(params.SessionID)
@@ -291,6 +304,42 @@ func (t *acpBackgroundTracker) snapshot(now time.Time) ([]acpBackgroundCommandIt
 		}
 	}
 	return commands, watches
+}
+
+// acpJSONObject reports whether raw is a JSON object.
+func acpJSONObject(raw json.RawMessage) bool {
+	var object map[string]json.RawMessage
+	return json.Unmarshal(raw, &object) == nil && object != nil
+}
+
+// observeTerminalExit ends the background commands of sessionID whose call
+// shows the display terminal terminalID, which exited. The call keeps the
+// exit while it is still running, so the update that completes it later does
+// not start the command again.
+func (t *acpBackgroundTracker) observeTerminalExit(sessionID, terminalID string) bool {
+	changed := false
+	matched := false
+	for _, key := range slices.Clone(t.callOrder) {
+		view := t.calls[key]
+		if key.sessionID != sessionID || view == nil || !view.showsTerminal(terminalID) {
+			continue
+		}
+		matched = true
+		view.exited = true
+		if t.removeCommand(key) {
+			changed = true
+		}
+		finished := view.status == "completed" || view.status == "failed" || view.status == "cancelled"
+		if finished && !t.hasWatchForCall(key) {
+			t.removeCall(key)
+		}
+	}
+	// A command whose call aged out of the tracked calls: its terminal
+	// carries the call's id.
+	if !matched && t.removeCommand(acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}) {
+		changed = true
+	}
+	return changed
 }
 
 func (t *acpBackgroundTracker) observeTool(
@@ -826,6 +875,11 @@ func (v *acpBackgroundToolView) merge(
 		for _, item := range content {
 			if itemType, _ := item["type"].(string); itemType == "terminal" {
 				v.hasTerminal = true
+				if terminalID, _ := item["terminalId"].(string); terminalID != "" &&
+					!slices.Contains(v.terminalIDs, terminalID) &&
+					len(v.terminalIDs) < acpBackgroundMaxTerminalIDs {
+					v.terminalIDs = append(v.terminalIDs, terminalID)
+				}
 			} else if itemType == "content" {
 				if inner, ok := item["content"].(map[string]any); ok {
 					if innerType, _ := inner["type"].(string); innerType == "text" {
@@ -876,6 +930,16 @@ func (v *acpBackgroundToolView) merge(
 	if _, ok := meta["terminal_exit"].(map[string]any); ok {
 		v.exited = true
 	}
+}
+
+// showsTerminal reports whether the call shows the display terminal
+// terminalID: its content names that terminal, or, when it names none, the
+// terminal carries the call's own id, as Claude Agent ACP names them.
+func (v *acpBackgroundToolView) showsTerminal(terminalID string) bool {
+	if len(v.terminalIDs) == 0 {
+		return v.toolCallID == terminalID
+	}
+	return slices.Contains(v.terminalIDs, terminalID)
 }
 
 type acpBackgroundCommandFacts struct {
