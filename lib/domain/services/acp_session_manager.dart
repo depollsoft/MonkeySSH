@@ -4696,7 +4696,11 @@ class _BridgeAttachment {
       _initializeFuture ??= _doInitialize();
 
   Future<AcpInitializeResult> _doInitialize() async {
-    final service = _capabilityService ??= await _capabilityServiceFactory();
+    final service = (_capabilityService ??= await _capabilityServiceFactory())
+      // Read on each request: the bridge says whether it shares in its
+      // hello, and a service kept from an earlier attachment follows this
+      // one.
+      ..sharesBridge = () => _session.sharesAttach;
     final retainedInitialization = _initialization;
     if (retainedInitialization != null) {
       service.attach(client);
@@ -6582,8 +6586,9 @@ class _SessionController {
       if (reattachingLiveBridge) _subscribeCapabilityRequests();
 
       // The capability service answers a session it has no policy for with the
-      // policy the bridge started with. Register this session's own choice
-      // before the load, which can ask for permission or write a file.
+      // policy the bridge started with, or by asking when other devices share
+      // the bridge. Register this session's own choice before the load, which
+      // can ask for permission or write a file.
       if (existingSessionId != null) {
         attachment.capabilityService?.setSessionPermissionPolicy(
           existingSessionId,

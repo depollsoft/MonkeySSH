@@ -769,6 +769,9 @@ class _FakeConnector implements AcpBridgeConnector {
   int _bridgeCounter = 0;
   int bridgeStatusInFlightTurnCount = 0;
   bool skippedHistoricalReplay = false;
+
+  /// Whether the bridge lets other devices attach beside this one.
+  bool sharesAttach = false;
   Future<void> Function(_FakeAcpServer server)? waitForReplay;
   final Map<String, int> lastDeliveredSequences = <String, int>{};
   final Map<String, List<int>> connectionAcknowledgements =
@@ -904,6 +907,7 @@ class _FakeConnector implements AcpBridgeConnector {
       transportStates: states.stream,
       transportErrors: errors.stream,
       skippedHistoricalReplay: () => skippedHistoricalReplay,
+      sharesAttach: () => sharesAttach,
       lastDeliveredSequence: () => lastDeliveredSequences[bridgeId] ?? 0,
       promptDeliveryByRequestId: promptDeliveryByRequestId,
       isTransportConnected: () =>
@@ -2952,6 +2956,58 @@ void registerDomainServicesAcpSessionManagerTests() {
         // A successful write responds with a null JSON-RPC result, so check
         // presence rather than non-null.
         expect(server.permissionResponses.containsKey(requestId), isTrue);
+      });
+
+      test('asks about a chat only another device has open, whatever this '
+          'device auto-approves', () async {
+        final fileSystem = _FakeCapabilityFileSystem();
+        final sharedConnector = _FakeConnector(
+          capabilityBinding: AcpHostCapabilityBinding(
+            fileSystem: fileSystem,
+            terminalExecutor: _FakeCapabilityTerminalExecutor(),
+          ),
+        )..sharesAttach = true;
+        final sharedManager = buildManagerWith(sharedConnector);
+        final result = await sharedManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          autoApprovePermissions: true,
+        );
+        final key = (result as AcpSessionLaunchStarted).key;
+        final server = sharedConnector.servers[key.bridgeId]!;
+
+        // Another device forked this chat and has the fork set to ask. The
+        // bridge sends its permission request to every device, and may send
+        // this one its file write.
+        final theirPermission = server.requestPermission('their-fork', 't1');
+        final theirWrite = server.pushServerRequest('fs/write_text_file', {
+          'sessionId': 'their-fork',
+          'path': '/repo/theirs.txt',
+          'content': 'theirs',
+        });
+        await _pump();
+
+        expect(server.permissionResponses, isNot(contains(theirPermission)));
+        expect(server.permissionResponses, isNot(contains(theirWrite)));
+        expect(fileSystem.writes, isEmpty);
+        // This device does not have that chat open, so it shows neither.
+        final state = sharedManager.state.byKeyValue(key.value)!;
+        expect(state.pendingPermissions, isEmpty);
+        expect(state.pendingWrites, isEmpty);
+
+        // Its own chat still follows its own choice.
+        final ownPermission = server.requestPermission(key.acpSessionId, 't2');
+        final ownWrite = server.pushServerRequest('fs/write_text_file', {
+          'sessionId': key.acpSessionId,
+          'path': '/repo/mine.txt',
+          'content': 'mine',
+        });
+        await _pump();
+
+        expect(server.permissionResponses, contains(ownPermission));
+        expect(server.permissionResponses, contains(ownWrite));
+        expect(fileSystem.writes['/repo/mine.txt'], 'mine');
       });
 
       test(

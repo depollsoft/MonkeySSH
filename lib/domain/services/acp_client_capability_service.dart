@@ -801,9 +801,20 @@ final class AcpClientCapabilityService {
     enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
   );
 
+  /// Whether other devices may be attached to this bridge at the same time,
+  /// each with chats of its own. Set by whoever attaches this service.
+  bool Function() sharesBridge = () => false;
+
   /// Active permission policy for [sessionId].
+  ///
+  /// A session with no policy of its own gets [permissionPolicy], except on a
+  /// bridge other devices share. There it may be a chat only another device
+  /// has open, which answers to the choice made on that device, so this one
+  /// asks. It shows no request for a chat it does not have open, which leaves
+  /// the answer to a device that does.
   AcpPermissionPolicy permissionPolicyForSession(String sessionId) =>
-      _sessionPermissionPolicies[sessionId] ?? permissionPolicy;
+      _sessionPermissionPolicies[sessionId] ??
+      (sharesBridge() ? AcpPermissionPolicy.ask : permissionPolicy);
 
   /// Records a `tool_call` or `tool_call_update` for fail-closed workspace
   /// containment evaluation under [AcpPermissionPolicy.autoAcceptEdits].

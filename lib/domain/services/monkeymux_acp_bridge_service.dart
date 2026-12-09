@@ -1686,8 +1686,10 @@ final class MonkeyMuxAcpTransport
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
 
-  // Whether the bridge lets several devices share this chat. Each answer to
-  // a request of the agent's then says what this client had seen.
+  /// Whether the bridge's last hello advertised `shared_attach`, so other
+  /// devices may be attached to it at the same time. Each answer to a request
+  /// of the agent's then says what this client had seen.
+  bool get sharesAttach => _bridgeSharesAttach;
   var _bridgeSharesAttach = false;
 
   /// The sequence to stamp an answer with: the last one committed when the

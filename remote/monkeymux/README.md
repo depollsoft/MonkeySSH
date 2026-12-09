@@ -216,6 +216,14 @@ only grows. A device that closes one chat and keeps another open on the same
 bridge still counts as having the first, and a request already given to an
 attached device stays with it.
 
+Permission requests go to every client whichever chat they are about, so a
+client must not approve one on its own for a chat it does not have open. The
+app keeps a permission policy for each session it has set up and for their
+subagents. On a bridge that advertises `shared_attach` it treats a request
+about any other session as one to ask about, and shows that request in no
+chat, which leaves the answer to a device that has the chat. The same goes
+for a file write that reaches it for such a session.
+
 Before a sharing client's prompt or steer is written to the provider, the
 bridge publishes
 `{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
