@@ -188,8 +188,12 @@ answer is sent on; one from another sharing client is dropped. Before a sharing
 client's prompt or steer is written to the provider, the bridge publishes
 `{"method":"monkeyssh/peer/prompt","params":{"sessionId":...,"requestId":...,"prompt":[...]}}`
 (content blocks up to 1 MiB in total, so `prompt` is empty when none fits;
-the sender's copy is passive). These notices are sequenced, so a client that
-resumes later replays them in order.
+the sender's copy is passive). A steer is announced before the provider says
+whether it took it. If the answer is an error or any outcome but `injected`,
+the sender keeps the input to send as a prompt, and the bridge publishes
+`{"method":"monkeyssh/peer/prompt_withdrawn","params":{"sessionId":...,"requestId":...}}`
+to the others, who take the announced prompt out of the conversation. These
+notices are sequenced, so a client that resumes later replays them in order.
 
 While a history load is in flight, the `session/update` frames it replays go
 only to the client that asked for it. So that the bridge can tell one device's
@@ -218,7 +222,8 @@ the sequence, so the bridge publishes the request again as a new sequenced
 `output` event, passive for every other sharing client. A resume replays that
 event like any other, until the request is answered or handed on, and replays
 the request's earlier place in the sequence as passive, so the device receives
-the request once. Either way
+the request once. If the buffer has let that event go by the time the device
+resumes, the bridge publishes the request once more. Either way
 the device that had the request is told `request_resolved` when it returns,
 and an answer it sends later is dropped. A client that attaches when no other
 is attached settles them the same way at once, and a sharing client silent
@@ -239,6 +244,11 @@ The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
 counts, timing, and a command hash so clients can rediscover native windows; it
 never contains the command, stderr, prompts, responses, or other ACP payload.
+`inFlightTurnCount` covers every session on the bridge. `inFlightSessionRefs`
+lists the sessions it counts a request or a turn for, each as the hex SHA-256
+of its ID, so a client showing one chat can tell whether that chat is the busy
+one. It is `null` when more than 64 sessions are busy, and absent from older
+bridges; a client then falls back to the count.
 Explicit `stop` terminates the provider process tree. Bridges persist until
 explicitly stopped, like MonkeyMux terminal windows. `gc` performs deliberate
 idle cleanup and removes stale socket artifacts. ACP children use ordinary

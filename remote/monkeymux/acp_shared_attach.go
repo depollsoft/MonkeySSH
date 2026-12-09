@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 )
@@ -21,6 +22,10 @@ const (
 	// acpPeerRequestResolvedMethod tells a device to drop a provider request
 	// it may hold, because another device answered it or now serves it.
 	acpPeerRequestResolvedMethod = "monkeyssh/peer/request_resolved"
+	// acpPeerPromptWithdrawnMethod tells the other devices that a steer they
+	// were shown did not join the agent's turn. The device that sent it
+	// keeps it to send as a prompt, which is announced when it is.
+	acpPeerPromptWithdrawnMethod = "monkeyssh/peer/prompt_withdrawn"
 	acpSteeringMethod            = "_session/steering"
 )
 
@@ -36,6 +41,20 @@ const acpSharedDetachGrace = 15 * time.Second
 // say which it belongs to; sent one after the other it does. It stays well
 // inside acpWriterStaleAfter, since a client that waits is not heard from.
 const acpSharedLoadWait = 20 * time.Second
+
+const (
+	// acpAnnouncedSteersMax bounds the unanswered steers whose withdrawal
+	// the bridge can still announce.
+	acpAnnouncedSteersMax = 64
+	// acpInFlightSessionRefsMax bounds the busy sessions a status lists.
+	acpInFlightSessionRefsMax = 64
+)
+
+// acpAnnouncedSteer is a steer the other devices were shown as sent.
+type acpAnnouncedSteer struct {
+	device  string
+	session string
+}
 
 // acpResourceOwnersMax bounds the terminals and MCP connections whose device
 // the bridge remembers.
@@ -399,6 +418,33 @@ func (b *acpBridge) queueHandoverLocked(key string, request *acpDirectedRequest)
 	b.handovers = append(b.handovers, key)
 }
 
+// requeueEvictedHandoversLocked hands a resuming client again the requests
+// it serves whose handover the replay buffer no longer holds. The buffer
+// keeps a request's own event while the request is unanswered, but the
+// client is sent that one as a passive frame, and would be left with no
+// copy while the provider waits.
+func (b *acpBridge) requeueEvictedHandoversLocked(
+	client *acpBridgeClient,
+	replay []acpReplayEvent,
+	after uint64,
+) {
+	identity := client.identity()
+	for key, request := range b.directed {
+		if request.owner != identity || request.handover || request.sequence <= after {
+			continue
+		}
+		if _, pending := b.pendingRequests[key]; !pending {
+			continue
+		}
+		retained := slices.ContainsFunc(replay, func(event acpReplayEvent) bool {
+			return event.message.Sequence == request.sequence
+		})
+		if !retained {
+			b.queueHandoverLocked(key, request)
+		}
+	}
+}
+
 // handoverDueLocked reports whether the handover route describes is still
 // owed: the request is unanswered and its device has not changed since.
 func (b *acpBridge) handoverDueLocked(route acpEventRoute) bool {
@@ -649,7 +695,10 @@ func (b *acpBridge) observeSharedInput(client *acpBridgeClient, envelope acpEnve
 			b.makePrimary(client)
 			// Before the prompt reaches the provider, so no reply to it can
 			// reach the other devices first.
-			b.publishPeerPrompt(client, envelope)
+			session := b.publishPeerPrompt(client, envelope)
+			if session != "" && envelope.method == acpSteeringMethod {
+				b.noteAnnouncedSteer(acpRequestKey(envelope.ID), client, session)
+			}
 		}
 		return false
 	}
@@ -702,14 +751,15 @@ func (b *acpBridge) forgetResourceLocked(resource string) {
 }
 
 // publishPeerPrompt tells the other devices what client is sending the
-// agent. The sender shows its own prompt, so its copy is passive.
-func (b *acpBridge) publishPeerPrompt(client *acpBridgeClient, envelope acpEnvelope) {
+// agent, and returns the session it is for, or nothing when it could not be
+// announced. The sender shows its own prompt, so its copy is passive.
+func (b *acpBridge) publishPeerPrompt(client *acpBridgeClient, envelope acpEnvelope) string {
 	var prompt struct {
 		SessionID string            `json:"sessionId"`
 		Prompt    []json.RawMessage `json:"prompt"`
 	}
 	if json.Unmarshal(envelope.Params, &prompt) != nil || !validAcpSessionID(prompt.SessionID) {
-		return
+		return ""
 	}
 	// Bounded like the transcript's copy of a prompt: a block that does not
 	// fit, such as a large image, shows only on the device that sent it
@@ -733,9 +783,80 @@ func (b *acpBridge) publishPeerPrompt(client *acpBridgeClient, envelope acpEnvel
 		},
 	})
 	if err != nil {
-		return
+		return ""
 	}
 	b.publishNotice(data, acpEventRoute{except: client.identity()})
+	return prompt.SessionID
+}
+
+// noteAnnouncedSteer remembers a steer the other devices were just shown,
+// until the provider says whether it took it.
+func (b *acpBridge) noteAnnouncedSteer(key string, client *acpBridgeClient, session string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.announcedSteers) >= acpAnnouncedSteersMax {
+		return
+	}
+	if b.announcedSteers == nil {
+		b.announcedSteers = make(map[string]acpAnnouncedSteer)
+	}
+	b.announcedSteers[key] = acpAnnouncedSteer{device: client.identity(), session: session}
+}
+
+// settleAnnouncedSteerLocked acts on the provider's answer to a steer the
+// other devices were shown. Unless the steer joined the running turn, the
+// device that sent it takes it back to send as a prompt later, and the
+// others are told to take it out of the conversation: they would otherwise
+// show it twice once that prompt is announced.
+func (b *acpBridge) settleAnnouncedSteerLocked(key string, response acpEnvelope) {
+	steer, announced := b.announcedSteers[key]
+	if !announced {
+		return
+	}
+	delete(b.announcedSteers, key)
+	var result struct {
+		Outcome string `json:"outcome"`
+	}
+	failed := len(response.Error) > 0 && string(bytes.TrimSpace(response.Error)) != "null"
+	if !failed && json.Unmarshal(response.Result, &result) == nil && result.Outcome == "injected" {
+		return
+	}
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpPeerPromptWithdrawnMethod,
+		"params": map[string]any{
+			"sessionId": steer.session,
+			"requestId": json.RawMessage(key),
+		},
+	})
+	if err != nil {
+		return
+	}
+	b.notices = append(b.notices, acpQueuedNotice{
+		data:  data,
+		route: acpEventRoute{except: steer.device},
+	})
+}
+
+// inFlightSessionRefsLocked lists the sessions a client request or a turn is
+// in flight for, or nothing when they are too many to list.
+func (b *acpBridge) inFlightSessionRefsLocked() []string {
+	sessions := make(map[string]struct{}, len(b.inFlightSessions)+len(b.push.activeTurns))
+	for _, session := range b.inFlightSessions {
+		sessions[session] = struct{}{}
+	}
+	for session := range b.push.activeTurns {
+		sessions[session] = struct{}{}
+	}
+	if len(sessions) > acpInFlightSessionRefsMax {
+		return nil
+	}
+	refs := make([]string, 0, len(sessions))
+	for session := range maps.Keys(sessions) {
+		refs = append(refs, acpPushSessionIDRef(session))
+	}
+	slices.Sort(refs)
+	return refs
 }
 
 func acpRequestResolvedNotice(id json.RawMessage) json.RawMessage {

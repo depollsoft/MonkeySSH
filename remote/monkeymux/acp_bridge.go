@@ -163,6 +163,11 @@ type acpBridgeInfo struct {
 	LastActivity   int64  `json:"lastActivityUnix"`
 	StartedAt      int64  `json:"startedAtUnix"`
 	NextSequence   uint64 `json:"nextSequence"`
+	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
+	// InFlightTurn counts a request or a turn for, so a client showing one
+	// chat is not kept busy by another on the same bridge. It is null when
+	// there are too many to list, and from a bridge that predates it.
+	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
 	// Writer is the client holding the input lease, when one is attached.
 	Writer *acpWriterInfo `json:"writer,omitempty"`
 	// Push notification signals; see acp_bridge_push.go.
@@ -316,6 +321,9 @@ type acpBridge struct {
 	sharedLoadWait time.Duration
 	loadClients    map[string]string
 	notices        []acpQueuedNotice
+	// announcedSteers maps the steers the other devices were shown, and the
+	// provider has yet to answer, to the device that sent each.
+	announcedSteers map[string]acpAnnouncedSteer
 	// providerReplies are answers the bridge owes the provider, and
 	// handovers the requests to send the device that now serves them. Both
 	// are sent by flushSettled once b.mu is released.
@@ -339,6 +347,7 @@ type acpBridge struct {
 	cancelledRequests      map[string]struct{}
 	cancelledOrder         []string
 	inFlightTurns          map[string]struct{}
+	inFlightSessions       map[string]string // request ID to the session it names
 	inFlightAuthRequests   map[string]struct{}
 	privateResponseClients map[string]string
 	subagents              map[string]acpSubagentActivity
@@ -1150,6 +1159,8 @@ func (b *acpBridge) waitForProvider() {
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
+	b.inFlightSessions = nil
+	b.announcedSteers = nil
 	b.inFlightAuthRequests = map[string]struct{}{}
 	b.privateResponseClients = map[string]string{}
 	b.directed = nil
@@ -1725,6 +1736,12 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	id := acpRequestKey(envelope.ID)
 	b.mu.Lock()
 	b.inFlightTurns[id] = struct{}{}
+	if session := acpSessionID(envelope.Params); session != "" {
+		if b.inFlightSessions == nil {
+			b.inFlightSessions = make(map[string]string)
+		}
+		b.inFlightSessions[id] = session
+	}
 	if isAcpAuthMethod(envelope.method) {
 		if b.inFlightAuthRequests == nil {
 			b.inFlightAuthRequests = map[string]struct{}{}
@@ -1801,6 +1818,8 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
+	delete(b.inFlightSessions, id)
+	delete(b.announcedSteers, id)
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
 	delete(b.sessionSetupRequests, id)
@@ -2418,6 +2437,8 @@ func (b *acpBridge) publishRouted(
 			delete(b.hostWaiters, providerResponseID)
 		}
 		delete(b.inFlightTurns, providerResponseID)
+		delete(b.inFlightSessions, providerResponseID)
+		b.settleAnnouncedSteerLocked(providerResponseID, envelope)
 		delete(b.inFlightAuthRequests, providerResponseID)
 		privateClientID, isPrivateResponse = b.privateResponseClients[providerResponseID]
 		if isPrivateResponse {
@@ -3056,6 +3077,9 @@ func (b *acpBridge) handleAttach(
 			if request := b.directed[key]; request != nil && request.sequence <= hello.LastAck {
 				b.queueHandoverLocked(key, request)
 			}
+		}
+		if client.shared {
+			b.requeueEvictedHandoversLocked(client, replay, hello.LastAck)
 		}
 	}
 	client.primed = primed
@@ -3736,6 +3760,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		NextSequence:   b.nextSequence,
 		Writer:         b.writerInfoLocked(now),
 		ActiveChildren: b.activeSubagentCountLocked(now),
+
+		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,
 		InputRequests:      b.push.inputRequests,

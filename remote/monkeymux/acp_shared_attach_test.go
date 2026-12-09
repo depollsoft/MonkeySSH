@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"net"
 	"slices"
@@ -110,6 +111,38 @@ func ackShared(t *testing.T, bridge *acpBridge, conn net.Conn, token string, seq
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// evictSharedReplayEvent drops a retained event, as trimming does once the
+// buffer is over its limit and nothing pins the event.
+func evictSharedReplayEvent(t *testing.T, bridge *acpBridge, sequence uint64) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		bridge.mu.Lock()
+		// A client still reading its replay reads the array unlocked.
+		if bridge.replayReaders == 0 {
+			break
+		}
+		bridge.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("a client is still reading its replay")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	defer bridge.mu.Unlock()
+	for index, event := range bridge.replay {
+		if event.message.Sequence != sequence {
+			continue
+		}
+		if event.pendingID != "" {
+			t.Fatalf("event %d is pinned and would not be evicted", sequence)
+		}
+		bridge.replayBytes -= event.bytes
+		bridge.replay = slices.Delete(bridge.replay, index, index+1)
+		return
+	}
+	t.Fatalf("no retained event %d", sequence)
 }
 
 func waitForSharedClients(t *testing.T, bridge *acpBridge, want int) {
@@ -555,6 +588,40 @@ func TestAcpSharedAttachResumeFromBeforeAHandedOverRequestDeliversItOnce(t *test
 	readSharedPassive(t, iphoneReader, iphone, 2)
 	if frame := readSharedOutput(t, iphoneReader, iphone, 3); string(frame.ID) != `"term-1"` {
 		t.Fatalf("frame = %#v, want the terminal request", frame)
+	}
+}
+
+func TestAcpSharedAttachHandsARequestOverAgainWhenTheBufferLetItsHandoverGo(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	clock := newTestLeaseClock(bridge)
+	ipad, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	_ = ipad.Close()
+	waitForSharedClients(t, bridge, 1)
+	publishTestProviderFrame(t, bridge, testReadRequest)
+	readSharedPassive(t, iphoneReader, iphone, 1)
+	clock.Advance(acpSharedDetachGrace)
+	bridge.settleAfterGrace()
+	assertPrimary(t, bridge, "iPhone")
+
+	// The iPhone drops before it reads the handover, which the buffer then
+	// lets go. The request's own event is kept, but that one the iPhone is
+	// sent as a passive frame.
+	_ = iphone.Close()
+	waitForSharedClients(t, bridge, 0)
+	evictSharedReplayEvent(t, bridge, 2)
+
+	iphone, iphoneReader, _ = attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 1)
+	if overflow := readTestAcpFrame(t, iphoneReader, iphone); overflow.Type != "overflow" {
+		t.Fatalf("frame = %#v, want the replay marked incomplete", overflow)
+	}
+	if frame := readSharedOutput(t, iphoneReader, iphone, 3); string(frame.ID) != `"read-1"` {
+		t.Fatalf("frame = %#v, want the read request", frame)
+	}
+	sendTestClientInput(t, iphone, testReadAnswer)
+	if line := nextProviderLine(t, lines); line != testReadAnswer {
+		t.Fatalf("provider input = %s, want the iPhone's answer", line)
 	}
 }
 
@@ -1010,5 +1077,74 @@ func TestAcpSharedAttachYieldsToAClientThatDoesNotShare(t *testing.T) {
 	_, _, freshHello := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
 	if !freshHello.CanSend {
 		t.Fatalf("fresh hello = %#v, want writer", freshHello)
+	}
+}
+
+func TestAcpSharedAttachWithdrawsASteerTheAgentDeclined(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	steer := func(id string) string {
+		return `{"jsonrpc":"2.0","id":"` + id + `","method":"_session/steering","params":{"sessionId":"s","prompt":[{"type":"text","text":"also this"}]}}`
+	}
+
+	// A steer that joins the running turn stays in the conversation.
+	sendTestClientInput(t, ipad, steer("steer-1"))
+	nextProviderLine(t, lines)
+	readSharedPassive(t, ipadReader, ipad, 1)
+	if announced := readSharedOutput(t, iphoneReader, iphone, 1); announced.Method != acpPeerPromptMethod {
+		t.Fatalf("frame = %#v, want the steer announced", announced)
+	}
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"steer-1","result":{"outcome":"injected"}}`)
+	readSharedOutput(t, ipadReader, ipad, 2)
+	readSharedOutput(t, iphoneReader, iphone, 2)
+
+	// One the agent has no turn for goes back to the iPad's queue, to be
+	// sent and announced as a prompt. The iPhone would show it twice.
+	sendTestClientInput(t, ipad, steer("steer-2"))
+	nextProviderLine(t, lines)
+	readSharedPassive(t, ipadReader, ipad, 3)
+	readSharedOutput(t, iphoneReader, iphone, 3)
+	publishTestProviderFrame(t, bridge,
+		`{"jsonrpc":"2.0","id":"steer-2","result":{"outcome":"promptRequired","reason":"noRunningTurn"}}`)
+	readSharedOutput(t, ipadReader, ipad, 4)
+	readSharedOutput(t, iphoneReader, iphone, 4)
+	readSharedPassive(t, ipadReader, ipad, 5)
+	withdrawn := readSharedOutput(t, iphoneReader, iphone, 5)
+	if withdrawn.Method != acpPeerPromptWithdrawnMethod || withdrawn.Params.SessionID != "s" ||
+		string(withdrawn.Params.RequestID) != `"steer-2"` {
+		t.Fatalf("frame = %#v, want the second steer withdrawn", withdrawn)
+	}
+}
+
+func TestAcpSharedAttachStatusNamesTheSessionsThatAreBusy(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+
+	// A client that shows another chat on this bridge is not kept busy by
+	// this one's turn.
+	sendTestClientInput(t, ipad, testPromptInput)
+	nextProviderLine(t, lines)
+	info := bridge.snapshot()
+	// The app computes the same name for the session from its ID.
+	const sessionRef = "043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89"
+	if info.InFlightTurn != 1 || !slices.Equal(info.InFlightSessionRefs, []string{sessionRef}) {
+		t.Fatalf("status = %d in flight for %v, want one for the session", info.InFlightTurn, info.InFlightSessionRefs)
+	}
+
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"prompt-1","result":{"stopReason":"end_turn"}}`)
+	info = bridge.snapshot()
+	encoded, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An empty list says no session is busy; a client reads null as a
+	// bridge that cannot say.
+	if info.InFlightTurn != 0 || !bytes.Contains(encoded, []byte(`"inFlightSessionRefs":[]`)) {
+		t.Fatalf("status = %s, want no session in flight", encoded)
 	}
 }
