@@ -1949,47 +1949,90 @@ class AcpSessionManager {
           return AcpSessionLaunchFailed(key, _mapBridgeError(error));
         }
       }
-      try {
-        await _stopAll([key], stopRemoteBridges: !replaceInPlace);
-      } on Object catch (error) {
+      // Recheck ownership and session preconditions after awaiting remote
+      // capability/executable probes so a concurrent takeover, disconnect, or
+      // remote turn cannot have its work terminated.
+      if (checkPreconditions() case final failure?) {
         controller._endReplacement();
         reservation.release();
-        return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+        return failure.value;
       }
-      final restarted = await _startBridgeAndSession(
-        hostId: key.hostId,
-        launch: restart,
-        cwd: cwd,
-        confirmInstall: null,
-        existingSessionId: key.acpSessionId,
-        permissionPolicy: permissionPolicy,
-        workspace: workspace,
-        chooseAuthentication: chooseAuthentication,
-        onSessionPublished: onSessionPublished,
-        reservation: reservation,
-        replaceBridgeId: replaceInPlace ? key.bridgeId : null,
-        refreshBridgeExecutable: !refreshedExecutable,
-      );
-      if (restarted case AcpSessionLaunchStarted(key: final nextKey)) {
-        final resumed = _controllers[nextKey.value];
-        if (resumed != null &&
-            previousTitle != null &&
-            previousTitle.isNotEmpty &&
-            (resumed.state.title?.trim().isEmpty ?? true)) {
-          resumed._update((s) => s.copyWith(title: previousTitle));
-          await _recordRecent(resumed.state);
+      AcpLegacyRestartWorkspaceRelease? releaseLegacyWorkspaceGuard;
+      var replacementStarted = false;
+      try {
+        if (!replaceInPlace) {
+          try {
+            releaseLegacyWorkspaceGuard =
+                await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
+          } on Object catch (error) {
+            controller._endReplacement();
+            reservation.release();
+            return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+          }
+          // Another device can take over or start work while creating the
+          // temporary keep-alive window.
+          if (checkPreconditions() case final failure?) {
+            controller._endReplacement();
+            reservation.release();
+            return failure.value;
+          }
         }
-        await _recentSessions.remove(key);
-        _diagnostics.info(
-          'acp.manager',
-          'session_restarted',
-          fields: {'hostId': key.hostId, 'inPlace': replaceInPlace},
+        try {
+          await _stopAll([key], stopRemoteBridges: !replaceInPlace);
+        } on Object catch (error) {
+          controller._endReplacement();
+          reservation.release();
+          return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+        }
+        final restarted = await _startBridgeAndSession(
+          hostId: key.hostId,
+          launch: restart,
+          cwd: cwd,
+          confirmInstall: null,
+          existingSessionId: key.acpSessionId,
+          permissionPolicy: permissionPolicy,
+          workspace: workspace,
+          chooseAuthentication: chooseAuthentication,
+          onSessionPublished: onSessionPublished,
+          reservation: reservation,
+          replaceBridgeId: replaceInPlace ? key.bridgeId : null,
+          refreshBridgeExecutable: !refreshedExecutable,
+        );
+        if (restarted case AcpSessionLaunchStarted(key: final nextKey)) {
+          replacementStarted = true;
+          final resumed = _controllers[nextKey.value];
+          if (resumed != null &&
+              previousTitle != null &&
+              previousTitle.isNotEmpty &&
+              (resumed.state.title?.trim().isEmpty ?? true)) {
+            resumed._update((s) => s.copyWith(title: previousTitle));
+            await _recordRecent(resumed.state);
+          }
+          await _recentSessions.remove(key);
+          _diagnostics.info(
+            'acp.manager',
+            'session_restarted',
+            fields: {'hostId': key.hostId, 'inPlace': replaceInPlace},
+          );
+        }
+        return restarted;
+      } finally {
+        await releaseLegacyWorkspaceGuard?.call(
+          replacementStarted: replacementStarted,
         );
       }
-      return restarted;
     }();
     _trackBridgeWork(key.bridge, pending);
     return _Continue(pending);
+  }
+
+  Future<AcpLegacyRestartWorkspaceRelease?> _acquireLegacyRestartWorkspaceGuard(
+    int hostId, {
+    String? cwd,
+  }) async {
+    final Object connector = _connector;
+    if (connector is! AcpInPlaceBridgeReplacementConnector) return null;
+    return connector.acquireLegacyRestartWorkspaceGuard(hostId, cwd: cwd);
   }
 
   Future<List<String>?> _resolveRestartLaunchArgv({
@@ -2071,27 +2114,45 @@ class AcpSessionManager {
       final replaceInPlace = await _supportsInPlaceBridgeReplacement(
         key.hostId,
       );
+      AcpLegacyRestartWorkspaceRelease? releaseLegacyWorkspaceGuard;
+      var replacementStarted = false;
       try {
-        await _stopAll([key], stopRemoteBridges: !replaceInPlace);
-      } on Object catch (error) {
-        reservation.release();
-        return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+        if (!replaceInPlace) {
+          try {
+            releaseLegacyWorkspaceGuard =
+                await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
+          } on Object catch (error) {
+            reservation.release();
+            return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+          }
+        }
+        try {
+          await _stopAll([key], stopRemoteBridges: !replaceInPlace);
+        } on Object catch (error) {
+          reservation.release();
+          return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+        }
+        final restarted = await _startBridgeAndSession(
+          hostId: key.hostId,
+          launch: restart,
+          cwd: cwd,
+          confirmInstall: null,
+          existingSessionId: key.acpSessionId,
+          permissionPolicy: permissionPolicy,
+          workspace: workspace,
+          reservation: reservation,
+          replaceBridgeId: replaceInPlace ? key.bridgeId : null,
+        );
+        if (restarted is AcpSessionLaunchStarted) {
+          replacementStarted = true;
+          await _recentSessions.remove(key);
+        }
+        return restarted;
+      } finally {
+        await releaseLegacyWorkspaceGuard?.call(
+          replacementStarted: replacementStarted,
+        );
       }
-      final restarted = await _startBridgeAndSession(
-        hostId: key.hostId,
-        launch: restart,
-        cwd: cwd,
-        confirmInstall: null,
-        existingSessionId: key.acpSessionId,
-        permissionPolicy: permissionPolicy,
-        workspace: workspace,
-        reservation: reservation,
-        replaceBridgeId: replaceInPlace ? key.bridgeId : null,
-      );
-      if (restarted is AcpSessionLaunchStarted) {
-        await _recentSessions.remove(key);
-      }
-      return restarted;
     }();
     _trackBridgeWork(key.bridge, pending);
     return _Continue(pending);

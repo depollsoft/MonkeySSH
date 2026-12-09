@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -24,6 +25,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -35,6 +37,11 @@ import '../../helpers/mocks.dart';
 class _MockExecSession extends Mock implements SSHSession {}
 
 class _MockDiscovery extends Mock implements AgentSessionDiscoveryService {}
+
+class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
+
+class _MockMonkeyMuxInstaller extends Mock
+    implements MonkeyMuxInstallerService {}
 
 SSHSession _execOutput(String output, {int exitCode = 0}) {
   final exec = _MockExecSession();
@@ -222,11 +229,20 @@ class _RestartTestConnector
   final List<List<String>> startedArgvs = <List<String>>[];
   final List<List<String>> replacedArgvs = <List<String>>[];
   final List<bool> replaceRefreshFlags = <bool>[];
+  final List<String> events = <String>[];
+  final List<bool> legacyGuardReleaseFlags = <bool>[];
+  bool failNextStartBridge = false;
   final List<({int hostId, String providerId, List<String> launchArgv})>
   resolvedRestartArgvs =
       <({int hostId, String providerId, List<String> launchArgv})>[];
-  List<String>? Function(int hostId, String providerId, List<String> argv)?
+  FutureOr<List<String>?> Function(
+    int hostId,
+    String providerId,
+    List<String> argv,
+  )?
   onResolveRestartLaunchArgv;
+  Future<void> Function(int hostId, String? cwd)?
+  onAcquireLegacyRestartWorkspaceGuard;
 
   String _allocateBridgeId() => (_nextId++).toRadixString(16).padLeft(32, '0');
 
@@ -254,6 +270,14 @@ class _RestartTestConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
+    events.add('startBridge');
+    if (failNextStartBridge) {
+      failNextStartBridge = false;
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperProcess,
+        'Simulated bridge start failure',
+      );
+    }
     startedArgvs.add(List<String>.of(launchArgv));
     return MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
   }
@@ -264,6 +288,7 @@ class _RestartTestConnector
     required String providerId,
     required List<String> launchArgv,
   }) async {
+    events.add('resolveRestartLaunchArgv');
     resolvedRestartArgvs.add((
       hostId: hostId,
       providerId: providerId,
@@ -271,7 +296,7 @@ class _RestartTestConnector
     ));
     final handler = onResolveRestartLaunchArgv;
     if (handler != null) {
-      return handler(hostId, providerId, launchArgv) ?? launchArgv;
+      return await handler(hostId, providerId, launchArgv) ?? launchArgv;
     }
     return launchArgv;
   }
@@ -279,6 +304,22 @@ class _RestartTestConnector
   @override
   Future<bool> supportsInPlaceBridgeReplacement(int hostId) async =>
       inPlaceSupported;
+
+  @override
+  Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
+    int hostId, {
+    String? cwd,
+  }) async {
+    events.add('acquireLegacyGuard');
+    final hook = onAcquireLegacyRestartWorkspaceGuard;
+    if (hook != null) {
+      await hook(hostId, cwd);
+    }
+    return ({required bool replacementStarted}) async {
+      events.add('releaseLegacyGuard:$replacementStarted');
+      legacyGuardReleaseFlags.add(replacementStarted);
+    };
+  }
 
   @override
   Future<MonkeyMuxAcpBridgeStartResult> replaceBridge({
@@ -291,6 +332,7 @@ class _RestartTestConnector
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
   }) async {
+    events.add('replaceBridge');
     replacedBridges.add(replaceBridgeId);
     replacedArgvs.add(List<String>.of(launchArgv));
     replaceRefreshFlags.add(refreshExecutable);
@@ -299,6 +341,7 @@ class _RestartTestConnector
 
   @override
   Future<void> stopBridge(int hostId, String bridgeId) async {
+    events.add('stopBridge');
     stoppedBridges.add(bridgeId);
   }
 
@@ -663,6 +706,246 @@ void main() {
       expect(
         (result as AcpSessionLaunchFailed).error.kind,
         AcpSessionErrorKind.unsupportedCapability,
+      );
+    });
+
+    test(
+      'legacy fallback holds workspace keep-alive guard across stop and start',
+      () async {
+        final connector = _RestartTestConnector(inPlaceSupported: false);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/work',
+        );
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+        connector.events.clear();
+
+        final result = await manager.restartSession(oldKey);
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(connector.events, [
+          'resolveRestartLaunchArgv',
+          'acquireLegacyGuard',
+          'stopBridge',
+          'startBridge',
+          'releaseLegacyGuard:true',
+        ]);
+
+        // If replacement fails after stopping the old bridge, the guard is
+        // released with replacementStarted=false so sole-window cleanup does
+        // not shut down the workspace.
+        final secondKey = (result as AcpSessionLaunchStarted).key;
+        connector.events.clear();
+        connector.failNextStartBridge = true;
+        final failed = await manager.restartSession(secondKey);
+        expect(failed, isA<AcpSessionLaunchFailed>());
+        expect(connector.events, [
+          'resolveRestartLaunchArgv',
+          'acquireLegacyGuard',
+          'stopBridge',
+          'startBridge',
+          'releaseLegacyGuard:false',
+        ]);
+      },
+    );
+
+    test('aborts restart without stopping bridge when another device takes over during executable refresh', () async {
+      final probeStarted = Completer<void>();
+      final probeGate = Completer<void>();
+      final connector = _RestartTestConnector()
+        ..onResolveRestartLaunchArgv = (hostId, providerId, argv) async {
+          probeStarted.complete();
+          await probeGate.future;
+          return argv;
+        };
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(() async {
+        if (!probeGate.isCompleted) probeGate.complete();
+        await manager.dispose();
+      });
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+      final bridge = connector.bridges[key.bridgeId]!;
+
+      final restartFuture = manager.restartSession(key);
+      await probeStarted.future;
+
+      // Another device takes over the bridge while preflight is awaited.
+      bridge.transportStates.add(
+        MonkeyMuxAcpTransportState(
+          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+          bridgeId: bridge.id,
+          lastDeliveredSequence: 1,
+          writer: MonkeyMuxAcpRemoteWriter(
+            label: 'iPad',
+            lastActiveAt: DateTime.utc(2026, 12, 8),
+            leaseLost: true,
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      probeGate.complete();
+
+      final result = await restartFuture;
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(
+        (result as AcpSessionLaunchFailed).error.kind,
+        AcpSessionErrorKind.bridgeUnavailable,
+      );
+      expect(connector.replacedBridges, isEmpty);
+      expect(connector.stoppedBridges, isEmpty);
+      expect(manager.state.byKeyValue(key.value), isNotNull);
+    });
+
+    test('aborts legacy restart and releases keep-alive guard when takeover happens while creating guard', () async {
+      final guardStarted = Completer<void>();
+      final guardGate = Completer<void>();
+      final connector = _RestartTestConnector(inPlaceSupported: false)
+        ..onAcquireLegacyRestartWorkspaceGuard = (hostId, cwd) async {
+          guardStarted.complete();
+          await guardGate.future;
+        };
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(() async {
+        if (!guardGate.isCompleted) guardGate.complete();
+        await manager.dispose();
+      });
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+      final bridge = connector.bridges[key.bridgeId]!;
+
+      final restartFuture = manager.restartSession(key);
+      await guardStarted.future;
+
+      bridge.transportStates.add(
+        MonkeyMuxAcpTransportState(
+          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+          bridgeId: bridge.id,
+          lastDeliveredSequence: 1,
+          writer: MonkeyMuxAcpRemoteWriter(
+            label: 'iPad',
+            lastActiveAt: DateTime.utc(2026, 12, 8),
+            leaseLost: true,
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      guardGate.complete();
+
+      final result = await restartFuture;
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(
+        (result as AcpSessionLaunchFailed).error.kind,
+        AcpSessionErrorKind.bridgeUnavailable,
+      );
+      expect(connector.stoppedBridges, isEmpty);
+      expect(connector.legacyGuardReleaseFlags, [false]);
+    });
+  });
+
+  group('MonkeyMuxAcpBridgeConnector.acquireLegacyRestartWorkspaceGuard', () {
+    test('creates a temporary window, closes it on success or non-sole failure, and preserves it when sole window on failure', () async {
+      final monkeyMux = _MockMonkeyMuxService();
+      final bridgeService = MonkeyMuxAcpBridgeService(
+        installer: _MockMonkeyMuxInstaller(),
+        monkeyMuxService: monkeyMux,
+      );
+      final client = MockSshClient();
+      when(() => client.isClosed).thenReturn(false);
+      final session =
+          SshSession(
+              connectionId: 42,
+              hostId: 7,
+              client: client,
+              config: const SshConnectionConfig(
+                hostname: 'dev.example.com',
+                port: 22,
+                username: 'alice',
+              ),
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+
+      const tempWindow = TmuxWindow(
+        id: 'w-temp',
+        index: 1,
+        name: 'zsh',
+        isActive: true,
+      );
+      when(
+        () => monkeyMux.createTemporaryWindow(
+          session,
+          'work',
+          workingDirectory: '/srv/app',
+        ),
+      ).thenAnswer((_) async => tempWindow);
+      when(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
+          .thenAnswer((_) async {});
+
+      final connector = MonkeyMuxAcpBridgeConnector(
+        bridgeService: bridgeService,
+        monkeyMux: monkeyMux,
+        sessionResolver: (_) async => session,
+      );
+
+      // 1) Success path closes the temporary window unconditionally.
+      final releaseOnSuccess = await connector
+          .acquireLegacyRestartWorkspaceGuard(7, cwd: '/srv/app');
+      expect(releaseOnSuccess, isNotNull);
+      await releaseOnSuccess!(replacementStarted: true);
+      verify(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
+          .called(1);
+      verifyNever(() => monkeyMux.refreshWindows(session, 'work'));
+
+      // 2) Failure path with another window still present closes temp window.
+      when(() => monkeyMux.refreshWindows(session, 'work')).thenAnswer(
+        (_) async => const [
+          TmuxWindow(id: 'w-other', index: 0, name: 'bash', isActive: false),
+          tempWindow,
+        ],
+      );
+      final releaseWithOther = await connector
+          .acquireLegacyRestartWorkspaceGuard(7, cwd: '/srv/app');
+      await releaseWithOther!(replacementStarted: false);
+      verify(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
+          .called(1);
+
+      // 3) Failure path when temp window is the sole remaining window keeps
+      // it open so the MonkeyMux workspace does not shut down.
+      when(() => monkeyMux.refreshWindows(session, 'work'))
+          .thenAnswer((_) async => const [tempWindow]);
+      final releaseSole = await connector.acquireLegacyRestartWorkspaceGuard(
+        7,
+        cwd: '/srv/app',
+      );
+      await releaseSole!(replacementStarted: false);
+      verifyNever(
+        () => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'),
       );
     });
   });

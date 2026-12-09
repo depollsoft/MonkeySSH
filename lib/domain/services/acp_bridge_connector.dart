@@ -228,6 +228,16 @@ abstract interface class AcpBridgeConnector {
   Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(int hostId);
 }
 
+/// Releases a temporary keep-alive window opened before a legacy
+/// stop-and-start bridge replacement.
+///
+/// When [replacementStarted] is true, the temporary window is always closed.
+/// When false, it is closed only if another window still keeps the workspace
+/// alive so a failed restart does not shut down the workspace.
+typedef AcpLegacyRestartWorkspaceRelease = Future<void> Function({
+  required bool replacementStarted,
+});
+
 /// Optional capability implemented by connectors that can atomically replace a
 /// live MonkeyMux workspace ACP bridge window in place without dropping the
 /// workspace window count to zero.
@@ -244,6 +254,17 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
   /// Whether [hostId]'s active MonkeyMux workspace supports atomic in-place
   /// bridge replacement.
   Future<bool> supportsInPlaceBridgeReplacement(int hostId);
+
+  /// Keeps [hostId]'s active MonkeyMux workspace alive across a legacy
+  /// stop-and-start bridge replacement when the server does not support
+  /// atomic in-place replacement.
+  ///
+  /// Returns a release callback when a temporary keep-alive window was created,
+  /// or `null` when no MonkeyMux workspace is attached for [hostId].
+  Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
+    int hostId, {
+    String? cwd,
+  });
 
   /// Stops [replaceBridgeId] and starts a fresh bridge in the same workspace
   /// window slot, refreshing executable discovery when [refreshExecutable] is
@@ -357,6 +378,58 @@ final class MonkeyMuxAcpBridgeConnector
     } on Object {
       return false;
     }
+  }
+
+  @override
+  Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
+    int hostId, {
+    String? cwd,
+  }) async {
+    final monkeyMux = _monkeyMux;
+    if (monkeyMux == null) return null;
+    final session = await _sessionResolver(hostId);
+    final sessionName = MonkeyMuxService.workspaceName(session);
+    if (sessionName == null) return null;
+    final keepAliveWindow = await monkeyMux.createTemporaryWindow(
+      session,
+      sessionName,
+      workingDirectory: cwd,
+    );
+    final keepAliveId = keepAliveWindow?.id?.trim();
+    if (keepAliveWindow == null || keepAliveId == null || keepAliveId.isEmpty) {
+      return null;
+    }
+    var released = false;
+    return ({required bool replacementStarted}) async {
+      if (released) return;
+      released = true;
+      try {
+        final currentSession = await _sessionResolver(hostId);
+        if (MonkeyMuxService.workspaceName(currentSession) != sessionName) {
+          return;
+        }
+        if (!replacementStarted) {
+          final windows = await monkeyMux.refreshWindows(
+            currentSession,
+            sessionName,
+          );
+          final hasOtherWindow = windows.any(
+            (window) => window.id != keepAliveId,
+          );
+          if (!hasOtherWindow) {
+            return;
+          }
+        }
+        await monkeyMux.killWindow(
+          currentSession,
+          sessionName,
+          keepAliveWindow.index,
+          windowId: keepAliveId,
+        );
+      } on Object {
+        // Best-effort cleanup of the temporary keep-alive window.
+      }
+    };
   }
 
   @override

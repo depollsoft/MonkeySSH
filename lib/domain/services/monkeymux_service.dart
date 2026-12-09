@@ -852,6 +852,32 @@ class MonkeyMuxService implements RemoteMultiplexerService {
     });
   }
 
+  /// Creates a temporary shell window in [sessionName] and returns its
+  /// snapshot so callers can close it once a legacy operation finishes.
+  Future<TmuxWindow?> createTemporaryWindow(
+    SshSession session,
+    String sessionName, {
+    String? workingDirectory,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      return null;
+    }
+    final response = await _runControlCommand(
+      session,
+      sessionName,
+      {
+        'type': 'create_window',
+        'clientId': session.monkeyMuxClientId,
+        if (workingDirectory != null && workingDirectory.trim().isNotEmpty)
+          'cwd': workingDirectory.trim(),
+      },
+      priority: priority,
+      useWorkspaceChannel: true,
+    );
+    return response.window;
+  }
+
   /// Whether the active server explicitly supports bracketed control input.
   bool supportsBracketedPasteControlInput(
     SshSession session,
