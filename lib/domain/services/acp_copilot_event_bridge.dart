@@ -313,6 +313,7 @@ final class AcpCopilotEventBridge {
         AcpJson.string(data, 'agentName') ??
         AcpJson.string(data, 'title');
     final description = AcpJson.string(data, 'description');
+    final prompt = AcpJson.string(data, 'prompt');
     final childSessionId = '$kAcpCopilotTaskSessionPrefix$toolCallId';
     return AcpCopilotEventResult(
       synthesizedUpdates: <AcpSessionNotification>[
@@ -328,6 +329,20 @@ final class AcpCopilotEventBridge {
               'description': description,
           }),
         ),
+        if (prompt != null && prompt.trim().isNotEmpty)
+          AcpSessionNotification(
+            sessionId: childSessionId,
+            isReplay: isReplay,
+            update: AcpActivityUpdate(<String, Object?>{
+              'sessionUpdate': 'session_message',
+              'messageId': 'copilot-prompt:$toolCallId',
+              'senderSessionId': sessionId,
+              'recipientSessionId': childSessionId,
+              'content': <Object?>[
+                <String, Object?>{'type': 'text', 'text': prompt},
+              ],
+            }),
+          ),
       ],
     );
   }

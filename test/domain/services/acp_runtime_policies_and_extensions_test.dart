@@ -1002,6 +1002,40 @@ void main() {
       expect(startUpdate.fields['sessionId'], 'copilot-task:tc-sub-1');
       expect((startUpdate.fields['state'] as Map?)?['state'], 'running');
 
+      final withPrompt = bridge.handleExtensionNotification(
+        const AcpExtensionNotification(
+          method: kAcpCopilotSessionEventMethod,
+          params: {
+            'sessionId': 'root-1',
+            'type': 'subagent.started',
+            'agentId': 'agent-8',
+            'data': {
+              'toolCallId': 'tc-sub-prompt',
+              'agentDisplayName': 'Prompted Agent',
+              'prompt': 'Verify subagent prompt rendering',
+            },
+          },
+          raw: {},
+        ),
+      );
+      expect(withPrompt.synthesizedUpdates, hasLength(2));
+      expect(withPrompt.synthesizedUpdates[0].sessionId, 'root-1');
+      expect(
+        withPrompt.synthesizedUpdates[1].sessionId,
+        'copilot-task:tc-sub-prompt',
+      );
+      final promptUpdate =
+          withPrompt.synthesizedUpdates[1].update as AcpActivityUpdate;
+      expect(promptUpdate.kind, 'session_message');
+      expect(
+        promptUpdate.fields['recipientSessionId'],
+        'copilot-task:tc-sub-prompt',
+      );
+      expect(
+        ((promptUpdate.fields['content']! as List).single as Map)['text'],
+        'Verify subagent prompt rendering',
+      );
+
       bridge.handleExtensionNotification(
         const AcpExtensionNotification(
           method: kAcpCopilotSessionEventMethod,

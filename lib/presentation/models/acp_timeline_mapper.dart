@@ -22,6 +22,8 @@ import '../../domain/models/acp_session_state.dart' as d;
 import '../../domain/models/acp_timeline.dart' as d;
 import '../../domain/models/acp_updates.dart' as d;
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/services/acp_copilot_event_bridge.dart'
+    show kAcpCopilotTaskSessionPrefix;
 import '../../domain/services/remote_file_service.dart'
     show normalizeSftpAbsolutePath;
 import '../screens/sftp_browser_logic.dart'
@@ -70,6 +72,10 @@ final Expando<({String? text, bool isStructured})> _sharedFormattedInputs =
     Expando('ACP formatted tool input');
 final Expando<({String? text, bool isStructured})> _sharedFormattedOutputs =
     Expando('ACP formatted tool output');
+final Expando<AcpUserPromptEntry> _sharedIncomingChildPrompts =
+    Expando<AcpUserPromptEntry>('ACP incoming child prompt');
+final Expando<Map<String, AcpUserPromptEntry>> _sharedFallbackSubagentPrompts =
+    Expando<Map<String, AcpUserPromptEntry>>('ACP fallback subagent prompt');
 
 final class _CachedMappedEntry {
   const _CachedMappedEntry(this.value);
@@ -225,10 +231,15 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   final domainEntries = state.timeline.entries;
   final streamingTailOrder = _streamingTailOrder(state, domainEntries);
 
-  final announced = {
-    for (final child in domainEntries.whereType<d.AcpActivityRecord>())
-      if (child.kind == 'child') child.id: child.fields,
-  };
+  final announced = <String, Map<String, Object?>>{};
+  final announcedRecords = <String, d.AcpActivityRecord>{};
+  final announcedParentScope = <String, String?>{};
+  for (final child in domainEntries.whereType<d.AcpActivityRecord>()) {
+    if (child.kind != 'child') continue;
+    announced[child.id] = child.fields;
+    announcedRecords[child.id] = child;
+    announcedParentScope[child.id] = child.scope;
+  }
   final rememberedLabels = state.timeline.childLabels;
   final participants = {
     state.key.acpSessionId: 'Main agent',
@@ -257,6 +268,8 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
       d.AcpActivityRecord(kind: 'message') => _mapActivity(
         entry,
         participants: participants,
+        announcedParentScope: announcedParentScope,
+        rootSessionId: state.key.acpSessionId,
       ),
       d.AcpToolCallEntry()
           when entry.content.any((item) => item is d.AcpToolSessionReference) ||
@@ -296,7 +309,11 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
     if (mapped != null) entries.add(mapped);
   }
 
-  final nestedConversation = _nestSubagentEntries(entries, state);
+  final nestedConversation = _nestSubagentEntries(
+    entries,
+    state,
+    announcedRecords: announcedRecords,
+  );
   entries
     ..clear()
     ..addAll(nestedConversation);
@@ -369,6 +386,8 @@ AcpTimelineEntry? _mapActivity(
   d.AcpChildActivity? live,
   d.AcpChildLabel? remembered,
   Map<String, String> participants = const {},
+  Map<String, String?> announcedParentScope = const {},
+  String? rootSessionId,
 }) {
   final id = acpPresentationEntryId(record);
   final parent = record.scope == null ? null : d.acpChildGroup(record.scope!);
@@ -409,6 +428,42 @@ AcpTimelineEntry? _mapActivity(
       detail: [status, label.role].nonNulls.join(' · '),
       stop: acpSubagentStop(live),
     );
+  }
+  if (record.kind == 'message') {
+    final scope = record.scope;
+    if (scope != null) {
+      final senderId = fields['senderSessionId'];
+      final recipientId = fields['recipientSessionId'];
+      final hasSender = senderId is String && senderId.isNotEmpty;
+      final isReplyFromChild =
+          hasSender &&
+          _isDescendantChild(senderId, scope, announcedParentScope);
+      final knownScope = announcedParentScope.containsKey(scope);
+      final expectedParent = announcedParentScope[scope] ?? rootSessionId;
+      final senderAllowed = !hasSender
+          ? recipientId == scope
+          : senderId != scope &&
+                (knownScope
+                    ? senderId == expectedParent || senderId == rootSessionId
+                    : !isReplyFromChild);
+      final recipientAllowed =
+          recipientId == scope || (recipientId == null && hasSender);
+      if (senderAllowed && recipientAllowed && !isReplyFromChild) {
+        final cached = _sharedIncomingChildPrompts[record];
+        if (cached != null) return cached;
+        final parts = _mapPromptParts(record.body.content);
+        if (_hasVisiblePromptParts(parts)) {
+          final prompt = AcpUserPromptEntry(
+            id: id,
+            parentToolCallId: parent,
+            parts: parts,
+            startedAt: record.body.startedAt,
+          );
+          _sharedIncomingChildPrompts[record] = prompt;
+          return prompt;
+        }
+      }
+    }
   }
   final label = record.kind == 'message'
       ? switch ((
@@ -537,11 +592,342 @@ String? _groupId(AcpTimelineEntry entry) => switch (entry) {
   _ => null,
 };
 
+const _subagentPromptInputKeys = <String>[
+  'prompt',
+  'task',
+  'instructions',
+  'brief',
+  'message',
+];
+
+const _subagentFollowUpToolNames = <String>{
+  'sendmessage',
+  'send_message',
+  'sendinput',
+  'send_input',
+  'followuptask',
+  'followup_task',
+  'task_send',
+  'write_agent',
+};
+
+bool _hasVisiblePromptParts(List<AcpPromptPart> parts) =>
+    parts.any((part) => part is! AcpTextPart || part.text.trim().isNotEmpty);
+
+bool _hasInitialPrompt(List<AcpTimelineEntry> entries) {
+  for (final entry in entries) {
+    if (entry is AcpUserPromptEntry) return true;
+    if (entry is AcpAssistantMessageEntry ||
+        entry is AcpThoughtEntry ||
+        entry is AcpToolCallEntry ||
+        entry is AcpSubagentTranscriptEntry ||
+        entry is AcpInlineTerminalEntry) {
+      return false;
+    }
+  }
+  return false;
+}
+
+String _promptPlainText(List<AcpPromptPart> parts) => parts
+    .whereType<AcpTextPart>()
+    .map((part) => part.text.trim())
+    .where((text) => text.isNotEmpty)
+    .join('\n');
+
+bool _hasDuplicatePrompt(
+  List<AcpTimelineEntry> entries,
+  AcpUserPromptEntry candidate,
+) {
+  final candidateText = _promptPlainText(candidate.parts);
+  if (candidateText.isEmpty) return false;
+  for (final entry in entries) {
+    if (entry is AcpUserPromptEntry &&
+        _promptPlainText(entry.parts) == candidateText) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _isDescendantChild(
+  String candidate,
+  String ancestor,
+  Map<String, String?> parentScopeByChild,
+) {
+  var current = parentScopeByChild[candidate];
+  for (var depth = 0; depth <= 16 && current != null; depth++) {
+    if (current == ancestor) return true;
+    current = parentScopeByChild[current];
+  }
+  return false;
+}
+
+bool _isSubagentFollowUpTool(d.AcpToolCallEntry tool) {
+  final name = resolveAcpToolName(tool)?.trim().toLowerCase();
+  if (name != null && _subagentFollowUpToolNames.contains(name)) return true;
+  final title = tool.title?.trim().toLowerCase();
+  return title != null && _subagentFollowUpToolNames.contains(title);
+}
+
+String? _extractSubagentPromptFromRawInput(
+  Object? rawInput, {
+  required bool allowPlainString,
+}) {
+  final map = asToolJsonMap(rawInput);
+  if (map != null && map.isNotEmpty) {
+    final lowerToActual = <String, String>{};
+    for (final key in map.keys) {
+      lowerToActual.putIfAbsent(key.toLowerCase(), () => key);
+    }
+    for (final key in _subagentPromptInputKeys) {
+      final actualKey = map.containsKey(key) ? key : lowerToActual[key];
+      if (actualKey == null) continue;
+      final value = map[actualKey];
+      if (value is String) {
+        final trimmed = value.trim();
+        if (trimmed.isNotEmpty) return trimmed;
+      }
+    }
+    final itemsKey = map.containsKey('items')
+        ? 'items'
+        : lowerToActual['items'];
+    if (itemsKey != null && map[itemsKey] is List) {
+      final buffer = StringBuffer();
+      for (final item in map[itemsKey]! as List) {
+        final itemMap = asToolJsonMap(item);
+        if (itemMap == null) continue;
+        final text = itemMap['text'];
+        if (text is String && text.trim().isNotEmpty) {
+          if (buffer.isNotEmpty) buffer.write('\n');
+          buffer.write(text.trim());
+        }
+      }
+      if (buffer.isNotEmpty) return buffer.toString();
+    }
+    return null;
+  }
+  if (allowPlainString && rawInput is String) {
+    final trimmed = rawInput.trim();
+    if (trimmed.isNotEmpty &&
+        !((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+            (trimmed.startsWith('[') && trimmed.endsWith(']')))) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+final class _SubagentPromptResolver {
+  _SubagentPromptResolver(this._domainEntries, this._announcedRecords);
+
+  final List<d.AcpTimelineEntry> _domainEntries;
+  final Map<String, d.AcpActivityRecord> _announcedRecords;
+
+  ({
+    Map<String, d.AcpToolCallEntry> toolsById,
+    Map<String, List<d.AcpToolCallEntry>> toolsBySessionRef,
+    Map<String, List<d.AcpActivityRecord>> messagesByRecipient,
+  })?
+  _index;
+
+  ({
+    Map<String, d.AcpToolCallEntry> toolsById,
+    Map<String, List<d.AcpToolCallEntry>> toolsBySessionRef,
+    Map<String, List<d.AcpActivityRecord>> messagesByRecipient,
+  })
+  _ensureIndex() {
+    final existing = _index;
+    if (existing != null) return existing;
+    final toolsById = <String, d.AcpToolCallEntry>{};
+    final toolsBySessionRef = <String, List<d.AcpToolCallEntry>>{};
+    final messagesByRecipient = <String, List<d.AcpActivityRecord>>{};
+    for (final entry in _domainEntries) {
+      switch (entry) {
+        case d.AcpToolCallEntry():
+          toolsById[entry.toolCallId] = entry;
+          for (final item in entry.content) {
+            if (item case d.AcpToolSessionReference(:final sessionId)
+                when sessionId.isNotEmpty) {
+              toolsBySessionRef.putIfAbsent(sessionId, () => []).add(entry);
+            }
+          }
+        case d.AcpActivityRecord(kind: 'message'):
+          final recipient = entry.fields['recipientSessionId'];
+          if (recipient is String && recipient.isNotEmpty) {
+            messagesByRecipient.putIfAbsent(recipient, () => []).add(entry);
+          }
+        default:
+          break;
+      }
+    }
+    return _index = (
+      toolsById: toolsById,
+      toolsBySessionRef: toolsBySessionRef,
+      messagesByRecipient: messagesByRecipient,
+    );
+  }
+
+  AcpUserPromptEntry _remember(
+    Object source,
+    String group,
+    AcpUserPromptEntry prompt,
+  ) {
+    final cache = _sharedFallbackSubagentPrompts[source] ??=
+        <String, AcpUserPromptEntry>{};
+    return cache[group] = prompt;
+  }
+
+  AcpUserPromptEntry _cachedTextPrompt(
+    Object source,
+    String group,
+    String text,
+  ) {
+    final cached = _sharedFallbackSubagentPrompts[source]?[group];
+    if (cached != null) return cached;
+    return _remember(
+      source,
+      group,
+      AcpUserPromptEntry(
+        id: 'subagent-prompt-$group',
+        parentToolCallId: group,
+        parts: [AcpTextPart(text)],
+      ),
+    );
+  }
+
+  AcpUserPromptEntry? resolve({
+    required String group,
+    required String? childSessionId,
+    required String? parentSession,
+    required AcpTimelineEntry? owner,
+    required List<AcpTimelineEntry> entries,
+  }) {
+    if (_hasInitialPrompt(entries)) return null;
+    final candidate = _resolveCandidate(
+      group: group,
+      childSessionId: childSessionId,
+      parentSession: parentSession,
+      owner: owner,
+    );
+    if (candidate == null || _hasDuplicatePrompt(entries, candidate)) {
+      return null;
+    }
+    return candidate;
+  }
+
+  AcpUserPromptEntry? _resolveCandidate({
+    required String group,
+    required String? childSessionId,
+    required String? parentSession,
+    required AcpTimelineEntry? owner,
+  }) {
+    if (childSessionId != null) {
+      final record = _announcedRecords[childSessionId];
+      final direct = record?.fields['prompt'];
+      if (record != null && direct is String && direct.trim().isNotEmpty) {
+        return _cachedTextPrompt(record, group, direct.trim());
+      }
+    }
+
+    final index = _ensureIndex();
+
+    if (childSessionId != null) {
+      final outgoing = index.messagesByRecipient[childSessionId];
+      if (outgoing != null) {
+        for (final record in outgoing) {
+          if (record.scope != parentSession) continue;
+          if (record.fields['senderSessionId'] == childSessionId) continue;
+          final cached = _sharedFallbackSubagentPrompts[record]?[group];
+          if (cached != null) return cached;
+          final parts = _mapPromptParts(record.body.content);
+          if (_hasVisiblePromptParts(parts)) {
+            return _remember(
+              record,
+              group,
+              AcpUserPromptEntry(
+                id: 'subagent-prompt-$group',
+                parentToolCallId: group,
+                parts: parts,
+                startedAt: record.body.startedAt,
+              ),
+            );
+          }
+        }
+      }
+    }
+
+    if (owner is AcpToolCallEntry) {
+      final tool = index.toolsById[owner.toolCall.id];
+      if (tool != null) {
+        final prompt = _extractSubagentPromptFromRawInput(
+          tool.rawInput,
+          allowPlainString: true,
+        );
+        if (prompt != null) {
+          return _cachedTextPrompt(tool, group, prompt);
+        }
+      }
+    }
+
+    if (childSessionId != null &&
+        childSessionId.startsWith(kAcpCopilotTaskSessionPrefix)) {
+      final rawToolId = childSessionId.substring(
+        kAcpCopilotTaskSessionPrefix.length,
+      );
+      if (rawToolId.isNotEmpty) {
+        final tool =
+            (parentSession == null
+                ? null
+                : index.toolsById[d.acpScopedToolId(
+                    parentSession,
+                    rawToolId,
+                  )]) ??
+            index.toolsById[rawToolId];
+        if (tool != null) {
+          final prompt = _extractSubagentPromptFromRawInput(
+            tool.rawInput,
+            allowPlainString: true,
+          );
+          if (prompt != null) {
+            return _cachedTextPrompt(tool, group, prompt);
+          }
+        }
+      }
+    }
+
+    if (childSessionId != null) {
+      final candidates = index.toolsBySessionRef[childSessionId];
+      if (candidates != null) {
+        for (final tool in candidates) {
+          if (d.acpChildSessionId(tool.parentToolCallId) != parentSession) {
+            continue;
+          }
+          if (_isSubagentFollowUpTool(tool)) continue;
+          final prompt = _extractSubagentPromptFromRawInput(
+            tool.rawInput,
+            allowPlainString: false,
+          );
+          if (prompt != null) {
+            return _cachedTextPrompt(tool, group, prompt);
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+}
+
 List<AcpTimelineEntry> _nestSubagentEntries(
   List<AcpTimelineEntry> source,
-  d.AcpSessionState state,
-) {
+  d.AcpSessionState state, {
+  required Map<String, d.AcpActivityRecord> announcedRecords,
+}) {
   final liveActivity = _subagentToolActivity(state, source);
+  final promptResolver = _SubagentPromptResolver(
+    state.timeline.entries,
+    announcedRecords,
+  );
   final childrenByParent = <String, List<AcpTimelineEntry>>{};
   final topLevel = <AcpTimelineEntry>[];
   for (final entry in source) {
@@ -565,7 +951,19 @@ List<AcpTimelineEntry> _nestSubagentEntries(
         entry is AcpStatusEntry ||
         (entry is AcpToolCallEntry && entry.isSubagent);
     if (!announced && (children == null || children.isEmpty)) return entry;
-    final scope = d.acpChildSessionId(group) ?? parentSession;
+    final childSessionId = d.acpChildSessionId(group);
+    final scope = childSessionId ?? parentSession;
+    final nestedEntries = [
+      for (final child in children ?? const <AcpTimelineEntry>[])
+        groupEntry(child, depth + 1, scope),
+    ];
+    final initialPrompt = promptResolver.resolve(
+      group: group,
+      childSessionId: childSessionId,
+      parentSession: parentSession,
+      owner: entry,
+      entries: nestedEntries,
+    );
     return AcpSubagentTranscriptEntry(
       id: 'subagent-$group',
       parentToolCallId: entry.parentToolCallId,
@@ -573,10 +971,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
       sessionId: scope,
       toolActivity: liveActivity[group],
       owner: entry,
-      entries: [
-        for (final child in children ?? const <AcpTimelineEntry>[])
-          groupEntry(child, depth + 1, scope),
-      ],
+      entries: [?initialPrompt, ...nestedEntries],
     );
   }
 
@@ -596,6 +991,16 @@ List<AcpTimelineEntry> _nestSubagentEntries(
               child?.description ?? remembered?.description,
             );
       final status = acpSubagentStateLabel(child?.status);
+      final nestedEntries = [
+        for (final child in orphaned) groupEntry(child, 0, childId),
+      ];
+      final initialPrompt = promptResolver.resolve(
+        group: parent,
+        childSessionId: childId,
+        parentSession: null,
+        owner: null,
+        entries: nestedEntries,
+      );
       result.add(
         AcpSubagentTranscriptEntry(
           id: 'subagent-orphan-$parent',
@@ -612,9 +1017,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
                   detail: [status, label.role].nonNulls.join(' · '),
                   stop: acpSubagentStop(child),
                 ),
-          entries: [
-            for (final child in orphaned) groupEntry(child, 0, childId),
-          ],
+          entries: [?initialPrompt, ...nestedEntries],
         ),
       );
     }

@@ -2780,6 +2780,14 @@ class AcpTimelineBuilder {
       ]) {
         if (wire.containsKey(key)) fields[key] = wire[key];
       }
+      if (kind == 'child' && wire.containsKey('prompt')) {
+        final rawPrompt = wire['prompt'];
+        if (rawPrompt is String) {
+          fields['prompt'] = rawPrompt;
+        } else if (rawPrompt == null) {
+          fields.remove('prompt');
+        }
+      }
       final field = kind == 'compaction' ? 'summary' : 'content';
       if (update.kind.endsWith('_chunk')) {
         final block = AcpJson.objectField(wire, 'content');
@@ -2798,9 +2806,34 @@ class AcpTimelineBuilder {
         );
       }
     }
-    if (_approximateJsonBytes(fields) > _limits.maxEntryBytes) {
-      fields.clear();
-      _overflowed = true;
+    if (_encodeJsonBytes(fields) > _limits.maxEntryBytes) {
+      if (fields.containsKey('prompt')) {
+        final prompt = fields.remove('prompt');
+        if (prompt is String) {
+          final baseBytes = _encodeJsonBytes(fields);
+          // `,"prompt":` adds 10 bytes inside the object, whereas
+          // `_truncatedContentBlock` counts 23 bytes of `AcpTextContent`
+          // framing around the same JSON-encoded string.
+          final remaining = _limits.maxEntryBytes - baseBytes + 13;
+          if (remaining > 0) {
+            final truncated = _truncatedContentBlock(
+              AcpTextContent(prompt),
+              remaining,
+            );
+            if (truncated is AcpTextContent) {
+              fields['prompt'] = truncated.text;
+              if (_encodeJsonBytes(fields) > _limits.maxEntryBytes) {
+                fields.remove('prompt');
+              }
+            }
+          }
+        }
+        _overflowed = true;
+      }
+      if (_encodeJsonBytes(fields) > _limits.maxEntryBytes) {
+        fields.clear();
+        _overflowed = true;
+      }
     }
     final record = AcpActivityRecord(
       order: order,
