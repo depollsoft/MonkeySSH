@@ -402,8 +402,20 @@ class MuxPartitionReorderCoordinator {
   ];
 }
 
+/// Keys a server window's row by the window's identity, not its index.
+///
+/// MonkeyMux renumbers windows when one closes, and an update sent before the
+/// renumber can arrive after it, so two windows can briefly share an index.
+/// Sibling rows must never share a key: release builds skip Flutter's
+/// duplicate-key check and orphan one of the rows in the list.
+Key muxWindowRowKey(TmuxWindow window) =>
+    ValueKey(('server-window', window.stableKey));
+
 /// Builds the server-window slivers for a single bounded `CustomScrollView`,
 /// handling both calm resting display and per-partition Arrange mode.
+///
+/// Rows returned by [rowBuilder] must be keyed with [muxWindowRowKey] so
+/// remote reorders preserve existing row elements and keyboard focus.
 List<Widget> buildMuxServerWindowSlivers({
   required ThemeData theme,
   required List<TmuxWindow> windows,
@@ -455,11 +467,21 @@ List<Widget> buildMuxServerWindowSlivers({
     );
   }
 
+  ChildIndexGetter findPartitionChildIndex(List<TmuxWindow> partition) {
+    final indexByKey = <Key, int>{
+      for (var i = 0; i < partition.length; i += 1)
+        muxWindowRowKey(partition[i]): i,
+    };
+    return (Key key) => indexByKey[key];
+  }
+
   if (!arranging) {
     return <Widget>[
       if (pinned.isNotEmpty)
         SliverList.builder(
+          key: const ValueKey('mux-pinned-window-list'),
           itemCount: pinned.length,
+          findChildIndexCallback: findPartitionChildIndex(pinned),
           itemBuilder: (context, index) =>
               buildRow(pinned, index, draggable: false),
         ),
@@ -467,7 +489,9 @@ List<Widget> buildMuxServerWindowSlivers({
         SliverToBoxAdapter(child: buildMuxPartitionDivider(theme)),
       if (unpinned.isNotEmpty)
         SliverList.builder(
+          key: const ValueKey('mux-unpinned-window-list'),
           itemCount: unpinned.length,
+          findChildIndexCallback: findPartitionChildIndex(unpinned),
           itemBuilder: (context, index) =>
               buildRow(unpinned, index, draggable: false),
         ),

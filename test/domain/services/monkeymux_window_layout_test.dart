@@ -490,6 +490,70 @@ void main() {
       expect(controller.activeServerId, 'srv-b');
     });
 
+    test('advances active server epoch on same-daemon reconnect and does not regress it', () {
+      final controller = MonkeyMuxWindowLayoutController()
+        ..applyConfirmedWindowList(
+          [_win('@1', 0, 'daemon-a-e1', active: true)],
+          serverId: 'srv-a',
+          connectionEpoch: 1,
+          orderRevision: 10,
+          stateRevision: 10,
+        );
+
+      // Reconnect to the same daemon at epoch 3.
+      final reconnected = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'daemon-a-e3', active: true)],
+        serverId: 'srv-a',
+        connectionEpoch: 3,
+        orderRevision: 12,
+        stateRevision: 12,
+      );
+      expect(reconnected.accepted, isTrue);
+
+      // Delayed frame from a previously unseen daemon at epoch 2 must be
+      // rejected rather than retiring srv-a.
+      final delayedOther = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'stale-daemon-b', active: true)],
+        serverId: 'srv-b',
+        connectionEpoch: 2,
+        orderRevision: 1,
+        stateRevision: 1,
+      );
+      expect(delayedOther.accepted, isFalse);
+      expect(controller.activeServerId, 'srv-a');
+
+      // An out-of-order epoch-1 frame from srv-a must not regress the epoch.
+      final oldSameDaemon = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'daemon-a-old', active: true)],
+        serverId: 'srv-a',
+        connectionEpoch: 1,
+        orderRevision: 11,
+        stateRevision: 11,
+      );
+      expect(oldSameDaemon.accepted, isFalse);
+
+      final delayedThird = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'stale-daemon-c', active: true)],
+        serverId: 'srv-c',
+        connectionEpoch: 2,
+        orderRevision: 1,
+        stateRevision: 1,
+      );
+      expect(delayedThird.accepted, isFalse);
+      expect(controller.activeServerId, 'srv-a');
+
+      // Subsequent fresh snapshots from srv-a remain accepted.
+      final freshA = controller.applyConfirmedWindowList(
+        [_win('@1', 0, 'daemon-a-fresh', active: true)],
+        serverId: 'srv-a',
+        connectionEpoch: 3,
+        orderRevision: 13,
+        stateRevision: 13,
+      );
+      expect(freshA.accepted, isTrue);
+      expect(controller.displayedWindows!.single.name, 'daemon-a-fresh');
+    });
+
     test('rejects lower stateRevision frames at the same orderRevision', () {
       final controller = MonkeyMuxWindowLayoutController()
         ..applyConfirmedWindowList(

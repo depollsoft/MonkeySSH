@@ -44,6 +44,7 @@ import 'terminal_overlay_focus.dart';
 import 'tmux_window_policy.dart';
 import 'tmux_window_status_badge.dart';
 
+export 'mux_window_layout_controls.dart' show muxWindowRowKey;
 export 'tmux_window_policy.dart';
 
 const _tmuxNavigatorDenseVisualDensity = VisualDensity(vertical: -2);
@@ -2543,15 +2544,6 @@ class MuxWindowPresentation {
     return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
   }
 }
-
-/// Keys a server window's row by the window's identity, not its index.
-///
-/// MonkeyMux renumbers windows when one closes, and an update sent before the
-/// renumber can arrive after it, so two windows can briefly share an index.
-/// Sibling rows must never share a key: release builds skip Flutter's
-/// duplicate-key check and orphan one of the rows in the list.
-Key muxWindowRowKey(TmuxWindow window) =>
-    ValueKey(('server-window', window.stableKey));
 
 /// Matches the focus node owned by the [MuxWindowRow] for [stableKey],
 /// working in both debug and release builds without relying on `debugLabel`.

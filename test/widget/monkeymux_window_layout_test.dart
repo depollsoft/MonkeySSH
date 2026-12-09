@@ -805,6 +805,95 @@ void main() {
     );
 
     testWidgets(
+      'preserves row element and keyboard focus across remote reorders in both pinned and unpinned partitions',
+      (tester) async {
+        final previousStrategy = FocusManager.instance.highlightStrategy;
+        FocusManager.instance.highlightStrategy =
+            FocusHighlightStrategy.alwaysTraditional;
+        addTearDown(() {
+          FocusManager.instance.highlightStrategy = previousStrategy;
+        });
+
+        final mux = _FakeLayoutMuxService([
+          _win('@1', 0, 'pin-a', active: true, pinned: true),
+          _win('@2', 1, 'pin-b', pinned: true),
+          _win('@3', 2, 'work-a'),
+          _win('@4', 3, 'work-b'),
+        ]);
+        addTearDown(mux.dispose);
+
+        await _pumpNavigatorSheet(
+          tester,
+          mux: mux,
+          backend: RemoteMuxBackend.monkeyMux,
+          initialWindows: mux.windows,
+          fromKeyboardShortcut: true,
+        );
+
+        // Move focus to pinned row @2 ("pin-b").
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        final pinnedFocusBefore = FocusManager.instance.primaryFocus;
+        expect(pinnedFocusBefore, isNotNull);
+        expect(isMuxWindowRowFocusNode(pinnedFocusBefore!, '@2'), isTrue);
+
+        // Remote client reorders the pinned partition: @2 moves to index 0.
+        mux.emitWindows([
+          _win('@2', 0, 'pin-b', pinned: true),
+          _win('@1', 1, 'pin-a', active: true, pinned: true),
+          _win('@3', 2, 'work-a'),
+          _win('@4', 3, 'work-b'),
+        ]);
+        await tester.pump();
+
+        expect(
+          identical(FocusManager.instance.primaryFocus, pinnedFocusBefore),
+          isTrue,
+        );
+
+        // Move focus into the unpinned partition to @4 ("work-b").
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        final unpinnedFocusBefore = FocusManager.instance.primaryFocus;
+        expect(unpinnedFocusBefore, isNotNull);
+        expect(isMuxWindowRowFocusNode(unpinnedFocusBefore!, '@4'), isTrue);
+
+        // Remote client reorders the unpinned partition: @4 moves before @3.
+        mux.emitWindows([
+          _win('@2', 0, 'pin-b', pinned: true),
+          _win('@1', 1, 'pin-a', active: true, pinned: true),
+          _win('@4', 2, 'work-b'),
+          _win('@3', 3, 'work-a'),
+        ]);
+        await tester.pump();
+
+        expect(
+          identical(FocusManager.instance.primaryFocus, unpinnedFocusBefore),
+          isTrue,
+        );
+
+        // Remote client unpins all pinned rows (removing the pinned sliver):
+        // keyed unpinned SliverList preserves @4's FocusNode.
+        mux.emitWindows([
+          _win('@4', 0, 'work-b'),
+          _win('@2', 1, 'pin-b'),
+          _win('@1', 2, 'pin-a', active: true),
+          _win('@3', 3, 'work-a'),
+        ]);
+        await tester.pump();
+
+        expect(
+          identical(FocusManager.instance.primaryFocus, unpinnedFocusBefore),
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
       'cancels an in-flight drag cleanly if another client reorders the partition before drop',
       (tester) async {
         final mux = _FakeLayoutMuxService([

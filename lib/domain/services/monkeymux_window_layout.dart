@@ -309,6 +309,9 @@ class MonkeyMuxWindowLayoutController {
       return true;
     }
     if (active == trimmed) {
+      if (connectionEpoch != null && connectionEpoch > _activeServerEpoch) {
+        _activeServerEpoch = connectionEpoch;
+      }
       return true;
     }
     if (connectionEpoch != null &&
