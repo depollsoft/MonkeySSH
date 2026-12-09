@@ -528,19 +528,31 @@ func TestRefreshProcessMetadataSkipsProcessStartLookupForShellsAndUnchangedAgent
 
 	origStarted := processStartedAtForMetadata
 	origVersion := detectRunningAgentVersionForMetadata
+	origImage := processImageIdentityForMetadata
 	t.Cleanup(func() {
 		processStartedAtForMetadata = origStarted
 		detectRunningAgentVersionForMetadata = origVersion
+		processImageIdentityForMetadata = origImage
 	})
 
 	var startedCalls atomic.Int32
+	var versionCalls atomic.Int32
+	var currentImage atomic.Value
+	currentImage.Store("/usr/bin/node\x00/opt/claude/2.1.50/index.js")
+	var currentVersion atomic.Value
+	currentVersion.Store("2.1.50")
+
 	fixedStart := time.Now().Add(-time.Minute).Truncate(time.Second)
 	processStartedAtForMetadata = func(pid int) time.Time {
 		startedCalls.Add(1)
 		return fixedStart
 	}
+	processImageIdentityForMetadata = func(pid int) string {
+		return currentImage.Load().(string)
+	}
 	detectRunningAgentVersionForMetadata = func(tool string, pid int, pidStarted time.Time, command string) string {
-		return "2.1.50"
+		versionCalls.Add(1)
+		return currentVersion.Load().(string)
 	}
 
 	sleepPath, err := exec.LookPath("sleep")
@@ -599,7 +611,8 @@ func TestRefreshProcessMetadataSkipsProcessStartLookupForShellsAndUnchangedAgent
 	}
 
 	// Once processCommandRecheckInterval elapses, the periodic recheck queries
-	// the start time again so exec-in-place isn't missed.
+	// the start time and image identity again. With the image unchanged, it
+	// keeps the cached version without re-probing.
 	server.mu.Lock()
 	agentWin.lastProcessMetadataRefresh = time.Now().Add(-time.Second)
 	agentWin.lastProcessStartRefresh = time.Now().Add(-processCommandRecheckInterval - time.Second)
@@ -608,4 +621,233 @@ func TestRefreshProcessMetadataSkipsProcessStartLookupForShellsAndUnchangedAgent
 	if got := startedCalls.Load(); got != 2 {
 		t.Fatalf("periodic recheck should query process start again; calls=%d", got)
 	}
+	if got := versionCalls.Load(); got != 1 {
+		t.Fatalf("unchanged image must not re-probe version; calls=%d", got)
+	}
+
+	// Dropping only the script path (e.g. Node process.title overwrite) must
+	// not trigger a false re-probe.
+	currentImage.Store("/usr/bin/node")
+	server.mu.Lock()
+	agentWin.lastProcessMetadataRefresh = time.Now().Add(-time.Second)
+	agentWin.lastProcessStartRefresh = time.Now().Add(-processCommandRecheckInterval - time.Second)
+	server.mu.Unlock()
+	server.refreshProcessMetadata(agentWin.id)
+	if got := versionCalls.Load(); got != 1 {
+		t.Fatalf("script-path erasure alone must not re-probe version; calls=%d", got)
+	}
+
+	// Exec-in-place into an updated binary/script keeps the same PID, tool, and
+	// process start time, but changes image identity -> must re-probe and
+	// refresh agentVersion.
+	currentImage.Store("/usr/bin/node\x00/opt/claude/2.1.55/index.js")
+	currentVersion.Store("2.1.55")
+	server.mu.Lock()
+	agentWin.lastProcessMetadataRefresh = time.Now().Add(-time.Second)
+	agentWin.lastProcessStartRefresh = time.Now().Add(-processCommandRecheckInterval - time.Second)
+	server.mu.Unlock()
+	server.refreshProcessMetadata(agentWin.id)
+	if got := versionCalls.Load(); got != 2 {
+		t.Fatalf("exec-in-place image change must re-probe version; calls=%d", got)
+	}
+	server.mu.Lock()
+	gotVersion := agentWin.agentVersion
+	server.mu.Unlock()
+	if gotVersion != "2.1.55" {
+		t.Fatalf("agentVersion after exec-in-place = %q, want 2.1.55", gotVersion)
+	}
+}
+
+func TestOverlappingRestartsPreserveWindowOrder(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+	})
+	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+
+	aRetired := make(chan struct{})
+	bRetired := make(chan struct{})
+	releaseA := make(chan struct{})
+	releaseB := make(chan struct{})
+
+	const (
+		bridgeA1 = "11111111111111111111111111111111"
+		bridgeA2 = "22222222222222222222222222222222"
+		bridgeB1 = "33333333333333333333333333333333"
+		bridgeB2 = "44444444444444444444444444444444"
+	)
+
+	startAcpBridgeForReplace = func(
+		ctx context.Context,
+		providerID string,
+		providerLabel string,
+		command string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		switch providerLabel {
+		case "AgentA":
+			close(aRetired)
+			<-releaseA
+			return &acpBridge{id: bridgeA2}, nil
+		case "AgentB":
+			close(bRetired)
+			<-releaseB
+			return &acpBridge{id: bridgeB2}, nil
+		default:
+			return nil, fmt.Errorf("unexpected provider %q", providerLabel)
+		}
+	}
+
+	server := newMuxServer("overlap-order")
+	t.Cleanup(server.close)
+
+	if _, err := server.createWindow(createWindowOptions{
+		name:                "A",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeA1,
+		nativeAcpProviderID: "copilot-cli",
+	}); err != nil {
+		t.Fatalf("create A: %v", err)
+	}
+	if _, err := server.createWindow(createWindowOptions{
+		name:                "B",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeB1,
+		nativeAcpProviderID: "copilot-cli",
+	}); err != nil {
+		t.Fatalf("create B: %v", err)
+	}
+	winC, err := server.createWindow(createWindowOptions{
+		name:    "C",
+		cwd:     home,
+		command: "sleep 60",
+	})
+	if err != nil {
+		t.Fatalf("create C: %v", err)
+	}
+
+	client := &controlClient{}
+	doneA := make(chan error, 1)
+	doneB := make(chan error, 1)
+
+	// Retire A first, then retire B while A is still starting its replacement.
+	go func() {
+		_, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+			ID:              "req-a",
+			Type:            "start_acp_bridge",
+			ReplaceBridgeID: bridgeA1,
+			ProviderID:      "copilot-cli",
+			Provider:        "AgentA",
+			Command:         "copilot --acp",
+			Cwd:             home,
+		})
+		doneA <- err
+	}()
+	<-aRetired
+
+	go func() {
+		_, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+			ID:              "req-b",
+			Type:            "start_acp_bridge",
+			ReplaceBridgeID: bridgeB1,
+			ProviderID:      "copilot-cli",
+			Provider:        "AgentB",
+			Command:         "copilot --acp",
+			Cwd:             home,
+		})
+		doneB <- err
+	}()
+	<-bRetired
+
+	// Complete A before B (previously produced [B', A', C] because both saved
+	// array position 0 after earlier windows were retired).
+	close(releaseA)
+	if err := <-doneA; err != nil {
+		t.Fatalf("replace A failed: %v", err)
+	}
+	close(releaseB)
+	if err := <-doneB; err != nil {
+		t.Fatalf("replace B failed: %v", err)
+	}
+
+	snaps := server.snapshots()
+	if len(snaps) != 3 {
+		t.Fatalf("window count = %d, want 3", len(snaps))
+	}
+	if snaps[0].Name != "A" || snaps[0].Index != 0 || snaps[0].NativeAcpBridgeID != bridgeA2 ||
+		snaps[1].Name != "B" || snaps[1].Index != 1 || snaps[1].NativeAcpBridgeID != bridgeB2 ||
+		snaps[2].ID != winC.id || snaps[2].Index != 2 {
+		t.Fatalf("overlapping replacements reordered windows: %+v", snaps)
+	}
+}
+
+func TestRestartRejectedAfterDeferredExitClosesSoleWindow(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origEnrich := enrichRestoreForRestart
+	t.Cleanup(func() {
+		enrichRestoreForRestart = origEnrich
+	})
+
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("look up sleep: %v", err)
+	}
+
+	server := newMuxServer("rejected-deferred-exit")
+	t.Cleanup(server.close)
+
+	win, err := server.createWindow(createWindowOptions{
+		name: "plain-shell",
+		cwd:  home,
+		args: []string{sleepPath, "60"},
+	})
+	if err != nil {
+		t.Fatalf("create sole window: %v", err)
+	}
+
+	enrichRestoreForRestart = func(restore *serverRestore) {
+		// Kill the sole window's process during resume discovery so
+		// markWindowClosed observes window.restarting == true and defers close
+		// via exitedDuringRestart.
+		server.mu.Lock()
+		proc := win.proc
+		server.mu.Unlock()
+		if proc != nil {
+			proc.Hangup()
+		}
+		waitUntil(t, 3*time.Second, 10*time.Millisecond, func() bool {
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			return win.exitedDuringRestart
+		}, func() {
+			t.Error("timed out waiting for deferred exit during resume discovery")
+		})
+	}
+
+	if _, err := server.restartWindow(win.id, false); err == nil {
+		t.Fatal("expected non-resumable restartWindow to be rejected")
+	}
+
+	waitUntil(t, 3*time.Second, 10*time.Millisecond, func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return server.closed && len(server.windows) == 0
+	}, func() {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		t.Fatalf("sole dead window remained open after rejected restart: closed=%v windows=%d",
+			server.closed, len(server.windows))
+	})
 }

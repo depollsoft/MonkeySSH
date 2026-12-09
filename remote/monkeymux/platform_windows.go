@@ -757,6 +757,10 @@ func processExecutablePath(pid int) string {
 	return queryWindowsProcessExecutable(pid)
 }
 
+func processExecutableIdentity(pid int) string {
+	return processExecutablePath(pid)
+}
+
 func processGroupAlive(pgid int) bool { return false }
 
 // processIDAlive reports whether a process with this pid exists. An access

@@ -39,13 +39,22 @@ func (w *muxWindow) agentResumableSnapshotLocked() *bool {
 	return &resumable
 }
 
-func (s *muxServer) windowPositionLocked(target *muxWindow) int {
-	for i, candidate := range s.windows {
-		if candidate == target {
-			return i
+func (s *muxServer) ensureWindowOrdersLocked() {
+	for _, candidate := range s.windows {
+		if candidate.order == 0 {
+			s.nextWindowOrder++
+			candidate.order = s.nextWindowOrder
 		}
 	}
-	return len(s.windows)
+}
+
+func (s *muxServer) windowOrderLocked(target *muxWindow) uint64 {
+	s.ensureWindowOrdersLocked()
+	if target != nil && target.order != 0 {
+		return target.order
+	}
+	s.nextWindowOrder++
+	return s.nextWindowOrder
 }
 
 func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowState {
@@ -164,6 +173,11 @@ func (s *muxServer) activateFallbackAfterFailedReplace(removedWindowID string, w
 	}
 }
 
+var enrichRestoreForRestart = func(restore *serverRestore) {
+	enrichRestoreWithAgentSessionIDs(restore)
+	enrichRestoreWithAgentCommandLines(restore)
+}
+
 // restartWindow gracefully stops a resumable terminal window's running process
 // and relaunches it in the same slot using the currently installed agent binary.
 func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWindow, error) {
@@ -208,20 +222,25 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	if len(resumeCandidates) > 0 {
 		restore.Windows[0].ProgramResume = chooseProgramResume(resumeCandidates)
 	}
-	enrichRestoreWithAgentSessionIDs(restore)
-	enrichRestoreWithAgentCommandLines(restore)
+	enrichRestoreForRestart(restore)
 
 	target := restore.Windows[0]
 	targetTool := agentToolForRestore(target)
 	resumable := programResumeForRestore(target, targetTool) != nil ||
 		(targetTool != "" && agentToolResumable(targetTool) && strings.TrimSpace(target.AgentSessionID) != "")
 	if !resumable {
+		exited := false
 		s.mu.Lock()
 		if current := s.windowByIDLocked(windowID); current == window && !current.closed {
 			current.restarting = false
 			current.closing = false
+			exited = current.exitedDuringRestart
+			current.exitedDuringRestart = false
 		}
 		s.mu.Unlock()
+		if exited {
+			s.markWindowClosed(windowID)
+		}
 		return nil, errors.New("window is not resumable")
 	}
 
@@ -234,7 +253,7 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 		s.attachMu.Unlock()
 		return nil, fmt.Errorf("window %q not found", windowID)
 	}
-	oldPos := s.windowPositionLocked(window)
+	oldOrder := s.windowOrderLocked(window)
 	wasActive := s.activeID == window.id
 	foregroundGroups := shutdownForegroundGroups([]*muxWindow{window})
 	var gracefulShutdown func(time.Time)
@@ -272,13 +291,13 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 		killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
 	}
 
-	options.insertAt = &oldPos
+	options.replaceOrder = oldOrder
 	options.activateOnlyIfNoActive = true
 	newWindow, err := s.createWindow(options)
 	if err != nil && options.programResume != nil {
 		target.ProgramResume = nil
 		options = createWindowOptionsForRestore(target, startInYoloMode)
-		options.insertAt = &oldPos
+		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 		newWindow, err = s.createWindow(options)
 	}
@@ -425,7 +444,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 
 	var (
 		hasOldWindow bool
-		oldPos       int
+		oldOrder     uint64
 		wasActive    bool
 		oldProc      muxProcess
 		oldPty       muxPty
@@ -440,7 +459,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		}
 		if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
 			hasOldWindow = true
-			oldPos = s.windowPositionLocked(current)
+			oldOrder = s.windowOrderLocked(current)
 			wasActive = s.activeID == current.id
 			oldWindowName = firstNonEmptyString(current.name, request.Provider)
 			oldProc = current.proc
@@ -497,7 +516,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		nativeAcpProviderID: request.ProviderID,
 	}
 	if hasOldWindow {
-		options.insertAt = &oldPos
+		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 	}
 	window, err := s.createWindow(options)

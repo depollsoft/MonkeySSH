@@ -43,6 +43,10 @@ func processExecutablePath(pid int) string {
 	return parseProcArgs2ExecPath(data)
 }
 
+func processExecutableIdentity(pid int) string {
+	return processExecutablePath(pid)
+}
+
 // parseProcArgs2ExecPath reads the NUL-terminated executable path right after
 // argc in a kern.procargs2 buffer.
 func parseProcArgs2ExecPath(data []byte) string {

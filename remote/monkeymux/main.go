@@ -981,6 +981,10 @@ type muxServer struct {
 	// idleShutdownDeferred records that the last window closed while a start
 	// was pending; that start failing re-runs the idle shutdown decision.
 	idleShutdownDeferred bool
+	// nextWindowOrder assigns strictly increasing stable ordering tokens to
+	// windows so overlapping in-place restarts always restore each replacement
+	// to its original relative slot regardless of completion order.
+	nextWindowOrder uint64
 	// replacingBridges tracks native ACP bridge IDs whose in-place replacement
 	// is currently running, guarded by mu. Keeping this independent of window
 	// membership prevents a second replacement request from racing after the
@@ -1016,6 +1020,7 @@ type muxWindow struct {
 	nativeResponse            nativeConsoleResponseFilter
 	id                        string
 	index                     int
+	order                     uint64
 	name                      string
 	cwd                       string
 	command                   string
@@ -1035,6 +1040,7 @@ type muxWindow struct {
 	agentVersionTool          string
 	agentVersionPid           int
 	agentVersionStarted       time.Time
+	agentVersionImage         string
 	agentVersionProbed        bool
 	agentSessionPersisted     bool
 	agentSessionPersistedKey  string
@@ -5360,10 +5366,11 @@ type createWindowOptions struct {
 	// programResume starts the window with a command reported through
 	// OSC 7577 instead of command.
 	programResume *programResumeState
-	// insertAt and activateOnlyIfNoActive let in-place restarts keep the
-	// replaced window's slot without stealing focus if the user switched to
-	// another window while the restart was in flight.
-	insertAt               *int
+	// replaceOrder and activateOnlyIfNoActive let in-place restarts keep the
+	// replaced window's stable relative slot across overlapping restarts
+	// without stealing focus if the user switched to another window while the
+	// restart was in flight.
+	replaceOrder           uint64
 	activateOnlyIfNoActive bool
 }
 
@@ -5547,10 +5554,19 @@ func (s *muxServer) createWindowWithStarter(
 	s.pendingWindowStarts.Done() // Transfer ownership to the watchers under s.mu.
 	s.idleShutdownDeferred = false
 	s.nextID++
+	s.ensureWindowOrdersLocked()
+	windowOrder := options.replaceOrder
+	if windowOrder == 0 {
+		s.nextWindowOrder++
+		windowOrder = s.nextWindowOrder
+	} else if windowOrder > s.nextWindowOrder {
+		s.nextWindowOrder = windowOrder
+	}
 	window := &muxWindow{
 		agentSessionWatch:         sessionWatch,
 		id:                        fmt.Sprintf("@%d", s.nextID),
 		index:                     len(s.windows),
+		order:                     windowOrder,
 		name:                      name,
 		cwd:                       cwd,
 		command:                   filepath.Base(cmd.Path),
@@ -5604,21 +5620,21 @@ func (s *muxServer) createWindowWithStarter(
 			accepted: 1,
 		}}
 	}
-	if options.insertAt != nil {
-		pos := *options.insertAt
-		if pos < 0 {
-			pos = 0
-		}
-		if pos > len(s.windows) {
-			pos = len(s.windows)
+	if options.replaceOrder != 0 {
+		pos := len(s.windows)
+		for i, candidate := range s.windows {
+			if candidate.order > window.order {
+				pos = i
+				break
+			}
 		}
 		s.windows = append(s.windows, nil)
 		copy(s.windows[pos+1:], s.windows[pos:])
 		s.windows[pos] = window
-		s.reindexWindowsLocked()
 	} else {
 		s.windows = append(s.windows, window)
 	}
+	s.reindexWindowsLocked()
 	// The pty started with the cell size known then; a client may have
 	// reported another one while the program was starting.
 	if window.setCellPixelSize(s.cellWidthPx, s.cellHeightPx) {
@@ -17465,6 +17481,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	prevVersionTool := w.agentVersionTool
 	prevVersionPid := w.agentVersionPid
 	prevVersionStarted := w.agentVersionStarted
+	prevVersionImage := w.agentVersionImage
 	prevStartRefresh := w.lastProcessStartRefresh
 	prevPersistedKey := w.agentSessionPersistedKey
 	prevPersisted := w.agentSessionPersisted
@@ -17489,6 +17506,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	}
 	sessionTitle := w.readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID, now)
 	var pidStarted time.Time
+	var pidImage string
 	sessions := agentRegistry[tool].sessions
 	needPeriodicFallback := bridgeID == "" &&
 		tool != "" &&
@@ -17506,11 +17524,13 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 			now.Sub(prevStartRefresh) >= processCommandRecheckInterval
 		if !needStartLookup {
 			pidStarted = prevVersionStarted
+			pidImage = prevVersionImage
 		} else {
 			pidStarted = processStartedAtForMetadata(pgrp)
 			if pidStarted.IsZero() && pgrp == procPid {
 				pidStarted = windowCreatedAt
 			}
+			pidImage = processImageIdentityForMetadata(pgrp)
 		}
 	}
 	if needPeriodicFallback && !pidStarted.IsZero() {
@@ -17521,12 +17541,28 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	if bridgeID == "" {
 		if tool == "" || pgrp <= 0 {
 			shouldUpdateVersion = prevVersionProbed || prevVersionTool != "" || prevVersionPid != 0
-		} else if !prevVersionProbed ||
-			prevVersionTool != tool ||
-			prevVersionPid != pgrp ||
-			!prevVersionStarted.Equal(pidStarted) {
-			probedVersion = detectRunningAgentVersionForMetadata(tool, pgrp, pidStarted, command)
-			shouldUpdateVersion = true
+		} else {
+			sameProcess := prevVersionProbed &&
+				prevVersionTool == tool &&
+				prevVersionPid == pgrp &&
+				prevVersionStarted.Equal(pidStarted)
+			// An exec-in-place upgrade preserves PID and start timestamp but
+			// changes the running executable or script identity. Ignore a
+			// script-path drop alone (when a runtime like Node overwrites its
+			// cmdline via process.title without replacing the executable).
+			imageChanged := sameProcess &&
+				prevVersionImage != "" &&
+				pidImage != "" &&
+				prevVersionImage != pidImage &&
+				!strings.HasPrefix(prevVersionImage, pidImage+"\x00")
+			if !sameProcess || imageChanged {
+				versionRefTime := pidStarted
+				if imageChanged {
+					versionRefTime = now
+				}
+				probedVersion = detectRunningAgentVersionForMetadata(tool, pgrp, versionRefTime, command)
+				shouldUpdateVersion = true
+			}
 		}
 	}
 	persistedKey := ""
@@ -17572,6 +17608,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 			w.agentVersionTool = ""
 			w.agentVersionPid = 0
 			w.agentVersionStarted = time.Time{}
+			w.agentVersionImage = ""
 			w.agentVersionProbed = false
 			w.lastProcessStartRefresh = time.Time{}
 		} else {
@@ -17579,12 +17616,16 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 			w.agentVersionTool = tool
 			w.agentVersionPid = pgrp
 			w.agentVersionStarted = pidStarted
+			w.agentVersionImage = pidImage
 			w.agentVersionProbed = true
 			if needStartLookup {
 				w.lastProcessStartRefresh = now
 			}
 		}
 	} else if needStartLookup && bridgeID == "" && tool != "" && pgrp > 0 {
+		if w.agentVersionImage == "" && pidImage != "" {
+			w.agentVersionImage = pidImage
+		}
 		w.lastProcessStartRefresh = now
 	}
 	if persistedChecked && w.agentSessionID == sessionID && w.agentToolLocked() == tool {

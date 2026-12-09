@@ -146,6 +146,65 @@ func TestProbeBinaryAgentVersionModTimeGuard(t *testing.T) {
 	}
 }
 
+func TestProbeBinaryAgentVersionSymlinkRetargetGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks and shell scripts are unix-only in this test")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, ".local", "bin")
+	versionDir := filepath.Join(root, ".local", "share", "claude", "versions", "2.1.55")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(versionDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetBin := filepath.Join(versionDir, "claude")
+	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho '2.1.55 (Claude Code)'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate the target binary to simulate an extracted release archive
+	// whose file mtime predates launch, while the launcher symlink itself was
+	// retargeted after the running process started.
+	oldTargetTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(targetBin, oldTargetTime, oldTargetTime); err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(binDir, "claude")
+	if err := os.Symlink(targetBin, launcher); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	startedBeforeUpgrade := time.Now().Add(-time.Minute)
+	startedAfterUpgrade := time.Now().Add(time.Minute)
+
+	// Launcher symlink retargeted after launch must NOT stamp 2.1.55 onto the
+	// older running process, whether resolved by explicit symlink path or PATH.
+	if got := probeBinaryAgentVersion("claude", launcher, startedBeforeUpgrade); got != "" {
+		t.Fatalf("retargeted symlink path returned %q, want empty", got)
+	}
+	if got := probeBinaryAgentVersion("claude", "claude", startedBeforeUpgrade); got != "" {
+		t.Fatalf("PATH lookup through retargeted symlink returned %q, want empty", got)
+	}
+
+	// Process started AFTER the symlink/binary were installed resolves 2.1.55
+	// directly from the versioned target path.
+	if got := probeBinaryAgentVersion("claude", launcher, startedAfterUpgrade); got != "2.1.55" {
+		t.Fatalf("symlink installed before launch returned %q, want 2.1.55", got)
+	}
+	if got := probeBinaryAgentVersion("claude", "claude", startedAfterUpgrade); got != "2.1.55" {
+		t.Fatalf("PATH lookup installed before launch returned %q, want 2.1.55", got)
+	}
+
+	// A direct path known to belong to the running process (such as from
+	// /proc/<pid>/exe or kern.procargs2) still extracts its version directly.
+	directRunningPath := filepath.Join(root, ".local", "share", "claude", "versions", "2.1.50", "claude")
+	if got := probeBinaryAgentVersion("claude", directRunningPath, startedBeforeUpgrade); got != "2.1.50" {
+		t.Fatalf("direct running process path returned %q, want 2.1.50", got)
+	}
+}
+
 func TestWindowAgentResumableLocked(t *testing.T) {
 	t.Parallel()
 	w := &muxWindow{

@@ -4,11 +4,13 @@ package main
 
 import (
 	"cmp"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -28,6 +30,24 @@ func processExecutablePath(pid int) string {
 		return ""
 	}
 	return strings.TrimSuffix(target, " (deleted)")
+}
+
+// processExecutableIdentity returns the executable path and kernel dev:ino of
+// /proc/<pid>/exe so exec-in-place into a replaced binary at the same path
+// invalidates cached version metadata while an on-disk upgrade of a running
+// process keeps its inode unchanged.
+func processExecutableIdentity(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	exePath := filepath.Join("/proc", strconv.Itoa(pid), "exe")
+	target, _ := os.Readlink(exePath)
+	target = strings.TrimSuffix(target, " (deleted)")
+	var stat syscall.Stat_t
+	if err := syscall.Stat(exePath, &stat); err == nil {
+		return fmt.Sprintf("%s\x00%d:%d", target, stat.Dev, stat.Ino)
+	}
+	return target
 }
 
 // processCommandLine returns a process's argument vector as /proc records it,

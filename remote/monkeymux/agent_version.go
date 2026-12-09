@@ -39,6 +39,83 @@ var (
 // process running in a terminal window. Tests override it.
 var detectRunningAgentVersionForMetadata = detectRunningAgentVersion
 
+// processImageIdentityForMetadata identifies the executable (and script path
+// for generic runtimes) running in pgrp so periodic metadata rechecks detect
+// exec-in-place upgrades that keep the same PID and start timestamp. Tests
+// override it.
+var processImageIdentityForMetadata = processImageIdentity
+
+func processImageIdentity(pgrp int) string {
+	if pgrp <= 0 {
+		return ""
+	}
+	exeID := processExecutableIdentity(pgrp)
+	exePath := processExecutablePath(pgrp)
+	if exeID == "" && exePath == "" {
+		return ""
+	}
+	if isGenericRuntimeCommandName(cleanProcessCommandName(exePath)) {
+		argv := processCommandLine(pgrp)
+		limit := min(len(argv), 4)
+		for i := 1; i < limit; i++ {
+			if looksLikeScriptOrExecutablePath(argv[i]) {
+				return exeID + "\x00" + argv[i]
+			}
+		}
+	}
+	return exeID
+}
+
+// pathOrSymlinkModifiedAfter reports whether any symlink component along path
+// (including intermediate directory symlinks and multi-hop symlink targets) was
+// modified after deadline.
+func pathOrSymlinkModifiedAfter(path string, deadline time.Time) bool {
+	if path == "" || deadline.IsZero() {
+		return false
+	}
+	cur := filepath.Clean(path)
+	for hops := 0; hops < 16; hops++ {
+		if ancestorSymlinkModifiedAfter(cur, deadline) {
+			return true
+		}
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return false
+		}
+		if info.ModTime().After(deadline) {
+			return true
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		cur = filepath.Clean(target)
+	}
+	return false
+}
+
+func ancestorSymlinkModifiedAfter(path string, deadline time.Time) bool {
+	dir := filepath.Dir(path)
+	for dir != "" && dir != "." && dir != string(filepath.Separator) {
+		info, err := os.Lstat(dir)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 && info.ModTime().After(deadline) {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return false
+}
+
 // agentToolResumable reports whether MonkeyMux knows how to resume a saved
 // session for tool when restarting a terminal window.
 func agentToolResumable(tool string) bool {
@@ -162,6 +239,9 @@ func readNpmPackageVersionForPath(
 	if scriptPath == "" || packageName == "" {
 		return "", false
 	}
+	if !pidStarted.IsZero() && pathOrSymlinkModifiedAfter(scriptPath, pidStarted.Add(agentVersionModTimeGrace)) {
+		return "", true
+	}
 	resolved, err := filepath.EvalSymlinks(scriptPath)
 	if err != nil {
 		resolved = scriptPath
@@ -251,6 +331,8 @@ func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Tim
 	if tool == "" || executable == "" {
 		return ""
 	}
+	// Paths that directly encode the version (for example from /proc/<pid>/exe
+	// or kern.procargs2) belong to the running process and need no disk check.
 	if version := extractAgentVersionFromPath(tool, executable); version != "" {
 		return version
 	}
@@ -262,9 +344,22 @@ func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Tim
 		}
 		path = lookedUp
 	}
+	if !pidStarted.IsZero() && pathOrSymlinkModifiedAfter(path, pidStarted.Add(agentVersionModTimeGrace)) {
+		return ""
+	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		resolved = path
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	// Do not stamp a binary upgraded after this process started onto the older
+	// running process, including when PATH/symlink resolution follows an
+	// updated launcher into a newer versioned install directory.
+	if !pidStarted.IsZero() && info.ModTime().After(pidStarted.Add(agentVersionModTimeGrace)) {
+		return ""
 	}
 	if version := extractAgentVersionFromPath(tool, resolved); version != "" {
 		return version
@@ -275,15 +370,6 @@ func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Tim
 		} else if version != "" {
 			return version
 		}
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || info.IsDir() {
-		return ""
-	}
-	// Do not stamp a binary upgraded after this process started onto the older
-	// running process.
-	if !pidStarted.IsZero() && info.ModTime().After(pidStarted.Add(agentVersionModTimeGrace)) {
-		return ""
 	}
 	cacheKey := agentBinaryVersionCacheKey{
 		tool:        tool,
