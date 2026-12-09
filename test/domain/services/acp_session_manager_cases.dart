@@ -1017,6 +1017,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       'restarts the agent on a fresh bridge after a terminal sign-in',
       () async {
         final key = await startCopilot();
+        await manager.prompt(key, const [AcpTextContent('hello')]);
         final restarted = await manager.restartAfterSignIn(key);
 
         expect(restarted, isA<AcpSessionLaunchStarted>());
@@ -1036,6 +1037,24 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(manager.state.selectedKey, next.value);
       },
     );
+
+    test('starts a fresh session on restart after sign-in when no messages were sent', () async {
+      final key = await startCopilot();
+      final restarted = await manager.restartAfterSignIn(key);
+
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      final next = (restarted as AcpSessionLaunchStarted).key;
+      expect(next.bridgeId, isNot(key.bridgeId));
+      expect(connector.stoppedBridges, [key.bridgeId]);
+      expect(connector.startedBridges, hasLength(2));
+      final server = connector.servers[next.bridgeId]!;
+      expect(server.methods, contains('initialize'));
+      expect(server.methods, contains('session/new'));
+      expect(server.methods, isNot(contains('session/load')));
+      expect(manager.state.byKeyValue(key.value), isNull);
+      expect(manager.state.byKeyValue(next.value)!.isLive, isTrue);
+      expect(manager.state.selectedKey, next.value);
+    });
 
     test(
       'stops a bridge for sign-in only when no live session uses it',

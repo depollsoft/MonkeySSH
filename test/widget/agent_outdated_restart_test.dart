@@ -310,6 +310,48 @@ void main() {
     );
 
     testWidgets(
+      '/restart follows provisional key to a fresh session id for empty sessions',
+      (tester) async {
+        final oldKey = _key(sessionId: 'sess-empty');
+        const nextBridgeId = 'fedcba9876543210fedcba9876543210';
+        final provisionalKey = _key(bridgeId: nextBridgeId, sessionId: '');
+        final finalKey = _key(bridgeId: nextBridgeId, sessionId: 'sess-fresh');
+        final gate = Completer<void>();
+        final manager = FakeAcpSessionManager(sessions: [_session(key: oldKey)])
+          ..restartPublishedKey = provisionalKey
+          ..restartSessionGate = gate
+          ..restartSessionState = _session(key: finalKey, version: '0.0.415');
+        final changed = <AcpSessionKey>[];
+        final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
+
+        await tester.pumpWidget(
+          _wrapChat(
+            manager,
+            key: oldKey,
+            embedded: true,
+            onSessionChanged: changed.add,
+            onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await _sendDraft(tester, '/restart');
+        await tester.pump();
+
+        expect(rekeyed, [(oldKey, provisionalKey)]);
+        expect(changed, isEmpty);
+
+        gate.complete();
+        await tester.pumpAndSettle();
+
+        expect(manager.restartedSessions, [oldKey]);
+        expect(rekeyed, [(oldKey, provisionalKey), (provisionalKey, finalKey)]);
+        expect(changed, isEmpty);
+        expect(find.text('Restarted Copilot CLI (0.0.415).'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
       '/restart failure after publish shows setup failure with retry on new key',
       (tester) async {
         final oldKey = _key();

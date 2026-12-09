@@ -1919,11 +1919,9 @@ class AcpSessionManager {
     // Prevent prompts from racing into the stopping controller before the
     // bridge shuts down.
     controller._replacementSessionId = key.acpSessionId;
-    final state = controller.state;
     final cwd = controller._cwd;
     final workspace = controller._workspace;
     final permissionPolicy = controller._permissionPolicy;
-    final previousTitle = state.title?.trim();
     _diagnostics.info(
       'acp.manager',
       'restart_session',
@@ -1970,6 +1968,13 @@ class AcpSessionManager {
       var replacementStarted = false;
       try {
         final AcpSessionLaunchResult restarted;
+        var startFreshSession =
+            key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
+        var fallbackToFreshSessionOnMissing =
+            !startFreshSession && controller.canFallbackToFreshSessionOnMissing;
+        var previousTitle = startFreshSession
+            ? null
+            : controller.state.title?.trim();
         if (replaceInPlace) {
           restarted = await _replaceBridgeAndSession(
             key: key,
@@ -1983,6 +1988,8 @@ class AcpSessionManager {
             reservation: reservation,
             refreshBridgeExecutable: !refreshedExecutable,
             recheckBeforeSuspend: () => checkPreconditions()?.value,
+            startFreshSession: startFreshSession,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
           );
         } else {
           try {
@@ -2000,6 +2007,14 @@ class AcpSessionManager {
             reservation.release();
             return failure.value;
           }
+          startFreshSession =
+              key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
+          fallbackToFreshSessionOnMissing =
+              !startFreshSession &&
+              controller.canFallbackToFreshSessionOnMissing;
+          previousTitle = startFreshSession
+              ? null
+              : controller.state.title?.trim();
           try {
             await _stopAll([key], waitForRemoteBridgeExit: true);
           } on Object catch (error) {
@@ -2012,18 +2027,22 @@ class AcpSessionManager {
             launch: restart,
             cwd: cwd,
             confirmInstall: null,
-            existingSessionId: key.acpSessionId,
+            existingSessionId: startFreshSession ? null : key.acpSessionId,
             permissionPolicy: permissionPolicy,
             workspace: workspace,
             chooseAuthentication: chooseAuthentication,
             onSessionPublished: onSessionPublished,
             reservation: reservation,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
           );
         }
         if (restarted case AcpSessionLaunchStarted(key: final nextKey)) {
           replacementStarted = true;
           final resumed = _controllers[nextKey.value];
-          if (resumed != null &&
+          final startedFresh =
+              startFreshSession || (resumed?._fellBackToFreshSession ?? false);
+          if (!startedFresh &&
+              resumed != null &&
               previousTitle != null &&
               previousTitle.isNotEmpty &&
               (resumed.state.title?.trim().isEmpty ?? true)) {
@@ -2034,7 +2053,11 @@ class AcpSessionManager {
           _diagnostics.info(
             'acp.manager',
             'session_restarted',
-            fields: {'hostId': key.hostId, 'inPlace': replaceInPlace},
+            fields: {
+              'hostId': key.hostId,
+              'inPlace': replaceInPlace,
+              'freshSession': startedFresh,
+            },
           );
         }
         return restarted;
@@ -2197,6 +2220,10 @@ class AcpSessionManager {
       var replacementStarted = false;
       try {
         final AcpSessionLaunchResult restarted;
+        var startFreshSession =
+            key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
+        var fallbackToFreshSessionOnMissing =
+            !startFreshSession && controller.canFallbackToFreshSessionOnMissing;
         if (replaceInPlace) {
           restarted = await _replaceBridgeAndSession(
             key: key,
@@ -2206,6 +2233,8 @@ class AcpSessionManager {
             permissionPolicy: permissionPolicy,
             workspace: workspace,
             reservation: reservation,
+            startFreshSession: startFreshSession,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
           );
         } else {
           try {
@@ -2226,6 +2255,11 @@ class AcpSessionManager {
                   : _untrackedSessionError,
             );
           }
+          startFreshSession =
+              key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
+          fallbackToFreshSessionOnMissing =
+              !startFreshSession &&
+              controller.canFallbackToFreshSessionOnMissing;
           try {
             await _stopAll([key], waitForRemoteBridgeExit: true);
           } on Object catch (error) {
@@ -2238,10 +2272,11 @@ class AcpSessionManager {
             launch: restart,
             cwd: cwd,
             confirmInstall: null,
-            existingSessionId: key.acpSessionId,
+            existingSessionId: startFreshSession ? null : key.acpSessionId,
             permissionPolicy: permissionPolicy,
             workspace: workspace,
             reservation: reservation,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
           );
         }
         if (restarted is AcpSessionLaunchStarted) {
@@ -3377,6 +3412,8 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool refreshBridgeExecutable = true,
     AcpSessionLaunchResult? Function()? recheckBeforeSuspend,
+    bool startFreshSession = false,
+    bool fallbackToFreshSessionOnMissing = false,
   }) async {
     final Object connector = _connector;
     if (connector is! AcpInPlaceBridgeReplacementConnector) {
@@ -3396,7 +3433,9 @@ class AcpSessionManager {
       final startedAt = _clock();
       final resumeResolver = acpBuiltinProviderForId(launch.providerId)
           ?.resolveLegacyResumeSessionId;
-      final sessionId = resumeResolver != null && key.acpSessionId.isNotEmpty
+      final sessionId = startFreshSession || key.acpSessionId.isEmpty
+          ? null
+          : resumeResolver != null
           ? await _resolveLegacyResumeSessionId(
               key.hostId,
               key.acpSessionId,
@@ -3533,6 +3572,8 @@ class AcpSessionManager {
           workspace: workspace,
           onSessionPublished: onSessionPublished,
           reservation: reservation,
+          fallbackToFreshSessionOnMissing:
+              sessionId != null && fallbackToFreshSessionOnMissing,
         );
       } finally {
         reservation.release();
@@ -3684,6 +3725,7 @@ class AcpSessionManager {
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
+    bool fallbackToFreshSessionOnMissing = false,
   }) async {
     try {
       return await _startBridgeAndOpen(
@@ -3698,6 +3740,7 @@ class AcpSessionManager {
         chooseAuthentication: chooseAuthentication,
         onSessionPublished: onSessionPublished,
         reservation: reservation,
+        fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
       );
     } finally {
       reservation?.release();
@@ -3716,6 +3759,7 @@ class AcpSessionManager {
     required AcpAuthenticationChooser? chooseAuthentication,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
+    bool fallbackToFreshSessionOnMissing = false,
   }) async {
     final startedAt = _clock();
     final resumeResolver = acpBuiltinProviderForId(launch.providerId)
@@ -3775,6 +3819,8 @@ class AcpSessionManager {
       unarchiveFirst: unarchiveFirst,
       onSessionPublished: onSessionPublished,
       reservation: reservation,
+      fallbackToFreshSessionOnMissing:
+          sessionId != null && fallbackToFreshSessionOnMissing,
     );
   }
 
@@ -3800,6 +3846,7 @@ class AcpSessionManager {
     _SlotReservation? reservation,
     ({String? value})? selectionBaseline,
     _BackgroundAttach? background,
+    bool fallbackToFreshSessionOnMissing = false,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
@@ -3845,6 +3892,7 @@ class AcpSessionManager {
       // history load as one opened on a new bridge.
       freshBridge: startedBridge || loadStoredSession,
       unarchiveBeforeEstablish: unarchiveFirst,
+      fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
       detachedTurnPollInterval: _detachedTurnPollInterval,
       openedByUser: selectOnSuccess,
     ).._acquireLease(attachment);
@@ -4017,6 +4065,9 @@ class AcpSessionManager {
       // approves now, from a folder it allows, as a new launch would.
       final builtin = isAcpAppDefinedProviderId(launch.providerId);
       final pendingUnarchive = controller.needsUnarchiveBeforeEstablish;
+      final retrySessionId = controller._fellBackToFreshSession
+          ? null
+          : existingSessionId;
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -4037,7 +4088,7 @@ class AcpSessionManager {
                         launch: launch,
                         cwd: cwd,
                         workspace: workspace,
-                        existingSessionId: existingSessionId,
+                        existingSessionId: retrySessionId,
                         permissionPolicy: permissionPolicy,
                         confirmInstall: null,
                         chooseAuthentication: chooseAuthentication,
@@ -4052,7 +4103,7 @@ class AcpSessionManager {
                         permissionPolicy: permissionPolicy,
                         replace: replace,
                         chooseAuthentication: chooseAuthentication,
-                        existingSessionId: existingSessionId,
+                        existingSessionId: retrySessionId,
                         workspace: workspace.options,
                         unarchiveFirst: pendingUnarchive,
                         onSessionPublished: onSessionPublished,
@@ -4076,7 +4127,7 @@ class AcpSessionManager {
                   workspace: workspace.options,
                   onSessionPublished: onSessionPublished,
                 ),
-          existingSessionId: existingSessionId,
+          existingSessionId: retrySessionId,
         );
       while (_setupFailures.length > _maxSetupFailures) {
         _setupFailures.remove(_setupFailures.keys.first);
@@ -4132,13 +4183,15 @@ class AcpSessionManager {
         _resolveSetupFailure(previousPublishedKey ?? key.value);
         if (background?.adopted ?? false) controller.openedByUser = true;
         if (controller.openedByUser) await _recordRecent(controller.state);
+        final isReconnect =
+            existingSessionId != null && !controller._fellBackToFreshSession;
         _diagnostics.info(
           'acp.manager',
           'session_open',
           fields: {
             'hostId': hostId,
             'bridgeId': bridgeId,
-            'reconnect': existingSessionId != null,
+            'reconnect': isReconnect,
             if (bridgeStartedAt != null)
               'startMs': _clock().difference(bridgeStartedAt).inMilliseconds,
           },
@@ -4146,7 +4199,7 @@ class AcpSessionManager {
         if (selectOnSuccess) {
           _telemetry.sessionOpened(
             providerCategory: launch.providerId,
-            isReconnect: existingSessionId != null,
+            isReconnect: isReconnect,
           );
         }
         return AcpSessionLaunchStarted(key);
@@ -6517,6 +6570,7 @@ class _SessionController {
     required bool freshBridge,
     required Duration detachedTurnPollInterval,
     bool unarchiveBeforeEstablish = false,
+    bool fallbackToFreshSessionOnMissing = false,
     this.openedByUser = true,
   }) : _manager = manager,
        _providerLabel = providerLabel,
@@ -6528,6 +6582,7 @@ class _SessionController {
        _permissionPolicy = permissionPolicy,
        _freshBridge = freshBridge,
        _unarchiveBeforeEstablish = unarchiveBeforeEstablish,
+       _fallbackToFreshSessionOnMissing = fallbackToFreshSessionOnMissing,
        _detachedTurnPollInterval = detachedTurnPollInterval;
 
   final AcpSessionManager _manager;
@@ -6581,10 +6636,54 @@ class _SessionController {
       _permissionPolicy == AcpPermissionPolicy.yolo;
   bool _freshBridge;
   bool _unarchiveBeforeEstablish;
+  final bool _fallbackToFreshSessionOnMissing;
+  var _startedEmptyWithoutHistory = false;
+  var _loadedHistoryCleanly = false;
+  var _hadPromptSubmission = false;
+  var _fellBackToFreshSession = false;
 
   /// Whether this controller still needs `session/unarchive` before
   /// establishing its stored session.
   bool get needsUnarchiveBeforeEstablish => _unarchiveBeforeEstablish;
+
+  /// Whether this session is confirmed to have had no messages or conversation
+  /// activity, so restarting its agent process should start a fresh session
+  /// directly instead of trying to resume an unpersisted session ID.
+  bool get isConfirmedEmptyForRestart =>
+      _startedEmptyWithoutHistory &&
+      !_hadPromptSubmission &&
+      !_historyRestoreUnavailable &&
+      _state.timeline.isEmpty &&
+      !_state.timeline.overflowed &&
+      _state.lastStopReason == null &&
+      _state.lastTurnUsage == null &&
+      _state.activeTurnToken == 0 &&
+      _state.plan.isEmpty &&
+      _state.childStates.isEmpty &&
+      _state.liveTools.isEmpty &&
+      _state.v2BackgroundWork.isEmpty &&
+      _state.pendingPermissions.isEmpty &&
+      _state.pendingWrites.isEmpty &&
+      _state.pendingElicitations.isEmpty &&
+      _state.awaitingElicitations.isEmpty &&
+      _state.warning?.kind != AcpSessionErrorKind.historyUnavailable &&
+      _state.warning?.kind != AcpSessionErrorKind.replayOverflow;
+
+  /// Whether this session has no confirmed conversation turns locally, so a
+  /// restart whose `session/load` or `session/resume` reports a missing
+  /// session may safely fall back to a fresh `session/new` session.
+  bool get canFallbackToFreshSessionOnMissing =>
+      !_state.timeline.overflowed &&
+      _state.lastStopReason == null &&
+      _state.lastTurnUsage == null &&
+      _state.plan.isEmpty &&
+      _state.childStates.isEmpty &&
+      _state.liveTools.isEmpty &&
+      _state.v2BackgroundWork.isEmpty &&
+      !_state.timeline.entries.any(
+        (entry) =>
+            entry is! AcpMessageEntry || entry.role != AcpMessageRole.user,
+      );
   // A new controller has no local prompts, even after a complete bridge replay:
   // providers can omit prompt echoes and return only setup from session/resume.
   bool _needsInitialHistory = false;
@@ -7290,6 +7389,9 @@ class _SessionController {
     final holdHistoryReplay = existingSessionId != null;
     _needsInitialHistory = holdHistoryReplay;
     _historyRestoreUnavailable = false;
+    _startedEmptyWithoutHistory = false;
+    _loadedHistoryCleanly = false;
+    _fellBackToFreshSession = false;
     if (holdHistoryReplay) _holdHistoryReplayPublication();
     if (existingSessionId == null) {
       attachment.client.holdRoutingForSessionSetup();
@@ -7352,25 +7454,34 @@ class _SessionController {
       // the session/new response, before its Future publishes the new root ID.
       final earlyUpdates = <(AcpSessionNotification, int)>[];
       var earlyBytes = 0;
-      final earlySubscription = existingSessionId != null
+      final earlySubscription =
+          existingSessionId != null && !_fallbackToFreshSessionOnMissing
           ? null
           : attachment.client.connection.notifications.listen((event) {
               if (event.method != 'session/update' ||
                   earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
                 return;
               }
+              if (existingSessionId != null && !_fellBackToFreshSession) {
+                return;
+              }
               final params = AcpJson.object(event.params);
               if (params == null) return;
+              final notification = AcpSessionNotification.fromJson(
+                params,
+                isReplay: event.isReplay,
+              );
+              if (existingSessionId != null &&
+                  notification.sessionId == existingSessionId) {
+                return;
+              }
               earlyBytes += utf8.encode(jsonEncode(params)).length;
               if (earlyUpdates.length >= 256) {
                 earlyBytes = acpJsonRpcDefaultMaxFrameBytes + 1;
               }
               if (earlyBytes <= acpJsonRpcDefaultMaxFrameBytes) {
                 earlyUpdates.add((
-                  AcpSessionNotification.fromJson(
-                    params,
-                    isReplay: event.isReplay,
-                  ),
+                  notification,
                   attachment.client.receivedRequestCount,
                 ));
               }
@@ -7388,6 +7499,15 @@ class _SessionController {
           await _drainHistoryReplayNotifications();
           _applyHistoryUnavailableWarningIfNeeded();
         }
+        if (existingSessionId != null &&
+            !reattachingActiveTurn &&
+            !_fellBackToFreshSession &&
+            _loadedHistoryCleanly &&
+            !_historyRestoreUnavailable &&
+            _timelineBuilder.snapshot().isEmpty &&
+            !_timelineBuilder.snapshot().overflowed) {
+          _startedEmptyWithoutHistory = true;
+        }
         if (earlyBytes > acpJsonRpcDefaultMaxFrameBytes) {
           throw const AcpProtocolException(
             'Too much session activity during setup',
@@ -7399,6 +7519,11 @@ class _SessionController {
       }
       _setupStatus = null;
       _freshBridge = false;
+      if (_fellBackToFreshSession &&
+          existingSessionId != null &&
+          resolvedSessionId != existingSessionId) {
+        await attachment.capabilityService?.closeSession(existingSessionId);
+      }
       _key = AcpSessionKey.of(
         hostId: hostId,
         providerId: providerId,
@@ -7432,14 +7557,18 @@ class _SessionController {
       );
 
       // A brand-new session's id was unknown until session/new returned, so its
-      // update subscription is established here.
-      if (existingSessionId == null) {
+      // update subscription is established here. When a missing-session restart
+      // fell back to session/new, replay any early updates for the new id and
+      // release the setup routing hold.
+      if (existingSessionId == null || _fellBackToFreshSession) {
         for (final (event, receivedRequests) in earlyUpdates) {
           if (_ownsSession(event.sessionId)) {
             _onSessionUpdate(event, receivedRequests: receivedRequests);
           }
         }
-        _subscribeSessionStreams();
+        if (existingSessionId == null) {
+          _subscribeSessionStreams();
+        }
         attachment.client.finishSessionRoutingSetup();
       }
     } finally {
@@ -7508,7 +7637,10 @@ class _SessionController {
         case AcpAuthenticationCompleted():
           _diagnostics.info('acp.session', 'auth_setup_retry');
           clearAuthenticationRequired(status: AcpConnectionStatus.initializing);
-          return _establishSession(existingSessionId, init);
+          return _establishSession(
+            _fellBackToFreshSession ? null : existingSessionId,
+            init,
+          );
         case AcpAuthenticationInTerminal(:final method):
           final launch = terminalAuthLaunch(method);
           if (launch == null) rethrow;
@@ -8106,6 +8238,7 @@ class _SessionController {
             ),
           );
         }
+        _startedEmptyWithoutHistory = true;
         return id;
       }
       if (_unarchiveBeforeEstablish && caps.session.archive) {
@@ -8125,6 +8258,7 @@ class _SessionController {
         final result = await _loadExistingSession(existingSessionId, workspace);
         _needsInitialHistory = false;
         if (result != null) {
+          _loadedHistoryCleanly = true;
           _clearHistoryUnavailableWarning();
           _applySetupResult(result);
           _diagnostics.info(
@@ -8177,6 +8311,7 @@ class _SessionController {
       if (caps.loadSession) {
         final result = await _loadExistingSession(existingSessionId, workspace);
         if (result != null) {
+          _loadedHistoryCleanly = true;
           _clearHistoryUnavailableWarning();
           _applySetupResult(result);
         }
@@ -8200,6 +8335,21 @@ class _SessionController {
         );
         _historyRestoreUnavailable = true;
         return existingSessionId;
+      }
+      if (existingSessionId != null &&
+          _fallbackToFreshSessionOnMissing &&
+          _isAcpSessionNotFoundError(error)) {
+        _diagnostics.info(
+          'acp.session',
+          'restart_missing_session_fallback_new',
+          fields: {'errorCode': error.code},
+        );
+        _fellBackToFreshSession = true;
+        _needsInitialHistory = false;
+        _historyRestoreUnavailable = false;
+        _loadedHistoryCleanly = false;
+        attachment.client.holdRoutingForSessionSetup();
+        return _establishSession(null, init);
       }
       if (init.authMethods.isNotEmpty && error.code == -32000) {
         _update(
@@ -10573,6 +10723,7 @@ class _SessionController {
       onRequestId: (id) => requestId = id,
       onSent: () {
         sent = true;
+        _hadPromptSubmission = true;
         if (_promptQueue.remove(queued)) {
           _queuedPromptBytes -= queued.encodedBytes;
         }
@@ -11143,6 +11294,7 @@ class _SessionController {
         idempotencyKey: queued.idempotencyKey,
         onSent: () {
           sent = true;
+          _hadPromptSubmission = true;
           steerTurn.sent = true;
         },
         onResponseReceived: (result) {
@@ -11744,6 +11896,7 @@ class _SessionController {
             onRequestId: (id) => requestId = id,
             onSent: () {
               sent = true;
+              _hadPromptSubmission = true;
               v2Turn?.sent = true;
             },
             onResponseReceived: (result) {
@@ -13301,6 +13454,37 @@ bool _isAcpSessionAlreadyLoadedError(
     return namedSessionId == sessionId;
   }
   return false;
+}
+
+bool _isAcpSessionNotFoundError(AcpRemoteException error) {
+  // ACP / JSON-RPC resource-not-found code (-32002) on session/load or
+  // session/resume specifically signals a missing session.
+  if (error.code == -32002) return true;
+  // Never confuse method not found (-32601) or authentication errors with a
+  // missing session.
+  if (error.code == -32601) return false;
+  final combined = [
+    error.message,
+    ?_acpRemoteErrorDetail(error.data),
+  ].join(' ').toLowerCase();
+  if (_isAcpAuthenticationRequired(combined)) return false;
+  return combined.contains('session not found') ||
+      combined.contains('conversation not found') ||
+      combined.contains('no conversation found') ||
+      combined.contains('no session found') ||
+      combined.contains('no such session') ||
+      combined.contains('unknown session') ||
+      combined.contains('session does not exist') ||
+      combined.contains('conversation does not exist') ||
+      combined.contains('thread not found') ||
+      combined.contains('no rollout found') ||
+      (combined.contains('session') &&
+          (combined.contains('not found') ||
+              combined.contains('does not exist') ||
+              combined.contains('enoent'))) ||
+      (combined.contains('conversation') &&
+          (combined.contains('not found') ||
+              combined.contains('does not exist')));
 }
 
 bool _isAcpAuthenticationRequired(String message) {
