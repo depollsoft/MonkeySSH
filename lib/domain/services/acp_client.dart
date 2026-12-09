@@ -65,6 +65,8 @@ final class AcpClient {
   );
   final _hostPrompts = StreamController<AcpHostPrompt>.broadcast(sync: true);
   final _peerPrompts = StreamController<AcpPeerPrompt>.broadcast(sync: true);
+  final _peerPromptWithdrawals =
+      StreamController<AcpPeerPromptWithdrawn>.broadcast(sync: true);
   final _backgroundWorkSnapshots =
       StreamController<AcpBackgroundWorkSnapshot>.broadcast(sync: true);
   AcpBackgroundWorkSnapshot? _latestBackgroundWorkSnapshot;
@@ -166,6 +168,12 @@ final class AcpClient {
 
   /// Prompts other devices sharing the chat sent (`monkeyssh/peer/prompt`).
   Stream<AcpPeerPrompt> get peerPrompts => _peerPrompts.stream;
+
+  /// Steers from other devices that the agent declined
+  /// (`monkeyssh/peer/prompt_withdrawn`), each announced earlier on
+  /// [peerPrompts].
+  Stream<AcpPeerPromptWithdrawn> get peerPromptWithdrawals =>
+      _peerPromptWithdrawals.stream;
 
   /// Live background-work snapshots primed by a running MonkeyMux bridge on
   /// attach (`monkeyssh/background_work/snapshot`).
@@ -1096,6 +1104,7 @@ final class AcpClient {
     await _mcpUiToolEvents.close();
     await _hostPrompts.close();
     await _peerPrompts.close();
+    await _peerPromptWithdrawals.close();
     await _backgroundWorkSnapshots.close();
     await _authStatusUpdates.close();
     await _extensionNotifications.close();
@@ -1166,6 +1175,13 @@ final class AcpClient {
             ? null
             : AcpPeerPrompt.tryFromJson(params);
         if (prompt != null) _peerPrompts.add(prompt);
+        return;
+      case kAcpPeerPromptWithdrawnMethod:
+        final params = AcpJson.object(notification.params);
+        final withdrawn = params == null
+            ? null
+            : AcpPeerPromptWithdrawn.tryFromJson(params);
+        if (withdrawn != null) _peerPromptWithdrawals.add(withdrawn);
         return;
       case kAcpPeerRequestResolvedMethod:
         final requestId = AcpJson.object(notification.params)?['requestId'];

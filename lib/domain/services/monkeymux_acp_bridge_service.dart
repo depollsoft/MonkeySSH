@@ -4012,6 +4012,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     clientCount: clientCount,
     pendingRequestCount: pendingCount,
     inFlightTurnCount: inFlightCount,
+    inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,
@@ -4024,6 +4025,20 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     nextSequence: nextSequence,
     writer: writer is Map ? _parseLeaseHolder(writer) : null,
   );
+}
+
+final _sessionRefPattern = RegExp(r'^[a-f0-9]{64}$');
+
+/// Reads the busy sessions a status lists, or `null` when it lists none it
+/// can be trusted on.
+Set<String>? _readSessionRefs(Object? value) {
+  if (value is! List || value.length > 256) return null;
+  final refs = <String>{};
+  for (final ref in value) {
+    if (ref is! String || !_sessionRefPattern.hasMatch(ref)) return null;
+    refs.add(ref);
+  }
+  return refs;
 }
 
 MonkeyMuxAcpLeaseHolder _parseLeaseHolder(Map<Object?, Object?> writer) {

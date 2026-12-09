@@ -28,6 +28,8 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
     late List<Object> promptIds;
     var turnsInFlight = 0;
     var statusReadsFail = false;
+    // Set when the bridge names its busy sessions; this chat is never one.
+    var otherChatBusy = false;
     void Function(FakeAcpTransport wire)? onLoad;
     void Function(FakeAcpTransport wire)? afterLoad;
 
@@ -35,6 +37,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       turnsInFlight = 0;
       statusReadsFail = false;
+      otherChatBusy = false;
       onLoad = null;
       afterLoad = null;
       promptIds = <Object>[];
@@ -43,7 +46,8 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
           if (statusReadsFail) throw StateError('status unavailable');
           return fakeAcpBridgeMetadata(
             bridgeId,
-            inFlightTurnCount: turnsInFlight,
+            inFlightTurnCount: otherChatBusy ? 1 : turnsInFlight,
+            inFlightSessionRefs: otherChatBusy ? const {} : null,
           );
         },
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
@@ -111,19 +115,23 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         if (entry.role == AcpMessageRole.user) entry,
     ];
 
-    void peerPrompt(AcpSessionKey key, String text, {FakeAcpTransport? on}) =>
-        (on ?? wireOf(key)).notify(kAcpPeerPromptMethod, {
-          'sessionId': key.acpSessionId,
-          'requestId': 'prompt-phone',
-          'prompt': [
-            {'type': 'text', 'text': text},
-            {
-              'type': 'resource_link',
-              'uri': 'file:///repo/notes.md',
-              'name': 'notes.md',
-            },
-          ],
-        });
+    void peerPrompt(
+      AcpSessionKey key,
+      String text, {
+      FakeAcpTransport? on,
+      String requestId = 'prompt-phone',
+    }) => (on ?? wireOf(key)).notify(kAcpPeerPromptMethod, {
+      'sessionId': key.acpSessionId,
+      'requestId': requestId,
+      'prompt': [
+        {'type': 'text', 'text': text},
+        {
+          'type': 'resource_link',
+          'uri': 'file:///repo/notes.md',
+          'name': 'notes.md',
+        },
+      ],
+    });
 
     test('a prompt another device sent shows in the chat, which is busy '
         'until that turn ends', () async {
@@ -165,6 +173,83 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
 
       turnsInFlight = 0;
       await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test("another chat's turn on the same bridge does not keep this one "
+        'busy', () async {
+      final key = await start();
+      // The bridge counts a turn, and says it is not this chat's.
+      otherChatBusy = true;
+      peerPrompt(key, 'from the phone');
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(userMessages(key), hasLength(1));
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test("another device's prompt does not cost this one's prompt its "
+        'echo', () async {
+      final key = await start();
+      final wire = wireOf(key);
+      final sent = manager.prompt(key, const [AcpTextContent('start')]);
+      await _pump();
+      peerPrompt(key, 'and also this');
+      await _pump();
+      // The agent names the first prompt only now, after the other arrived.
+      wire.notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {
+          'sessionUpdate': 'user_message',
+          'messageId': 'remote-1',
+          'content': [
+            {'type': 'text', 'text': 'start'},
+          ],
+        },
+      });
+      await _pump();
+      expect(userMessages(key), hasLength(2));
+
+      wire.reply(promptIds.single, const {'stopReason': 'end_turn'});
+      await sent;
+    });
+
+    test('a steer the agent declined leaves the conversation', () async {
+      final key = await start();
+      turnsInFlight = 1;
+      peerPrompt(key, 'kept', requestId: 'steer-1');
+      peerPrompt(key, 'declined', requestId: 'steer-2');
+      await _pump();
+      expect(userMessages(key), hasLength(2));
+
+      // The other device sends it again later, as a prompt of its own.
+      wireOf(key).notify(kAcpPeerPromptWithdrawnMethod, {
+        'sessionId': key.acpSessionId,
+        'requestId': 'steer-2',
+      });
+      await _pump();
+      expect(
+        userMessages(key).single.content
+            .whereType<AcpTextContent>()
+            .single
+            .text,
+        'kept',
+      );
+      turnsInFlight = 0;
+    });
+
+    test('a steer declined while the conversation loaded is not shown '
+        'after it', () async {
+      final key = await start();
+      onLoad = (wire) {
+        peerPrompt(key, 'declined', on: wire, requestId: 'steer-1');
+        wire.notify(kAcpPeerPromptWithdrawnMethod, {
+          'sessionId': key.acpSessionId,
+          'requestId': 'steer-1',
+        });
+      };
+      await reopen(key);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(userMessages(key), isEmpty);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 

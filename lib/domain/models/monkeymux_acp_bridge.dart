@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 final _bridgeIdPattern = RegExp(r'^[a-f0-9]{32}$');
@@ -71,6 +74,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.pendingPermissionCount,
     this.pendingInputCount,
     this.activeSubagentCount = 0,
+    this.inFlightSessionRefs,
     this.writer,
   });
 
@@ -118,6 +122,20 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Number of in-flight client-to-provider requests.
   final int inFlightTurnCount;
+
+  /// The sessions [inFlightTurnCount] counts a request or a turn for, each
+  /// as the hex SHA-256 of its ID. Null when the helper does not say: it
+  /// predates the list, or the sessions are too many to list.
+  final Set<String>? inFlightSessionRefs;
+
+  /// Whether a request or a turn is in flight for [sessionId]. A bridge can
+  /// run several chats, and one that does not list its busy sessions
+  /// answers for them all.
+  bool hasTurnInFlightFor(String sessionId) {
+    final refs = inFlightSessionRefs;
+    if (refs == null) return inFlightTurnCount > 0;
+    return refs.contains(sha256.convert(utf8.encode(sessionId)).toString());
+  }
 
   /// Number of child sessions the agent last reported `running` or
   /// `requires_action` in a `subagent_update`, which keep working after the

@@ -1590,6 +1590,33 @@ class AcpTimelineBuilder {
     return messageId;
   }
 
+  /// Appends a prompt another client sent the agent, to show here as that
+  /// client shows it. The agent may echo it as it echoes this client's own
+  /// prompts, and the echo is then taken for this entry.
+  ///
+  /// Unlike [appendLocalUserPrompt] this keeps the echoes this client still
+  /// waits for: the other client's prompt can arrive before the agent echoes
+  /// one this client sent.
+  String appendPeerUserPrompt(List<AcpContentBlock> content) {
+    final messageId = '$_localUserMessageIdPrefix${_nextLocalUserMessageId++}';
+    final entry = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: AcpMessageRole.user,
+        order: _nextOrder++,
+        messageId: messageId,
+        startedAt: _clock(),
+        content: content,
+      ),
+    );
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    _entries.add(entry);
+    _openMessages.remove(null);
+    _pendingLocalUserMessageId ??= messageId;
+    _rememberPromptEcho(messageId, content);
+    _enforceLimits();
+    return messageId;
+  }
+
   /// Marks a queued local prompt as dispatched to the agent.
   ///
   /// This is a turn boundary: a late unlabelled chunk from the previous turn

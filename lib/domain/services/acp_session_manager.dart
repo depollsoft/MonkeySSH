@@ -5951,17 +5951,22 @@ class _SessionController {
   StreamSubscription<McpUiToolEvent>? _mcpUiToolEventsSub;
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
   StreamSubscription<AcpPeerPrompt>? _peerPromptsSub;
+  StreamSubscription<AcpPeerPromptWithdrawn>? _peerPromptWithdrawalsSub;
   // A prompt from outside this client arrived while its own turn ran. Queued
   // prompts wait until its turn is known to have ended.
   var _remotePromptCrossedOwnTurn = false;
   // Questions to the bridge, still unanswered, about whether such a turn runs.
   var _crossedRemotePromptChecks = 0;
   // Prompts other devices sent while this one was loading the conversation.
-  final _heldPeerPrompts = <List<AcpContentBlock>>[];
+  final _heldPeerPrompts = <AcpPeerPrompt>[];
   // How many of them came before a load was answered. The conversation the
   // load brought may include those, and cannot include the later ones.
   var _heldPeerPromptsBeforeLoad = 0;
   static const _maxHeldPeerPrompts = 16;
+  // The latest prompts shown for other devices, by the ID of the request
+  // that carried each, for a steer the agent then declines.
+  final _peerPromptMessageIds = <Object, String>{};
+  static const _maxPeerPromptMessageIds = 32;
   StreamSubscription<void>? _backgroundWorkChangesSub;
   var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
@@ -6230,13 +6235,34 @@ class _SessionController {
   void _onPeerPrompt(AcpPeerPrompt prompt) {
     if (_disposed || prompt.sessionId != _key.acpSessionId) return;
     if (!_historyReplayPublicationHeld) {
-      _showRemotePrompt(prompt.sessionId, prompt.content);
+      _showRemotePrompt(prompt.sessionId, prompt.content, peer: prompt);
       return;
     }
     // Shown once the conversation has loaded, unless that already has it.
     if (_heldPeerPrompts.length < _maxHeldPeerPrompts) {
-      _heldPeerPrompts.add(prompt.content);
+      _heldPeerPrompts.add(prompt);
     }
+  }
+
+  /// The agent declined a steer another device sent. That device keeps it
+  /// to send as a prompt, which is announced when it is sent.
+  void _onPeerPromptWithdrawn(AcpPeerPromptWithdrawn withdrawn) {
+    if (_disposed || withdrawn.sessionId != _key.acpSessionId) return;
+    final held = _heldPeerPrompts.indexWhere(
+      (prompt) => prompt.requestId == withdrawn.requestId,
+    );
+    if (held >= 0) {
+      _heldPeerPrompts.removeAt(held);
+      if (held < _heldPeerPromptsBeforeLoad) _heldPeerPromptsBeforeLoad--;
+      return;
+    }
+    final messageId = _peerPromptMessageIds.remove(withdrawn.requestId);
+    if (messageId == null) return;
+    _applyReceivedSessionUpdates();
+    final timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+    // A conversation still loading is published when it has loaded.
+    if (_historyReplayPublicationHeld) return;
+    _update((s) => s.copyWith(timeline: timeline));
   }
 
   /// Starts holding the conversation's publication while it loads.
@@ -6285,14 +6311,15 @@ class _SessionController {
     if (loaded != null) {
       final loadedText = _promptText(loaded.content);
       for (var index = beforeLoad - 1; index >= 0; index--) {
-        if (loadedText.isNotEmpty && _promptText(held[index]) == loadedText) {
+        if (loadedText.isNotEmpty &&
+            _promptText(held[index].content) == loadedText) {
           firstNew = index + 1;
           break;
         }
       }
     }
-    for (final content in held.skip(firstNew)) {
-      _showRemotePrompt(_key.acpSessionId, content);
+    for (final prompt in held.skip(firstNew)) {
+      _showRemotePrompt(_key.acpSessionId, prompt.content, peer: prompt);
     }
     if (firstNew < held.length) return;
     // The conversation shows them all; the turn they started may still run.
@@ -6305,8 +6332,13 @@ class _SessionController {
 
   /// Shows a prompt this client did not send, and treats the agent as
   /// working until the bridge reports no turn in flight: no response for the
-  /// request arrives here.
-  void _showRemotePrompt(String sessionId, List<AcpContentBlock> content) {
+  /// request arrives here. [peer] is set for a prompt from another device,
+  /// and left out for one the bridge sent.
+  void _showRemotePrompt(
+    String sessionId,
+    List<AcpContentBlock> content, {
+    AcpPeerPrompt? peer,
+  }) {
     if (_disposed ||
         sessionId != _key.acpSessionId ||
         _historyReplayPublicationHeld) {
@@ -6315,7 +6347,20 @@ class _SessionController {
     _applyReceivedSessionUpdates();
     // A prompt whose blocks were all too large to announce has nothing to
     // show, and its turn runs all the same.
-    if (content.isNotEmpty) _timelineBuilder.appendLocalUserPrompt(content);
+    if (content.isNotEmpty) {
+      if (peer == null) {
+        _timelineBuilder.appendLocalUserPrompt(content);
+      } else {
+        // The agent may not have echoed this client's own prompt yet.
+        final messageId = _timelineBuilder.appendPeerUserPrompt(content);
+        if (peer.requestId case final requestId?) {
+          while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
+            _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
+          }
+          _peerPromptMessageIds[requestId] = messageId;
+        }
+      }
+    }
     final ownTurnRunning = _promptActive;
     if (!ownTurnRunning) _activeTurnToken++;
     _update(
@@ -6359,7 +6404,8 @@ class _SessionController {
     _crossedRemotePromptChecks++;
     try {
       final status = await watched.readStatus();
-      turnInFlight = status.inFlightTurnCount > 0;
+      // Another chat on this bridge may be busy; that is not this one's.
+      turnInFlight = status.hasTurnInFlightFor(_key.acpSessionId);
     } on Object {
       // Treated as a turn in flight.
     } finally {
@@ -7862,6 +7908,10 @@ class _SessionController {
     _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
     _peerPromptsSub?.cancel();
     _peerPromptsSub = attachment.client.peerPrompts.listen(_onPeerPrompt);
+    _peerPromptWithdrawalsSub?.cancel();
+    _peerPromptWithdrawalsSub = attachment.client.peerPromptWithdrawals.listen(
+      _onPeerPromptWithdrawn,
+    );
     _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = attachment.backgroundWorkChanges.listen(
       (_) => _syncBackgroundWork(),
@@ -11729,7 +11779,8 @@ class _SessionController {
     try {
       final status = await attachment.readStatus();
       if (_disposed || generation != _detachedTurnMonitorGeneration) return;
-      if (status.inFlightTurnCount > 0) {
+      // Another chat on this bridge may be busy; that is not this one's.
+      if (status.hasTurnInFlightFor(_key.acpSessionId)) {
         _scheduleDetachedTurnStatusPoll(generation);
         return;
       }
@@ -12130,6 +12181,8 @@ class _SessionController {
     _hostPromptsSub = null;
     await _peerPromptsSub?.cancel();
     _peerPromptsSub = null;
+    await _peerPromptWithdrawalsSub?.cancel();
+    _peerPromptWithdrawalsSub = null;
     await _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = null;
     final updatePump = _sessionUpdatePumpFuture;

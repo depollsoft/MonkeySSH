@@ -12,14 +12,26 @@ const kAcpPeerPromptMethod = 'monkeyssh/peer/prompt';
 /// now.
 const kAcpPeerRequestResolvedMethod = 'monkeyssh/peer/request_resolved';
 
+/// Bridge notification that the agent declined a steer another device sent,
+/// which was announced as a prompt. That device keeps it to send later.
+const kAcpPeerPromptWithdrawnMethod = 'monkeyssh/peer/prompt_withdrawn';
+
 /// What another device sharing the chat sent the agent.
 @immutable
 final class AcpPeerPrompt {
   /// Creates a prompt.
-  const AcpPeerPrompt({required this.sessionId, required this.content});
+  const AcpPeerPrompt({
+    required this.sessionId,
+    required this.content,
+    this.requestId,
+  });
 
   /// Session the prompt went to.
   final String sessionId;
+
+  /// JSON-RPC ID of the request that carried the prompt, a string or an
+  /// integer, which a later [AcpPeerPromptWithdrawn] names.
+  final Object? requestId;
 
   /// What the agent was sent. A block too large for the notification, such
   /// as a big image, is left out, so a prompt of only such blocks is empty.
@@ -35,6 +47,39 @@ final class AcpPeerPrompt {
     } on Object {
       return null;
     }
-    return AcpPeerPrompt(sessionId: sessionId, content: content);
+    final requestId = json['requestId'];
+    return AcpPeerPrompt(
+      sessionId: sessionId,
+      content: content,
+      requestId: requestId is String || requestId is int ? requestId : null,
+    );
+  }
+}
+
+/// A steer another device sent that the agent declined.
+@immutable
+final class AcpPeerPromptWithdrawn {
+  /// Creates a withdrawal.
+  const AcpPeerPromptWithdrawn({
+    required this.sessionId,
+    required this.requestId,
+  });
+
+  /// Session the steer was for.
+  final String sessionId;
+
+  /// [AcpPeerPrompt.requestId] of the steer.
+  final Object requestId;
+
+  /// Parses notification params, or returns `null` when they are malformed.
+  static AcpPeerPromptWithdrawn? tryFromJson(AcpJsonMap json) {
+    final sessionId = json['sessionId'];
+    final requestId = json['requestId'];
+    if (sessionId is! String ||
+        sessionId.isEmpty ||
+        (requestId is! String && requestId is! int)) {
+      return null;
+    }
+    return AcpPeerPromptWithdrawn(sessionId: sessionId, requestId: requestId!);
   }
 }
