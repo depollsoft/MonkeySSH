@@ -726,6 +726,47 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         },
       );
 
+      test('a request replayed before its chat registered its workspace is '
+          'checked again, not failed', () async {
+        // A new app process attaches to a bridge whose agent is waiting on a
+        // write. The request arrives before the chat has set itself up.
+        final gate = Completer<void>();
+        files.canonicalizeGate = gate.future;
+        transport.sendRequest('write-1', 'fs/write_text_file', {
+          'sessionId': 'session-1',
+          'path': '/workspace/a.txt',
+          'content': 'ok',
+        });
+        await _settle();
+        service.setSessionAllowedRoots('session-1', const ['/workspace']);
+        gate.complete();
+        await _settle();
+
+        expect(transport.responseForOrNull('write-1'), isNull);
+        expect(service.pendingWriteContent('s:write-1'), 'ok');
+        await service.approveWrite('s:write-1');
+        await _settle();
+        expect(files.writePaths, ['/workspace/a.txt']);
+      });
+
+      test('a request whose path the newly registered workspace leaves out is '
+          'refused', () async {
+        final gate = Completer<void>();
+        files.canonicalizeGate = gate.future;
+        transport.sendRequest('write-1', 'fs/write_text_file', {
+          'sessionId': 'session-1',
+          'path': '/workspace/a.txt',
+          'content': 'ok',
+        });
+        await _settle();
+        service.setSessionAllowedRoots('session-1', const ['/elsewhere']);
+        gate.complete();
+        await _settle();
+
+        expect(transport.responseFor('write-1')['error'], isNotNull);
+        expect(registry.requests, isEmpty);
+      });
+
       test('child cancellation invalidates a write still validating and permits a later turn', () async {
         service.setSessionAllowedRoots('child', [
           '/workspace',
