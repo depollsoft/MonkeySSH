@@ -233,10 +233,12 @@ type acpBridgeClient struct {
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
-	// written next, before the live send queue is read.
-	primed      []acpWireMessage
-	replay      []acpReplayEvent
-	replayAfter uint64
+	// written next, followed by primedAfterReplay, before the live send
+	// queue is read.
+	primed            []acpWireMessage
+	primedAfterReplay []acpWireMessage
+	replay            []acpReplayEvent
+	replayAfter       uint64
 	// Writer lease details from the hello, guarded by the bridge's mu.
 	label      string
 	token      string
@@ -2911,9 +2913,15 @@ func (b *acpBridge) publishRouted(
 			switch transcriptKind {
 			case "current_model_update", "current_mode_update", "config_option_update":
 				b.observeSessionOptionsUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
-				b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+				if frame, ok := b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params); ok {
+					sessionSetupFrame = frame
+					hasSessionSetup = true
+				}
 			case "available_commands_update":
-				b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+				if frame, ok := b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params); ok {
+					sessionSetupFrame = frame
+					hasSessionSetup = true
+				}
 			}
 		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
@@ -3376,9 +3384,6 @@ func (b *acpBridge) handleAttach(
 			primed = append(primed, bgFrame)
 		}
 	}
-	if b.state == "running" && client.sessionSetup {
-		primed = b.appendPrimedSessionSetupsLocked(primed)
-	}
 	if pendingOnly {
 		// A busy or already-loaded agent may not replay its durable history.
 		// Send the conversation since the last load that replayed it through
@@ -3386,6 +3391,12 @@ func (b *acpBridge) handleAttach(
 		// pending-only replay.
 		if slices.Contains(hello.Capabilities, "transcript_tail") {
 			primed = b.appendTranscriptTailLocked(primed)
+		}
+		// Send the authoritative setup snapshot after transcript_tail so
+		// earlier retained selector updates cannot overwrite newer values
+		// applied via set_config_option / set_model / set_mode responses.
+		if b.state == "running" && client.sessionSetup {
+			primed = b.appendPrimedSessionSetupsLocked(primed)
 		}
 		// Preserve unresolved provider requests independently of the tail budget.
 		for _, event := range replay {
@@ -3437,6 +3448,9 @@ func (b *acpBridge) handleAttach(
 		client.replay = replay
 		client.replayAfter = hello.LastAck
 		client.replayPassive = b.replayPassiveLocked(client, replay, hello.LastAck)
+		if b.state == "running" && client.sessionSetup {
+			client.primedAfterReplay = b.appendPrimedSessionSetupsLocked(nil)
+		}
 		if replay != nil {
 			// writeClientReplay releases the hold only for a non-nil
 			// snapshot; an attach before any provider output has nothing
@@ -3877,6 +3891,12 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer)
 			return false
 		}
 	}
+	for _, message := range client.primedAfterReplay {
+		if !write(message) {
+			return false
+		}
+	}
+	client.primedAfterReplay = nil
 	if err := bw.Flush(); err != nil {
 		b.detachClient(client.id)
 		return false

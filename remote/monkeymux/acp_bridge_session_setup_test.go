@@ -58,8 +58,8 @@ func TestAcpBridgePrimesSessionSetupOnMidTurnAttach(t *testing.T) {
 		t.Fatal("failed to publish thought chunk")
 	}
 
-	// Attaching client advertising session_setup gets monkeyssh/session/setup
-	// before transcript_tail and replay_end even on a pending-only attach.
+	// Attaching client advertising session_setup gets transcript_tail followed
+	// by monkeyssh/session/setup and replay_end even on a pending-only attach.
 	conn, reader, hello := attachSessionSetupTestClient(t, bridge, "phone-session-setup-1", true, "pending")
 	defer conn.Close()
 	if !slices.Contains(hello.Capabilities, acpSessionSetupCapability) {
@@ -69,9 +69,32 @@ func TestAcpBridgePrimesSessionSetupOnMidTurnAttach(t *testing.T) {
 		t.Fatalf("hello.ReplayMode = %q, want pending", hello.ReplayMode)
 	}
 
-	setupFrame := readTestAcpFrame(t, reader, conn)
+	var setupFrame acpWireMessage
+	sawThought := false
+	sawSetupAfterThought := false
+	sawReplayEnd := false
+	for range 8 {
+		next := readTestAcpFrame(t, reader, conn)
+		if next.Type == "replay_end" {
+			sawReplayEnd = true
+			break
+		}
+		if strings.Contains(string(next.Data), `"agent_thought_chunk"`) {
+			sawThought = true
+		}
+		if strings.Contains(string(next.Data), acpSessionSetupMethod) {
+			setupFrame = next
+			sawSetupAfterThought = sawThought
+		}
+	}
+	if !sawReplayEnd {
+		t.Fatal("did not receive replay_end after primed session setup")
+	}
+	if !sawSetupAfterThought {
+		t.Fatal("expected monkeyssh/session/setup after transcript_tail")
+	}
 	if setupFrame.Type != "output" || setupFrame.Sequence != 0 {
-		t.Fatalf("first primed frame = %#v, want unsequenced output", setupFrame)
+		t.Fatalf("primed setup frame = %#v, want unsequenced output", setupFrame)
 	}
 	var payload struct {
 		Method string `json:"method"`
@@ -114,19 +137,6 @@ func TestAcpBridgePrimesSessionSetupOnMidTurnAttach(t *testing.T) {
 		t.Fatalf("availableCommands = %+v, want [review]", payload.Params.AvailableCommands)
 	}
 
-	// Drain until replay_end to verify primed transcript tail follows cleanly.
-	sawReplayEnd := false
-	for range 8 {
-		next := readTestAcpFrame(t, reader, conn)
-		if next.Type == "replay_end" {
-			sawReplayEnd = true
-			break
-		}
-	}
-	if !sawReplayEnd {
-		t.Fatal("did not receive replay_end after primed session setup")
-	}
-
 	// An older client without session_setup capability must not receive
 	// monkeyssh/session/setup frames.
 	legacyConn, legacyReader, _ := attachSessionSetupTestClient(t, bridge, "legacy-session-setup-2", false, "pending")
@@ -152,8 +162,11 @@ func TestAcpBridgeUpdatesAndBroadcastsSessionSetupOnOptionChanges(t *testing.T) 
 		`"sessionId":"sess-opt-1",` +
 		`"models":{"currentModelId":"model-a","availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}]},` +
 		`"modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"auto","name":"Auto"}]},` +
-		`"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]}]` +
-		`}}`)
+		`"configOptions":[` +
+		`{"id":"model","category":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]},` +
+		`{"id":"mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"auto","name":"Auto"}]},` +
+		`{"id":"effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}` +
+		`]}}`)
 	if !bridge.publish("output", newResp, "", nil) {
 		t.Fatal("failed to publish session/new response")
 	}
@@ -168,8 +181,7 @@ func TestAcpBridgeUpdatesAndBroadcastsSessionSetupOnOptionChanges(t *testing.T) 
 		}
 	}
 
-	// Orchestrator/peer changes the model via session/set_model and config via
-	// session/set_config_option; attached clients receive updated setup frames.
+	// session/set_model patches both legacy models and the model configOption.
 	setModelReq := json.RawMessage(`{"jsonrpc":"2.0","id":"opt-1","method":"session/set_model","params":{"sessionId":"sess-opt-1","modelId":"model-b"}}`)
 	bridge.trackClientRequest(parseAcpEnvelope(setModelReq))
 	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"opt-1","result":{"currentModelId":"model-b"}}`), "", nil) {
@@ -178,36 +190,145 @@ func TestAcpBridgeUpdatesAndBroadcastsSessionSetupOnOptionChanges(t *testing.T) 
 
 	_ = readTestAcpFrame(t, reader, conn) // rpc response itself
 	broadcast := readTestAcpFrame(t, reader, conn)
-	if broadcast.Type != "output" || broadcast.Sequence != 0 || !strings.Contains(string(broadcast.Data), `"currentModelId":"model-b"`) {
+	if broadcast.Type != "output" || broadcast.Sequence != 0 ||
+		!strings.Contains(string(broadcast.Data), `"currentModelId":"model-b"`) ||
+		!strings.Contains(string(broadcast.Data), `"id":"model","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}],"type":"select"`) &&
+			!strings.Contains(string(broadcast.Data), `"currentValue":"model-b"`) {
 		t.Fatalf("broadcast setup after set_model = %#v (%s)", broadcast, broadcast.Data)
 	}
+	if !strings.Contains(string(broadcast.Data), `"currentValue":"model-b"`) {
+		t.Fatalf("broadcast setup after set_model did not patch model configOption: %s", broadcast.Data)
+	}
 
-	// Also change config option via session/set_config_option returning empty
-	// result (value patched from request params) and mode via session/update.
-	setConfigReq := json.RawMessage(`{"jsonrpc":"2.0","id":"opt-2","method":"session/set_config_option","params":{"sessionId":"sess-opt-1","configId":"model","value":"model-b"}}`)
+	// session/set_config_option returning empty result patches from request params.
+	setConfigReq := json.RawMessage(`{"jsonrpc":"2.0","id":"opt-2","method":"session/set_config_option","params":{"sessionId":"sess-opt-1","configId":"effort","value":"high"}}`)
 	bridge.trackClientRequest(parseAcpEnvelope(setConfigReq))
 	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"opt-2","result":{}}`), "", nil) {
 		t.Fatal("failed to publish session/set_config_option response")
 	}
 	_ = readTestAcpFrame(t, reader, conn) // rpc response
 	configBroadcast := readTestAcpFrame(t, reader, conn)
-	if !strings.Contains(string(configBroadcast.Data), `"currentValue":"model-b"`) {
+	if !strings.Contains(string(configBroadcast.Data), `"currentValue":"high"`) {
 		t.Fatalf("broadcast setup after set_config_option = %s", configBroadcast.Data)
 	}
 
+	// Notification-driven updates patch both legacy state and configOptions
+	// AND broadcast a refreshed setup snapshot to attached clients.
 	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-opt-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}`), "", nil) {
 		t.Fatal("failed to publish current_mode_update")
 	}
+	_ = readTestAcpFrame(t, reader, conn) // original session/update notification
+	modeBroadcast := readTestAcpFrame(t, reader, conn)
+	if modeBroadcast.Sequence != 0 ||
+		!strings.Contains(string(modeBroadcast.Data), acpSessionSetupMethod) ||
+		!strings.Contains(string(modeBroadcast.Data), `"currentModeId":"auto"`) ||
+		!strings.Contains(string(modeBroadcast.Data), `"currentValue":"auto"`) {
+		t.Fatalf("broadcast setup after current_mode_update = %#v (%s)", modeBroadcast, modeBroadcast.Data)
+	}
 
-	// A newly attaching client sees all patched values immediately.
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-opt-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]}}}`), "", nil) {
+		t.Fatal("failed to publish available_commands_update")
+	}
+	_ = readTestAcpFrame(t, reader, conn) // original session/update notification
+	cmdBroadcast := readTestAcpFrame(t, reader, conn)
+	if cmdBroadcast.Sequence != 0 ||
+		!strings.Contains(string(cmdBroadcast.Data), acpSessionSetupMethod) ||
+		!strings.Contains(string(cmdBroadcast.Data), `"name":"compact"`) {
+		t.Fatalf("broadcast setup after available_commands_update = %#v (%s)", cmdBroadcast, cmdBroadcast.Data)
+	}
+
+	// A newly attaching client sees all patched values after transcript_tail.
 	conn2, reader2, _ := attachSessionSetupTestClient(t, bridge, "phone-live-opt-2", true, "pending")
 	defer conn2.Close()
-	primed := readTestAcpFrame(t, reader2, conn2)
-	body := string(primed.Data)
-	if !strings.Contains(body, `"currentModelId":"model-b"`) ||
-		!strings.Contains(body, `"currentModeId":"auto"`) ||
-		!strings.Contains(body, `"currentValue":"model-b"`) {
-		t.Fatalf("primed setup missing patched values: %s", body)
+	var primedBody string
+	for range 8 {
+		frame := readTestAcpFrame(t, reader2, conn2)
+		if frame.Type == "replay_end" {
+			break
+		}
+		if strings.Contains(string(frame.Data), acpSessionSetupMethod) {
+			primedBody = string(frame.Data)
+		}
+	}
+	if !strings.Contains(primedBody, `"currentModelId":"model-b"`) ||
+		!strings.Contains(primedBody, `"currentModeId":"auto"`) ||
+		!strings.Contains(primedBody, `"currentValue":"model-b"`) ||
+		!strings.Contains(primedBody, `"currentValue":"auto"`) ||
+		!strings.Contains(primedBody, `"currentValue":"high"`) ||
+		!strings.Contains(primedBody, `"name":"compact"`) {
+		t.Fatalf("primed setup missing patched values: %s", primedBody)
+	}
+}
+
+func TestAcpBridgeDeliversSessionSetupAfterStaleReplayedSelectorUpdates(t *testing.T) {
+	bridge := newTestAcpBridge()
+	defer close(bridge.done)
+
+	newReq := json.RawMessage(`{"jsonrpc":"2.0","id":"init-stale","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(newReq))
+	newResp := json.RawMessage(`{"jsonrpc":"2.0","id":"init-stale","result":{` +
+		`"sessionId":"sess-stale-1",` +
+		`"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]}]` +
+		`}}`)
+	if !bridge.publish("output", newResp, "", nil) {
+		t.Fatal("failed to publish session/new response")
+	}
+
+	// Retained config_option_update selects model-a in transcript and replay.
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-stale-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]}]}}}`), "", nil) {
+		t.Fatal("failed to publish config_option_update")
+	}
+
+	// A subsequent set_config_option selects model-b without emitting a new
+	// config_option_update notification.
+	setReq := json.RawMessage(`{"jsonrpc":"2.0","id":"set-b","method":"session/set_config_option","params":{"sessionId":"sess-stale-1","configId":"model","value":"model-b"}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(setReq))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"set-b","result":{}}`), "", nil) {
+		t.Fatal("failed to publish set_config_option response")
+	}
+
+	// Pending-only attach (transcript_tail): setup snapshot with model-b MUST
+	// arrive after the replayed config_option_update selecting model-a.
+	connPending, readerPending, _ := attachSessionSetupTestClient(t, bridge, "phone-stale-pending", true, "pending")
+	defer connPending.Close()
+	sawStaleUpdate := false
+	sawSetupAfterStale := false
+	for range 8 {
+		frame := readTestAcpFrame(t, readerPending, connPending)
+		if frame.Type == "replay_end" {
+			break
+		}
+		body := string(frame.Data)
+		if strings.Contains(body, `"config_option_update"`) && strings.Contains(body, `"currentValue":"model-a"`) {
+			sawStaleUpdate = true
+		}
+		if strings.Contains(body, acpSessionSetupMethod) && strings.Contains(body, `"currentValue":"model-b"`) {
+			sawSetupAfterStale = sawStaleUpdate
+		}
+	}
+	if !sawSetupAfterStale {
+		t.Fatal("pending attach did not deliver authoritative session/setup (model-b) after stale config_option_update (model-a)")
+	}
+
+	// Full-replay attach (afterSeq=0, replayMode=""): setup snapshot with
+	// model-b MUST arrive after all replayed frames including model-a.
+	connFull, readerFull, _ := attachSessionSetupTestClient(t, bridge, "phone-stale-full", true, "")
+	defer connFull.Close()
+	sawStaleReplay := false
+	sawSetupAfterReplay := false
+	for range 10 {
+		frame := readTestAcpFrame(t, readerFull, connFull)
+		body := string(frame.Data)
+		if strings.Contains(body, `"config_option_update"`) && strings.Contains(body, `"currentValue":"model-a"`) {
+			sawStaleReplay = true
+		}
+		if strings.Contains(body, acpSessionSetupMethod) && strings.Contains(body, `"currentValue":"model-b"`) {
+			sawSetupAfterReplay = sawStaleReplay
+			break
+		}
+	}
+	if !sawSetupAfterReplay {
+		t.Fatal("full-replay attach did not deliver authoritative session/setup (model-b) after replayed config_option_update (model-a)")
 	}
 }
 
