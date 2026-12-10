@@ -649,6 +649,129 @@ void registerDomainServicesAcpHandoffServiceTests() {
       ).called(1);
     });
 
+    test('hostOrchestratorSyncProvider serializes per-host updates so a '
+        'delayed enable never overwrites a newer disable or stream error', () async {
+      final controller = StreamController<Map<int, HostAgentFeatures>>();
+      addTearDown(controller.close);
+
+      final mockRepo = MockHostRepository();
+      when(mockRepo.watchAllAgentFeatures).thenAnswer((_) => controller.stream);
+
+      final mockSsh = MockSshService();
+      final attachedSession = MockSshSession();
+      when(() => attachedSession.isClosing).thenReturn(false);
+      when(() => attachedSession.remoteMuxBackend)
+          .thenReturn(RemoteMuxBackend.monkeyMux);
+      when(() => attachedSession.remoteMuxSessionName).thenReturn('work');
+
+      final fallbackSession = MockSshSession();
+      when(() => fallbackSession.isClosing).thenReturn(false);
+      when(() => fallbackSession.remoteMuxBackend)
+          .thenReturn(RemoteMuxBackend.monkeyMux);
+      when(() => fallbackSession.remoteMuxSessionName).thenReturn(null);
+
+      when(() => mockSsh.getSessionsForHost(1))
+          .thenReturn([attachedSession, fallbackSession]);
+
+      final mockMux = MockMonkeyMuxService();
+      final appliedValues = <bool>[];
+      Completer<bool>? pendingEnable;
+
+      when(
+        () => mockMux.setOrchestratorMcp(
+          attachedSession,
+          'work',
+          enabled: any(named: 'enabled'),
+        ),
+      ).thenAnswer((invocation) async {
+        final enabled = invocation.namedArguments[#enabled] as bool;
+        if (enabled && pendingEnable != null) {
+          final completer = pendingEnable!;
+          pendingEnable = null;
+          final ok = await completer.future;
+          if (ok) appliedValues.add(true);
+          return ok;
+        }
+        appliedValues.add(enabled);
+        return true;
+      });
+      for (final session in [fallbackSession, attachedSession]) {
+        when(
+          () => mockMux.setHostOrchestratorMcp(
+            session,
+            enabled: any(named: 'enabled'),
+          ),
+        ).thenAnswer((invocation) async {
+          final enabled = invocation.namedArguments[#enabled] as bool;
+          appliedValues.add(enabled);
+          return true;
+        });
+      }
+
+      final container = ProviderContainer(
+        overrides: [
+          hostRepositoryProvider.overrideWithValue(mockRepo),
+          sshServiceProvider.overrideWithValue(mockSsh),
+          monkeyMuxServiceProvider.overrideWithValue(mockMux),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final sub = container.listen<void>(
+        hostOrchestratorSyncProvider,
+        (_, _) {},
+      );
+      addTearDown(sub.close);
+
+      // Baseline: disabled.
+      controller.add(const {1: HostAgentFeatures()});
+      await _pump();
+      expect(appliedValues, isEmpty);
+
+      // Case 1: stalled enable fails on attached session while a newer disable
+      // arrives. The stale enable must NOT fall back to writing `true`, and
+      // the serialized disable must apply afterward.
+      final firstEnable = Completer<bool>();
+      pendingEnable = firstEnable;
+      controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
+      await _pump();
+
+      controller.add(const {1: HostAgentFeatures()});
+      await _pump();
+      expect(appliedValues, isEmpty);
+
+      firstEnable.complete(false);
+      await _pump();
+      expect(appliedValues, [false]);
+      verifyNever(
+        () => mockMux.setHostOrchestratorMcp(fallbackSession, enabled: true),
+      );
+      verifyNever(
+        () => mockMux.setHostOrchestratorMcp(attachedSession, enabled: true),
+      );
+
+      // Case 2: stalled enable succeeds late after a stream error; the
+      // serialized fail-closed disable must still run strictly after it, and
+      // recovery must run strictly after that disable.
+      appliedValues.clear();
+      final secondEnable = Completer<bool>();
+      pendingEnable = secondEnable;
+      controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
+      await _pump();
+
+      controller.addError(StateError('db read failed'));
+      await _pump();
+      expect(appliedValues, isEmpty);
+
+      secondEnable.complete(true);
+      await _pump();
+      expect(appliedValues, [true, false]);
+
+      controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
+      await _pump();
+      expect(appliedValues, [true, false, true]);
+    });
+
     test('acpHandoffServiceProvider invalidates cached grants and refreshes '
         'open chats when allHostAgentFeaturesProvider errors', () async {
       final controller = StreamController<Map<int, HostAgentFeatures>>();
@@ -690,7 +813,11 @@ void registerDomainServicesAcpHandoffServiceTests() {
       );
       addTearDown(container.dispose);
 
-      container.read(acpHandoffServiceProvider);
+      final sub = container.listen<AcpHandoffService>(
+        acpHandoffServiceProvider,
+        (_, _) {},
+      );
+      addTearDown(sub.close);
       controller.add(const {1: HostAgentFeatures(agentHandoff: true)});
       await _pump();
 

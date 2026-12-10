@@ -49,6 +49,44 @@ final hostOrchestratorSyncProvider = Provider<void>((ref) {
   final monkeyMux = ref.watch(monkeyMuxServiceProvider);
   var latestByHost = ref.read(allHostAgentFeaturesProvider).asData?.value;
   var hadStreamError = false;
+  final desiredEnabledByHost = <int, bool>{};
+  final inFlightHosts = <int>{};
+  final syncEpochByHost = <int, int>{};
+  var disposed = false;
+  ref.onDispose(() {
+    disposed = true;
+  });
+
+  void scheduleSync(int hostId, {required bool enabled}) {
+    final epoch = (syncEpochByHost[hostId] ?? 0) + 1;
+    syncEpochByHost[hostId] = epoch;
+    desiredEnabledByHost[hostId] = enabled;
+    if (!inFlightHosts.add(hostId)) {
+      return;
+    }
+    unawaited(() async {
+      try {
+        while (!disposed) {
+          final target = desiredEnabledByHost.remove(hostId);
+          if (target == null) return;
+          final runEpoch = syncEpochByHost[hostId]!;
+          try {
+            await syncHostOrchestratorMcpToConnectedSessions(
+              sessions: sshService.getSessionsForHost(hostId),
+              monkeyMux: monkeyMux,
+              enabled: target,
+              isStale: () => disposed || syncEpochByHost[hostId] != runEpoch,
+            );
+          } on Object {
+            // Best-effort: keep draining any newer policy update for this host.
+          }
+        }
+      } finally {
+        inFlightHosts.remove(hostId);
+      }
+    }());
+  }
+
   ref.listen<AsyncValue<Map<int, HostAgentFeatures>>>(
     allHostAgentFeaturesProvider,
     (previous, next) {
@@ -59,13 +97,7 @@ final hostOrchestratorSyncProvider = Provider<void>((ref) {
         if (prevMap != null) {
           for (final entry in prevMap.entries) {
             if (entry.value.agentOrchestrator) {
-              unawaited(
-                syncHostOrchestratorMcpToConnectedSessions(
-                  sessions: sshService.getSessionsForHost(entry.key),
-                  monkeyMux: monkeyMux,
-                  enabled: false,
-                ),
-              );
+              scheduleSync(entry.key, enabled: false);
             }
           }
         }
@@ -81,13 +113,7 @@ final hostOrchestratorSyncProvider = Provider<void>((ref) {
         if (!recovering) return;
         for (final entry in nextMap.entries) {
           if (entry.value.agentOrchestrator) {
-            unawaited(
-              syncHostOrchestratorMcpToConnectedSessions(
-                sessions: sshService.getSessionsForHost(entry.key),
-                monkeyMux: monkeyMux,
-                enabled: true,
-              ),
-            );
+            scheduleSync(entry.key, enabled: true);
           }
         }
         return;
@@ -97,13 +123,7 @@ final hostOrchestratorSyncProvider = Provider<void>((ref) {
         final wasOrchestrator = prevMap[hostId]?.agentOrchestrator ?? false;
         final isOrchestrator = nextMap[hostId]?.agentOrchestrator ?? false;
         if (wasOrchestrator != isOrchestrator) {
-          unawaited(
-            syncHostOrchestratorMcpToConnectedSessions(
-              sessions: sshService.getSessionsForHost(hostId),
-              monkeyMux: monkeyMux,
-              enabled: isOrchestrator,
-            ),
-          );
+          scheduleSync(hostId, enabled: isOrchestrator);
         }
       }
     },
@@ -115,13 +135,18 @@ final hostOrchestratorSyncProvider = Provider<void>((ref) {
 /// back to a host-level helper command over reachable SSH connections (for
 /// example detached login shells or direct native ACP chat connections).
 ///
+/// When [isStale] returns `true`, remaining fallback attempts are skipped so an
+/// older sync never overwrites a newer policy update.
+///
 /// Best-effort: older MonkeyMux helpers, hosts without MonkeyMux installed,
 /// and disconnected sessions are ignored.
 Future<void> syncHostOrchestratorMcpToConnectedSessions({
   required Iterable<SshSession> sessions,
   required MonkeyMuxService monkeyMux,
   required bool enabled,
+  bool Function()? isStale,
 }) async {
+  if (isStale?.call() ?? false) return;
   final openSessions = sessions
       .where((session) => !session.isClosing)
       .toList(growable: false);
@@ -142,6 +167,7 @@ Future<void> syncHostOrchestratorMcpToConnectedSessions({
   if (attached.isNotEmpty) {
     await Future.wait(
       attached.map((entry) async {
+        if (isStale?.call() ?? false) return;
         final (session, sessionName) = entry;
         try {
           final applied = await monkeyMux.setOrchestratorMcp(
@@ -159,13 +185,14 @@ Future<void> syncHostOrchestratorMcpToConnectedSessions({
     );
   }
 
-  if (syncedHostPolicy) return;
+  if (syncedHostPolicy || (isStale?.call() ?? false)) return;
 
   final fallbackSessions = <SshSession>[
     ...unattached,
     for (final (session, _) in attached) session,
   ];
   for (final session in fallbackSessions) {
+    if (isStale?.call() ?? false) return;
     if (session.isClosing) continue;
     try {
       final applied = await monkeyMux.setHostOrchestratorMcp(
