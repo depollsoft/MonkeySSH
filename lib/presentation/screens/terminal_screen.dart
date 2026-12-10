@@ -8700,10 +8700,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   ) async {
     if (_pendingInitialNativeAcpSessionKey != null &&
         _activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+      final target = _pendingInitialNativeAcpSessionKey!;
       _syncActiveNativeAcpMuxWindow(session, windows);
       if (_pendingInitialNativeAcpSessionKey != null) {
         _pendingInitialNativeAcpSessionKey = null;
         _clearPendingInitialMuxWindowTargets();
+        if (ref.read(acpSessionManagerProvider).setupFailure(target) != null) {
+          _openNativeAcpSession(target);
+          return;
+        }
         final activeBridgeId = activeTmuxWindow(windows)?.nativeAcpBridgeId;
         if (activeBridgeId != null) {
           _autoOpenedNativeAcpBridgeId = activeBridgeId;

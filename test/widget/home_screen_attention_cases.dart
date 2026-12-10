@@ -324,6 +324,8 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(location.path, '/terminal/2');
         expect(location.queryParameters, {
           'connectionId': '9',
+          'tmuxSession': 'side',
+          'tmuxWindow': '1',
           'p': 'builtin:claude-code',
           'b': 'bridge-b',
           's': 'remote-session',
@@ -332,87 +334,105 @@ void registerWidgetHomeScreenAttentionTests() {
       },
     );
 
-    testWidgets('a tracked permission request opens its chat at once', (
-      tester,
-    ) async {
-      await pumpHome(tester);
-      final waiting = fakeAcpSession(
-        key: fakeAcpKey(hostId: 2, bridgeId: 'bridge-b'),
-        title: 'Ship the fix',
-        pendingPermissions: [
-          AcpPendingPermission(
-            requestKey: 'r1',
-            sessionId: 'session-1',
-            toolCallId: 't1',
-            options: const [],
-            requestedAt: DateTime.now(),
+    testWidgets(
+      'a tracked permission request opens inside its owning MonkeyMux workspace and window',
+      (tester) async {
+        await pumpHome(tester);
+        final waiting = fakeAcpSession(
+          key: fakeAcpKey(
+            hostId: 2,
+            providerId: 'builtin:claude-code',
+            bridgeId: 'bridge-b',
           ),
-        ],
-      );
-      manager.emit(AcpSessionManagerState(sessions: [waiting]));
-      await tester.pump();
-      await tester.pump();
+          title: 'Ship the fix',
+          pendingPermissions: [
+            AcpPendingPermission(
+              requestKey: 'r1',
+              sessionId: 'session-1',
+              toolCallId: 't1',
+              options: const [],
+              requestedAt: DateTime.now(),
+            ),
+          ],
+        );
+        manager.emit(AcpSessionManagerState(sessions: [waiting]));
+        await tester.pump();
+        await tester.pump();
 
-      expect(find.text('Ship the fix'), findsWidgets);
-      expect(find.text('permission'), findsWidgets);
+        expect(find.text('Ship the fix'), findsWidgets);
+        expect(find.text('permission'), findsWidgets);
 
-      await tester.tap(find.text('Ship the fix').first);
-      await tester.pumpAndSettle();
-      final location = Uri.parse(opened.single);
-      expect(location.path, '/agents/chat');
-      expect(location.queryParameters, {
-        'h': '2',
-        'p': waiting.key.providerId,
-        'b': 'bridge-b',
-        's': 'session-1',
-      });
-    });
+        await tester.tap(find.text('Ship the fix').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        final location = Uri.parse(opened.single);
+        expect(location.path, '/terminal/2');
+        expect(location.queryParameters, {
+          'connectionId': '9',
+          'tmuxSession': 'side',
+          'tmuxWindow': '1',
+          'p': waiting.key.providerId,
+          'b': 'bridge-b',
+          's': 'session-1',
+        });
+      },
+    );
 
-    testWidgets('arrows reach a waiting session and Return opens it', (
-      tester,
-    ) async {
-      await pumpHome(tester);
-      final waiting = fakeAcpSession(
-        key: fakeAcpKey(hostId: 2, bridgeId: 'bridge-b'),
-        title: 'Ship the fix',
-        pendingPermissions: [
-          AcpPendingPermission(
-            requestKey: 'r1',
-            sessionId: 'session-1',
-            toolCallId: 't1',
-            options: const [],
-            requestedAt: DateTime.now(),
+    testWidgets(
+      'arrows reach a waiting session and Return opens its terminal window',
+      (tester) async {
+        await pumpHome(tester);
+        final waiting = fakeAcpSession(
+          key: fakeAcpKey(
+            hostId: 2,
+            providerId: 'builtin:claude-code',
+            bridgeId: 'bridge-b',
           ),
-        ],
-      );
-      manager.emit(AcpSessionManagerState(sessions: [waiting]));
-      await tester.pump();
-      await tester.pump();
-      expect(find.text('waiting on you'), findsOneWidget);
+          title: 'Ship the fix',
+          pendingPermissions: [
+            AcpPendingPermission(
+              requestKey: 'r1',
+              sessionId: 'session-1',
+              toolCallId: 't1',
+              options: const [],
+              requestedAt: DateTime.now(),
+            ),
+          ],
+        );
+        manager.emit(AcpSessionManagerState(sessions: [waiting]));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('waiting on you'), findsOneWidget);
 
-      // The list holds focus on open, and the section is its first row.
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
-      final row = find.byKey(ValueKey('waiting-on-you-${waiting.key.value}'));
-      final focused = FocusManager.instance.primaryFocus?.context;
-      expect(
-        focused != null &&
-            find
-                .ancestor(
-                  of: find.byElementPredicate(
-                    (element) => identical(element, focused),
-                  ),
-                  matching: row,
-                )
-                .evaluate()
-                .isNotEmpty,
-        isTrue,
-      );
+        // The list holds focus on open, and the section is its first row.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        final row = find.byKey(ValueKey('waiting-on-you-${waiting.key.value}'));
+        final focused = FocusManager.instance.primaryFocus?.context;
+        expect(
+          focused != null &&
+              find
+                  .ancestor(
+                    of: find.byElementPredicate(
+                      (element) => identical(element, focused),
+                    ),
+                    matching: row,
+                  )
+                  .evaluate()
+                  .isNotEmpty,
+          isTrue,
+        );
 
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      await tester.pumpAndSettle();
-      expect(Uri.parse(opened.single).path, '/agents/chat');
-    });
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        final location = Uri.parse(opened.single);
+        expect(location.path, '/terminal/2');
+        expect(location.queryParameters['connectionId'], '9');
+        expect(location.queryParameters['tmuxSession'], 'side');
+        expect(location.queryParameters['tmuxWindow'], '1');
+      },
+    );
 
     testWidgets('polling stops while a terminal covers Connections', (
       tester,
@@ -473,5 +493,47 @@ void registerWidgetHomeScreenAttentionTests() {
       expect(manager.releasedMuxBridges, [(hostId: 1, bridgeId: 'bridge-a')]);
       expect(manager.stopped, isEmpty);
     });
+
+    testWidgets(
+      'tapping a native ACP window row in a connection card opens its terminal and MonkeyMux window',
+      (tester) async {
+        windows[7] = [
+          _shell,
+          const TmuxWindow(
+            index: 1,
+            id: '@7',
+            name: 'agent',
+            isActive: false,
+            nativeAcpBridgeId: 'bridge-a',
+            nativeAcpProviderId: 'builtin:copilot-cli',
+          ),
+        ];
+        final bound = fakeAcpSession(key: fakeAcpKey(bridgeId: 'bridge-a'));
+        manager.emit(AcpSessionManagerState(sessions: [bound]));
+        await pumpHome(tester);
+
+        await tester.tap(find.text('$_workspace · 2 windows').first);
+        await tester.pump();
+        await tester.tap(
+          find.byKey(
+            ValueKey('connection-native-acp-window-${bound.key.value}'),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final location = Uri.parse(opened.single);
+        expect(location.path, '/terminal/1');
+        expect(location.queryParameters, {
+          'connectionId': '7',
+          'tmuxSession': _workspace,
+          'tmuxWindow': '1',
+          'tmuxWindowId': '@7',
+          'p': bound.key.providerId,
+          'b': 'bridge-a',
+          's': bound.key.acpSessionId,
+        });
+      },
+    );
   });
 }

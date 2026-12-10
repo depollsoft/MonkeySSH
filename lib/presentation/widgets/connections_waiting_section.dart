@@ -60,24 +60,29 @@ class _ConnectionsWaitingSectionState
   List<WaitingOnYouItem> _items = const <WaitingOnYouItem>[];
   AcpSessionKey? _opening;
 
-  /// Resolves the destination at tap time, so an untracked session opens in
-  /// the workspace whose window hosts its bridge right now.
+  /// Resolves the owning connection and MonkeyMux window at tap time so every
+  /// waiting row lands inside the right connection and MonkeyMux window.
   Future<void> _open(WaitingOnYouItem item) async {
-    if (item.tracked) {
-      widget.onOpen(context, item.chatLocation);
+    if (_opening != null) return;
+    final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
+    final candidateSessions = ref
+        .read(activeSessionsProvider)
+        .keys
+        .map(sessionsNotifier.getSession)
+        .whereType<SshSession>()
+        .where(
+          (session) => session.hostId == item.key.hostId && !session.isClosing,
+        )
+        .toList();
+    if (candidateSessions.isEmpty) {
+      widget.onOpen(context, item.terminalLocation());
       return;
     }
-    if (_opening != null) return;
     setState(() => _opening = item.key);
     try {
-      final sessions = ref.read(activeSessionsProvider.notifier);
       final location = await resolveWaitingOnYouLocation(
         item,
-        sessions: ref
-            .read(activeSessionsProvider)
-            .keys
-            .map(sessions.getSession)
-            .whereType<SshSession>(),
+        sessions: candidateSessions,
         listWindows: (session, workspace) =>
             ref.read(monkeyMuxServiceProvider).listWindows(session, workspace),
       );

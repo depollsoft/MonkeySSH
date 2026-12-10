@@ -783,48 +783,55 @@ const acpAgentChatSessionRefQueryKey = 'sr';
 String buildAcpSessionFallbackLocation() =>
     Uri(path: '/', queryParameters: const {'tab': 'connections'}).toString();
 
-/// Builds the deep-link location for a specific ACP chat session, carrying
-/// only opaque identifiers. No working directory, title, command, prompt, or
-/// path is ever placed in the URL.
+/// Builds the deep-link location for a specific native ACP chat session inside
+/// its owning terminal and MonkeyMux workspace, carrying only opaque
+/// identifiers. No working directory, title, command, prompt, or path is ever
+/// placed in the URL.
 String buildAgentChatLocation({
   required int hostId,
   required String providerId,
   required String bridgeId,
   required String acpSessionId,
-}) => Uri(
-  path: acpAgentChatRoutePath,
-  queryParameters: <String, String>{
-    acpAgentChatHostQueryKey: '$hostId',
-    acpAgentChatProviderQueryKey: providerId,
-    acpAgentChatBridgeQueryKey: bridgeId,
-    acpAgentChatSessionQueryKey: acpSessionId,
-  },
-).toString();
+  int? connectionId,
+  String? tmuxSessionName,
+  int? tmuxWindowIndex,
+  String? tmuxWindowId,
+}) {
+  final sessionName = tmuxSessionName?.trim();
+  final windowId = tmuxWindowId?.trim();
+  return Uri(
+    path: '/terminal/$hostId',
+    queryParameters: <String, String>{
+      if (connectionId != null) 'connectionId': '$connectionId',
+      if (sessionName != null && sessionName.isNotEmpty) ...<String, String>{
+        'tmuxSession': sessionName,
+        if (windowId != null &&
+            isValidTmuxWindowId(windowId)) ...<String, String>{
+          'tmuxWindow': '${tmuxWindowIndex ?? 0}',
+          'tmuxWindowId': windowId,
+        } else if (tmuxWindowIndex != null)
+          'tmuxWindow': '$tmuxWindowIndex',
+      },
+      acpAgentChatProviderQueryKey: providerId,
+      acpAgentChatBridgeQueryKey: bridgeId,
+      acpAgentChatSessionQueryKey: acpSessionId,
+    },
+  ).toString();
+}
 
 /// Builds the safe navigation location for an ACP notification tap.
 ///
 /// The native session is selected inside its owning terminal, preserving the
 /// window and connection controls.
-String buildAcpNotificationLocation(AcpNotificationPayload payload) {
-  final sessionName = payload.tmuxSessionName?.trim();
-  final windowId = payload.tmuxWindowId?.trim();
-  return Uri(
-    path: '/terminal/${payload.hostId}',
-    queryParameters: <String, String>{
-      if (sessionName != null && sessionName.isNotEmpty) ...<String, String>{
-        'tmuxSession': sessionName,
-        if (windowId != null &&
-            isValidTmuxWindowId(windowId)) ...<String, String>{
-          'tmuxWindow': '0',
-          'tmuxWindowId': windowId,
-        },
-      },
-      acpAgentChatProviderQueryKey: payload.providerId,
-      acpAgentChatBridgeQueryKey: payload.bridgeId,
-      acpAgentChatSessionQueryKey: payload.acpSessionId,
-    },
-  ).toString();
-}
+String buildAcpNotificationLocation(AcpNotificationPayload payload) =>
+    buildAgentChatLocation(
+      hostId: payload.hostId,
+      providerId: payload.providerId,
+      bridgeId: payload.bridgeId,
+      acpSessionId: payload.acpSessionId,
+      tmuxSessionName: payload.tmuxSessionName,
+      tmuxWindowId: payload.tmuxWindowId,
+    );
 
 /// Service for showing local notifications inside the app.
 class LocalNotificationService {

@@ -347,6 +347,65 @@ void registerRouterTests() {
         expect(first.key, isNot(repeated.key));
       });
 
+      test(
+        'terminal route accepts empty session id while setup is in progress',
+        () {
+          final router = container.read(routerProvider);
+          final route = router.configuration.routes
+              .whereType<GoRoute>()
+              .singleWhere((route) => route.name == Routes.terminal);
+          final screen = _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: Uri.parse('/terminal/7?p=builtin%3Api&b=bridge-1&s='),
+          );
+          expect(screen.initialNativeAcpSessionKey?.hostId, 7);
+          expect(screen.initialNativeAcpSessionKey?.providerId, 'builtin:pi');
+          expect(screen.initialNativeAcpSessionKey?.bridgeId, 'bridge-1');
+          expect(screen.initialNativeAcpSessionKey?.acpSessionId, '');
+        },
+      );
+
+      test('agentChat route always builds TerminalScreen so the MonkeyMux bar is never lost', () {
+        final router = container.read(routerProvider);
+        final route = router.configuration.routes
+            .whereType<GoRoute>()
+            .singleWhere((route) => route.name == Routes.agentChat);
+        final page = route.pageBuilder!(
+          _MockBuildContext(),
+          GoRouterState(
+            router.configuration,
+            uri: Uri.parse(
+              '/agents/chat?h=7&p=builtin%3Api&b=bridge-1&s=session-1&connectionId=4&tmuxSession=work&tmuxWindow=2&tmuxWindowId=%403',
+            ),
+            matchedLocation: '/agents/chat',
+            name: Routes.agentChat,
+            path: route.path,
+            fullPath: route.path,
+            pathParameters: const <String, String>{},
+            pageKey: const ValueKey<String>('/agents/chat'),
+            topRoute: route,
+          ),
+        );
+        final pageRoute =
+            page.createRoute(_MockBuildContext()) as PageRoute<void>;
+        final widget = pageRoute.buildPage(
+          _MockBuildContext(),
+          kAlwaysCompleteAnimation,
+          kAlwaysDismissedAnimation,
+        );
+        final screen = _findTerminalScreen(widget);
+        expect(screen.hostId, 7);
+        expect(screen.connectionId, 4);
+        expect(screen.initialTmuxSessionName, 'work');
+        expect(screen.initialTmuxWindowIndex, 2);
+        expect(screen.initialTmuxWindowId, '@3');
+        expect(screen.initialNativeAcpSessionKey?.hostId, 7);
+        expect(screen.initialNativeAcpSessionKey?.providerId, 'builtin:pi');
+        expect(screen.initialNativeAcpSessionKey?.bridgeId, 'bridge-1');
+        expect(screen.initialNativeAcpSessionKey?.acpSessionId, 'session-1');
+      });
+
       test('push native notification route forwards valid bridge id and session ref', () {
         final router = container.read(routerProvider);
         final route = router.configuration.routes

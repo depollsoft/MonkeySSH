@@ -13748,6 +13748,74 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
+        'setup-failed initial native ACP target opens embedded with the '
+        'MonkeyMux bar when its bridge is absent from windows',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final windowEvents =
+              StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(windowEvents.close);
+          final failedKey = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: '00001111222233334444555566667777',
+            acpSessionId: '',
+          );
+          final acpManager = FakeAcpSessionManager();
+          acpManager.setupFailures[failedKey.value] = const AcpSetupFailure(
+            providerLabel: 'Copilot CLI',
+            error: AcpSessionError(
+              kind: AcpSessionErrorKind.authenticationRequired,
+              message: 'Sign in required.',
+            ),
+          );
+          addTearDown(acpManager.dispose);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          const windows = [
+            TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
+          ];
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => windowEvents.stream);
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            initialTmuxSessionName: 'work',
+            initialNativeAcpSessionKey: failedKey,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+          );
+          await _settle(tester);
+
+          expect(
+            find.text('The native agent window is no longer available.'),
+            findsNothing,
+          );
+          final chat = tester.widget<AgentChatScreen>(
+            find.byType(AgentChatScreen),
+          );
+          expect(chat.embedded, isTrue);
+          expect(chat.bridgeId, failedKey.bridgeId);
+          expect(find.byKey(const ValueKey('tmux-bar-layer')), findsOneWidget);
+        },
+      );
+
+      testWidgets(
         'cancelling a native launch on MonkeyMux detach resumes terminal '
         'parsing',
         (tester) async {

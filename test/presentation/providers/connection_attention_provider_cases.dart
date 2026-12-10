@@ -174,7 +174,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         expect(item.title, 'Fix the flaky test');
         expect(item.since, DateTime(2026, 1, 1, 11));
         expect(item.tracked, isTrue);
-        expect(item.chatLocation, startsWith('/agents/chat?'));
+        expect(item.chatLocation, startsWith('/terminal/2?'));
         expect(Uri.parse(item.chatLocation).queryParameters['b'], 'b2');
         expect(Uri.parse(item.chatLocation).queryParameters['s'], 'session-1');
       });
@@ -445,43 +445,78 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         expect(location.path, '/terminal/1');
         expect(location.queryParameters, {
           'connectionId': '11',
+          'tmuxSession': 'b',
+          'tmuxWindow': '3',
           'p': 'builtin:copilot-cli',
           'b': 'bridge-1',
           's': 'session-1',
         });
       });
 
-      test('falls back to the chat when no window hosts the bridge', () async {
-        final location = await resolveWaitingOnYouLocation(
-          untracked(),
-          sessions: [
-            _session(connectionId: 10, hostId: 1)..remoteMuxSessionName = 'a',
-          ],
-          listWindows: (session, workspace) async => const [],
-        );
-        expect(location, untracked().chatLocation);
-      });
-
       test(
-        'a tracked session opens its chat without listing windows',
+        'falls back to the host terminal route when no window hosts the bridge',
         () async {
-          final item = buildWaitingOnYouItems(
-            sessions: [
-              fakeAcpSession(pendingPermissions: [_permission(DateTime(2026))]),
-            ],
-            bridges: HostBridgeMetadata.empty,
-            connectedHosts: const {1},
-            hostLabels: const {},
-          ).single;
-          final location = await resolveWaitingOnYouLocation(
-            item,
-            sessions: [_session(connectionId: 10, hostId: 1)],
-            listWindows: (session, workspace) =>
-                throw StateError('not expected'),
+          final location = Uri.parse(
+            await resolveWaitingOnYouLocation(
+              untracked(),
+              sessions: [
+                _session(connectionId: 10, hostId: 1)
+                  ..remoteMuxSessionName = 'a',
+              ],
+              listWindows: (session, workspace) async => const [],
+            ),
           );
-          expect(location, item.chatLocation);
+          expect(location.path, '/terminal/1');
+          expect(location.queryParameters, {
+            'p': 'builtin:copilot-cli',
+            'b': 'bridge-1',
+            's': 'session-1',
+          });
         },
       );
+
+      test('a tracked session also resolves to the hosting connection and MonkeyMux window', () async {
+        final item = buildWaitingOnYouItems(
+          sessions: [
+            fakeAcpSession(pendingPermissions: [_permission(DateTime(2026))]),
+          ],
+          bridges: HostBridgeMetadata.empty,
+          connectedHosts: const {1},
+          hostLabels: const {},
+        ).single;
+        final polled = _session(connectionId: 10, hostId: 1)
+          ..remoteMuxSessionName = 'a';
+        final owner = _session(connectionId: 11, hostId: 1)
+          ..remoteMuxSessionName = 'b';
+        final location = Uri.parse(
+          await resolveWaitingOnYouLocation(
+            item,
+            sessions: [polled, owner],
+            listWindows: (session, workspace) async => workspace == 'b'
+                ? [
+                    TmuxWindow(
+                      index: 2,
+                      id: '@4',
+                      name: 'agent',
+                      isActive: false,
+                      nativeAcpBridgeId: item.key.bridgeId,
+                      nativeAcpProviderId: item.key.providerId,
+                    ),
+                  ]
+                : const [],
+          ),
+        );
+        expect(location.path, '/terminal/1');
+        expect(location.queryParameters, {
+          'connectionId': '11',
+          'tmuxSession': 'b',
+          'tmuxWindow': '2',
+          'tmuxWindowId': '@4',
+          'p': item.key.providerId,
+          'b': item.key.bridgeId,
+          's': item.key.acpSessionId,
+        });
+      });
     });
 
     test('a change in attached clients is a change in the snapshot', () {
