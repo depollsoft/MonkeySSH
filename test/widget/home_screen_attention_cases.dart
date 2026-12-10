@@ -535,5 +535,45 @@ void registerWidgetHomeScreenAttentionTests() {
         });
       },
     );
+
+    testWidgets(
+      'tapping an unbound native ACP row omits the card connection and workspace hints',
+      (tester) async {
+        // Host 2 has connection 8 (mmux, no native window) and connection 9
+        // (side, owning bridge-b). Under connection 8's card, bridge-b is
+        // unbound (serverWindow == null) and must not pin connection 8.
+        final otherWorkspaceChat = fakeAcpSession(
+          key: fakeAcpKey(
+            hostId: 2,
+            providerId: 'builtin:claude-code',
+            bridgeId: 'bridge-b',
+          ),
+        );
+        manager.emit(AcpSessionManagerState(sessions: [otherWorkspaceChat]));
+        await pumpHome(tester);
+
+        await tester.tap(find.text('$_workspace · 2 windows').first);
+        await tester.pump();
+        await tester.tap(
+          find
+              .byKey(
+                ValueKey(
+                  'connection-native-acp-window-${otherWorkspaceChat.key.value}',
+                ),
+              )
+              .first,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final location = Uri.parse(opened.single);
+        expect(location.path, '/terminal/2');
+        expect(location.queryParameters, {
+          'p': otherWorkspaceChat.key.providerId,
+          'b': 'bridge-b',
+          's': otherWorkspaceChat.key.acpSessionId,
+        });
+      },
+    );
   });
 }
