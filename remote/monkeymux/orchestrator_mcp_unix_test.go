@@ -7,12 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1766,6 +1769,318 @@ func TestOrchestratorNotifyUserCountsDeliveryRateLimit(t *testing.T) {
 	if got := len(endpoint.received()); got != 1 {
 		t.Fatalf("expected backoff to suppress second HTTP request, got %d requests", got)
 	}
+}
+
+func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+
+	// Guard the default timeout invariant: the server-side multi-device
+	// delivery budget must fit comfortably inside the MCP control RPC timeout
+	// while still giving a single slow POST the full pushRequestTimeout.
+	if pushOrchestratorNotifyTimeout >= orchestratorCallTimeout {
+		t.Fatalf("pushOrchestratorNotifyTimeout (%v) must be less than orchestratorCallTimeout (%v)",
+			pushOrchestratorNotifyTimeout, orchestratorCallTimeout)
+	}
+	if pushOrchestratorNotifyTimeout < pushRequestTimeout {
+		t.Fatalf("pushOrchestratorNotifyTimeout (%v) must be at least pushRequestTimeout (%v)",
+			pushOrchestratorNotifyTimeout, pushRequestTimeout)
+	}
+
+	registerDevices := func(t *testing.T, server *muxServer, count int) {
+		t.Helper()
+		for i := 1; i <= count; i++ {
+			device := newPushTestDevice(t, i)
+			regResp := server.pushControlResponse(controlMessage{
+				ID:   fmt.Sprintf("reg-%d", i),
+				Type: "push_register",
+				Push: &pushControlRequest{
+					DeviceID:  device.record.DeviceID,
+					Ticket:    device.record.Ticket,
+					PublicKey: device.record.PublicKey,
+					HostRef:   device.record.HostRef,
+				},
+			})
+			if regResp.Status != "ok" || regResp.Type != "push_registered" {
+				t.Fatalf("push_register device %d failed: %+v", i, regResp)
+			}
+		}
+	}
+
+	t.Run("parallel_multi_device_delivery_beats_serial_timeout", func(t *testing.T) {
+		prevTimeout := pushOrchestratorNotifyTimeout
+		pushOrchestratorNotifyTimeout = 2 * time.Second
+		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
+
+		home := t.TempDir()
+		setTestHomeDir(t, home)
+		server, socket := startOrchestratorTestServer(t, "orch-par")
+
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		bothArrived := make(chan struct{})
+		var closeOnce sync.Once
+		var arrived atomic.Int32
+
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			// Require both requests to be in flight concurrently before either
+			// responds; serial delivery would deadlock until the timeout.
+			if arrived.Add(1) >= 2 {
+				closeOnce.Do(func() { close(bothArrived) })
+			}
+			select {
+			case <-bothArrived:
+				w.WriteHeader(http.StatusAccepted)
+			case <-r.Context().Done():
+			}
+		}))
+		defer httpSrv.Close()
+		defer httpSrv.CloseClientConnections()
+
+		notifier := newPushNotifier()
+		notifier.endpoint = httpSrv.URL
+		server.push = notifier
+		t.Cleanup(notifier.inflight.Wait)
+
+		registerDevices(t, server, 2)
+
+		client := newOrchestratorClient(socket, "orch-par", "", "")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		out := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Parallel delivery","kind":"finished"}`))
+		if out.IsError {
+			t.Fatalf("notify_user failed: %s", out.Text)
+		}
+		var parsed struct {
+			Status           string `json:"status"`
+			DeliveredDevices int    `json:"deliveredDevices"`
+		}
+		if err := json.Unmarshal([]byte(out.Text), &parsed); err != nil {
+			t.Fatalf("unmarshal notify_user response: %v (%s)", err, out.Text)
+		}
+		if parsed.Status != pushResultSent || parsed.DeliveredDevices != 2 {
+			t.Fatalf("expected parallel delivery to both devices, got %+v (%s)", parsed, out.Text)
+		}
+		if got := maxInFlight.Load(); got != 2 {
+			t.Fatalf("expected max concurrent posts == 2, got %d", got)
+		}
+	})
+
+	t.Run("bounded_concurrency_and_overall_deadline_cancels_remaining", func(t *testing.T) {
+		prevTimeout := pushOrchestratorNotifyTimeout
+		pushOrchestratorNotifyTimeout = 400 * time.Millisecond
+		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
+
+		home := t.TempDir()
+		setTestHomeDir(t, home)
+		server, socket := startOrchestratorTestServer(t, "orch-bound")
+
+		totalDevices := pushMaxConcurrentPosts + 2
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var reqSeq atomic.Int32
+		var wave2Started atomic.Int32
+		var wave2Canceled atomic.Int32
+		wave1Full := make(chan struct{})
+		var wave1Once sync.Once
+
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			seq := int(reqSeq.Add(1))
+			if seq <= pushMaxConcurrentPosts {
+				if seq == pushMaxConcurrentPosts {
+					wave1Once.Do(func() { close(wave1Full) })
+				}
+				select {
+				case <-wave1Full:
+					w.WriteHeader(http.StatusAccepted)
+				case <-r.Context().Done():
+				}
+				return
+			}
+			// Wave 2 hangs until the overall deadline cancels the request.
+			wave2Started.Add(1)
+			<-r.Context().Done()
+			wave2Canceled.Add(1)
+		}))
+		defer httpSrv.Close()
+		defer httpSrv.CloseClientConnections()
+
+		notifier := newPushNotifier()
+		notifier.endpoint = httpSrv.URL
+		server.push = notifier
+		t.Cleanup(notifier.inflight.Wait)
+
+		registerDevices(t, server, totalDevices)
+
+		client := newOrchestratorClient(socket, "orch-bound", "", "")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		out := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Bounded parallel","kind":"finished"}`))
+		if out.IsError {
+			t.Fatalf("notify_user should return cleanly before RPC timeout, got error: %s", out.Text)
+		}
+		var parsed struct {
+			Status            string `json:"status"`
+			RegisteredDevices int    `json:"registeredDevices"`
+			DeliveredDevices  int    `json:"deliveredDevices"`
+		}
+		if err := json.Unmarshal([]byte(out.Text), &parsed); err != nil {
+			t.Fatalf("unmarshal notify_user response: %v (%s)", err, out.Text)
+		}
+		if parsed.Status != pushResultSent || parsed.RegisteredDevices != totalDevices || parsed.DeliveredDevices != pushMaxConcurrentPosts {
+			t.Fatalf("expected wave 1 (%d/%d) delivered before deadline, got %+v (%s)",
+				pushMaxConcurrentPosts, totalDevices, parsed, out.Text)
+		}
+		if got := maxInFlight.Load(); got != pushMaxConcurrentPosts {
+			t.Fatalf("expected bounded concurrency == %d, got %d", pushMaxConcurrentPosts, got)
+		}
+		started := wave2Started.Load()
+		if started < 1 {
+			t.Fatalf("expected at least one wave-2 request to start before deadline, got %d", started)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for wave2Canceled.Load() < started && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := wave2Canceled.Load(); got != started {
+			t.Fatalf("expected all %d wave-2 requests canceled on deadline, got %d", started, got)
+		}
+	})
+
+	t.Run("overall_deadline_cancels_all_hung_devices_without_rpc_timeout", func(t *testing.T) {
+		prevTimeout := pushOrchestratorNotifyTimeout
+		pushOrchestratorNotifyTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
+
+		home := t.TempDir()
+		setTestHomeDir(t, home)
+		server, socket := startOrchestratorTestServer(t, "orch-hung")
+
+		var started atomic.Int32
+		var canceled atomic.Int32
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			started.Add(1)
+			<-r.Context().Done()
+			canceled.Add(1)
+		}))
+		defer httpSrv.Close()
+		defer httpSrv.CloseClientConnections()
+
+		notifier := newPushNotifier()
+		notifier.endpoint = httpSrv.URL
+		server.push = notifier
+		t.Cleanup(notifier.inflight.Wait)
+
+		registerDevices(t, server, 2)
+
+		client := newOrchestratorClient(socket, "orch-hung", "", "")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		out := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Hung devices","kind":"finished"}`))
+		if out.IsError {
+			t.Fatalf("expected clean failed push response before RPC timeout, got error: %s", out.Text)
+		}
+		var parsed struct {
+			Status           string `json:"status"`
+			DeliveredDevices int    `json:"deliveredDevices"`
+		}
+		if err := json.Unmarshal([]byte(out.Text), &parsed); err != nil {
+			t.Fatalf("unmarshal notify_user response: %v (%s)", err, out.Text)
+		}
+		if parsed.Status != pushResultFailed || parsed.DeliveredDevices != 0 {
+			t.Fatalf("expected failed delivery with 0 delivered, got %+v (%s)", parsed, out.Text)
+		}
+		if got := started.Load(); got != 2 {
+			t.Fatalf("expected 2 concurrent requests started, got %d", got)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for canceled.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := canceled.Load(); got != 2 {
+			t.Fatalf("expected both hung requests canceled on deadline, got %d", got)
+		}
+	})
+
+	t.Run("client_disconnect_cancels_inflight_delivery", func(t *testing.T) {
+		prevTimeout := pushOrchestratorNotifyTimeout
+		pushOrchestratorNotifyTimeout = 5 * time.Second
+		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
+
+		home := t.TempDir()
+		setTestHomeDir(t, home)
+		server, socket := startOrchestratorTestServer(t, "orch-cancel")
+
+		var started atomic.Int32
+		var canceled atomic.Int32
+		bothStarted := make(chan struct{})
+		bothCanceled := make(chan struct{})
+		var startOnce sync.Once
+		var cancelOnce sync.Once
+
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if started.Add(1) == 2 {
+				startOnce.Do(func() { close(bothStarted) })
+			}
+			<-r.Context().Done()
+			if canceled.Add(1) == 2 {
+				cancelOnce.Do(func() { close(bothCanceled) })
+			}
+		}))
+		defer httpSrv.Close()
+		defer httpSrv.CloseClientConnections()
+
+		notifier := newPushNotifier()
+		notifier.endpoint = httpSrv.URL
+		server.push = notifier
+		t.Cleanup(notifier.inflight.Wait)
+
+		registerDevices(t, server, 2)
+
+		client := newOrchestratorClient(socket, "orch-cancel", "", "")
+		callCtx, cancelCall := context.WithCancel(context.Background())
+		done := make(chan orchestratorToolOutcome, 1)
+		go func() {
+			done <- client.callTool(callCtx, "notify_user", json.RawMessage(`{"message":"Cancel me","kind":"finished"}`))
+		}()
+
+		select {
+		case <-bothStarted:
+		case <-time.After(3 * time.Second):
+			cancelCall()
+			t.Fatal("timed out waiting for both push requests to start")
+		}
+		cancelCall()
+
+		select {
+		case <-bothCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected client disconnect to cancel both in-flight pushes promptly (canceled=%d)", canceled.Load())
+		}
+		<-done
+	})
 }
 
 func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing.T) {

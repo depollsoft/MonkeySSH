@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -72,6 +73,13 @@ const (
 // agent that needs the user or finishes often rings first and reports its
 // status in the next chunk, and that status is the better notification.
 var pushAlertHold = 1500 * time.Millisecond
+
+// pushOrchestratorNotifyTimeout bounds synchronous multi-device delivery for
+// push_orchestrator_notify so the server finishes and cancels any remaining
+// HTTP requests before orchestratorCallTimeout (15s) expires.
+var pushOrchestratorNotifyTimeout = 12 * time.Second
+
+var pushControlCommandSeq atomic.Uint64
 
 // pushAttentionHold is how long a native agent's permission or input request
 // must stay pending before it is pushed.
@@ -481,7 +489,6 @@ func newPushNotifier() *pushNotifier {
 		endpoint:      endpoint,
 		client:        &http.Client{Timeout: pushRequestTimeout},
 		now:           time.Now,
-		sleep:         time.Sleep,
 		posts:         make(chan struct{}, pushMaxConcurrentPosts),
 		alerts:        make(chan pushAlertEvent, pushEventQueueSize),
 		closedNotify:  make(chan struct{}, 1),
@@ -512,8 +519,23 @@ func (s *muxServer) pushNotifier() *pushNotifier {
 
 // handlePushControl answers the push_* control operations.
 func (s *muxServer) handlePushControl(client *controlClient, request controlMessage) {
-	if request.Type == "push_test" || request.Type == "push_orchestrator_notify" {
+	switch request.Type {
+	case "push_test":
 		go func() { client.send(s.pushControlResponse(request)) }()
+		return
+	case "push_orchestrator_notify":
+		ctx, cancel := context.WithTimeout(context.Background(), pushOrchestratorNotifyTimeout)
+		commandKey := "push_orchestrator_notify/" + strings.TrimSpace(request.ID) + "/" +
+			strconv.FormatUint(pushControlCommandSeq.Add(1), 10)
+		if !client.trackCommand(commandKey, cancel) {
+			cancel()
+			return
+		}
+		go func() {
+			defer client.untrackCommand(commandKey)
+			defer cancel()
+			client.send(s.sendOrchestratorPushNotifyContext(ctx, request))
+		}()
 		return
 	}
 	client.send(s.pushControlResponse(request))
@@ -612,6 +634,17 @@ func cleanOrchestratorPushMessage(value string) string {
 }
 
 func (s *muxServer) sendOrchestratorPushNotify(request controlMessage) controlResponse {
+	ctx, cancel := context.WithTimeout(context.Background(), pushOrchestratorNotifyTimeout)
+	defer cancel()
+	return s.sendOrchestratorPushNotifyContext(ctx, request)
+}
+
+func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, request controlMessage) controlResponse {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), pushOrchestratorNotifyTimeout)
+		defer cancel()
+	}
 	fail := func(err error) controlResponse {
 		return controlResponse{ID: request.ID, Type: "error", Status: "error", Error: err.Error()}
 	}
@@ -702,6 +735,7 @@ func (s *muxServer) sendOrchestratorPushNotify(request controlMessage) controlRe
 	}
 	notifier.mu.Unlock()
 
+	jobs := make([]pushJob, 0, len(admitted))
 	for _, device := range admitted {
 		job, err := buildPushJob(
 			device,
@@ -720,11 +754,37 @@ func (s *muxServer) sendOrchestratorPushNotify(request controlMessage) controlRe
 			continue
 		}
 		job.admittedAt = now
-		switch notifier.deliverWithRetries(job, nil) {
-		case pushResultSent:
-			res.DeliveredDevices++
-		case pushResultRateLimited:
-			res.RateLimited++
+		jobs = append(jobs, job)
+	}
+
+	if len(jobs) > 0 {
+		results := make([]string, len(jobs))
+		workerCount := min(len(jobs), pushMaxConcurrentPosts)
+		jobIndexes := make(chan int, len(jobs))
+		for i := range jobs {
+			jobIndexes <- i
+		}
+		close(jobIndexes)
+
+		var wg sync.WaitGroup
+		wg.Add(workerCount)
+		for range workerCount {
+			go func() {
+				defer wg.Done()
+				for idx := range jobIndexes {
+					results[idx] = notifier.deliverOrchestratorJob(ctx, jobs[idx])
+				}
+			}()
+		}
+		wg.Wait()
+
+		for _, result := range results {
+			switch result {
+			case pushResultSent:
+				res.DeliveredDevices++
+			case pushResultRateLimited:
+				res.RateLimited++
+			}
 		}
 	}
 
@@ -1476,7 +1536,22 @@ func (n *pushNotifier) sendClearSync(
 	bridgeID string,
 	closedAt time.Time,
 ) {
+	n.sendClearSyncContext(context.Background(), deviceID, hostRef, session, windowID, bridgeID, closedAt)
+}
+
+func (n *pushNotifier) sendClearSyncContext(
+	ctx context.Context,
+	deviceID string,
+	hostRef string,
+	session string,
+	windowID string,
+	bridgeID string,
+	closedAt time.Time,
+) {
 	if deviceID == "" || session == "" || windowID == "" {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 	devices, salt := n.store.snapshotFor(session)
@@ -1513,7 +1588,7 @@ func (n *pushNotifier) sendClearSync(
 		// for distinct saved-host aliases never overwrite one another.
 		job.collapse = pushCollapseKey(salt, target.DeviceID, session, windowID+"\n"+target.HostRef, pushKindClear)
 	}
-	n.deliverWithRetries(job, pushRetryDelays)
+	n.deliverWithRetriesContext(ctx, job, pushRetryDelays)
 }
 
 // noteStatusSentLocked records that a status push of kind for windowID
@@ -2065,7 +2140,32 @@ func (n *pushNotifier) deliver(job pushJob) string {
 	return result
 }
 
+func (n *pushNotifier) deliverOrchestratorJob(ctx context.Context, job pushJob) string {
+	if ctx.Err() != nil {
+		return pushResultFailed
+	}
+	if n.posts != nil {
+		select {
+		case n.posts <- struct{}{}:
+			defer func() { <-n.posts }()
+		case <-ctx.Done():
+			return pushResultFailed
+		}
+	}
+	return n.deliverWithRetriesContext(ctx, job, nil)
+}
+
 func (n *pushNotifier) deliverWithRetries(job pushJob, retryDelays []time.Duration) string {
+	return n.deliverWithRetriesContext(context.Background(), job, retryDelays)
+}
+
+func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJob, retryDelays []time.Duration) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return pushResultFailed
+	}
 	body, err := json.Marshal(map[string]string{
 		"ticket":   job.ticket,
 		"kind":     job.kind,
@@ -2076,7 +2176,10 @@ func (n *pushNotifier) deliverWithRetries(job pushJob, retryDelays []time.Durati
 		return pushResultFailed
 	}
 	for attempt := 0; ; attempt++ {
-		status, retryAfter, err := n.postOnce(body)
+		if ctx.Err() != nil {
+			return pushResultFailed
+		}
+		status, retryAfter, err := n.postOnceContext(ctx, body)
 		switch {
 		case err == nil && status == http.StatusAccepted:
 			if job.windowID != "" && job.kind != pushKindTest && job.kind != pushKindClear {
@@ -2095,7 +2198,7 @@ func (n *pushNotifier) deliverWithRetries(job pushJob, retryDelays []time.Durati
 				}
 				n.mu.Unlock()
 				if closedInfo != nil {
-					n.sendClearSync(job.deviceID, job.hostRef, job.session, job.windowID, closedInfo.bridgeID, closedInfo.at)
+					n.sendClearSyncContext(ctx, job.deviceID, job.hostRef, job.session, job.windowID, closedInfo.bridgeID, closedInfo.at)
 				}
 			}
 			return pushResultSent
@@ -2114,14 +2217,44 @@ func (n *pushNotifier) deliverWithRetries(job pushJob, retryDelays []time.Durati
 		if attempt >= len(retryDelays) {
 			return pushResultFailed
 		}
-		n.sleep(retryDelays[attempt])
+		if !n.waitRetry(ctx, retryDelays[attempt]) {
+			return pushResultFailed
+		}
+	}
+}
+
+func (n *pushNotifier) waitRetry(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if n.sleep != nil {
+		n.sleep(d)
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
 func (n *pushNotifier) postOnce(body []byte) (int, time.Duration, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), pushRequestTimeout)
+	return n.postOnceContext(context.Background(), body)
+}
+
+func (n *pushNotifier) postOnceContext(ctx context.Context, body []byte) (int, time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, pushRequestTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, n.endpoint, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(reqCtx, http.MethodPost, n.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return 0, 0, err
 	}
