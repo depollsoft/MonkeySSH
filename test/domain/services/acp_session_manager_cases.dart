@@ -4037,6 +4037,58 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(deferred(), isEmpty);
         server.completeNextPrompt();
         await next;
+
+        // A report that names no change, as an older bridge sends, gives
+        // the setting a third value: neither the choice made here nor the
+        // model that choice replaced. Something else changed it, and the
+        // report is what is in force.
+        server.configOptionsAnswer = options('opus');
+        final last = manager.prompt(key, const [AcpTextContent('again')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await last;
+        expect(model(), 'haiku');
+
+        // Choosing the model the turn already uses ends the wait for
+        // another, and so does an agent that stops offering the one chosen.
+        server.configOptionsAnswer = options('haiku');
+        final back = manager.prompt(key, const [AcpTextContent('back')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(deferred(), {'model'});
+        await manager.setConfigOption(key, configId: 'model', value: 'haiku');
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              ...options('haiku').single,
+              'options': [
+                {'value': 'haiku', 'name': 'Haiku'},
+                {'value': 'opus', 'name': 'Opus'},
+              ],
+            },
+          ],
+        });
+        await _pump();
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await back;
       });
 
       test('prompt returns a stop reason and clears streaming', () async {

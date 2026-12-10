@@ -7026,7 +7026,8 @@ class _SessionController {
 
   /// Select options the user changed while a turn ran, by option ID, with
   /// the value chosen: the agent accepted it and has not reported it yet.
-  final Map<String, String> _deferredConfigValues = <String, String>{};
+  final Map<String, ({String value, String replaces})> _deferredConfigValues =
+      <String, ({String value, String replaces})>{};
   var _queuedPromptBytes = 0;
   var _promptActive = false;
   Completer<void>? _promptDrainDone;
@@ -13171,26 +13172,33 @@ class _SessionController {
     if (answered != null &&
         answered.currentValue != value &&
         answered.offers(value)) {
-      _deferredConfigValues[configId] = value;
+      _deferredConfigValues[configId] = (
+        value: value,
+        replaces: answered.currentValue,
+      );
     }
   }
 
   /// [options] as the agent reports them, with each choice it has accepted
   /// and not applied yet ([_deferredConfigValues]) shown as selected. A
-  /// choice the agent now reports is no longer deferred.
+  /// choice the agent now reports is no longer deferred. Nor is one whose
+  /// setting the agent reports with a third value, neither the choice nor
+  /// what the choice replaced: something else changed the setting since,
+  /// and the report is what is in force.
   List<AcpSessionConfigOption> _withDeferredConfigValues(
     List<AcpSessionConfigOption> options,
   ) {
     if (_deferredConfigValues.isEmpty) return options;
     return [
       for (final option in options)
-        if (option is AcpSelectConfigOption &&
-            _deferredConfigValues[option.id] != null)
-          if (option.currentValue == _deferredConfigValues[option.id] ||
-              !option.offers(_deferredConfigValues[option.id]!))
-            _settledConfigOption(option)
-          else
-            option.withCurrentValue(_deferredConfigValues[option.id]!)
+        if (option is AcpSelectConfigOption)
+          switch (_deferredConfigValues[option.id]) {
+            null => option,
+            (:final value, :final replaces)
+                when option.currentValue == replaces && option.offers(value) =>
+              option.withCurrentValue(value),
+            _ => _settledConfigOption(option),
+          }
         else
           option,
     ];
