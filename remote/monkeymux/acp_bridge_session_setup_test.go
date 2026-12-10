@@ -698,3 +698,94 @@ func TestAcpBridgeSessionSetupMatchesV2ConfigIdOptions(t *testing.T) {
 		t.Fatalf("v2 configId option was not patched on empty response: %s", setupData)
 	}
 }
+
+func TestAcpBridgePerOptionConfigObservationTracking(t *testing.T) {
+	bridge := newTestAcpBridge()
+	defer close(bridge.done)
+
+	newReq := json.RawMessage(`{"jsonrpc":"2.0","id":"init-per-opt","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(newReq))
+	newResp := json.RawMessage(`{"jsonrpc":"2.0","id":"init-per-opt","result":{` +
+		`"sessionId":"sess-per-opt-1",` +
+		`"models":{"currentModelId":"model-a","availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}]},` +
+		`"configOptions":[` +
+		`{"id":"model","category":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]},` +
+		`{"id":"effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}` +
+		`]}}`)
+	if !bridge.publish("output", newResp, "", nil) {
+		t.Fatal("failed to publish session/new response")
+	}
+
+	// Case 1: set_config_option(model=model-b) followed by an authoritative
+	// current_model_update(model-a) (unchanged value) and empty {} response
+	// must NOT overwrite model with model-b.
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-model","method":"session/set_config_option","params":{"sessionId":"sess-per-opt-1","configId":"model","value":"model-b"}}`)))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-per-opt-1","update":{"sessionUpdate":"current_model_update","currentModelId":"model-a"}}}`), "", nil) {
+		t.Fatal("failed to publish unchanged current_model_update")
+	}
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-model","result":{}}`), "", nil) {
+		t.Fatal("failed to publish empty set_config_option(model) response")
+	}
+
+	// Case 2: set_config_option(effort=high) with an unrelated model change
+	// arriving before {} MUST still apply the effort=high fallback.
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-effort","method":"session/set_config_option","params":{"sessionId":"sess-per-opt-1","configId":"effort","value":"high"}}`)))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-per-opt-1","update":{"sessionUpdate":"current_model_update","currentModelId":"model-b"}}}`), "", nil) {
+		t.Fatal("failed to publish unrelated current_model_update")
+	}
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-effort","result":{}}`), "", nil) {
+		t.Fatal("failed to publish empty set_config_option(effort) response")
+	}
+
+	conn, reader, _ := attachSessionSetupTestClient(t, bridge, "phone-per-opt", true, "pending")
+	defer conn.Close()
+	var setupData string
+	for range 12 {
+		frame := readTestAcpFrame(t, reader, conn)
+		if frame.Type == "replay_end" {
+			break
+		}
+		if strings.Contains(string(frame.Data), acpSessionSetupMethod) {
+			setupData = string(frame.Data)
+		}
+	}
+	// Model moved to model-b ONLY because of Case 2's authoritative update, and
+	// effort moved to high because Case 2's unrelated model update did not
+	// suppress effort's fallback.
+	if !strings.Contains(setupData, `"currentValue":"high"`) {
+		t.Fatalf("unrelated model update suppressed pending effort fallback: %s", setupData)
+	}
+	if !strings.Contains(setupData, `"currentValue":"model-b"`) {
+		t.Fatalf("expected model-b from Case 2 authoritative update: %s", setupData)
+	}
+
+	// Also assert Case 1 in isolation: after Case 1 alone, model remained model-a.
+	bridge2 := newTestAcpBridge()
+	defer close(bridge2.done)
+	bridge2.trackClientRequest(parseAcpEnvelope(newReq))
+	if !bridge2.publish("output", newResp, "", nil) {
+		t.Fatal("failed to publish session/new on bridge2")
+	}
+	bridge2.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-model-2","method":"session/set_config_option","params":{"sessionId":"sess-per-opt-1","configId":"model","value":"model-b"}}`)))
+	if !bridge2.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-per-opt-1","update":{"sessionUpdate":"current_model_update","currentModelId":"model-a"}}}`), "", nil) {
+		t.Fatal("failed to publish unchanged current_model_update on bridge2")
+	}
+	if !bridge2.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-model-2","result":{}}`), "", nil) {
+		t.Fatal("failed to publish empty response on bridge2")
+	}
+	conn2, reader2, _ := attachSessionSetupTestClient(t, bridge2, "phone-per-opt-2", true, "pending")
+	defer conn2.Close()
+	var setupData2 string
+	for range 8 {
+		frame := readTestAcpFrame(t, reader2, conn2)
+		if frame.Type == "replay_end" {
+			break
+		}
+		if strings.Contains(string(frame.Data), acpSessionSetupMethod) {
+			setupData2 = string(frame.Data)
+		}
+	}
+	if !strings.Contains(setupData2, `"currentValue":"model-a"`) || strings.Contains(setupData2, `"currentValue":"model-b"`) {
+		t.Fatalf("unchanged authoritative current_model_update did not suppress set_config_option fallback: %s", setupData2)
+	}
+}

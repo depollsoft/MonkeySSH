@@ -316,7 +316,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   final MonkeyMuxAcpBridgeMetadata Function(String bridgeId)? metadataBuilder;
 
   /// Optional host capability binding returned by [resolveCapabilityBinding].
-  final AcpHostCapabilityBinding? capabilityBinding;
+  AcpHostCapabilityBinding? capabilityBinding;
 
   /// Optional prompt delivery resolver forwarded to [AcpBridgeSession].
   final AcpInputDelivery Function(String sessionId)? promptDelivery;

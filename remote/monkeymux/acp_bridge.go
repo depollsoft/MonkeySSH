@@ -2055,7 +2055,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 			if b.sessionOptionRequests == nil {
 				b.sessionOptionRequests = make(map[string]acpSessionOptionRequest)
 			}
-			req.observedSeq = b.sessionSetupObservedSeqLocked(req.sessionID, req.method)
+			req.observedSeq = b.sessionSetupObservedSeqLocked(req.sessionID, req.method, req.configID)
 			b.sessionOptionRequests[id] = req
 		}
 	}

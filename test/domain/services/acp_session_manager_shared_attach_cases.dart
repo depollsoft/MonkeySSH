@@ -1,5 +1,8 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -11,7 +14,9 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -21,6 +26,36 @@ import 'package:monkeyssh/presentation/screens/acp_quick_selectors.dart';
 import '../../helpers/acp_test_fakes.dart';
 
 Future<void> _pump() => pumpAcpEventLoop();
+
+final class _GatedRemoteFileSystem implements AcpRemoteFileSystem {
+  final Completer<void> canonicalizeStarted = Completer<void>();
+  final Completer<void> canonicalizeGate = Completer<void>();
+
+  @override
+  Future<String> canonicalizeExistingPath(String path) async => path;
+
+  @override
+  Future<String> canonicalizeWritePath(String path) async {
+    if (!canonicalizeStarted.isCompleted) {
+      canonicalizeStarted.complete();
+    }
+    await canonicalizeGate.future;
+    return path;
+  }
+
+  @override
+  Future<Uint8List> read(String path, {required int maxBytes}) async =>
+      Uint8List(0);
+
+  @override
+  Future<void> write(String path, Uint8List bytes) async {}
+}
+
+final class _NoopTerminalExecutor implements AcpTerminalExecutor {
+  @override
+  Future<AcpTerminalProcess> start(String command) =>
+      Future<AcpTerminalProcess>.error(UnimplementedError());
+}
 
 /// Registers tests for a chat attached from several devices at once.
 void registerDomainServicesAcpSessionManagerSharedAttachTests() {
@@ -756,5 +791,62 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).pendingPermissions, isEmpty);
       expect(wireOf(key).responses.containsKey('perm-after-reconnect'), isTrue);
     });
+
+    test(
+      'shared-attach mid-turn reconnect with autoAcceptEdits does not bump '
+      'policy revision while async edit path validation is in flight',
+      () async {
+        const bridgeId = 'bridge-mcp-auto-edits';
+        const sessionId = 'agy-auto-edits-1';
+        final gatedFs = _GatedRemoteFileSystem();
+        connector
+          ..sharesAttach = true
+          ..availableBridges.add(bridgeId)
+          ..capabilityBinding = AcpHostCapabilityBinding(
+            fileSystem: gatedFs,
+            terminalExecutor: _NoopTerminalExecutor(),
+          );
+        turnsInFlight = 1;
+        onInitialize = (wire) {
+          wire.request('perm-edit-in-flight', 'session/request_permission', {
+            'sessionId': sessionId,
+            'toolCall': {
+              'toolCallId': 'edit-1',
+              'kind': 'edit',
+              'title': 'Edit file',
+              'locations': [
+                {'path': '/repo/lib/app.dart'},
+              ],
+            },
+            'options': const [
+              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            ],
+          });
+        };
+
+        final result = await manager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          bridgeId: bridgeId,
+          acpSessionId: sessionId,
+          cwd: '/repo',
+          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        );
+        await gatedFs.canonicalizeStarted.future;
+        // initialize (and post-initialize _syncPermissionPolicies) has already
+        // finished; now let the in-flight SFTP canonicalization resolve.
+        gatedFs.canonicalizeGate.complete();
+        await _pump();
+
+        final key = (result as AcpSessionLaunchStarted).key;
+        expect(stateOf(key).pendingPermissions, isEmpty);
+        final response = wireOf(key).responses['perm-edit-in-flight'];
+        expect(response, isNotNull);
+        final outcome =
+            ((response!['result']! as Map)['outcome']! as Map)['optionId'];
+        expect(outcome, 'allow');
+        turnsInFlight = 0;
+      },
+    );
   });
 }
