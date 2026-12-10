@@ -286,10 +286,14 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     this.syncTransportStates = false,
     this.defaultProviderLabel = 'Copilot CLI',
     this.supportsAgentHandoff = false,
+    this.sharesAttach = false,
   });
 
   /// Whether attached bridges advertise the agent handoff tools.
   final bool supportsAgentHandoff;
+
+  /// Whether attached bridges use shared-attach multi-client semantics.
+  bool sharesAttach;
 
   /// Creates the [FakeAcpTransport] for each [connect] call.
   final FakeAcpTransport Function(
@@ -463,6 +467,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,
       supportsAgentHandoff: () => supportsAgentHandoff,
+      sharesAttach: () => sharesAttach,
       isTransportConnected: () =>
           isTransportConnectedByBridge[bridgeId] ?? false,
       reconnectNow: ({bool resetAttempts = false}) {

@@ -5,15 +5,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/screens/acp_quick_selectors.dart';
 
 import '../../helpers/acp_test_fakes.dart';
 
@@ -30,6 +33,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
     var statusReadsFail = false;
     // Set when the bridge names its busy sessions; this chat is never one.
     var otherChatBusy = false;
+    void Function(FakeAcpTransport wire)? onInitialize;
     void Function(FakeAcpTransport wire)? onLoad;
     void Function(FakeAcpTransport wire)? afterLoad;
 
@@ -38,6 +42,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       turnsInFlight = 0;
       statusReadsFail = false;
       otherChatBusy = false;
+      onInitialize = null;
       onLoad = null;
       afterLoad = null;
       promptIds = <Object>[];
@@ -52,6 +57,9 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         },
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
           onRequest: (wire, id, method, _) {
+            if (method == 'initialize') {
+              onInitialize?.call(wire);
+            }
             if (method == 'session/load') {
               onLoad?.call(wire);
               if (afterLoad case final after?) {
@@ -461,6 +469,251 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).pendingPermissions, isEmpty);
       // The bridge already has the other device's answer.
       expect(wire.responses.containsKey('permission-1'), isFalse);
+    });
+
+    test('mid-turn attach restores model, mode, and config selectors from '
+        'primed bridge session setup without calling session/load', () async {
+      const bridgeId = 'bridge-mcp-antigravity';
+      const sessionId = 'agy-session-1';
+      connector
+        ..sharesAttach = true
+        ..availableBridges.add(bridgeId);
+      turnsInFlight = 1;
+      onInitialize = (wire) {
+        wire.notify(kAcpBridgeSessionSetupMethod, {
+          'sessionId': sessionId,
+          'modes': {
+            'currentModeId': 'agent',
+            'availableModes': [
+              {'id': 'agent', 'name': 'Agent'},
+              {'id': 'plan', 'name': 'Plan'},
+            ],
+          },
+          'models': {
+            'currentModelId': 'gemini-3-pro',
+            'availableModels': [
+              {'modelId': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+              {'modelId': 'claude-opus-4', 'name': 'Claude Opus 4'},
+            ],
+          },
+          'configOptions': [
+            {
+              'id': 'model',
+              'name': 'Model',
+              'category': 'model',
+              'type': 'select',
+              'currentValue': 'gemini-3-pro',
+              'options': [
+                {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+                {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
+              ],
+            },
+            {
+              'id': 'approval_mode',
+              'name': 'Approval',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'yolo',
+              'options': [
+                {'value': 'ask', 'name': 'Ask'},
+                {'value': 'yolo', 'name': 'YOLO'},
+              ],
+            },
+          ],
+          'availableCommands': [
+            {'name': 'compact', 'description': 'Compact context'},
+          ],
+        });
+      };
+
+      final result = await manager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.antigravity,
+        bridgeId: bridgeId,
+        acpSessionId: sessionId,
+        cwd: '/repo',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      await _pump();
+
+      final key = (result as AcpSessionLaunchStarted).key;
+      final session = stateOf(key);
+      expect(wireOf(key).methods, isNot(contains('session/load')));
+      expect(session.modelState?.currentModelId, 'gemini-3-pro');
+      expect(session.modeState?.currentModeId, 'agent');
+      expect(session.configOptions, hasLength(2));
+      expect(session.availableCommands.map((c) => c.name), contains('compact'));
+
+      final selectors = buildAcpQuickSelectors(
+        session,
+        providerId: AcpBuiltinProviderIds.antigravity,
+        setConfigOption: (_, _) async {},
+        setModel: (_) async {},
+        setMode: (_) async {},
+      );
+      expect(selectors.map((s) => s.label), contains('Model'));
+      expect(
+        selectors.firstWhere((s) => s.label == 'Model').currentValue,
+        'gemini-3-pro',
+      );
+
+      // Live setup updates from peer option changes stay in sync.
+      wireOf(key).notify(kAcpBridgeSessionSetupMethod, {
+        'sessionId': sessionId,
+        'models': {
+          'currentModelId': 'claude-opus-4',
+          'availableModels': [
+            {'modelId': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+            {'modelId': 'claude-opus-4', 'name': 'Claude Opus 4'},
+          ],
+        },
+        'configOptions': [
+          {
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'type': 'select',
+            'currentValue': 'claude-opus-4',
+            'options': [
+              {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+              {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
+            ],
+          },
+        ],
+      });
+      await _pump();
+      expect(stateOf(key).modelState?.currentModelId, 'claude-opus-4');
+      turnsInFlight = 0;
+    });
+
+    test('shared-attach mid-turn reconnect honors YOLO permission policy for '
+        'requests replayed during initialize', () async {
+      const bridgeId = 'bridge-mcp-yolo';
+      const sessionId = 'agy-yolo-1';
+      connector
+        ..sharesAttach = true
+        ..availableBridges.add(bridgeId);
+      turnsInFlight = 1;
+      onInitialize = (wire) {
+        wire.requestPermission(sessionId, id: 'perm-during-init');
+      };
+
+      final result = await manager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.antigravity,
+        bridgeId: bridgeId,
+        acpSessionId: sessionId,
+        cwd: '/repo',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      await _pump();
+
+      final key = (result as AcpSessionLaunchStarted).key;
+      expect(stateOf(key).pendingPermissions, isEmpty);
+      final response = wireOf(key).responses['perm-during-init'];
+      expect(response, isNotNull);
+      final outcome =
+          ((response!['result']! as Map)['outcome']! as Map)['optionId'];
+      expect(outcome, 'allow');
+      turnsInFlight = 0;
+    });
+
+    test(
+      'shared-attach mid-turn reconnect syncs YOLO policy to primed subagents '
+      'while respecting explicit ask overrides',
+      () async {
+        const bridgeId = 'bridge-mcp-subagents';
+        const rootSessionId = 'agy-root-1';
+        const inheritedChildId = 'agy-child-inherited';
+        const askChildId = 'agy-child-ask';
+        connector
+          ..sharesAttach = true
+          ..availableBridges.add(bridgeId);
+        turnsInFlight = 1;
+        onInitialize = (wire) {
+          wire
+            ..notify('session/update', {
+              'sessionId': rootSessionId,
+              'update': {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': inheritedChildId,
+                'title': 'Inherited child',
+                'status': 'running',
+              },
+            })
+            ..notify('session/update', {
+              'sessionId': rootSessionId,
+              'update': {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': askChildId,
+                'title': 'Ask child',
+                'status': 'running',
+                '_meta': {
+                  'monkeyssh': {'permissionPolicy': 'ask'},
+                },
+              },
+            });
+        };
+
+        final result = await manager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          bridgeId: bridgeId,
+          acpSessionId: rootSessionId,
+          cwd: '/repo',
+          permissionPolicy: AcpPermissionPolicy.yolo,
+        );
+        await _pump();
+
+        final key = (result as AcpSessionLaunchStarted).key;
+        final wire = wireOf(key)
+          ..requestPermission(inheritedChildId, id: 'perm-child-inherited')
+          ..requestPermission(askChildId, id: 'perm-child-ask');
+        await _pump();
+
+        // Inherited child auto-approved under parent YOLO policy.
+        expect(wire.responses.containsKey('perm-child-inherited'), isTrue);
+        // Explicit ask override still surfaces for manual approval.
+        expect(wire.responses.containsKey('perm-child-ask'), isFalse);
+        expect(
+          stateOf(key).pendingPermissions.map((p) => p.sessionId),
+          contains(askChildId),
+        );
+        turnsInFlight = 0;
+      },
+    );
+
+    test('shared-attach reconnect after detach keeps honoring YOLO permission '
+        'policy on the fresh capability service', () async {
+      connector.sharesAttach = true;
+      final result = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.antigravity,
+        cwd: '/repo',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      await _pump();
+      final key = (result as AcpSessionLaunchStarted).key;
+      expect(stateOf(key).permissionPolicy, AcpPermissionPolicy.yolo);
+
+      // Detach and reconnect the existing session controller, creating a fresh
+      // bridge attachment and capability service.
+      await manager.detachSession(key);
+      await manager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.antigravity,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      await _pump();
+
+      wireOf(key)
+          .requestPermission(key.acpSessionId, id: 'perm-after-reconnect');
+      await _pump();
+      expect(stateOf(key).pendingPermissions, isEmpty);
+      expect(wireOf(key).responses.containsKey('perm-after-reconnect'), isTrue);
     });
   });
 }

@@ -108,6 +108,9 @@ const _backgroundHistoryCreditBytes = 32 * 1024;
 /// Bridge capability advertising live `open_url` browser-redirect frames.
 const monkeyMuxAcpOpenUrlCapability = 'open_url';
 
+/// Bridge capability advertising primed `monkeyssh/session/setup` snapshots.
+const monkeyMuxAcpSessionSetupCapability = 'session_setup';
+
 /// OSC payload prefix emitted by the interactive sign-in terminal's browser
 /// shim (`\x1b]777;monkeyssh-auth-url;<nonce>;<url>\x07`).
 const acpSignInBrowserOscPrefix = '777;monkeyssh-auth-url;';
@@ -2505,6 +2508,7 @@ final class MonkeyMuxAcpTransport
           monkeyMuxAcpSharedAttachCapability,
           kAcpBackgroundWorkBridgeCapability,
           monkeyMuxAcpOpenUrlCapability,
+          monkeyMuxAcpSessionSetupCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,

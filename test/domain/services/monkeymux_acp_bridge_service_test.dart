@@ -889,6 +889,11 @@ void main() {
         addTearDown(capTransport.close);
         await _waitUntil(() => capTransport.isConnected);
         expect(capTransport.supportsPrivateAuthUrlPolling, isTrue);
+        final clientHello = _decodeFrame(openUrlCapChannel.writes.first);
+        expect(
+          clientHello['capabilities'],
+          contains(monkeyMuxAcpSessionSetupCapability),
+        );
       },
     );
   });

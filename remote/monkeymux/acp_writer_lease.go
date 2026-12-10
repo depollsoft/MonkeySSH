@@ -19,9 +19,9 @@ const acpWriterLeaseCapability = "writer_lease"
 // capabilities is what the bridge's hello advertises.
 func (b *acpBridge) capabilities() []string {
 	if b.offersHandoff() {
-		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
+		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability}
 	}
-	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
+	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability}
 }
 
 const acpDeviceLabelMaxRunes = 48
