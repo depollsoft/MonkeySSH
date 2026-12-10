@@ -3523,6 +3523,7 @@ class AcpSessionManager {
           launchArgv: launch.argv,
           cwd: cwd,
           refreshExecutable: refreshBridgeExecutable,
+          resumeSessionId: sessionId,
         );
       } on Object catch (error) {
         _diagnostics.error(
@@ -3554,9 +3555,12 @@ class AcpSessionManager {
         );
       }
 
+      // A bridge another device's restart began is not this one's to stop.
+      final joined = startResult.existing ? sessionId : null;
+      final startedBridge = joined == null;
       if (_disposed) {
         await _maybeStopOrphanBridge(
-          startedBridge: true,
+          startedBridge: startedBridge,
           hostId: key.hostId,
           bridgeId: startResult.bridgeId,
         );
@@ -3577,13 +3581,28 @@ class AcpSessionManager {
       );
       if (_disposed) {
         await _maybeStopOrphanBridge(
-          startedBridge: true,
+          startedBridge: startedBridge,
           hostId: key.hostId,
           bridgeId: startResult.bridgeId,
         );
         return AcpSessionLaunchFailed(
           null,
           _mapBridgeError(const AcpConnectionClosedException()),
+        );
+      }
+      if (joined != null) {
+        reservation.release();
+        return await _joinRunningSession(
+          hostId: key.hostId,
+          launch: launch,
+          bridgeId: startResult.bridgeId,
+          sessionId: joined,
+          cwd: cwd,
+          permissionPolicy: permissionPolicy,
+          workspace: workspace,
+          confirmInstall: null,
+          chooseAuthentication: chooseAuthentication,
+          onSessionPublished: onSessionPublished,
         );
       }
 
@@ -3823,6 +3842,7 @@ class AcpSessionManager {
         launchArgv: launch.argv,
         cwd: cwd,
         confirmInstall: confirmInstall,
+        resumeSessionId: sessionId,
       );
     } on Object catch (error) {
       _diagnostics.error(
@@ -3832,15 +3852,32 @@ class AcpSessionManager {
       );
       return AcpSessionLaunchFailed(null, _mapBridgeError(error));
     }
+    // A bridge that was already running the session is another device's.
+    final joined = startResult.existing ? sessionId : null;
     if (_disposed) {
       await _maybeStopOrphanBridge(
-        startedBridge: true,
+        startedBridge: joined == null,
         hostId: hostId,
         bridgeId: startResult.bridgeId,
       );
       return AcpSessionLaunchFailed(
         null,
         _mapBridgeError(const AcpConnectionClosedException()),
+      );
+    }
+    if (joined != null) {
+      reservation?.release();
+      return _joinRunningSession(
+        hostId: hostId,
+        launch: launch,
+        bridgeId: startResult.bridgeId,
+        sessionId: joined,
+        cwd: cwd,
+        permissionPolicy: permissionPolicy,
+        workspace: workspace,
+        confirmInstall: confirmInstall,
+        chooseAuthentication: chooseAuthentication,
+        onSessionPublished: onSessionPublished,
       );
     }
     return _attachAndOpen(
@@ -3862,6 +3899,50 @@ class AcpSessionManager {
           sessionId != null && fallbackToFreshSessionOnMissing,
       hadConfirmedHistory: sessionId != null && hadConfirmedHistory,
       publishProvisional: publishProvisional,
+    );
+  }
+
+  /// Opens [sessionId] on [bridgeId], which was running it when this device
+  /// asked the host to start an agent for it: another device's agent, or one
+  /// its restart began. One process runs a session, so this device joins
+  /// that one as a reconnect to any running bridge does. The caller has let
+  /// go of the slot it held for the start.
+  Future<AcpSessionLaunchResult> _joinRunningSession({
+    required int hostId,
+    required _ResolvedLaunch launch,
+    required String bridgeId,
+    required String sessionId,
+    required String cwd,
+    required AcpPermissionPolicy permissionPolicy,
+    required _ResolvedWorkspace workspace,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) {
+    _diagnostics.info(
+      'acp.manager',
+      'session_joined_running_bridge',
+      fields: {'hostId': hostId, 'bridgeId': bridgeId},
+    );
+    return _reconnectSession(
+      hostId: hostId,
+      providerId: launch.providerId,
+      bridgeId: bridgeId,
+      acpSessionId: sessionId,
+      cwd: cwd,
+      confirmInstall: confirmInstall,
+      chooseAuthentication: chooseAuthentication,
+      launchCommandOverride: null,
+      providerLabelOverride: launch.label,
+      permissionPolicy: permissionPolicy,
+      selectOnSuccess: true,
+      knownRemoteBridge: null,
+      replace: const <AcpSessionKey>[],
+      workspace: workspace.options,
+      takeOver: false,
+      onSessionPublished: onSessionPublished,
+      background: null,
+      stillWanted: null,
     );
   }
 
@@ -5079,16 +5160,38 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.providerUnavailable =>
             AcpSessionErrorKind.providerExited,
           MonkeyMuxAcpBridgeErrorKind.invalidBridgeId ||
-          MonkeyMuxAcpBridgeErrorKind.invalidLaunch =>
+          MonkeyMuxAcpBridgeErrorKind.invalidLaunch ||
+          MonkeyMuxAcpBridgeErrorKind.startRefused =>
             AcpSessionErrorKind.bridgeUnavailable,
         },
         retryable: switch (error.kind) {
           MonkeyMuxAcpBridgeErrorKind.stopTimeout ||
           MonkeyMuxAcpBridgeErrorKind.sshChannel ||
           MonkeyMuxAcpBridgeErrorKind.closed => true,
+          MonkeyMuxAcpBridgeErrorKind.startRefused =>
+            error.startRefusal == MonkeyMuxAcpStartRefusal.sessionBusy ||
+                error.startRefusal == MonkeyMuxAcpStartRefusal.providerStart,
           _ => false,
         },
         message: switch (error.kind) {
+          // The host is reachable and MonkeyMux runs: say what it refused.
+          MonkeyMuxAcpBridgeErrorKind.startRefused =>
+            switch (error.startRefusal) {
+              MonkeyMuxAcpStartRefusal.workingDirectory =>
+                'The folder this agent would start in is not on the host. '
+                    'It may have been moved or deleted.',
+              MonkeyMuxAcpStartRefusal.launchRejected =>
+                'The host rejected the command that starts this agent.',
+              MonkeyMuxAcpStartRefusal.providerStart =>
+                'The agent did not start on the host. Try again.',
+              MonkeyMuxAcpStartRefusal.windowCreate =>
+                'The host could not open a window for the agent.',
+              MonkeyMuxAcpStartRefusal.sessionBusy =>
+                'This chat is still starting on another device. '
+                    'Try again in a moment.',
+              MonkeyMuxAcpStartRefusal.other ||
+              null => 'MonkeyMux on this host refused to start the agent.',
+            },
           MonkeyMuxAcpBridgeErrorKind.invalidMetadata ||
           MonkeyMuxAcpBridgeErrorKind.unsupportedVersion => 'MonkeyMux needs to be updated on this host. Reconnect and try again.',
           MonkeyMuxAcpBridgeErrorKind.invalidLaunch =>

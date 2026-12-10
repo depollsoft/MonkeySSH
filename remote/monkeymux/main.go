@@ -747,6 +747,9 @@ type controlMessage struct {
 	// bridge window in place without dropping the workspace window count.
 	StartInYoloMode bool   `json:"startInYoloMode,omitempty"`
 	ReplaceBridgeID string `json:"replaceBridgeId,omitempty"`
+	// ResumeSessionID names the session a start_acp_bridge is for, so two
+	// clients do not each start an agent for it; see acp_session_claim.go.
+	ResumeSessionID string `json:"resumeSessionId,omitempty"`
 
 	// Pinned and BeforeWindowID configure pin_window and move_window
 	// (window-layout-v1).
@@ -10299,6 +10302,27 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			}
 			return
 		}
+		if err := validateAcpLaunch(request.Provider, request.Command, request.Cwd); err != nil {
+			c.sendError(request, err)
+			return
+		}
+		if err := validateAcpProviderID(request.ProviderID); err != nil {
+			c.sendError(request, err)
+			return
+		}
+		sessionID := strings.TrimSpace(request.ResumeSessionID)
+		existing, started, err := claimAcpSessionStart(ctx, request.ProviderID, sessionID, "")
+		if err != nil {
+			c.sendError(request, err)
+			return
+		}
+		defer started()
+		if existing != nil {
+			if err := c.sendAcpBridgeStarted(s, request, existing.ID, s.nativeAcpWindowID(existing.ID), true); err != nil {
+				c.sendError(request, err)
+			}
+			return
+		}
 		s.mu.Lock()
 		muxSession := s.session
 		muxSocket := s.socketPath
@@ -10312,7 +10336,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			request.Command,
 			request.Cwd,
 			func(bridge *acpBridge) {
-				offerAgentHandoff(bridge)
+				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
 				if request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp {
 					bridge.setDisableChildOrchestratorMcp(true)
@@ -10359,23 +10383,9 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 		}); initialSessionID != "" {
 			s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
 		}
-		frame, err := json.Marshal(acpWireMessage{
-			Version:  acpBridgeProtocolVersion,
-			Type:     "started",
-			BridgeID: bridgeID,
-			WindowID: window.id,
-		})
-		if err != nil {
-			c.sendError(request, errors.New("unable to encode ACP bridge response"))
-			return
+		if err := c.sendAcpBridgeStarted(s, request, bridgeID, window.id, false); err != nil {
+			c.sendError(request, err)
 		}
-		c.send(controlResponse{
-			ID:      request.ID,
-			Type:    "acp_bridge_started",
-			Status:  "ok",
-			Session: s.session,
-			Data:    string(frame),
-		})
 	}()
 }
 
@@ -10429,6 +10439,60 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		Window:        &snapshot,
 	})
 	s.mu.Unlock()
+}
+
+// acpBridgeForChat sets up the bridge of a chat's agent before any client
+// can reach it. sessionID is the session the agent is started to load, if
+// any.
+func acpBridgeForChat(sessionID string) func(*acpBridge) {
+	return func(bridge *acpBridge) {
+		if validAcpSessionID(sessionID) {
+			bridge.resumeSessionID = sessionID
+		}
+		offerAgentHandoff(bridge)
+	}
+}
+
+// sendAcpBridgeStarted answers a start_acp_bridge with the bridge that now
+// runs the chat. existing says it was running the session already.
+func (c *controlClient) sendAcpBridgeStarted(
+	s *muxServer,
+	request controlMessage,
+	bridgeID string,
+	windowID string,
+	existing bool,
+) error {
+	frame, err := json.Marshal(acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     "started",
+		BridgeID: bridgeID,
+		WindowID: windowID,
+		Existing: existing,
+	})
+	if err != nil {
+		return errors.New("unable to encode ACP bridge response")
+	}
+	c.send(controlResponse{
+		ID:      request.ID,
+		Type:    "acp_bridge_started",
+		Status:  "ok",
+		Session: s.session,
+		Data:    string(frame),
+	})
+	return nil
+}
+
+// nativeAcpWindowID names the window that shows bridgeID, if this server has
+// one.
+func (s *muxServer) nativeAcpWindowID(bridgeID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, window := range s.windows {
+		if !window.closed && window.nativeAcpBridgeID == bridgeID {
+			return window.id
+		}
+	}
+	return ""
 }
 
 type runCommandOptions struct {

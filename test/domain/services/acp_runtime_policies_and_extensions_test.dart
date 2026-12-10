@@ -367,6 +367,7 @@ final class _FakeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   }) async {
     final id = 'bridge-${++_nextBridge}';
     return MonkeyMuxAcpBridgeStartResult(bridgeId: id);

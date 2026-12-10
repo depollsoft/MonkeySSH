@@ -147,6 +147,9 @@ type acpWireMessage struct {
 	// Sessions lists the sessions a sharing client has open, in its hello
 	// and in each "sessions" frame it sends when that changes.
 	Sessions []string `json:"sessions,omitempty"`
+	// Existing marks a "started" frame that names a bridge which was already
+	// running the session the start asked for; see acp_session_claim.go.
+	Existing bool `json:"existing,omitempty"`
 	// Browser-open interception fields; see acp_browser.go.
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
@@ -155,21 +158,27 @@ type acpWireMessage struct {
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
 // launch command, stderr, prompts, responses, and all other ACP payloads.
 type acpBridgeInfo struct {
-	ID             string `json:"id"`
-	ProviderID     string `json:"providerId,omitempty"`
-	SessionID      string `json:"sessionId,omitempty"`
-	SessionTitle   string `json:"sessionTitle,omitempty"`
-	Cwd            string `json:"cwd,omitempty"`
-	Provider       string `json:"provider,omitempty"`
-	CommandHash    string `json:"commandHash,omitempty"`
-	State          string `json:"state"`
-	ClientCount    int    `json:"clientCount"`
-	PendingRequest int    `json:"pendingRequestCount"`
-	InFlightTurn   int    `json:"inFlightTurnCount"`
-	ActiveChildren int    `json:"activeSubagentCount,omitempty"` // child sessions still working
-	LastActivity   int64  `json:"lastActivityUnix"`
-	StartedAt      int64  `json:"startedAtUnix"`
-	NextSequence   uint64 `json:"nextSequence"`
+	ID         string `json:"id"`
+	ProviderID string `json:"providerId,omitempty"`
+	SessionID  string `json:"sessionId,omitempty"`
+	// OpenSessionIDs lists the sessions the agent has open beside SessionID:
+	// the one the bridge was started to load, until it is, and those its
+	// clients show. HandoffChild marks the bridge of an agent another agent
+	// handed a task to. See acp_session_claim.go.
+	OpenSessionIDs []string `json:"openSessionIds,omitempty"`
+	HandoffChild   bool     `json:"handoffChild,omitempty"`
+	SessionTitle   string   `json:"sessionTitle,omitempty"`
+	Cwd            string   `json:"cwd,omitempty"`
+	Provider       string   `json:"provider,omitempty"`
+	CommandHash    string   `json:"commandHash,omitempty"`
+	State          string   `json:"state"`
+	ClientCount    int      `json:"clientCount"`
+	PendingRequest int      `json:"pendingRequestCount"`
+	InFlightTurn   int      `json:"inFlightTurnCount"`
+	ActiveChildren int      `json:"activeSubagentCount,omitempty"` // child sessions still working
+	LastActivity   int64    `json:"lastActivityUnix"`
+	StartedAt      int64    `json:"startedAtUnix"`
+	NextSequence   uint64   `json:"nextSequence"`
 	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
 	// InFlightTurn counts a request or a turn for, so a client showing one
 	// chat is not kept busy by another on the same bridge. It is null when
@@ -214,6 +223,8 @@ type acpLaunchConfig struct {
 	MuxSession  string `json:"muxSession,omitempty"`
 	MuxSocket   string `json:"muxSocket,omitempty"`
 	MuxWindowID string `json:"muxWindowId,omitempty"`
+	// ResumeSessionID is the session the bridge is started to load.
+	ResumeSessionID string `json:"resumeSessionId,omitempty"`
 }
 
 type acpReplayEvent struct {
@@ -408,6 +419,9 @@ type acpBridge struct {
 	handoffLauncher     handoffLauncher
 	handoffCachedModels func(agentID string) []handoffModelOption
 	handoffParent       string
+	// resumeSessionID is the session this bridge was started to load, until
+	// a session is set up on it; see acp_session_claim.go.
+	resumeSessionID string
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
@@ -473,7 +487,7 @@ func acpCommand(args []string) {
 }
 
 func acpUsageAndExit() {
-	fmt.Fprintln(os.Stderr, "usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR | attach <bridge-id> | connect <bridge-id> | list | status <bridge-id> | wait <bridge-id> | stop [--wait] <bridge-id> | gc")
+	fmt.Fprintln(os.Stderr, "usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR [--resume-session ID] | attach <bridge-id> | connect <bridge-id> | list | status <bridge-id> | wait <bridge-id> | stop [--wait] <bridge-id> | gc")
 	os.Exit(2)
 }
 
@@ -483,6 +497,7 @@ func acpStartCommand(args []string) {
 	provider := fs.String("provider", "", "approved provider label")
 	command := fs.String("command", "", "approved ACP provider command")
 	cwd := fs.String("cwd", "", "provider working directory")
+	resumeSession := fs.String("resume-session", "", "session the provider is started to load")
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
 		acpUsageAndExit()
@@ -493,6 +508,19 @@ func acpStartCommand(args []string) {
 	if err := validateAcpProviderID(*providerID); err != nil {
 		fatal(err)
 	}
+	existing, sessionStarted, err := claimAcpSessionStart(context.Background(), *providerID, *resumeSession, "")
+	if err != nil {
+		fatal(err)
+	}
+	if existing != nil {
+		printAcpJSON(acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     "started",
+			BridgeID: existing.ID,
+			Existing: true,
+		})
+		return
+	}
 	id, err := newAcpBridgeID()
 	if err != nil {
 		fatal(errors.New("unable to allocate ACP bridge"))
@@ -502,13 +530,14 @@ func acpStartCommand(args []string) {
 		fatal(errors.New("unable to start ACP bridge"))
 	}
 	launch := acpLaunchConfig{
-		ProviderID:  *providerID,
-		Provider:    *provider,
-		Command:     *command,
-		Cwd:         *cwd,
-		MuxSession:  strings.TrimSpace(os.Getenv(orchestratorSessionEnvVar)),
-		MuxSocket:   strings.TrimSpace(os.Getenv(orchestratorSocketEnvVar)),
-		MuxWindowID: strings.TrimSpace(os.Getenv(orchestratorWindowIDEnvVar)),
+		ProviderID:      *providerID,
+		Provider:        *provider,
+		Command:         *command,
+		Cwd:             *cwd,
+		MuxSession:      strings.TrimSpace(os.Getenv(orchestratorSessionEnvVar)),
+		MuxSocket:       strings.TrimSpace(os.Getenv(orchestratorSocketEnvVar)),
+		MuxWindowID:     strings.TrimSpace(os.Getenv(orchestratorWindowIDEnvVar)),
+		ResumeSessionID: *resumeSession,
 	}
 	buildCommand := func() (*exec.Cmd, io.WriteCloser, error) {
 		// #nosec G204 -- exe is os.Executable(), never provider or user input.
@@ -549,6 +578,7 @@ func acpStartCommand(args []string) {
 	deadline := time.Now().Add(socketTimeout)
 	for time.Now().Before(deadline) {
 		if _, err := dialAcpBridge(id); err == nil {
+			sessionStarted()
 			printAcpJSON(acpWireMessage{
 				Version:  acpBridgeProtocolVersion,
 				Type:     "started",
@@ -946,6 +976,9 @@ func acpServeCommand(args []string) {
 	}
 	if launch.MuxSession != "" || launch.MuxSocket != "" {
 		bridge.setOrchestratorContext(launch.MuxSession, launch.MuxSocket, launch.MuxWindowID)
+	}
+	if validAcpSessionID(launch.ResumeSessionID) {
+		bridge.resumeSessionID = launch.ResumeSessionID
 	}
 	if err := serveAcpBridge(bridge); err != nil {
 		fatal(errors.New("ACP bridge stopped unexpectedly"))
@@ -2766,6 +2799,9 @@ func (b *acpBridge) publishRouted(
 					b.sessionID = effectiveSessionID
 					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
 				}
+				if b.sessionID != "" {
+					b.resumeSessionID = ""
+				}
 			}
 			b.completeHandoffSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
 			b.completeOrchestratorSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
@@ -4061,6 +4097,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ID:             b.id,
 		ProviderID:     b.providerID,
 		SessionID:      b.sessionID,
+		OpenSessionIDs: b.openSessionIDsLocked(),
+		HandoffChild:   b.handoffParent != "",
 		SessionTitle:   b.sessionTitleLocked(),
 		Cwd:            b.cwd,
 		Provider:       b.provider,

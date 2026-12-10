@@ -185,13 +185,22 @@ final class MonkeyMuxAcpLeaseHolder {
 @immutable
 final class MonkeyMuxAcpBridgeStartResult {
   /// Creates a bridge start result.
-  const MonkeyMuxAcpBridgeStartResult({required this.bridgeId, this.windowId});
+  const MonkeyMuxAcpBridgeStartResult({
+    required this.bridgeId,
+    this.windowId,
+    this.existing = false,
+  });
 
   /// Opaque identifier allocated by MonkeyMux.
   final String bridgeId;
 
   /// Real MonkeyMux window that owns this bridge, when created in a workspace.
   final String? windowId;
+
+  /// Whether the bridge was already running the session the start named,
+  /// so nothing was started: an agent another device began. One process
+  /// runs a session, and this device joins it.
+  final bool existing;
 }
 
 /// Connection lifecycle exposed separately from raw ACP bytes.
@@ -345,15 +354,86 @@ enum MonkeyMuxAcpBridgeErrorKind {
 
   /// The operation was attempted after local close.
   closed,
+
+  /// The MonkeyMux server answered a start with a refusal; see
+  /// [MonkeyMuxAcpBridgeException.startRefusal].
+  startRefused,
+}
+
+/// Why the MonkeyMux server refused to start an agent, as far as its answer
+/// says. Coarse on purpose: diagnostics log the name.
+enum MonkeyMuxAcpStartRefusal {
+  /// The folder the agent was to start in is not on the host.
+  workingDirectory,
+
+  /// The provider's label, identifier or command was rejected.
+  launchRejected,
+
+  /// The agent's process or its bridge did not start.
+  providerStart,
+
+  /// The agent started but the server could not make its window.
+  windowCreate,
+
+  /// Another device is starting an agent for the same session.
+  sessionBusy,
+
+  /// A reason this app does not know.
+  other,
+}
+
+/// The failure for a start the MonkeyMux server refused with
+/// [helperMessage].
+///
+/// The messages mirror the errors `start_acp_bridge` answers with in
+/// `remote/monkeymux` (`validateAcpLaunch`, `startAcpBridgeInProcess`,
+/// `startAcpBridgeAsync`, `errAcpSessionStartBusy`); the helper has no
+/// structured code for them yet. Its text is never kept: it can name paths.
+MonkeyMuxAcpBridgeException monkeyMuxAcpStartRefused(String helperMessage) {
+  final message = helperMessage.trim();
+  if (message == monkeyMuxCursorKeychainLockedMessage) {
+    return const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.keychainLocked,
+      'The agent needs the Mac login keychain unlocked.',
+    );
+  }
+  final refusal = switch (message) {
+    'working directory is unavailable' || 'working directory is required' =>
+      MonkeyMuxAcpStartRefusal.workingDirectory,
+    'provider label is required' ||
+    'approved provider command is required' ||
+    'provider id is invalid' => MonkeyMuxAcpStartRefusal.launchRejected,
+    'unable to allocate ACP bridge' ||
+    'unable to start ACP provider' ||
+    'ACP bridge stopped before startup' ||
+    'ACP bridge did not start' => MonkeyMuxAcpStartRefusal.providerStart,
+    'unable to create native agent window' =>
+      MonkeyMuxAcpStartRefusal.windowCreate,
+    'this session is still starting on another device' =>
+      MonkeyMuxAcpStartRefusal.sessionBusy,
+    _ => MonkeyMuxAcpStartRefusal.other,
+  };
+  return MonkeyMuxAcpBridgeException(
+    MonkeyMuxAcpBridgeErrorKind.startRefused,
+    'The MonkeyMux server refused to start the agent.',
+    startRefusal: refusal,
+  );
 }
 
 /// Typed bridge failure with a safe, payload-free message.
 final class MonkeyMuxAcpBridgeException implements Exception {
   /// Creates a bridge failure.
-  const MonkeyMuxAcpBridgeException(this.kind, this.message);
+  const MonkeyMuxAcpBridgeException(
+    this.kind,
+    this.message, {
+    this.startRefusal,
+  });
 
   /// Stable error category.
   final MonkeyMuxAcpBridgeErrorKind kind;
+
+  /// Why the server refused, for [MonkeyMuxAcpBridgeErrorKind.startRefused].
+  final MonkeyMuxAcpStartRefusal? startRefusal;
 
   /// Safe human-readable description.
   final String message;

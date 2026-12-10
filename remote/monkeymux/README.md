@@ -88,7 +88,7 @@ existing runtime directory. The bridge namespace is intentionally separate from
 terminal session sockets. The supported operations are:
 
 ```text
-monkeymux acp start --provider-id ID --provider LABEL --command COMMAND --cwd DIR
+monkeymux acp start --provider-id ID --provider LABEL --command COMMAND --cwd DIR [--resume-session SESSION_ID]
 monkeymux acp attach BRIDGE_ID       # `connect` is an alias
 monkeymux acp list
 monkeymux acp status BRIDGE_ID
@@ -107,6 +107,25 @@ counts as exited when its socket is missing or keeps refusing for that second.
 Sockets are looked up in the current runtime directory, so a bridge started
 under a different `XDG_RUNTIME_DIR` counts as gone, as it does for `attach`,
 `list` and `status`.
+
+One agent process runs a session. A client that finds its chat's agent gone
+starts another and loads the session into it, and clients sharing a chat all
+find it gone at once, when one of them restarts the agent or the agent dies.
+So a start names the session it is for: `--resume-session SESSION_ID`, or
+`resumeSessionId` in a `start_acp_bridge` control request, with or without
+`replaceBridgeId`. When a running bridge of the same provider already has
+that session, nothing starts and the `started` frame names that bridge with
+`"existing":true`; the client attaches to it and must not stop it if the
+attach fails. Starts of one session wait for each other, up to about ten
+seconds, behind a lock file `monkeymux-session-HASH.lock` in the runtime
+directory, so the second is answered with the bridge the first started. A
+restart holds the session from before the old agent stops until the new one
+answers. A restart of a bridge that still runs always restarts it. Bridge
+metadata lists the sessions a bridge has open beside `sessionId` in
+`openSessionIds` (the one it was started to load, and those its clients
+show), and marks the bridge of a handed-off task with `handoffChild`, which
+never counts as running a chat's session. A start that names no session
+starts a new agent, as before.
 
 `attach` speaks newline-delimited JSON over its stdin/stdout. Its first frame is
 `{"version":1,"type":"hello","bridgeId":"...","lastAck":N}`. Provider output is

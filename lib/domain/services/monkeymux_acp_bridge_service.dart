@@ -1055,6 +1055,11 @@ final class MonkeyMuxAcpBridgeService {
   ///
   /// When [replaceBridgeId] is provided, replaces that bridge in place inside
   /// the active MonkeyMux workspace instead of starting a separate bridge.
+  ///
+  /// [resumeSessionId] names the session the agent is started to load. The
+  /// helper starts one agent for a session: a start that names one another
+  /// bridge already runs is answered with that bridge
+  /// ([MonkeyMuxAcpBridgeStartResult.existing]).
   Future<MonkeyMuxAcpBridgeStartResult> start({
     required SshSession session,
     required String providerId,
@@ -1065,7 +1070,9 @@ final class MonkeyMuxAcpBridgeService {
     OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? replaceBridgeId,
+    String? resumeSessionId,
   }) async {
+    final resumeSession = _resumeSessionArgument(resumeSessionId);
     _validateLaunch(providerId, providerLabel, cwd);
     if (replaceBridgeId != null) {
       _validateBridgeId(replaceBridgeId);
@@ -1124,9 +1131,13 @@ final class MonkeyMuxAcpBridgeService {
             ? orchestratorLease.enabled
             : orchestratorMcp,
         replaceBridgeId: replaceBridgeId,
+        resumeSessionId: resumeSession,
       );
       _requireType(message, 'started');
       final bridgeId = _readBridgeId(message['bridgeId']);
+      // Only a start that named a session can be answered with a bridge it
+      // did not start.
+      final existing = resumeSession != null && message['existing'] == true;
       _diagnostics.info(
         'acp.bridge',
         'start_success',
@@ -1134,12 +1145,14 @@ final class MonkeyMuxAcpBridgeService {
           'connectionId': session.connectionId,
           'providerHash': _providerHash(providerId),
           'bridgeId': bridgeId,
+          'existing': existing,
           'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
         },
       );
       return MonkeyMuxAcpBridgeStartResult(
         bridgeId: bridgeId,
         windowId: _readOptionalWindowId(message['windowId']),
+        existing: existing,
       );
     } on Object catch (error, stackTrace) {
       _diagnostics.error(
@@ -1151,6 +1164,8 @@ final class MonkeyMuxAcpBridgeService {
           'errorType': error.runtimeType,
           if (error is MonkeyMuxAcpBridgeException)
             'bridgeErrorKind': error.kind.name,
+          if (error is MonkeyMuxAcpBridgeException)
+            'refusal': ?error.startRefusal?.name,
           'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
         },
       );
@@ -1169,6 +1184,7 @@ final class MonkeyMuxAcpBridgeService {
     required String cwd,
     bool? orchestratorMcp,
     String? replaceBridgeId,
+    String? resumeSessionId,
   }) async {
     final arguments = [
       'acp',
@@ -1181,6 +1197,7 @@ final class MonkeyMuxAcpBridgeService {
       providerCommand,
       '--cwd',
       cwd,
+      if (resumeSessionId != null) ...['--resume-session', resumeSessionId],
     ];
     final sessionName = MonkeyMuxService.workspaceName(session);
     final monkeyMuxService = _monkeyMuxService;
@@ -1208,6 +1225,7 @@ final class MonkeyMuxAcpBridgeService {
         cwd: cwd,
         orchestratorMcp: orchestratorMcp,
         replaceBridgeId: replaceBridgeId,
+        resumeSessionId: resumeSessionId,
       );
       if ((result.exitCode ?? 0) != 0 || result.output.trim().isEmpty) {
         throw const MonkeyMuxAcpBridgeException(
@@ -4652,6 +4670,19 @@ void _validateLaunch(String providerId, String providerLabel, String cwd) {
       'The ACP provider launch configuration is invalid.',
     );
   }
+}
+
+/// The session ID a start names to the helper, or null for one the helper
+/// would not match against a running bridge. Such a start goes on unguarded.
+String? _resumeSessionArgument(String? sessionId) {
+  if (sessionId == null ||
+      sessionId.isEmpty ||
+      sessionId != sessionId.trim() ||
+      sessionId.contains('\u0000') ||
+      utf8.encode(sessionId).length > 4096) {
+    return null;
+  }
+  return sessionId;
 }
 
 void _validateBridgeId(String bridgeId) {

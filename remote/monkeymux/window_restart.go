@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -412,6 +411,28 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		return true, err
 	}
 
+	// The session is held from before the old agent stops until the new one
+	// answers. A client that sees its agent stop and starts another for the
+	// session waits for this restart, and is given the bridge it started.
+	sessionID := strings.TrimSpace(request.ResumeSessionID)
+	if sessionID == "" {
+		// A client that predates naming the session restarts the one the
+		// old bridge has.
+		if info, err := acpBridgeStatus(replaceBridgeID); err == nil {
+			sessionID = info.SessionID
+		}
+	}
+	existing, started, err := claimAcpSessionStart(ctx, request.ProviderID, sessionID, replaceBridgeID)
+	if err != nil {
+		return true, err
+	}
+	defer started()
+	if existing != nil {
+		// Another restart of this chat finished first, and its bridge is
+		// the one to use.
+		return true, c.sendAcpBridgeStarted(s, request, existing.ID, s.nativeAcpWindowID(existing.ID), true)
+	}
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -542,7 +563,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		request.Command,
 		request.Cwd,
 		func(bridge *acpBridge) {
-			offerAgentHandoff(bridge)
+			acpBridgeForChat(sessionID)(bridge)
 			bridge.setOrchestratorContext(muxSession, muxSocket, "")
 			if disableChildOrchestrator {
 				bridge.setDisableChildOrchestratorMcp(true)
@@ -594,21 +615,5 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	}); initialSessionID != "" {
 		s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
 	}
-	frame, err := json.Marshal(acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "started",
-		BridgeID: bridgeID,
-		WindowID: window.id,
-	})
-	if err != nil {
-		return true, errors.New("unable to encode ACP bridge response")
-	}
-	c.send(controlResponse{
-		ID:      request.ID,
-		Type:    "acp_bridge_started",
-		Status:  "ok",
-		Session: s.session,
-		Data:    string(frame),
-	})
-	return true, nil
+	return true, c.sendAcpBridgeStarted(s, request, bridgeID, window.id, false)
 }

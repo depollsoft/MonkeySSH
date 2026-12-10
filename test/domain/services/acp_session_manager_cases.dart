@@ -747,6 +747,13 @@ class _FakeConnector implements AcpBridgeConnector {
   final AcpHostCapabilityBinding? capabilityBinding;
 
   final List<String> startedBridges = <String>[];
+
+  /// The session each bridge start named, in order.
+  final List<String?> startResumeSessionIds = <String?>[];
+
+  /// The bridge that already runs a session a start names, as the host
+  /// answers when another device's agent has it.
+  String? Function(String sessionId)? bridgeRunningSession;
   List<String>? lastLaunchArgv;
   final List<String> stoppedBridges = <String>[];
   final Set<String> availableBridges = <String>{};
@@ -799,8 +806,15 @@ class _FakeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   }) async {
     if (startError case final error?) throw error;
+    startResumeSessionIds.add(resumeSessionId);
+    if (resumeSessionId != null) {
+      if (bridgeRunningSession?.call(resumeSessionId) case final running?) {
+        return MonkeyMuxAcpBridgeStartResult(bridgeId: running, existing: true);
+      }
+    }
     final bridgeId = 'bridge-${++_bridgeCounter}';
     lastLaunchArgv = launchArgv;
     startedBridges.add(bridgeId);
@@ -8895,6 +8909,95 @@ void registerDomainServicesAcpSessionManagerTests() {
         final recents = await manager.loadRecentSessions();
         expect(recents.map((recent) => recent.key), contains(resumedKey));
         expect(recents.map((recent) => recent.key), isNot(contains(key)));
+      });
+
+      test('resuming a session whose agent another device already started '
+          'joins that agent', () async {
+        final key = await startCopilot();
+        await manager.detachSession(key);
+        connector.availableBridges.remove(key.bridgeId);
+        // The other device restarted the chat: its bridge runs the session.
+        const theirs = 'bridge-theirs';
+        connector
+          ..availableBridges.add(theirs)
+          ..bridgeRunningSession = (sessionId) =>
+              sessionId == key.acpSessionId ? theirs : null;
+
+        final result = await manager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+
+        expect(result, isA<AcpSessionLaunchStarted>());
+        final joined = (result as AcpSessionLaunchStarted).key;
+        expect(joined.bridgeId, theirs);
+        expect(joined.acpSessionId, key.acpSessionId);
+        expect(connector.startResumeSessionIds, [null, key.acpSessionId]);
+        // No second agent was started for the session.
+        expect(connector.startedBridges, [key.bridgeId]);
+        expect(manager.state.byKeyValue(key.value), isNull);
+        expect(manager.state.byKeyValue(joined.value)!.isLive, isTrue);
+        expect(manager.state.selectedKey, joined.value);
+        expect(connector.servers[theirs]!.methods, contains('session/load'));
+        final recents = await manager.loadRecentSessions();
+        expect(recents.map((recent) => recent.key), contains(joined));
+        expect(recents.map((recent) => recent.key), isNot(contains(key)));
+      });
+
+      test('a session that fails to open on another device\'s agent leaves '
+          'that agent running', () async {
+        const theirs = 'bridge-theirs';
+        final custom = _FakeConnector(
+          serverFactory: (_, bridgeId) => _FakeAcpServer(
+            loadErrorMessage: bridgeId == theirs ? 'No such session' : null,
+          ),
+        );
+        final customManager = buildManagerWith(custom);
+        final started = await customManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        await customManager.detachSession(key);
+        custom
+          ..availableBridges.remove(key.bridgeId)
+          ..availableBridges.add(theirs)
+          ..bridgeRunningSession = (_) => theirs;
+
+        final result = await customManager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+
+        expect(result, isA<AcpSessionLaunchFailed>());
+        // The other device is still using it.
+        expect(custom.stoppedBridges, isNot(contains(theirs)));
+        expect(custom.availableBridges, contains(theirs));
+      });
+
+      test('a start the host refuses says what was refused, not that '
+          'MonkeyMux could not be prepared', () async {
+        connector.startError = monkeyMuxAcpStartRefused(
+          'working directory is unavailable',
+        );
+
+        final result = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo/gone',
+        );
+
+        final error = (result as AcpSessionLaunchFailed).error;
+        expect(error.kind, AcpSessionErrorKind.bridgeUnavailable);
+        expect(error.message, contains('folder'));
+        expect(error.message, isNot(contains('prepared')));
       });
 
       test(

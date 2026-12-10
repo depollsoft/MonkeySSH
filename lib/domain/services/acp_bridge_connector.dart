@@ -197,6 +197,10 @@ final class AcpBridgeSession {
 abstract interface class AcpBridgeConnector {
   /// Starts a new persistent provider bridge on [hostId] and returns its
   /// opaque identifier.
+  ///
+  /// [resumeSessionId] names the session the agent is started to load. When
+  /// a bridge on the host already runs that session, nothing starts and the
+  /// result names that bridge ([MonkeyMuxAcpBridgeStartResult.existing]).
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
     required int hostId,
     required String providerId,
@@ -204,6 +208,7 @@ abstract interface class AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   });
 
   /// Lists running bridges on [hostId], installing or updating MonkeyMux after
@@ -294,6 +299,11 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
   /// Stops [replaceBridgeId] and starts a fresh bridge in the same workspace
   /// window slot, refreshing executable discovery when [refreshExecutable] is
   /// true so a newly installed agent binary is picked up.
+  ///
+  /// [resumeSessionId] names the session the new agent loads. When another
+  /// device restarted the chat first, [replaceBridgeId] has already stopped
+  /// and the result names the bridge that restart began
+  /// ([MonkeyMuxAcpBridgeStartResult.existing]).
   Future<MonkeyMuxAcpBridgeStartResult> replaceBridge({
     required int hostId,
     required String replaceBridgeId,
@@ -303,6 +313,7 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
+    String? resumeSessionId,
   });
 }
 
@@ -372,6 +383,7 @@ final class MonkeyMuxAcpBridgeConnector
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   }) async {
     final session = await _sessionResolver(hostId);
     // Restoring an expired bridge can supply the default command without
@@ -398,6 +410,7 @@ final class MonkeyMuxAcpBridgeConnector
       cwd: cwd,
       orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
       confirmInstall: confirmInstall,
+      resumeSessionId: resumeSessionId,
     );
   }
 
@@ -497,6 +510,7 @@ final class MonkeyMuxAcpBridgeConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
+    String? resumeSessionId,
   }) async {
     final session = await _sessionResolver(hostId);
     if (_monkeyMux == null || MonkeyMuxService.workspaceName(session) == null) {
@@ -523,6 +537,7 @@ final class MonkeyMuxAcpBridgeConnector
       cwd: cwd,
       confirmInstall: confirmInstall,
       replaceBridgeId: replaceBridgeId,
+      resumeSessionId: resumeSessionId,
     );
   }
 

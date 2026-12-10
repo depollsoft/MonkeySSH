@@ -380,6 +380,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   }) async {
     started.add((
       providerId: providerId,
