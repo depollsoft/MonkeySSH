@@ -87,6 +87,15 @@ func acpHasNonEmptyJSON(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && string(trimmed) != "null"
 }
 
+func acpIsArrayJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var items []json.RawMessage
+	return json.Unmarshal(trimmed, &items) == nil
+}
+
 func acpHasNonEmptyArrayJSON(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
@@ -133,7 +142,7 @@ func (b *acpBridge) recordSessionSetupLocked(sessionID string, rawResult json.Ra
 		if !ok || !acpHasNonEmptyJSON(val) {
 			continue
 		}
-		if key == "configOptions" && !acpHasNonEmptyArrayJSON(val) {
+		if key == "configOptions" && !acpIsArrayJSON(val) {
 			continue
 		}
 		captured[key] = slices.Clone(bytes.TrimSpace(val))
@@ -241,6 +250,40 @@ func acpConfigOptionHasValue(rawOptions json.RawMessage, value string) bool {
 	return false
 }
 
+func acpIsPermissionLikeModeID(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	return strings.Contains(lower, "permission") || strings.Contains(lower, "approval")
+}
+
+func acpLegacyObjectContainsID(raw json.RawMessage, listKey string, idKeys []string, target string) (hasList bool, found bool) {
+	if !acpHasNonEmptyJSON(raw) || target == "" {
+		return false, false
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return false, false
+	}
+	rawList, ok := obj[listKey]
+	if !ok || !acpHasNonEmptyArrayJSON(rawList) {
+		return false, false
+	}
+	var entries []map[string]json.RawMessage
+	if json.Unmarshal(rawList, &entries) != nil || len(entries) == 0 {
+		return false, false
+	}
+	for _, entry := range entries {
+		for _, key := range idKeys {
+			var id string
+			if rawID, ok := entry[key]; ok && json.Unmarshal(rawID, &id) == nil {
+				if strings.TrimSpace(id) == target {
+					return true, true
+				}
+			}
+		}
+	}
+	return true, false
+}
+
 func patchAcpSelectConfigOptionByCategoryOrID(
 	rawOptions json.RawMessage,
 	category string,
@@ -269,8 +312,8 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 		return kind == "" || strings.EqualFold(kind, "select")
 	}
 	matchIndex := -1
-	firstCategoryMatch := -1
-	firstIDMatch := -1
+	firstOpenCategoryMatch := -1
+	firstOpenIDMatch := -1
 	for i, item := range items {
 		if !isSelect(item) {
 			continue
@@ -284,28 +327,35 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 		}
 		catMatch := category != "" && strings.EqualFold(strings.TrimSpace(itemCat), category)
 		idMatch := fallbackID != "" && strings.EqualFold(strings.TrimSpace(itemID), fallbackID)
-		if catMatch {
-			if firstCategoryMatch < 0 {
-				firstCategoryMatch = i
-			}
+		if !catMatch && !idMatch {
+			continue
+		}
+		if acpHasNonEmptyArrayJSON(item["options"]) {
 			if acpConfigOptionHasValue(item["options"], value) {
-				matchIndex = i
-				break
+				if catMatch {
+					matchIndex = i
+					break
+				}
+				if matchIndex < 0 {
+					matchIndex = i
+				}
 			}
-		} else if idMatch {
-			if firstIDMatch < 0 {
-				firstIDMatch = i
-			}
-			if matchIndex < 0 && acpConfigOptionHasValue(item["options"], value) {
-				matchIndex = i
-			}
+			continue
+		}
+		if category == "mode" && acpIsPermissionLikeModeID(itemID) {
+			continue
+		}
+		if catMatch && firstOpenCategoryMatch < 0 {
+			firstOpenCategoryMatch = i
+		} else if idMatch && firstOpenIDMatch < 0 {
+			firstOpenIDMatch = i
 		}
 	}
 	if matchIndex < 0 {
-		if firstCategoryMatch >= 0 {
-			matchIndex = firstCategoryMatch
+		if firstOpenCategoryMatch >= 0 {
+			matchIndex = firstOpenCategoryMatch
 		} else {
-			matchIndex = firstIDMatch
+			matchIndex = firstOpenIDMatch
 		}
 	}
 	if matchIndex < 0 {
@@ -322,9 +372,14 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 	return marshaled, true
 }
 
-func findAcpSelectConfigOptionCurrentValue(rawOptions json.RawMessage, category, fallbackID string) string {
+type acpSelectConfigCandidate struct {
+	id    string
+	value string
+}
+
+func findAcpSelectConfigOptionValues(rawOptions json.RawMessage, category, fallbackID string) []acpSelectConfigCandidate {
 	if !acpHasNonEmptyArrayJSON(rawOptions) {
-		return ""
+		return nil
 	}
 	var items []struct {
 		ID           string          `json:"id"`
@@ -333,7 +388,7 @@ func findAcpSelectConfigOptionCurrentValue(rawOptions json.RawMessage, category,
 		CurrentValue json.RawMessage `json:"currentValue"`
 	}
 	if json.Unmarshal(rawOptions, &items) != nil {
-		return ""
+		return nil
 	}
 	isSelect := func(kind string) bool {
 		kind = strings.TrimSpace(kind)
@@ -346,27 +401,22 @@ func findAcpSelectConfigOptionCurrentValue(rawOptions json.RawMessage, category,
 		}
 		return strings.TrimSpace(val)
 	}
+	var byCat, byID []acpSelectConfigCandidate
 	for _, item := range items {
 		if !isSelect(item.Type) {
+			continue
+		}
+		val := readStr(item.CurrentValue)
+		if val == "" {
 			continue
 		}
 		if category != "" && strings.EqualFold(strings.TrimSpace(item.Category), category) {
-			if val := readStr(item.CurrentValue); val != "" {
-				return val
-			}
+			byCat = append(byCat, acpSelectConfigCandidate{id: item.ID, value: val})
+		} else if fallbackID != "" && strings.EqualFold(strings.TrimSpace(item.ID), fallbackID) {
+			byID = append(byID, acpSelectConfigCandidate{id: item.ID, value: val})
 		}
 	}
-	for _, item := range items {
-		if !isSelect(item.Type) {
-			continue
-		}
-		if fallbackID != "" && strings.EqualFold(strings.TrimSpace(item.ID), fallbackID) {
-			if val := readStr(item.CurrentValue); val != "" {
-				return val
-			}
-		}
-	}
-	return ""
+	return append(byCat, byID...)
 }
 
 func syncLegacySetupFromConfigOptions(entry *acpStoredSessionSetup) {
@@ -377,22 +427,120 @@ func syncLegacySetupFromConfigOptions(entry *acpStoredSessionSetup) {
 	if !ok || !acpHasNonEmptyArrayJSON(rawOptions) {
 		return
 	}
-	if modelID := findAcpSelectConfigOptionCurrentValue(rawOptions, "model", "model"); modelID != "" {
+	modelCandidates := findAcpSelectConfigOptionValues(rawOptions, "model", "model")
+	if len(modelCandidates) > 0 {
 		for _, key := range []string{"models", "modelState"} {
-			if raw, exists := entry.fields[key]; exists {
-				if patched, ok := patchAcpObjectStringField(raw, []string{"currentModelId", "modelId"}, modelID); ok {
+			raw, exists := entry.fields[key]
+			if !exists {
+				continue
+			}
+			for _, candidate := range modelCandidates {
+				hasList, found := acpLegacyObjectContainsID(raw, "availableModels", []string{"modelId", "id"}, candidate.value)
+				if hasList && !found {
+					continue
+				}
+				if patched, ok := patchAcpObjectStringField(raw, []string{"currentModelId", "modelId"}, candidate.value); ok {
 					entry.fields[key] = patched
 				}
+				break
 			}
 		}
 	}
-	if modeID := findAcpSelectConfigOptionCurrentValue(rawOptions, "mode", "mode"); modeID != "" {
+	modeCandidates := findAcpSelectConfigOptionValues(rawOptions, "mode", "mode")
+	if len(modeCandidates) > 0 {
 		if raw, exists := entry.fields["modes"]; exists {
-			if patched, ok := patchAcpObjectStringField(raw, []string{"currentModeId", "modeId"}, modeID); ok {
-				entry.fields["modes"] = patched
+			for _, candidate := range modeCandidates {
+				hasList, found := acpLegacyObjectContainsID(raw, "availableModes", []string{"id"}, candidate.value)
+				if hasList {
+					if !found {
+						continue
+					}
+				} else if acpIsPermissionLikeModeID(candidate.id) {
+					continue
+				}
+				if patched, ok := patchAcpObjectStringField(raw, []string{"currentModeId", "modeId"}, candidate.value); ok {
+					entry.fields["modes"] = patched
+				}
+				break
 			}
 		}
 	}
+}
+
+func patchAcpProviderMetaMode(rawMeta json.RawMessage, modeID string) (json.RawMessage, bool) {
+	if !acpHasNonEmptyJSON(rawMeta) || modeID == "" {
+		return rawMeta, false
+	}
+	var meta map[string]json.RawMessage
+	if json.Unmarshal(rawMeta, &meta) != nil {
+		return rawMeta, false
+	}
+	rawConfig, ok := meta["x.ai/sessionConfig"]
+	if !ok || !acpHasNonEmptyJSON(rawConfig) {
+		return rawMeta, false
+	}
+	var config map[string]json.RawMessage
+	if json.Unmarshal(rawConfig, &config) != nil {
+		return rawMeta, false
+	}
+	rawOptions, ok := config["options"]
+	if !ok || !acpHasNonEmptyArrayJSON(rawOptions) {
+		return rawMeta, false
+	}
+	var options []map[string]json.RawMessage
+	if json.Unmarshal(rawOptions, &options) != nil {
+		return rawMeta, false
+	}
+	hasTarget := false
+	for _, option := range options {
+		var cat, id string
+		_ = json.Unmarshal(option["category"], &cat)
+		_ = json.Unmarshal(option["id"], &id)
+		if strings.TrimSpace(cat) == "mode" && strings.TrimSpace(id) == modeID {
+			hasTarget = true
+			break
+		}
+	}
+	if !hasTarget {
+		return rawMeta, false
+	}
+	trueJSON := json.RawMessage(`true`)
+	falseJSON := json.RawMessage(`false`)
+	changed := false
+	for i := range options {
+		var cat, id string
+		_ = json.Unmarshal(options[i]["category"], &cat)
+		if strings.TrimSpace(cat) != "mode" {
+			continue
+		}
+		_ = json.Unmarshal(options[i]["id"], &id)
+		want := falseJSON
+		if strings.TrimSpace(id) == modeID {
+			want = trueJSON
+		}
+		if !bytes.Equal(bytes.TrimSpace(options[i]["selected"]), want) {
+			options[i]["selected"] = want
+			changed = true
+		}
+	}
+	if !changed {
+		return rawMeta, false
+	}
+	marshaledOptions, err := json.Marshal(options)
+	if err != nil {
+		return rawMeta, false
+	}
+	config["options"] = marshaledOptions
+	marshaledConfig, err := json.Marshal(config)
+	if err != nil {
+		return rawMeta, false
+	}
+	meta["x.ai/sessionConfig"] = marshaledConfig
+	marshaledMeta, err := json.Marshal(meta)
+	if err != nil {
+		return rawMeta, false
+	}
+	return marshaledMeta, true
 }
 
 func (b *acpBridge) patchSessionSetupModelLocked(sessionID, modelID string) (acpWireMessage, bool) {
@@ -445,6 +593,12 @@ func (b *acpBridge) patchSessionSetupModeLocked(sessionID, modeID string) (acpWi
 			changed = true
 		}
 	}
+	if raw, ok := entry.fields["_meta"]; ok {
+		if patched, ok := patchAcpProviderMetaMode(raw, modeID); ok {
+			entry.fields["_meta"] = patched
+			changed = true
+		}
+	}
 	if !changed {
 		return acpWireMessage{}, false
 	}
@@ -476,7 +630,7 @@ func (b *acpBridge) observeSessionSetupUpdateLocked(sessionID, kind string, para
 	}
 	switch kind {
 	case "config_option_update":
-		if acpHasNonEmptyArrayJSON(notification.Update.ConfigOptions) {
+		if acpIsArrayJSON(notification.Update.ConfigOptions) {
 			entry := b.ensureSessionSetupLocked(sessionID)
 			entry.fields["configOptions"] = slices.Clone(bytes.TrimSpace(notification.Update.ConfigOptions))
 			syncLegacySetupFromConfigOptions(entry)
@@ -517,7 +671,7 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 		var answer struct {
 			ConfigOptions json.RawMessage `json:"configOptions"`
 		}
-		if json.Unmarshal(rawResult, &answer) == nil && acpHasNonEmptyArrayJSON(answer.ConfigOptions) {
+		if json.Unmarshal(rawResult, &answer) == nil && acpIsArrayJSON(answer.ConfigOptions) {
 			entry := b.ensureSessionSetupLocked(req.sessionID)
 			entry.fields["configOptions"] = slices.Clone(bytes.TrimSpace(answer.ConfigOptions))
 			syncLegacySetupFromConfigOptions(entry)

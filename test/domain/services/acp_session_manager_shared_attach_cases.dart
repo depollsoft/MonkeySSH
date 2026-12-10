@@ -583,6 +583,24 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       });
       await _pump();
       expect(stateOf(key).modelState?.currentModelId, 'claude-opus-4');
+
+      // Omitted configOptions preserves current options, whereas an explicit
+      // empty configOptions list clears them.
+      wireOf(key).notify(kAcpBridgeSessionSetupMethod, {
+        'sessionId': sessionId,
+        'availableCommands': [
+          {'name': 'help', 'description': 'Help'},
+        ],
+      });
+      await _pump();
+      expect(stateOf(key).configOptions, hasLength(1));
+
+      wireOf(key).notify(kAcpBridgeSessionSetupMethod, {
+        'sessionId': sessionId,
+        'configOptions': const <Object?>[],
+      });
+      await _pump();
+      expect(stateOf(key).configOptions, isEmpty);
       turnsInFlight = 0;
     });
 

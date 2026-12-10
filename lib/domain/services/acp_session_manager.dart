@@ -8836,7 +8836,8 @@ class _SessionController {
       (s) => s.copyWith(
         modeState: result.modes,
         modelState: result.models,
-        configOptions: result.configOptions.isEmpty
+        configOptions:
+            !(result.hasConfigOptions || result.configOptions.isNotEmpty)
             ? s.configOptions
             : _bounded(result.configOptions, _maxSessionListEntries),
         availableCommands: result.availableCommands == null

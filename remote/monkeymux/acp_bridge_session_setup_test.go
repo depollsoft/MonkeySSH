@@ -453,3 +453,135 @@ func TestOrchestratorInitSessionSendsUnattendedCapabilitiesAndFallsBackToV1(t *t
 		t.Fatalf("unattended clientCapabilities._meta = %+v, want steering and subagent-transcript", meta)
 	}
 }
+
+func TestAcpBridgeSessionSetupDoesNotConflateUnrelatedModeControls(t *testing.T) {
+	bridge := newTestAcpBridge()
+	defer close(bridge.done)
+
+	newReq := json.RawMessage(`{"jsonrpc":"2.0","id":"init-mode","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(newReq))
+	newResp := json.RawMessage(`{"jsonrpc":"2.0","id":"init-mode","result":{` +
+		`"sessionId":"sess-mode-1",` +
+		`"modes":{"currentModeId":"agent","availableModes":[{"id":"agent","name":"Agent"},{"id":"plan","name":"Plan"}]},` +
+		`"configOptions":[{"id":"approval_mode","category":"mode","type":"select","currentValue":"yolo","options":[{"value":"ask","name":"Ask"},{"value":"yolo","name":"YOLO"}]}]` +
+		`}}`)
+	if !bridge.publish("output", newResp, "", nil) {
+		t.Fatal("failed to publish session/new response")
+	}
+
+	// Selecting legacy mode "plan" must not write "plan" into approval_mode.
+	setModeReq := json.RawMessage(`{"jsonrpc":"2.0","id":"mode-1","method":"session/set_mode","params":{"sessionId":"sess-mode-1","modeId":"plan"}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(setModeReq))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"mode-1","result":{}}`), "", nil) {
+		t.Fatal("failed to publish set_mode response")
+	}
+
+	// Updating approval_mode to "ask" must not overwrite legacy modes.currentModeId.
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-mode-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"approval_mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"yolo","name":"YOLO"}]}]}}}`), "", nil) {
+		t.Fatal("failed to publish config_option_update")
+	}
+
+	conn, reader, _ := attachSessionSetupTestClient(t, bridge, "phone-unrelated-mode", true, "pending")
+	defer conn.Close()
+	var setupData string
+	for range 8 {
+		frame := readTestAcpFrame(t, reader, conn)
+		if frame.Type == "replay_end" {
+			break
+		}
+		if strings.Contains(string(frame.Data), acpSessionSetupMethod) {
+			setupData = string(frame.Data)
+		}
+	}
+	if !strings.Contains(setupData, `"currentModeId":"plan"`) {
+		t.Fatalf("legacy modes.currentModeId was overwritten: %s", setupData)
+	}
+	if !strings.Contains(setupData, `"currentValue":"ask"`) || strings.Contains(setupData, `"currentValue":"plan"`) {
+		t.Fatalf("approval_mode configOption was corrupted: %s", setupData)
+	}
+}
+
+func TestAcpBridgeSessionSetupPersistsProviderMetaModesAndEmptyConfigClear(t *testing.T) {
+	bridge := newTestAcpBridge()
+	defer close(bridge.done)
+
+	// Grok-style metadata-only modes under _meta["x.ai/sessionConfig"]["options"]
+	// plus initial configOptions that will later be explicitly cleared.
+	newReq := json.RawMessage(`{"jsonrpc":"2.0","id":"init-meta","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(newReq))
+	newResp := json.RawMessage(`{"jsonrpc":"2.0","id":"init-meta","result":{` +
+		`"sessionId":"sess-meta-1",` +
+		`"configOptions":[{"id":"effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}],` +
+		`"_meta":{"x.ai/sessionConfig":{"options":[{"id":"fast","category":"mode","label":"Fast","selected":true},{"id":"deep","category":"mode","label":"Deep","selected":false}]}}` +
+		`}}`)
+	if !bridge.publish("output", newResp, "", nil) {
+		t.Fatal("failed to publish session/new response")
+	}
+
+	// Switch metadata-only mode via session/set_mode.
+	setModeReq := json.RawMessage(`{"jsonrpc":"2.0","id":"meta-mode-1","method":"session/set_mode","params":{"sessionId":"sess-meta-1","modeId":"deep"}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(setModeReq))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"meta-mode-1","result":{}}`), "", nil) {
+		t.Fatal("failed to publish set_mode response")
+	}
+
+	// Explicitly clear configOptions via config_option_update: [].
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-meta-1","update":{"sessionUpdate":"config_option_update","configOptions":[]}}}`), "", nil) {
+		t.Fatal("failed to publish empty config_option_update")
+	}
+
+	// A later available_commands_update must not resurrect cleared configOptions.
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-meta-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help","description":"Help"}]}}}`), "", nil) {
+		t.Fatal("failed to publish available_commands_update")
+	}
+
+	conn, reader, _ := attachSessionSetupTestClient(t, bridge, "phone-meta-clear", true, "pending")
+	defer conn.Close()
+	var setupPayload struct {
+		Params struct {
+			ConfigOptions []json.RawMessage `json:"configOptions"`
+			Meta          struct {
+				SessionConfig struct {
+					Options []struct {
+						ID       string `json:"id"`
+						Selected bool   `json:"selected"`
+					} `json:"options"`
+				} `json:"x.ai/sessionConfig"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	var setupRaw string
+	for range 10 {
+		frame := readTestAcpFrame(t, reader, conn)
+		if frame.Type == "replay_end" {
+			break
+		}
+		if strings.Contains(string(frame.Data), acpSessionSetupMethod) {
+			setupRaw = string(frame.Data)
+		}
+	}
+	if setupRaw == "" {
+		t.Fatal("did not receive primed session setup frame")
+	}
+	if !strings.Contains(setupRaw, `"configOptions":[]`) {
+		t.Fatalf("expected explicit empty configOptions clear in setup frame: %s", setupRaw)
+	}
+	if err := json.Unmarshal([]byte(setupRaw), &setupPayload); err != nil {
+		t.Fatalf("unmarshal setup frame: %v", err)
+	}
+	if len(setupPayload.Params.ConfigOptions) != 0 {
+		t.Fatalf("configOptions len = %d, want 0", len(setupPayload.Params.ConfigOptions))
+	}
+	var fastSelected, deepSelected bool
+	for _, opt := range setupPayload.Params.Meta.SessionConfig.Options {
+		switch opt.ID {
+		case "fast":
+			fastSelected = opt.Selected
+		case "deep":
+			deepSelected = opt.Selected
+		}
+	}
+	if fastSelected || !deepSelected {
+		t.Fatalf("metadata-only mode selection = (fast=%v, deep=%v), want (false, true): %s", fastSelected, deepSelected, setupRaw)
+	}
+}
