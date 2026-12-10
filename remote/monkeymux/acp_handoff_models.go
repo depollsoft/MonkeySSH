@@ -705,10 +705,37 @@ func findHandoffConfigOptionCurrent(options []json.RawMessage, optionID string) 
 	return "", false, false, false
 }
 
+// currentModelLabelLocked returns the human-readable name (or id) of the
+// model currently active for this handed-off task, falling back to the
+// requested model while session setup is still in flight.
+func (t *handoffTask) currentModelLabelLocked() string {
+	spec := t.sessionOpts.modelSpec()
+	lookup := func(id string) string {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return ""
+		}
+		for _, opt := range spec.options {
+			if opt.id == id && strings.TrimSpace(opt.name) != "" {
+				return strings.TrimSpace(opt.name)
+			}
+		}
+		return id
+	}
+	if label := lookup(spec.current); label != "" {
+		return label
+	}
+	if label := lookup(t.observedModel); label != "" {
+		return label
+	}
+	return strings.TrimSpace(t.requestedModel)
+}
+
 // observeHandoffSessionUpdate records model, mode, and config option updates
 // reported by a child agent's session/update notifications so option switches
 // can detect silently ignored changes and follow-up turns see current state.
-func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, params json.RawMessage) {
+// Reports whether the task's displayed model changed.
+func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, params json.RawMessage) bool {
 	var notification struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
@@ -721,13 +748,13 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &notification) != nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	own := cmp.Or(task.childSession, task.setupSession)
 	s.mu.Unlock()
 	if notification.SessionID != "" && own != "" && notification.SessionID != own {
-		return
+		return false
 	}
 	wakeLocked := func() {
 		if task.observedUpdateCh != nil {
@@ -739,20 +766,27 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 	case "current_model_update":
 		reported := strings.TrimSpace(cmp.Or(notification.Update.CurrentModelID, notification.Update.ModelID))
 		if reported == "" {
-			return
+			return false
 		}
 		s.mu.Lock()
+		before := task.currentModelLabelLocked()
 		task.observedModel = reported
 		task.observedModelSeq++
 		if task.sessionOpts.hasLegacyModels {
 			task.sessionOpts.legacyModel = reported
 		}
+		if spec := task.sessionOpts.modelSpec(); spec.optionID != "" {
+			task.sessionOpts.setSelectCurrent(spec.optionID, reported)
+		}
+		after := task.currentModelLabelLocked()
+		changed := after != before && task.childSession != ""
 		wakeLocked()
 		s.mu.Unlock()
+		return changed
 	case "current_mode_update":
 		reported := strings.TrimSpace(cmp.Or(notification.Update.CurrentModeID, notification.Update.ModeID))
 		if reported == "" {
-			return
+			return false
 		}
 		s.mu.Lock()
 		task.observedMode = reported
@@ -762,17 +796,23 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 		}
 		wakeLocked()
 		s.mu.Unlock()
+		return false
 	case "config_option_update":
 		if len(notification.Update.ConfigOptions) == 0 {
-			return
+			return false
 		}
 		s.mu.Lock()
+		before := task.currentModelLabelLocked()
 		task.observedConfigRaw = slices.Clone(notification.Update.ConfigOptions)
 		task.observedConfigSeq++
 		task.sessionOpts.mergeConfigOptions(notification.Update.ConfigOptions)
+		after := task.currentModelLabelLocked()
+		changed := after != before && task.childSession != ""
 		wakeLocked()
 		s.mu.Unlock()
+		return changed
 	}
+	return false
 }
 
 func (s *handoffBridgeState) waitObservedUpdate(

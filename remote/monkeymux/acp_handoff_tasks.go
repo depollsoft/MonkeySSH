@@ -100,6 +100,9 @@ type handoffTask struct {
 	// sessionOpts tracks the child session's live configOptions and legacy
 	// models/modes across turns.
 	sessionOpts handoffSessionOptions
+	// requestedModel holds an explicit model passed to delegate_task or
+	// task_send until session setup or option switching confirms the live one.
+	requestedModel string
 	// setupCancel cancels in-flight setup or option-switch requests when the
 	// task is stopped before prompting begins.
 	setupCancel context.CancelFunc
@@ -747,6 +750,7 @@ func (s *handoffBridgeState) delegate(
 		child:                   child,
 		launchedAutoApprove:     effectiveAutoApprove,
 		requireApprovalOverride: requireApprovalOverride,
+		requestedModel:          opts.model,
 		turn:                    1,
 		relayed:                 map[string]handoffRelayedRequest{},
 		settled:                 make(chan struct{}),
@@ -926,6 +930,9 @@ func (s *handoffBridgeState) send(
 	task.quiet = false
 	task.stopRequested = false
 	task.timedOut = false
+	if opts.model != "" {
+		task.requestedModel = opts.model
+	}
 	task.settled = make(chan struct{})
 	turn := task.turn
 	s.mu.Unlock()
@@ -1349,6 +1356,7 @@ func (s *handoffBridgeState) driveTurn(
 		if !stopped && !timedOut {
 			task.childSession = session
 		}
+		task.requestedModel = ""
 		task.setupCancel = nil
 		task.setupSession = ""
 		s.mu.Unlock()
@@ -1359,6 +1367,9 @@ func (s *handoffBridgeState) driveTurn(
 		if timedOut || isTimedOut() {
 			return handoffTaskFailed, timeoutMessage("")
 		}
+		// Re-announce now that session/new and any option switches revealed
+		// the child's active model.
+		s.announceContext(turnCtx, b, task, false)
 	} else if opts.hasOptionSwitches() {
 		ctx, cancel := context.WithTimeout(turnCtx, handoffSetupTimeout)
 		s.mu.Lock()
@@ -1416,6 +1427,10 @@ func (s *handoffBridgeState) driveTurn(
 			child.stop()
 			return handoffTaskFailed, timeoutMessage("")
 		}
+		s.mu.Lock()
+		task.requestedModel = ""
+		s.mu.Unlock()
+		s.announceContext(turnCtx, b, task, false)
 	}
 	if isStopped() {
 		return handoffTaskCancelled, "It was stopped before it started."

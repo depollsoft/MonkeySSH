@@ -3304,6 +3304,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         sessionKey: key,
         launchId: selectedId,
         title: selected.title,
+        fallbackAgentLabel: selected.agentLabel,
+        fallbackAgentProviderId: selected.agentProviderId,
+        fallbackModelLabel: selected.modelLabel,
         initiallyFollowTail: windowFocus == null,
         buildThread: (conversation, followTail, pauseFollowing) =>
             _withChatZoom(

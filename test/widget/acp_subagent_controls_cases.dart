@@ -3,10 +3,12 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
@@ -15,6 +17,7 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_controls.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
+import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 
 import '../helpers/tooltip_finder.dart';
 
@@ -303,12 +306,15 @@ void registerWidgetAcpSubagentControlsTests() {
           expect(find.text('Pi'), findsOneWidget);
           expect(find.text('Check regression tests'), findsOneWidget);
           expect(find.text('Scout'), findsOneWidget);
+          expect(find.text('Claude'), findsNWidgets(3));
           expect(
-            find.bySemanticsLabel('Subagent, Codex, Review calc.py, Working'),
+            find.bySemanticsLabel(
+              'Subagent, Codex, Claude, Review calc.py, Working',
+            ),
             findsOneWidget,
           );
           expect(
-            find.bySemanticsLabel('Subagent, Scout, Idle'),
+            find.bySemanticsLabel('Subagent, Scout, Claude, Idle'),
             findsOneWidget,
           );
         } finally {
@@ -1037,6 +1043,99 @@ void registerWidgetAcpSubagentControlsTests() {
           isFalse,
         );
         expect(fadeFinder(), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'subagent rows in the list show agent, model, and brand icon and '
+      'deduplicate handoff title prefixes',
+      (tester) async {
+        final handle = tester.ensureSemantics();
+        try {
+          final now = DateTime(2026);
+          final builder = AcpTimelineBuilder()
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'native-1',
+                'title': 'Explore auth flow',
+                'description': 'general-purpose',
+              }),
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'handoff-12345678-t1',
+                'title': 'Codex · Review calc.py',
+                '_meta': {
+                  'monkeyssh': {
+                    'agent': 'Codex',
+                    'agentId': 'codex',
+                    'providerId': AcpBuiltinProviderIds.codex,
+                    'model': 'GPT-5.4',
+                  },
+                },
+              }),
+            );
+          final session = AcpSessionState(
+            key: AcpSessionKey.of(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.claudeAgent,
+              bridgeId: 'bridge',
+              acpSessionId: 'root',
+            ),
+            providerLabel: 'Claude Code',
+            cwd: '/repo',
+            status: AcpConnectionStatus.ready,
+            createdAt: now,
+            lastActivityAt: now,
+            modelState: const AcpModelState(
+              currentModelId: 'claude-opus-4-6',
+              availableModels: [
+                AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+              ],
+            ),
+            timeline: builder.snapshot(),
+            childStates: {
+              'native-1': _live('running', canCancel: false),
+              'handoff-12345678-t1': _live('running'),
+            },
+          );
+          final entries = mapAcpSessionTimeline(session);
+          final agents = acpSessionSubagents(session, entries);
+
+          await tester.pumpWidget(
+            _wrap(
+              AcpOngoingActivityList(
+                items: const [],
+                agents: agents,
+                onOpenAgent: (_) {},
+                onSelect: (_) {},
+                onStop: (_) {},
+              ),
+              brightness: Brightness.dark,
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('Explore auth flow'), findsOneWidget);
+          expect(find.text('Claude Code · Claude Opus 4.6'), findsOneWidget);
+          expect(find.text('general-purpose'), findsOneWidget);
+          // Handoff row strips the redundant "Codex · " title prefix because
+          // "Codex · GPT-5.4" is shown directly underneath.
+          expect(find.text('Review calc.py'), findsOneWidget);
+          expect(find.text('Codex · GPT-5.4'), findsOneWidget);
+          expect(find.byType(AgentToolIcon), findsNWidgets(2));
+          expect(
+            find.bySemanticsLabel(
+              'Subagent, Review calc.py, Codex, GPT-5.4, Working',
+            ),
+            findsOneWidget,
+          );
+          expect(tester.takeException(), isNull);
+        } finally {
+          handle.dispose();
+        }
       },
     );
   });

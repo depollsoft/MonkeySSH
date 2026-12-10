@@ -3,6 +3,7 @@ library;
 
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_timeline.dart' show acpChildGroup;
+import '../../domain/models/agent_catalog.dart';
 import 'acp_ongoing_activity.dart';
 import 'acp_timeline.dart';
 
@@ -26,6 +27,59 @@ AcpSubagentLabel acpSubagentLabel(Object? title, Object? description) {
   if (role != null) return (name: role, role: null, named: true);
   return (name: 'Subagent', role: null, named: false);
 }
+
+/// Formats a subagent's agent and model into a concise runtime line such as
+/// `Codex · GPT-5.4` or `Claude Code`, or null when neither is known.
+String? acpSubagentRuntimeText({String? agentLabel, String? modelLabel}) {
+  final agent = agentLabel?.trim();
+  final model = modelLabel?.trim();
+  final parts = <String>[
+    if (agent != null && agent.isNotEmpty) agent,
+    if (model != null && model.isNotEmpty) model,
+  ];
+  return parts.isEmpty ? null : parts.join(' · ');
+}
+
+/// Removes a redundant leading `<agentLabel> · ` prefix from [title] when
+/// [agentLabel] is already displayed alongside the subagent, leaving at least
+/// the task summary visible.
+String acpSubagentDisplayTitle(String title, {String? agentLabel}) {
+  final trimmedTitle = title.trim();
+  final trimmedAgent = agentLabel?.trim();
+  if (trimmedAgent == null ||
+      trimmedAgent.isEmpty ||
+      trimmedTitle.length <= trimmedAgent.length) {
+    return title;
+  }
+  final prefix = trimmedTitle.substring(0, trimmedAgent.length);
+  if (prefix.toLowerCase() != trimmedAgent.toLowerCase()) {
+    return title;
+  }
+  final rest = trimmedTitle.substring(trimmedAgent.length).trimLeft();
+  if (!rest.startsWith('·')) return title;
+  final after = rest.substring(1).trim();
+  return after.isEmpty ? title : after;
+}
+
+/// Resolves the canonical [AgentDescriptor] for a subagent from an ACP
+/// provider ID, handoff ID, display label, or remote metadata token.
+AgentDescriptor? acpSubagentAgentDescriptor(String? value) {
+  final trimmed = value?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  return agentDescriptorForAcpProviderId(trimmed) ??
+      agentDescriptorForHandoffId(trimmed) ??
+      agentDescriptorForLabel(trimmed) ??
+      agentDescriptorForMetadata(trimmed);
+}
+
+/// Resolves the branded [AgentLaunchTool] for a subagent from its provider ID
+/// or display label, when it matches a built-in coding agent.
+AgentLaunchTool? acpSubagentAgentTool({
+  String? providerId,
+  String? agentLabel,
+}) =>
+    acpSubagentAgentDescriptor(providerId)?.tool ??
+    acpSubagentAgentDescriptor(agentLabel)?.tool;
 
 /// The kind, role and [status] after a subagent's name, joined with ` · `:
 /// `Subagent · general-purpose · Running`. Omits the kind when the name is

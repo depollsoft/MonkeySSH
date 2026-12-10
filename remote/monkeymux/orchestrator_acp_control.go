@@ -18,13 +18,83 @@ import (
 )
 
 const (
-	orchestratorMaxActiveWatches    = 16
-	orchestratorDefaultWatchTimeout = 600.0
-	orchestratorMaxWatchTimeout     = 3600.0
-	orchestratorWatchWakeMaxPreview = 240
-	orchestratorAcpInitTimeout      = 45 * time.Second
-	orchestratorAcpConfigureTimeout = 20 * time.Second
+	orchestratorMaxActiveWatches           = 16
+	orchestratorDefaultWatchTimeout        = 600.0
+	orchestratorMaxWatchTimeout            = 3600.0
+	orchestratorWatchWakeMaxPreview        = 240
+	orchestratorAcpInitTimeout             = 45 * time.Second
+	orchestratorAcpConfigureTimeout        = 20 * time.Second
+	acpUnsupportedProtocolVersionErrorCode = -32022
 )
+
+// orchestratorAcpInitializeParams matches MonkeySSH's unattended client
+// initialize payload (AcpClientCapabilityService.unattendedCapabilities and
+// AcpClient.initializeParams) so an agent started through MonkeyMux MCP
+// negotiates the same protocol version and passive capabilities (steering,
+// subagent transcripts, prompt suggestions, cursors, elicitation, terminal
+// auth, and boolean config options) that an attaching app expects. File and
+// terminal client capabilities stay off because no client is attached yet.
+func orchestratorAcpInitializeParams(protocolVersion int) map[string]any {
+	clientInfo := map[string]any{
+		"name":    "monkeymux-orchestrator",
+		"title":   "MonkeySSH",
+		"version": monkeyMuxVersion,
+	}
+	meta := map[string]any{
+		"steering":            map[string]any{"supported": true},
+		"subagent-transcript": true,
+		"terminal-auth":       true,
+		"terminal_output":     true,
+		"io.modelcontextprotocol/ui": map[string]any{
+			"mimeTypes": []string{"text/html;profile=mcp-app"},
+		},
+	}
+	v1Caps := map[string]any{
+		"terminal":  false,
+		"plan":      map[string]any{},
+		"subagents": map[string]any{},
+		"session": map[string]any{
+			"notices":           map[string]any{},
+			"compaction":        map[string]any{},
+			"promptSuggestions": map[string]any{},
+			"cursors":           map[string]any{},
+			"configOptions": map[string]any{
+				"boolean": map[string]any{},
+			},
+		},
+		"auth": map[string]any{"terminal": true},
+		"elicitation": map[string]any{
+			"form": map[string]any{},
+			"url":  map[string]any{},
+		},
+		"_meta": meta,
+	}
+	params := map[string]any{
+		"protocolVersion":    protocolVersion,
+		"clientInfo":         clientInfo,
+		"clientCapabilities": v1Caps,
+	}
+	if protocolVersion >= 2 {
+		params["info"] = clientInfo
+		params["capabilities"] = map[string]any{
+			"plan":      map[string]any{},
+			"subagents": map[string]any{},
+			"session": map[string]any{
+				"notices":           map[string]any{},
+				"compaction":        map[string]any{},
+				"promptSuggestions": map[string]any{},
+				"cursors":           map[string]any{},
+			},
+			"auth": map[string]any{"terminal": map[string]any{}},
+			"elicitation": map[string]any{
+				"form": map[string]any{},
+				"url":  map[string]any{},
+			},
+			"_meta": meta,
+		}
+	}
+	return params
+}
 
 // --- ACP session option configuration (configure_window) ---
 
@@ -511,14 +581,14 @@ func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message 
 	defer cancel()
 
 	if !initialized {
-		if _, err := b.hostRequest(ctx, "initialize", map[string]any{
-			"protocolVersion": 1,
-			"clientInfo": map[string]any{
-				"name":    "monkeymux-orchestrator",
-				"version": monkeyMuxVersion,
-			},
-			"clientCapabilities": map[string]any{},
-		}); err != nil {
+		_, err := b.hostRequest(ctx, "initialize", orchestratorAcpInitializeParams(2))
+		if err != nil {
+			var rpcErr *acpHostRPCError
+			if errors.As(err, &rpcErr) && rpcErr.Code == acpUnsupportedProtocolVersionErrorCode {
+				_, err = b.hostRequest(ctx, "initialize", orchestratorAcpInitializeParams(1))
+			}
+		}
+		if err != nil {
 			_ = writeAcpWireFrame(conn, acpWireMessage{
 				Version: acpBridgeProtocolVersion,
 				Type:    "error",
