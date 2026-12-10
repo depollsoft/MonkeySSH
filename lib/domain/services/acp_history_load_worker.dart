@@ -55,8 +55,9 @@ typedef AcpHistoryLoadInput = ({
 /// completed its handshake: pass `connected` when it starts on one that has.
 ///
 /// It applies only what the session controller would apply to its loading
-/// timeline and to nothing else: content chunks, tool calls, activity and
-/// cursors of the loading session, and of its child sessions. Updates that
+/// timeline and to nothing else: messages and their content chunks, tool
+/// calls with their content and display terminals, activity and cursors of
+/// the loading session, and of its child sessions. Updates that
 /// change session state (plan, usage, modes, commands, title) pass through
 /// untouched; the timeline ignores those. It stops, leaving the rest of its
 /// input unread, at the load's response and at anything the controller
@@ -436,7 +437,15 @@ final class AcpHistoryAbsorber {
   static bool _applies(AcpSessionUpdate update, String? scope) =>
       switch (update) {
         AcpContentChunkUpdate() ||
+        // A replayed message is a header with empty content and then its
+        // text, and a header replaces what its message holds: applied after
+        // the text it empties the message. Terminal updates and tool content
+        // likewise build on the tool call before them.
+        AcpMessageUpdate() ||
         AcpToolCallUpdate() ||
+        AcpToolCallContentChunkUpdate() ||
+        AcpTerminalUpdate() ||
+        AcpTerminalOutputChunkUpdate() ||
         AcpActivityUpdate() => true,
         AcpCursorUpdate() => scope == null,
         AcpPlanUpdate() => scope != null,

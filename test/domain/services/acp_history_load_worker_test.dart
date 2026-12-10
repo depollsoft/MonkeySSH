@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
@@ -260,6 +261,81 @@ void main() {
         );
         expect(absorbed.length, history.length - 24);
       }
+    });
+
+    test('applies a replayed message header before its text', () {
+      // ACP v2 replays each message as a header with empty content, then a
+      // chunk with the text. A header replaces its message's content, so one
+      // applied after the chunk would leave the message empty.
+      final history = <Map<String, Object?>>[
+        for (final (kind, id, text) in [
+          ('user_message', 'user-1', 'Run it'),
+          ('agent_thought', 'thought-1', 'Planning'),
+          ('agent_message', 'answer-1', 'Running.'),
+        ]) ...[
+          {'sessionUpdate': kind, 'messageId': id, 'content': <Object?>[]},
+          _chunk('${kind}_chunk', text, id: id),
+        ],
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'tool-1',
+          'title': 'Run tests',
+          'kind': 'execute',
+          'status': 'in_progress',
+          'content': [
+            {'type': 'terminal', 'terminalId': 'term-1'},
+          ],
+        },
+        {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'term-1',
+          'command': 'make test',
+          'output': {'data': base64Encode(utf8.encode('ok '))},
+        },
+        {
+          'sessionUpdate': 'terminal_output_chunk',
+          'terminalId': 'term-1',
+          'data': base64Encode(utf8.encode('done\n')),
+        },
+        {
+          'sessionUpdate': 'tool_call_content_chunk',
+          'toolCallId': 'tool-1',
+          'content': {
+            'type': 'content',
+            'content': {'type': 'text', 'text': 'All passed'},
+          },
+        },
+        {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'term-1',
+          'exitStatus': {'exitCode': 0},
+        },
+      ];
+      final absorber = _absorber();
+      final items = <Object>[];
+      absorber.addWireText(
+        _hello() + history.map(_update).map(_frame).join(),
+        items,
+      );
+      expect(absorber.stopReason, isNull);
+      // Nothing is left for the controller to apply out of order.
+      expect(_passed(items).map((frame) => frame['type']), ['hello']);
+      expect(absorber.absorbedCount, history.length);
+      final timeline = absorber.timeline.snapshot();
+      expect(describeAcpTimeline(timeline), _reference(history));
+      expect(
+        [
+          for (final entry in timeline.entries.whereType<AcpMessageEntry>())
+            [
+              for (final block in entry.content)
+                if (block is AcpTextContent) block.text,
+            ].join(),
+        ],
+        ['Run it', 'Planning', 'Running.'],
+      );
+      final tool = timeline.entries.whereType<AcpToolCallEntry>().single;
+      expect(tool.streamedTerminalOutput, 'ok done\n');
+      expect(tool.streamedTerminalExitCode, 0);
     });
 
     test('keeps passthrough frames and absorbed runs in wire order', () {
