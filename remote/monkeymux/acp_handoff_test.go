@@ -1573,6 +1573,41 @@ func TestAcpChildAssociationModelAliasesClearAndHistoricalGuard(t *testing.T) {
 		t.Fatalf("after model: null meta = %#v (ok=%v), want Agent=Codex and empty model", meta, ok)
 	}
 
+	// Metadata-only _meta.monkeyssh.model: null clears prior model/defaultModel
+	// and normalizes to top-level model: null, while non-blank aliases in the
+	// same update stay intact.
+	bridge.retainChildLocked(classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","_meta":{"monkeyssh":{"model":"GPT-5.4","defaultModel":"Opus"}}}}`))
+	metaClearPatch := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","_meta":{"monkeyssh":{"model":null}}}}`)
+	bridge.retainChildLocked(metaClearPatch)
+	known = bridge.childAssociations[bridge.childIndex["c-patch"]]
+	if string(known.Update.Model) != "null" {
+		t.Fatalf("after _meta.monkeyssh.model: null Model = %s, want null", known.Update.Model)
+	}
+	meta, ok = parseAcpChildMonkeySSHMeta(known.Update.Meta)
+	if !ok || meta.Agent != "Codex" || meta.Model != "" || meta.DefaultModel != "" {
+		t.Fatalf("after _meta.monkeyssh.model: null meta = %#v (ok=%v), want Agent=Codex and empty model/defaultModel", meta, ok)
+	}
+	metaNullWithAlias := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","_meta":{"monkeyssh":{"model":null,"modelName":"GPT-5.4 Mini"}}}}`)
+	bridge.retainChildLocked(metaNullWithAlias)
+	known = bridge.childAssociations[bridge.childIndex["c-patch"]]
+	if known.Update.Model != nil {
+		t.Fatalf("after _meta alias Model = %s, want nil", known.Update.Model)
+	}
+	meta, ok = parseAcpChildMonkeySSHMeta(known.Update.Meta)
+	if !ok || meta.Model != "GPT-5.4 Mini" {
+		t.Fatalf("after _meta alias meta = %#v (ok=%v), want Model=GPT-5.4 Mini", meta, ok)
+	}
+	metaNullWithTopLevel := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","modelName":"Haiku","_meta":{"monkeyssh":{"model":null}}}}`)
+	bridge.retainChildLocked(metaNullWithTopLevel)
+	known = bridge.childAssociations[bridge.childIndex["c-patch"]]
+	if string(known.Update.Model) != `"Haiku"` {
+		t.Fatalf("after _meta null + top-level alias Model = %s, want \"Haiku\"", known.Update.Model)
+	}
+	meta, ok = parseAcpChildMonkeySSHMeta(known.Update.Meta)
+	if !ok || meta.Agent != "Codex" || meta.Model != "" || meta.DefaultModel != "" {
+		t.Fatalf("after _meta null + top-level alias meta = %#v (ok=%v), want Agent=Codex and empty meta model", meta, ok)
+	}
+
 	// 3. A later history load must not overwrite a known child's retained model
 	//    or agent identity, while still preserving its permissionPolicy: ask.
 	liveBridge := newTestAcpBridge()

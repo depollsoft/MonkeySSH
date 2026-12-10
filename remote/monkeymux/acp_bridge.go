@@ -1608,7 +1608,18 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 		modelAliases.Update.ModelID,
 		acpChildModelMaxBytes,
 	)
-	association.Update.Meta = acpChildRetainedMeta(association.Update.Meta)
+	meta, hasMeta, metaClearsModel := parseAcpChildMonkeySSHMetaWithClear(association.Update.Meta)
+	if metaClearsModel && association.Update.Model == nil {
+		association.Update.Model = json.RawMessage("null")
+	}
+	if hasMeta {
+		if association.Update.Model != nil && meta.Model == "" {
+			meta.DefaultModel = ""
+		}
+		association.Update.Meta = marshalAcpChildMonkeySSHMeta(meta)
+	} else {
+		association.Update.Meta = nil
+	}
 	return &association, "", ""
 }
 
@@ -1622,20 +1633,43 @@ type acpChildMonkeySSHMeta struct {
 }
 
 func parseAcpChildMonkeySSHMeta(raw json.RawMessage) (acpChildMonkeySSHMeta, bool) {
+	m, ok, _ := parseAcpChildMonkeySSHMetaWithClear(raw)
+	return m, ok
+}
+
+func parseAcpChildMonkeySSHMetaWithClear(raw json.RawMessage) (meta acpChildMonkeySSHMeta, hasMeta bool, clearsModel bool) {
 	if len(raw) == 0 || len(raw) > 2048 {
-		return acpChildMonkeySSHMeta{}, false
+		return acpChildMonkeySSHMeta{}, false, false
 	}
 	var parsed struct {
 		MonkeySSH struct {
-			acpChildMonkeySSHMeta
-			ModelName string `json:"modelName,omitempty"`
-			ModelID   string `json:"modelId,omitempty"`
+			PermissionPolicy string          `json:"permissionPolicy"`
+			Agent            string          `json:"agent"`
+			AgentID          string          `json:"agentId"`
+			ProviderID       string          `json:"providerId"`
+			Model            json.RawMessage `json:"model"`
+			ModelName        string          `json:"modelName"`
+			ModelID          string          `json:"modelId"`
+			DefaultModel     string          `json:"defaultModel"`
 		} `json:"monkeyssh"`
 	}
 	if json.Unmarshal(raw, &parsed) != nil {
-		return acpChildMonkeySSHMeta{}, false
+		return acpChildMonkeySSHMeta{}, false, false
 	}
-	m := parsed.MonkeySSH.acpChildMonkeySSHMeta
+	rawModel := bytes.TrimSpace(parsed.MonkeySSH.Model)
+	rawModelIsNull := bytes.Equal(rawModel, []byte("null"))
+	var modelText string
+	if len(rawModel) > 0 && !rawModelIsNull {
+		_ = json.Unmarshal(rawModel, &modelText)
+	}
+	m := acpChildMonkeySSHMeta{
+		PermissionPolicy: parsed.MonkeySSH.PermissionPolicy,
+		Agent:            parsed.MonkeySSH.Agent,
+		AgentID:          parsed.MonkeySSH.AgentID,
+		ProviderID:       parsed.MonkeySSH.ProviderID,
+		Model:            modelText,
+		DefaultModel:     parsed.MonkeySSH.DefaultModel,
+	}
 	if m.PermissionPolicy != "ask" {
 		m.PermissionPolicy = ""
 	}
@@ -1656,14 +1690,15 @@ func parseAcpChildMonkeySSHMeta(raw json.RawMessage) (acpChildMonkeySSHMeta, boo
 	if m.Model == "" {
 		m.Model = clip(parsed.MonkeySSH.ModelID, acpChildMetaFieldMaxBytes)
 	}
+	clearsModel = rawModelIsNull && m.Model == ""
 	m.DefaultModel = clip(m.DefaultModel, acpChildMetaFieldMaxBytes)
-	if m.Model != "" {
+	if m.Model != "" || clearsModel {
 		m.DefaultModel = ""
 	}
 	if m == (acpChildMonkeySSHMeta{}) {
-		return acpChildMonkeySSHMeta{}, false
+		return acpChildMonkeySSHMeta{}, false, clearsModel
 	}
-	return m, true
+	return m, true, clearsModel
 }
 
 func marshalAcpChildMonkeySSHMeta(m acpChildMonkeySSHMeta) json.RawMessage {
