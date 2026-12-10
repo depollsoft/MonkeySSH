@@ -219,6 +219,348 @@ class AcpUserPromptBubbleShape extends ShapeBorder {
   int get hashCode => Object.hash(radius, side, paintTop, paintBottom);
 }
 
+/// Renders the ordered content parts of an [AcpUserPromptEntry].
+///
+/// Text parts render as selectable text (collapsing large pasted/long text
+/// parts behind an expandable preview when [onTogglePartExpanded] is
+/// supplied), image parts render inline via [AcpInlineImage], audio parts
+/// render as an [AcpAudioPlayer], and file/resource parts render as
+/// [AcpResourceChip]s — the prompt is never flattened to a single string.
+class AcpUserPromptParts extends StatelessWidget {
+  /// Creates an ordered user prompt parts column.
+  const AcpUserPromptParts({
+    required this.entry,
+    super.key,
+    this.parts,
+    this.partSourceIndex,
+    this.textChunkIndex,
+    this.textChunkCount,
+    this.continuesIntoNextText = false,
+    this.stretch = false,
+    this.compact = false,
+    this.expandedPartIndices = const <int>{},
+    this.onTogglePartExpanded,
+    this.toggleFocusNodeForPart,
+    this.imageResolver,
+    this.onTapImage,
+    this.onOpenResource,
+    this.onCopyResource,
+    this.onCopyText,
+    this.onTapPath,
+  });
+
+  /// The prompt entry owning [parts].
+  final AcpUserPromptEntry entry;
+
+  /// Ordered content rendered by this column; defaults to [entry.parts].
+  final List<AcpPromptPart>? parts;
+
+  /// Index in [entry.parts] that [parts] came from, when virtually split.
+  final int? partSourceIndex;
+
+  /// Zero-based chunk index within a split expanded text part.
+  final int? textChunkIndex;
+
+  /// Total chunk count within a split expanded text part.
+  final int? textChunkCount;
+
+  /// Whether the following segment directly continues this text chunk.
+  final bool continuesIntoNextText;
+
+  /// Whether to stretch children across the cross axis.
+  final bool stretch;
+
+  /// Renders tighter body copy and single-line resource chips suited for
+  /// expanded rows inside a queued-message stack.
+  final bool compact;
+
+  /// Part indices in [entry.parts] whose collapsible large text is expanded.
+  final Set<int> expandedPartIndices;
+
+  /// Toggles expansion of the collapsible text part at `partIndex`.
+  final void Function(
+    int partIndex, {
+    bool scrollToEntryOnCollapse,
+    bool restoreFocus,
+  })?
+  onTogglePartExpanded;
+
+  /// Returns a persistent [FocusNode] for the disclosure control of `partIndex`
+  /// so keyboard activation keeps focus on the replacement toggle.
+  final FocusNode? Function(int partIndex)? toggleFocusNodeForPart;
+
+  /// Resolver for non-inline image parts.
+  final AcpImageResolver? imageResolver;
+
+  /// Called when an image part is tapped.
+  final ValueChanged<AcpImageContent>? onTapImage;
+
+  /// Called when a resource part is opened.
+  final ValueChanged<AcpResourceRef>? onOpenResource;
+
+  /// Called when a resource part is copied.
+  final ValueChanged<AcpResourceRef>? onCopyResource;
+
+  /// Copies full text from a collapsible block and announces [label].
+  final void Function(String text, String label)? onCopyText;
+
+  /// Opens detected remote paths in literal prompt text.
+  final ValueChanged<String>? onTapPath;
+
+  void _copyFullText(String text) {
+    final handler = onCopyText;
+    if (handler != null) {
+      handler(text, 'Text');
+      return;
+    }
+    unawaited(Clipboard.setData(ClipboardData(text: text)));
+  }
+
+  Widget _buildTextPart(
+    BuildContext context,
+    AcpTextPart part, {
+    required int sourceIndex,
+  }) {
+    final theme = Theme.of(context);
+    final textStyle = theme.textTheme.bodyMedium?.copyWith(
+      color: theme.colorScheme.onSurface,
+      fontSize: compact ? 14 : 15,
+      height: compact ? 1.38 : 1.5,
+    );
+    final original =
+        sourceIndex >= 0 &&
+            sourceIndex < entry.parts.length &&
+            entry.parts[sourceIndex] is AcpTextPart
+        ? entry.parts[sourceIndex] as AcpTextPart
+        : part;
+    final toggle = onTogglePartExpanded;
+    final collapsible =
+        toggle != null && shouldCollapseAcpUserText(original.text);
+    if (!collapsible) {
+      return AcpPathText(
+        text: _displaySegmentText(
+          part.text,
+          stripSingleTrailingNewline: continuesIntoNextText,
+        ),
+        onTapPath: onTapPath,
+        style: textStyle,
+      );
+    }
+
+    final isExpanded =
+        textChunkCount != null || expandedPartIndices.contains(sourceIndex);
+    final meta = _resolveLargeUserTextMeta(original);
+    final toggleFocusNode = toggleFocusNodeForPart?.call(sourceIndex);
+    if (!isExpanded) {
+      return _CollapsedUserTextBlock(
+        toggleKey: ValueKey('acp-user-text-toggle-${entry.id}-$sourceIndex'),
+        copyKey: ValueKey('acp-user-text-copy-${entry.id}-$sourceIndex'),
+        focusNode: toggleFocusNode,
+        meta: meta,
+        onExpand: () => toggle(
+          sourceIndex,
+          restoreFocus: toggleFocusNode?.hasPrimaryFocus ?? false,
+        ),
+        onCopy: () => _copyFullText(original.text),
+      );
+    }
+
+    final isFirstChunk = textChunkIndex == null || textChunkIndex == 0;
+    final isLastChunk =
+        textChunkIndex == null ||
+        textChunkCount == null ||
+        textChunkIndex == textChunkCount! - 1;
+    final body = AcpPathText(
+      text: _displaySegmentText(
+        part.text,
+        stripSingleTrailingNewline: continuesIntoNextText,
+      ),
+      onTapPath: onTapPath,
+      style: textStyle,
+    );
+    if (!isFirstChunk && !isLastChunk) {
+      return body;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (isFirstChunk) ...[
+          _ExpandedUserTextHeader(
+            toggleKey: ValueKey(
+              'acp-user-text-toggle-${entry.id}-$sourceIndex',
+            ),
+            copyKey: ValueKey('acp-user-text-copy-${entry.id}-$sourceIndex'),
+            focusNode: toggleFocusNode,
+            meta: meta,
+            onCollapse: () => toggle(
+              sourceIndex,
+              restoreFocus: toggleFocusNode?.hasPrimaryFocus ?? false,
+            ),
+            onCopy: () => _copyFullText(original.text),
+          ),
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ],
+        body,
+        if (isLastChunk) ...[
+          const SizedBox(height: FluttyTheme.spacingSm),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _CollapseFooterButton(
+              key: ValueKey(
+                'acp-user-text-collapse-footer-${entry.id}-$sourceIndex',
+              ),
+              onCollapse: ({required bool restoreFocus}) => toggle(
+                sourceIndex,
+                scrollToEntryOnCollapse: true,
+                restoreFocus: restoreFocus,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildPart(
+    BuildContext context,
+    AcpPromptPart part, {
+    required int sourceIndex,
+  }) {
+    switch (part) {
+      case AcpTextPart():
+        return _buildTextPart(context, part, sourceIndex: sourceIndex);
+      case AcpImagePart(:final image):
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: AcpInlineImage(
+            image: image,
+            resolver: imageResolver,
+            onTap: onTapImage,
+          ),
+        );
+      case AcpAudioPart(:final clip):
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: AcpAudioPlayer(clip: clip),
+        );
+      case AcpResourcePart(:final resource):
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: compact
+              ? _CompactResourceChip(resource: resource, onOpen: onOpenResource)
+              : AcpResourceChip(
+                  resource: resource,
+                  onOpen: onOpenResource,
+                  onCopy: onCopyResource,
+                ),
+        );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visibleParts = parts ?? entry.parts;
+    final partGap = compact ? 6.0 : FluttyTheme.spacingSm;
+    return Column(
+      crossAxisAlignment: stretch
+          ? CrossAxisAlignment.stretch
+          : CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < visibleParts.length; i++) ...[
+          if (i > 0) SizedBox(height: partGap),
+          _buildPart(
+            context,
+            visibleParts[i],
+            sourceIndex: partSourceIndex ?? i,
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _CompactResourceChip extends StatelessWidget {
+  const _CompactResourceChip({required this.resource, this.onOpen});
+
+  final AcpResourceRef resource;
+  final ValueChanged<AcpResourceRef>? onOpen;
+
+  IconData get _icon {
+    if (resource.text != null) return Icons.article_outlined;
+    final mime = resource.mimeType ?? '';
+    if (mime.startsWith('image/')) return Icons.image_outlined;
+    if (mime.startsWith('audio/')) return Icons.audio_file_outlined;
+    if (mime.startsWith('text/') ||
+        mime.contains('json') ||
+        mime.contains('xml')) {
+      return Icons.description_outlined;
+    }
+    final uri = resource.uri;
+    if (uri.startsWith('http://') || uri.startsWith('https://')) {
+      return Icons.link_rounded;
+    }
+    return Icons.insert_drive_file_outlined;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final fill = scheme.surfaceContainerLow;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final open = onOpen;
+    final radius = BorderRadius.circular(FluttyTheme.radiusSm);
+
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            _icon,
+            size: 14,
+            color: legibleColor(scheme.onSurfaceVariant, background: fill),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              resource.displayName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: mono.copyWith(
+                fontSize: 12,
+                height: 1.25,
+                color: scheme.onSurface,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Semantics(
+      label: 'File ${resource.displayName}',
+      button: open != null,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: fill,
+          borderRadius: radius,
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: open == null
+            ? content
+            : InkWell(
+                onTap: () => open(resource),
+                borderRadius: radius,
+                child: content,
+              ),
+      ),
+    );
+  }
+}
+
 /// Renders a user prompt, preserving the order of its content parts.
 ///
 /// Text parts render as selectable text (collapsing large pasted/long text
@@ -356,159 +698,9 @@ class AcpUserPromptView extends StatelessWidget {
   /// Padding between the Steer button's label and the edge of its target.
   static const double _steerLabelInset = 10;
 
-  void _copyFullText(String text) {
-    final handler = onCopyText;
-    if (handler != null) {
-      handler(text, 'Text');
-      return;
-    }
-    unawaited(Clipboard.setData(ClipboardData(text: text)));
-  }
-
-  Widget _buildTextPart(
-    BuildContext context,
-    AcpTextPart part, {
-    required int sourceIndex,
-  }) {
-    final theme = Theme.of(context);
-    final textStyle = theme.textTheme.bodyMedium?.copyWith(
-      color: theme.colorScheme.onSurface,
-      fontSize: 15,
-      height: 1.5,
-    );
-    final original =
-        sourceIndex >= 0 &&
-            sourceIndex < entry.parts.length &&
-            entry.parts[sourceIndex] is AcpTextPart
-        ? entry.parts[sourceIndex] as AcpTextPart
-        : part;
-    final toggle = onTogglePartExpanded;
-    final collapsible =
-        toggle != null && shouldCollapseAcpUserText(original.text);
-    if (!collapsible) {
-      return AcpPathText(
-        text: _displaySegmentText(
-          part.text,
-          stripSingleTrailingNewline: continuesIntoNextText,
-        ),
-        onTapPath: onTapPath,
-        style: textStyle,
-      );
-    }
-
-    final isExpanded =
-        textChunkCount != null || expandedPartIndices.contains(sourceIndex);
-    final meta = _resolveLargeUserTextMeta(original);
-    final toggleFocusNode = toggleFocusNodeForPart?.call(sourceIndex);
-    if (!isExpanded) {
-      return _CollapsedUserTextBlock(
-        toggleKey: ValueKey('acp-user-text-toggle-${entry.id}-$sourceIndex'),
-        copyKey: ValueKey('acp-user-text-copy-${entry.id}-$sourceIndex'),
-        focusNode: toggleFocusNode,
-        meta: meta,
-        onExpand: () => toggle(
-          sourceIndex,
-          restoreFocus: toggleFocusNode?.hasPrimaryFocus ?? false,
-        ),
-        onCopy: () => _copyFullText(original.text),
-      );
-    }
-
-    final isFirstChunk = textChunkIndex == null || textChunkIndex == 0;
-    final isLastChunk =
-        textChunkIndex == null ||
-        textChunkCount == null ||
-        textChunkIndex == textChunkCount! - 1;
-    final body = AcpPathText(
-      text: _displaySegmentText(
-        part.text,
-        stripSingleTrailingNewline: continuesIntoNextText,
-      ),
-      onTapPath: onTapPath,
-      style: textStyle,
-    );
-    if (!isFirstChunk && !isLastChunk) {
-      return body;
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (isFirstChunk) ...[
-          _ExpandedUserTextHeader(
-            toggleKey: ValueKey(
-              'acp-user-text-toggle-${entry.id}-$sourceIndex',
-            ),
-            copyKey: ValueKey('acp-user-text-copy-${entry.id}-$sourceIndex'),
-            focusNode: toggleFocusNode,
-            meta: meta,
-            onCollapse: () => toggle(
-              sourceIndex,
-              restoreFocus: toggleFocusNode?.hasPrimaryFocus ?? false,
-            ),
-            onCopy: () => _copyFullText(original.text),
-          ),
-          const SizedBox(height: FluttyTheme.spacingSm),
-        ],
-        body,
-        if (isLastChunk) ...[
-          const SizedBox(height: FluttyTheme.spacingSm),
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: _CollapseFooterButton(
-              key: ValueKey(
-                'acp-user-text-collapse-footer-${entry.id}-$sourceIndex',
-              ),
-              onCollapse: ({required bool restoreFocus}) => toggle(
-                sourceIndex,
-                scrollToEntryOnCollapse: true,
-                restoreFocus: restoreFocus,
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildPart(
-    BuildContext context,
-    AcpPromptPart part, {
-    required int sourceIndex,
-  }) {
-    switch (part) {
-      case AcpTextPart():
-        return _buildTextPart(context, part, sourceIndex: sourceIndex);
-      case AcpImagePart(:final image):
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: AcpInlineImage(
-            image: image,
-            resolver: imageResolver,
-            onTap: onTapImage,
-          ),
-        );
-      case AcpAudioPart(:final clip):
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: AcpAudioPlayer(clip: clip),
-        );
-      case AcpResourcePart(:final resource):
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: AcpResourceChip(
-            resource: resource,
-            onOpen: onOpenResource,
-            onCopy: onCopyResource,
-          ),
-        );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final visibleParts = parts ?? entry.parts;
     final index = segmentIndex;
     final count = segmentCount;
     final isFirstSegment = index == null || index == 0;
@@ -760,21 +952,23 @@ class AcpUserPromptView extends StatelessWidget {
                 actions: trailingActions,
                 // Keeps the bubble's bottom inset and the corner inside it.
                 reserveTapArea: true,
-                child: Column(
-                  crossAxisAlignment: isSegmented
-                      ? CrossAxisAlignment.stretch
-                      : CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var i = 0; i < visibleParts.length; i++) ...[
-                      if (i > 0) const SizedBox(height: FluttyTheme.spacingSm),
-                      _buildPart(
-                        context,
-                        visibleParts[i],
-                        sourceIndex: partSourceIndex ?? i,
-                      ),
-                    ],
-                  ],
+                child: AcpUserPromptParts(
+                  entry: entry,
+                  parts: parts,
+                  partSourceIndex: partSourceIndex,
+                  textChunkIndex: textChunkIndex,
+                  textChunkCount: textChunkCount,
+                  continuesIntoNextText: continuesIntoNextText,
+                  stretch: isSegmented,
+                  expandedPartIndices: expandedPartIndices,
+                  onTogglePartExpanded: onTogglePartExpanded,
+                  toggleFocusNodeForPart: toggleFocusNodeForPart,
+                  imageResolver: imageResolver,
+                  onTapImage: onTapImage,
+                  onOpenResource: onOpenResource,
+                  onCopyResource: onCopyResource,
+                  onCopyText: onCopyText,
+                  onTapPath: onTapPath,
                 ),
               ),
             ),

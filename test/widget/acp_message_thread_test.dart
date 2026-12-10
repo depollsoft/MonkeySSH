@@ -17,6 +17,7 @@ import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
+import 'package:monkeyssh/presentation/widgets/acp_queued_prompt_stack.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_status_entry.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
@@ -3351,11 +3352,148 @@ void main() {
     );
     await tester.pump();
 
+    expect(find.byType(AcpQueuedPromptStack), findsOneWidget);
     expect(find.text('queued'), findsOneWidget);
+    expect(find.text('follow up'), findsOneWidget);
     expect(find.text('Steer now'), findsNothing);
-    final semantics = tester.getSemantics(find.byType(AcpUserPromptView));
+    final semantics = tester.getSemantics(
+      find.byKey(const ValueKey('acp-queued-stack-header')),
+    );
     expect(semantics.label, contains('Your message, queued'));
   });
+
+  testWidgets(
+    'keeps a single multi-line queued prompt compact until expanded',
+    (tester) async {
+      const longPrompt =
+          'Line one of the queued prompt\n'
+          'Line two with more detail\n'
+          'Line three explaining the edge case\n'
+          'Line four describing expected behavior\n'
+          'Line five asking for tests\n'
+          'Line six closing note';
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'queued-long',
+                localMessageId: 'local-long',
+                queued: true,
+                parts: const [AcpTextPart(longPrompt)],
+              ),
+            ],
+            onSteerQueuedPrompt: (_) {},
+            onEditQueuedPrompt: (_) {},
+            onCancelQueuedPrompt: (_) {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final collapsedHeight = tester
+          .getRect(find.byType(AcpQueuedPromptStack))
+          .height;
+      expect(collapsedHeight, lessThanOrEqualTo(56));
+      expect(find.text('Steer now'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('acp-queued-stack-deck-1')),
+        findsNothing,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+
+      final expandedHeight = tester
+          .getRect(find.byType(AcpQueuedPromptStack))
+          .height;
+      expect(expandedHeight, greaterThan(collapsedHeight + 80));
+      expect(find.text(longPrompt), findsOneWidget);
+      expect(find.text('Steer now'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'collapses multiple queued messages into a single compact expandable stack',
+    (tester) async {
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'q1',
+                localMessageId: 'local-1',
+                queued: true,
+                parts: const [AcpTextPart('First follow up message')],
+              ),
+              AcpUserPromptEntry(
+                id: 'q2',
+                localMessageId: 'local-2',
+                queued: true,
+                parts: const [AcpTextPart('Second follow up message')],
+              ),
+              AcpUserPromptEntry(
+                id: 'q3',
+                localMessageId: 'local-3',
+                queued: true,
+                parts: const [AcpTextPart('Third follow up message')],
+              ),
+            ],
+            onSteerQueuedPrompt: (_) {},
+            onEditQueuedPrompt: (_) {},
+            onCancelQueuedPrompt: (_) {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byType(AcpQueuedPromptStack), findsOneWidget);
+      expect(find.text('3 queued'), findsOneWidget);
+      expect(find.text('First follow up message'), findsOneWidget);
+      expect(find.text('Second follow up message'), findsNothing);
+      expect(find.text('Third follow up message'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('acp-queued-stack-deck-1')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('acp-queued-stack-deck-2')),
+        findsOneWidget,
+      );
+
+      final collapsedHeight = tester
+          .getRect(find.byType(AcpQueuedPromptStack))
+          .height;
+      expect(collapsedHeight, lessThanOrEqualTo(64));
+
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('3 queued'), findsOneWidget);
+      expect(find.text('First follow up message'), findsOneWidget);
+      expect(find.text('Second follow up message'), findsOneWidget);
+      expect(find.text('Third follow up message'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('acp-queued-stack-deck-1')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('acp-queued-stack-deck-2')),
+        findsNothing,
+      );
+      expect(find.text('Steer now'), findsNWidgets(3));
+
+      // Collapse back down.
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Second follow up message'), findsNothing);
+      expect(
+        tester.getRect(find.byType(AcpQueuedPromptStack)).height,
+        moreOrLessEquals(collapsedHeight, epsilon: 1),
+      );
+    },
+  );
 
   testWidgets('keeps the live cursor above waiting prompts', (tester) async {
     const cursor = ValueKey('live cursor');
@@ -3383,13 +3521,14 @@ void main() {
       );
       expect(
         tester.getRect(find.byKey(cursor)).bottom,
-        lessThan(tester.getRect(find.byType(AcpUserPromptView)).top),
+        lessThan(tester.getRect(find.byType(AcpQueuedPromptStack)).top),
       );
     }
   });
 
   testWidgets(
-    'shows the cursor only when the first queued prompt is scrolled into view',
+    'keeps the live cursor visible directly above a collapsed multi-message '
+    'queued stack',
     (tester) async {
       final controller = ScrollController();
       addTearDown(controller.dispose);
@@ -3404,7 +3543,7 @@ void main() {
                 AcpUserPromptEntry(
                   id: 'queued-$i',
                   queued: true,
-                  parts: [AcpTextPart('x' * 2048)],
+                  parts: [AcpTextPart('Queued follow-up $i ${'x' * 200}')],
                 ),
             ],
             footer: const SizedBox(key: cursor, height: 12),
@@ -3412,21 +3551,12 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('queued-11')), findsOneWidget);
-      expect(find.byKey(const ValueKey('queued-0')), findsNothing);
-      expect(find.byKey(cursor), findsNothing);
-
-      for (var step = 0; step < 12; step++) {
-        controller.jumpTo(controller.position.minScrollExtent);
-        await tester.pump();
-        if (find.byKey(const ValueKey('queued-0')).evaluate().isNotEmpty) break;
-      }
-      expect(find.byKey(const ValueKey('queued-0')), findsOneWidget);
+      expect(find.text('12 queued'), findsOneWidget);
       expect(find.byKey(cursor), findsOneWidget);
       expect(
         tester.getRect(find.byKey(cursor)).bottom,
         lessThanOrEqualTo(
-          tester.getRect(find.byType(AcpUserPromptView).first).top,
+          tester.getRect(find.byType(AcpQueuedPromptStack)).top,
         ),
       );
     },
@@ -3453,50 +3583,37 @@ void main() {
         ),
       ),
     );
+    await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+    await tester.pumpAndSettle();
+
     final button = find.widgetWithText(TextButton, 'Steer now');
     expect(button, findsOneWidget);
     expect(tester.getSize(button).height, greaterThanOrEqualTo(48));
-    final prompt = find.widgetWithText(AcpUserPromptView, 'Steer now');
-    final card = tester.getRect(prompt);
-    final badge = tester.getRect(
-      find
-          .ancestor(
-            of: find.text('queued'),
-            matching: find.byType(DecoratedBox),
-          )
-          .first,
-    );
-    final inset = badge.left - card.left;
-    // The button has no fill, so its label is what lines up with the inset.
-    expect(tester.getRect(find.text('Steer now')).right, card.right - inset);
-    expect(badge.center.dy, tester.getCenter(button).dy);
-    // The button's touch target is the header: no card padding stacks on it,
-    // and the message follows the badge as closely as the badge follows the
-    // card's top edge.
-    expect(tester.getRect(button).top, moreOrLessEquals(card.top, epsilon: 1));
-    final message = tester.getRect(
-      find.descendant(of: prompt, matching: find.text('follow up')),
-    );
-    expect(message.top, moreOrLessEquals(tester.getRect(button).bottom));
-    expect(badge.top - card.top, lessThanOrEqualTo(inset));
-    expect(message.top - badge.bottom, lessThanOrEqualTo(inset));
+    final stack = find.byType(AcpQueuedPromptStack);
+    final card = tester.getRect(stack);
+
     await tester.tap(button);
     expect(steered, 'local-2');
     await tester.pumpWidget(
-      wrap(AcpMessageThread(entries: entries, steeringMessageId: steered)),
+      wrap(
+        AcpMessageThread(
+          entries: entries,
+          onSteerQueuedPrompt: (id) => steered = id,
+          canSteerQueuedPrompt: false,
+          steeringMessageId: steered,
+        ),
+      ),
     );
     expect(find.text('steering…'), findsOneWidget);
-    expect(button, findsNothing);
+    expect(button.hitTestable(), findsNothing);
     // Losing the button does not make the card jump.
     expect(
-      tester
-          .getRect(find.widgetWithText(AcpUserPromptView, 'follow up'))
-          .height,
+      tester.getRect(stack).height,
       moreOrLessEquals(card.height, epsilon: 1),
     );
   });
 
-  group('queued header keeps its height when steering starts', () {
+  group('queued item keeps its height when steering starts', () {
     final entries = [
       AcpUserPromptEntry(
         id: 'msg',
@@ -3538,11 +3655,7 @@ void main() {
         ),
       ),
     );
-    final prompt = find.byType(AcpUserPromptView);
-    final button = find.widgetWithText(TextButton, 'Steer now');
-    bool wrapped(WidgetTester tester) =>
-        tester.getRect(button).top >=
-        tester.getRect(find.text('queued').hitTestable()).bottom;
+    final stack = find.byType(AcpQueuedPromptStack);
 
     Future<void> expectSteadyWhenSteering(
       WidgetTester tester, {
@@ -3550,7 +3663,7 @@ void main() {
       double textScale = 1,
       bool withEditCancel = false,
     }) async {
-      final queued = tester.getRect(prompt);
+      final queued = tester.getRect(stack);
       await tester.pumpWidget(
         thread(
           width: width,
@@ -3567,27 +3680,29 @@ void main() {
       expect(find.semantics.byLabel('Steer now'), findsNothing);
       semantics.dispose();
       expect(
-        tester.getRect(prompt).height,
+        tester.getRect(stack).height,
         moreOrLessEquals(queued.height, epsilon: 0.5),
       );
     }
 
-    testWidgets('when wrapped at a narrow width and large text', (
+    testWidgets('when expanded at a narrow width and large text', (
       tester,
     ) async {
       await tester.pumpWidget(thread(width: 220, textScale: 2));
-      expect(wrapped(tester), isTrue);
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
       await expectSteadyWhenSteering(tester, width: 220, textScale: 2);
     });
 
     testWidgets(
-      'when wrapped at a narrow width and large text with Edit and Cancel',
+      'when expanded at a narrow width and large text with Edit and Cancel',
       (tester) async {
         await tester.pumpWidget(
           thread(width: 220, textScale: 2, withEditCancel: true),
         );
+        await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(wrapped(tester), isTrue);
         await expectSteadyWhenSteering(
           tester,
           width: 220,
@@ -3597,17 +3712,11 @@ void main() {
       },
     );
 
-    testWidgets('when the queued header only just fits on one row', (
+    testWidgets('when collapsed and steering starts directly from composer', (
       tester,
     ) async {
-      // Narrowest width at which the queued header stays on one row.
-      var width = 200.0;
-      for (; width < 480; width++) {
-        await tester.pumpWidget(thread(width: width));
-        if (!wrapped(tester)) break;
-      }
-      expect(width, lessThan(480));
-      await expectSteadyWhenSteering(tester, width: width);
+      await tester.pumpWidget(thread(width: 340));
+      await expectSteadyWhenSteering(tester, width: 340);
     });
   });
 
@@ -3632,7 +3741,10 @@ void main() {
       ),
     );
     await tester.pumpWidget(thread());
-    final other = find.widgetWithText(AcpUserPromptView, 'follow up b');
+    await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+    await tester.pumpAndSettle();
+
+    final other = find.byKey(const ValueKey('queued-stack-item-b'));
     final before = tester.getRect(other);
     await tester.pumpWidget(thread(steering: 'local-a'));
     final otherButton = find.descendant(
@@ -3668,6 +3780,8 @@ void main() {
         ),
       ),
     );
+    await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+    await tester.pumpAndSettle();
 
     expect(find.text('queued'), findsOneWidget);
     expect(find.text('Steer now'), findsNothing);
@@ -3705,7 +3819,11 @@ void main() {
     );
 
     await tester.pumpWidget(buildThread());
-    final initialHeight = tester.getRect(find.byType(AcpUserPromptView)).height;
+    await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+    await tester.pumpAndSettle();
+    final initialHeight = tester
+        .getRect(find.byType(AcpQueuedPromptStack))
+        .height;
 
     await tester.pumpWidget(buildThread(editing: 'local-1'));
     expect(find.text('editing'), findsOneWidget);
@@ -3734,9 +3852,258 @@ void main() {
       findsNothing,
     );
     expect(
-      tester.getRect(find.byType(AcpUserPromptView)).height,
+      tester.getRect(find.byType(AcpQueuedPromptStack)).height,
       moreOrLessEquals(initialHeight, epsilon: 1),
     );
+  });
+
+  testWidgets(
+    'editing one row in a multi-message stack preserves row height and '
+    'renders compact resource chips',
+    (tester) async {
+      final entries = [
+        AcpUserPromptEntry(
+          id: 'q1',
+          localMessageId: 'local-1',
+          queued: true,
+          parts: const [
+            AcpTextPart('First follow-up'),
+            AcpResourcePart(
+              AcpResourceRef(
+                name: 'trace.log',
+                uri: 'file:///tmp/trace.log',
+                mimeType: 'text/plain',
+              ),
+            ),
+          ],
+        ),
+        AcpUserPromptEntry(
+          id: 'q2',
+          localMessageId: 'local-2',
+          queued: true,
+          parts: const [AcpTextPart('Second follow-up')],
+        ),
+      ];
+      Widget buildThread({String? editing}) => wrap(
+        AcpMessageThread(
+          entries: entries,
+          onSteerQueuedPrompt: (_) {},
+          onEditQueuedPrompt: (_) {},
+          onCancelQueuedPrompt: (_) {},
+          editingQueuedMessageId: editing,
+        ),
+      );
+
+      await tester.pumpWidget(buildThread());
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+
+      // Resource renders as a compact single-line chip without MIME subtitle.
+      expect(find.text('trace.log'), findsOneWidget);
+      expect(find.text('text/plain'), findsNothing);
+
+      final secondRow = find.byKey(const ValueKey('queued-stack-item-q2'));
+      final beforeRowHeight = tester.getRect(secondRow).height;
+      final beforeStackHeight = tester
+          .getRect(find.byType(AcpQueuedPromptStack))
+          .height;
+
+      await tester.pumpWidget(buildThread(editing: 'local-2'));
+      await tester.pump();
+
+      expect(find.text('editing'), findsOneWidget);
+      expect(
+        find
+            .descendant(
+              of: secondRow,
+              matching: find.byKey(const ValueKey('acp-queued-edit')),
+            )
+            .hitTestable(),
+        findsNothing,
+      );
+      expect(
+        tester.getRect(secondRow).height,
+        moreOrLessEquals(beforeRowHeight, epsilon: 0.5),
+      );
+      expect(
+        tester.getRect(find.byType(AcpQueuedPromptStack)).height,
+        moreOrLessEquals(beforeStackHeight, epsilon: 0.5),
+      );
+    },
+  );
+
+  testWidgets(
+    'expanding a queued stack at the tail keeps it above bottomOverlayInset',
+    (tester) async {
+      final entries = <AcpTimelineEntry>[
+        for (var i = 0; i < 8; i++)
+          AcpAssistantMessageEntry(
+            id: 'a$i',
+            markdown: 'Completed step $i with detailed verification notes.',
+          ),
+        for (var i = 0; i < 3; i++)
+          AcpUserPromptEntry(
+            id: 'q$i',
+            localMessageId: 'local-$i',
+            queued: true,
+            parts: [AcpTextPart('Queued follow-up message $i')],
+          ),
+      ];
+      const overlayInset = 140.0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: Scaffold(
+            body: SizedBox(
+              width: 390,
+              height: 700,
+              child: AcpMessageThread(
+                entries: entries,
+                followTail: true,
+                bottomOverlayInset: overlayInset,
+                onSteerQueuedPrompt: (_) {},
+                onEditQueuedPrompt: (_) {},
+                onCancelQueuedPrompt: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+
+      final stackRect = tester.getRect(find.byType(AcpQueuedPromptStack));
+      expect(stackRect.bottom, lessThanOrEqualTo(700 - overlayInset + 1));
+    },
+  );
+
+  testWidgets(
+    'keeps stack expanded when head message dispatches and resets when empty',
+    (tester) async {
+      final first = AcpUserPromptEntry(
+        id: 'q1',
+        localMessageId: 'local-1',
+        queued: true,
+        parts: const [AcpTextPart('first queued')],
+      );
+      final second = AcpUserPromptEntry(
+        id: 'q2',
+        localMessageId: 'local-2',
+        queued: true,
+        parts: const [AcpTextPart('second queued')],
+      );
+
+      await tester.pumpWidget(wrap(AcpMessageThread(entries: [first, second])));
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+      expect(find.text('second queued'), findsOneWidget);
+
+      // Promote first prompt to sent; stack remains expanded for second.
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'q1',
+                parts: const [AcpTextPart('first queued')],
+              ),
+              second,
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('queued-stack-item-q2')),
+        findsOneWidget,
+      );
+
+      // Drain queue completely.
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'q1',
+                parts: const [AcpTextPart('first queued')],
+              ),
+              AcpUserPromptEntry(
+                id: 'q2',
+                parts: const [AcpTextPart('second queued')],
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AcpQueuedPromptStack), findsNothing);
+
+      // Next queued prompt starts freshly collapsed.
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'q3',
+                localMessageId: 'local-3',
+                queued: true,
+                parts: const [AcpTextPart('fresh queued')],
+              ),
+              AcpUserPromptEntry(
+                id: 'q4',
+                localMessageId: 'local-4',
+                queued: true,
+                parts: const [AcpTextPart('hidden queued')],
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('2 queued'), findsOneWidget);
+      expect(find.text('hidden queued'), findsNothing);
+    },
+  );
+
+  testWidgets('transcript search reveals a match inside a collapsed queued '
+      'stack', (tester) async {
+    final entries = <AcpTimelineEntry>[
+      AcpUserPromptEntry(
+        id: 'q1',
+        localMessageId: 'local-1',
+        queued: true,
+        parts: const [AcpTextPart('first item')],
+      ),
+      AcpUserPromptEntry(
+        id: 'q2',
+        localMessageId: 'local-2',
+        queued: true,
+        parts: const [AcpTextPart('needle inside second queued')],
+      ),
+    ];
+
+    await tester.pumpWidget(wrap(AcpMessageThread(entries: entries)));
+    await tester.pumpAndSettle();
+    expect(find.text('needle inside second queued'), findsNothing);
+
+    final match = searchAcpTranscript(entries, 'needle').matches.single;
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: entries,
+          searchFocus: AcpThreadSearchFocus(
+            entryIndex: match.entryIndex,
+            childKey: match.childKey,
+            entryId: match.entryId,
+            serial: 1,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('needle inside second queued'), findsOneWidget);
   });
 
   testWidgets('dispatches each entry type', (tester) async {

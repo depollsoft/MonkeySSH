@@ -5790,6 +5790,14 @@ void main() {
     await tester.pumpWidget(_wrap(manager));
     await tester.pumpAndSettle();
 
+    expect(find.text('2 queued'), findsOneWidget);
+    expect(find.text('first queued'), findsOneWidget);
+    expect(find.text('second queued'), findsNothing);
+
+    // Expand the queued stack to inspect and manage individual messages.
+    await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+    await tester.pumpAndSettle();
+
     expect(find.text('first queued'), findsOneWidget);
     expect(find.text('second queued'), findsOneWidget);
 

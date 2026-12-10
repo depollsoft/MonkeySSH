@@ -249,6 +249,36 @@ int acpToolRunStart(
   return start;
 }
 
+/// Whether [entry] is a queued user prompt coalesced into a queued stack row.
+bool isQueuedAcpPrompt(AcpTimelineEntry entry) =>
+    entry is AcpUserPromptEntry && entry.queued;
+
+/// Returns the index where the contiguous grouped run (either groupable tool
+/// calls or queued user prompts) containing [entryIndex] begins, stopping at
+/// [splitBeforeEntryIndex] when provided.
+int acpGroupedRunStart(
+  List<AcpTimelineEntry> entries,
+  int entryIndex, {
+  int? splitBeforeEntryIndex,
+}) {
+  if (entryIndex < 0 || entryIndex >= entries.length) return entryIndex;
+  final target = entries[entryIndex];
+  if (isQueuedAcpPrompt(target)) {
+    var start = entryIndex;
+    while (start > 0 &&
+        (splitBeforeEntryIndex == null || start != splitBeforeEntryIndex)) {
+      if (!isQueuedAcpPrompt(entries[start - 1])) break;
+      start -= 1;
+    }
+    return start;
+  }
+  return acpToolRunStart(
+    entries,
+    entryIndex,
+    splitBeforeEntryIndex: splitBeforeEntryIndex,
+  );
+}
+
 final class AcpThreadChild {
   const AcpThreadChild({
     required this.entry,
@@ -266,6 +296,8 @@ final class AcpThreadChild {
     this.userContinuesIntoNextText = false,
     this.toolGroupEntries,
     this.toolGroupEntryIndices,
+    this.queuedGroupEntries,
+    this.queuedGroupEntryIndices,
   });
 
   /// The entry this child renders in the current conversation window.
@@ -287,6 +319,8 @@ final class AcpThreadChild {
   final bool userContinuesIntoNextText;
   final List<AcpToolCallEntry>? toolGroupEntries;
   final List<int>? toolGroupEntryIndices;
+  final List<AcpUserPromptEntry>? queuedGroupEntries;
+  final List<int>? queuedGroupEntryIndices;
 
   AcpThreadChild withUserPartCount(int count) => AcpThreadChild(
     entry: entry,
@@ -304,6 +338,8 @@ final class AcpThreadChild {
     userContinuesIntoNextText: userContinuesIntoNextText,
     toolGroupEntries: toolGroupEntries,
     toolGroupEntryIndices: toolGroupEntryIndices,
+    queuedGroupEntries: queuedGroupEntries,
+    queuedGroupEntryIndices: queuedGroupEntryIndices,
   );
 
   bool get isEntryContinuation =>
@@ -331,13 +367,23 @@ final class AcpThreadChild {
 
   bool get isToolGroup => (toolGroupEntries?.length ?? 0) >= 2;
 
-  AcpTimelineEntry get lastEntry => toolGroupEntries?.last ?? entry;
+  bool get isQueuedGroup =>
+      queuedGroupEntries != null && queuedGroupEntries!.isNotEmpty;
 
-  int get lastEntryIndex => toolGroupEntryIndices?.last ?? entryIndex;
+  AcpTimelineEntry get lastEntry =>
+      toolGroupEntries?.last ?? queuedGroupEntries?.last ?? entry;
+
+  int get lastEntryIndex =>
+      toolGroupEntryIndices?.last ??
+      queuedGroupEntryIndices?.last ??
+      entryIndex;
 
   String get keyValue {
     if (toolGroupEntries case final group? when group.length >= 2) {
       return 'tool-group-${group.first.id}';
+    }
+    if (queuedGroupEntries case final group? when group.isNotEmpty) {
+      return 'queued-group-${group.first.id}';
     }
     final markdownPart = markdownPartIndex;
     if (entry is AcpStatusEntry && markdownPart != null) {
@@ -401,6 +447,29 @@ List<AcpThreadChild> buildAcpThreadChildren(
       );
       continue;
     }
+    if (entry is AcpUserPromptEntry && entry.queued) {
+      final run = <AcpUserPromptEntry>[entry];
+      final runIndices = <int>[entryIndex];
+      entryIndex += 1;
+      while (entryIndex < end &&
+          (splitBeforeEntryIndex == null ||
+              entryIndex != splitBeforeEntryIndex)) {
+        final next = entries[entryIndex];
+        if (next is! AcpUserPromptEntry || !next.queued) break;
+        run.add(next);
+        runIndices.add(entryIndex);
+        entryIndex += 1;
+      }
+      children.add(
+        AcpThreadChild(
+          entry: entry,
+          entryIndex: runIndices.first,
+          queuedGroupEntries: List.unmodifiable(run),
+          queuedGroupEntryIndices: List.unmodifiable(runIndices),
+        ),
+      );
+      continue;
+    }
     _addEntryChildren(children, entry, entryIndex, expandedActivities);
     entryIndex += 1;
   }
@@ -431,6 +500,18 @@ int estimateAcpThreadChildCount(
         if (next is! AcpToolCallEntry || !isGroupableAcpToolCall(next)) {
           break;
         }
+        entryIndex += 1;
+      }
+      count += 1;
+      continue;
+    }
+    if (entry is AcpUserPromptEntry && entry.queued) {
+      entryIndex += 1;
+      while (entryIndex < end &&
+          (splitBeforeEntryIndex == null ||
+              entryIndex != splitBeforeEntryIndex)) {
+        final next = entries[entryIndex];
+        if (next is! AcpUserPromptEntry || !next.queued) break;
         entryIndex += 1;
       }
       count += 1;
@@ -575,7 +656,7 @@ projectAcpThreadWindow(
   while (startEntryIndex > 0 &&
       initialVisibleChildren < _maxInitialTailChildren &&
       sourceChars < _maxInitialTailSourceChars) {
-    final runStart = acpToolRunStart(
+    final runStart = acpGroupedRunStart(
       entries,
       startEntryIndex - 1,
       splitBeforeEntryIndex: splitBeforeEntryIndex,
@@ -601,6 +682,8 @@ projectAcpThreadWindow(
       }
       final unitSourceChars = unitChild.isToolGroup
           ? math.min(1024, 128 * unitChild.toolGroupEntries!.length)
+          : unitChild.isQueuedGroup
+          ? math.min(1024, 128 * unitChild.queuedGroupEntries!.length)
           : switch (unitEntry) {
               AcpUserPromptEntry(:final parts) => () {
                 var total = 0;

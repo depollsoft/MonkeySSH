@@ -264,6 +264,71 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       expect(acpToolRunStart(entries, 5), 5);
     });
 
+    test('acpGroupedRunStart and buildAcpThreadChildren group queued prompts '
+        'and respect splits', () {
+      AcpUserPromptEntry queued(String id) => AcpUserPromptEntry(
+        id: id,
+        localMessageId: 'local-$id',
+        queued: true,
+        parts: [AcpTextPart('Queued $id')],
+      );
+
+      final entries = <AcpTimelineEntry>[
+        AcpUserPromptEntry(id: 'u0', parts: const [AcpTextPart('sent')]),
+        const AcpAssistantMessageEntry(id: 'a1', markdown: 'working'),
+        queued('q1'),
+        queued('q2'),
+        queued('q3'),
+      ];
+
+      expect(acpGroupedRunStart(entries, 0), 0);
+      expect(acpGroupedRunStart(entries, 4), 2);
+      expect(acpGroupedRunStart(entries, 4, splitBeforeEntryIndex: 3), 3);
+
+      final children = buildAcpThreadChildren(entries, startEntryIndex: 0);
+      expect(children, hasLength(3));
+      expect(children[0].isQueuedGroup, isFalse);
+      expect(children[2].isQueuedGroup, isTrue);
+      expect(children[2].keyValue, 'queued-group-q1');
+      expect(children[2].entryIndex, 2);
+      expect(children[2].lastEntry.id, 'q3');
+      expect(children[2].lastEntryIndex, 4);
+      expect(children[2].queuedGroupEntries?.map((e) => e.id), [
+        'q1',
+        'q2',
+        'q3',
+      ]);
+      expect(children[2].queuedGroupEntryIndices, [2, 3, 4]);
+      expect(
+        estimateAcpThreadChildCount(entries, startEntryIndex: 0),
+        children.length,
+      );
+
+      final splitChildren = buildAcpThreadChildren(
+        entries,
+        startEntryIndex: 0,
+        splitBeforeEntryIndex: 3,
+      );
+      expect(splitChildren, hasLength(4));
+      expect(splitChildren[2].queuedGroupEntries?.map((e) => e.id), ['q1']);
+      expect(splitChildren[3].queuedGroupEntries?.map((e) => e.id), [
+        'q2',
+        'q3',
+      ]);
+      expect(
+        estimateAcpThreadChildCount(
+          entries,
+          startEntryIndex: 0,
+          splitBeforeEntryIndex: 3,
+        ),
+        splitChildren.length,
+      );
+
+      final tail = projectAcpThreadWindow(entries);
+      expect(tail.children.last.isQueuedGroup, isTrue);
+      expect(tail.children.last.queuedGroupEntries, hasLength(3));
+    });
+
     test('buildAcpThreadChildren groups top-level tool runs and splits', () {
       final entries = <AcpTimelineEntry>[
         toolEntry('t0'),

@@ -17,6 +17,7 @@ import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_card.dart';
 import 'acp_plan.dart';
+import 'acp_queued_prompt_stack.dart';
 import 'acp_resource_chip.dart';
 import 'acp_status_entry.dart';
 import 'acp_subagent_row.dart';
@@ -460,6 +461,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
 
   int _firstQueuedEntryIndex = 0;
   bool _historyBeforeQueueEndsWithUsage = false;
+  bool _queuedStackExpanded = false;
   int? _stickyPromptIndex;
 
   /// The entry whose corner shows its actions; at most one at a time.
@@ -528,11 +530,25 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     });
   }
 
+  bool _hasEditingQueuedPrompt() {
+    final editingId = widget.editingQueuedMessageId;
+    if (editingId == null) return false;
+    return widget.entries.any(
+      (entry) =>
+          entry is AcpUserPromptEntry &&
+          entry.queued &&
+          entry.localMessageId == editingId,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
     _settledBottomInset = widget.bottomOverlayInset;
     _syncThreadChildren();
+    if (_hasEditingQueuedPrompt()) {
+      _queuedStackExpanded = true;
+    }
     _controller.addListener(_scheduleStickyUpdate);
     _scheduleStickyUpdate();
     _scheduleTailAnchor(reset: true);
@@ -546,6 +562,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   void didUpdateWidget(covariant AcpMessageThread oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncThreadChildren();
+    if (widget.editingQueuedMessageId != oldWidget.editingQueuedMessageId &&
+        _hasEditingQueuedPrompt()) {
+      _queuedStackExpanded = true;
+    }
     if (oldWidget.bottomOverlayInset != widget.bottomOverlayInset) {
       _requestBottomInsetCorrection();
       _scheduleBottomInsetSettle();
@@ -587,6 +607,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _refreshTranscriptDisclosure();
       _notifyExpandedActivitiesChanged();
     } else if (root is AcpUserPromptEntry) {
+      if (root.queued) {
+        _queuedStackExpanded = true;
+      }
       var expanded = false;
       for (final key in acpUserPromptExpansionKeysForChildKey(
         root,
@@ -745,7 +768,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         (entry) => entry.id == previousAnchor.entryId,
       );
       if (retainedEntry >= 0) {
-        final runStart = acpToolRunStart(
+        final runStart = acpGroupedRunStart(
           widget.entries,
           retainedEntry,
           splitBeforeEntryIndex: nextSplit,
@@ -805,7 +828,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         (entry) => entry.id == initialAnchor.entryId,
       );
       if (entryIndex >= 0) {
-        final runStart = acpToolRunStart(
+        final runStart = acpGroupedRunStart(
           widget.entries,
           entryIndex,
           splitBeforeEntryIndex: nextSplit,
@@ -1168,6 +1191,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           AcpUsageEntry(:final usage) => usage.hasData,
           _ => false,
         };
+    if (!widget.entries.any(isQueuedAcpPrompt)) {
+      _queuedStackExpanded = false;
+    }
   }
 
   void _rebuildForwardIndexes() {
@@ -1179,6 +1205,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         for (final entryIndex in groupIndices) {
           firstChildIndexByEntry.putIfAbsent(entryIndex, () => index);
         }
+      } else if (child.queuedGroupEntryIndices case final groupIndices?) {
+        for (final entryIndex in groupIndices) {
+          firstChildIndexByEntry.putIfAbsent(entryIndex, () => index);
+        }
       } else {
         firstChildIndexByEntry.putIfAbsent(child.entryIndex, () => index);
       }
@@ -1186,6 +1216,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       if (child.toolGroupEntries case final groupEntries?) {
         for (final groupEntry in groupEntries) {
           childIndexByKey[groupEntry.id] = index;
+        }
+      }
+      if (child.queuedGroupEntries case final groupEntries?) {
+        for (final groupEntry in groupEntries) {
+          childIndexByKey[groupEntry.id] = index;
+          childIndexByKey['queued-group-${groupEntry.id}'] = index;
         }
       }
     }
@@ -1206,6 +1242,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       for (final entryIndex in groupIndices) {
         _earlierFirstChildIndexByEntry[entryIndex] = reverseIndex;
       }
+    } else if (child.queuedGroupEntryIndices case final groupIndices?) {
+      for (final entryIndex in groupIndices) {
+        _earlierFirstChildIndexByEntry[entryIndex] = reverseIndex;
+      }
     } else {
       // Earlier children are added bottom-to-top, so overwriting keeps the
       // largest reverseIndex (the visually topmost child of that entry).
@@ -1215,6 +1255,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (child.toolGroupEntries case final groupEntries?) {
       for (final groupEntry in groupEntries) {
         _earlierChildIndexByKey[groupEntry.id] = reverseIndex;
+      }
+    }
+    if (child.queuedGroupEntries case final groupEntries?) {
+      for (final groupEntry in groupEntries) {
+        _earlierChildIndexByKey[groupEntry.id] = reverseIndex;
+        _earlierChildIndexByKey['queued-group-${groupEntry.id}'] = reverseIndex;
       }
     }
   }
@@ -1243,7 +1289,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   void _materializeNextEarlierRun() {
     if (_earlierNextEntryIndex <= 0) return;
     final previousEnd = _earlierNextEntryIndex;
-    final runStart = acpToolRunStart(
+    final runStart = acpGroupedRunStart(
       widget.entries,
       previousEnd - 1,
       splitBeforeEntryIndex: _splitBeforeEntryIndex,
@@ -1631,7 +1677,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       index >= 0;
       index--
     ) {
-      if (widget.entries[index] is AcpUserPromptEntry) return index;
+      if (widget.entries[index] is AcpUserPromptEntry) {
+        return acpGroupedRunStart(
+          widget.entries,
+          index,
+          splitBeforeEntryIndex: _splitBeforeEntryIndex,
+        );
+      }
     }
     return null;
   }
@@ -1639,7 +1691,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   int? _nextUserPromptIndex() {
     final firstVisible = _firstVisibleEntryIndex;
     if (firstVisible == null || widget.entries.isEmpty) return null;
-    final start = (_stickyPromptIndex ?? firstVisible) + 1;
+    var start = (_stickyPromptIndex ?? firstVisible) + 1;
+    if (start > 0 &&
+        start - 1 < widget.entries.length &&
+        isQueuedAcpPrompt(widget.entries[start - 1])) {
+      while (start < widget.entries.length &&
+          isQueuedAcpPrompt(widget.entries[start]) &&
+          (_splitBeforeEntryIndex == null || start != _splitBeforeEntryIndex)) {
+        start++;
+      }
+    }
     if (start >= widget.entries.length) return null;
     for (
       var index = start.clamp(0, widget.entries.length - 1);
@@ -1864,8 +1925,24 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     required double rowTop,
     required double viewportBottom,
   }) {
-    final groupEntries = row.toolGroupEntries;
-    final groupIndices = row.toolGroupEntryIndices;
+    final List<AcpTimelineEntry>? groupEntries;
+    final List<int>? groupIndices;
+    final String itemKeyPrefix;
+    if (row.toolGroupEntries != null && row.toolGroupEntryIndices != null) {
+      groupEntries = row.toolGroupEntries;
+      groupIndices = row.toolGroupEntryIndices;
+      itemKeyPrefix = 'group-tool-';
+    } else if (row.queuedGroupEntries != null &&
+        row.queuedGroupEntryIndices != null &&
+        row.queuedGroupEntries!.length >= 2) {
+      groupEntries = row.queuedGroupEntries;
+      groupIndices = row.queuedGroupEntryIndices;
+      itemKeyPrefix = 'queued-stack-item-';
+    } else {
+      groupEntries = null;
+      groupIndices = null;
+      itemKeyPrefix = '';
+    }
     if (groupEntries == null || groupIndices == null || !rowBox.attached) {
       return (row.lastEntryIndex, row.lastEntry.id);
     }
@@ -1873,27 +1950,28 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (root == null) {
       return (row.lastEntryIndex, row.lastEntry.id);
     }
-    final mountedTools = <String, RenderBox>{};
-    void collectTools(Element element) {
+    final mountedItems = <String, RenderBox>{};
+    void collectItems(Element element) {
       final key = element.widget.key;
-      if (key is ValueKey<String> && key.value.startsWith('group-tool-')) {
+      if (key is ValueKey<String> && key.value.startsWith(itemKeyPrefix)) {
         final renderObject = element.renderObject;
         if (renderObject is RenderBox && renderObject.attached) {
-          mountedTools[key.value.substring('group-tool-'.length)] =
+          mountedItems[key.value.substring(itemKeyPrefix.length)] =
               renderObject;
         }
+        return;
       }
       if (element.widget is AcpToolCallView) return;
-      element.visitChildren(collectTools);
+      element.visitChildren(collectItems);
     }
 
-    root.visitChildren(collectTools);
-    if (mountedTools.isEmpty) {
+    root.visitChildren(collectItems);
+    if (mountedItems.isEmpty) {
       return (row.lastEntryIndex, row.lastEntry.id);
     }
     (int, String)? visible;
     for (var i = 0; i < groupEntries.length; i++) {
-      final childBox = mountedTools[groupEntries[i].id];
+      final childBox = mountedItems[groupEntries[i].id];
       if (childBox == null) break;
       final childTop =
           rowTop + childBox.localToGlobal(Offset.zero, ancestor: rowBox).dy;
@@ -1906,11 +1984,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return visible ?? (groupIndices.first, groupEntries.first.id);
   }
 
-  RenderBox? _findGroupedToolRenderBox(String groupKeyValue, String entryId) {
+  RenderBox? _findGroupedItemRenderBox(
+    String groupKeyValue,
+    String entryId, {
+    required String itemKeyPrefix,
+  }) {
     final root = _findGroupElement(groupKeyValue);
     if (root == null) return null;
 
-    final targetKey = ValueKey<String>('group-tool-$entryId');
+    final targetKey = ValueKey<String>('$itemKeyPrefix$entryId');
     RenderBox? targetBox;
 
     void findTargetBox(Element element) {
@@ -1930,23 +2012,32 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return targetBox;
   }
 
-  Future<void> _revealGroupedToolTarget({
+  Future<void> _revealGroupedItemTarget({
     required GlobalKey sliverKey,
     required int targetChildIndex,
     required String groupKeyValue,
     required String entryId,
+    required String itemKeyPrefix,
     required double topInset,
     required bool reduceMotion,
     required bool Function() superseded,
   }) async {
     var groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
-    var targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+    var targetBox = _findGroupedItemRenderBox(
+      groupKeyValue,
+      entryId,
+      itemKeyPrefix: itemKeyPrefix,
+    );
     if (reduceMotion) {
       if (targetBox == null) {
         await WidgetsBinding.instance.endOfFrame;
         if (superseded()) return;
         groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
-        targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+        targetBox = _findGroupedItemRenderBox(
+          groupKeyValue,
+          entryId,
+          itemKeyPrefix: itemKeyPrefix,
+        );
       }
     } else {
       double? priorGroupHeight;
@@ -1956,7 +2047,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       for (var frame = 0; frame < 48; frame++) {
         if (superseded()) return;
         groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
-        targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+        targetBox = _findGroupedItemRenderBox(
+          groupKeyValue,
+          entryId,
+          itemKeyPrefix: itemKeyPrefix,
+        );
         final currentTarget = targetBox;
         if (groupBox != null &&
             groupBox.attached &&
@@ -1984,7 +2079,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
       if (superseded()) return;
       groupBox = _findMaterializedSliverChild(sliverKey, targetChildIndex);
-      targetBox = _findGroupedToolRenderBox(groupKeyValue, entryId);
+      targetBox = _findGroupedItemRenderBox(
+        groupKeyValue,
+        entryId,
+        itemKeyPrefix: itemKeyPrefix,
+      );
     }
 
     final revealTarget =
@@ -2068,11 +2167,24 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         : _forwardChildren[targetChildIndex];
     final targetSliverKey = isEarlier ? _earlierSliverKey : _forwardSliverKey;
     String? targetGroupEntryId;
+    var targetGroupKeyPrefix = 'group-tool-';
     if (targetRow.toolGroupEntries case final groupEntries?) {
       for (final groupEntry in groupEntries) {
         if ((groupedEntryId != null && groupEntry.id == groupedEntryId) ||
             (childKey != null && groupEntry.id == childKey)) {
           targetGroupEntryId = groupEntry.id;
+          targetGroupKeyPrefix = 'group-tool-';
+          break;
+        }
+      }
+    } else if (targetRow.queuedGroupEntries case final groupEntries?) {
+      for (final groupEntry in groupEntries) {
+        if ((groupedEntryId != null && groupEntry.id == groupedEntryId) ||
+            (childKey != null &&
+                (groupEntry.id == childKey ||
+                    'queued-group-${groupEntry.id}' == childKey))) {
+          targetGroupEntryId = groupEntry.id;
+          targetGroupKeyPrefix = 'queued-stack-item-';
           break;
         }
       }
@@ -2093,11 +2205,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         while (child != null) {
           if (targetSliver.indexOf(child) == targetChildIndex) {
             if (targetGroupEntryId != null) {
-              await _revealGroupedToolTarget(
+              await _revealGroupedItemTarget(
                 sliverKey: targetSliverKey,
                 targetChildIndex: targetChildIndex,
                 groupKeyValue: targetRow.keyValue,
                 entryId: targetGroupEntryId,
+                itemKeyPrefix: targetGroupKeyPrefix,
                 topInset: topInset,
                 reduceMotion: reduceMotion,
                 superseded: superseded,
@@ -2425,6 +2538,68 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           child: content,
         );
       }
+    } else if (threadChild.isQueuedGroup) {
+      final groupEntries = threadChild.queuedGroupEntries!;
+      final groupIndices = threadChild.queuedGroupEntryIndices!;
+      String? matchingEntryId;
+      if (focus != null) {
+        for (final groupEntry in groupEntries) {
+          if (focus.entryId == groupEntry.id ||
+              focus.childKey == groupEntry.id ||
+              focus.childKey == 'queued-group-${groupEntry.id}') {
+            matchingEntryId = groupEntry.id;
+            break;
+          }
+        }
+      }
+      content = AcpQueuedPromptStack(
+        entries: groupEntries,
+        expanded: _queuedStackExpanded,
+        onExpandedChanged: (expanded) {
+          if (_queuedStackExpanded == expanded) return;
+          setState(() => _queuedStackExpanded = expanded);
+          _scheduleStickyUpdate();
+          if (expanded && _followsContentEnd()) {
+            _scheduleTailAnchor(reset: true);
+          }
+        },
+        revealEntryId: matchingEntryId,
+        revealToken: matchingEntryId != null ? focus!.serial : null,
+        onSteer: widget.onSteerQueuedPrompt,
+        steerEnabled: widget.canSteerQueuedPrompt,
+        steeringMessageId: widget.steeringMessageId,
+        onEdit: widget.onEditQueuedPrompt,
+        onCancel: widget.onCancelQueuedPrompt,
+        editingMessageId: widget.editingQueuedMessageId,
+        imageResolver: widget.imageResolver,
+        onTapImage: widget.onTapImage,
+        onOpenResource: widget.onOpenResource,
+        onCopyResource: widget.onCopyResource,
+        onCopyText: widget.entryActions?.onCopy,
+        onTapPath: acpPathTapHandler(widget.onTapLink),
+        expandedPartIndicesForEntry: _expandedUserPromptPartIndices,
+        onTogglePartExpanded:
+            (
+              queuedEntry,
+              partIndex, {
+              bool scrollToEntryOnCollapse = false,
+              bool restoreFocus = false,
+            }) {
+              final idx = groupEntries.indexOf(queuedEntry);
+              final entryIndex = idx >= 0
+                  ? groupIndices[idx]
+                  : threadChild.entryIndex;
+              _toggleUserPromptPart(
+                queuedEntry,
+                entryIndex,
+                partIndex,
+                scrollToEntryOnCollapse: scrollToEntryOnCollapse,
+                restoreFocus: restoreFocus,
+              );
+            },
+        toggleFocusNodeForPart: (queuedEntry, partIndex) =>
+            _userPromptToggleFocusNode(queuedEntry.id, partIndex),
+      );
     } else if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
         entry: entry,
@@ -2529,6 +2704,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                       groupEntry.id == focus.entryId ||
                       groupEntry.id == focus.childKey,
                 ) ??
+                false) ||
+            (threadChild.queuedGroupEntries?.any(
+                  (groupEntry) =>
+                      groupEntry.id == focus.entryId ||
+                      groupEntry.id == focus.childKey ||
+                      'queued-group-${groupEntry.id}' == focus.childKey,
+                ) ??
                 false));
     content = _SearchMatchHighlight(active: highlightActive, child: content);
     final isFirstInTranscript =
@@ -2551,7 +2733,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// and the actions it shows while open; null when there is nothing to show.
   ({Widget toggle, Widget? icons})? _entryCorner(AcpThreadChild row) {
     final entryActions = widget.entryActions;
-    if (entryActions == null || row.entry is AcpSubagentTranscriptEntry) {
+    if (entryActions == null ||
+        row.entry is AcpSubagentTranscriptEntry ||
+        row.isQueuedGroup) {
       return null;
     }
     if (!row.isLastChildOfEntry(_expandedActivities)) return null;
