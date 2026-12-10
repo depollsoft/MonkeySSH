@@ -4,6 +4,7 @@ import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/host_agent_features.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/terminal_chat_bridge.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
 import 'acp_executable_probe.dart';
@@ -306,10 +307,29 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
   });
 }
 
+/// Optional capability implemented by connectors that can atomically promote
+/// a live MonkeyMux terminal agent window into a native ACP bridge in place.
+abstract interface class AcpTerminalWindowPromoteConnector {
+  /// Gracefully stops the CLI agent running in [windowId] and starts a
+  /// persistent native ACP bridge in the same `@N` window slot.
+  Future<MonkeyMuxWindowPromoteResult> promoteTerminalWindow({
+    required int hostId,
+    required String windowId,
+    required String providerId,
+    required String providerLabel,
+    required List<String> launchArgv,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  });
+}
+
 /// Production [AcpBridgeConnector] backed by [MonkeyMuxAcpBridgeService] and
 /// the typed ACP JSON-RPC client.
 final class MonkeyMuxAcpBridgeConnector
-    implements AcpBridgeConnector, AcpInPlaceBridgeReplacementConnector {
+    implements
+        AcpBridgeConnector,
+        AcpInPlaceBridgeReplacementConnector,
+        AcpTerminalWindowPromoteConnector {
   /// Creates a connector.
   ///
   /// [sessionResolver] resolves the active [SshSession] for a saved host. It
@@ -523,6 +543,43 @@ final class MonkeyMuxAcpBridgeConnector
       cwd: cwd,
       confirmInstall: confirmInstall,
       replaceBridgeId: replaceBridgeId,
+    );
+  }
+
+  @override
+  Future<MonkeyMuxWindowPromoteResult> promoteTerminalWindow({
+    required int hostId,
+    required String windowId,
+    required String providerId,
+    required String providerLabel,
+    required List<String> launchArgv,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  }) async {
+    final session = await _sessionResolver(hostId);
+    final builtin = acpBuiltinProviderForId(providerId);
+    final command =
+        builtin != null &&
+            (builtin.supportCheck?.failClosed ?? false) &&
+            launchArgv.firstOrNull == builtin.launchCommand.executable
+        ? [
+            await resolveBuiltinAcpExecutable(
+              session,
+              builtin,
+              monkeyMux: _monkeyMux,
+            ),
+            ...launchArgv.skip(1),
+          ]
+        : launchArgv;
+    return _bridgeService.promoteWindow(
+      session: session,
+      windowId: windowId,
+      providerId: providerId,
+      providerLabel: providerLabel,
+      launchArgv: command,
+      cwd: cwd,
+      orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
+      confirmInstall: confirmInstall,
     );
   }
 

@@ -18,6 +18,7 @@ import '../models/acp_timeline.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/terminal_chat_bridge.dart';
 import 'acp_auth_browser_service.dart';
 import 'acp_device_label.dart';
 import 'acp_history_load_worker.dart';
@@ -1145,6 +1146,96 @@ final class MonkeyMuxAcpBridgeService {
       _diagnostics.error(
         'acp.bridge',
         'start_failed',
+        fields: {
+          'connectionId': session.connectionId,
+          'providerHash': _providerHash(providerId),
+          'errorType': error.runtimeType,
+          if (error is MonkeyMuxAcpBridgeException)
+            'bridgeErrorKind': error.kind.name,
+          'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
+        },
+      );
+      Error.throwWithStackTrace(error, stackTrace);
+    } finally {
+      orchestratorLease?.complete();
+    }
+  }
+
+  /// Promotes a live terminal MonkeyMux window [windowId] into a persistent
+  /// native ACP bridge in place, reusing the verified CLI session identity.
+  Future<MonkeyMuxWindowPromoteResult> promoteWindow({
+    required SshSession session,
+    required String windowId,
+    required String providerId,
+    required String providerLabel,
+    required List<String> launchArgv,
+    required String cwd,
+    bool? orchestratorMcp,
+    OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+  }) async {
+    _validateLaunch(providerId, providerLabel, cwd);
+    final monkeyMux = _monkeyMuxService;
+    final sessionName = MonkeyMuxService.workspaceName(session);
+    if (monkeyMux == null || sessionName == null) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'Open in Native Chat requires an active MonkeyMux workspace.',
+      );
+    }
+    final installation = await _installer.ensureInstalled(
+      session,
+      priority: SshExecPriority.normal,
+      confirmInstall: confirmInstall,
+    );
+    if (installation.isWindows) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+        'Opening a live terminal agent in Native Chat is not yet supported on Windows hosts.',
+      );
+    }
+    final providerCommand = buildMonkeyMuxAcpProviderCommand(
+      launchArgv,
+      isWindows: false,
+      providerId: providerId,
+    );
+    final startedAt = DateTime.now();
+    OrchestratorMcpHandshakeLease? orchestratorLease;
+    if (orchestratorMcpHandshake != null) {
+      try {
+        orchestratorLease = await orchestratorMcpHandshake();
+      } on Object {
+        orchestratorLease = OrchestratorMcpHandshakeLease(enabled: false);
+      }
+    }
+    try {
+      final result = await monkeyMux.promoteWindowToAcp(
+        session,
+        sessionName,
+        windowId: windowId,
+        providerId: providerId,
+        provider: providerLabel,
+        command: providerCommand,
+        cwd: cwd,
+        orchestratorMcp: orchestratorLease != null
+            ? orchestratorLease.enabled
+            : orchestratorMcp,
+      );
+      _diagnostics.info(
+        'terminal_chat_bridge',
+        'promote_bridge_started',
+        fields: {
+          'connectionId': session.connectionId,
+          'providerHash': _providerHash(providerId),
+          'bridgeId': result.bridgeId,
+          'durationMs': DateTime.now().difference(startedAt).inMilliseconds,
+        },
+      );
+      return result;
+    } on Object catch (error, stackTrace) {
+      _diagnostics.error(
+        'terminal_chat_bridge',
+        'promote_bridge_failed',
         fields: {
           'connectionId': session.connectionId,
           'providerHash': _providerHash(providerId),

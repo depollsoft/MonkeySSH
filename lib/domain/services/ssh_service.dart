@@ -5062,6 +5062,7 @@ class SshSession {
     final shown = _monkeyMuxReplayWindows[terminal];
     if (shown != null && shown != window) {
       terminal.deletePhysicalPlacements();
+      terminalCommandMarkTracker.reset();
       // The shell status and exit code were the other window's. This one's
       // replay sets its own, unless it has no shell integration or exit
       // status to send.
@@ -5165,6 +5166,7 @@ class SshSession {
     final commandMarkAdded = terminalCommandMarkTracker.handlePrivateOsc(
       code,
       args,
+      workingDirectory: resolveTerminalWorkingDirectoryPath(_workingDirectory),
     );
     if (code == '8') {
       return;
