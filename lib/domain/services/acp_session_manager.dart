@@ -13438,6 +13438,9 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
     bridgeService: bridgeService,
     monkeyMux: ref.watch(monkeyMuxServiceProvider),
     agentFeaturesReader: ref.watch(hostAgentFeaturesReaderProvider),
+    orchestratorPolicyCoordinator: ref.watch(
+      hostOrchestratorPolicyCoordinatorProvider,
+    ),
     sessionResolver: (hostId) async {
       final session = sshService.getSessionsForHost(hostId).firstOrNull;
       if (session == null) {
