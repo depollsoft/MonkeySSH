@@ -1267,7 +1267,8 @@ final class MonkeyMuxAcpBridgeService {
       'list',
     ], priority: priority);
     _requireType(message, 'list');
-    final rawBridges = message['bridges'];
+    // The helper leaves the field out when no bridge runs on the host.
+    final rawBridges = message['bridges'] ?? const <Object?>[];
     if (rawBridges is! List || rawBridges.length > _maxBridgeListEntries) {
       throw const MonkeyMuxAcpBridgeException(
         MonkeyMuxAcpBridgeErrorKind.invalidMetadata,

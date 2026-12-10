@@ -5791,6 +5791,53 @@ touch "$HOME/installed"
   });
 
   group('stop with waitForExit', () {
+    test('a host with no bridge running lists none', () async {
+      Future<List<MonkeyMuxAcpBridgeMetadata>> list(
+        Map<String, Object?> frame,
+      ) {
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = _TestChannel();
+              when(() => channel.session.exitCode).thenReturn(0);
+              scheduleMicrotask(() async {
+                channel.addText(_frame(frame));
+                await channel.remoteClose();
+              });
+              return channel.session;
+            });
+        return _bridgeService().list(_sshSession(client));
+      }
+
+      // The helper leaves `bridges` out when there is none, as it does any
+      // empty field. A session whose agent died with its bridge is started
+      // again only if that reads as an empty list.
+      expect(await list({'version': 1, 'type': 'list'}), isEmpty);
+      expect(
+        await list({'version': 1, 'type': 'list', 'bridges': <Object?>[]}),
+        isEmpty,
+      );
+      expect(
+        await list({
+          'version': 1,
+          'type': 'list',
+          'bridges': [_metadata()],
+        }),
+        hasLength(1),
+      );
+      // Anything but a list is still no answer.
+      await expectLater(
+        list({'version': 1, 'type': 'list', 'bridges': 'none'}),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (error) => error.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
+          ),
+        ),
+      );
+    });
+
     test('stops a bridge only if no client is attached to it, and says '
         'which it was', () async {
       for (final (answer, stopping) in [
