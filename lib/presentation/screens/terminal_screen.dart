@@ -4189,10 +4189,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _activeNativeAcpSessionKey = hasExplicitInitialTarget
         ? null
         : session.activeNativeAcpSessionKey;
+    final isMonkeyMuxSession =
+        session.remoteMuxBackend == RemoteMuxBackend.monkeyMux ||
+        _configuredRemoteMuxBackend(_host) == RemoteMuxBackend.monkeyMux;
     session.setTerminalParsingPaused(
-      paused:
-          _activeNativeAcpSessionKey != null &&
-          session.remoteMuxBackend == RemoteMuxBackend.monkeyMux,
+      paused: _activeNativeAcpSessionKey != null && isMonkeyMuxSession,
     );
 
     try {
@@ -8356,6 +8357,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session
           ..remoteMuxBackend = muxBackend
           ..remoteMuxSessionName = sessionName;
+        if (muxBackend == RemoteMuxBackend.monkeyMux &&
+            _activeNativeAcpSessionKey != null) {
+          session.setTerminalParsingPaused(paused: true);
+        }
         _syncMonkeyMuxClientVisibility(session);
         if (muxBackend == RemoteMuxBackend.monkeyMux) {
           _markMonkeyMuxReconnectEstablished(session, sessionName);
