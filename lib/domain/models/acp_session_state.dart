@@ -405,6 +405,7 @@ final class AcpSessionState {
     this.modelState,
     List<AcpSessionConfigOption> configOptions =
         const <AcpSessionConfigOption>[],
+    Set<String> deferredConfigOptionIds = const <String>{},
     AcpPermissionPolicy? permissionPolicy,
     bool autoApprovePermissions = false,
     List<AcpAvailableCommand> availableCommands = const <AcpAvailableCommand>[],
@@ -456,6 +457,9 @@ final class AcpSessionState {
        ),
        authMethods = List<AcpAuthMethod>.unmodifiable(authMethods),
        configOptions = List<AcpSessionConfigOption>.unmodifiable(configOptions),
+       deferredConfigOptionIds = Set<String>.unmodifiable(
+         deferredConfigOptionIds,
+       ),
        availableCommands = List<AcpAvailableCommand>.unmodifiable(
          availableCommands,
        ),
@@ -530,6 +534,12 @@ final class AcpSessionState {
 
   /// Latest generic session configuration options.
   final List<AcpSessionConfigOption> configOptions;
+
+  /// The options in [configOptions] whose value the user chose while a turn
+  /// ran and the agent has not reported yet. An agent can accept such a
+  /// change and apply it when the turn ends, so the running turn still uses
+  /// the old value.
+  final Set<String> deferredConfigOptionIds;
 
   /// Local permission policy for this session (`ask`, `autoAcceptEdits`, or
   /// `yolo`).
@@ -736,6 +746,7 @@ final class AcpSessionState {
     AcpSessionModeState? modeState,
     AcpModelState? modelState,
     List<AcpSessionConfigOption>? configOptions,
+    Set<String>? deferredConfigOptionIds,
     AcpPermissionPolicy? permissionPolicy,
     bool? autoApprovePermissions,
     List<AcpAvailableCommand>? availableCommands,
@@ -793,6 +804,8 @@ final class AcpSessionState {
     modeState: modeState ?? this.modeState,
     modelState: modelState ?? this.modelState,
     configOptions: configOptions ?? this.configOptions,
+    deferredConfigOptionIds:
+        deferredConfigOptionIds ?? this.deferredConfigOptionIds,
     permissionPolicy:
         permissionPolicy ??
         (autoApprovePermissions == null
@@ -901,6 +914,10 @@ final class AcpSessionState {
             configOptions,
             other.configOptions,
           ) &&
+          const SetEquality<String>().equals(
+            deferredConfigOptionIds,
+            other.deferredConfigOptionIds,
+          ) &&
           const ListEquality<AcpAvailableCommand>().equals(
             availableCommands,
             other.availableCommands,
@@ -969,6 +986,7 @@ final class AcpSessionState {
       const ListEquality<AcpBackgroundWorkRef>().hash(v2BackgroundWork),
       const ListEquality<AcpAuthMethod>().hash(authMethods),
       const ListEquality<AcpSessionConfigOption>().hash(configOptions),
+      const SetEquality<String>().hash(deferredConfigOptionIds),
       const ListEquality<AcpAvailableCommand>().hash(availableCommands),
       const ListEquality<AcpPlanEntry>().hash(plan),
       const ListEquality<AcpPromptSuggestion>().hash(promptSuggestions),

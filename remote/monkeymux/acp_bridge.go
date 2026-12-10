@@ -369,12 +369,15 @@ type acpBridge struct {
 	transcript             acpTranscriptState
 	sessionSetupRequests   map[string]string
 	setTitleRequests       map[string]acpSetTitleRequest
-	stagedLoadTitles       map[string]map[string]acpStagedTitle
-	sessionTitles          map[string]string
-	sessionTitleSeq        map[string]uint64
-	sessionTitleOrder      []string
-	initializeRequestIDs   map[string]struct{}
-	initializeResult       json.RawMessage
+	// configOptionRequests holds the unanswered configuration changes of
+	// sharing clients; see settleConfigOptionRequestLocked.
+	configOptionRequests map[string]acpConfigOptionRequest
+	stagedLoadTitles     map[string]map[string]acpStagedTitle
+	sessionTitles        map[string]string
+	sessionTitleSeq      map[string]uint64
+	sessionTitleOrder    []string
+	initializeRequestIDs map[string]struct{}
+	initializeResult     json.RawMessage
 	// replayReaders counts attach writers still draining a replay snapshot;
 	// while any is active, trimming must not rewrite the shared event array.
 	replayReaders        int
@@ -2074,6 +2077,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		b.privateResponseClients[id] = clientID
 	}
 	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
+	b.noteConfigOptionRequestLocked(id, clientID, envelope)
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
 	}
@@ -2134,6 +2138,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.privateResponseClients, id)
 	delete(b.sessionSetupRequests, id)
 	delete(b.setTitleRequests, id)
+	delete(b.configOptionRequests, id)
 	delete(b.stagedLoadTitles, id)
 	b.finishLoadingSessionLocked(id)
 	b.forgetTranscriptRequestLocked(id)
@@ -2750,6 +2755,7 @@ func (b *acpBridge) publishRouted(
 		delete(b.inFlightTurns, providerResponseID)
 		delete(b.inFlightSessions, providerResponseID)
 		b.settleAnnouncedSteerLocked(providerResponseID, envelope)
+		b.settleConfigOptionRequestLocked(providerResponseID, envelope)
 		delete(b.inFlightAuthRequests, providerResponseID)
 		privateClientID, isPrivateResponse = b.privateResponseClients[providerResponseID]
 		if isPrivateResponse {

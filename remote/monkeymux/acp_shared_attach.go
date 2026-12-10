@@ -776,6 +776,79 @@ func (b *acpBridge) settleAnnouncedSteerLocked(key string, response acpEnvelope)
 	})
 }
 
+// acpConfigOptionRequest is a change to a session's configuration, such as
+// its model, that one device asked for and the agent has not answered.
+type acpConfigOptionRequest struct {
+	device  string
+	session string
+}
+
+const (
+	acpSetConfigOptionMethod = "session/set_config_option"
+	// acpConfigOptionRequestsMax bounds the unanswered configuration
+	// changes whose answer the bridge passes on.
+	acpConfigOptionRequestsMax = 64
+)
+
+// noteConfigOptionRequestLocked remembers which device asked for a change to
+// a session's configuration.
+func (b *acpBridge) noteConfigOptionRequestLocked(id string, clientID string, envelope acpEnvelope) {
+	if envelope.method != acpSetConfigOptionMethod ||
+		len(b.configOptionRequests) >= acpConfigOptionRequestsMax {
+		return
+	}
+	client := b.clients[clientID]
+	session := acpSessionID(envelope.Params)
+	if client == nil || !client.shared || session == "" {
+		return
+	}
+	if b.configOptionRequests == nil {
+		b.configOptionRequests = make(map[string]acpConfigOptionRequest)
+	}
+	b.configOptionRequests[id] = acpConfigOptionRequest{device: client.identity(), session: session}
+}
+
+// settleConfigOptionRequestLocked tells the other devices the configuration
+// the agent answered a change with, as the update the agent would send. Only
+// the device that asked can read the answer, and an agent need not also
+// report a change it was asked for: the others would go on showing the old
+// model.
+func (b *acpBridge) settleConfigOptionRequestLocked(key string, response acpEnvelope) {
+	request, asked := b.configOptionRequests[key]
+	if !asked {
+		return
+	}
+	delete(b.configOptionRequests, key)
+	if len(response.Error) > 0 && string(bytes.TrimSpace(response.Error)) != "null" {
+		return
+	}
+	var result struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	if json.Unmarshal(response.Result, &result) != nil ||
+		!bytes.HasPrefix(bytes.TrimSpace(result.ConfigOptions), []byte("[")) {
+		return
+	}
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": request.session,
+			"update": map[string]any{
+				"sessionUpdate": "config_option_update",
+				"configOptions": result.ConfigOptions,
+			},
+		},
+	})
+	if err != nil {
+		return
+	}
+	b.notices = append(b.notices, acpQueuedNotice{
+		data:  data,
+		route: acpEventRoute{except: request.device},
+	})
+}
+
 func acpPromptWithdrawnNotice(session string, id json.RawMessage) json.RawMessage {
 	data, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",

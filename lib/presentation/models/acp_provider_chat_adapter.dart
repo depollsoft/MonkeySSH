@@ -50,6 +50,7 @@ class AcpQuickSelectorData {
     this.actions = const <AcpQuickChoice>[],
     this.actionsLabel,
     this.onAction,
+    this.appliesNextTurn = false,
   });
 
   /// This selector, also offering [actions] under [label].
@@ -67,6 +68,7 @@ class AcpQuickSelectorData {
     actions: actions,
     actionsLabel: label,
     onAction: onAction,
+    appliesNextTurn: appliesNextTurn,
   );
 
   /// Chip label (for example `Model`, `Effort`, `Permission`).
@@ -74,6 +76,10 @@ class AcpQuickSelectorData {
 
   /// Currently selected choice value.
   final String currentValue;
+
+  /// Whether [currentValue] was chosen while a turn ran and the agent
+  /// applies it once that turn ends.
+  final bool appliesNextTurn;
 
   /// Primary visible choices.
   final List<AcpQuickChoice> choices;

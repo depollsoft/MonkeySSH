@@ -72,6 +72,43 @@ void registerAcpConfigOptionControlsTests() {
       },
     );
 
+    testWidgets('says which setting waits for the running turn to end', (
+      tester,
+    ) async {
+      const model = AcpSelectConfigOption(
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        currentValue: 'smart',
+        options: [AcpConfigValue(value: 'smart', name: 'Smart')],
+      );
+      const effort = AcpSelectConfigOption(
+        id: 'effort',
+        name: 'Effort',
+        category: 'thought_level',
+        currentValue: 'high',
+        options: [AcpConfigValue(value: 'high', name: 'High')],
+      );
+      await _pump(
+        tester,
+        AcpConfigOptionControls(
+          options: const [model, effort],
+          onSetConfigOption: (_, _) async {},
+          deferredOptionIds: const {'model'},
+        ),
+      );
+
+      const note = 'Applies after the current turn';
+      expect(
+        find.descendant(
+          of: find.widgetWithText(ListTile, 'Model'),
+          matching: find.text(note),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text(note), findsOneWidget);
+    });
+
     for (final width in [400.0, 800.0]) {
       testWidgets('settings route stays live at width $width', (tester) async {
         AcpSessionManagerState state({required bool value}) =>

@@ -205,6 +205,9 @@ class _FakeAcpServer implements AcpTransport {
   final Map<Object, Object?> permissionResponses = <Object, Object?>{};
   final Queue<Object> _heldPromptIds = Queue<Object>();
   bool holdPrompts = false;
+
+  /// What `session/set_config_option` is answered with, when set.
+  List<Map<String, Object?>>? configOptionsAnswer;
   int _sessionCounter = 0;
   int _serverRequestId = 0;
   bool closed = false;
@@ -460,14 +463,16 @@ class _FakeAcpServer implements AcpTransport {
         }
       case 'session/set_config_option':
         _reply(id, {
-          'configOptions': [
-            {
-              'type': 'boolean',
-              'id': 'reasoning',
-              'name': 'Reasoning',
-              'value': true,
-            },
-          ],
+          'configOptions':
+              configOptionsAnswer ??
+              [
+                {
+                  'type': 'boolean',
+                  'id': 'reasoning',
+                  'name': 'Reasoning',
+                  'value': true,
+                },
+              ],
         });
       case 'session/close':
         final params = (message['params']! as Map).cast<String, Object?>();
@@ -3832,6 +3837,82 @@ void registerDomainServicesAcpSessionManagerTests() {
     });
 
     group('prompt lifecycle', () {
+      test('a model chosen while a turn runs stays chosen until the agent '
+          'applies it', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..holdPrompts = true
+          // The agent accepts the change and answers with the model the
+          // running turn still uses.
+          ..configOptionsAnswer = options('haiku');
+        String model() =>
+            (manager.state.byKeyValue(key.value)!.configOptions.single
+                    as AcpSelectConfigOption)
+                .currentValue;
+        Set<String> deferred() =>
+            manager.state.byKeyValue(key.value)!.deferredConfigOptionIds;
+
+        // With no turn running, what the agent answers is what is in force.
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        final turn = manager.prompt(key, const [AcpTextContent('work')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+
+        // Another report during the turn still lists the old model.
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+
+        // The turn it waited for ends: the choice is in force.
+        server.completeNextPrompt();
+        await turn;
+        expect(model(), 'sonnet');
+        expect(deferred(), isEmpty);
+
+        // An agent that reports the new model during the turn has applied it.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': options('sonnet'),
+          })
+          ..configOptionsAnswer = options('sonnet');
+        final next = manager.prompt(key, const [AcpTextContent('more')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'haiku');
+        expect(deferred(), {'model'});
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await next;
+      });
+
       test('prompt returns a stop reason and clears streaming', () async {
         final key = await startCopilot();
         final result = await manager.prompt(key, [

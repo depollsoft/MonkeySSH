@@ -6925,6 +6925,10 @@ class _SessionController {
   AcpConnectionStatus? _setupStatus;
   var _managerNotificationPending = false;
   final Queue<_QueuedAcpPrompt> _promptQueue = Queue<_QueuedAcpPrompt>();
+
+  /// Select options the user changed while a turn ran, by option ID, with
+  /// the value chosen: the agent accepted it and has not reported it yet.
+  final Map<String, String> _deferredConfigValues = <String, String>{};
   var _queuedPromptBytes = 0;
   var _promptActive = false;
   Completer<void>? _promptDrainDone;
@@ -10240,7 +10244,10 @@ class _SessionController {
             _sessionSetupChangeCount++;
           }
           next = next.copyWith(
-            configOptions: _bounded(options, _maxSessionListEntries),
+            configOptions: _withDeferredConfigValues(
+              _bounded(options, _maxSessionListEntries),
+            ),
+            deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
           );
         case AcpUsageUpdate():
           next = next.copyWith(usage: update);
@@ -12381,9 +12388,54 @@ class _SessionController {
       configId: configId,
       value: value,
     );
-    if (options.isNotEmpty) {
-      _update((s) => s.copyWith(configOptions: options));
+    if (options.isEmpty) return;
+    // An agent can accept a change while a turn runs and apply it when the
+    // turn ends: its answer still lists the old value, and it reports the
+    // new one then. The choice shows meanwhile, marked as not yet in force.
+    _deferredConfigValues.remove(configId);
+    if (value is String && _state.promptStatus != AcpPromptStatus.idle) {
+      final answered = options
+          .whereType<AcpSelectConfigOption>()
+          .where((option) => option.id == configId)
+          .firstOrNull;
+      if (answered != null &&
+          answered.currentValue != value &&
+          answered.offers(value)) {
+        _deferredConfigValues[configId] = value;
+      }
     }
+    _update(
+      (s) => s.copyWith(
+        configOptions: _withDeferredConfigValues(options),
+        deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+      ),
+    );
+  }
+
+  /// [options] as the agent reports them, with each choice it has accepted
+  /// and not applied yet ([_deferredConfigValues]) shown as selected. A
+  /// choice the agent now reports is no longer deferred.
+  List<AcpSessionConfigOption> _withDeferredConfigValues(
+    List<AcpSessionConfigOption> options,
+  ) {
+    if (_deferredConfigValues.isEmpty) return options;
+    return [
+      for (final option in options)
+        if (option is AcpSelectConfigOption &&
+            _deferredConfigValues[option.id] != null)
+          if (option.currentValue == _deferredConfigValues[option.id] ||
+              !option.offers(_deferredConfigValues[option.id]!))
+            _settledConfigOption(option)
+          else
+            option.withCurrentValue(_deferredConfigValues[option.id]!)
+        else
+          option,
+    ];
+  }
+
+  AcpSessionConfigOption _settledConfigOption(AcpSelectConfigOption option) {
+    _deferredConfigValues.remove(option.id);
+    return option;
   }
 
   Future<void> setMode(String modeId) async {
@@ -13520,6 +13572,13 @@ class _SessionController {
     _state = transform(_state);
     if (_state.lastStopReason != null) {
       _hadCompletedTurn = true;
+    }
+    // The turn a choice waited for has ended, so it is in force. An agent
+    // that did otherwise says so in its next report.
+    if (_state.promptStatus == AcpPromptStatus.idle &&
+        _state.deferredConfigOptionIds.isNotEmpty) {
+      _deferredConfigValues.clear();
+      _state = _state.copyWith(deferredConfigOptionIds: const <String>{});
     }
     final nextNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||

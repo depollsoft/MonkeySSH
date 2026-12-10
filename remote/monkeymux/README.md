@@ -257,6 +257,14 @@ publishes the same notice for a prompt or a steer it could not write to the
 provider, whose sender gets an `error` frame. These
 notices are sequenced, so a client that resumes later replays them in order.
 
+Only the client that sent `session/set_config_option` can read its answer, and
+an agent need not also report a change it was asked for. So when the answer
+carries `configOptions`, the bridge publishes them to the other sharing
+clients as a `session/update` with `sessionUpdate:"config_option_update"`,
+and their model and mode selectors follow. An agent that defers a change made
+during a turn answers with the old values and reports the new ones itself
+when the turn ends.
+
 While a history load is in flight, the `session/update` frames it replays go
 only to the client that asked for it. Two things go to every client: a
 `state_update`, and everything a load replays while a prompt or another load

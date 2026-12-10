@@ -1472,6 +1472,26 @@ final class AcpSelectConfigOption extends AcpSessionConfigOption {
 
   @override
   final AcpJsonMap extensions;
+
+  /// This option with [value] selected.
+  AcpSelectConfigOption withCurrentValue(String value) => AcpSelectConfigOption(
+    id: id,
+    name: name,
+    currentValue: value,
+    options: options,
+    groups: groups,
+    description: description,
+    category: category,
+    meta: meta,
+    extensions: extensions,
+  );
+
+  /// Whether [value] is one of this option's choices.
+  bool offers(String value) =>
+      options.any((option) => option.value == value) ||
+      groups.any(
+        (group) => group.options.any((option) => option.value == value),
+      );
 }
 
 /// A boolean configuration option.

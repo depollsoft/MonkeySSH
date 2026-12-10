@@ -838,6 +838,58 @@ func TestAcpSharedAttachWithdrawsASteerTheAgentDeclined(t *testing.T) {
 	}
 }
 
+func TestAcpSharedAttachTellsTheOtherDevicesOfAConfigurationChange(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	const options = `[{"type":"select","id":"model","name":"Model","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"}]}]`
+	change := func(id string) string {
+		return `{"jsonrpc":"2.0","id":"` + id + `","method":"session/set_config_option","params":{"sessionId":"s","configId":"model","value":"sonnet"}}`
+	}
+
+	sendTestClientInput(t, iphone, change("model-1"))
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"model-1","result":{"configOptions":`+options+`}}`)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	// The iPhone read the answer. The iPad is sent what the answer said, as
+	// the update an agent sends when its configuration changes.
+	message := readTestAcpFrame(t, ipadReader, ipad)
+	var update struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				SessionUpdate string          `json:"sessionUpdate"`
+				ConfigOptions json.RawMessage `json:"configOptions"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(message.Data, &update); err != nil {
+		t.Fatal(err)
+	}
+	if message.Sequence != 2 || message.Passive || update.Method != "session/update" ||
+		update.Params.SessionID != "s" ||
+		update.Params.Update.SessionUpdate != "config_option_update" ||
+		string(update.Params.Update.ConfigOptions) != options {
+		t.Fatalf("frame = %#v (data %s), want the configuration the agent answered with",
+			message, message.Data)
+	}
+	readSharedPassive(t, iphoneReader, iphone, 2)
+
+	// A change the agent refused changed nothing.
+	sendTestClientInput(t, iphone, change("model-2"))
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"model-2","error":{"code":-32602,"message":"no such model"}}`)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	readSharedOutput(t, iphoneReader, iphone, 3)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 4)
+	readSharedOutput(t, iphoneReader, iphone, 4)
+}
+
 func TestAcpSharedAttachStatusNamesTheSessionsThatAreBusy(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)
