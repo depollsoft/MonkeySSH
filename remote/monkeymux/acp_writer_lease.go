@@ -154,6 +154,34 @@ func (b *acpBridge) resumeNeedsFreshAttachLocked(
 		(request.token == "" || request.token != b.lastWriterToken)
 }
 
+func (b *acpBridge) wouldClaimWriterOnAttachLocked(
+	client *acpBridgeClient,
+	request acpLeaseRequest,
+	now time.Time,
+) bool {
+	current := b.clients[b.writerClientID]
+	switch {
+	case current == nil:
+		// A free lease may be kept for the device that just dropped, while
+		// another device is here to see it come back.
+		if reserved := b.primaryReservedLocked(now); client.shared &&
+			len(b.clients) > 0 && reserved != "" && reserved != client.identity() {
+			return false
+		}
+		return true
+	case client.shared && current.shared:
+		return request.token == current.token || b.writerStaleLocked(current, now)
+	case request.takeover:
+		return true
+	case request.token != "" && request.token == current.token:
+		return true
+	case b.writerStaleLocked(current, now):
+		return true
+	default:
+		return false
+	}
+}
+
 // claimWriterOnAttachLocked decides whether an attaching client takes the
 // input lease and returns the writer it displaced, if any. The lease moves
 // when it is free, when the client asks to take it over, when the same app
@@ -168,25 +196,10 @@ func (b *acpBridge) claimWriterOnAttachLocked(
 	request acpLeaseRequest,
 	now time.Time,
 ) *acpBridgeClient {
-	current := b.clients[b.writerClientID]
-	switch {
-	case current == nil:
-		// A free lease may be kept for the device that just dropped, while
-		// another device is here to see it come back.
-		if reserved := b.primaryReservedLocked(now); client.shared &&
-			len(b.clients) > 0 && reserved != "" && reserved != client.identity() {
-			return nil
-		}
-	case client.shared && current.shared:
-		if request.token != current.token && !b.writerStaleLocked(current, now) {
-			return nil
-		}
-	case request.takeover:
-	case request.token != "" && request.token == current.token:
-	case b.writerStaleLocked(current, now):
-	default:
+	if !b.wouldClaimWriterOnAttachLocked(client, request, now) {
 		return nil
 	}
+	current := b.clients[b.writerClientID]
 	b.setWriterLocked(client, now)
 	return current
 }

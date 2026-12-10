@@ -1,0 +1,1852 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	orchestratorMcpSubcommand      = "mcp"
+	orchestratorMcpAliasSubcommand = "mcp-orchestrator"
+	orchestratorMcpCapability      = "orchestrator-mcp-v1"
+	orchestratorMcpServerName      = "monkeymux"
+
+	orchestratorSessionEnvVar     = "MONKEYMUX_SESSION"
+	orchestratorSocketEnvVar      = "MONKEYMUX_SOCKET"
+	orchestratorWindowIDEnvVar    = "MONKEYMUX_WINDOW_ID"
+	orchestratorWindowTokenEnvVar = "MONKEYMUX_WINDOW_TOKEN"
+	orchestratorMcpEnableEnvVar   = "MONKEYMUX_ORCHESTRATOR_MCP"
+	orchestratorMcpPolicyFileName = "orchestrator-mcp-policy.json"
+	orchestratorMcpDisabledErrMsg = "MonkeyMux workspace orchestrator is disabled for this session"
+
+	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
+	orchestratorMaxReadLines    = 1000
+	orchestratorDefaultLines    = 120
+)
+
+var (
+	osEnvironSlice = os.Environ
+
+	// orchestratorMcpCommandSpec returns the executable and argv for launching
+	// the built-in MonkeyMux orchestrator MCP server. Tests may override it.
+	orchestratorMcpCommandSpec = func(socketPath, session, windowID, windowToken, bridgeID string) (string, []string, error) {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", nil, err
+		}
+		return exe, buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridgeID), nil
+	}
+)
+
+type windowContentSnapshot struct {
+	Lines           []string `json:"lines"`
+	TotalLines      int      `json:"totalLines"`
+	Truncated       bool     `json:"truncated,omitempty"`
+	Width           int      `json:"width"`
+	Height          int      `json:"height"`
+	CursorRow       int      `json:"cursorRow"`
+	CursorCol       int      `json:"cursorCol"`
+	AlternateScreen bool     `json:"alternateScreen,omitempty"`
+	BracketedPaste  bool     `json:"bracketedPaste,omitempty"`
+	WrittenBytes    int64    `json:"writtenBytes"`
+}
+
+func newWindowEnvToken() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+func (s *muxServer) windowIDForToken(token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, window := range s.windows {
+		if !window.closed && window.envToken == token {
+			return window.id
+		}
+	}
+	return ""
+}
+
+func (s *muxServer) resolveRelativeWindowID(target string) (string, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(target))
+	switch normalized {
+	case "next", "previous", "prev", "last":
+	default:
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open := make([]*muxWindow, 0, len(s.windows))
+	activePos := -1
+	for _, window := range s.windows {
+		if window.closed {
+			continue
+		}
+		if window.id == s.activeID {
+			activePos = len(open)
+		}
+		open = append(open, window)
+	}
+	if len(open) == 0 {
+		return "", true
+	}
+	switch normalized {
+	case "next":
+		if activePos < 0 {
+			return open[0].id, true
+		}
+		return open[(activePos+1)%len(open)].id, true
+	case "previous", "prev":
+		if activePos < 0 {
+			return open[len(open)-1].id, true
+		}
+		return open[(activePos-1+len(open))%len(open)].id, true
+	case "last":
+		if s.lastActiveID != "" {
+			if last := s.windowByIDLocked(s.lastActiveID); last != nil && !last.closed {
+				return last.id, true
+			}
+		}
+		if activePos >= 0 {
+			return open[activePos].id, true
+		}
+		return open[0].id, true
+	}
+	return "", false
+}
+
+func (s *muxServer) renameWindow(windowID, rawName string) (windowSnapshot, error) {
+	name := strings.TrimSpace(safeDisplayText(rawName))
+	if name == "" {
+		return windowSnapshot{}, errors.New("window name is required")
+	}
+	if len(name) > maxTitleBytes {
+		name = trimUTF8Prefix(name, maxTitleBytes)
+	}
+	s.mu.Lock()
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return windowSnapshot{}, fmt.Errorf("window %q not found", windowID)
+	}
+	window.name = name
+	updated := s.snapshotLocked(window)
+	snapshots := s.snapshotsLocked()
+	s.mu.Unlock()
+
+	s.broadcast(controlResponse{
+		Type:    "window_updated",
+		Session: s.session,
+		Window:  ptrWindowSnapshot(updated),
+	})
+	s.broadcast(controlResponse{
+		Type:    "window_list",
+		Session: s.session,
+		Windows: snapshots,
+	})
+	return updated, nil
+}
+
+func (s *muxServer) readWindowContent(
+	windowID string,
+	maxLines int,
+	includeScrollback bool,
+) (windowSnapshot, *windowContentSnapshot, error) {
+	if maxLines <= 0 {
+		maxLines = orchestratorDefaultLines
+	}
+	if maxLines > orchestratorMaxReadLines {
+		maxLines = orchestratorMaxReadLines
+	}
+	s.refreshProcessMetadata(windowID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		return windowSnapshot{}, nil, fmt.Errorf("window %q not found", windowID)
+	}
+	snap := s.snapshotLocked(window)
+	if window.nativeAcpBridgeID != "" {
+		return snap, nil, nil
+	}
+	screen := window.screenLocked()
+	allLines := screen.PlainTextLines(includeScrollback)
+	width, height := screen.Size()
+	cursorRow, cursorCol := screen.CursorPosition()
+	altScreen := screen.AlternateScreenActive()
+	written := screen.Written()
+	bracketedPaste := window.privateModes["2004"]
+
+	// Trim trailing empty rows beyond the last non-empty row so screen dumps
+	// stay concise while preserving internal blank lines.
+	end := len(allLines)
+	for end > 0 && allLines[end-1] == "" {
+		end--
+	}
+	trimmed := allLines[:end]
+	totalLines := len(trimmed)
+	truncated := false
+	if len(trimmed) > maxLines {
+		trimmed = trimmed[len(trimmed)-maxLines:]
+		truncated = true
+	}
+	copied := make([]string, len(trimmed))
+	copy(copied, trimmed)
+	content := &windowContentSnapshot{
+		Lines:           copied,
+		TotalLines:      totalLines,
+		Truncated:       truncated,
+		Width:           width,
+		Height:          height,
+		CursorRow:       cursorRow,
+		CursorCol:       cursorCol,
+		AlternateScreen: altScreen,
+		BracketedPaste:  bracketedPaste,
+		WrittenBytes:    written,
+	}
+	return snap, content, nil
+}
+
+// boundReadWindowControlResponse ensures the serialized control response fits
+// within maxBytes (below controlMaxFrameBytes) even after JSON escaping of
+// control characters and HTML-escaped runes such as '&', keeping the tail of
+// the output and marking WindowContent.Truncated when trimmed.
+func boundReadWindowControlResponse(resp controlResponse, maxBytes int) controlResponse {
+	if resp.WindowContent == nil || maxBytes <= 0 {
+		return resp
+	}
+	if data, err := json.Marshal(resp); err == nil && len(data) <= maxBytes {
+		return resp
+	}
+	contentCopy := *resp.WindowContent
+	resp.WindowContent = &contentCopy
+	contentCopy.Truncated = true
+	lines := contentCopy.Lines
+	if len(lines) == 0 {
+		return resp
+	}
+	// Binary search the longest tail suffix of lines whose full serialized
+	// controlResponse fits within maxBytes.
+	lo, hi := 0, len(lines)
+	best := len(lines)
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		contentCopy.Lines = lines[mid:]
+		data, err := json.Marshal(resp)
+		if err == nil && len(data) <= maxBytes {
+			best = mid
+			hi = mid - 1
+		} else {
+			lo = mid + 1
+		}
+	}
+	if best < len(lines) {
+		kept := make([]string, len(lines)-best)
+		copy(kept, lines[best:])
+		contentCopy.Lines = kept
+		return resp
+	}
+	// Even a single trailing line exceeded maxBytes; trim its UTF-8 suffix
+	// until the full serialized control response fits.
+	last := lines[len(lines)-1]
+	lo, hi = 0, len(last)
+	bestLen := 0
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		contentCopy.Lines = []string{trimUTF8Suffix(last, mid)}
+		data, err := json.Marshal(resp)
+		if err == nil && len(data) <= maxBytes {
+			bestLen = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if bestLen > 0 {
+		contentCopy.Lines = []string{trimUTF8Suffix(last, bestLen)}
+	} else {
+		contentCopy.Lines = nil
+	}
+	return resp
+}
+
+type orchestratorMcpPolicyFile struct {
+	Enabled bool `json:"enabled"`
+}
+
+func orchestratorPolicyDirForSocket(socketPath string) (string, error) {
+	if trimmed := strings.TrimSpace(socketPath); trimmed != "" {
+		return filepath.Dir(trimmed), nil
+	}
+	return runtimeDirectory()
+}
+
+func readOrchestratorMcpPolicy(dir string) (enabled bool, exists bool) {
+	if strings.TrimSpace(dir) == "" {
+		return false, false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, orchestratorMcpPolicyFileName))
+	if err != nil {
+		return false, false
+	}
+	var policy orchestratorMcpPolicyFile
+	if json.Unmarshal(data, &policy) != nil {
+		return false, false
+	}
+	return policy.Enabled, true
+}
+
+func writeOrchestratorMcpPolicy(dir string, enabled bool) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("missing policy directory")
+	}
+	data, err := json.Marshal(orchestratorMcpPolicyFile{Enabled: enabled})
+	if err != nil {
+		return err
+	}
+	_, err = writeAgentLaunchFile(dir, orchestratorMcpPolicyFileName, string(data)+"\n")
+	return err
+}
+
+// isOrchestratorMcpEnabledForSocket resolves the effective orchestrator MCP
+// policy for socketPath: an explicit MONKEYMUX_ORCHESTRATOR_MCP=0 opt-out in
+// env wins first (used for leaf worker windows), then the host-wide policy
+// file beside socketPath (or in runtimeDirectory), and finally the process
+// environment default (enabled unless explicitly disabled).
+func isOrchestratorMcpEnabledForSocket(socketPath string, env []string) bool {
+	if !orchestratorMcpEnabled(env) {
+		return false
+	}
+	if dir, err := orchestratorPolicyDirForSocket(socketPath); err == nil {
+		if enabled, exists := readOrchestratorMcpPolicy(dir); exists {
+			return enabled
+		}
+	}
+	return true
+}
+
+func trimUTF8Prefix(value string, maxBytes int) string {
+	if maxBytes <= 0 || len(value) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return value
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
+}
+
+func trimUTF8Suffix(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+	start := len(value) - maxBytes
+	for start < len(value) && !utf8.RuneStart(value[start]) {
+		start++
+	}
+	return value[start:]
+}
+
+func envLookupValue(env []string, key string) (string, bool) {
+	for i := len(env) - 1; i >= 0; i-- {
+		entryKey, entryVal, ok := strings.Cut(env[i], "=")
+		if ok && entryKey == key {
+			return entryVal, true
+		}
+	}
+	return "", false
+}
+
+// orchestratorMcpEnabled reports whether automatic injection of the MonkeyMux
+// orchestrator MCP server is enabled. Setting MONKEYMUX_ORCHESTRATOR_MCP=0
+// (or false/off/no) disables auto-injection while leaving explicit `monkeymux
+// mcp` invocations working.
+func orchestratorMcpEnabled(env []string) bool {
+	value, ok := envLookupValue(env, orchestratorMcpEnableEnvVar)
+	if !ok {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "0", "false", "off", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+func parseOrchestratorMcpFlag(raw string) (*bool, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return nil, nil
+	}
+	switch trimmed {
+	case "on", "1", "true", "yes":
+		v := true
+		return &v, nil
+	case "off", "0", "false", "no":
+		v := false
+		return &v, nil
+	default:
+		return nil, fmt.Errorf("invalid --orchestrator-mcp value %q (expected on or off)", raw)
+	}
+}
+
+func orchestratorMcpFlagValue(enabled bool) string {
+	if enabled {
+		return "on"
+	}
+	return "off"
+}
+
+func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridgeID string) []string {
+	args := []string{orchestratorMcpSubcommand}
+	if socketPath = strings.TrimSpace(socketPath); socketPath != "" {
+		args = append(args, "--socket", socketPath)
+	}
+	if session = strings.TrimSpace(session); session != "" {
+		args = append(args, "--session", session)
+	}
+	if windowID = strings.TrimSpace(windowID); windowID != "" {
+		args = append(args, "--window", windowID)
+	}
+	if windowToken = strings.TrimSpace(windowToken); windowToken != "" {
+		args = append(args, "--window-token", windowToken)
+	}
+	if bridgeID = strings.TrimSpace(bridgeID); bridgeID != "" {
+		args = append(args, "--bridge-id", bridgeID)
+	}
+	return args
+}
+
+// orchestratorMcpArgsFromEnv returns the `monkeymux mcp ...` arguments for an
+// agent launching inside a MonkeyMux window. Returns ok=false when outside a
+// MonkeyMux session, when disabled via MONKEYMUX_ORCHESTRATOR_MCP=0, or when
+// disabled in the host's runtime policy file.
+func orchestratorMcpArgsFromEnv(env []string) ([]string, bool) {
+	socketPath, _ := envLookupValue(env, orchestratorSocketEnvVar)
+	session, _ := envLookupValue(env, orchestratorSessionEnvVar)
+	windowID, _ := envLookupValue(env, orchestratorWindowIDEnvVar)
+	windowToken, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
+	socketPath = strings.TrimSpace(socketPath)
+	session = strings.TrimSpace(session)
+	windowID = strings.TrimSpace(windowID)
+	windowToken = strings.TrimSpace(windowToken)
+	if socketPath == "" && session == "" {
+		return nil, false
+	}
+	if !isOrchestratorMcpEnabledForSocket(socketPath, env) {
+		return nil, false
+	}
+	return buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, ""), true
+}
+
+func isOrchestratorMcpCommand(command string) bool {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(command))
+	if base == "monkeymux" || base == "monkeymux.exe" {
+		return true
+	}
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		return false
+	}
+	if filepath.Clean(command) == filepath.Clean(self) {
+		return true
+	}
+	cmdInfo, cmdErr := os.Stat(command)
+	selfInfo, selfErr := os.Stat(self)
+	if cmdErr == nil && selfErr == nil && os.SameFile(cmdInfo, selfInfo) {
+		return true
+	}
+	return false
+}
+
+// isOrchestratorMcpServer reports whether an ACP mcpServers entry is
+// MonkeyMux's built-in orchestrator MCP server, which the MCP UI proxy leaves
+// untouched. It verifies name, transport, executable, and subcommand so
+// unrelated user stdio servers whose first argument happens to be "mcp" still
+// receive UI proxying.
+func isOrchestratorMcpServer(fields map[string]json.RawMessage) bool {
+	if rawType, ok := fields["type"]; ok {
+		var serverType string
+		if json.Unmarshal(rawType, &serverType) == nil && serverType != "" && serverType != "stdio" {
+			return false
+		}
+	}
+	var name string
+	if json.Unmarshal(fields["name"], &name) != nil || !strings.EqualFold(strings.TrimSpace(name), orchestratorMcpServerName) {
+		return false
+	}
+	var command string
+	if json.Unmarshal(fields["command"], &command) != nil || !isOrchestratorMcpCommand(command) {
+		return false
+	}
+	var args []string
+	if json.Unmarshal(fields["args"], &args) != nil || len(args) == 0 {
+		return false
+	}
+	return args[0] == orchestratorMcpSubcommand || args[0] == orchestratorMcpAliasSubcommand
+}
+
+func quoteTOMLBasicString(value string) string {
+	escaped := strings.NewReplacer(
+		"\\", "\\\\",
+		"\"", "\\\"",
+		"\n", "\\n",
+		"\r", "\\r",
+		"\t", "\\t",
+		"\b", "\\b",
+		"\f", "\\f",
+	).Replace(value)
+	return `"` + escaped + `"`
+}
+
+// codexOrchestratorMcpConfig builds a Codex `-c` TOML override that registers
+// the MonkeyMux orchestrator MCP server for this launch without modifying
+// ~/.codex/config.toml.
+func codexOrchestratorMcpConfig(command string, args []string) string {
+	quotedArgs := make([]string, len(args))
+	for i, arg := range args {
+		quotedArgs[i] = quoteTOMLBasicString(arg)
+	}
+	return "mcp_servers." + orchestratorMcpServerName + "={command=" +
+		quoteTOMLBasicString(command) + ",args=[" + strings.Join(quotedArgs, ",") + "]}"
+}
+
+// withOpenCodeOrchestratorMcpEnv merges the MonkeyMux orchestrator MCP server
+// into OPENCODE_CONFIG_CONTENT (accepted by both OpenCode V1 and V2) while
+// preserving any existing user config and leaving an explicit user entry named
+// "monkeymux" untouched.
+func withOpenCodeOrchestratorMcpEnv(env []string, command string, args []string) ([]string, error) {
+	config := map[string]json.RawMessage{}
+	if existing, ok := envLookupValue(env, "OPENCODE_CONFIG_CONTENT"); ok && strings.TrimSpace(existing) != "" {
+		if err := json.Unmarshal(normalizeOpenCodeJSONC([]byte(existing)), &config); err != nil || config == nil {
+			return nil, fmt.Errorf("invalid OPENCODE_CONFIG_CONTENT")
+		}
+	}
+	mcpMap := map[string]json.RawMessage{}
+	if rawMcp, ok := config["mcp"]; ok && len(bytes.TrimSpace(rawMcp)) > 0 && string(bytes.TrimSpace(rawMcp)) != "null" {
+		if err := json.Unmarshal(rawMcp, &mcpMap); err != nil || mcpMap == nil {
+			return nil, fmt.Errorf("invalid OpenCode mcp config")
+		}
+	}
+	fullCommand := make([]string, 0, 1+len(args))
+	fullCommand = append(fullCommand, command)
+	fullCommand = append(fullCommand, args...)
+	entry, err := json.Marshal(map[string]any{
+		"type":    "local",
+		"command": fullCommand,
+		"enabled": true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// If the caller already used OpenCode V2's nested mcp.servers object, add
+	// into it; otherwise add directly under mcp (which V1 reads and V2
+	// automatically normalizes into mcp.servers).
+	if rawServers, hasServers := mcpMap["servers"]; hasServers {
+		serversMap := map[string]json.RawMessage{}
+		if err := json.Unmarshal(rawServers, &serversMap); err == nil && serversMap != nil {
+			if _, exists := serversMap[orchestratorMcpServerName]; !exists {
+				serversMap[orchestratorMcpServerName] = entry
+				mcpMap["servers"], err = json.Marshal(serversMap)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else if _, exists := mcpMap[orchestratorMcpServerName]; !exists {
+		mcpMap[orchestratorMcpServerName] = entry
+	}
+	config["mcp"], err = json.Marshal(mcpMap)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return nil, err
+	}
+	return withAgentLaunchEnvironment(env, "OPENCODE_CONFIG_CONTENT", string(encoded)), nil
+}
+
+func (ctx *agentLaunchContext) claudeOrchestratorMcpConfigPath() (string, bool, error) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return "", false, nil
+	}
+	mcpPath, err := ctx.writeHashedJSON("monkeymux-claude-mcp", map[string]any{
+		"mcpServers": map[string]any{
+			orchestratorMcpServerName: map[string]any{
+				"type":    "stdio",
+				"command": mcpCmd,
+				"args":    mcpArgs,
+			},
+		},
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return mcpPath, true, nil
+}
+
+func (ctx *agentLaunchContext) copilotOrchestratorMcpArgs() ([]string, bool, error) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return nil, false, nil
+	}
+	mcpPath, err := ctx.writeHashedJSON("monkeymux-copilot-mcp", map[string]any{
+		"mcpServers": map[string]any{
+			orchestratorMcpServerName: map[string]any{
+				"type":    "local",
+				"command": mcpCmd,
+				"args":    mcpArgs,
+				"tools":   []string{"*"},
+			},
+		},
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return []string{"--additional-mcp-config", "@" + mcpPath}, true, nil
+}
+
+func (ctx *agentLaunchContext) codexOrchestratorMcpArgs() ([]string, bool) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return nil, false
+	}
+	return []string{"-c", codexOrchestratorMcpConfig(mcpCmd, mcpArgs)}, true
+}
+
+func (ctx *agentLaunchContext) cursorOrchestratorMcpPayload() (plugin string, payload []byte, hasMcp bool, err error) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if !ok {
+		return "monkeymux-cursor-plugin", nil, false, nil
+	}
+	payload, err = json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			orchestratorMcpServerName: map[string]any{
+				"command": mcpCmd,
+				"args":    mcpArgs,
+			},
+		},
+	})
+	if err != nil {
+		return "", nil, false, err
+	}
+	digest := sha256.Sum256(payload)
+	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, true, nil
+}
+
+// prepareWindowsOrchestratorMcpLaunch injects only the portable orchestrator
+// MCP configuration for wrapped agent launches on Windows (where Unix identity
+// hook scripts are not used), sharing the per-tool config builders with Unix.
+func prepareWindowsOrchestratorMcpLaunch(
+	tool string,
+	args []string,
+	env []string,
+	executable string,
+) ([]string, []string, bool) {
+	ctx := &agentLaunchContext{
+		tool:       tool,
+		executable: executable,
+		env:        env,
+	}
+	if _, _, ok := ctx.orchestratorMcpCommand(); !ok {
+		return args, env, false
+	}
+	switch tool {
+	case "claude":
+		mcpPath, ok, err := ctx.claudeOrchestratorMcpConfigPath()
+		if err != nil || !ok {
+			return args, env, false
+		}
+		// Commander's --mcp-config option is variadic: terminate it before a
+		// leading positional prompt without injecting unrelated --settings.
+		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			return append([]string{"--mcp-config", mcpPath}, args...), env, true
+		}
+		hasFlag := slices.ContainsFunc(args, func(arg string) bool { return strings.HasPrefix(arg, "-") })
+		if !hasFlag {
+			return append([]string{"--mcp-config", mcpPath, "--"}, args...), env, true
+		}
+		if sep := slices.Index(args, "--"); sep >= 0 {
+			out := make([]string, 0, len(args)+2)
+			out = append(out, args[:sep]...)
+			out = append(out, "--mcp-config", mcpPath)
+			out = append(out, args[sep:]...)
+			return out, env, true
+		}
+		return append(append([]string(nil), args...), "--mcp-config", mcpPath), env, true
+	case "copilot":
+		prefix, ok, err := ctx.copilotOrchestratorMcpArgs()
+		if err != nil || !ok {
+			return args, env, false
+		}
+		return append(prefix, args...), env, true
+	case "codex":
+		prefix, ok := ctx.codexOrchestratorMcpArgs()
+		if !ok {
+			return args, env, false
+		}
+		return append(prefix, args...), env, true
+	case "opencode":
+		mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+		if !ok {
+			return args, env, false
+		}
+		merged, err := withOpenCodeOrchestratorMcpEnv(env, mcpCmd, mcpArgs)
+		if err != nil {
+			return args, env, false
+		}
+		return args, merged, true
+	case "cursor-agent":
+		directory, err := ctx.runtimeDir()
+		if err != nil {
+			return args, env, false
+		}
+		plugin, mcpPayload, hasMcp, err := ctx.cursorOrchestratorMcpPayload()
+		if err != nil || !hasMcp {
+			return args, env, false
+		}
+		if _, err := ctx.writeJSON(filepath.Join(plugin, ".cursor-plugin", "plugin.json"), map[string]string{"name": "monkeymux-identity", "version": "1.0.0"}); err != nil {
+			return args, env, false
+		}
+		if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, ".mcp.json"), string(mcpPayload)+"\n"); err != nil {
+			return args, env, false
+		}
+		return append([]string{"--plugin-dir", filepath.Join(directory, plugin)}, args...), env, true
+	default:
+		return args, env, false
+	}
+}
+
+// --- Key sequence parser for send_keys ---
+
+func parseOrchestratorKeySequence(keys []string) ([][]byte, error) {
+	if len(keys) == 0 {
+		return nil, errors.New("keys must contain at least one entry")
+	}
+	if len(keys) > 128 {
+		return nil, errors.New("too many keys in one send_keys call (max 128)")
+	}
+	result := make([][]byte, 0, len(keys))
+	for _, raw := range keys {
+		if raw == "" {
+			continue
+		}
+		encoded, err := parseSingleOrchestratorKey(raw)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, encoded)
+	}
+	if len(result) == 0 {
+		return nil, errors.New("keys must contain at least one non-empty entry")
+	}
+	return result, nil
+}
+
+func parseSingleOrchestratorKey(key string) ([]byte, error) {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	switch lower {
+	case "enter", "return", "cr":
+		return []byte{'\r'}, nil
+	case "newline", "lf":
+		return []byte{'\n'}, nil
+	case "tab":
+		return []byte{'\t'}, nil
+	case "shift+tab", "shift-tab", "backtab", "btab":
+		return []byte("\x1b[Z"), nil
+	case "escape", "esc":
+		return []byte{0x1b}, nil
+	case "backspace", "bspace", "bs":
+		return []byte{0x7f}, nil
+	case "space":
+		return []byte{' '}, nil
+	case "up":
+		return []byte("\x1b[A"), nil
+	case "down":
+		return []byte("\x1b[B"), nil
+	case "right":
+		return []byte("\x1b[C"), nil
+	case "left":
+		return []byte("\x1b[D"), nil
+	case "home":
+		return []byte("\x1b[H"), nil
+	case "end":
+		return []byte("\x1b[F"), nil
+	case "insert", "ins":
+		return []byte("\x1b[2~"), nil
+	case "delete", "del":
+		return []byte("\x1b[3~"), nil
+	case "pageup", "pgup", "page_up":
+		return []byte("\x1b[5~"), nil
+	case "pagedown", "pgdn", "page_down":
+		return []byte("\x1b[6~"), nil
+	case "f1":
+		return []byte("\x1bOP"), nil
+	case "f2":
+		return []byte("\x1bOQ"), nil
+	case "f3":
+		return []byte("\x1bOR"), nil
+	case "f4":
+		return []byte("\x1bOS"), nil
+	case "f5":
+		return []byte("\x1b[15~"), nil
+	case "f6":
+		return []byte("\x1b[17~"), nil
+	case "f7":
+		return []byte("\x1b[18~"), nil
+	case "f8":
+		return []byte("\x1b[19~"), nil
+	case "f9":
+		return []byte("\x1b[20~"), nil
+	case "f10":
+		return []byte("\x1b[21~"), nil
+	case "f11":
+		return []byte("\x1b[23~"), nil
+	case "f12":
+		return []byte("\x1b[24~"), nil
+	}
+
+	if rest, ok := cutKeyModifierPrefix(lower, "ctrl+", "ctrl-", "c-"); ok {
+		return parseCtrlKey(rest)
+	}
+	if rest, ok := cutKeyModifierPrefix(key, "Alt+", "alt+", "ALT+", "Alt-", "alt-", "ALT-", "M-", "m-"); ok {
+		if rest == "" {
+			return nil, fmt.Errorf("invalid Alt key %q", key)
+		}
+		if len(rest) == 1 {
+			return []byte{0x1b, rest[0]}, nil
+		}
+		inner, err := parseSingleOrchestratorKey(rest)
+		if err != nil {
+			return nil, err
+		}
+		return append([]byte{0x1b}, inner...), nil
+	}
+	return []byte(key), nil
+}
+
+func cutKeyModifierPrefix(value string, prefixes ...string) (string, bool) {
+	for _, prefix := range prefixes {
+		if rest, ok := strings.CutPrefix(value, prefix); ok {
+			return rest, true
+		}
+	}
+	return "", false
+}
+
+func parseCtrlKey(rest string) ([]byte, error) {
+	switch rest {
+	case "space", "@":
+		return []byte{0x00}, nil
+	case "[":
+		return []byte{0x1b}, nil
+	case `\`:
+		return []byte{0x1c}, nil
+	case "]":
+		return []byte{0x1d}, nil
+	case "^":
+		return []byte{0x1e}, nil
+	case "_":
+		return []byte{0x1f}, nil
+	case "?":
+		return []byte{0x7f}, nil
+	}
+	if len(rest) == 1 {
+		c := rest[0]
+		if c >= 'a' && c <= 'z' {
+			return []byte{c - 'a' + 1}, nil
+		}
+	}
+	return nil, fmt.Errorf("unsupported control key %q", "Ctrl+"+rest)
+}
+
+// --- Stdio MCP server for `monkeymux mcp` ---
+
+type orchestratorMcpTool struct {
+	Name        string         `json:"name"`
+	Title       string         `json:"title"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type orchestratorToolOutcome struct {
+	Text    string
+	IsError bool
+}
+
+const orchestratorMcpInstructions = "MonkeyMux is the terminal multiplexer and agent workspace running on this machine. " +
+	"Use these tools to act as an orchestrator: inspect MonkeyMux sessions and windows, see live agent progress " +
+	"(working, blocked on permission/input, done, error, or idle), launch coding agents or shells in terminal or " +
+	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
+	"models and modes, read terminal screens or native ACP transcripts (incrementally with `cursor`/`since_cursor` " +
+	"or filtered with `pattern`), inject prompts or keys, broadcast prompts across windows, wait or register async " +
+	"watches (`watch_windows`) for native ACP wakeups, and alert the user's devices with `notify_user`. " +
+	"If MonkeySSH Agent Handoff (`monkeyssh` tools) is also available, use `monkeymux` for visible, persistent " +
+	"workspace windows and sessions the user can open, inspect, or take over (both terminal TUIs and native ACP " +
+	"chats), and use `monkeyssh` handoff for short-lived, self-contained background subtasks inside your own chat. " +
+	"Prefer `create_window` with `kind: \"acp\"` for supported agents when you want structured chat UI, model/mode " +
+	"control, and deterministic prompt delivery; use `kind: \"terminal\"` for TUI sessions or shell commands. " +
+	"Pending permission and elicitation prompts on native ACP windows are human-only: inspect them in `read_window` " +
+	"and alert the user with `notify_user` if needed. " +
+	"By default tools target the current MonkeyMux session (omit `session`), and `create_window` opens new windows " +
+	"in the background (`background: true`) so you do not disrupt the user's active view unless you set `background: false` " +
+	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`)."
+
+func orchestratorObjectSchema(required []string, properties map[string]any) map[string]any {
+	if required == nil {
+		required = []string{}
+	}
+	return map[string]any{
+		"type":                 "object",
+		"properties":           properties,
+		"required":             required,
+		"additionalProperties": false,
+	}
+}
+
+var orchestratorSessionParamSchema = map[string]any{
+	"type":        "string",
+	"description": "Optional MonkeyMux session name. Omit to target the current session (or the sole running session).",
+}
+
+var orchestratorWindowParamSchema = map[string]any{
+	"type": "string",
+	"description": "Target window: a window ID (e.g. \"@2\"), numeric index (e.g. \"1\"), window name, " +
+		"unique title/agent match, \"active\", or \"self\".",
+}
+
+var orchestratorMcpTools = []orchestratorMcpTool{
+	{
+		Name:  "list_sessions",
+		Title: "List MonkeyMux sessions",
+		Description: "List all running MonkeyMux sessions on this machine with their window counts, " +
+			"attached clients, active window, and which session is current.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"include_agents": map[string]any{
+				"type":        "boolean",
+				"description": "Also include which supported coding agent CLIs are installed on this machine.",
+			},
+		}),
+	},
+	{
+		Name:  "create_session",
+		Title: "Create a MonkeyMux session",
+		Description: "Start a new detached MonkeyMux session on this machine, optionally launching a " +
+			"coding agent or command in its initial window.",
+		InputSchema: orchestratorObjectSchema([]string{"session"}, map[string]any{
+			"session": map[string]any{
+				"type":        "string",
+				"description": "Name for the new MonkeyMux session.",
+			},
+			"name": map[string]any{
+				"type":        "string",
+				"description": "Optional label for the initial window.",
+			},
+			"cwd": map[string]any{
+				"type":        "string",
+				"description": "Optional starting working directory (absolute, ~-prefixed, or relative to your current window's directory).",
+			},
+			"agent": map[string]any{
+				"type":        "string",
+				"description": "Optional coding agent to launch in the initial window (e.g. \"claude\", \"codex\", \"copilot\", \"opencode\", \"antigravity\", \"cursor-agent\", \"pi\", \"hermes\", \"openclaw\", \"grok\", \"muse\").",
+			},
+			"agent_args": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional extra CLI arguments passed when launching `agent`.",
+			},
+			"yolo": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, include its auto-approve permission flags.",
+			},
+			"resume_session": map[string]any{
+				"type":        "string",
+				"description": "Optional prior agent session ID (from `list_recent_sessions`) to resume when launching `agent`.",
+			},
+			"continue_last": map[string]any{
+				"type":        "boolean",
+				"description": "Resume the agent's most recent conversation in `cwd` (mutually exclusive with `resume_session`).",
+			},
+			"command": map[string]any{
+				"type":        "string",
+				"description": "Optional shell command to run in the initial window (mutually exclusive with `agent` and `args`).",
+			},
+			"args": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional direct executable argv to run in the initial window (mutually exclusive with `agent` and `command`).",
+			},
+			"env": map[string]any{
+				"type":                 "object",
+				"additionalProperties": map[string]any{"type": "string"},
+				"description":          "Optional environment variables to set in the initial window.",
+			},
+			"cols": map[string]any{
+				"type":        "integer",
+				"minimum":     40,
+				"maximum":     400,
+				"description": "Initial detached terminal width in columns (default 140).",
+			},
+			"rows": map[string]any{
+				"type":        "integer",
+				"minimum":     12,
+				"maximum":     200,
+				"description": "Initial detached terminal height in rows (default 42).",
+			},
+			"prompt": map[string]any{
+				"type":        "string",
+				"description": "Optional initial prompt or command to inject once the initial window starts.",
+			},
+			"boot_timeout_seconds": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     60,
+				"description": "Maximum seconds to wait for a terminal window or agent TUI to settle before injecting `prompt` (default 15).",
+			},
+			"orchestrator_mcp": map[string]any{
+				"type":        "boolean",
+				"description": "Whether the launched agent receives MonkeyMux orchestrator MCP tools (default true). Set false for a leaf worker.",
+			},
+		}),
+	},
+	{
+		Name:  "kill_session",
+		Title: "Stop a MonkeyMux session",
+		Description: "Shut down a running MonkeyMux session and all of its windows. Refuses to stop " +
+			"your own current session unless `allow_self: true` is passed.",
+		InputSchema: orchestratorObjectSchema([]string{"session"}, map[string]any{
+			"session": map[string]any{
+				"type":        "string",
+				"description": "Name of the MonkeyMux session to stop.",
+			},
+			"allow_self": map[string]any{
+				"type":        "boolean",
+				"description": "Set true to allow stopping your own current session.",
+			},
+		}),
+	},
+	{
+		Name:  "list_available_agents",
+		Title: "List available coding agents",
+		Description: "List every coding agent MonkeyMux supports, whether its terminal CLI and native ACP " +
+			"provider are installed on PATH on this machine, its permission flags, whether terminal " +
+			"launches auto-inject orchestrator MCP tools, and whether session discovery/resume is supported.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{}),
+	},
+	{
+		Name:  "list_recent_sessions",
+		Title: "List recent agent sessions",
+		Description: "Discover recent coding agent sessions stored on this machine (Claude, Copilot, Codex, " +
+			"OpenCode, Antigravity, Cursor Agent, Muse, and Pi) so you can resume one with `create_window`.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"agent": map[string]any{
+				"type":        "string",
+				"description": "Optional agent ID to filter by (omit to query all agents that support session discovery).",
+			},
+			"cwd": map[string]any{
+				"type":        "string",
+				"description": "Working directory to search recent sessions for (defaults to your current window's cwd).",
+			},
+			"limit": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     100,
+				"description": "Maximum number of sessions to return, newest first (default 20).",
+			},
+		}),
+	},
+	{
+		Name:  "list_windows",
+		Title: "List windows and agent progress",
+		Description: "List all windows in a MonkeyMux session with live progress status (working, " +
+			"blocked on permission/input/auth, done, error, idle, or exited), agent identity, live ACP " +
+			"model/mode/subagents and pending approval details, working directory, notifications, and " +
+			"optional screen/transcript previews.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"include_preview": map[string]any{
+				"type":        "boolean",
+				"description": "Include the last few lines of terminal output or latest ACP message for every window.",
+			},
+			"preview_lines": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     20,
+				"description": "Number of preview lines per window when `include_preview` is true (default 5).",
+			},
+		}),
+	},
+	{
+		Name:  "create_window",
+		Title: "Create a window or launch an agent",
+		Description: "Create a new terminal or native ACP chat window in a MonkeyMux session running a " +
+			"shell, command, or coding agent. Opens in the background by default so the user's active " +
+			"window is not interrupted. Set `kind: \"acp\"` with `agent` to launch a native ACP chat " +
+			"window with structured UI, model/mode selection, and deterministic prompt delivery.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"create_session": map[string]any{
+				"type":        "boolean",
+				"description": "If true and `session` is not running yet, start it first.",
+			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"terminal", "acp"},
+				"description": "Window kind: \"terminal\" (default PTY window) or \"acp\" (native MonkeySSH ACP chat window; requires `agent`).",
+			},
+			"name": map[string]any{
+				"type":        "string",
+				"description": "Optional window label shown in MonkeyMux and MonkeySSH.",
+			},
+			"cwd": map[string]any{
+				"type":        "string",
+				"description": "Optional working directory (absolute, ~-prefixed, or relative to your current window's cwd; defaults to your current window's cwd).",
+			},
+			"agent": map[string]any{
+				"type":        "string",
+				"description": "Optional coding agent to launch (e.g. \"claude\", \"codex\", \"copilot\", \"opencode\", \"antigravity\", \"cursor-agent\", \"pi\", \"hermes\", \"openclaw\", \"grok\", \"muse\").",
+			},
+			"agent_args": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional extra CLI flags passed when launching `agent`.",
+			},
+			"yolo": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, pass its auto-approve permission flags when supported.",
+			},
+			"resume_session": map[string]any{
+				"type":        "string",
+				"description": "Optional prior agent session ID (from `list_recent_sessions`) to resume when launching `agent`.",
+			},
+			"continue_last": map[string]any{
+				"type":        "boolean",
+				"description": "Resume the agent's most recent conversation in `cwd` on terminal launches (mutually exclusive with `resume_session`).",
+			},
+			"model": map[string]any{
+				"type":        "string",
+				"description": "For `kind: \"acp\"`, optional model ID or display name to select after session setup.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"description": "For `kind: \"acp\"`, optional ACP mode ID or display name (e.g. \"plan\", \"code\", \"ask\").",
+			},
+			"thought_level": map[string]any{
+				"type":        "string",
+				"description": "For `kind: \"acp\"`, optional reasoning/thinking effort level.",
+			},
+			"config_options": map[string]any{
+				"type":        "object",
+				"description": "For `kind: \"acp\"`, optional map of additional ACP session config options to string or boolean values.",
+			},
+			"command": map[string]any{
+				"type":        "string",
+				"description": "Optional shell command to run in a terminal window (mutually exclusive with `agent` and `args`).",
+			},
+			"args": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional direct executable argv to run in a terminal window (mutually exclusive with `agent` and `command`).",
+			},
+			"env": map[string]any{
+				"type":                 "object",
+				"additionalProperties": map[string]any{"type": "string"},
+				"description":          "Optional environment variables to set in the new window.",
+			},
+			"cols": map[string]any{
+				"type":        "integer",
+				"minimum":     40,
+				"maximum":     400,
+				"description": "Initial detached session width in columns when `create_session` starts a new session (default 140).",
+			},
+			"rows": map[string]any{
+				"type":        "integer",
+				"minimum":     12,
+				"maximum":     200,
+				"description": "Initial detached session height in rows when `create_session` starts a new session (default 42).",
+			},
+			"prompt": map[string]any{
+				"type":        "string",
+				"description": "Optional initial prompt or command to send once the window is ready.",
+			},
+			"boot_timeout_seconds": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     60,
+				"description": "Maximum seconds to wait for a terminal window or agent TUI to settle before injecting `prompt` (default 15).",
+			},
+			"background": map[string]any{
+				"type":        "boolean",
+				"description": "Keep the currently active window selected (default true). Pass false to switch to the new window immediately.",
+			},
+			"orchestrator_mcp": map[string]any{
+				"type":        "boolean",
+				"description": "Whether a launched agent receives MonkeyMux orchestrator MCP tools (default true). Set false for a leaf worker.",
+			},
+		}),
+	},
+	{
+		Name:  "configure_window",
+		Title: "Configure a native ACP window",
+		Description: "Switch the model, mode, thought level, or ACP config options of a running native " +
+			"ACP chat window. Call `read_window` first to inspect available options.",
+		InputSchema: orchestratorObjectSchema([]string{"window"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"model": map[string]any{
+				"type":        "string",
+				"description": "Model ID or display name to select.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"description": "Mode ID or display name to select (e.g. \"plan\", \"code\", \"ask\").",
+			},
+			"thought_level": map[string]any{
+				"type":        "string",
+				"description": "Reasoning/thinking effort level to select.",
+			},
+			"config_options": map[string]any{
+				"type":        "object",
+				"description": "Map of ACP session config option IDs or names to string or boolean values.",
+			},
+		}),
+	},
+	{
+		Name:  "resize_window",
+		Title: "Resize a detached session or background window",
+		Description: "Resize the PTY viewport (columns and rows) of a detached MonkeyMux session or " +
+			"a background terminal window. Refuses to override the active window's viewport while an " +
+			"interactive client is attached.",
+		InputSchema: orchestratorObjectSchema([]string{"cols", "rows"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"cols": map[string]any{
+				"type":        "integer",
+				"minimum":     20,
+				"maximum":     500,
+				"description": "New width in columns (20..500).",
+			},
+			"rows": map[string]any{
+				"type":        "integer",
+				"minimum":     5,
+				"maximum":     250,
+				"description": "New height in rows (5..250).",
+			},
+		}),
+	},
+	{
+		Name:  "select_window",
+		Title: "Switch active window",
+		Description: "Switch the active MonkeyMux window across all attached clients (including MonkeySSH). " +
+			"Accepts a window ID (\"@2\"), index (\"1\"), name, \"next\", \"previous\", or \"last\".",
+		InputSchema: orchestratorObjectSchema([]string{"window"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window": map[string]any{
+				"type":        "string",
+				"description": "Target window ID (\"@2\"), index (\"1\"), name, \"next\", \"previous\", or \"last\".",
+			},
+		}),
+	},
+	{
+		Name:  "rename_window",
+		Title: "Rename a window",
+		Description: "Rename a MonkeyMux window. Updates all attached clients immediately. Defaults to " +
+			"your own window if `window` is omitted.",
+		InputSchema: orchestratorObjectSchema([]string{"name"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"name": map[string]any{
+				"type":        "string",
+				"description": "New window label.",
+			},
+		}),
+	},
+	{
+		Name:  "close_window",
+		Title: "Close a window",
+		Description: "Close a MonkeyMux terminal window or stop a native ACP chat window. Refuses to " +
+			"close your own window unless `allow_self: true` is set.",
+		InputSchema: orchestratorObjectSchema([]string{"window"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"allow_self": map[string]any{
+				"type":        "boolean",
+				"description": "Set true to allow closing your own window.",
+			},
+		}),
+	},
+	{
+		Name:  "read_window",
+		Title: "Read window output and status",
+		Description: "Read a window's current plain-text terminal screen and scrollback (or a native " +
+			"ACP window's live bridge status, recent transcript, pending permission/input prompt details, " +
+			"available models/modes/config options, and active subagents). Returns a `cursor` that you " +
+			"can pass back as `since_cursor` for incremental polling, and supports regex filtering via `pattern`.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"lines": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     1000,
+				"description": "Maximum tail lines (or ACP transcript items) to return (default 120).",
+			},
+			"include_scrollback": map[string]any{
+				"type":        "boolean",
+				"description": "Include main-screen scrollback above the visible terminal grid (default true).",
+			},
+			"screen_only": map[string]any{
+				"type":        "boolean",
+				"description": "Return only the currently visible terminal viewport without scrollback.",
+			},
+			"max_chars": map[string]any{
+				"type":        "integer",
+				"minimum":     256,
+				"maximum":     100000,
+				"description": "Maximum characters of screen or transcript text to return (default 24000).",
+			},
+			"since_cursor": map[string]any{
+				"type":        "string",
+				"description": "Cursor returned by an earlier `read_window` call. When unchanged, returns `unchanged: true` with empty output; on native ACP windows, returns only new/updated transcript items.",
+			},
+			"pattern": map[string]any{
+				"type":        "string",
+				"description": "Optional Go regular expression to filter returned terminal lines or ACP transcript items.",
+			},
+			"context_lines": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     5,
+				"description": "Number of surrounding context lines around each terminal `pattern` match (default 0).",
+			},
+		}),
+	},
+	{
+		Name:  "send_prompt",
+		Title: "Inject a prompt or command",
+		Description: "Inject a prompt or command into a terminal window (automatically using bracketed " +
+			"paste when the TUI supports it, followed by Enter when `submit` is true) or into a native " +
+			"ACP chat window. Optionally wait for progress or a reply.",
+		InputSchema: orchestratorObjectSchema([]string{"window", "text"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"text": map[string]any{
+				"type":        "string",
+				"description": "Prompt text or command to inject.",
+			},
+			"submit": map[string]any{
+				"type":        "boolean",
+				"description": "For terminal windows, press Enter after inserting `text` (default true). Native ACP windows always submit.",
+			},
+			"bracketed_paste": map[string]any{
+				"type":        "boolean",
+				"description": "Override bracketed-paste framing for terminal windows. Omit to auto-detect from the terminal's mode 2004 state.",
+			},
+			"wait_seconds": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     60,
+				"description": "Optional seconds (0..60) to wait for a response or idle/blocked state before returning.",
+			},
+		}),
+	},
+	{
+		Name:  "send_keys",
+		Title: "Send keys or shortcuts",
+		Description: "Send named keys, control shortcuts, or literal text to a terminal window (e.g. " +
+			"\"Ctrl+C\", \"Escape\", \"Shift+Tab\", \"Up\", \"Down\", \"Enter\", \"y\"). On a native " +
+			"ACP window, sending \"Ctrl+C\" or \"Escape\" cancels the active turn.",
+		InputSchema: orchestratorObjectSchema([]string{"window", "keys"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"keys": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"minItems":    1,
+				"maxItems":    128,
+				"description": "Ordered sequence of named keys (\"Enter\", \"Tab\", \"Shift+Tab\", \"Escape\", \"Up\", \"Down\", \"Left\", \"Right\", \"Backspace\", \"Space\", \"Ctrl+C\", \"Ctrl+D\", \"Alt+x\", \"F1\"..\"F12\") or literal text.",
+			},
+			"delay_ms": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     2000,
+				"description": "Optional delay in milliseconds between entries in `keys` (default 25).",
+			},
+		}),
+	},
+	{
+		Name:  "broadcast_prompt",
+		Title: "Broadcast a prompt to multiple windows",
+		Description: "Send the same prompt or command to multiple windows at once. Pass `[\"*\"]` or " +
+			"`[\"all\"]` in `windows` to target every window in the session except your own.",
+		InputSchema: orchestratorObjectSchema([]string{"windows", "text"}, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"windows": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"minItems":    1,
+				"description": "List of window IDs, indices, or names, or [\"*\"] / [\"all\"] for every non-self window.",
+			},
+			"text": map[string]any{
+				"type":        "string",
+				"description": "Prompt text or command to send to each target window.",
+			},
+			"submit": map[string]any{
+				"type":        "boolean",
+				"description": "Press Enter after inserting `text` on terminal windows (default true).",
+			},
+			"bracketed_paste": map[string]any{
+				"type":        "boolean",
+				"description": "Override bracketed-paste framing on terminal windows (omit for auto-detect).",
+			},
+		}),
+	},
+	{
+		Name:  "wait_for_windows",
+		Title: "Wait for windows to reach a state",
+		Description: "Monitor one or more windows and return as soon as ANY (default) or ALL of them " +
+			"finish working, become idle, block on a permission/question prompt, match a regex pattern, " +
+			"produce new output/status changes, or close.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"session": orchestratorSessionParamSchema,
+			"windows": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Window IDs, indices, or names to watch. Omit to watch all windows except your own.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"enum":        []string{"any", "all"},
+				"description": "Return when \"any\" (default) or \"all\" watched windows satisfy `condition`.",
+			},
+			"condition": map[string]any{
+				"type": "string",
+				"enum": []string{"idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed"},
+				"description": "Condition to wait for: \"idle_or_blocked\" (default: finished/idle/error/blocked/closed), " +
+					"\"idle\" (finished/idle without blocking), \"blocked\" (waiting for permission/input/auth or notification), " +
+					"\"pattern\" (screen/transcript matches regex `pattern`), \"changed\" (new output or status change), or \"closed\".",
+			},
+			"pattern": map[string]any{
+				"type":        "string",
+				"description": "Go regular expression to match against window output/transcript when `condition` is \"pattern\".",
+			},
+			"quiet_seconds": map[string]any{
+				"type":        "number",
+				"minimum":     0.5,
+				"maximum":     30,
+				"description": "Seconds of output silence after activity before a non-OSC-7501 terminal window counts as idle (default 2.0).",
+			},
+			"timeout_seconds": map[string]any{
+				"type":        "number",
+				"minimum":     1,
+				"maximum":     300,
+				"description": "Maximum seconds to wait before returning current window states with `timedOut: true` (default 30).",
+			},
+			"include_preview": map[string]any{
+				"type":        "boolean",
+				"description": "Include screen or transcript tail previews in the returned statuses (default true).",
+			},
+		}),
+	},
+	{
+		Name:  "watch_windows",
+		Title: "Register a non-blocking window watch",
+		Description: "For native ACP orchestrators, register a non-blocking background watch on one or " +
+			"more windows and return immediately. When the watch triggers (or times out), MonkeyMux wakes " +
+			"your chat automatically with a status summary (and optionally pushes a mobile notification). " +
+			"Use `action: \"list\"` or `action: \"cancel\"` to inspect or cancel active watches.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"action": map[string]any{
+				"type":        "string",
+				"enum":        []string{"start", "list", "cancel"},
+				"description": "Watch action: \"start\" (default), \"list\", or \"cancel\".",
+			},
+			"watch_id": map[string]any{
+				"type":        "string",
+				"description": "Watch ID to cancel when `action` is \"cancel\" (or \"*\" to cancel all watches).",
+			},
+			"session": orchestratorSessionParamSchema,
+			"windows": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Window IDs, indices, or names to watch when `action` is \"start\". Omit to watch all windows except your own.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"enum":        []string{"any", "all"},
+				"description": "Trigger when \"any\" (default) or \"all\" watched windows satisfy `condition`.",
+			},
+			"condition": map[string]any{
+				"type":        "string",
+				"enum":        []string{"idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed"},
+				"description": "Condition to watch for (default \"idle_or_blocked\").",
+			},
+			"pattern": map[string]any{
+				"type":        "string",
+				"description": "Go regular expression when `condition` is \"pattern\".",
+			},
+			"quiet_seconds": map[string]any{
+				"type":        "number",
+				"minimum":     0.5,
+				"maximum":     30,
+				"description": "Seconds of output silence before a non-OSC-7501 terminal window counts as idle (default 2.0).",
+			},
+			"timeout_seconds": map[string]any{
+				"type":        "number",
+				"minimum":     5,
+				"maximum":     3600,
+				"description": "Maximum seconds to keep the watch active before waking with `timedOut: true` (default 600).",
+			},
+			"notify_user": map[string]any{
+				"type":        "boolean",
+				"description": "Also send an encrypted push notification to registered MonkeySSH devices when this watch triggers.",
+			},
+		}),
+	},
+	{
+		Name:  "notify_user",
+		Title: "Send a push notification to the user",
+		Description: "Send an encrypted push notification through MonkeyMux to the user's registered " +
+			"MonkeySSH mobile/desktop devices, linking directly to the target window or session. Respects " +
+			"the user's registered devices, notification category preferences, active view suppression, and " +
+			"hourly rate limits.",
+		InputSchema: orchestratorObjectSchema([]string{"message"}, map[string]any{
+			"message": map[string]any{
+				"type":        "string",
+				"description": "Short notification summary shown on the user's device (clipped cleanly to 64 characters).",
+			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"alert", "finished", "input"},
+				"description": "Notification urgency/category: \"alert\" (default), \"finished\" (batch/work completed), or \"input\" (needs a decision or approval).",
+			},
+			"session": orchestratorSessionParamSchema,
+			"window":  orchestratorWindowParamSchema,
+			"force": map[string]any{
+				"type":        "boolean",
+				"description": "Deliver even if a device appears to be currently viewing the target window (still obeys opt-in preferences and rate limits).",
+			},
+		}),
+	},
+}
+
+func resolveOrchestratorMcpClientConfig(
+	explicitSocket string,
+	explicitSession string,
+	explicitWindow string,
+	explicitToken string,
+	explicitBridgeID string,
+	getenv func(string) string,
+) (socket, session, windowID, windowToken, bridgeID string) {
+	explicitSocket = strings.TrimSpace(explicitSocket)
+	explicitSession = strings.TrimSpace(explicitSession)
+	explicitWindow = strings.TrimSpace(explicitWindow)
+	explicitToken = strings.TrimSpace(explicitToken)
+	explicitBridgeID = strings.TrimSpace(explicitBridgeID)
+	envSession := strings.TrimSpace(getenv(orchestratorSessionEnvVar))
+	// Only inherit ambient session/socket/window identity from the environment
+	// when --session was omitted or matches the caller's own session.
+	inheritEnv := explicitSession == "" || (envSession != "" && explicitSession == envSession)
+	if !inheritEnv {
+		return explicitSocket, explicitSession, explicitWindow, explicitToken, explicitBridgeID
+	}
+	return firstNonEmptyString(explicitSocket, strings.TrimSpace(getenv(orchestratorSocketEnvVar))),
+		firstNonEmptyString(explicitSession, envSession),
+		firstNonEmptyString(explicitWindow, strings.TrimSpace(getenv(orchestratorWindowIDEnvVar))),
+		firstNonEmptyString(explicitToken, strings.TrimSpace(getenv(orchestratorWindowTokenEnvVar))),
+		explicitBridgeID
+}
+
+func orchestratorMcpCommand(args []string) {
+	fs := flag.NewFlagSet(orchestratorMcpSubcommand, flag.ExitOnError)
+	socket := fs.String("socket", "", "MonkeyMux session socket path")
+	session := fs.String("session", "", "MonkeyMux session name")
+	windowID := fs.String("window", "", "Caller window ID")
+	windowToken := fs.String("window-token", "", "Caller window identity token")
+	bridgeID := fs.String("bridge-id", "", "Caller native ACP bridge ID")
+	sessionScope := fs.String("session-scope", "", "Caller ACP session scope token")
+	_ = fs.Parse(args)
+	if fs.NArg() != 0 {
+		os.Exit(2)
+	}
+	sock, sess, win, tok, bridge := resolveOrchestratorMcpClientConfig(
+		*socket,
+		*session,
+		*windowID,
+		*windowToken,
+		*bridgeID,
+		os.Getenv,
+	)
+	client := newOrchestratorClient(sock, sess, win, tok)
+	client.bridgeID = bridge
+	client.sessionScope = strings.TrimSpace(*sessionScope)
+	if err := runOrchestratorMcpServer(os.Stdin, os.Stdout, client.callTool); err != nil {
+		os.Exit(1)
+	}
+}
+
+func setHostOrchestratorMcpPolicy(enabled bool) error {
+	dir, dirErr := runtimeDirectory()
+	var writeErr error
+	if dirErr != nil {
+		writeErr = dirErr
+	} else {
+		writeErr = writeOrchestratorMcpPolicy(dir, enabled)
+	}
+	// Never enable live servers/bridges if persisting the host policy failed;
+	// on a failed deny, still propagate fail-closed state to running processes.
+	if writeErr != nil && enabled {
+		return writeErr
+	}
+	value := enabled
+	if sessions, err := listRunningSessions(); err == nil {
+		for _, info := range sessions {
+			if info.name == "" {
+				continue
+			}
+			conn, enc, dec, _, dialErr := dialControlClient(info.name)
+			if dialErr != nil {
+				continue
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = sendControlRequest(enc, dec, controlMessage{
+				ID:              "set-policy",
+				Type:            "set_orchestrator_mcp",
+				OrchestratorMcp: &value,
+			}, "failed to update orchestrator policy")
+			_ = conn.Close()
+		}
+	}
+	if bridgeIDs, err := listAcpBridgeIDs(); err == nil {
+		for _, id := range bridgeIDs {
+			conn, dialErr := dialAcpBridge(id)
+			if dialErr != nil {
+				continue
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version:         acpBridgeProtocolVersion,
+				Type:            "command",
+				Command:         acpOrchestratorSetPolicyCommand,
+				OrchestratorMcp: &value,
+			})
+			_, _ = readAcpWireFrame(bufio.NewReader(conn))
+			_ = conn.Close()
+		}
+	}
+	return writeErr
+}
+
+func setOrchestratorMcpCommand(args []string) {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: monkeymux set-orchestrator-mcp on|off")
+		os.Exit(2)
+	}
+	parsed, err := parseOrchestratorMcpFlag(args[0])
+	if err != nil || parsed == nil {
+		fmt.Fprintf(os.Stderr, "invalid orchestrator policy value %q (expected on or off)\n", args[0])
+		os.Exit(2)
+	}
+	if err := setHostOrchestratorMcpPolicy(*parsed); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to update orchestrator policy: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// runOrchestratorMcpServer speaks MCP over newline-delimited JSON-RPC on
+// stdin/stdout until input closes. Tool calls run concurrently and respect
+// notifications/cancelled.
+func runOrchestratorMcpServer(
+	in io.Reader,
+	out io.Writer,
+	call func(ctx context.Context, tool string, args json.RawMessage) orchestratorToolOutcome,
+) error {
+	var writeMu sync.Mutex
+	write := func(id json.RawMessage, key string, value any) {
+		data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, key: value})
+		if err != nil {
+			return
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_, _ = out.Write(append(data, '\n'))
+	}
+	fail := func(id json.RawMessage, code int, message string) {
+		write(id, "error", map[string]any{"code": code, "message": message})
+	}
+
+	ctx, cancelAll := context.WithCancel(context.Background())
+	defer cancelAll()
+	var callsMu sync.Mutex
+	calls := map[string]context.CancelFunc{}
+	var running sync.WaitGroup
+	defer running.Wait()
+	defer cancelAll()
+
+	reader := bufio.NewReaderSize(in, 64*1024)
+	for {
+		line, err := readOrchestratorMcpLine(reader)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var message struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(line, &message) != nil {
+			fail(json.RawMessage(`null`), -32700, "parse error")
+			continue
+		}
+		hasID := len(message.ID) > 0 && string(message.ID) != "null"
+		switch message.Method {
+		case "initialize":
+			var params struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			_ = json.Unmarshal(message.Params, &params)
+			version := handoffMcpProtocolVersions[0]
+			if slices.Contains(handoffMcpProtocolVersions, params.ProtocolVersion) {
+				version = params.ProtocolVersion
+			}
+			write(message.ID, "result", map[string]any{
+				"protocolVersion": version,
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo": map[string]any{
+					"name":    orchestratorMcpServerName,
+					"title":   "MonkeyMux orchestrator",
+					"version": monkeyMuxVersion,
+				},
+				"instructions": orchestratorMcpInstructions,
+			})
+		case "notifications/initialized":
+			// Standard MCP client ready notification; no reply.
+		case "ping":
+			if hasID {
+				write(message.ID, "result", map[string]any{})
+			}
+		case "tools/list":
+			if hasID {
+				write(message.ID, "result", map[string]any{"tools": orchestratorMcpTools})
+			}
+		case "tools/call":
+			var params struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			if json.Unmarshal(message.Params, &params) != nil ||
+				!slices.ContainsFunc(orchestratorMcpTools, func(tool orchestratorMcpTool) bool {
+					return tool.Name == params.Name
+				}) {
+				if hasID {
+					fail(message.ID, -32602, "unknown tool")
+				}
+				continue
+			}
+			if !hasID {
+				continue
+			}
+			key := string(message.ID)
+			callCtx, cancel := context.WithCancel(ctx)
+			callsMu.Lock()
+			calls[key] = cancel
+			callsMu.Unlock()
+			running.Add(1)
+			go func() {
+				defer running.Done()
+				outcome := call(callCtx, params.Name, params.Arguments)
+				cancelled := callCtx.Err() != nil
+				callsMu.Lock()
+				delete(calls, key)
+				callsMu.Unlock()
+				cancel()
+				if cancelled {
+					return
+				}
+				write(message.ID, "result", map[string]any{
+					"content": []map[string]any{{"type": "text", "text": outcome.Text}},
+					"isError": outcome.IsError,
+				})
+			}()
+		case "notifications/cancelled":
+			var params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(message.Params, &params) == nil {
+				callsMu.Lock()
+				cancel := calls[string(params.RequestID)]
+				callsMu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+		default:
+			if hasID {
+				fail(message.ID, -32601, "method not found")
+			}
+		}
+	}
+}
+
+func readOrchestratorMcpLine(reader *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > orchestratorMcpMaxLineBytes {
+			return nil, errors.New("MCP message exceeds limit")
+		}
+		if err == nil {
+			return line, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return line, nil
+		}
+		return nil, err
+	}
+}

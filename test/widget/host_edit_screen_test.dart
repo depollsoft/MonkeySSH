@@ -67,6 +67,8 @@ Host _testHost({
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 Snippet _testSnippet({
@@ -890,6 +892,68 @@ void main() {
       expect(inserted.notifyShellNotifications.value, isFalse);
       expect(inserted.notifyWindowAlerts.value, isTrue);
     });
+
+    testWidgets(
+      'agent handoff and workspace orchestrator default off and persist per host',
+      (tester) async {
+        final harness = await _pumpHostCreateScreen(tester);
+        await _fillRequiredHostFields(tester);
+        await _selectStartupMode(tester, 'MonkeyMux');
+
+        final handoff = find.byKey(const ValueKey('host-agent-handoff'));
+        final orchestrator = find.byKey(
+          const ValueKey('host-agent-orchestrator'),
+        );
+        await tester.scrollUntilVisible(
+          handoff,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.ensureVisible(handoff);
+        await tester.pump();
+        expect(tester.widget<SwitchListTile>(handoff).value, isFalse);
+        await tester.tap(handoff);
+        await tester.pump();
+
+        await tester.scrollUntilVisible(
+          orchestrator,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.ensureVisible(orchestrator);
+        await tester.pump();
+        expect(tester.widget<SwitchListTile>(orchestrator).value, isFalse);
+        expect(
+          find.byKey(const ValueKey('host-agents-monkeymux-note')),
+          findsNothing,
+        );
+        await tester.tap(orchestrator);
+        await tester.pump();
+
+        await _tapBottomSave(tester);
+        final inserted = harness.hostRepository.insertedHost!;
+        expect(inserted.agentHandoff.value, isTrue);
+        expect(inserted.agentOrchestrator.value, isTrue);
+      },
+    );
+
+    testWidgets(
+      'agents section shows MonkeyMux note when host does not use MonkeyMux',
+      (tester) async {
+        await _pumpHostCreateScreen(tester);
+        await _fillRequiredHostFields(tester);
+        final note = find.byKey(const ValueKey('host-agents-monkeymux-note'));
+        await tester.scrollUntilVisible(
+          note,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(note, findsOneWidget);
+
+        await _selectStartupMode(tester, 'MonkeyMux');
+        expect(note, findsNothing);
+      },
+    );
 
     testWidgets('scrolls to missing tmux session when saving tmux startup', (
       tester,

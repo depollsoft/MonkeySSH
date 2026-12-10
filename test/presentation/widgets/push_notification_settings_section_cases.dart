@@ -66,6 +66,8 @@ Host _host(int id, String label) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 Future<_FakeController> _pump(

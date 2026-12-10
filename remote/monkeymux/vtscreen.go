@@ -1127,6 +1127,30 @@ func (s *terminalScreen) TextRows() []string {
 	return rows
 }
 
+// PlainTextLines returns plain text rows for the active grid, optionally
+// preceded by main-screen scrollback lines when not on the alternate screen.
+func (s *terminalScreen) PlainTextLines(includeScrollback bool) []string {
+	if s == nil {
+		return nil
+	}
+	var out []string
+	if includeScrollback && !s.altActive && s.scrollback.len() > 0 {
+		out = make([]string, 0, s.scrollback.len()+s.height)
+		var decoder vtLineDecoder
+		scratch := make([]vtCell, s.width)
+		for i := range s.scrollback.len() {
+			scratch = s.scrollback.at(i).decodeInto(&decoder, s.width, scratch)
+			out = append(out, vtRowText(scratch))
+		}
+	} else {
+		out = make([]string, 0, s.height)
+	}
+	for _, row := range s.grid().rows {
+		out = append(out, vtRowText(row))
+	}
+	return out
+}
+
 func vtRowText(row []vtCell) string {
 	buf := make([]rune, 0, len(row))
 	end := len(row)

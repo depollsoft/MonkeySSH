@@ -33,6 +33,8 @@ Host _host({int? keyId, String? password = 'secret', DateTime? connected}) =>
       notifyWindowAlerts: true,
       notifyShellNotifications: true,
       pushWhenClosed: true,
+      agentHandoff: false,
+      agentOrchestrator: false,
     );
 
 HostSetupChecklist _checklist({

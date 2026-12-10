@@ -66,6 +66,8 @@ Host _host() => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 void main() {

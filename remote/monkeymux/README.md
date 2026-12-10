@@ -419,6 +419,81 @@ reports none in flight:
 {"jsonrpc":"2.0","method":"monkeyssh/host/prompt","params":{"sessionId":"...","prompt":[{"type":"text","text":"..."}]}}
 ```
 
+### Orchestrator MCP server
+
+`monkeymux mcp` runs a stdio MCP server (server name `monkeymux`) that lets any
+agent inspect and control MonkeyMux sessions, terminal windows, and native ACP
+chat windows on the same host. One primary session can start worker windows,
+launch coding agents, watch their live progress, read their output or
+transcripts, send prompts or keystrokes, switch windows, and close windows when
+done.
+
+MonkeyMux injects this MCP server automatically into both native ACP chats and
+wrapped terminal agent launches:
+
+- **Native ACP bridges.** Every bridge started inside a MonkeyMux session
+  injects `monkeymux` into `mcpServers` on `session/new`, `session/load`,
+  `session/resume`, and `session/fork` (including `builtin:any-agent` and all
+  backed ACP adapters). Delegated child handoff bridges stay excluded.
+- **Terminal agent launches.** Every window sets `MONKEYMUX_SESSION`,
+  `MONKEYMUX_SOCKET`, and `MONKEYMUX_WINDOW_TOKEN` in its environment. Wrapped
+  launches (`monkeymux agent-launch`) inject `monkeymux` for Claude Code
+  (`--mcp-config`), Copilot CLI (`--additional-mcp-config`), Codex
+  (`-c mcp_servers.monkeymux=...`), OpenCode (`OPENCODE_CONFIG_CONTENT`), and
+  Cursor Agent (`.mcp.json` in the launch plugin directory).
+- **Direct CLI.** Any other agent can register `monkeymux mcp` directly. It
+  reads `MONKEYMUX_SOCKET`, `MONKEYMUX_SESSION`, `MONKEYMUX_WINDOW_ID`, and
+  `MONKEYMUX_WINDOW_TOKEN` from the environment, accepts explicit `--socket`,
+  `--session`, and `--window` flags, and falls back to the sole running session
+  when only one exists.
+- **Opt-in / per-host control.** MonkeySSH configures this per host (off by
+  default) via `monkeymux attach --orchestrator-mcp on|off`, ACP attach `hello`
+  handshakes (`orchestratorMcp`), and live `set_orchestrator_mcp` control
+  updates, persisted in the host's runtime directory
+  (`orchestrator-mcp-policy.json`). Toggling it on or off takes effect
+  immediately across all sessions on that host (including detached sessions,
+  already-open terminal windows, already-running `monkeymux mcp` processes, and
+  live or upgrade-restored native ACP bridges). Standalone CLI users can also
+  set `MONKEYMUX_ORCHESTRATOR_MCP=0` in the environment or pass
+  `orchestrator_mcp: false` to `create_window` / `create_session` for leaf
+  workers (terminal or native ACP).
+
+Tools exposed by `monkeymux mcp`:
+
+- `list_sessions`, `create_session`, `kill_session` for session management
+  (including optional `cols`/`rows` detached viewport sizing).
+- `list_available_agents` to check installed coding agents, their terminal and
+  native ACP capabilities, auto-MCP injection, and YOLO support, plus
+  `list_recent_sessions` to discover recent resumable sessions on the host.
+- `list_windows` for unified per-window progress across terminal windows (OSC
+  7501 program status, OSC 9;4 progress, background notifications, idle time)
+  and native ACP windows (in-flight turns, active subagents with names/states,
+  current model/mode/config options, and pending permission/elicitation prompt
+  details), plus optional output previews.
+- `create_window` to open a terminal window (`kind: "terminal"`, default) or
+  initialized native ACP window (`kind: "acp"`), in the background by default,
+  with optional `yolo`, `resume_session` / `continue_last`, `model`, `mode`,
+  `thought_level`, `config_options`, `cols`/`rows`, `env`, `cwd`,
+  `orchestrator_mcp`, and initial `prompt`.
+- `configure_window` (switch `model`, `mode`, `thought_level`, or
+  `config_options` on a live native ACP window), `resize_window` (set explicit
+  terminal `cols`/`rows`), `select_window`, `rename_window`, and `close_window`
+  (closing the caller's own window requires `allow_self: true`).
+- `read_window` for plain-text terminal screen/scrollback or native ACP
+  status, options, subagents, pending requests, and transcript items, with
+  incremental `since_cursor` deltas and regex `pattern` filtering.
+- `send_prompt` (auto-frames bracketed paste on terminals with DEC mode 2004
+  enabled, or sends `hostPrompt` on native ACP windows, with optional
+  `wait_seconds`), `send_keys` (named keys, control shortcuts, or `session/cancel`
+  on native ACP windows), and `broadcast_prompt`.
+- `wait_for_windows` (blocking wait for `any` or `all` target windows to settle
+  idle, block on a permission or question, match a regex pattern, emit new
+  activity, or close), `watch_windows` (asynchronous background watch for
+  native ACP orchestrators that wakes the calling chat with a MonkeySSH host
+  prompt when matched or timed out), and `notify_user` (explicit E2EE push
+  notification to registered MonkeySSH devices, respecting per-device
+  preferences, attendance suppression, and rate budgets).
+
 ### Any-agent chat
 
 A bridge started with provider id `builtin:any-agent` runs `monkeymux acp-any`

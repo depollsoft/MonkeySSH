@@ -1,0 +1,1524 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
+)
+
+const (
+	orchestratorMaxActiveWatches    = 16
+	orchestratorDefaultWatchTimeout = 600.0
+	orchestratorMaxWatchTimeout     = 3600.0
+	orchestratorWatchWakeMaxPreview = 240
+	orchestratorAcpInitTimeout      = 45 * time.Second
+	orchestratorAcpConfigureTimeout = 20 * time.Second
+)
+
+// --- ACP session option configuration (configure_window) ---
+
+type acpOrchestratorConfigureRequest struct {
+	SessionID     string                     `json:"sessionId,omitempty"`
+	Model         string                     `json:"model,omitempty"`
+	ThoughtLevel  string                     `json:"thoughtLevel,omitempty"`
+	Mode          string                     `json:"mode,omitempty"`
+	ConfigOptions map[string]json.RawMessage `json:"configOptions,omitempty"`
+}
+
+type acpOrchestratorConfigureResponse struct {
+	SessionID string                          `json:"sessionId"`
+	Options   *orchestratorAcpOptionsSnapshot `json:"options,omitempty"`
+}
+
+func (b *acpBridge) waitOptionsUpdate(ctx context.Context, beforeSeq uint64) bool {
+	b.mu.Lock()
+	if b.optionsSeq > beforeSeq {
+		b.mu.Unlock()
+		return true
+	}
+	if handoffModelUpdateWait <= 0 {
+		b.mu.Unlock()
+		return false
+	}
+	timer := time.NewTimer(handoffModelUpdateWait)
+	defer timer.Stop()
+	for {
+		ch := b.optionsUpdateCh
+		if ch == nil {
+			ch = make(chan struct{})
+			b.optionsUpdateCh = ch
+		}
+		b.mu.Unlock()
+		select {
+		case <-ch:
+		case <-timer.C:
+			b.mu.Lock()
+			updated := b.optionsSeq > beforeSeq
+			b.mu.Unlock()
+			return updated
+		case <-ctx.Done():
+			return false
+		case <-b.done:
+			return false
+		}
+		b.mu.Lock()
+		if b.optionsSeq > beforeSeq {
+			b.mu.Unlock()
+			return true
+		}
+	}
+}
+
+func (b *acpBridge) applyOrchestratorSessionOptions(
+	ctx context.Context,
+	sessionID string,
+	opts handoffTurnOptions,
+) error {
+	b.mu.Lock()
+	label := cmp.Or(strings.TrimSpace(b.provider), "agent")
+	isV2 := b.isAcpV2Locked()
+	b.mu.Unlock()
+
+	applySelectConfig := func(kindSingular string, spec handoffSelectSpec, targetID string, beforeSeq uint64) error {
+		params := map[string]any{
+			"sessionId": sessionID,
+			"configId":  spec.optionID,
+			"value":     targetID,
+		}
+		if isV2 {
+			params["type"] = "id"
+		}
+		raw, err := b.hostRequest(ctx, "session/set_config_option", params)
+		if err != nil {
+			return errors.New(handoffOptionSwitchProblem(label, kindSingular, targetID, err))
+		}
+		var reported string
+		var answer struct {
+			ConfigOptions []json.RawMessage `json:"configOptions"`
+		}
+		if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
+			b.mu.Lock()
+			if b.sessionOptions == nil {
+				b.sessionOptions = map[string]handoffSessionOptions{}
+			}
+			cur := b.sessionOptions[sessionID]
+			cur.mergeConfigOptions(answer.ConfigOptions)
+			b.sessionOptions[sessionID] = cur
+			b.mu.Unlock()
+			if strVal, _, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, spec.optionID); ok && !isBool {
+				reported = strings.TrimSpace(strVal)
+			}
+		}
+		if reported == "" {
+			b.waitOptionsUpdate(ctx, beforeSeq)
+			b.mu.Lock()
+			cur := b.sessionOptions[sessionID]
+			if found, _ := cur.findConfigOption(spec.optionID); found != nil && found.kind == "select" {
+				reported = strings.TrimSpace(found.currentStr)
+			}
+			b.mu.Unlock()
+		}
+		if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {
+			return errors.New(problem)
+		}
+		b.mu.Lock()
+		if b.sessionOptions == nil {
+			b.sessionOptions = map[string]handoffSessionOptions{}
+		}
+		cur := b.sessionOptions[sessionID]
+		cur.setSelectCurrent(spec.optionID, cmp.Or(reported, targetID))
+		b.sessionOptions[sessionID] = cur
+		b.mu.Unlock()
+		return nil
+	}
+
+	if opts.model != "" {
+		b.mu.Lock()
+		spec := b.sessionOptions[sessionID].modelSpec()
+		beforeSeq := b.optionsSeq
+		b.mu.Unlock()
+		targetID, problem := resolveHandoffSelectOption(label, "model", "models", spec.options, opts.model)
+		if problem != "" {
+			return errors.New(problem)
+		}
+		if targetID != spec.current {
+			if spec.optionID != "" {
+				if err := applySelectConfig("model", spec, targetID, beforeSeq); err != nil {
+					return err
+				}
+			} else {
+				if isV2 && !spec.hasLegacy {
+					return fmt.Errorf("%s does not support selecting a model", label)
+				}
+				raw, err := b.hostRequest(ctx, "session/set_model", map[string]string{
+					"sessionId": sessionID,
+					"modelId":   targetID,
+				})
+				if err != nil {
+					return errors.New(handoffOptionSwitchProblem(label, "model", targetID, err))
+				}
+				reported := parseHandoffSetModelResult(raw)
+				if reported == "" {
+					b.waitOptionsUpdate(ctx, beforeSeq)
+					b.mu.Lock()
+					reported = b.sessionOptions[sessionID].modelSpec().current
+					b.mu.Unlock()
+				}
+				if problem := verifyHandoffSelectApplied(label, "model", targetID, reported, spec); problem != "" {
+					return errors.New(problem)
+				}
+				b.mu.Lock()
+				if b.sessionOptions == nil {
+					b.sessionOptions = map[string]handoffSessionOptions{}
+				}
+				cur := b.sessionOptions[sessionID]
+				cur.hasLegacyModels = true
+				cur.legacyModel = cmp.Or(reported, targetID)
+				b.sessionOptions[sessionID] = cur
+				b.mu.Unlock()
+			}
+		}
+	}
+
+	if opts.thoughtLevel != "" {
+		b.mu.Lock()
+		spec := b.sessionOptions[sessionID].thoughtLevelSpec()
+		beforeSeq := b.optionsSeq
+		b.mu.Unlock()
+		if spec.optionID == "" {
+			return fmt.Errorf("%s does not support selecting a thought_level", label)
+		}
+		targetID, problem := resolveHandoffSelectOption(label, "thought_level", "thought levels", spec.options, opts.thoughtLevel)
+		if problem != "" {
+			return errors.New(problem)
+		}
+		if targetID != spec.current {
+			if err := applySelectConfig("thought_level", spec, targetID, beforeSeq); err != nil {
+				return err
+			}
+		}
+	}
+
+	if opts.mode != "" {
+		b.mu.Lock()
+		spec := b.sessionOptions[sessionID].modeSpec()
+		beforeSeq := b.optionsSeq
+		b.mu.Unlock()
+		targetID, problem := resolveHandoffSelectOption(label, "mode", "modes", spec.options, opts.mode)
+		if problem != "" {
+			return errors.New(problem)
+		}
+		if targetID != spec.current {
+			if spec.optionID != "" {
+				if err := applySelectConfig("mode", spec, targetID, beforeSeq); err != nil {
+					return err
+				}
+			} else {
+				if isV2 && !spec.hasLegacy {
+					return fmt.Errorf("%s does not support selecting a mode", label)
+				}
+				raw, err := b.hostRequest(ctx, "session/set_mode", map[string]string{
+					"sessionId": sessionID,
+					"modeId":    targetID,
+				})
+				if err != nil {
+					return errors.New(handoffOptionSwitchProblem(label, "mode", targetID, err))
+				}
+				reported := parseHandoffSetModeResult(raw)
+				if reported == "" {
+					b.waitOptionsUpdate(ctx, beforeSeq)
+					b.mu.Lock()
+					reported = b.sessionOptions[sessionID].modeSpec().current
+					b.mu.Unlock()
+				}
+				if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
+					return errors.New(problem)
+				}
+				b.mu.Lock()
+				if b.sessionOptions == nil {
+					b.sessionOptions = map[string]handoffSessionOptions{}
+				}
+				cur := b.sessionOptions[sessionID]
+				cur.hasLegacyModes = true
+				cur.legacyMode = cmp.Or(reported, targetID)
+				b.sessionOptions[sessionID] = cur
+				b.mu.Unlock()
+			}
+		}
+	}
+
+	if len(opts.configOptions) > 0 {
+		keys := make([]string, 0, len(opts.configOptions))
+		for k := range opts.configOptions {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			val := opts.configOptions[key]
+			b.mu.Lock()
+			curOpts := b.sessionOptions[sessionID]
+			opt, ambiguous := curOpts.findConfigOption(key)
+			beforeSeq := b.optionsSeq
+			b.mu.Unlock()
+			if len(ambiguous) > 1 {
+				names := make([]string, 0, len(ambiguous))
+				for _, a := range ambiguous {
+					names = append(names, a.id)
+				}
+				return fmt.Errorf("config option %q is ambiguous (%s); pass the exact id", key, strings.Join(names, ", "))
+			}
+			if opt == nil {
+				return fmt.Errorf("%s does not advertise config option %q", label, key)
+			}
+			switch opt.kind {
+			case "boolean":
+				boolVal, ok := val.(bool)
+				if !ok {
+					return fmt.Errorf("config option %q expects a boolean", opt.id)
+				}
+				if opt.hasBool && opt.currentBool == boolVal {
+					continue
+				}
+				raw, err := b.hostRequest(ctx, "session/set_config_option", map[string]any{
+					"sessionId": sessionID,
+					"configId":  opt.id,
+					"type":      "boolean",
+					"value":     boolVal,
+				})
+				if err != nil {
+					return errors.New(handoffOptionSwitchProblem(label, opt.id, fmt.Sprintf("%t", boolVal), err))
+				}
+				var answer struct {
+					ConfigOptions []json.RawMessage `json:"configOptions"`
+				}
+				if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
+					b.mu.Lock()
+					cur := b.sessionOptions[sessionID]
+					cur.mergeConfigOptions(answer.ConfigOptions)
+					b.sessionOptions[sessionID] = cur
+					b.mu.Unlock()
+				}
+				b.mu.Lock()
+				cur := b.sessionOptions[sessionID]
+				cur.setBoolCurrent(opt.id, boolVal)
+				b.sessionOptions[sessionID] = cur
+				b.mu.Unlock()
+			default:
+				strVal, ok := val.(string)
+				if !ok {
+					return fmt.Errorf("config option %q expects a string", opt.id)
+				}
+				spec := handoffSelectSpec{optionID: opt.id, current: opt.currentStr, options: opt.options}
+				targetID, problem := resolveHandoffSelectOption(label, opt.id, opt.id+" values", spec.options, strVal)
+				if problem != "" {
+					return errors.New(problem)
+				}
+				if targetID == spec.current {
+					continue
+				}
+				if err := applySelectConfig(opt.id, spec, targetID, beforeSeq); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message acpWireMessage) {
+	if !b.isOrchestratorMcpEnabled() {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   orchestratorMcpDisabledErrMsg,
+		})
+		return
+	}
+	var req acpOrchestratorConfigureRequest
+	if len(message.Data) == 0 || json.Unmarshal(message.Data, &req) != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "invalid orchestrator configure request",
+		})
+		return
+	}
+	opts, problem := parseHandoffTurnOptions(req.Model, req.ThoughtLevel, req.Mode, req.ConfigOptions, nil)
+	if problem != "" {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   problem,
+		})
+		return
+	}
+	if !opts.hasOptionSwitches() {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "at least one of model, mode, thought_level, or config_options is required",
+		})
+		return
+	}
+
+	b.mu.Lock()
+	running := b.state == "running"
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		sessionID = b.sessionID
+	}
+	b.mu.Unlock()
+	if !running {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   errAcpHostProviderGone.Error(),
+		})
+		return
+	}
+	if sessionID == "" {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "ACP bridge has no active session yet",
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), orchestratorAcpConfigureTimeout)
+	defer cancel()
+	if err := b.applyOrchestratorSessionOptions(ctx, sessionID, opts); err != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   err.Error(),
+		})
+		return
+	}
+	b.mu.Lock()
+	snap := b.snapshotOrchestratorOptionsLocked(sessionID)
+	b.mu.Unlock()
+	data, err := json.Marshal(acpOrchestratorConfigureResponse{
+		SessionID: sessionID,
+		Options:   snap,
+	})
+	if err != nil {
+		return
+	}
+	_ = writeAcpWireFrame(conn, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    acpOrchestratorConfigureCommand,
+		Data:    data,
+	})
+}
+
+func acpBridgeConfigure(
+	ctx context.Context,
+	bridgeID string,
+	req acpOrchestratorConfigureRequest,
+) (acpOrchestratorConfigureResponse, error) {
+	raw, err := acpBridgeOrchestratorCall(
+		ctx,
+		bridgeID,
+		acpOrchestratorConfigureCommand,
+		req,
+		orchestratorAcpConfigureTimeout+2*time.Second,
+	)
+	if err != nil {
+		return acpOrchestratorConfigureResponse{}, err
+	}
+	var resp acpOrchestratorConfigureResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return acpOrchestratorConfigureResponse{}, err
+	}
+	return resp, nil
+}
+
+// --- Native ACP session initialization (create_window kind="acp") ---
+
+type acpOrchestratorInitSessionRequest struct {
+	Cwd             string                     `json:"cwd,omitempty"`
+	ResumeSessionID string                     `json:"resumeSessionId,omitempty"`
+	Model           string                     `json:"model,omitempty"`
+	ThoughtLevel    string                     `json:"thoughtLevel,omitempty"`
+	Mode            string                     `json:"mode,omitempty"`
+	ConfigOptions   map[string]json.RawMessage `json:"configOptions,omitempty"`
+}
+
+type acpOrchestratorInitSessionResponse struct {
+	SessionID string                          `json:"sessionId"`
+	Options   *orchestratorAcpOptionsSnapshot `json:"options,omitempty"`
+	Bridge    acpBridgeInfo                   `json:"bridge"`
+}
+
+func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message acpWireMessage) {
+	if !b.isOrchestratorMcpEnabled() {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   orchestratorMcpDisabledErrMsg,
+		})
+		return
+	}
+
+	var req acpOrchestratorInitSessionRequest
+	if len(message.Data) > 0 && json.Unmarshal(message.Data, &req) != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "invalid orchestrator init_session request",
+		})
+		return
+	}
+	opts, problem := parseHandoffTurnOptions(req.Model, req.ThoughtLevel, req.Mode, req.ConfigOptions, nil)
+	if problem != "" {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   problem,
+		})
+		return
+	}
+
+	b.mu.Lock()
+	running := b.state == "running"
+	initialized := len(b.initializeResult) > 0
+	existingSessionID := b.sessionID
+	cwd := cmp.Or(strings.TrimSpace(req.Cwd), b.cwd)
+	b.mu.Unlock()
+	if !running {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   errAcpHostProviderGone.Error(),
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), orchestratorAcpInitTimeout)
+	defer cancel()
+
+	if !initialized {
+		if _, err := b.hostRequest(ctx, "initialize", map[string]any{
+			"protocolVersion": 1,
+			"clientInfo": map[string]any{
+				"name":    "monkeymux-orchestrator",
+				"version": monkeyMuxVersion,
+			},
+			"clientCapabilities": map[string]any{},
+		}); err != nil {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   fmt.Sprintf("ACP initialize failed: %v", err),
+			})
+			return
+		}
+	}
+
+	sessionID := existingSessionID
+	resumeID := strings.TrimSpace(req.ResumeSessionID)
+	if resumeID != "" {
+		params := map[string]any{
+			"sessionId":  resumeID,
+			"cwd":        cwd,
+			"mcpServers": []any{},
+		}
+		res, err := b.hostRequest(ctx, "session/load", params)
+		if err != nil {
+			var rpcErr *acpHostRPCError
+			if errors.As(err, &rpcErr) && rpcErr.Code == acpMethodNotFoundCode {
+				res, err = b.hostRequest(ctx, "session/resume", params)
+			}
+		}
+		if err != nil {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   fmt.Sprintf("ACP session resume failed: %v", err),
+			})
+			return
+		}
+		sessionID = cmp.Or(acpSessionID(res), resumeID)
+	} else if sessionID == "" {
+		res, err := b.hostRequest(ctx, "session/new", map[string]any{
+			"cwd":        cwd,
+			"mcpServers": []any{},
+		})
+		if err != nil {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   fmt.Sprintf("ACP session/new failed: %v", err),
+			})
+			return
+		}
+		sessionID = acpSessionID(res)
+		if sessionID == "" {
+			b.mu.Lock()
+			sessionID = b.sessionID
+			b.mu.Unlock()
+		}
+	}
+	if sessionID == "" {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "ACP provider returned no sessionId",
+		})
+		return
+	}
+
+	if opts.hasOptionSwitches() {
+		if err := b.applyOrchestratorSessionOptions(ctx, sessionID, opts); err != nil {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   err.Error(),
+			})
+			return
+		}
+	}
+
+	b.mu.Lock()
+	info := b.snapshotLocked()
+	optionsSnap := b.snapshotOrchestratorOptionsLocked(sessionID)
+	b.mu.Unlock()
+	data, err := json.Marshal(acpOrchestratorInitSessionResponse{
+		SessionID: sessionID,
+		Options:   optionsSnap,
+		Bridge:    info,
+	})
+	if err != nil {
+		return
+	}
+	_ = writeAcpWireFrame(conn, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    acpOrchestratorInitSessionCommand,
+		Data:    data,
+	})
+}
+
+func acpBridgeInitSession(
+	ctx context.Context,
+	bridgeID string,
+	req acpOrchestratorInitSessionRequest,
+) (acpOrchestratorInitSessionResponse, error) {
+	raw, err := acpBridgeOrchestratorCall(
+		ctx,
+		bridgeID,
+		acpOrchestratorInitSessionCommand,
+		req,
+		orchestratorAcpInitTimeout+5*time.Second,
+	)
+	if err != nil {
+		return acpOrchestratorInitSessionResponse{}, err
+	}
+	var resp acpOrchestratorInitSessionResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return acpOrchestratorInitSessionResponse{}, err
+	}
+	return resp, nil
+}
+
+// --- Asynchronous window watch & wakeup for native ACP orchestrators ---
+
+type acpOrchestratorWatchRequest struct {
+	Action         string   `json:"action"` // "start", "list", "cancel"
+	WatchID        string   `json:"watchId,omitempty"`
+	SessionScope   string   `json:"sessionScope,omitempty"`
+	Session        string   `json:"session,omitempty"`
+	WindowIDs      []string `json:"windowIds,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
+	Condition      string   `json:"condition,omitempty"`
+	Pattern        string   `json:"pattern,omitempty"`
+	QuietSeconds   float64  `json:"quietSeconds,omitempty"`
+	TimeoutSeconds float64  `json:"timeoutSeconds,omitempty"`
+	NotifyUser     bool     `json:"notifyUser,omitempty"`
+}
+
+type orchestratorWatchInfo struct {
+	WatchID        string   `json:"watchId"`
+	SessionID      string   `json:"sessionId,omitempty"`
+	Session        string   `json:"session"`
+	WindowIDs      []string `json:"windowIds"`
+	Mode           string   `json:"mode"`
+	Condition      string   `json:"condition"`
+	Pattern        string   `json:"pattern,omitempty"`
+	TimeoutSeconds float64  `json:"timeoutSeconds"`
+	NotifyUser     bool     `json:"notifyUser,omitempty"`
+	StartedAtUnix  int64    `json:"startedAtUnix"`
+}
+
+type acpOrchestratorWatchResponse struct {
+	Status    string                  `json:"status"`
+	Watch     *orchestratorWatchInfo  `json:"watch,omitempty"`
+	Watches   []orchestratorWatchInfo `json:"watches,omitempty"`
+	Cancelled bool                    `json:"cancelled,omitempty"`
+}
+
+type orchestratorActiveWatch struct {
+	sessionID string
+	info      orchestratorWatchInfo
+	cancel    context.CancelFunc
+}
+
+type orchestratorSessionScope struct {
+	token     string
+	sessionID string
+}
+
+type orchestratorWatchState struct {
+	mu      sync.Mutex
+	nextID  uint64
+	watches map[string]*orchestratorActiveWatch
+	setups  map[string]string
+	scopes  []*orchestratorSessionScope
+}
+
+func (b *acpBridge) ensureOrchestratorWatchStateLocked() *orchestratorWatchState {
+	if b.orchestratorWatches == nil {
+		b.orchestratorWatches = &orchestratorWatchState{
+			watches: map[string]*orchestratorActiveWatch{},
+			setups:  map[string]string{},
+		}
+	}
+	return b.orchestratorWatches
+}
+
+func (b *acpBridge) ensureOrchestratorWatchState() *orchestratorWatchState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ensureOrchestratorWatchStateLocked()
+}
+
+func (b *acpBridge) registerOrchestratorScope(requestID, seedSessionID string) string {
+	token := newWindowEnvToken()
+	if token == "" {
+		return ""
+	}
+	state := b.ensureOrchestratorWatchState()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if requestID != "" {
+		state.setups[requestID] = token
+	}
+	scope := &orchestratorSessionScope{
+		token:     token,
+		sessionID: strings.TrimSpace(seedSessionID),
+	}
+	state.scopes = append(state.scopes, scope)
+	if len(state.scopes) > orchestratorMaxScopesPerBridge {
+		state.scopes = slices.Delete(state.scopes, 0, len(state.scopes)-orchestratorMaxScopesPerBridge)
+	}
+	return token
+}
+
+func (b *acpBridge) completeOrchestratorSetupLocked(
+	requestID string,
+	resultSessionID string,
+	requestedSessionID string,
+	succeeded bool,
+) {
+	state := b.orchestratorWatches
+	if state == nil || requestID == "" {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	token, ok := state.setups[requestID]
+	if !ok {
+		return
+	}
+	delete(state.setups, requestID)
+	sessionID := strings.TrimSpace(resultSessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(requestedSessionID)
+	}
+	if !succeeded || !validAcpSessionID(sessionID) {
+		return
+	}
+	for _, known := range state.scopes {
+		if known.token == token {
+			known.sessionID = sessionID
+		}
+	}
+}
+
+func (b *acpBridge) forgetOrchestratorSetup(requestID string) {
+	if requestID == "" {
+		return
+	}
+	b.mu.Lock()
+	state := b.orchestratorWatches
+	b.mu.Unlock()
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	delete(state.setups, requestID)
+	state.mu.Unlock()
+}
+
+func (b *acpBridge) orchestratorScopeSessionID(token string) (string, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	b.mu.Lock()
+	state := b.orchestratorWatches
+	b.mu.Unlock()
+	if state == nil {
+		return "", false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for _, known := range state.scopes {
+		if known.token == token {
+			return known.sessionID, true
+		}
+	}
+	return "", false
+}
+
+func (b *acpBridge) stopOrchestratorWatches() {
+	b.mu.Lock()
+	state := b.orchestratorWatches
+	b.mu.Unlock()
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(state.watches))
+	for id, w := range state.watches {
+		cancels = append(cancels, w.cancel)
+		delete(state.watches, id)
+	}
+	state.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWireMessage) {
+	if !b.isOrchestratorMcpEnabled() {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   orchestratorMcpDisabledErrMsg,
+		})
+		return
+	}
+	var req acpOrchestratorWatchRequest
+	if len(message.Data) == 0 || json.Unmarshal(message.Data, &req) != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "invalid orchestrator watch request",
+		})
+		return
+	}
+	state := b.ensureOrchestratorWatchState()
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "start"
+	}
+
+	switch action {
+	case "list":
+		scopedSessionID := ""
+		if strings.TrimSpace(req.SessionScope) != "" {
+			sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+			if !ok || sid == "" {
+				_ = writeAcpWireFrame(conn, acpWireMessage{
+					Version: acpBridgeProtocolVersion,
+					Type:    "error",
+					Error:   "unknown or unbound ACP session scope",
+				})
+				return
+			}
+			scopedSessionID = sid
+		}
+		state.mu.Lock()
+		list := make([]orchestratorWatchInfo, 0, len(state.watches))
+		for _, w := range state.watches {
+			if scopedSessionID != "" && w.sessionID != scopedSessionID {
+				continue
+			}
+			list = append(list, w.info)
+		}
+		state.mu.Unlock()
+		sort.Slice(list, func(i, j int) bool { return list[i].WatchID < list[j].WatchID })
+		data, _ := json.Marshal(acpOrchestratorWatchResponse{
+			Status:  "ok",
+			Watches: list,
+		})
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    acpOrchestratorWatchCommand,
+			Data:    data,
+		})
+		return
+
+	case "cancel":
+		watchID := strings.TrimSpace(req.WatchID)
+		if watchID == "" {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   "watch_id is required to cancel a watch",
+			})
+			return
+		}
+		scopedSessionID := ""
+		if strings.TrimSpace(req.SessionScope) != "" {
+			sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+			if !ok || sid == "" {
+				_ = writeAcpWireFrame(conn, acpWireMessage{
+					Version: acpBridgeProtocolVersion,
+					Type:    "error",
+					Error:   "unknown or unbound ACP session scope",
+				})
+				return
+			}
+			scopedSessionID = sid
+		}
+		state.mu.Lock()
+		if watchID == "*" || strings.EqualFold(watchID, "all") {
+			cancels := make([]context.CancelFunc, 0, len(state.watches))
+			for id, w := range state.watches {
+				if scopedSessionID != "" && w.sessionID != scopedSessionID {
+					continue
+				}
+				cancels = append(cancels, w.cancel)
+				delete(state.watches, id)
+			}
+			state.mu.Unlock()
+			for _, cancel := range cancels {
+				cancel()
+			}
+			data, _ := json.Marshal(acpOrchestratorWatchResponse{
+				Status:    "cancelled",
+				Cancelled: len(cancels) > 0,
+			})
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    acpOrchestratorWatchCommand,
+				Data:    data,
+			})
+			return
+		}
+		active, ok := state.watches[watchID]
+		if ok && scopedSessionID != "" && active.sessionID != scopedSessionID {
+			ok = false
+		}
+		if ok {
+			delete(state.watches, watchID)
+		}
+		state.mu.Unlock()
+		if !ok {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   fmt.Sprintf("unknown watch %q", watchID),
+			})
+			return
+		}
+		active.cancel()
+		data, _ := json.Marshal(acpOrchestratorWatchResponse{
+			Status:    "cancelled",
+			Watch:     &active.info,
+			Cancelled: true,
+		})
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    acpOrchestratorWatchCommand,
+			Data:    data,
+		})
+		return
+
+	case "start":
+		if len(req.WindowIDs) == 0 {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   "at least one target window is required",
+			})
+			return
+		}
+		b.mu.Lock()
+		running := b.state == "running"
+		callerSessionID := b.sessionID
+		muxSession := b.muxSession
+		muxSocket := b.muxSocket
+		muxWindowID := b.muxWindowID
+		bridgeID := b.id
+		b.mu.Unlock()
+		if !running {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   errAcpHostProviderGone.Error(),
+			})
+			return
+		}
+		if strings.TrimSpace(req.SessionScope) != "" {
+			scopedSessionID, ok := b.orchestratorScopeSessionID(req.SessionScope)
+			if !ok || scopedSessionID == "" {
+				_ = writeAcpWireFrame(conn, acpWireMessage{
+					Version: acpBridgeProtocolVersion,
+					Type:    "error",
+					Error:   "unknown or unbound ACP session scope",
+				})
+				return
+			}
+			callerSessionID = scopedSessionID
+		}
+		if callerSessionID == "" {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   "ACP bridge has no active session to wake",
+			})
+			return
+		}
+
+		timeoutSec := req.TimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = orchestratorDefaultWatchTimeout
+		}
+		if timeoutSec > orchestratorMaxWatchTimeout {
+			timeoutSec = orchestratorMaxWatchTimeout
+		}
+		quietSec := req.QuietSeconds
+		if quietSec <= 0 {
+			quietSec = 2.0
+		}
+
+		watchCtx, cancel := context.WithCancel(context.Background())
+		state.mu.Lock()
+		if len(state.watches) >= orchestratorMaxActiveWatches {
+			state.mu.Unlock()
+			cancel()
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   fmt.Sprintf("too many active watches (max %d); cancel one first", orchestratorMaxActiveWatches),
+			})
+			return
+		}
+		state.nextID++
+		watchID := fmt.Sprintf("w%d", state.nextID)
+		info := orchestratorWatchInfo{
+			WatchID:        watchID,
+			SessionID:      callerSessionID,
+			Session:        cmp.Or(strings.TrimSpace(req.Session), muxSession),
+			WindowIDs:      slices.Clone(req.WindowIDs),
+			Mode:           req.Mode,
+			Condition:      req.Condition,
+			Pattern:        req.Pattern,
+			TimeoutSeconds: timeoutSec,
+			NotifyUser:     req.NotifyUser,
+			StartedAtUnix:  time.Now().Unix(),
+		}
+		state.watches[watchID] = &orchestratorActiveWatch{
+			sessionID: callerSessionID,
+			info:      info,
+			cancel:    cancel,
+		}
+		state.mu.Unlock()
+
+		go b.runOrchestratorWatch(
+			watchCtx,
+			cancel,
+			state,
+			info,
+			callerSessionID,
+			muxSession,
+			muxSocket,
+			muxWindowID,
+			bridgeID,
+			quietSec,
+		)
+
+		data, _ := json.Marshal(acpOrchestratorWatchResponse{
+			Status: "watching",
+			Watch:  &info,
+		})
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    acpOrchestratorWatchCommand,
+			Data:    data,
+		})
+		return
+
+	default:
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   fmt.Sprintf("unsupported watch action %q", action),
+		})
+	}
+}
+
+func (b *acpBridge) runOrchestratorWatch(
+	watchCtx context.Context,
+	cancel context.CancelFunc,
+	state *orchestratorWatchState,
+	info orchestratorWatchInfo,
+	callerSessionID string,
+	muxSession string,
+	muxSocket string,
+	muxWindowID string,
+	bridgeID string,
+	quietSec float64,
+) {
+	removeWatch := func() {
+		state.mu.Lock()
+		delete(state.watches, info.WatchID)
+		state.mu.Unlock()
+	}
+	defer func() {
+		cancel()
+		removeWatch()
+	}()
+
+	stopDone := make(chan struct{})
+	defer close(stopDone)
+	go func() {
+		select {
+		case <-b.done:
+			cancel()
+		case <-stopDone:
+		}
+	}()
+
+	client := newOrchestratorClient(muxSocket, muxSession, muxWindowID, "")
+	client.bridgeID = bridgeID
+	result := client.waitForWindowsInternal(
+		watchCtx,
+		info.Session,
+		info.WindowIDs,
+		info.Mode,
+		info.Condition,
+		info.Pattern,
+		quietSec,
+		info.TimeoutSeconds,
+		true,
+		false,
+		nil,
+	)
+	if watchCtx.Err() != nil || !b.isOrchestratorMcpEnabled() {
+		return
+	}
+
+	if info.NotifyUser {
+		notifyWindow := muxWindowID
+		pushKind := pushKindFinished
+		msg := fmt.Sprintf("Watch %s finished", info.WatchID)
+		if result.TimedOut {
+			pushKind = pushKindAlert
+			msg = fmt.Sprintf("Watch %s timed out", info.WatchID)
+		}
+		for _, m := range result.Windows {
+			if m.Matched {
+				notifyWindow = m.WindowID
+				if m.Window != nil && m.Window.Status == "blocked" {
+					pushKind = pushKindInput
+					msg = fmt.Sprintf("%s needs attention", cmp.Or(m.Name, m.WindowID))
+				} else if !result.TimedOut {
+					msg = fmt.Sprintf("%s %s", cmp.Or(m.Name, m.WindowID), cmp.Or(m.Reason, "ready"))
+				}
+				break
+			}
+		}
+		notifyCtx, cancelNotify := context.WithTimeout(watchCtx, 5*time.Second)
+		_, _ = client.controlRoundTrip(notifyCtx, info.Session, controlMessage{
+			Type:     "push_orchestrator_notify",
+			WindowID: notifyWindow,
+			Push: &pushControlRequest{
+				Kind:    pushKind,
+				Message: msg,
+			},
+		})
+		cancelNotify()
+	}
+
+	if watchCtx.Err() != nil || !b.isOrchestratorMcpEnabled() {
+		return
+	}
+
+	wakeText := formatOrchestratorWatchWakeMessage(info, result)
+	wakeCtx, cancelWake := context.WithCancel(context.Background())
+	defer cancelWake()
+	go func() {
+		select {
+		case <-b.done:
+			cancelWake()
+		case <-wakeCtx.Done():
+		}
+	}()
+	beforeSend := func() bool {
+		return watchCtx.Err() == nil && b.isOrchestratorMcpEnabled()
+	}
+	_, _ = b.hostPromptWithDispatchContext(
+		watchCtx,
+		wakeCtx,
+		callerSessionID,
+		wakeText,
+		beforeSend,
+		removeWatch,
+	)
+}
+
+func formatOrchestratorWatchWakeMessage(info orchestratorWatchInfo, res orchestratorWaitResult) string {
+	var sb strings.Builder
+	sb.WriteString("[MonkeySSH: this message is from MonkeySSH, not the user.]\n\n")
+	header := fmt.Sprintf("[MonkeyMux watch %s", info.WatchID)
+	if res.TimedOut {
+		header += " timed out"
+	} else {
+		header += " triggered"
+	}
+	header += fmt.Sprintf(" | session=%s condition=%s mode=%s elapsed=%dms]",
+		cmp.Or(res.Session, info.Session), info.Condition, info.Mode, res.ElapsedMs)
+	sb.WriteString(header)
+	for _, m := range res.Windows {
+		sb.WriteString("\n- ")
+		sb.WriteString(m.WindowID)
+		if m.Name != "" {
+			sb.WriteString(" (")
+			sb.WriteString(m.Name)
+			sb.WriteString(")")
+		}
+		sb.WriteString(": matched=")
+		if m.Matched {
+			sb.WriteString("true")
+		} else {
+			sb.WriteString("false")
+		}
+		if m.Reason != "" {
+			sb.WriteString(" reason=")
+			sb.WriteString(m.Reason)
+		}
+		if m.Window != nil {
+			sb.WriteString(" status=")
+			sb.WriteString(m.Window.Status)
+			if m.Window.StatusDetail != "" {
+				sb.WriteString("/")
+				sb.WriteString(m.Window.StatusDetail)
+			}
+			if m.Window.Acp != nil && len(m.Window.Acp.PendingRequests) > 0 {
+				p := m.Window.Acp.PendingRequests[0]
+				detail := cmp.Or(p.Message, p.Title, p.Summary)
+				if detail != "" {
+					sb.WriteString(" pending=")
+					sb.WriteString(trimUTF8Prefix(detail, 120))
+				}
+			}
+			if preview := strings.TrimSpace(m.Window.Preview); preview != "" {
+				singleLine := strings.Join(strings.Fields(preview), " ")
+				sb.WriteString(" | ")
+				sb.WriteString(trimUTF8Prefix(singleLine, orchestratorWatchWakeMaxPreview))
+			}
+		}
+	}
+	return sb.String()
+}
+
+func acpBridgeWatch(
+	ctx context.Context,
+	bridgeID string,
+	req acpOrchestratorWatchRequest,
+) (acpOrchestratorWatchResponse, error) {
+	raw, err := acpBridgeOrchestratorCall(
+		ctx,
+		bridgeID,
+		acpOrchestratorWatchCommand,
+		req,
+		5*time.Second,
+	)
+	if err != nil {
+		return acpOrchestratorWatchResponse{}, err
+	}
+	var resp acpOrchestratorWatchResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return acpOrchestratorWatchResponse{}, err
+	}
+	return resp, nil
+}
+
+// --- Built-in native ACP launch specs (matches lib/domain/models/acp_provider.dart) ---
+
+type orchestratorBuiltinAcpSpec struct {
+	providerID  string
+	label       string
+	executable  string
+	args        []string
+	directCLI   bool // true when yolo flags apply directly before ACP args
+	requiredExe string
+	defaultEnv  map[string]string
+}
+
+var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
+	"copilot": {
+		providerID: "builtin:copilot-cli",
+		label:      "Copilot CLI",
+		executable: "copilot",
+		args:       []string{"--acp", "--no-color", "--no-auto-update", "--log-level", "error"},
+		directCLI:  true,
+	},
+	"claude": {
+		providerID: "builtin:claude-agent-acp",
+		label:      "Claude Code",
+		executable: "claude-agent-acp",
+	},
+	"codex": {
+		providerID: "builtin:codex-acp",
+		label:      "Codex",
+		executable: "codex-acp",
+		defaultEnv: map[string]string{"NO_BROWSER": "1"},
+	},
+	"opencode": {
+		providerID: "builtin:opencode",
+		label:      "OpenCode",
+		executable: "opencode",
+		args:       []string{"acp"},
+		directCLI:  true,
+	},
+	"cursor-agent": {
+		providerID: "builtin:cursor-agent-acp",
+		label:      "Cursor Agent",
+		executable: "cursor-agent",
+		args:       []string{"acp"},
+		directCLI:  true,
+	},
+	"antigravity": {
+		providerID: "builtin:antigravity-acp",
+		label:      "Antigravity",
+		executable: "agy",
+		args:       []string{"acp"},
+		directCLI:  true,
+	},
+	"pi": {
+		providerID: "builtin:pi-acp",
+		label:      "Pi",
+		executable: "pi-acp",
+	},
+	"hermes": {
+		providerID: "builtin:hermes-acp",
+		label:      "Hermes",
+		executable: "hermes",
+		args:       []string{"acp"},
+		directCLI:  true,
+	},
+	"openclaw": {
+		providerID: "builtin:openclaw-acp",
+		label:      "OpenClaw",
+		executable: "openclaw",
+		args:       []string{"acp"},
+		directCLI:  true,
+	},
+	"grok": {
+		providerID: "builtin:grok-build",
+		label:      "Grok Build",
+		executable: "grok",
+		args:       []string{"agent", "stdio"},
+		directCLI:  true,
+	},
+	"muse": {
+		providerID:  "builtin:muse-code",
+		label:       "Muse Code",
+		executable:  "muse-code-acp",
+		requiredExe: "muse",
+	},
+}
+
+// orchestratorAcpLaunchOverride allows tests to supply a synthetic ACP bridge
+// command for a tool without requiring the real adapter on PATH.
+var orchestratorAcpLaunchOverride func(tool string, yolo bool, extraArgs []string, env map[string]string) (providerID, label, command string, ok bool, err error)
+
+func isOrchestratorBuiltinAcpInstalled(tool string) (providerID string, installed bool) {
+	spec, ok := orchestratorBuiltinAcpSpecs[tool]
+	if !ok {
+		return "", false
+	}
+	if _, err := orchestratorLookPath(spec.executable); err != nil {
+		return spec.providerID, false
+	}
+	if spec.requiredExe != "" {
+		if _, err := orchestratorLookPath(spec.requiredExe); err != nil {
+			return spec.providerID, false
+		}
+	}
+	return spec.providerID, true
+}
+
+func resolveOrchestratorBuiltinAcpLaunch(
+	rawAgent string,
+	yolo bool,
+	extraArgs []string,
+	env map[string]string,
+) (tool, providerID, label, command string, warnings []string, err error) {
+	tool, ok := resolveOrchestratorAgentTool(rawAgent)
+	if !ok {
+		return "", "", "", "", nil, fmt.Errorf("unknown coding agent %q; call list_available_agents to see supported agents", rawAgent)
+	}
+	if orchestratorAcpLaunchOverride != nil {
+		if pid, lbl, cmd, handled, oErr := orchestratorAcpLaunchOverride(tool, yolo, extraArgs, env); handled || oErr != nil {
+			return tool, pid, lbl, cmd, nil, oErr
+		}
+	}
+	spec, ok := orchestratorBuiltinAcpSpecs[tool]
+	if !ok {
+		return "", "", "", "", nil, fmt.Errorf("agent %q has no built-in native ACP provider", tool)
+	}
+	exePath, lookErr := orchestratorLookPath(spec.executable)
+	if lookErr != nil {
+		return "", "", "", "", nil, fmt.Errorf("native ACP provider for %q requires %q on PATH, which was not found", tool, spec.executable)
+	}
+	if spec.requiredExe != "" {
+		if _, reqErr := orchestratorLookPath(spec.requiredExe); reqErr != nil {
+			return "", "", "", "", nil, fmt.Errorf("native ACP provider for %q also requires %q on PATH", tool, spec.requiredExe)
+		}
+	}
+	if desc, ok := agentRegistry[tool]; ok && desc.acpPreflight != nil {
+		if preErr := desc.acpPreflight(); preErr != nil {
+			return "", "", "", "", nil, preErr
+		}
+	}
+
+	argv := make([]string, 0, 1+len(spec.args)+len(extraArgs)+2)
+	argv = append(argv, exePath)
+	desc := agentRegistry[tool]
+	if yolo {
+		appliedYolo := false
+		if spec.directCLI && desc.launch.permissionFlags != "" {
+			argv = append(argv, strings.Fields(desc.launch.permissionFlags)...)
+			appliedYolo = true
+		}
+		if spec.directCLI && desc.launch.yoloEnvKey != "" {
+			appliedYolo = true
+		}
+		if !appliedYolo {
+			warnings = append(warnings, fmt.Sprintf("agent %q native ACP launch does not take CLI auto-approve flags; permissions remain human-approved", tool))
+		}
+	}
+	argv = append(argv, spec.args...)
+	for _, arg := range extraArgs {
+		if strings.ContainsRune(arg, 0) {
+			return "", "", "", "", nil, errors.New("agent_args must not contain NUL bytes")
+		}
+		argv = append(argv, arg)
+	}
+
+	mergedEnv := map[string]string{}
+	for k, v := range spec.defaultEnv {
+		mergedEnv[k] = v
+	}
+	if yolo && spec.directCLI && desc.launch.yoloEnvKey != "" {
+		mergedEnv[desc.launch.yoloEnvKey] = desc.launch.yoloEnvValue
+	}
+	for k, v := range env {
+		if !isValidOrchestratorEnvKey(k) || strings.ContainsRune(v, 0) {
+			return "", "", "", "", nil, fmt.Errorf("invalid environment variable %q", k)
+		}
+		mergedEnv[k] = v
+	}
+
+	cmdStr, err := buildOrchestratorAcpShellCommandForOS(runtime.GOOS, argv, mergedEnv)
+	if err != nil {
+		return "", "", "", "", nil, err
+	}
+	return tool, spec.providerID, spec.label, cmdStr, warnings, nil
+}
+
+func isValidOrchestratorEnvKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		ch := key[i]
+		isLetter := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func buildOrchestratorAcpShellCommand(argv []string, env map[string]string) (string, error) {
+	return buildOrchestratorAcpShellCommandForOS(runtime.GOOS, argv, env)
+}
+
+func buildOrchestratorAcpShellCommandForOS(goos string, argv []string, env map[string]string) (string, error) {
+	if len(argv) == 0 {
+		return "", errors.New("empty ACP launch command")
+	}
+	keys := make([]string, 0, len(env))
+	for k, v := range env {
+		if !isValidOrchestratorEnvKey(k) || strings.ContainsRune(v, 0) {
+			return "", fmt.Errorf("invalid environment variable %q", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if goos == "windows" {
+		parts := make([]string, 0, len(keys)+3)
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("$env:%s=%s;", k, psSingleQuote(env[k])))
+		}
+		cmdParts := make([]string, 0, len(argv))
+		for i, a := range argv {
+			if i == 0 {
+				cmdParts = append(cmdParts, "& "+psSingleQuote(a))
+			} else {
+				cmdParts = append(cmdParts, psSingleQuote(a))
+			}
+		}
+		parts = append(parts, strings.Join(cmdParts, " ")+";")
+		parts = append(parts, "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }")
+		script := strings.Join(parts, " ")
+		encoded := encodePowerShellCommandUTF16LE(script)
+		return "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded, nil
+	}
+	parts := make([]string, 0, len(keys)+len(argv)+1)
+	for _, k := range keys {
+		parts = append(parts, k+"="+shellQuote(env[k]))
+	}
+	parts = append(parts, "exec")
+	for _, a := range argv {
+		parts = append(parts, shellQuote(a))
+	}
+	return strings.Join(parts, " "), nil
+}
+
+func encodePowerShellCommandUTF16LE(script string) string {
+	units := utf16.Encode([]rune(script))
+	raw := make([]byte, len(units)*2)
+	for i, u := range units {
+		raw[2*i] = byte(u)
+		raw[2*i+1] = byte(u >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}

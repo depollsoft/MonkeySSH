@@ -47,6 +47,7 @@ import '../../domain/models/acp_timeline.dart' as domain;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_outdated_restart.dart';
+import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/mcp_ui.dart' show McpUiResourcePayload;
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
@@ -56,6 +57,7 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
+import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../../domain/services/settings_service.dart';
@@ -2106,9 +2108,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         null => null,
       },
     );
-    ref.listen<bool>(acpAgentHandoffNotifierProvider, (_, _) {
-      _syncSwitchAgents(ref.read(sessionProvider));
-    });
+    ref.listen<AsyncValue<HostAgentFeatures>>(
+      hostAgentFeaturesProvider(_key.hostId),
+      (_, _) {
+        _syncSwitchAgents(ref.read(sessionProvider));
+      },
+    );
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
       if (session != null && session.key != _key) {
         _followSetupKey(session);
@@ -4747,6 +4752,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
   }
 
+  bool _hostOffersHandoff(int hostId) =>
+      ref.read(hostAgentFeaturesProvider(hostId)).asData?.value.agentHandoff ??
+      false;
+
   /// Finds out which other agents this chat can go on with, once its agent
   /// has said it can load a stored conversation.
   void _syncSwitchAgents(AcpSessionState? session) {
@@ -4756,7 +4765,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         _key.acpSessionId.isNotEmpty &&
         !session.queuesPromptsDuringSetup &&
         session.capabilities.loadSession &&
-        ref.read(acpAgentHandoffNotifierProvider);
+        _hostOffersHandoff(_key.hostId);
     if (!offered) {
       if (_switchAgents.isNotEmpty) {
         setState(() => _switchAgents = const <AcpHandoffAgent>[]);
@@ -4773,7 +4782,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             .configFor(hostId, autoApprove: session.autoApprovePermissions);
         if (!mounted ||
             _key.providerId != providerId ||
-            !ref.read(acpAgentHandoffNotifierProvider)) {
+            !_hostOffersHandoff(hostId)) {
           return;
         }
         final own = config.agents
@@ -4808,7 +4817,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (own == null ||
         session == null ||
         _handingOffTo != null ||
-        !ref.read(acpAgentHandoffNotifierProvider)) {
+        !_hostOffersHandoff(_key.hostId)) {
       return;
     }
     if (session.promptStatus != AcpPromptStatus.idle ||

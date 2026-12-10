@@ -212,9 +212,8 @@ void registerPresentationScreensSettingsLabelsTests() {
       expect(
         settingsAgentsSummary(
           windowMode: AgentWindowModePreference.preferNative,
-          handoffEnabled: true,
         ),
-        'Prefer native chat · Handoff on',
+        'Prefer native chat',
       );
       expect(
         settingsNotificationsSummary(

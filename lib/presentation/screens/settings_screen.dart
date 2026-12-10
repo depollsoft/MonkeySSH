@@ -608,7 +608,6 @@ class _HubCategories extends ConsumerWidget {
     final agentWindowMode = ref.watch(
       agentWindowModePreferenceNotifierProvider,
     );
-    final handoffEnabled = ref.watch(acpAgentHandoffNotifierProvider);
     final bellSound = ref.watch(bellSoundNotifierProvider);
     final desktopNotifications = ref.watch(
       terminalNotificationsNotifierProvider,
@@ -670,10 +669,7 @@ class _HubCategories extends ConsumerWidget {
             ),
             buildCategoryTile(
               SettingsCategory.agents,
-              summary: settingsAgentsSummary(
-                windowMode: agentWindowMode,
-                handoffEnabled: handoffEnabled,
-              ),
+              summary: settingsAgentsSummary(windowMode: agentWindowMode),
             ),
             buildCategoryTile(
               SettingsCategory.notifications,

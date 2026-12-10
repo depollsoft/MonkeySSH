@@ -14,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
@@ -31,6 +32,7 @@ import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -39,6 +41,7 @@ import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -297,6 +300,7 @@ Widget _wrap(
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),
+      hostRepositoryProvider.overrideWithValue(_StubHostRepository()),
       ...overrides,
     ],
     child: MaterialApp(
@@ -352,13 +356,10 @@ Future<void> _pumpWithSftpRoute(
   await tester.pumpAndSettle();
 }
 
-/// Opens the composer, which on a phone shows its model and mode pills only
-/// while it has focus.
-class _HandoffOn extends BooleanSettingsNotifier {
-  _HandoffOn() : super('acp_agent_handoff', defaultValue: true);
-
+class _StubHostRepository extends Fake implements HostRepository {
   @override
-  bool build() => true;
+  Stream<HostAgentFeatures> watchAgentFeatures(int hostId) =>
+      Stream.value(const HostAgentFeatures());
 }
 
 class _FixedHandoffAgents implements AcpHandoffAgents {
@@ -427,12 +428,14 @@ List<Override> _handoffOverrides(
   FakeAcpSessionManager manager,
   List<AcpHandoffAgent> agents,
 ) => [
-  acpAgentHandoffNotifierProvider.overrideWith(_HandoffOn.new),
+  hostAgentFeaturesProvider.overrideWith(
+    (_, _) => Stream.value(const HostAgentFeatures(agentHandoff: true)),
+  ),
   acpHandoffServiceProvider.overrideWithValue(
     AcpHandoffService(
       manager: manager,
       agents: _FixedHandoffAgents(agents),
-      isEnabled: () => true,
+      isEnabledForHost: (_) => true,
     ),
   ),
 ];

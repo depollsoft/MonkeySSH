@@ -620,6 +620,8 @@ Host _automaticForwardHost({
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 Future<void> _waitUntil(bool Function() condition) async {

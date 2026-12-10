@@ -2,12 +2,14 @@ import 'dart:async';
 
 import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
+import '../models/host_agent_features.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
 import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
+import 'host_agent_features_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
 import 'monkeymux_service.dart';
@@ -317,21 +319,50 @@ final class MonkeyMuxAcpBridgeConnector
     required MonkeyMuxAcpBridgeService bridgeService,
     required Future<SshSession> Function(int hostId) sessionResolver,
     MonkeyMuxService? monkeyMux,
+    Future<HostAgentFeatures> Function(int hostId)? agentFeaturesReader,
+    HostOrchestratorPolicyCoordinator? orchestratorPolicyCoordinator,
     this.defaultRequestTimeout = const Duration(seconds: 60),
     this.capabilityLimits = const AcpClientCapabilityLimits(),
   }) : _bridgeService = bridgeService,
        _monkeyMux = monkeyMux,
-       _sessionResolver = sessionResolver;
+       _sessionResolver = sessionResolver,
+       _agentFeaturesReader = agentFeaturesReader,
+       _orchestratorPolicyCoordinator = orchestratorPolicyCoordinator;
 
   final MonkeyMuxAcpBridgeService _bridgeService;
   final MonkeyMuxService? _monkeyMux;
   final Future<SshSession> Function(int hostId) _sessionResolver;
+  final Future<HostAgentFeatures> Function(int hostId)? _agentFeaturesReader;
+  final HostOrchestratorPolicyCoordinator? _orchestratorPolicyCoordinator;
 
   /// Default per-request timeout applied to the ACP JSON-RPC connection.
   final Duration defaultRequestTimeout;
 
   /// Limits used when constructing same-host capability implementations.
   final AcpClientCapabilityLimits capabilityLimits;
+
+  OrchestratorMcpHandshakeAcquirer? _orchestratorHandshakeAcquirer(int hostId) {
+    final coordinator = _orchestratorPolicyCoordinator;
+    final reader = _agentFeaturesReader;
+    if (coordinator != null) {
+      return () => coordinator.acquirePolicyHandshake(
+        hostId,
+        readFlag: reader == null
+            ? null
+            : () async => (await reader(hostId)).agentOrchestrator,
+      );
+    }
+    if (reader == null) return null;
+    return () async {
+      try {
+        return OrchestratorMcpHandshakeLease(
+          enabled: (await reader(hostId)).agentOrchestrator,
+        );
+      } on Object {
+        return OrchestratorMcpHandshakeLease(enabled: false);
+      }
+    };
+  }
 
   @override
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
@@ -365,6 +396,7 @@ final class MonkeyMuxAcpBridgeConnector
       providerLabel: providerLabel,
       launchArgv: command,
       cwd: cwd,
+      orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
       confirmInstall: confirmInstall,
     );
   }
@@ -567,6 +599,7 @@ final class MonkeyMuxAcpBridgeConnector
       sessionProvider: () => _sessionResolver(hostId),
       bridgeId: bridgeId,
       providerId: providerId,
+      orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
       lastAcknowledgedSequence: lastAcknowledgedSequence,
       takeOver: takeOver,
     );

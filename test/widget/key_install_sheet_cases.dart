@@ -135,6 +135,8 @@ Host _host() => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 /// Registers tests from key_install_sheet_test.dart.

@@ -25,6 +25,7 @@ import 'remote_multiplexer_service.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'tmux_service.dart';
+import 'windows_remote_powershell.dart';
 
 part 'monkeymux_service_acp_stream.dart';
 part 'monkeymux_service_demo.dart';
@@ -66,6 +67,42 @@ const monkeyMuxRunCommandStreamCapability = 'run-command-stream-v1';
 /// handler passes raw `cmd.exe` command lines without escaping double quotes.
 const monkeyMuxRunCommandWindowsRawCmdCapability =
     'run-command-windows-raw-cmd-v1';
+
+/// Capability advertised by MonkeyMux servers that support workspace
+/// orchestrator MCP tools and live `set_orchestrator_mcp` control updates.
+const monkeyMuxOrchestratorMcpCapability = 'orchestrator-mcp-v1';
+
+/// Minimum MonkeyMux helper version that accepts `--orchestrator-mcp on|off`
+/// and `set-orchestrator-mcp on|off`.
+const _monkeyMuxMinOrchestratorMcpVersion = (0, 1, 300);
+
+(int, int, int)? _parseMonkeyMuxSemver(String? version) {
+  final trimmed = version?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  if (!_monkeyMuxHelperVersionPattern.hasMatch(trimmed)) return null;
+  final parts = trimmed.split('.');
+  if (parts.length < 3) return null;
+  final major = int.tryParse(parts[0]);
+  final minor = int.tryParse(parts[1]);
+  final patch = int.tryParse(parts[2].split(RegExp('[^0-9]')).first);
+  if (major == null || minor == null || patch == null) return null;
+  return (major, minor, patch);
+}
+
+int _compareMonkeyMuxSemver((int, int, int) a, (int, int, int) b) {
+  if (a.$1 != b.$1) return a.$1.compareTo(b.$1);
+  if (a.$2 != b.$2) return a.$2.compareTo(b.$2);
+  return a.$3.compareTo(b.$3);
+}
+
+/// Whether a MonkeyMux helper reporting [version] supports the
+/// `--orchestrator-mcp` CLI flag and `set-orchestrator-mcp` subcommand.
+bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
+  final parsed = _parseMonkeyMuxSemver(version);
+  if (parsed == null) return false;
+  return _compareMonkeyMuxSemver(parsed, _monkeyMuxMinOrchestratorMcpVersion) >=
+      0;
+}
 
 /// Capability advertised by MonkeyMux servers that support atomic in-place
 /// terminal window restarts (`restart_window`) and in-place ACP bridge
@@ -253,6 +290,10 @@ class MonkeyMuxServerStatus {
   bool get supportsWindowsRawRunCommand =>
       capabilities.contains(monkeyMuxRunCommandWindowsRawCmdCapability);
 
+  /// Whether this server supports MonkeyMux workspace orchestrator MCP control.
+  bool get supportsOrchestratorMcp =>
+      capabilities.contains(monkeyMuxOrchestratorMcpCapability);
+
   /// Whether the server supports atomic in-place window restarts and ACP
   /// bridge replacements.
   bool get supportsWindowRestart =>
@@ -286,6 +327,7 @@ String buildMonkeyMuxAttachCommand({
   int? terminalRows,
   MonkeyMuxServerUpdatePolicy? serverUpdatePolicy,
   bool startInYoloMode = false,
+  bool? orchestratorMcp,
   bool clipViewport = false,
   bool existingOnly = false,
   bool windows = false,
@@ -310,6 +352,10 @@ String buildMonkeyMuxAttachCommand({
       serverUpdatePolicy.cliValue,
     ],
     if (startInYoloMode) '--restore-yolo',
+    if (orchestratorMcp != null) ...[
+      '--orchestrator-mcp',
+      if (orchestratorMcp) 'on' else 'off',
+    ],
     if (themeHint != null && themeHint.isNotEmpty) ...[
       '--theme-hint-base64',
       base64Encode(utf8.encode(themeHint)),
@@ -2064,6 +2110,7 @@ class MonkeyMuxService
     required String provider,
     required String command,
     required String cwd,
+    bool? orchestratorMcp,
     String? replaceBridgeId,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
@@ -2120,6 +2167,7 @@ class MonkeyMuxService
         'provider': provider,
         'command': command,
         'cwd': cwd,
+        'orchestratorMcp': ?orchestratorMcp,
         'replaceBridgeId': normalizedReplaceBridgeId,
       }, priority: priority);
       return TerminalClientCommandResult(
@@ -2138,6 +2186,7 @@ class MonkeyMuxService
         'provider': provider,
         'command': command,
         'cwd': cwd,
+        'orchestratorMcp': ?orchestratorMcp,
       },
       priority: priority,
       useWorkspaceChannel: true,
@@ -2147,6 +2196,260 @@ class MonkeyMuxService
       // The server omits a zero exit code (`omitempty`), so a reply without
       // one is a success, not an unknown status.
       exitCode: response.exitCode ?? 0,
+    );
+  }
+
+  /// Updates whether [sessionName] exposes MonkeyMux workspace orchestrator
+  /// MCP tools to agents on this host.
+  ///
+  /// Returns `true` when the remote server accepted the update, or `false` on
+  /// App Review demo sessions and older helpers that do not advertise
+  /// [monkeyMuxOrchestratorMcpCapability].
+  Future<bool> setOrchestratorMcp(
+    SshSession session,
+    String sessionName, {
+    required bool enabled,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) return false;
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final status = _states[key]?.serverStatus;
+    if (status != null && !status.supportsOrchestratorMcp) return false;
+    try {
+      await _runControlCommand(session, sessionName, {
+        'type': 'set_orchestrator_mcp',
+        'orchestratorMcp': enabled,
+      }, priority: priority);
+      return true;
+    } on _MonkeyMuxControlCommandException catch (error) {
+      if (error.message.startsWith('unsupported command')) return false;
+      rethrow;
+    }
+  }
+
+  /// Updates the host-wide MonkeyMux workspace orchestrator policy over an
+  /// open SSH connection even without an attached MonkeyMux terminal
+  /// workspace (for example after detaching to the login shell or opening a
+  /// native ACP chat directly).
+  ///
+  /// Only uses an already-installed compatible MonkeyMux helper without
+  /// triggering an upload (including older compatible helpers when the bundled
+  /// payload has not been uploaded yet after an app update), and returns
+  /// `false` when no compatible MonkeyMux helper is installed.
+  Future<bool> setHostOrchestratorMcp(
+    SshSession session, {
+    required bool enabled,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) return false;
+    MonkeyMuxInstallation? installation;
+    try {
+      final ensured = await _installer.ensureInstalled(
+        session,
+        priority: priority,
+      );
+      if (monkeyMuxVersionSupportsOrchestratorMcp(ensured.version)) {
+        installation = ensured;
+      }
+    } on MonkeyMuxInstallException {
+      installation = null;
+    }
+    installation ??= await _findInstalledOrchestratorHelper(
+      session,
+      priority: priority,
+    );
+    if (installation == null) {
+      return false;
+    }
+    final command =
+        '${_monkeyMuxQuoteArg(installation.executablePath, windows: installation.isWindows)} '
+        'set-orchestrator-mcp ${enabled ? 'on' : 'off'}';
+    final exitCode = await session.runQueuedExec(() async {
+      final channel = await openSshExec(
+        session.execute(command),
+        const Duration(seconds: 5),
+      );
+      final stdoutSub = channel.stdout.listen((_) {}, onError: (_) {});
+      final stderrSub = channel.stderr.listen((_) {}, onError: (_) {});
+      try {
+        await channel.done.timeout(_oneShotControlResponseTimeout);
+      } finally {
+        unawaited(stdoutSub.cancel());
+        unawaited(stderrSub.cancel());
+        await _closeMonkeyMuxExecSession(
+          channel,
+          ownerSession: session,
+          operation: 'set_orchestrator_mcp',
+        );
+      }
+      return channel.exitCode;
+    }, priority: priority);
+    if (exitCode != 0) {
+      throw MonkeyMuxInstallException(
+        'MonkeyMux failed to update orchestrator policy (exit ${exitCode ?? 'unknown'}).',
+      );
+    }
+    return true;
+  }
+
+  /// Discovers and validates the newest already-installed MonkeyMux helper
+  /// binary that supports `set-orchestrator-mcp`, without requiring the
+  /// currently bundled payload to be installed.
+  Future<MonkeyMuxInstallation?> _findInstalledOrchestratorHelper(
+    SshSession session, {
+    required SshExecPriority priority,
+  }) async {
+    const helperMarker = '__monkeymux_orch_helper__:';
+    final isWindows = session.remoteIsWindows;
+    final command = isWindows
+        ? buildWindowsPowerShellCommand(
+            powerShellUtf8OutputScript(
+              r"$root=Join-Path $env:USERPROFILE '.monkeyssh\bin\monkeymux'; "
+              r'if(Test-Path -LiteralPath $root){ '
+              r'$ri=Get-Item -LiteralPath $root -Force; '
+              r'if(-not ($ri.Attributes -band [IO.FileAttributes]::ReparsePoint)){ '
+              r'$dirs=Get-ChildItem -LiteralPath $root -Directory -Force | '
+              r'Where-Object{-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}; '
+              r'foreach($v in $dirs){ '
+              r'$plats=Get-ChildItem -LiteralPath $v.FullName -Directory -Force | '
+              r'Where-Object{-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}; '
+              r'foreach($p in $plats){ '
+              r'$bins=@(); '
+              r"$d=Join-Path $p.FullName 'monkeymux.exe'; "
+              r'if(Test-Path -LiteralPath $d -PathType Leaf){$bins+=Get-Item -LiteralPath $d -Force} '
+              r'$shas=Get-ChildItem -LiteralPath $p.FullName -Directory -Force | '
+              r'Where-Object{-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}; '
+              r'foreach($s in $shas){ '
+              r"$n=Join-Path $s.FullName 'monkeymux.exe'; "
+              r'if(Test-Path -LiteralPath $n -PathType Leaf){$bins+=Get-Item -LiteralPath $n -Force} '
+              '} '
+              r'foreach($b in $bins){ '
+              r'if($b.Attributes -band [IO.FileAttributes]::ReparsePoint){continue} '
+              r'$ver=(& $b.FullName version 2>$null | Select-Object -First 1); '
+              r'if($ver){$vt=$ver.ToString().Trim(); '
+              r'if($vt){[void]$__flOut.Append("__monkeymux_orch_helper__:$vt`t$($b.FullName)`n")}} '
+              '} } } } }',
+            ),
+          )
+        : r'root="$HOME/.monkeyssh/bin/monkeymux"; '
+              r'[ -d "$root" ] && [ ! -L "$root" ] || exit 0; '
+              r'for helper in "$root"/*/*/monkeymux; do '
+              r'plat=${helper%/*}; verdir=${plat%/*}; '
+              r'[ -f "$helper" ] && [ -x "$helper" ] && [ ! -L "$helper" ] '
+              r'&& [ ! -L "$plat" ] && [ ! -L "$verdir" ] || continue; '
+              r'ver=$("$helper" version 2>/dev/null | head -n 1); '
+              r'[ -n "$ver" ] || continue; '
+              r'''printf '__monkeymux_orch_helper__:%s\t%s\n' "$ver" "$helper"; '''
+              'done';
+    try {
+      return await session.runQueuedExec(() {
+        ((int, int, int), MonkeyMuxInstallation)? best;
+        return _readHelperLines<MonkeyMuxInstallation>(
+          session,
+          command,
+          operation: 'orchestrator_helper_discovery',
+          onLine: (line) {
+            final parsed = _parseDiscoveredOrchestratorHelperLine(
+              line,
+              marker: helperMarker,
+              isWindows: isWindows,
+            );
+            if (parsed != null &&
+                (best == null ||
+                    _compareMonkeyMuxSemver(parsed.$1, best!.$1) > 0)) {
+              best = parsed;
+            }
+            return const (done: false, value: null);
+          },
+          onIncomplete: () => best?.$2,
+        );
+      }, priority: priority);
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'monkeymux.status',
+        'installed_orchestrator_helper_unavailable',
+        fields: {
+          'connectionId': session.connectionId,
+          'errorType': error.runtimeType,
+        },
+      );
+      return null;
+    }
+  }
+
+  static ((int, int, int), MonkeyMuxInstallation)?
+  _parseDiscoveredOrchestratorHelperLine(
+    String line, {
+    required String marker,
+    required bool isWindows,
+  }) {
+    if (!line.startsWith(marker)) return null;
+    final payload = line.substring(marker.length);
+    final tabIndex = payload.indexOf('\t');
+    if (tabIndex <= 0) return null;
+    final version = payload.substring(0, tabIndex).trim();
+    final semver = _parseMonkeyMuxSemver(version);
+    if (semver == null ||
+        _compareMonkeyMuxSemver(semver, _monkeyMuxMinOrchestratorMcpVersion) <
+            0) {
+      return null;
+    }
+    final executablePath = payload.substring(tabIndex + 1).replaceAll('\r', '');
+    if (executablePath.isEmpty ||
+        executablePath.contains('\x00') ||
+        executablePath.contains('\n')) {
+      return null;
+    }
+    if (!isWindows) {
+      if (!executablePath.startsWith('/')) return null;
+      final parts = executablePath.split('/');
+      if (parts.length < 6 ||
+          parts.contains('..') ||
+          parts.last != 'monkeymux' ||
+          parts[parts.length - 4] != 'monkeymux' ||
+          parts[parts.length - 5] != 'bin' ||
+          parts[parts.length - 6] != '.monkeyssh') {
+        return null;
+      }
+      final platform = parts[parts.length - 2];
+      if (platform.isEmpty || platform == '.') return null;
+      return (
+        semver,
+        MonkeyMuxInstallation(
+          executablePath: executablePath,
+          platform: platform,
+          version: version,
+        ),
+      );
+    }
+    if (!RegExp(r'^[A-Za-z]:\\').hasMatch(executablePath)) return null;
+    final parts = executablePath.split(r'\');
+    if (parts.length < 6 ||
+        parts.contains('..') ||
+        parts.last.toLowerCase() != 'monkeymux.exe') {
+      return null;
+    }
+    String? platform;
+    if (parts.length >= 7 &&
+        parts[parts.length - 5].toLowerCase() == 'monkeymux' &&
+        parts[parts.length - 6].toLowerCase() == 'bin' &&
+        parts[parts.length - 7].toLowerCase() == '.monkeyssh') {
+      platform = parts[parts.length - 3];
+    } else if (parts[parts.length - 4].toLowerCase() == 'monkeymux' &&
+        parts[parts.length - 5].toLowerCase() == 'bin' &&
+        parts[parts.length - 6].toLowerCase() == '.monkeyssh') {
+      platform = parts[parts.length - 2];
+    }
+    if (platform == null || !platform.toLowerCase().startsWith('windows-')) {
+      return null;
+    }
+    return (
+      semver,
+      MonkeyMuxInstallation(
+        executablePath: executablePath,
+        platform: platform,
+        version: version,
+      ),
     );
   }
 
@@ -4320,6 +4623,7 @@ TmuxWindow? _windowFromJson(Object? value) {
         : null,
     nativeAcpBridgeId: trimmedOrNull(value['nativeAcpBridgeId'] as String?),
     nativeAcpProviderId: trimmedOrNull(value['nativeAcpProviderId'] as String?),
+    nativeAcpSessionId: trimmedOrNull(value['nativeAcpSessionId'] as String?),
     terminalReportsMouseWheel: terminalReportsMouseWheel,
     terminalMouseReportSgr: terminalMouseReportSgr,
     terminalBracketedPasteMode: terminalBracketedPasteMode,

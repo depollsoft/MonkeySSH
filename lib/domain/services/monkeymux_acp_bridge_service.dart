@@ -32,6 +32,52 @@ import 'windows_remote_powershell.dart';
 
 export '../models/monkeymux_acp_bridge.dart' show isValidMonkeyMuxAcpBridgeId;
 
+/// Lease tracking an in-flight ACP handshake frame that carries a per-host
+/// `orchestratorMcp` policy flag.
+///
+/// Callers must invoke [complete] once the frame has been transmitted and its
+/// handshake settles (accepted, rejected, timed out, or closed), or [cancel]
+/// if the handshake is aborted before anything is written to the wire.
+final class OrchestratorMcpHandshakeLease {
+  /// Creates a policy handshake lease.
+  OrchestratorMcpHandshakeLease({
+    required this.enabled,
+    void Function()? onComplete,
+    void Function()? onCancel,
+  }) : _onComplete = onComplete,
+       _onCancel = onCancel;
+
+  /// Resolved per-host workspace orchestrator policy to include in the frame,
+  /// or `null` when the frame should omit `orchestratorMcp`.
+  final bool? enabled;
+
+  void Function()? _onComplete;
+  void Function()? _onCancel;
+
+  /// Marks a transmitted policy-bearing handshake as settled. Safe to call
+  /// more than once.
+  void complete() {
+    final callback = _onComplete;
+    _onComplete = null;
+    _onCancel = null;
+    callback?.call();
+  }
+
+  /// Releases a lease that was aborted before transmitting any frame. Safe to
+  /// call more than once.
+  void cancel() {
+    final callback = _onCancel;
+    _onComplete = null;
+    _onCancel = null;
+    callback?.call();
+  }
+}
+
+/// Acquires an [OrchestratorMcpHandshakeLease] immediately before transmitting
+/// a policy-bearing ACP frame (such as `hello` or `start_acp_bridge`).
+typedef OrchestratorMcpHandshakeAcquirer =
+    Future<OrchestratorMcpHandshakeLease> Function();
+
 const _metadataMaxBytes = 64 * 1024;
 const _helperErrorStderrMaxBytes = 4 * 1024;
 const _maxBridgeListEntries = 1024;
@@ -1015,6 +1061,8 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    bool? orchestratorMcp,
+    OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? replaceBridgeId,
   }) async {
@@ -1056,6 +1104,14 @@ final class MonkeyMuxAcpBridgeService {
       providerId: providerId,
     );
     final startedAt = DateTime.now();
+    OrchestratorMcpHandshakeLease? orchestratorLease;
+    if (orchestratorMcpHandshake != null) {
+      try {
+        orchestratorLease = await orchestratorMcpHandshake();
+      } on Object {
+        orchestratorLease = OrchestratorMcpHandshakeLease(enabled: false);
+      }
+    }
     try {
       final message = await _runStartHelper(
         session,
@@ -1064,6 +1120,9 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
+        orchestratorMcp: orchestratorLease != null
+            ? orchestratorLease.enabled
+            : orchestratorMcp,
         replaceBridgeId: replaceBridgeId,
       );
       _requireType(message, 'started');
@@ -1096,6 +1155,8 @@ final class MonkeyMuxAcpBridgeService {
         },
       );
       Error.throwWithStackTrace(error, stackTrace);
+    } finally {
+      orchestratorLease?.complete();
     }
   }
 
@@ -1106,6 +1167,7 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required String providerCommand,
     required String cwd,
+    bool? orchestratorMcp,
     String? replaceBridgeId,
   }) async {
     final arguments = [
@@ -1144,6 +1206,7 @@ final class MonkeyMuxAcpBridgeService {
         provider: providerLabel,
         command: providerCommand,
         cwd: cwd,
+        orchestratorMcp: orchestratorMcp,
         replaceBridgeId: replaceBridgeId,
       );
       if ((result.exitCode ?? 0) != 0 || result.output.trim().isEmpty) {
@@ -1405,6 +1468,8 @@ final class MonkeyMuxAcpBridgeService {
     required Future<SshSession> Function() sessionProvider,
     required String bridgeId,
     required String providerId,
+    Future<bool?> Function()? orchestratorMcpProvider,
+    OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     List<Duration> reconnectBackoff = const [
       Duration(milliseconds: 200),
       Duration(milliseconds: 500),
@@ -1435,6 +1500,8 @@ final class MonkeyMuxAcpBridgeService {
       sessionProvider: sessionProvider,
       bridgeId: bridgeId,
       providerHash: _providerHash(providerId),
+      orchestratorMcpProvider: orchestratorMcpProvider,
+      orchestratorMcpHandshake: orchestratorMcpHandshake,
       diagnostics: _diagnostics,
       reconnectBackoff: reconnectBackoff,
       handshakeTimeout: handshakeTimeout,
@@ -1832,6 +1899,8 @@ final class MonkeyMuxAcpTransport
     required Future<SshSession> Function() sessionProvider,
     required String bridgeId,
     required String providerHash,
+    required Future<bool?> Function()? orchestratorMcpProvider,
+    required OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     required DiagnosticsLogger diagnostics,
     required List<Duration> reconnectBackoff,
     required Duration handshakeTimeout,
@@ -1847,6 +1916,8 @@ final class MonkeyMuxAcpTransport
        _sessionProvider = sessionProvider,
        _bridgeId = bridgeId,
        _providerHash = providerHash,
+       _orchestratorMcpProvider = orchestratorMcpProvider,
+       _orchestratorMcpHandshake = orchestratorMcpHandshake,
        _diagnostics = diagnostics,
        _reconnectBackoff = List.unmodifiable(reconnectBackoff),
        _handshakeTimeout = handshakeTimeout,
@@ -1876,6 +1947,8 @@ final class MonkeyMuxAcpTransport
   final Future<SshSession> Function() _sessionProvider;
   final String _bridgeId;
   final String _providerHash;
+  final Future<bool?> Function()? _orchestratorMcpProvider;
+  final OrchestratorMcpHandshakeAcquirer? _orchestratorMcpHandshake;
   final DiagnosticsLogger _diagnostics;
   final List<Duration> _reconnectBackoff;
   final Duration _handshakeTimeout;
@@ -1933,6 +2006,7 @@ final class MonkeyMuxAcpTransport
   final _pendingReplayFrames = Queue<AcpDecodedFrame>();
 
   _AcpBridgeChannel? _channel;
+  OrchestratorMcpHandshakeLease? _pendingOrchestratorHandshake;
   StreamSubscription<Uint8List>? _stdoutSubscription;
   // Cancelled in _doReleaseResources().
   // ignore: cancel_subscriptions
@@ -2306,6 +2380,35 @@ final class MonkeyMuxAcpTransport
   @override
   Future<void> close() => _closeFuture ??= _closeLocal();
 
+  Future<OrchestratorMcpHandshakeLease?>
+  _acquireOrchestratorMcpHandshake() async {
+    final acquirer = _orchestratorMcpHandshake;
+    if (acquirer != null) {
+      try {
+        return await acquirer();
+      } on Object {
+        // Fail closed when acquiring the per-host workspace orchestrator
+        // policy fails so a reconnect never leaves orchestration enabled.
+        return OrchestratorMcpHandshakeLease(enabled: false);
+      }
+    }
+    final provider = _orchestratorMcpProvider;
+    if (provider == null) return null;
+    try {
+      return OrchestratorMcpHandshakeLease(enabled: await provider());
+    } on Object {
+      // Fail closed when reading the per-host workspace orchestrator flag
+      // fails so a reconnect never leaves orchestration enabled unexpectedly.
+      return OrchestratorMcpHandshakeLease(enabled: false);
+    }
+  }
+
+  void _completePendingOrchestratorHandshake() {
+    final lease = _pendingOrchestratorHandshake;
+    _pendingOrchestratorHandshake = null;
+    lease?.complete();
+  }
+
   Future<void> _openChannel() async {
     if (_closed || _terminalFailure) return;
     final generation = ++_generation;
@@ -2357,7 +2460,18 @@ final class MonkeyMuxAcpTransport
         channel.close();
         return;
       }
+      // Read and coordinate the per-host orchestrator flag only after channel
+      // establishment so a slow open cannot send a stale cached grant after a
+      // live revocation.
+      final orchestratorLease = await _acquireOrchestratorMcpHandshake();
+      if (_closed || _terminalFailure || generation != _generation) {
+        orchestratorLease?.cancel();
+        channel.close();
+        return;
+      }
+      final orchestratorMcp = orchestratorLease?.enabled;
       _channel = channel;
+      _pendingOrchestratorHandshake = orchestratorLease;
       _stdoutSubscription = channel.output.listen(
         (bytes) => _handleWireBytes(bytes, generation),
         onError: (Object error, StackTrace stackTrace) =>
@@ -2399,6 +2513,7 @@ final class MonkeyMuxAcpTransport
         if (_openSessions.isNotEmpty) 'sessions': _openSessions,
         if (_takeOverRequested) 'takeover': true,
         'previousClientId': ?_lastWriterClientId,
+        'orchestratorMcp': ?orchestratorMcp,
       });
       _helloSessions = _openSessions;
       _declaredSessions = null;
@@ -3116,6 +3231,7 @@ final class MonkeyMuxAcpTransport
   }
 
   void _handleHello(Map<String, Object?> message) {
+    _completePendingOrchestratorHandshake();
     final returnedBridgeId = _readBridgeId(message['bridgeId']);
     if (returnedBridgeId != _bridgeId) {
       _failTerminal(
@@ -3980,6 +4096,7 @@ final class MonkeyMuxAcpTransport
   }
 
   void _dropChannel() {
+    _completePendingOrchestratorHandshake();
     _connected = false;
     _replayComplete = false;
     _statusRequested = false;
@@ -4059,6 +4176,7 @@ final class MonkeyMuxAcpTransport
     if (_closed || _terminalFailure) return;
     _terminalFailure = true;
     _connected = false;
+    _completePendingOrchestratorHandshake();
     if (_historyLoad case final load?) _finishHistoryLoad(load);
     _failStatusWait(error);
     _errors.add(error);
@@ -4094,6 +4212,7 @@ final class MonkeyMuxAcpTransport
 
   Future<void> _doReleaseResources() async {
     _generation += 1;
+    _completePendingOrchestratorHandshake();
     if (_historyLoad case final load?) _finishHistoryLoad(load);
     _stopHeartbeat();
     _reconnectTimer?.cancel();

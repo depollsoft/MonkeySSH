@@ -488,6 +488,30 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
         expect(entry.body?.markdown, isNot(contains('task_send')));
       });
 
+      test('maps orchestrator watch wakeups as status entries', () {
+        final triggered = mapped(
+          '$kAcpHandoffMessageHeader\n\n'
+          '[MonkeyMux watch w1 triggered | session=work condition=idle_or_blocked mode=any elapsed=120ms]\n'
+          '- @2 (Worker): matched=true reason=idle status=idle',
+        ) as p.AcpStatusEntry;
+        expect(triggered.message, 'Window watch triggered · w1');
+        expect(
+          triggered.body?.markdown,
+          '- @2 (Worker): matched=true reason=idle status=idle',
+        );
+
+        final timedOut = mapped(
+          '$kAcpHandoffMessageHeader\n\n'
+          '[MonkeyMux watch w2 timed out | session=work condition=pattern mode=all elapsed=60000ms]\n'
+          '- @3 (Build): matched=false status=working',
+        ) as p.AcpStatusEntry;
+        expect(timedOut.message, 'Window watch timed out · w2');
+        expect(
+          timedOut.body?.markdown,
+          '- @3 (Build): matched=false status=working',
+        );
+      });
+
       test('leaves what the user wrote alone', () {
         expect(
           mapped('Codex finished handed-off task t1 ("x").'),

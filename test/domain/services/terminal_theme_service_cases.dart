@@ -70,6 +70,8 @@ void registerDomainServicesTerminalThemeServiceTests() {
               notifyWindowAlerts: true,
               notifyShellNotifications: true,
               pushWhenClosed: true,
+              agentHandoff: false,
+              agentOrchestrator: false,
             );
 
             final theme = await themeService.getThemeForHost(
@@ -101,6 +103,8 @@ void registerDomainServicesTerminalThemeServiceTests() {
               notifyWindowAlerts: true,
               notifyShellNotifications: true,
               pushWhenClosed: true,
+              agentHandoff: false,
+              agentOrchestrator: false,
             );
 
             final theme = await themeService.getThemeForHost(

@@ -16,10 +16,12 @@ import 'package:monkeyssh/domain/models/acp_model_provider_override.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_model_provider_store.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -93,6 +95,9 @@ List<Override> _overrides(
     sshServiceProvider.overrideWithValue(ssh),
     hostCliLaunchPreferencesServiceProvider.overrideWithValue(
       launchPreferences,
+    ),
+    hostAgentFeaturesProvider.overrideWith(
+      (_, _) => Stream.value(const HostAgentFeatures()),
     ),
     ...extraOverrides,
   ];

@@ -12,6 +12,7 @@ import '../domain/services/acp_lifecycle_service.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/background_ssh_service.dart';
 import '../domain/services/home_screen_shortcut_service.dart';
+import '../domain/services/host_agent_features_service.dart';
 import '../domain/services/local_notification_service.dart';
 import '../domain/services/monetization_service.dart';
 import '../domain/services/settings_service.dart';
@@ -147,6 +148,7 @@ class _BackgroundLifecycleBridgeState
   _terminalNotificationTapSubscription;
   StreamSubscription<AcpNotificationPayload>? _acpNotificationTapSubscription;
   ProviderSubscription<AuthState>? _authStateSubscription;
+  ProviderSubscription<void>? _hostOrchestratorSyncSubscription;
   List<Host> _latestHomeScreenShortcutHosts = const <Host>[];
   Set<int> _latestPinnedHomeScreenShortcutHostIds = const <int>{};
   bool _hasLoadedHomeScreenShortcutHosts = false;
@@ -235,6 +237,13 @@ class _BackgroundLifecycleBridgeState
     ref
       ..read(acpAuthLockWatcherProvider)
       ..read(acpSshConnectivityWatcherProvider);
+    // Keeps connected MonkeyMux workspaces synced when a host's orchestrator
+    // setting changes. Using listenManual prevents Riverpod 3 from pausing
+    // the provider while no widget watches it.
+    _hostOrchestratorSyncSubscription = ref.listenManual<void>(
+      hostOrchestratorSyncProvider,
+      (_, _) {},
+    );
   }
 
   @override
@@ -246,6 +255,7 @@ class _BackgroundLifecycleBridgeState
     unawaited(_terminalNotificationTapSubscription?.cancel());
     unawaited(_acpNotificationTapSubscription?.cancel());
     _authStateSubscription?.close();
+    _hostOrchestratorSyncSubscription?.close();
     super.dispose();
   }
 

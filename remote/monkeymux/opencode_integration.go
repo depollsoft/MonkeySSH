@@ -174,6 +174,11 @@ func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) 
 		return nil, nil, err
 	}
 	env = withAgentLaunchEnvironment(env, "OPENCODE_CLI_CONFIG_CONTENT", string(v2Content))
+	if mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand(); ok {
+		if mergedEnv, err := withOpenCodeOrchestratorMcpEnv(env, mcpCmd, mcpArgs); err == nil {
+			env = mergedEnv
+		}
+	}
 	return nil, env, nil
 }
 

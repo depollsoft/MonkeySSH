@@ -509,6 +509,9 @@ Future<bool> showTransferPayloadImportConfirmationDialog({
     return true;
   }
 
+  final hasRemoteAutomationEnabled =
+      payload.type == TransferPayloadType.host &&
+      _hostTransferEnablesRemoteAutomation(payload);
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
@@ -531,6 +534,20 @@ Future<bool> showTransferPayloadImportConfirmationDialog({
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Text(detail, style: FluttyTheme.monoStyle),
               ),
+            if (hasRemoteAutomationEnabled)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'Warning: This host enables remote agent automation '
+                  '(agent handoff or workspace orchestrator). Only import '
+                  'with these enabled if you trust the source; you can turn '
+                  'them off anytime in Host Edit.',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -550,6 +567,14 @@ Future<bool> showTransferPayloadImportConfirmationDialog({
   return confirmed ?? false;
 }
 
+bool _hostTransferEnablesRemoteAutomation(TransferPayload payload) {
+  final host = payload.data['host'];
+  if (host is! Map) {
+    return false;
+  }
+  return host['agentHandoff'] == true || host['agentOrchestrator'] == true;
+}
+
 List<String> _hostTransferDetails(TransferPayload payload) {
   final host = payload.data['host'];
   if (host is! Map) {
@@ -564,6 +589,8 @@ List<String> _hostTransferDetails(TransferPayload payload) {
     'Host: $hostname',
     'Port: $port',
     'Username: $username',
+    if (host['agentHandoff'] == true) 'Agent handoff: Enabled',
+    if (host['agentOrchestrator'] == true) 'Workspace orchestrator: Enabled',
   ];
 }
 

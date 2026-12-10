@@ -56,6 +56,7 @@ import 'acp_telemetry.dart';
 import 'acp_telemetry_adapter.dart';
 import 'acp_workspace_instructions_store.dart';
 import 'diagnostics_log_service.dart';
+import 'host_agent_features_service.dart';
 import 'monetization_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
@@ -386,10 +387,12 @@ class AcpSessionManager {
   /// is given the handoff tools.
   AcpHandoffHost? handoffHost;
 
-  /// Sends every attached session's bridge the current handoff
-  /// configuration, after [handoffHost] started or stopped offering handoff.
-  void refreshHandoffConfig() {
+  /// Sends every attached session's bridge (or those on [hostId]) the current
+  /// handoff configuration, after [handoffHost] started or stopped offering
+  /// handoff.
+  void refreshHandoffConfig({int? hostId}) {
     for (final controller in _controllers.values.toList(growable: false)) {
+      if (hostId != null && controller._key.hostId != hostId) continue;
       unawaited(controller._configureHandoff());
     }
   }
@@ -6850,7 +6853,9 @@ class _SessionController {
 
   /// Filters this session's workspace by the agent's advertised capabilities
   /// and surfaces a non-blocking notice for anything that could not be sent.
-  AcpSessionWorkspaceSetup _workspaceSetup(AcpInitializeResult? init) {
+  Future<AcpSessionWorkspaceSetup> _workspaceSetup(
+    AcpInitializeResult? init,
+  ) async {
     final resolvedInit =
         init ?? attachment.initialization ?? _state.initialization;
     final capabilities =
@@ -6882,7 +6887,7 @@ class _SessionController {
       );
     }
     _applyWorkspaceNotice(setup.notice);
-    return _offersHandoff
+    return await _offersHandoff()
         ? setup.withMcpServer(acpHandoffMcpServerEntry(_handoffScope))
         : setup;
   }
@@ -6899,9 +6904,12 @@ class _SessionController {
 
   /// Whether this session's agent is given the handoff tools at setup. The
   /// bridge of a chat that was itself handed a task does not offer them.
-  bool get _offersHandoff =>
-      attachment.supportsAgentHandoff &&
-      (_manager.handoffHost?.offersHandoff ?? false);
+  Future<bool> _offersHandoff() async {
+    if (!attachment.supportsAgentHandoff) return false;
+    final host = _manager.handoffHost;
+    if (host == null) return false;
+    return await host.offersHandoffForHost(_key.hostId);
+  }
 
   /// Tells the bridge how to start other agents, so it can carry out this
   /// session's handoffs while the app is away. Working that out asks the host
@@ -6911,7 +6919,8 @@ class _SessionController {
     if (host == null || _disposed || !attachment.supportsAgentHandoff) return;
     final generation = ++_handoffConfigGeneration;
     final autoApprove = _autoApprovePermissions;
-    final config = host.offersHandoff
+    final enabled = await host.offersHandoffForHost(_key.hostId);
+    final config = enabled
         ? await host.configFor(_key.hostId, autoApprove: autoApprove)
         : AcpHandoffConfig.disabled;
     if (_disposed ||
@@ -8050,7 +8059,7 @@ class _SessionController {
     AcpInitializeResult init,
   ) async {
     final caps = init.agentCapabilities;
-    final workspace = _workspaceSetup(init);
+    final workspace = await _workspaceSetup(init);
     try {
       if (existingSessionId == null) {
         final sessionNew = Stopwatch()..start();
@@ -12133,7 +12142,7 @@ class _SessionController {
     // ran stays selected.
     final selectedBefore = _manager._selectedKeyValue;
     try {
-      final workspace = _workspaceSetup(null);
+      final workspace = await _workspaceSetup(null);
       final result = await attachment.client.forkSession(
         sessionId: _key.acpSessionId,
         cwd: _cwd,
@@ -13428,6 +13437,10 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
   return MonkeyMuxAcpBridgeConnector(
     bridgeService: bridgeService,
     monkeyMux: ref.watch(monkeyMuxServiceProvider),
+    agentFeaturesReader: ref.watch(hostAgentFeaturesReaderProvider),
+    orchestratorPolicyCoordinator: ref.watch(
+      hostOrchestratorPolicyCoordinatorProvider,
+    ),
     sessionResolver: (hostId) async {
       final session = sshService.getSessionsForHost(hostId).firstOrNull;
       if (session == null) {

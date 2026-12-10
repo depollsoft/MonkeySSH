@@ -69,11 +69,14 @@ import '../../domain/services/clipboard_content_service.dart';
 import '../../domain/services/device_debug_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
+import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/host_notification_prefs_reader.dart';
 import '../../domain/services/kitty_clipboard_service.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../../domain/services/monetization_service.dart';
+import '../../domain/services/monkeymux_acp_bridge_service.dart'
+    show OrchestratorMcpHandshakeLease;
 import '../../domain/services/monkeymux_installer_service.dart';
 import '../../domain/services/monkeymux_offer_service.dart';
 import '../../domain/services/monkeymux_service.dart';
@@ -500,6 +503,7 @@ typedef _PreparedRemoteMuxCommand = ({
   String command,
   String sessionName,
   AgentLaunchTool? tool,
+  OrchestratorMcpHandshakeLease? orchestratorLease,
 });
 
 class _MonkeyMuxReconnectException implements Exception {
@@ -1027,6 +1031,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String sessionName,
   })?
   _unsettledWorktreeLaunch;
+
+  /// Policy-coordinator lease for a MonkeyMux terminal attach whose
+  /// `--orchestrator-mcp` flag has been sent (or is being sent) until remote
+  /// foreground attachment settles.
+  ({int connectionId, String sessionName, OrchestratorMcpHandshakeLease lease})?
+  _pendingOrchestratorAttach;
   bool _monkeyMuxReconnectAttachPending = false;
 
   // Set when the user chose MonkeyMux in the first-connect offer, which
@@ -1211,6 +1221,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   _terminalThemeSettingsSubscription;
   late final ProviderSubscription<ThemeMode> _themeModeSubscription;
   late final ProviderSubscription<bool> _shellCompletionsSubscription;
+  late final ProviderSubscription<Object?> _acpHandoffSubscription;
   Timer? _localClipboardSyncTimer;
   Timer? _remoteClipboardSyncTimer;
   Timer? _promptOutputImeResetTimer;
@@ -2233,9 +2244,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _monkeyMuxService = ref.read(monkeyMuxServiceProvider);
     _muxSessionEndHolds = ref.read(muxSessionEndHoldsProvider);
     _monkeyMuxInstallerService = ref.read(monkeyMuxInstallerServiceProvider);
-    // Reading the service registers it, so chats started from here get the
-    // handoff tools when the setting is on.
-    ref.read(acpHandoffServiceProvider);
+    // Subscribing registers the service and prevents Riverpod 3 from pausing
+    // its host-feature listener while the terminal is open, so live chats learn
+    // immediately when a host's handoff setting changes.
+    _acpHandoffSubscription = ref.listenManual<Object?>(
+      acpHandoffServiceProvider,
+      (_, _) {},
+    );
     _uploadProgressListenable = Listenable.merge([
       _pasteUploadProgress,
       _monkeyMuxInstallerService.uploadProgress,
@@ -4274,6 +4289,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session,
       );
       if (!stillOwnsSession()) {
+        initialAutoConnect.command?.orchestratorLease?.cancel();
         _settleWorktreeLaunch(launched: false);
         return false;
       }
@@ -4281,6 +4297,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           initialAutoConnect.command?.backend == RemoteMuxBackend.monkeyMux
           ? initialAutoConnect.command
           : null;
+      if (startupCommand == null) {
+        initialAutoConnect.command?.orchestratorLease?.cancel();
+      }
       if (startupCommand == null && _reserveMuxChromeBeforeActivation) {
         setState(() => _reserveMuxChromeBeforeActivation = false);
       }
@@ -4290,22 +4309,39 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       final viewportCellSize = _localTerminalViewportCellSize();
       final viewportPixelSize = _localTerminalViewportPixelSize();
 
-      final shell = await session.getShell(
-        pty: SSHPtyConfig(
-          width: viewportCellSize.columns,
-          height: viewportCellSize.rows,
-          pixelWidth: viewportPixelSize?.width ?? 0,
-          pixelHeight: viewportPixelSize?.height ?? 0,
-        ),
-        requestPty:
-            !(session.remoteIsWindows &&
-                startupCommand?.backend == RemoteMuxBackend.monkeyMux),
-        command: startupCommand?.command,
-        returnToLoginShell: startupCommand != null,
-      );
+      final startupOrchestratorLease = startupCommand?.orchestratorLease;
+      final SSHSession shell;
+      try {
+        shell = await session.getShell(
+          pty: SSHPtyConfig(
+            width: viewportCellSize.columns,
+            height: viewportCellSize.rows,
+            pixelWidth: viewportPixelSize?.width ?? 0,
+            pixelHeight: viewportPixelSize?.height ?? 0,
+          ),
+          requestPty:
+              !(session.remoteIsWindows &&
+                  startupCommand?.backend == RemoteMuxBackend.monkeyMux),
+          command: startupCommand?.command,
+          returnToLoginShell: startupCommand != null,
+        );
+      } on Object {
+        startupOrchestratorLease?.complete();
+        rethrow;
+      }
       // The attach command ran as the shell's startup command.
       _settleWorktreeLaunch(launched: true);
-      if (!stillOwnsSession()) return false;
+      if (!stillOwnsSession()) {
+        startupOrchestratorLease?.complete();
+        return false;
+      }
+      if (startupCommand != null && startupOrchestratorLease != null) {
+        _trackPendingOrchestratorAttach(
+          session,
+          startupCommand.sessionName,
+          startupOrchestratorLease,
+        );
+      }
       _shell = shell;
       DiagnosticsLogService.instance.info(
         'terminal',
@@ -4333,14 +4369,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sharedClipboardLocalReadEnabled: sharedClipboardLocalReadEnabled,
         reusedTerminal: false,
       );
-      if (!stillOwned) return false;
+      if (!stillOwned) {
+        _completePendingOrchestratorAttach(connectionId: session.connectionId);
+        return false;
+      }
 
       // Start port forwards
       await _startPortForwards(session);
-      if (!stillOwnsSession()) return false;
+      if (!stillOwnsSession()) {
+        _completePendingOrchestratorAttach(connectionId: session.connectionId);
+        return false;
+      }
       if (!handledInitialAutoConnect) {
         await _runAutoConnectCommand(session);
-        if (!stillOwnsSession()) return false;
+        if (!stillOwnsSession()) {
+          _completePendingOrchestratorAttach(
+            connectionId: session.connectionId,
+          );
+          return false;
+        }
       }
       unawaited(_offerLinkPortForwards(session));
 
@@ -4351,6 +4398,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _suppressRemoteMuxDetectionConnectionId == session.connectionId;
       if (suppressRemoteMuxDetection) {
         _suppressRemoteMuxDetectionConnectionId = null;
+        _completePendingOrchestratorAttach(connectionId: session.connectionId);
       } else {
         unawaited(_detectTmux(session));
       }
@@ -4372,6 +4420,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     } on Object catch (e) {
       // The attach command never ran, so its worktree goes.
       _settleWorktreeLaunch(launched: false);
+      _completePendingOrchestratorAttach(connectionId: session.connectionId);
       DiagnosticsLogService.instance.error(
         'terminal',
         'shell_open_failed',
@@ -5941,6 +5990,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         command: 'app-review-demo-monkeymux',
         sessionName: sessionName,
         tool: null,
+        orchestratorLease: null,
       ));
       _suppressRemoteMuxDetectionConnectionId = session.connectionId;
       return (command: null, handled: true);
@@ -6103,8 +6153,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted ||
           _connectionId != session.connectionId ||
           !identical(_shell, shell)) {
+        attachCommand.orchestratorLease?.cancel();
         return;
       }
+      _trackPendingOrchestratorAttach(
+        session,
+        attachCommand.sessionName,
+        attachCommand.orchestratorLease,
+      );
       shell.write(
         utf8.encode(formatAutoConnectCommandForShell(attachCommand.command)),
       );
@@ -6380,7 +6436,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       preferredBackend: preferredBackend,
       existingOnly: existingOnly,
     );
-    if (!mounted || attachCommand == null) {
+    if (attachCommand == null) {
+      return null;
+    }
+    if (!mounted) {
+      attachCommand.orchestratorLease?.cancel();
       return null;
     }
     // A generated MonkeyMux attach does not execute the host's saved
@@ -6399,7 +6459,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       openedFromLink: widget.openedFromLink && rawTmuxFlags,
     );
     if (review.requiresReview &&
-        !await _reviewImportedAutoConnectCommand(review, host)) {
+        (!await _reviewImportedAutoConnectCommand(review, host) || !mounted)) {
+      attachCommand.orchestratorLease?.cancel();
       return null;
     }
     return (
@@ -6407,6 +6468,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       command: attachCommand.command,
       sessionName: sessionName,
       tool: null,
+      orchestratorLease: attachCommand.orchestratorLease,
     );
   }
 
@@ -6504,7 +6566,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  Future<({String command, RemoteMuxBackend backend})?>
+  Future<
+    ({
+      String command,
+      RemoteMuxBackend backend,
+      OrchestratorMcpHandshakeLease? orchestratorLease,
+    })?
+  >
   _buildRemoteMuxAttachCommand(
     SshSession session,
     Host host,
@@ -6541,6 +6609,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session.terminalTheme ?? _resolveEffectiveTerminalTheme(),
       );
       final viewportCellSize = _localTerminalViewportCellSize();
+      OrchestratorMcpHandshakeLease? orchestratorLease;
+      if (monkeyMuxVersionSupportsOrchestratorMcp(
+        prepared.installation.version,
+      )) {
+        orchestratorLease = await ref
+            .read(hostOrchestratorPolicyCoordinatorProvider)
+            .acquirePolicyHandshake(host.id);
+        if (!mounted) {
+          orchestratorLease.cancel();
+          return null;
+        }
+      }
       return (
         command: buildMonkeyMuxAttachCommand(
           executablePath: prepared.installation.executablePath,
@@ -6555,9 +6635,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           terminalCapabilityReports: buildTerminalCapabilityHintReports(),
           serverUpdatePolicy: prepared.updatePolicy,
           startInYoloMode: _startClisInYoloMode,
+          orchestratorMcp: orchestratorLease?.enabled,
           windows: prepared.installation.isWindows,
         ),
         backend: RemoteMuxBackend.monkeyMux,
+        orchestratorLease: orchestratorLease,
       );
     }
     return (
@@ -6567,6 +6649,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         extraFlags: host.tmuxExtraFlags,
       ),
       backend: RemoteMuxBackend.tmux,
+      orchestratorLease: null,
     );
   }
 
@@ -6850,6 +6933,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _reattachTmuxIfNeeded(session, pending.sessionName);
       if (!mounted || _connectionId != session.connectionId) return;
     } else {
+      _completePendingOrchestratorAttach(
+        connectionId: session.connectionId,
+        sessionName: pending.sessionName,
+      );
       _startTmuxForegroundVerification(session, pending.sessionName);
     }
     unawaited(
@@ -7165,16 +7252,31 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted ||
         _connectionId != session.connectionId ||
         !identical(_shell, shell)) {
+      command.orchestratorLease?.cancel();
       _settleWorktreeLaunch(launched: false);
       return;
     }
     if (session.remoteIsWindows) {
-      await _reopenShellForVisibleTmux(
-        session,
-        command: command.command,
-        requestPty: false,
-      );
+      try {
+        await _reopenShellForVisibleTmux(
+          session,
+          command: command.command,
+          requestPty: false,
+        );
+      } on Object {
+        command.orchestratorLease?.complete();
+        rethrow;
+      }
       _settleWorktreeLaunch(launched: true);
+      if (!mounted || _connectionId != session.connectionId) {
+        command.orchestratorLease?.complete();
+        return;
+      }
+      _trackPendingOrchestratorAttach(
+        session,
+        command.sessionName,
+        command.orchestratorLease,
+      );
       DiagnosticsLogService.instance.info(
         'terminal.agent_launch',
         'command_written',
@@ -7187,6 +7289,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       return;
     }
+    _trackPendingOrchestratorAttach(
+      session,
+      command.sessionName,
+      command.orchestratorLease,
+    );
     shell.write(utf8.encode(formatAutoConnectCommandForShell(command.command)));
     _settleWorktreeLaunch(launched: true);
     DiagnosticsLogService.instance.info(
@@ -7284,6 +7391,37 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  void _trackPendingOrchestratorAttach(
+    SshSession session,
+    String sessionName,
+    OrchestratorMcpHandshakeLease? lease,
+  ) {
+    final previous = _pendingOrchestratorAttach;
+    if (previous != null) {
+      _pendingOrchestratorAttach = null;
+      previous.lease.complete();
+    }
+    if (lease != null) {
+      _pendingOrchestratorAttach = (
+        connectionId: session.connectionId,
+        sessionName: sessionName,
+        lease: lease,
+      );
+    }
+  }
+
+  void _completePendingOrchestratorAttach({
+    int? connectionId,
+    String? sessionName,
+  }) {
+    final pending = _pendingOrchestratorAttach;
+    if (pending == null) return;
+    if (connectionId != null && pending.connectionId != connectionId) return;
+    if (sessionName != null && pending.sessionName != sessionName) return;
+    _pendingOrchestratorAttach = null;
+    pending.lease.complete();
+  }
+
   /// [existingOnly] makes the attach fail rather than create the session.
   /// Without [launchesAgent] the attach never starts the preset's agent, and
   /// is always [existingOnly].
@@ -7342,6 +7480,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final updatePolicy = prepared.updatePolicy;
     var agentInNewWindow = false;
     var confirmedLaunch = false;
+    OrchestratorMcpHandshakeLease? orchestratorLease;
     late String attachCommand;
     try {
       // A running workspace ignores the attach-time command, so a confirmed
@@ -7374,6 +7513,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session.terminalTheme ?? _resolveEffectiveTerminalTheme(),
       );
       final viewportCellSize = _localTerminalViewportCellSize();
+      if (monkeyMuxVersionSupportsOrchestratorMcp(installation.version)) {
+        orchestratorLease = await ref
+            .read(hostOrchestratorPolicyCoordinatorProvider)
+            .acquirePolicyHandshake(host.id);
+        if (!mounted) {
+          orchestratorLease.cancel();
+          return null;
+        }
+      }
       attachCommand = buildMonkeyMuxAttachCommand(
         executablePath: installation.executablePath,
         sessionName: sessionName,
@@ -7391,9 +7539,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         terminalCapabilityReports: buildTerminalCapabilityHintReports(),
         serverUpdatePolicy: updatePolicy,
         startInYoloMode: _startClisInYoloMode,
+        orchestratorMcp: orchestratorLease?.enabled,
         windows: installation.isWindows,
       );
     } on Object catch (error) {
+      orchestratorLease?.cancel();
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;
       }
@@ -7415,6 +7565,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     if (!mounted) {
+      orchestratorLease?.cancel();
       return null;
     }
     // An attach without the agent is not the imported command, so it must
@@ -7430,7 +7581,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           host.autoConnectRequiresConfirmation,
     );
     if (review.requiresReview &&
-        !await _reviewImportedAutoConnectCommand(review, host)) {
+        (!await _reviewImportedAutoConnectCommand(review, host) || !mounted)) {
+      orchestratorLease?.cancel();
       return null;
     }
 
@@ -7439,6 +7591,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       command: attachCommand,
       sessionName: sessionName,
       tool: attachStartsAgent ? preset.tool : null,
+      orchestratorLease: orchestratorLease,
     );
   }
 
@@ -7611,6 +7764,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
     }
     _stopTmuxForegroundVerification();
+    _completePendingOrchestratorAttach();
     _cancelMonkeyMuxRefreshAndResizeState();
     _cancelPendingTmuxWindowThemeRefresh();
     _tmuxDetectionGeneration += 1;
@@ -7769,6 +7923,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (foregroundMatches) {
         _monkeyMuxForegroundFalseProbeCount = 0;
+        if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+          _completePendingOrchestratorAttach(
+            connectionId: session.connectionId,
+            sessionName: sessionName,
+          );
+        }
         if (!_tmuxOwnershipConfirmed ||
             _unconfirmedNotificationReuseConnectionId == session.connectionId) {
           _latchConfirmedTmuxOwnership(session, sessionName);
@@ -8091,6 +8251,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           continue;
         }
         confirmedOwnedSessionName = sessionName;
+        if (muxBackend == RemoteMuxBackend.monkeyMux) {
+          _completePendingOrchestratorAttach(
+            connectionId: session.connectionId,
+            sessionName: sessionName,
+          );
+        }
 
         final List<TmuxWindow> windows;
         try {
@@ -8320,6 +8486,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           'inconclusive': hadDetectionFailure,
         },
       );
+      _completePendingOrchestratorAttach(connectionId: session.connectionId);
       return false;
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
@@ -8360,6 +8527,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _resumeTerminalParsing(session);
         }
       }
+      _completePendingOrchestratorAttach(connectionId: session.connectionId);
       return false;
     }
   }
@@ -12236,6 +12404,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final host = _host;
     late final String reattachCommand;
     var reattachBackend = RemoteMuxBackend.tmux;
+    OrchestratorMcpHandshakeLease? orchestratorLease;
     if (host == null) {
       reattachCommand = buildTmuxCommand(sessionName: sessionName);
     } else {
@@ -12252,6 +12421,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _activeMuxBackend = attachCommand.backend;
       reattachBackend = attachCommand.backend;
       reattachCommand = attachCommand.command;
+      orchestratorLease = attachCommand.orchestratorLease;
     }
     final shouldRunMonkeyMuxAttachDirectly =
         reattachBackend == RemoteMuxBackend.monkeyMux &&
@@ -12261,19 +12431,50 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         (forceVisibleTmux && !canReattachInCurrentShell);
     final requestPty =
         !shouldRunMonkeyMuxAttachDirectly || !session.remoteIsWindows;
-    final shell = mustReopenShell
-        ? await _reopenShellForVisibleTmux(
-            session,
-            command: shouldRunMonkeyMuxAttachDirectly ? reattachCommand : null,
-            requestPty: requestPty,
-          )
-        : _shell;
+    final SSHSession? shell;
+    try {
+      shell = mustReopenShell
+          ? await _reopenShellForVisibleTmux(
+              session,
+              command: shouldRunMonkeyMuxAttachDirectly
+                  ? reattachCommand
+                  : null,
+              requestPty: requestPty,
+            )
+          : _shell;
+    } on Object {
+      if (shouldRunMonkeyMuxAttachDirectly) {
+        orchestratorLease?.complete();
+      } else {
+        orchestratorLease?.cancel();
+      }
+      rethrow;
+    }
     if (shell == null) {
+      if (shouldRunMonkeyMuxAttachDirectly) {
+        orchestratorLease?.complete();
+      } else {
+        orchestratorLease?.cancel();
+      }
+      return;
+    }
+    if (!mounted || _connectionId != session.connectionId) {
+      if (shouldRunMonkeyMuxAttachDirectly) {
+        orchestratorLease?.complete();
+      } else {
+        orchestratorLease?.cancel();
+      }
       return;
     }
 
+    _trackPendingOrchestratorAttach(session, sessionName, orchestratorLease);
     if (!shouldRunMonkeyMuxAttachDirectly) {
       session.writeToShell(formatAutoConnectCommandForShell(reattachCommand));
+    }
+    if (reattachBackend == RemoteMuxBackend.monkeyMux &&
+        orchestratorLease != null &&
+        _tmuxForegroundVerificationTimer == null) {
+      _startTmuxForegroundVerification(session, sessionName);
     }
     DiagnosticsLogService.instance.info(
       'tmux.ui',
@@ -12768,6 +12969,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // A launch whose command may already be running is kept and checked,
     // never removed blind.
     _settleWorktreeLaunch(launched: true);
+    _completePendingOrchestratorAttach();
     _nativeAcpWindowPreloader?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _terminalVisibility.dispose();
@@ -12786,6 +12988,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalThemeSettingsSubscription.close();
     _themeModeSubscription.close();
     _shellCompletionsSubscription.close();
+    _acpHandoffSubscription.close();
     _agentUpdateCheckTimer?.cancel();
     _terminalIdleOfferTimer?.cancel();
     _terminalOutdatedRefreshTimer?.cancel();

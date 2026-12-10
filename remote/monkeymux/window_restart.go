@@ -97,6 +97,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		AgentSessionIdentityExact: window.agentSessionIdentityExact,
 		NativeAcpBridgeID:         window.nativeAcpBridgeID,
 		NativeAcpProviderID:       window.nativeAcpProviderID,
+		OrchestratorMcpDisabled:   window.orchestratorMcpDisabled,
 		LastActivityEpochSeconds:  window.lastActivity.Unix(),
 		CursorVisible:             window.cursorVisible,
 		CursorVisibilityKnown:     window.cursorVisibilityKnown,
@@ -481,12 +482,13 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	}
 
 	var (
-		hasOldWindow bool
-		oldOrder     uint64
-		oldPinned    bool
-		wasActive    bool
-		oldProc      muxProcess
-		oldPty       muxPty
+		hasOldWindow              bool
+		oldOrder                  uint64
+		oldPinned                 bool
+		oldOrchestratorMcpDisable bool
+		wasActive                 bool
+		oldProc                   muxProcess
+		oldPty                    muxPty
 	)
 	if oldWindow != nil {
 		s.attachMu.Lock()
@@ -500,6 +502,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			hasOldWindow = true
 			oldOrder = s.windowOrderLocked(current)
 			oldPinned = current.pinned
+			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled
 			wasActive = s.activeID == current.id
 			oldWindowName = firstNonEmptyString(current.name, request.Provider)
 			oldProc = current.proc
@@ -523,6 +526,13 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		}
 	}
 
+	s.mu.Lock()
+	muxSession := s.session
+	muxSocket := s.socketPath
+	s.mu.Unlock()
+	disableChildOrchestrator := oldOrchestratorMcpDisable ||
+		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
+
 	startCtx, startCancel := context.WithTimeout(ctx, socketTimeout)
 	defer startCancel()
 	bridge, err := startAcpBridgeForReplace(
@@ -531,7 +541,13 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		request.Provider,
 		request.Command,
 		request.Cwd,
-		offerAgentHandoff,
+		func(bridge *acpBridge) {
+			offerAgentHandoff(bridge)
+			bridge.setOrchestratorContext(muxSession, muxSocket, "")
+			if disableChildOrchestrator {
+				bridge.setDisableChildOrchestratorMcp(true)
+			}
+		},
 	)
 	if err != nil {
 		if hasOldWindow {
@@ -556,6 +572,10 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		nativeAcpBridgeID:   bridgeID,
 		nativeAcpProviderID: request.ProviderID,
 	}
+	if disableChildOrchestrator {
+		disabled := false
+		options.orchestratorMcp = &disabled
+	}
 	if hasOldWindow {
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
@@ -567,6 +587,12 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
 		}
 		return true, errors.New("unable to create native agent window")
+	}
+	bridge.setOrchestratorContext(muxSession, muxSocket, window.id)
+	if initialSessionID := bridge.setOnSessionChange(func(sessionID string) {
+		s.updateNativeAcpSessionID(window.id, bridgeID, sessionID)
+	}); initialSessionID != "" {
+		s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
 	}
 	frame, err := json.Marshal(acpWireMessage{
 		Version:  acpBridgeProtocolVersion,

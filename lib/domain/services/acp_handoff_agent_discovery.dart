@@ -1,15 +1,18 @@
+import 'dart:async';
+
 import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_handoff.dart';
 import '../models/acp_provider.dart';
 import '../models/agent_catalog.dart';
+import '../models/host_agent_features.dart';
 import 'acp_executable_probe.dart';
 import 'acp_handoff_service.dart';
 import 'acp_session_manager.dart';
+import 'host_agent_features_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_service.dart';
-import 'settings_service.dart';
 import 'ssh_service.dart';
 
 /// The built-in agents a host can run for a handed-off task, started the way
@@ -159,19 +162,60 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
 /// tools; the terminal screen does.
 final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
   final sshService = ref.watch(sshServiceProvider);
+  final monkeyMux = ref.watch(monkeyMuxServiceProvider);
+  final readHostFeatures = ref.watch(hostAgentFeaturesReaderProvider);
+  var latestByHost = ref.read(allHostAgentFeaturesProvider).asData?.value;
   final service = AcpHandoffService(
     manager: ref.watch(acpSessionManagerProvider),
     agents: RemoteAcpHandoffAgents(
       sessionFor: (hostId) => sshService.getSessionsForHost(hostId).firstOrNull,
-      monkeyMux: ref.watch(monkeyMuxServiceProvider),
+      monkeyMux: monkeyMux,
     ),
-    isEnabled: () => ref.read(acpAgentHandoffNotifierProvider),
+    isEnabledForHost: (hostId) {
+      final cached = latestByHost;
+      if (cached != null) {
+        return cached[hostId]?.agentHandoff ?? false;
+      }
+      return readHostFeatures(hostId).then((features) => features.agentHandoff);
+    },
   );
-  // Chats that are open learn at once that the setting changed.
+  // Chats learn at once when a host's agent handoff setting changes (through
+  // Host Edit or backup import), and drop cached grants if the stream fails.
   ref
-    ..listen(
-      acpAgentHandoffNotifierProvider,
-      (_, _) => service.settingChanged(),
+    ..listen<AsyncValue<Map<int, HostAgentFeatures>>>(
+      allHostAgentFeaturesProvider,
+      (previous, next) {
+        if (next.hasError) {
+          final prevMap = latestByHost ?? previous?.asData?.value;
+          latestByHost = null;
+          if (prevMap == null) {
+            service.settingChanged();
+            return;
+          }
+          for (final entry in prevMap.entries) {
+            if (entry.value.agentHandoff) {
+              service.settingChanged(hostId: entry.key);
+            }
+          }
+          return;
+        }
+        final nextMap = next.asData?.value;
+        if (nextMap == null) return;
+        final prevMap = latestByHost ?? previous?.asData?.value;
+        latestByHost = nextMap;
+        if (prevMap == null) {
+          service.settingChanged();
+          return;
+        }
+        final hostIds = {...prevMap.keys, ...nextMap.keys};
+        for (final hostId in hostIds) {
+          final wasHandoff = prevMap[hostId]?.agentHandoff ?? false;
+          final isHandoff = nextMap[hostId]?.agentHandoff ?? false;
+          if (wasHandoff != isHandoff) {
+            service.settingChanged(hostId: hostId);
+          }
+        }
+      },
     )
     ..onDispose(service.dispose);
   return service;

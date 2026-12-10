@@ -28,6 +28,17 @@ Future<void> _endOfFrame() => SchedulerBinding.instance.endOfFrame;
 /// polls the event loop until it can.
 const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 
+/// Backoff delays before rechecking a live native window whose bridge has not
+/// reported an ACP session id yet (for example while `initialize` and
+/// `session/new` are still finishing on a newly created window).
+const List<Duration> nativeAcpUnidentifiedRetryDelays = <Duration>[
+  Duration(seconds: 1),
+  Duration(seconds: 2),
+  Duration(seconds: 4),
+  Duration(seconds: 8),
+  Duration(seconds: 15),
+];
+
 // A navigator row can be a server window or a tracked chat without one.
 class _PreloadTarget {
   _PreloadTarget.window(TmuxWindow this.window) : localKey = null;
@@ -77,6 +88,8 @@ class NativeAcpWindowPreloader {
     required Future<void>? Function() foregroundOpen,
     NativeAcpFrameWait waitForFrame = _endOfFrame,
     Duration pause = nativeAcpPreloadPause,
+    List<Duration> unidentifiedRetryDelays = nativeAcpUnidentifiedRetryDelays,
+    DateTime Function() clock = DateTime.now,
     String Function() deviceLabel = currentAcpDeviceLabel,
     DiagnosticsLogger? diagnostics,
   }) : _manager = manager,
@@ -85,6 +98,10 @@ class NativeAcpWindowPreloader {
        _foregroundOpen = foregroundOpen,
        _waitForFrame = waitForFrame,
        _pause = pause,
+       _unidentifiedRetryDelays = List<Duration>.unmodifiable(
+         unidentifiedRetryDelays,
+       ),
+       _clock = clock,
        _deviceLabel = deviceLabel,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
@@ -94,9 +111,12 @@ class NativeAcpWindowPreloader {
   final Future<void>? Function() _foregroundOpen;
   final NativeAcpFrameWait _waitForFrame;
   final Duration _pause;
+  final List<Duration> _unidentifiedRetryDelays;
+  final DateTime Function() _clock;
   final String Function() _deviceLabel;
   Timer? _pauseTimer;
   Completer<void>? _pauseDone;
+  Timer? _retryTimer;
   final DiagnosticsLogger _diagnostics;
 
   int? _hostId;
@@ -107,6 +127,13 @@ class NativeAcpWindowPreloader {
   final _handled = <(String, String, String?)>{};
   // A server window that closes mid-pass isn't a new local-only chat.
   final _listedBridges = <String>{};
+  final _unidentifiedAttempts = <(String, String, String?), int>{};
+  final _retryAfter = <(String, String, String?), DateTime>{};
+  // Windows whose bridge had no session id yet when first checked. A later
+  // window update that brings a session id or title wakes them immediately,
+  // even after timer retries are exhausted.
+  final _awaitingSession = <(String, String, String?)>{};
+  final _observedWindowSignifiers = <(String, String), (String?, String?)>{};
   var _generation = 0;
   var _running = false;
   var _disposed = false;
@@ -127,12 +154,53 @@ class NativeAcpWindowPreloader {
       _hostId = hostId;
       _handled.clear();
       _listedBridges.clear();
+      _unidentifiedAttempts.clear();
+      _retryAfter.clear();
+      _awaitingSession.clear();
+      _observedWindowSignifiers.clear();
+      _cancelRetryTimer();
       _generation++;
       _running = false;
     }
     _windows = List<TmuxWindow>.unmodifiable(windows);
     _listedBridges.addAll(windows.map((w) => w.nativeAcpBridgeId).nonNulls);
     _fallbackWorkingDirectory = fallbackWorkingDirectory;
+    final presentIdentities = <(String, String, String?)>{};
+    for (final window in windows) {
+      if (!window.isNativeAcp) continue;
+      final bridgeId = window.nativeAcpBridgeId!;
+      final providerId = window.nativeAcpProviderId!;
+      final windowKey = (bridgeId, providerId);
+      final identity = (bridgeId, providerId, null);
+      presentIdentities.add(identity);
+      final nextSessionId = _trimmedOrNull(window.nativeAcpSessionId);
+      final nextTitle = _trimmedOrNull(window.agentSessionTitle);
+      final previous = _observedWindowSignifiers[windowKey];
+      _observedWindowSignifiers[windowKey] = (nextSessionId, nextTitle);
+      if (_awaitingSession.contains(identity)) {
+        final sessionAppeared =
+            nextSessionId != null && nextSessionId != previous?.$1;
+        final titleAppeared = nextTitle != null && nextTitle != previous?.$2;
+        if (sessionAppeared || titleAppeared) {
+          _handled.remove(identity);
+          _clearRetryState(identity);
+        }
+      }
+    }
+    _retryAfter.removeWhere(
+      (identity, _) => !presentIdentities.contains(identity),
+    );
+    _unidentifiedAttempts.removeWhere(
+      (identity, _) => !presentIdentities.contains(identity),
+    );
+    _awaitingSession.removeWhere(
+      (identity) => !presentIdentities.contains(identity),
+    );
+    _observedWindowSignifiers.removeWhere(
+      (windowKey, _) =>
+          !presentIdentities.contains((windowKey.$1, windowKey.$2, null)),
+    );
+    _scheduleRetryTimer();
     if (_running || _candidates().isEmpty || !_canPreload(connectionId)) {
       return;
     }
@@ -159,9 +227,70 @@ class NativeAcpWindowPreloader {
     _disposed = true;
     _generation++;
     _endPause();
+    _cancelRetryTimer();
   }
 
   bool _isCurrent(int generation) => !_disposed && generation == _generation;
+
+  void _clearRetryState((String, String, String?) identity) {
+    _unidentifiedAttempts.remove(identity);
+    _retryAfter.remove(identity);
+    _awaitingSession.remove(identity);
+  }
+
+  void _deferAwaitingSession((String, String, String?) identity) {
+    _awaitingSession.add(identity);
+    final attempt = _unidentifiedAttempts[identity] ?? 0;
+    if (attempt < _unidentifiedRetryDelays.length) {
+      _unidentifiedAttempts[identity] = attempt + 1;
+      _retryAfter[identity] = _clock().add(_unidentifiedRetryDelays[attempt]);
+    } else {
+      _retryAfter.remove(identity);
+      _unidentifiedAttempts.remove(identity);
+      _handled.add(identity);
+    }
+  }
+
+  void _cancelRetryTimer() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  void _scheduleRetryTimer() {
+    _cancelRetryTimer();
+    final connectionId = _connectionId;
+    if (_disposed ||
+        connectionId == null ||
+        _retryAfter.isEmpty ||
+        !_canPreload(connectionId)) {
+      return;
+    }
+    final now = _clock();
+    DateTime? earliest;
+    for (final retryAt in _retryAfter.values) {
+      if (!retryAt.isAfter(now)) continue;
+      if (earliest == null || retryAt.isBefore(earliest)) {
+        earliest = retryAt;
+      }
+    }
+    if (earliest == null) return;
+    final generation = _generation;
+    _retryTimer = Timer(earliest.difference(now), () {
+      _retryTimer = null;
+      if (!_isCurrent(generation)) return;
+      resume();
+    });
+  }
+
+  bool _isCoolingDown((String, String, String?) identity) {
+    final retryAt = _retryAfter[identity];
+    return retryAt != null && _clock().isBefore(retryAt);
+  }
+
+  static String? _trimmedOrNull(String? value) {
+    final trimmed = value?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
 
   /// Whether this device has no session for the window, or one the lost
   /// connection detached.
@@ -196,7 +325,9 @@ class NativeAcpWindowPreloader {
     for (final window in _windows) {
       if (!window.isNativeAcp) continue;
       final target = _PreloadTarget.window(window);
-      if (!_handled.contains(target.identity) && _needsAttach(target)) {
+      if (!_handled.contains(target.identity) &&
+          !_isCoolingDown(target.identity) &&
+          _needsAttach(target)) {
         candidates.add(target);
       }
     }
@@ -228,7 +359,10 @@ class NativeAcpWindowPreloader {
         if (!await _attachNext(generation)) return;
       }
     } finally {
-      if (generation == _generation) _running = false;
+      if (generation == _generation) {
+        _running = false;
+        if (_isCurrent(generation)) _scheduleRetryTimer();
+      }
     }
   }
 
@@ -275,6 +409,13 @@ class NativeAcpWindowPreloader {
         'preload_list_failed',
         fields: {'hostId': hostId, 'errorType': error.runtimeType},
       );
+      if (_isCurrent(generation)) {
+        for (final target in candidates) {
+          if (_retryAfter.containsKey(target.identity)) {
+            _deferAwaitingSession(target.identity);
+          }
+        }
+      }
       return false;
     }
     if (!_isCurrent(generation)) return false;
@@ -287,9 +428,11 @@ class NativeAcpWindowPreloader {
       final bridge = bridgeById[target.bridgeId];
       if (bridge == null || !_canResume(bridge)) {
         // A gone bridge needs the user: reopening it starts a new process.
+        _clearRetryState(target.identity);
         _handled.add(target.identity);
         _logSkipped(hostId, bridge == null ? 'bridge_missing' : 'bridge_ended');
       } else if (_heldByAnotherDevice(bridge)) {
+        _clearRetryState(target.identity);
         _handled.add(target.identity);
         _logSkipped(hostId, 'held_elsewhere');
       } else {
@@ -310,10 +453,21 @@ class NativeAcpWindowPreloader {
                 session.key.providerId == providerId,
           )
         : _manager.state.byKeyValue(localKey.value);
-    final bridgeSessionId = bridge.sessionId?.trim();
+    final bridgeSessionId = _trimmedOrNull(bridge.sessionId);
+    final currentWindow = localKey == null
+        ? _windows.firstWhereOrNull(
+            (listed) =>
+                listed.nativeAcpBridgeId == bridgeId &&
+                listed.nativeAcpProviderId == providerId,
+          )
+        : null;
+    final windowSessionId = _trimmedOrNull(
+      currentWindow?.nativeAcpSessionId ?? target.window?.nativeAcpSessionId,
+    );
     AcpRecentSessionRef? recent;
     if (localKey == null &&
-        (bridgeSessionId?.isEmpty ?? true) &&
+        bridgeSessionId == null &&
+        windowSessionId == null &&
         tracked == null) {
       try {
         recent = (await _manager.loadRecentSessions()).firstWhereOrNull(
@@ -332,11 +486,24 @@ class NativeAcpWindowPreloader {
       }
       if (!_isCurrent(generation)) return false;
     }
+    final latestWindowSessionId = localKey == null
+        ? _trimmedOrNull(
+            _windows
+                .firstWhereOrNull(
+                  (listed) =>
+                      listed.nativeAcpBridgeId == bridgeId &&
+                      listed.nativeAcpProviderId == providerId,
+                )
+                ?.nativeAcpSessionId,
+          )
+        : null;
     final acpSessionId =
         localSessionId ??
-        ((bridgeSessionId?.isNotEmpty ?? false)
-            ? bridgeSessionId!
-            : tracked?.key.acpSessionId ?? recent?.acpSessionId);
+        bridgeSessionId ??
+        latestWindowSessionId ??
+        windowSessionId ??
+        tracked?.key.acpSessionId ??
+        recent?.acpSessionId;
     // The app may have locked or gone to the background during the lookups,
     // and the user may have opened or detached this window meanwhile.
     final connectionId = _connectionId!;
@@ -345,15 +512,27 @@ class NativeAcpWindowPreloader {
       return false;
     }
     if (!_needsAttach(target)) {
+      _clearRetryState(identity);
       _handled.add(identity);
       _logSkipped(hostId, 'attached');
       return true;
     }
-    _handled.add(identity);
     if (acpSessionId == null || acpSessionId.isEmpty) {
+      if (localKey == null) {
+        // A freshly spawned bridge often appears in the window list before
+        // `initialize` and `session/new` finish. Defer with bounded backoff
+        // instead of skipping it permanently; a subsequent window update with
+        // a session id or title wakes it sooner.
+        _deferAwaitingSession(identity);
+        _scheduleRetryTimer();
+      } else {
+        _handled.add(identity);
+      }
       _logSkipped(hostId, 'no_session');
       return true;
     }
+    _clearRetryState(identity);
+    _handled.add(identity);
     // An attach the user watched fail shows its error and Retry in the chat;
     // trying again is theirs.
     final key = AcpSessionKey.of(

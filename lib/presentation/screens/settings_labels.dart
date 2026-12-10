@@ -124,10 +124,8 @@ String settingsTerminalSummary({
 }
 
 /// Concise summary shown on the Agents row of the Settings hub.
-String settingsAgentsSummary({
-  required AgentWindowModePreference windowMode,
-  required bool handoffEnabled,
-}) => '${windowMode.label} · Handoff ${handoffEnabled ? 'on' : 'off'}';
+String settingsAgentsSummary({required AgentWindowModePreference windowMode}) =>
+    windowMode.label;
 
 /// Concise summary shown on the Notifications row of the Settings hub.
 String settingsNotificationsSummary({

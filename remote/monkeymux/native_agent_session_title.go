@@ -43,6 +43,7 @@ type nativeAgentTitleState struct {
 	tool         string
 	sessionID    string
 	anySessionID string
+	rawSessionID string
 	cwd          string
 	sessionTitle string
 	checkedAt    time.Time
@@ -55,6 +56,19 @@ type nativeAgentTitleState struct {
 // Terminal windows consult the store only for agents that opt in via
 // titles.titleInTerminalWindows (Pi and Antigravity).
 func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID string, now time.Time) string {
+	title, _ := w.readAgentSessionTitleAndNativeSessionID(tool, sessionID, sessionPath, bridgeID, "", now)
+	return title
+}
+
+// readAgentSessionTitleAndNativeSessionID returns the window's agent session
+// label and, for native ACP windows, the bridge's current ACP session ID.
+// When knownNativeSessionID is non-empty and differs from the cached bridge
+// session ID, the cache is bypassed so a newly loaded or forked session is not
+// overwritten with stale identity or title data.
+func (w *muxWindow) readAgentSessionTitleAndNativeSessionID(
+	tool, sessionID, sessionPath, bridgeID, knownNativeSessionID string,
+	now time.Time,
+) (string, string) {
 	if bridgeID != "" {
 		// A native window is named after its provider's label, which the
 		// command-name detection may not recognize. The provider id is set
@@ -64,9 +78,9 @@ func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID
 		} else if w.nativeAcpProviderID == anyAgentProviderID {
 			tool = anyAgentProviderID
 		}
-		return w.nativeAgentTitle.title(tool, bridgeID, now)
+		return w.nativeAgentTitle.titleAndSessionID(tool, bridgeID, knownNativeSessionID, now)
 	}
-	return w.nativeAgentTitle.terminalTitle(tool, sessionID, sessionPath, now)
+	return w.nativeAgentTitle.terminalTitle(tool, sessionID, sessionPath, now), ""
 }
 
 func (lookup *nativeAgentSessionTitle) terminalTitle(tool, sessionID, sessionPath string, now time.Time) string {
@@ -94,9 +108,15 @@ func (lookup *nativeAgentSessionTitle) terminalTitle(tool, sessionID, sessionPat
 // hosts the CLI's own session id (and builtin:any-agent, whose router persists
 // session metadata in its own store) also fall back to reading that store.
 func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Time) string {
+	title, _ := lookup.titleAndSessionID(tool, bridgeID, "", now)
+	return title
+}
+
+func (lookup *nativeAgentSessionTitle) titleAndSessionID(tool, bridgeID, knownSessionID string, now time.Time) (string, string) {
 	if !validAcpBridgeID(bridgeID) {
-		return ""
+		return "", ""
 	}
+	knownSessionID = strings.TrimSpace(knownSessionID)
 	titles := agentRegistry[tool].titles
 	lookup.mu.Lock()
 	defer lookup.mu.Unlock()
@@ -104,17 +124,20 @@ func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Tim
 	if state.bridgeID != bridgeID || state.tool != tool {
 		*state = nativeAgentTitleState{bridgeID: bridgeID, tool: tool}
 	}
+	staleSession := knownSessionID != "" && state.rawSessionID != knownSessionID
 	if state.checkedAt.IsZero() ||
-		(state.sessionID == "" && state.anySessionID == "" && state.sessionTitle == "") ||
+		staleSession ||
+		(state.rawSessionID == "" && state.sessionID == "" && state.anySessionID == "" && state.sessionTitle == "") ||
 		now.Sub(state.checkedAt) >= nativeAgentSessionLookupInterval {
 		// A bridge can load another session, rename the current one, and an
 		// agent may write a new session's file only after its first prompt,
 		// so both are rechecked.
-		state.checkedAt = now
 		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
+			state.checkedAt = now
 			state.sessionTitle = summarizePiSessionTitle(info.SessionTitle)
 			state.cwd = info.Cwd
 			rawSessionID := strings.TrimSpace(info.SessionID)
+			state.rawSessionID = rawSessionID
 			if tool == anyAgentProviderID {
 				state.anySessionID = rawSessionID
 			} else {
@@ -128,16 +151,24 @@ func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Tim
 				state.sessionID = sessionID
 				state.reader = nil
 			}
+		} else if staleSession {
+			// The window already moved to a newer session and the refresh
+			// failed; drop the superseded session cache rather than returning
+			// stale identity or title data.
+			*state = nativeAgentTitleState{bridgeID: bridgeID, tool: tool}
+			return "", ""
+		} else {
+			state.checkedAt = now
 		}
 	}
 	if state.sessionTitle != "" {
-		return state.sessionTitle
+		return state.sessionTitle, state.rawSessionID
 	}
 	if tool == anyAgentProviderID && state.anySessionID != "" {
-		return anyAgentSessionTitle(state.anySessionID)
+		return anyAgentSessionTitle(state.anySessionID), state.rawSessionID
 	}
 	if titles == nil || titles.newReader == nil || state.sessionID == "" {
-		return ""
+		return "", state.rawSessionID
 	}
 	if state.reader == nil {
 		state.reader = titles.newReader()
@@ -146,7 +177,7 @@ func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Tim
 	if err != nil {
 		home = ""
 	}
-	return state.reader.readTitle(home, state.sessionID, "", state.cwd, now)
+	return state.reader.readTitle(home, state.sessionID, "", state.cwd, now), state.rawSessionID
 }
 
 // anyAgentSessionTitle reads the persisted title of a builtin:any-agent chat

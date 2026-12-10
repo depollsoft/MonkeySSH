@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
@@ -30,6 +31,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -3083,7 +3085,12 @@ void registerTmuxWindowNavigatorTests() {
             TmuxNavigatorAction? picked;
             await tester.pumpWidget(
               ProviderScope(
-                overrides: [tmuxServiceProvider.overrideWithValue(mockTmux)],
+                overrides: [
+                  hostAgentFeaturesReaderProvider.overrideWithValue(
+                    (_) async => const HostAgentFeatures(),
+                  ),
+                  tmuxServiceProvider.overrideWithValue(mockTmux),
+                ],
                 child: MaterialApp(
                   home: Scaffold(
                     body: Consumer(

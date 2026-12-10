@@ -33,6 +33,14 @@ func claudePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	// calibrate. An explicit user speed still calibrates correctly, it
 	// just moves in coarser steps, so leave that choice alone.
 	env := withDefaultAgentLaunchEnvironment(ctx.env, "CLAUDE_CODE_SCROLL_SPEED", "1")
+	if mcpPath, ok, err := ctx.claudeOrchestratorMcpConfigPath(); err != nil {
+		return nil, nil, err
+	} else if ok {
+		// Place --mcp-config before --settings so Commander's variadic
+		// --mcp-config option stops at --settings rather than consuming any
+		// trailing positional prompt argument.
+		return []string{"--mcp-config", mcpPath, "--settings", path}, env, nil
+	}
 	return []string{"--settings", path}, env, nil
 }
 

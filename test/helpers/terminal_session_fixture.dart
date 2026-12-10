@@ -61,6 +61,8 @@ Host buildSelectionTestHost({required int id}) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 class TerminalSessionFixture {

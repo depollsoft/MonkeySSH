@@ -4108,6 +4108,270 @@ touch "$HOME/installed"
     expect(wrapped['data'], containsPair('method', 'prompt'));
   });
 
+  test('sends fresh orchestratorMcp in attach hello and fails closed on errors', () async {
+    final client = MockSshClient();
+    final hellos = <Map<String, dynamic>>[];
+    final channels = <_TestChannel>[];
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          late _TestChannel channel;
+          channel = _TestChannel(
+            onWrite: (value) {
+              final decoded = _decodeFrame(utf8.encode(value));
+              if (decoded['type'] != 'hello') return;
+              hellos.add(decoded);
+              channel.addText(
+                _frame({
+                  'version': 1,
+                  'type': 'hello',
+                  'bridgeId': _bridgeId,
+                  'clientId': _otherBridgeId,
+                  'canSend': true,
+                  'bridge': _metadata(),
+                }),
+              );
+            },
+          );
+          channels.add(channel);
+          return channel.session;
+        });
+
+    var readFlag = () async => true;
+    final transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(client),
+      bridgeId: _bridgeId,
+      providerId: 'copilot',
+      orchestratorMcpProvider: () => readFlag(),
+      reconnectBackoff: const [Duration(milliseconds: 10)],
+    );
+    addTearDown(transport.close);
+
+    await _waitUntil(() => hellos.length == 1);
+    expect(hellos[0]['orchestratorMcp'], isTrue);
+
+    // Simulate policy toggled off before reconnect.
+    readFlag = () async => false;
+    await channels.last.stdout.close();
+    await _waitUntil(() => hellos.length == 2);
+    expect(hellos[1]['orchestratorMcp'], isFalse);
+
+    // Simulate storage read error before reconnect -> must fail closed (false).
+    readFlag = () async => throw StateError('db unavailable');
+    await channels.last.stdout.close();
+    await _waitUntil(() => hellos.length == 3);
+    expect(hellos[2]['orchestratorMcp'], isFalse);
+  });
+
+  test('reads orchestratorMcp after channel establishment and completes '
+      'handshake leases when hello settles or drops', () async {
+    final client = MockSshClient();
+    final hellos = <Map<String, dynamic>>[];
+    final channels = <_TestChannel>[];
+    Completer<SSHSession>? stalledOpen;
+    var holdHelloReply = false;
+    void Function()? replyPendingHello;
+
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          if (stalledOpen != null) {
+            final pending = stalledOpen!;
+            stalledOpen = null;
+            return pending.future;
+          }
+          late _TestChannel channel;
+          channel = _TestChannel(
+            onWrite: (value) {
+              final decoded = _decodeFrame(utf8.encode(value));
+              if (decoded['type'] != 'hello') return;
+              hellos.add(decoded);
+              void sendReply() {
+                channel.addText(
+                  _frame({
+                    'version': 1,
+                    'type': 'hello',
+                    'bridgeId': _bridgeId,
+                    'clientId': _otherBridgeId,
+                    'canSend': true,
+                    'bridge': _metadata(),
+                  }),
+                );
+              }
+
+              if (holdHelloReply) {
+                replyPendingHello = sendReply;
+              } else {
+                sendReply();
+              }
+            },
+          );
+          channels.add(channel);
+          return channel.session;
+        });
+
+    var currentEnabled = true;
+    var acquireCount = 0;
+    final completedLeases = <int>[];
+    final cancelledLeases = <int>[];
+
+    final transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(client),
+      bridgeId: _bridgeId,
+      providerId: 'copilot',
+      orchestratorMcpHandshake: () async {
+        final index = acquireCount++;
+        return OrchestratorMcpHandshakeLease(
+          enabled: currentEnabled,
+          onComplete: () => completedLeases.add(index),
+          onCancel: () => cancelledLeases.add(index),
+        );
+      },
+      reconnectBackoff: const [
+        Duration(milliseconds: 10),
+        Duration(milliseconds: 10),
+      ],
+    );
+    addTearDown(transport.close);
+
+    // 1. Initial handshake completes lease once bridge replies hello.
+    await _waitUntil(() => hellos.length == 1 && completedLeases.length == 1);
+    expect(hellos[0]['orchestratorMcp'], isTrue);
+    expect(completedLeases, [0]);
+
+    // 2. Stall channel establishment on reconnect; disabling while stalled
+    //    must be seen because the policy is read AFTER channel open.
+    final pendingOpen = Completer<SSHSession>();
+    stalledOpen = pendingOpen;
+    await channels.last.stdout.close();
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+    expect(acquireCount, 1);
+
+    currentEnabled = false;
+    late _TestChannel secondChannel;
+    secondChannel = _TestChannel(
+      onWrite: (value) {
+        final decoded = _decodeFrame(utf8.encode(value));
+        if (decoded['type'] != 'hello') return;
+        hellos.add(decoded);
+        void sendReply() {
+          secondChannel.addText(
+            _frame({
+              'version': 1,
+              'type': 'hello',
+              'bridgeId': _bridgeId,
+              'clientId': _otherBridgeId,
+              'canSend': true,
+              'bridge': _metadata(),
+            }),
+          );
+        }
+
+        if (holdHelloReply) {
+          replyPendingHello = sendReply;
+        } else {
+          sendReply();
+        }
+      },
+    );
+    channels.add(secondChannel);
+    holdHelloReply = true;
+    pendingOpen.complete(secondChannel.session);
+
+    await _waitUntil(() => hellos.length == 2);
+    expect(acquireCount, 2);
+    expect(hellos[1]['orchestratorMcp'], isFalse);
+    // Lease stays active until the bridge's hello reply arrives.
+    expect(completedLeases, [0]);
+
+    replyPendingHello!();
+    await _waitUntil(() => completedLeases.length == 2);
+    expect(completedLeases, [0, 1]);
+
+    // 3. Dropping a channel before hello arrives still completes its lease so
+    //    any overlapping revocation is re-applied.
+    holdHelloReply = true;
+    replyPendingHello = null;
+    await channels.last.stdout.close();
+    await _waitUntil(() => hellos.length == 3);
+    expect(completedLeases, [0, 1]);
+
+    await channels.last.stdout.close();
+    await _waitUntil(() => completedLeases.length == 3);
+    expect(completedLeases, [0, 1, 2]);
+    expect(cancelledLeases, isEmpty);
+  });
+
+  test('start acquires orchestratorMcpHandshake after ensureInstalled and '
+      'completes the lease once the start RPC finishes', () async {
+    final events = <String>[];
+    final installGate = Completer<void>();
+    final installer = _FakeInstaller(
+      const MonkeyMuxInstallation(
+        executablePath: '/home/demo/.monkeyssh/bin/monkeymux',
+        platform: 'linux-amd64',
+        version: '0.1.300',
+      ),
+      onEnsureInstalled: (_) => installGate.future,
+    );
+    final mux = _MockMonkeyMuxService();
+    final session = _sshSession(MockSshClient())
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = 'work';
+    when(
+      () => mux.startAcpBridge(
+        session,
+        'work',
+        providerId: any(named: 'providerId'),
+        provider: any(named: 'provider'),
+        command: any(named: 'command'),
+        cwd: any(named: 'cwd'),
+        orchestratorMcp: any(named: 'orchestratorMcp'),
+        replaceBridgeId: any(named: 'replaceBridgeId'),
+      ),
+    ).thenAnswer((invocation) async {
+      events.add('start:${invocation.namedArguments[#orchestratorMcp]}');
+      return TerminalClientCommandResult(
+        output: _frame({
+          'version': 1,
+          'type': 'started',
+          'bridgeId': _bridgeId,
+        }),
+        exitCode: 0,
+      );
+    });
+
+    final service = MonkeyMuxAcpBridgeService(
+      installer: installer,
+      monkeyMuxService: mux,
+      diagnostics: const NoopDiagnosticsLogger(),
+    );
+
+    var currentEnabled = true;
+    final startFuture = service.start(
+      session: session,
+      providerId: 'copilot',
+      providerLabel: 'Copilot',
+      launchArgv: const ['copilot', '--acp'],
+      cwd: '/repo',
+      orchestratorMcpHandshake: () async {
+        expect(installer.ensureCount, 1);
+        events.add('acquire');
+        return OrchestratorMcpHandshakeLease(
+          enabled: currentEnabled,
+          onComplete: () => events.add('complete'),
+        );
+      },
+    );
+
+    await Future<void>.delayed(Duration.zero);
+    expect(events, isEmpty);
+    currentEnabled = false;
+    installGate.complete();
+
+    final result = await startFuture;
+    expect(result.bridgeId, _bridgeId);
+    expect(events, ['acquire', 'start:false', 'complete']);
+  });
+
   test('input written during reconnect flushes after reattach', () async {
     final client = MockSshClient();
     final channels = <_TestChannel>[];

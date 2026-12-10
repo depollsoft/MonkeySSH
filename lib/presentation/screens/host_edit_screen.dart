@@ -12,6 +12,7 @@ import '../../data/repositories/key_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/auto_connect_command.dart';
+import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/port_forward_type.dart';
@@ -37,6 +38,7 @@ import '../widgets/agent_preset_workspace_fields.dart';
 import '../widgets/agent_tool_icon.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/font_family_picker.dart';
+import '../widgets/host_agent_features_section.dart';
 import '../widgets/host_agent_forwarding_section.dart';
 import '../widgets/host_notifications_section.dart';
 import '../widgets/host_port_forward_editor_sheet.dart';
@@ -135,6 +137,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   bool _startClisInYoloMode = false;
   bool _autoForwardPorts = false;
   HostNotificationPrefs _notificationPrefs = const HostNotificationPrefs();
+  HostAgentFeatures _agentFeatures = const HostAgentFeatures();
 
   // Whether the session name field holds a name suggested from the label. It
   // follows label edits until the user types a name of their own.
@@ -288,6 +291,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _startClisInYoloMode = cliLaunchPreferences.startInYoloMode;
       _autoForwardPorts = host.autoForwardPorts;
       _notificationPrefs = HostNotificationPrefs.fromHost(host);
+      _agentFeatures = HostAgentFeatures.fromHost(host);
       _portProxyNameController.text = host.portProxyName ?? '';
       _selectedAutoConnectMode = resolveAutoConnectCommandMode(
         command: host.autoConnectCommand,
@@ -405,6 +409,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     startClisInYoloMode: _startClisInYoloMode,
     autoForwardPorts: _autoForwardPorts,
     notificationPrefs: _notificationPrefs,
+    agentFeatures: _agentFeatures,
   );
 
   void _closeWithoutUnsavedPrompt(SnackBar snackBar) {
@@ -717,6 +722,11 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                           const SizedBox(height: 24),
 
                           _buildNotificationsSection(
+                            hasAgentPresetAccess: hasAgentPresetAccess,
+                          ),
+                          const SizedBox(height: 24),
+
+                          _buildAgentFeaturesSection(
                             hasAgentPresetAccess: hasAgentPresetAccess,
                           ),
                           const SizedBox(height: 24),
@@ -1978,6 +1988,26 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         _updateDirtyState();
       },
       // Agent startup fields are Pro; without it the note points at them.
+      onUseMonkeyMux: isAgent && !hasAgentPresetAccess
+          ? null
+          : () => unawaited(_useMonkeyMux()),
+    );
+  }
+
+  Widget _buildAgentFeaturesSection({required bool hasAgentPresetAccess}) {
+    final isAgent = _selectedStartupMode == HostStartupMode.agent;
+    return HostAgentFeaturesSection(
+      key: const Key('host-agent-features-section'),
+      sessionKind: hostSessionKindForStartup(
+        mode: _selectedStartupMode,
+        agentMuxBackend: _selectedAgentMuxBackend,
+        agentSessionName: _agentTmuxSessionController.text,
+      ),
+      features: _agentFeatures,
+      onChanged: (features) {
+        setState(() => _agentFeatures = features);
+        _updateDirtyState();
+      },
       onUseMonkeyMux: isAgent && !hasAgentPresetAccess
           ? null
           : () => unawaited(_useMonkeyMux()),

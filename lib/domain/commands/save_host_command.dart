@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../models/agent_launch_preset.dart';
+import '../models/host_agent_features.dart';
 import '../models/host_cli_launch_preferences.dart';
 import '../models/host_notifications.dart';
 import '../models/remote_multiplexer.dart';
@@ -42,6 +43,7 @@ class SaveHostInput {
     this.remoteMuxBackend,
     this.portProxyName,
     this.notificationPrefs = const HostNotificationPrefs(),
+    this.agentFeatures = const HostAgentFeatures(),
   });
 
   /// Display label.
@@ -115,6 +117,9 @@ class SaveHostInput {
 
   /// Which notifications this host may raise.
   final HostNotificationPrefs notificationPrefs;
+
+  /// Per-host MonkeyMux agent automation features.
+  final HostAgentFeatures agentFeatures;
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +239,8 @@ class SaveHostCommand {
           notifyWindowAlerts: input.notificationPrefs.windowAlerts,
           notifyShellNotifications: input.notificationPrefs.shellNotifications,
           pushWhenClosed: input.notificationPrefs.pushWhenClosed,
+          agentHandoff: input.agentFeatures.agentHandoff,
+          agentOrchestrator: input.agentFeatures.agentOrchestrator,
         ),
       );
       savedHostId = existingHostId;
@@ -276,6 +283,8 @@ class SaveHostCommand {
             input.notificationPrefs.shellNotifications,
           ),
           pushWhenClosed: drift.Value(input.notificationPrefs.pushWhenClosed),
+          agentHandoff: drift.Value(input.agentFeatures.agentHandoff),
+          agentOrchestrator: drift.Value(input.agentFeatures.agentOrchestrator),
         ),
       );
     }

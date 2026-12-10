@@ -112,6 +112,8 @@ Host _savedHost({String username = 'secret-user'}) => Host(
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 /// Registers tests from authorized_key_install_service_test.dart.

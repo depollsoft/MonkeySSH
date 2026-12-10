@@ -48,6 +48,8 @@ Host _buildHost({
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 /// Registers tests from home_screen_shortcut_service_test.dart.

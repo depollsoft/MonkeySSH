@@ -725,6 +725,78 @@ void main() {
       },
     );
 
+    test('v12 moves global acp_agent_handoff onto hosts and defaults orchestrator off', () async {
+      final dbFile = await createTestDbFile('agent-handoff-v11-on');
+      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
+      for (final label in ['dev', 'prod']) {
+        await db1
+            .into(db1.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: label,
+                hostname: '$label.example',
+                username: 'u',
+              ),
+            );
+      }
+      await db1
+          .into(db1.settings)
+          .insert(
+            SettingsCompanion.insert(key: 'acp_agent_handoff', value: 'true'),
+          );
+      await db1.customStatement('PRAGMA user_version = 11');
+      await db1.close();
+
+      final db2 = AppDatabase.forTesting(NativeDatabase(dbFile));
+      addTearDown(() async => db2.close());
+      final hosts = await (db2.select(
+        db2.hosts,
+      )..orderBy([(h) => OrderingTerm.asc(h.id)])).get();
+      expect(hosts.map((h) => h.agentHandoff), [true, true]);
+      expect(hosts.map((h) => h.agentOrchestrator), [false, false]);
+      final leftover = await (db2.select(
+        db2.settings,
+      )..where((row) => row.key.equals('acp_agent_handoff'))).get();
+      expect(leftover, isEmpty);
+    });
+
+    test(
+      'v12 leaves agent_handoff off when legacy setting was false or absent',
+      () async {
+        final dbFile = await createTestDbFile('agent-handoff-v11-off');
+        final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
+        await db1
+            .into(db1.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'box',
+                hostname: 'box.example',
+                username: 'u',
+              ),
+            );
+        await db1
+            .into(db1.settings)
+            .insert(
+              SettingsCompanion.insert(
+                key: 'acp_agent_handoff',
+                value: 'false',
+              ),
+            );
+        await db1.customStatement('PRAGMA user_version = 11');
+        await db1.close();
+
+        final db2 = AppDatabase.forTesting(NativeDatabase(dbFile));
+        addTearDown(() async => db2.close());
+        final hosts = await db2.select(db2.hosts).get();
+        expect(hosts.single.agentHandoff, isFalse);
+        expect(hosts.single.agentOrchestrator, isFalse);
+        final leftover = await (db2.select(
+          db2.settings,
+        )..where((row) => row.key.equals('acp_agent_handoff'))).get();
+        expect(leftover, isEmpty);
+      },
+    );
+
     test(
       '_readColumnNames equivalent correctly reports existing columns',
       () async {

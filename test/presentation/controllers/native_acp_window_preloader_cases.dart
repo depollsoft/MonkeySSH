@@ -99,6 +99,22 @@ class _FailingRecentsManager extends FakeAcpSessionManager {
       throw StateError('database closed');
 }
 
+class _FlakyBridgesManager extends FakeAcpSessionManager {
+  _FlakyBridgesManager() : super(isProUnlocked: true);
+
+  bool failNextList = false;
+  int listCalls = 0;
+
+  @override
+  Future<List<MonkeyMuxAcpBridgeMetadata>> listRemoteBridges(int hostId) async {
+    listCalls++;
+    if (failNextList) {
+      throw StateError('transient bridge list failure');
+    }
+    return remoteBridges;
+  }
+}
+
 /// Registers tests for [NativeAcpWindowPreloader].
 void registerPresentationControllersNativeAcpWindowPreloaderTests() {
   group('native_acp_window_preloader', () {
@@ -609,5 +625,286 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       await pumpEventQueue();
       expect(manager.reconnects, isEmpty);
     });
+
+    test(
+      'retries a freshly created native window after its session initializes',
+      () async {
+        preloader.dispose();
+        var now = DateTime(2026, 12, 8, 12);
+        preloader = NativeAcpWindowPreloader(
+          manager: manager,
+          canPreload: (_) => canPreload,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [
+            Duration(milliseconds: 20),
+            Duration(milliseconds: 20),
+          ],
+          clock: () => now,
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        manager.remoteBridges = [_bridge('fresh', sessionId: '')];
+        update([_nativeWindow(1, 'fresh')]);
+        await pumpEventQueue();
+        expect(manager.reconnects, isEmpty);
+
+        // Session finishes initializing on the remote bridge without any new
+        // window_updated event.
+        manager.remoteBridges = [_bridge('fresh', sessionId: 'sess-fresh')];
+        now = now.add(const Duration(milliseconds: 25));
+        await Future<void>.delayed(const Duration(milliseconds: 35));
+        await pumpEventQueue();
+
+        expect(reconnectedBridges(), ['fresh']);
+        expect(manager.reconnects.single.acpSessionId, 'sess-fresh');
+      },
+    );
+
+    test(
+      'wakes immediately when a window update brings a session id or title',
+      () async {
+        // Initial window arrives before session/new finishes; cooldown is long
+        // so only an event-driven wake can attach promptly.
+        preloader.dispose();
+        preloader = NativeAcpWindowPreloader(
+          manager: manager,
+          canPreload: (_) => canPreload,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [Duration(minutes: 5)],
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        manager.remoteBridges = [
+          _bridge('by-session', sessionId: ''),
+          _bridge('by-title', sessionId: ''),
+        ];
+        final w1 = _nativeWindow(1, 'by-session');
+        final w2 = _nativeWindow(2, 'by-title');
+        update([w1, w2]);
+        await pumpEventQueue();
+        expect(manager.reconnects, isEmpty);
+
+        // Window 1 gets nativeAcpSessionId from MonkeyMux window_updated;
+        // Window 2 simulates an older MonkeyMux that only broadcasts a title.
+        manager.remoteBridges = [
+          _bridge('by-session', sessionId: ''),
+          _bridge('by-title', sessionId: 'sess-by-title'),
+        ];
+        update([
+          const TmuxWindow(
+            index: 1,
+            name: 'native 1',
+            isActive: false,
+            currentPath: '/window/1',
+            nativeAcpBridgeId: 'by-session',
+            nativeAcpProviderId: _provider,
+            nativeAcpSessionId: 'sess-by-window',
+          ),
+          const TmuxWindow(
+            index: 2,
+            name: 'native 2',
+            isActive: false,
+            currentPath: '/window/2',
+            agentSessionTitle: 'Meaning of Life',
+            nativeAcpBridgeId: 'by-title',
+            nativeAcpProviderId: _provider,
+          ),
+        ]);
+        await pumpEventQueue();
+
+        expect(reconnectedBridges(), ['by-session', 'by-title']);
+        expect(manager.reconnects[0].acpSessionId, 'sess-by-window');
+        expect(manager.reconnects[1].acpSessionId, 'sess-by-title');
+      },
+    );
+
+    test(
+      'stops timer retries after exhausting budget but still wakes on session '
+      'update',
+      () async {
+        preloader.dispose();
+        var now = DateTime(2026, 12, 8, 12);
+        preloader = NativeAcpWindowPreloader(
+          manager: manager,
+          canPreload: (_) => canPreload,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [Duration(milliseconds: 10)],
+          clock: () => now,
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        manager.remoteBridges = [_bridge('slow', sessionId: '')];
+        update([_nativeWindow(1, 'slow')]);
+        await pumpEventQueue();
+
+        // Advance past the single retry window; still anonymous so timer
+        // retries stop.
+        now = now.add(const Duration(milliseconds: 20));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        await pumpEventQueue();
+        expect(manager.reconnects, isEmpty);
+
+        // Even after timer retries stopped, a late nativeAcpSessionId wakes it.
+        manager.remoteBridges = [_bridge('slow', sessionId: 'sess-late')];
+        update([
+          const TmuxWindow(
+            index: 1,
+            name: 'native 1',
+            isActive: false,
+            currentPath: '/window/1',
+            nativeAcpBridgeId: 'slow',
+            nativeAcpProviderId: _provider,
+            nativeAcpSessionId: 'sess-late',
+          ),
+        ]);
+        await pumpEventQueue();
+        expect(reconnectedBridges(), ['slow']);
+        expect(manager.reconnects.single.acpSessionId, 'sess-late');
+      },
+    );
+
+    test(
+      'advances retry backoff when a scheduled retry hits a transient bridge '
+      'list error',
+      () async {
+        final flaky = _FlakyBridgesManager()
+          ..remoteBridges = [_bridge('flaky', sessionId: '')];
+        addTearDown(flaky.dispose);
+        var now = DateTime(2026, 12, 8, 12);
+        final checked = NativeAcpWindowPreloader(
+          manager: flaky,
+          canPreload: (_) => true,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [
+            Duration(milliseconds: 15),
+            Duration(milliseconds: 20),
+          ],
+          clock: () => now,
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        addTearDown(checked.dispose);
+
+        // Initial check sees empty sessionId and arms the first retry timer.
+        checked.update(
+          hostId: _hostId,
+          connectionId: 1,
+          windows: [_nativeWindow(1, 'flaky')],
+          fallbackWorkingDirectory: '/fallback',
+        );
+        await pumpEventQueue();
+        expect(flaky.listCalls, 1);
+        expect(flaky.reconnects, isEmpty);
+
+        // First scheduled retry encounters a transient bridge list error; it
+        // must advance backoff and arm the second retry timer instead of
+        // stranding the expired deadline.
+        flaky.failNextList = true;
+        now = now.add(const Duration(milliseconds: 20));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await pumpEventQueue();
+        expect(flaky.listCalls, 2);
+        expect(flaky.reconnects, isEmpty);
+
+        // Bridge lookup recovers before the second scheduled retry fires.
+        flaky
+          ..failNextList = false
+          ..remoteBridges = [_bridge('flaky', sessionId: 'sess-recovered')];
+        now = now.add(const Duration(milliseconds: 25));
+        await Future<void>.delayed(const Duration(milliseconds: 35));
+        await pumpEventQueue();
+
+        expect(flaky.listCalls, 3);
+        expect([for (final call in flaky.reconnects) call.bridgeId], ['flaky']);
+        expect(flaky.reconnects.single.acpSessionId, 'sess-recovered');
+      },
+    );
+
+    test(
+      'preserves event-driven wakeups after bridge list errors exhaust retry '
+      'budget',
+      () async {
+        final flaky = _FlakyBridgesManager()
+          ..remoteBridges = [_bridge('exhausted', sessionId: '')];
+        addTearDown(flaky.dispose);
+        var now = DateTime(2026, 12, 8, 12);
+        final checked = NativeAcpWindowPreloader(
+          manager: flaky,
+          canPreload: (_) => true,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => null,
+          waitForFrame: () async {},
+          pause: Duration.zero,
+          unidentifiedRetryDelays: const [Duration(milliseconds: 15)],
+          clock: () => now,
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        addTearDown(checked.dispose);
+
+        checked.update(
+          hostId: _hostId,
+          connectionId: 1,
+          windows: [_nativeWindow(1, 'exhausted')],
+          fallbackWorkingDirectory: '/fallback',
+        );
+        await pumpEventQueue();
+        expect(flaky.listCalls, 1);
+
+        // The only scheduled retry fails lookup and exhausts the timer budget.
+        flaky.failNextList = true;
+        now = now.add(const Duration(milliseconds: 20));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await pumpEventQueue();
+        expect(flaky.listCalls, 2);
+        expect(flaky.reconnects, isEmpty);
+
+        // No further timer retries fire after the budget is exhausted.
+        now = now.add(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await pumpEventQueue();
+        expect(flaky.listCalls, 2);
+
+        // A later window update carrying a session id still wakes it up.
+        flaky
+          ..failNextList = false
+          ..remoteBridges = [_bridge('exhausted', sessionId: 'sess-event')];
+        checked.update(
+          hostId: _hostId,
+          connectionId: 1,
+          windows: const [
+            TmuxWindow(
+              index: 1,
+              name: 'native 1',
+              isActive: false,
+              currentPath: '/window/1',
+              nativeAcpBridgeId: 'exhausted',
+              nativeAcpProviderId: _provider,
+              nativeAcpSessionId: 'sess-event',
+            ),
+          ],
+          fallbackWorkingDirectory: '/fallback',
+        );
+        await pumpEventQueue();
+
+        expect(
+          [for (final call in flaky.reconnects) call.bridgeId],
+          ['exhausted'],
+        );
+        expect(flaky.reconnects.single.acpSessionId, 'sess-event');
+      },
+    );
   });
 }

@@ -37,6 +37,7 @@ import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
@@ -944,6 +945,20 @@ class _TestShellCompletionService extends ShellCompletionService {
   }
 }
 
+class _SingleSessionSshService extends SshService {
+  _SingleSessionSshService(this._session);
+
+  final SshSession _session;
+
+  @override
+  SshSession? getSession(int connectionId) =>
+      connectionId == _session.connectionId ? _session : null;
+
+  @override
+  List<SshSession> getSessionsForHost(int hostId) =>
+      hostId == _session.hostId ? <SshSession>[_session] : const <SshSession>[];
+}
+
 class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   _TestActiveSessionsNotifier(
     this.session, {
@@ -1183,6 +1198,8 @@ Host _buildHost({
   RemoteMuxBackend? remoteMuxBackend,
   bool autoConnectRequiresConfirmation = false,
   bool autoForwardPorts = false,
+  bool agentHandoff = false,
+  bool agentOrchestrator = false,
 }) => Host(
   id: id,
   label: 'Terminal test host',
@@ -1206,6 +1223,8 @@ Host _buildHost({
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: agentHandoff,
+  agentOrchestrator: agentOrchestrator,
 );
 
 const _proMonetizationState = MonetizationState(
@@ -1954,6 +1973,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           .thenAnswer((_) async => true);
 
       when(() => hostRepository.getById(host.id)).thenAnswer((_) async => host);
+      when(() => hostRepository.getAgentFeatures(any()))
+          .thenAnswer((_) async => const HostAgentFeatures());
+      when(() => hostRepository.watchAgentFeatures(any()))
+          .thenAnswer((_) => Stream.value(const HostAgentFeatures()));
+      when(() => hostRepository.watchAllAgentFeatures())
+          .thenAnswer((_) => Stream.value(const <int, HostAgentFeatures>{}));
       _stubTrueColorLoginShell(sshClient, shellChannel);
       when(() => shellChannel.stdout)
           .thenAnswer((_) => shellStdoutController.stream);
@@ -16025,12 +16050,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                       closingKey.bridgeId,
                     );
                     if (launchBeforeClose) {
-                      final container = ProviderScope.containerOf(
-                        tester.element(find.byType(TerminalScreen)),
-                      );
-                      await container
-                          .read(acpAgentHandoffNotifierProvider.notifier)
-                          .setEnabled(enabled: true);
+                      when(() => hostRepository.getAgentFeatures(host.id))
+                          .thenAnswer(
+                            (_) async =>
+                                const HostAgentFeatures(agentHandoff: true),
+                          );
+                      when(() => hostRepository.watchAgentFeatures(host.id))
+                          .thenAnswer(
+                            (_) => Stream.value(
+                              const HostAgentFeatures(agentHandoff: true),
+                            ),
+                          );
                       await tester.drag(
                         find.byKey(
                           boundWindow
@@ -16399,12 +16429,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                         );
                         await _settle(tester);
                       } else if (navigationDuringLaunchResult) {
-                        final container = ProviderScope.containerOf(
-                          tester.element(find.byType(TerminalScreen)),
-                        );
-                        await container
-                            .read(acpAgentHandoffNotifierProvider.notifier)
-                            .setEnabled(enabled: true);
+                        when(() => hostRepository.getAgentFeatures(host.id))
+                            .thenAnswer(
+                              (_) async =>
+                                  const HostAgentFeatures(agentHandoff: true),
+                            );
+                        when(() => hostRepository.watchAgentFeatures(host.id))
+                            .thenAnswer(
+                              (_) => Stream.value(
+                                const HostAgentFeatures(agentHandoff: true),
+                              ),
+                            );
                         for (final key in [
                           LogicalKeyboardKey.controlLeft,
                           LogicalKeyboardKey.metaLeft,
@@ -23650,6 +23685,187 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
+
+      for (final isPresetPath in [false, true]) {
+        testWidgets(
+          'reapplies live orchestrator disable after delayed MonkeyMux '
+          '${isPresetPath ? 'preset ' : ''}terminal attach settles',
+          (tester) async {
+            final settingsService = SettingsService(db);
+            final presetService = AgentLaunchPresetService(settingsService);
+            final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
+            final monkeyMuxService = _MockMonkeyMuxService();
+            final tmuxService = _MockTmuxService();
+            final sessionName = isPresetPath ? 'agents' : 'work';
+            session = SshSession(
+              connectionId: 7,
+              hostId: host.id,
+              client: sshClient,
+              config: const SshConnectionConfig(
+                hostname: 'terminal.example.com',
+                port: 22,
+                username: 'root',
+              ),
+            );
+            host = isPresetPath
+                ? _buildHost(id: host.id, autoConnectCommand: 'copilot')
+                : _buildHost(
+                    id: host.id,
+                    tmuxSessionName: sessionName,
+                    remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+                  );
+            if (isPresetPath) {
+              await presetService.setPresetForHost(
+                host.id,
+                AgentLaunchPreset(
+                  tool: AgentLaunchTool.copilotCli,
+                  workingDirectory: '/work/project',
+                  tmuxSessionName: sessionName,
+                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+                ),
+              );
+            }
+
+            var currentFeatures = const HostAgentFeatures(
+              agentOrchestrator: true,
+            );
+            final featuresController =
+                StreamController<Map<int, HostAgentFeatures>>.broadcast();
+            addTearDown(featuresController.close);
+            when(() => hostRepository.getById(host.id))
+                .thenAnswer((_) async => host);
+            when(() => hostRepository.getAgentFeatures(host.id))
+                .thenAnswer((_) async => currentFeatures);
+            when(() => hostRepository.watchAllAgentFeatures())
+                .thenAnswer((_) => featuresController.stream);
+
+            when(
+              () => monkeyMuxInstallerService.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).thenAnswer(
+              (_) async => const MonkeyMuxInstallation(
+                executablePath: '/tmp/monkeymux',
+                platform: 'darwin-arm64',
+                version: '0.1.300',
+              ),
+            );
+            when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+            when(() => monkeyMuxService.clearCache(any()))
+                .thenAnswer((_) async {});
+            when(() => tmuxService.detectInstalledAgentTools(session))
+                .thenAnswer((_) async => const <AgentLaunchTool>{});
+            when(() => tmuxService.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
+            when(() => monkeyMuxService.listWindows(session, sessionName))
+                .thenAnswer(
+                  (_) async => const <TmuxWindow>[
+                    TmuxWindow(index: 0, name: 'shell', isActive: true),
+                  ],
+                );
+            when(
+              () => monkeyMuxService.watchWindowChanges(session, sessionName),
+            ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+
+            var foregroundAttached = false;
+            when(
+              () => monkeyMuxService.hasForegroundClientOrThrow(
+                session,
+                sessionName,
+              ),
+            ).thenAnswer((_) async => foregroundAttached);
+
+            final policySyncCalls = <bool>[];
+            when(
+              () => monkeyMuxService.setOrchestratorMcp(
+                session,
+                sessionName,
+                enabled: any(named: 'enabled'),
+                priority: any(named: 'priority'),
+              ),
+            ).thenAnswer((invocation) async {
+              policySyncCalls.add(invocation.namedArguments[#enabled] as bool);
+              return true;
+            });
+            when(
+              () => monkeyMuxService.setHostOrchestratorMcp(
+                session,
+                enabled: any(named: 'enabled'),
+                priority: any(named: 'priority'),
+              ),
+            ).thenAnswer((invocation) async {
+              policySyncCalls.add(invocation.namedArguments[#enabled] as bool);
+              return true;
+            });
+
+            final executedCommands = <String>[];
+            final stalledShellOpen = Completer<SSHSession>();
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
+                .thenAnswer((invocation) {
+                  executedCommands.add(
+                    invocation.positionalArguments.single as String,
+                  );
+                  return stalledShellOpen.future;
+                });
+
+            await tester.pumpWidget(
+              buildScreen(
+                overrides: [
+                  settingsServiceProvider.overrideWithValue(settingsService),
+                  sshServiceProvider.overrideWithValue(
+                    _SingleSessionSshService(session),
+                  ),
+                  monkeyMuxInstallerServiceProvider.overrideWithValue(
+                    monkeyMuxInstallerService,
+                  ),
+                  tmuxServiceProvider.overrideWithValue(tmuxService),
+                  monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                ],
+              ),
+            );
+            await tester.pump();
+            featuresController.add({host.id: currentFeatures});
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 50));
+
+            // Attach command was built with `--orchestrator-mcp on` and is now
+            // stalled inside SSH channel setup.
+            expect(executedCommands, hasLength(1));
+            expect(executedCommands.single, contains('--orchestrator-mcp on'));
+            policySyncCalls.clear();
+
+            // Live disable happens and succeeds while SSH channel setup is
+            // stalled.
+            currentFeatures = const HostAgentFeatures();
+            featuresController.add({host.id: currentFeatures});
+            await tester.pump();
+            await tester.pump();
+            expect(policySyncCalls, <bool>[false]);
+
+            // Delayed SSH channel open finally completes, sending the stale
+            // `--orchestrator-mcp on` attach command to the remote host, but
+            // remote foreground attachment has not settled yet.
+            stalledShellOpen.complete(shellChannel);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 350));
+            expect(policySyncCalls, <bool>[false]);
+
+            // Once remote attachment settles (`hasForegroundClientOrThrow`
+            // reports true), the attach lease completes and reapplies `false`.
+            foregroundAttached = true;
+            await tester.pump(const Duration(milliseconds: 600));
+            await tester.pump();
+            expect(policySyncCalls, <bool>[false, false]);
+
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
+      }
 
       testWidgets(
         'skips Pro auto-connect gate when the host has no auto-connect workflow',

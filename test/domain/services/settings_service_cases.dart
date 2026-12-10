@@ -401,7 +401,6 @@ void registerDomainServicesSettingsServiceTests() {
           true,
         ),
         (terminalWakeLockNotifierProvider, SettingKeys.terminalWakeLock, false),
-        (acpAgentHandoffNotifierProvider, SettingKeys.acpAgentHandoff, false),
         (
           terminalPathLinksNotifierProvider,
           SettingKeys.terminalPathLinks,

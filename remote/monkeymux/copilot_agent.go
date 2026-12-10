@@ -42,7 +42,13 @@ func copilotPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if _, err := ctx.writeJSON(filepath.Join(plugin, "hooks", "hooks.json"), hooks); err != nil {
 		return nil, nil, err
 	}
-	return []string{"--plugin-dir", filepath.Join(directory, plugin)}, ctx.env, nil
+	prefix := []string{"--plugin-dir", filepath.Join(directory, plugin)}
+	if mcpArgs, ok, err := ctx.copilotOrchestratorMcpArgs(); err != nil {
+		return nil, nil, err
+	} else if ok {
+		prefix = append(prefix, mcpArgs...)
+	}
+	return prefix, ctx.env, nil
 }
 
 func copilotSessionExistsInStore(home, id string) bool {

@@ -82,6 +82,8 @@ Host _host({
   notifyWindowAlerts: true,
   notifyShellNotifications: true,
   pushWhenClosed: true,
+  agentHandoff: false,
+  agentOrchestrator: false,
 );
 
 AcpRecentSessionRef _chat({
