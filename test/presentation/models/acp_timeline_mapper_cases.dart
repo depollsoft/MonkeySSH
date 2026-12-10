@@ -5,28 +5,34 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_task_board.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 
-AcpSessionKey _key() => AcpSessionKey.of(
+AcpSessionKey _key({String providerId = 'copilot'}) => AcpSessionKey.of(
   hostId: 1,
-  providerId: 'copilot',
+  providerId: providerId,
   bridgeId: 'bridge',
   acpSessionId: 'session',
 );
 
 AcpSessionState _state({
   required AcpTimeline timeline,
+  String providerId = 'copilot',
+  String providerLabel = 'Copilot',
   AcpPromptStatus promptStatus = AcpPromptStatus.idle,
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
+  List<AcpSessionConfigOption> configOptions = const <AcpSessionConfigOption>[],
+  AcpModelState? modelState,
   AcpUsageUpdate? usage,
   AcpTokenUsage? lastTurnUsage,
   AcpSessionError? error,
@@ -36,14 +42,16 @@ AcpSessionState _state({
 }) {
   final now = DateTime(2026);
   return AcpSessionState(
-    key: _key(),
-    providerLabel: 'Copilot',
+    key: _key(providerId: providerId),
+    providerLabel: providerLabel,
     cwd: '/home',
     status: status,
     createdAt: now,
     lastActivityAt: now,
     promptStatus: promptStatus,
     plan: plan,
+    configOptions: configOptions,
+    modelState: modelState,
     usage: usage,
     lastTurnUsage: lastTurnUsage,
     error: error,
@@ -482,6 +490,129 @@ void registerAcpTimelineMapperTests() {
       expect(usage.contextUsedTokens, 0);
       expect(usage.contextWindow, 0);
       expect(usage.hasData, isTrue);
+    });
+
+    test('attaches active model label from configOptions onto AcpUsage', () {
+      final entries = mapAcpSessionTimeline(
+        _state(
+          timeline: AcpTimeline(),
+          usage: const AcpUsageUpdate(used: 667000, size: 872000),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'selected_model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'claude-opus-4-6',
+              options: [
+                AcpConfigValue(
+                  value: 'claude-opus-4-6',
+                  name: 'Claude Opus 4.6',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      final usage = entries.whereType<p.AcpUsageEntry>().single.usage;
+      expect(usage.modelLabel, 'Claude Opus 4.6');
+    });
+
+    test(
+      'attaches active model label from legacy modelState onto AcpUsage',
+      () {
+        final entries = mapAcpSessionTimeline(
+          _state(
+            timeline: AcpTimeline(),
+            usage: const AcpUsageUpdate(used: 12000, size: 200000),
+            modelState: const AcpModelState(
+              currentModelId: 'gpt-5.4',
+              availableModels: [AcpModelInfo(id: 'gpt-5.4', name: 'GPT-5.4')],
+            ),
+          ),
+        );
+
+        final usage = entries.whereType<p.AcpUsageEntry>().single.usage;
+        expect(usage.modelLabel, 'GPT-5.4');
+      },
+    );
+
+    test('labels Copilot CLI auto model as Copilot Fusion on AcpUsage', () {
+      final entries = mapAcpSessionTimeline(
+        _state(
+          timeline: AcpTimeline(),
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          providerLabel: 'Copilot CLI',
+          usage: const AcpUsageUpdate(used: 50000, size: 200000),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'auto',
+              options: [AcpConfigValue(value: 'auto', name: 'auto')],
+            ),
+          ],
+        ),
+      );
+
+      final usage = entries.whereType<p.AcpUsageEntry>().single.usage;
+      expect(usage.modelLabel, 'Copilot Fusion');
+    });
+
+    test('formats Any-agent active agent and model onto AcpUsage', () {
+      final entries = mapAcpSessionTimeline(
+        _state(
+          timeline: AcpTimeline(),
+          providerId: kAgentAnyProviderId,
+          providerLabel: 'Any agent',
+          usage: const AcpUsageUpdate(used: 412000, size: 1000000),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: kAcpAnyAgentModelOptionId,
+              name: 'Model',
+              category: 'model',
+              currentValue: 'codex/gpt-5.4',
+              groups: [
+                AcpConfigValueGroup(
+                  id: 'codex',
+                  name: 'Codex',
+                  options: [
+                    AcpConfigValue(value: 'codex/gpt-5.4', name: 'GPT-5.4'),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      final usage = entries.whereType<p.AcpUsageEntry>().single.usage;
+      expect(usage.modelLabel, 'Codex · GPT-5.4');
+    });
+
+    test('does not emit AcpUsageEntry for a model without usage metrics', () {
+      final entries = mapAcpSessionTimeline(
+        _state(
+          timeline: AcpTimeline(),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'claude-opus-4-6',
+              options: [
+                AcpConfigValue(
+                  value: 'claude-opus-4-6',
+                  name: 'Claude Opus 4.6',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      expect(entries.whereType<p.AcpUsageEntry>(), isEmpty);
     });
 
     test(
