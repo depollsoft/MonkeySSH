@@ -1330,6 +1330,9 @@ final class _SubagentRuntimeResolver {
         _nonBlankText(announcedFields?['providerId']);
     final explicitModel =
         rememberedRuntime?.model ?? _nonBlankText(announcedFields?['model']);
+    final defaultModel =
+        rememberedRuntime?.defaultModel ??
+        _nonBlankText(announcedFields?['defaultModel']);
 
     final launchingTool = _findLaunchingTool(
       childSessionId: childSessionId,
@@ -1391,11 +1394,17 @@ final class _SubagentRuntimeResolver {
             ? acpSubagentAgentDescriptor(agentLabel)?.identity.acpProviderId
             : effectiveParent.agentProviderId);
 
-    var rawModel = explicitModel ?? toolModel;
-    if (rawModel != null &&
-        _subagentInheritedModelValues.contains(rawModel.toLowerCase())) {
-      rawModel = null;
+    String? normalizeModelValue(String? value) {
+      if (value == null) return null;
+      return _subagentInheritedModelValues.contains(value.toLowerCase())
+          ? null
+          : value;
     }
+
+    final rawModel =
+        normalizeModelValue(explicitModel) ??
+        normalizeModelValue(toolModel) ??
+        normalizeModelValue(defaultModel);
 
     final String? modelLabel;
     if (rawModel != null) {
@@ -1430,7 +1439,9 @@ final class _SubagentRuntimeResolver {
     if (!seen.add(childSessionId)) {
       return _ensureRootInfo().root;
     }
-    final parentScope = _announcedParentScope[childSessionId];
+    final parentScope =
+        _announcedParentScope[childSessionId] ??
+        _state.timeline.childRuntimes[childSessionId]?.parentSessionId;
     final parentRuntime = parentScope == null
         ? _ensureRootInfo().root
         : resolveForChildId(parentScope, visited: seen);
@@ -1531,12 +1542,18 @@ List<AcpTimelineEntry> _nestSubagentEntries(
               child?.description ?? remembered?.description,
             );
       final status = acpSubagentStateLabel(child?.status);
-      final runtime = runtimeResolver.resolve(
-        childSessionId: childId,
-        parentSession: null,
-        owner: null,
-        fallbackTitle: label?.named == true ? label?.name : null,
-      );
+      final fallbackTitle = label?.named == true ? label?.name : null;
+      final runtime = childId != null
+          ? runtimeResolver.resolveForChildId(
+              childId,
+              fallbackTitle: fallbackTitle,
+            )
+          : runtimeResolver.resolve(
+              childSessionId: null,
+              parentSession: null,
+              owner: null,
+              fallbackTitle: fallbackTitle,
+            );
       final nestedEntries = [
         for (final child in orphaned) groupEntry(child, 0, childId, runtime),
       ];

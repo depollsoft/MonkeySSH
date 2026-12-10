@@ -3000,6 +3000,15 @@ func anyHasExplicitSubagentModel(update map[string]json.RawMessage) bool {
 	return false
 }
 
+func anyHasExplicitMetaModel(mssh map[string]any) bool {
+	for _, key := range []string{"model", "modelName", "modelId"} {
+		if value, ok := mssh[key].(string); ok && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // stampSubagentRuntime adds missing MonkeySSH agent and model metadata to the
 // initial root-level subagent_update coming from backend so an any-agent chat
 // preserves which agent and model ran a subagent even after the chat switches
@@ -3065,8 +3074,8 @@ func (a *anyAgentRouter) stampSubagentRuntime(session *anySession, raw json.RawM
 		setIfMissing("agent", agentLabel)
 		setIfMissing("agentId", agentID)
 		setIfMissing("providerId", providerID)
-		if !anyHasExplicitSubagentModel(update) {
-			setIfMissing("model", modelLabel)
+		if !anyHasExplicitSubagentModel(update) && !anyHasExplicitMetaModel(mssh) {
+			setIfMissing("defaultModel", modelLabel)
 		}
 	}
 	if !changed {

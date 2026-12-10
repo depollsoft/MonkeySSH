@@ -856,6 +856,34 @@ void main() {
       find.descendant(of: find.byType(AppBar), matching: find.text('Working')),
       findsOneWidget,
     );
+
+    // Close and reopen while GPT-5.4 is active (so the window gets GPT-5.4 as
+    // its opening-time fallback), then clear the model live and verify the app
+    // bar drops GPT-5.4 instead of sticking to the opening-time fallback.
+    Navigator.of(tester.element(find.text('Codex · GPT-5.4 · '))).pop();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Security review').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Codex · GPT-5.4 · '), findsOneWidget);
+
+    timeline.apply(
+      AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'handoff-12345678-t1',
+        'model': null,
+      }),
+    );
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [session.copyWith(timeline: timeline.snapshot())],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('Codex · GPT-5.4 · '), findsNothing);
+    expect(find.text('Codex · '), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

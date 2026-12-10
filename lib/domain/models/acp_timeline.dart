@@ -836,7 +836,13 @@ typedef AcpChildLabel = ({String? title, String? description});
 @immutable
 final class AcpChildRuntime {
   /// Creates an immutable child runtime snapshot.
-  const AcpChildRuntime({this.agent, this.providerId, this.model});
+  const AcpChildRuntime({
+    this.agent,
+    this.providerId,
+    this.model,
+    this.defaultModel,
+    this.parentSessionId,
+  });
 
   /// Human-readable agent label (for example `Codex` or `Claude Code`).
   final String? agent;
@@ -845,11 +851,25 @@ final class AcpChildRuntime {
   /// `builtin:codex-acp`).
   final String? providerId;
 
-  /// Human-readable model name or identifier (for example `GPT-5.4`).
+  /// Explicitly reported model name or identifier (for example `GPT-5.4`).
   final String? model;
 
+  /// Stamped parent-backend default model (for example in an any-agent chat),
+  /// used only when neither the child nor its launching tool reports a model.
+  final String? defaultModel;
+
+  /// Announcing parent child session ID when this child is nested inside
+  /// another subagent, retained so trimmed nested children inherit from their
+  /// parent instead of falling back to the root session.
+  final String? parentSessionId;
+
   /// Whether no runtime metadata is recorded.
-  bool get isEmpty => agent == null && providerId == null && model == null;
+  bool get isEmpty =>
+      agent == null &&
+      providerId == null &&
+      model == null &&
+      defaultModel == null &&
+      parentSessionId == null;
 
   @override
   bool operator ==(Object other) =>
@@ -857,10 +877,13 @@ final class AcpChildRuntime {
       other is AcpChildRuntime &&
           agent == other.agent &&
           providerId == other.providerId &&
-          model == other.model;
+          model == other.model &&
+          defaultModel == other.defaultModel &&
+          parentSessionId == other.parentSessionId;
 
   @override
-  int get hashCode => Object.hash(agent, providerId, model);
+  int get hashCode =>
+      Object.hash(agent, providerId, model, defaultModel, parentSessionId);
 }
 
 /// Maximum number of child-session labels retained across timeline trimming.
@@ -2791,7 +2814,7 @@ class AcpTimelineBuilder {
         _openMessages.remove(id);
       }
       _rememberChildLabel(id, wire);
-      _rememberChildRuntime(id, wire);
+      _rememberChildRuntime(id, wire, scope: scope);
     }
     final index = _entries.indexWhere(
       (entry) =>
@@ -2871,8 +2894,15 @@ class AcpTimelineBuilder {
           } else {
             fields.remove('model');
           }
-        } else if (wire.containsKey('model') && wire['model'] == null) {
-          fields.remove('model');
+          if (runtime.defaultModel != null) {
+            fields['defaultModel'] = runtime.defaultModel;
+          } else {
+            fields.remove('defaultModel');
+          }
+        } else {
+          fields
+            ..remove('model')
+            ..remove('defaultModel');
         }
       }
       if (kind == 'child' && wire.containsKey('prompt')) {
@@ -3868,7 +3898,11 @@ class AcpTimelineBuilder {
     _childLabels[id] = (title: title, description: description);
   }
 
-  void _rememberChildRuntime(String id, Map<String, Object?> wire) {
+  void _rememberChildRuntime(
+    String id,
+    Map<String, Object?> wire, {
+    String? scope,
+  }) {
     final meta = AcpJson.object(wire['_meta']);
     final mssh = AcpJson.object(meta?['monkeyssh']);
 
@@ -3906,14 +3940,24 @@ class AcpTimelineBuilder {
         firstString(mssh, const ['model', 'modelName', 'modelId']) ??
         firstString(wire, const ['modelName', 'model', 'modelId']) ??
         providerMetaModel();
+    final incomingDefaultModel = firstString(mssh, const ['defaultModel']);
+    final trimmedScope = scope?.trim();
+    final incomingParent =
+        trimmedScope != null && trimmedScope.isNotEmpty && trimmedScope != id
+        ? trimmedScope
+        : null;
     final clearsModel =
         incomingModel == null &&
-        wire.containsKey('model') &&
-        wire['model'] == null;
+        ((wire.containsKey('model') && wire['model'] == null) ||
+            (mssh != null &&
+                mssh.containsKey('model') &&
+                mssh['model'] == null));
 
     if (incomingAgent == null &&
         incomingProviderId == null &&
         incomingModel == null &&
+        incomingDefaultModel == null &&
+        incomingParent == null &&
         !clearsModel) {
       return;
     }
@@ -3923,6 +3967,10 @@ class AcpTimelineBuilder {
       agent: incomingAgent ?? previous?.agent,
       providerId: incomingProviderId ?? previous?.providerId,
       model: clearsModel ? null : (incomingModel ?? previous?.model),
+      defaultModel: (clearsModel || incomingModel != null)
+          ? null
+          : (incomingDefaultModel ?? previous?.defaultModel),
+      parentSessionId: incomingParent ?? previous?.parentSessionId,
     );
     if (merged.isEmpty) return;
     if (_childRuntimes.length >= _kMaxRetainedChildLabels) {

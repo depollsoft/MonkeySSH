@@ -1530,6 +1530,30 @@ func acpChildDisplayField(raw json.RawMessage, max int) json.RawMessage {
 	return raw
 }
 
+// acpChildModelField normalizes top-level subagent model aliases (modelName,
+// model, modelId) into the canonical retained model field using Dart's
+// precedence and the existing byte bound, while keeping explicit model: null
+// clears when no non-blank model alias is present.
+func acpChildModelField(modelName, model, modelID json.RawMessage, max int) json.RawMessage {
+	for _, raw := range []json.RawMessage{modelName, model, modelID} {
+		if raw == nil || len(raw) > max {
+			continue
+		}
+		var text string
+		if json.Unmarshal(raw, &text) != nil {
+			continue
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		return raw
+	}
+	if model != nil && len(model) <= max && string(bytes.TrimSpace(model)) == "null" {
+		return json.RawMessage("null")
+	}
+	return nil
+}
+
 // classifySessionUpdate returns the child a session/update announces, or, for
 // a display-only transcript notification, its kind and session.
 func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, transcriptKind, sessionID string) {
@@ -1571,7 +1595,19 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 	association.Update.State = acpSubagentStatePatch(association.Update.State)
 	association.Update.Title = acpChildDisplayField(association.Update.Title, acpChildTitleMaxBytes)
 	association.Update.Description = acpChildDisplayField(association.Update.Description, acpChildDescriptionMaxBytes)
-	association.Update.Model = acpChildDisplayField(association.Update.Model, acpChildModelMaxBytes)
+	var modelAliases struct {
+		Update struct {
+			ModelName json.RawMessage `json:"modelName"`
+			ModelID   json.RawMessage `json:"modelId"`
+		} `json:"update"`
+	}
+	_ = json.Unmarshal(envelope.Params, &modelAliases)
+	association.Update.Model = acpChildModelField(
+		modelAliases.Update.ModelName,
+		association.Update.Model,
+		modelAliases.Update.ModelID,
+		acpChildModelMaxBytes,
+	)
 	association.Update.Meta = acpChildRetainedMeta(association.Update.Meta)
 	return &association, "", ""
 }
@@ -1582,6 +1618,7 @@ type acpChildMonkeySSHMeta struct {
 	AgentID          string `json:"agentId,omitempty"`
 	ProviderID       string `json:"providerId,omitempty"`
 	Model            string `json:"model,omitempty"`
+	DefaultModel     string `json:"defaultModel,omitempty"`
 }
 
 func parseAcpChildMonkeySSHMeta(raw json.RawMessage) (acpChildMonkeySSHMeta, bool) {
@@ -1589,12 +1626,16 @@ func parseAcpChildMonkeySSHMeta(raw json.RawMessage) (acpChildMonkeySSHMeta, boo
 		return acpChildMonkeySSHMeta{}, false
 	}
 	var parsed struct {
-		MonkeySSH acpChildMonkeySSHMeta `json:"monkeyssh"`
+		MonkeySSH struct {
+			acpChildMonkeySSHMeta
+			ModelName string `json:"modelName,omitempty"`
+			ModelID   string `json:"modelId,omitempty"`
+		} `json:"monkeyssh"`
 	}
 	if json.Unmarshal(raw, &parsed) != nil {
 		return acpChildMonkeySSHMeta{}, false
 	}
-	m := parsed.MonkeySSH
+	m := parsed.MonkeySSH.acpChildMonkeySSHMeta
 	if m.PermissionPolicy != "ask" {
 		m.PermissionPolicy = ""
 	}
@@ -1609,6 +1650,16 @@ func parseAcpChildMonkeySSHMeta(raw json.RawMessage) (acpChildMonkeySSHMeta, boo
 	m.AgentID = clip(m.AgentID, 64)
 	m.ProviderID = clip(m.ProviderID, acpChildMetaFieldMaxBytes)
 	m.Model = clip(m.Model, acpChildMetaFieldMaxBytes)
+	if m.Model == "" {
+		m.Model = clip(parsed.MonkeySSH.ModelName, acpChildMetaFieldMaxBytes)
+	}
+	if m.Model == "" {
+		m.Model = clip(parsed.MonkeySSH.ModelID, acpChildMetaFieldMaxBytes)
+	}
+	m.DefaultModel = clip(m.DefaultModel, acpChildMetaFieldMaxBytes)
+	if m.Model != "" {
+		m.DefaultModel = ""
+	}
 	if m == (acpChildMonkeySSHMeta{}) {
 		return acpChildMonkeySSHMeta{}, false
 	}
@@ -1639,6 +1690,26 @@ func acpChildRetainedMeta(raw json.RawMessage) json.RawMessage {
 	return marshalAcpChildMonkeySSHMeta(m)
 }
 
+func clearAcpChildRetainedMetaModel(raw json.RawMessage) json.RawMessage {
+	m, ok := parseAcpChildMonkeySSHMeta(raw)
+	if !ok {
+		return nil
+	}
+	m.Model = ""
+	m.DefaultModel = ""
+	return marshalAcpChildMonkeySSHMeta(m)
+}
+
+func acpChildPermissionOnlyMeta(raw json.RawMessage) json.RawMessage {
+	m, ok := parseAcpChildMonkeySSHMeta(raw)
+	if !ok || m.PermissionPolicy == "" {
+		return nil
+	}
+	return marshalAcpChildMonkeySSHMeta(acpChildMonkeySSHMeta{
+		PermissionPolicy: m.PermissionPolicy,
+	})
+}
+
 func mergeAcpChildRetainedMeta(existing, incoming json.RawMessage) json.RawMessage {
 	if len(incoming) == 0 {
 		return existing
@@ -1665,6 +1736,9 @@ func mergeAcpChildRetainedMeta(existing, incoming json.RawMessage) json.RawMessa
 	}
 	if next.Model != "" {
 		prev.Model = next.Model
+		prev.DefaultModel = ""
+	} else if next.DefaultModel != "" && prev.Model == "" {
+		prev.DefaultModel = next.DefaultModel
 	}
 	return marshalAcpChildMonkeySSHMeta(prev)
 }
@@ -1775,8 +1849,14 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		}
 		if child.Update.Model != nil {
 			known.Update.Model = child.Update.Model
+			known.Update.Meta = clearAcpChildRetainedMetaModel(known.Update.Meta)
 		}
 		if child.Update.Meta != nil {
+			if incomingMeta, ok := parseAcpChildMonkeySSHMeta(child.Update.Meta); ok &&
+				incomingMeta.Model != "" &&
+				child.Update.Model == nil {
+				known.Update.Model = nil
+			}
 			known.Update.Meta = mergeAcpChildRetainedMeta(known.Update.Meta, child.Update.Meta)
 		}
 		return true
@@ -2483,12 +2563,15 @@ func (b *acpBridge) publishRouted(
 		// A replayed state or capability describes a past run.
 		child.Update.Capabilities = nil
 		child.Update.State = nil
-		// A known child keeps its retained title and description across a
-		// later load, so a failed load cannot overwrite them. Only the load
-		// that first discovered the child may apply follow-up label patches.
+		// A known child keeps its retained title, description, and runtime
+		// metadata across a later load, so a failed load cannot overwrite them.
+		// Only the load that first discovered the child may apply follow-up
+		// label/runtime patches; a known child's Ask override still merges.
 		if index, known := b.childIndex[child.Update.Child]; known && b.childAssociations[index].discoveredInLoad != loadID {
 			child.Update.Title = nil
 			child.Update.Description = nil
+			child.Update.Model = nil
+			child.Update.Meta = acpChildPermissionOnlyMeta(child.Update.Meta)
 		}
 	}
 	retainedChild := b.retainChildLocked(child)

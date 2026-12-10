@@ -89,10 +89,15 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
     final colors = theme.colorScheme;
     final appBarSurface =
         theme.appBarTheme.backgroundColor ?? theme.scaffoldBackgroundColor;
-    final agentLabel = agent?.agentLabel ?? widget.fallbackAgentLabel;
-    final agentProviderId =
-        agent?.agentProviderId ?? widget.fallbackAgentProviderId;
-    final modelLabel = agent?.modelLabel ?? widget.fallbackModelLabel;
+    final agentLabel = agent != null
+        ? agent.agentLabel
+        : widget.fallbackAgentLabel;
+    final agentProviderId = agent != null
+        ? agent.agentProviderId
+        : widget.fallbackAgentProviderId;
+    final modelLabel = agent != null
+        ? agent.modelLabel
+        : widget.fallbackModelLabel;
     final rawTitle = agent?.owner == null ? widget.title : agent!.title;
     final displayTitle = acpSubagentDisplayTitle(
       rawTitle,

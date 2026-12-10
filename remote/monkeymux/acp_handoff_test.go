@@ -1468,7 +1468,7 @@ func TestAnyAgentStampSubagentRuntime(t *testing.T) {
 		t.Fatalf("unmarshal stamped: %v", err)
 	}
 	got := decoded.Params.Update.Meta.MonkeySSH
-	if got.Agent != "Claude Code" || got.AgentID != "claude" || got.ProviderID != "builtin:claude-agent-acp" || got.Model != "Claude Opus 4.6" {
+	if got.Agent != "Claude Code" || got.AgentID != "claude" || got.ProviderID != "builtin:claude-agent-acp" || got.Model != "" || got.DefaultModel != "Claude Opus 4.6" {
 		t.Fatalf("stamped meta = %#v", got)
 	}
 
@@ -1481,15 +1481,15 @@ func TestAnyAgentStampSubagentRuntime(t *testing.T) {
 	}
 
 	// A child that announces an explicit top-level model gets agent stamped
-	// without model, and its later idle patch does not overwrite that model.
+	// without model or defaultModel, and its later idle patch stays untouched.
 	explicitModel := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child-haiku","title":"Fast","model":"Haiku"}}}`)
 	stampedHaiku := router.stampSubagentRuntime(session, explicitModel, backend)
 	decoded.Params.Update.Meta.MonkeySSH = acpChildMonkeySSHMeta{}
 	if err := json.Unmarshal(stampedHaiku, &decoded); err != nil {
 		t.Fatalf("unmarshal stampedHaiku: %v", err)
 	}
-	if got := decoded.Params.Update.Meta.MonkeySSH; got.Agent != "Claude Code" || got.Model != "" {
-		t.Fatalf("explicit-model child meta = %#v, want agent=Claude Code and empty meta model", got)
+	if got := decoded.Params.Update.Meta.MonkeySSH; got.Agent != "Claude Code" || got.Model != "" || got.DefaultModel != "" {
+		t.Fatalf("explicit-model child meta = %#v, want agent=Claude Code and empty meta model/defaultModel", got)
 	}
 	haikuIdle := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child-haiku","state":{"state":"idle"}}}}`)
 	if gotIdle := router.stampSubagentRuntime(session, haikuIdle, backend); string(gotIdle) != string(haikuIdle) {
@@ -1502,5 +1502,96 @@ func TestAnyAgentStampSubagentRuntime(t *testing.T) {
 	kept := router.stampSubagentRuntime(session, handoff, backend)
 	if string(kept) != string(handoff) {
 		t.Fatalf("handoff frame modified:\ngot  %s\nwant %s", kept, handoff)
+	}
+}
+
+func TestAcpChildAssociationModelAliasesClearAndHistoricalGuard(t *testing.T) {
+	classify := func(params string) *acpChildAssociation {
+		t.Helper()
+		child, _, _ := classifySessionUpdate(acpEnvelope{
+			method: "session/update",
+			Params: json.RawMessage(params),
+		})
+		if child == nil {
+			t.Fatalf("classifySessionUpdate returned nil for %s", params)
+		}
+		return child
+	}
+
+	// 1. Top-level modelName / model / modelId aliases normalize into Model
+	//    with Dart's precedence (modelName > model > modelId) and byte bound.
+	aliasChild := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-alias","modelId":"claude-haiku-4-5","model":"haiku","modelName":"Claude Haiku 4.5"}}`)
+	if string(aliasChild.Update.Model) != `"Claude Haiku 4.5"` {
+		t.Fatalf("modelName precedence got %s, want \"Claude Haiku 4.5\"", aliasChild.Update.Model)
+	}
+	idOnlyChild := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-id","modelId":"claude-haiku-4-5"}}`)
+	if string(idOnlyChild.Update.Model) != `"claude-haiku-4-5"` {
+		t.Fatalf("modelId fallback got %s, want \"claude-haiku-4-5\"", idOnlyChild.Update.Model)
+	}
+	oversized := strings.Repeat("x", acpChildModelMaxBytes+10)
+	oversizedChild := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-big","modelName":"` + oversized + `","modelId":"haiku"}}`)
+	if string(oversizedChild.Update.Model) != `"haiku"` {
+		t.Fatalf("oversized modelName fallback got %s, want \"haiku\"", oversizedChild.Update.Model)
+	}
+
+	// 2. Top-level model update or model: null clears stale _meta.monkeyssh.model
+	//    and defaultModel while keeping agent identity intact.
+	bridge := &acpBridge{}
+	bridge.confirmChildRootLocked("root")
+	initial := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","title":"Review","_meta":{"monkeyssh":{"agent":"Codex","providerId":"builtin:codex-acp","model":"GPT-5.4"}}}}`)
+	if !bridge.retainChildLocked(initial) {
+		t.Fatal("retainChildLocked initial failed")
+	}
+
+	// Top-level model: "Haiku" replaces stale _meta.monkeyssh.model.
+	topLevelOverride := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","model":"Haiku"}}`)
+	bridge.retainChildLocked(topLevelOverride)
+	known := bridge.childAssociations[bridge.childIndex["c-patch"]]
+	if string(known.Update.Model) != `"Haiku"` {
+		t.Fatalf("after top-level override Model = %s, want \"Haiku\"", known.Update.Model)
+	}
+	meta, ok := parseAcpChildMonkeySSHMeta(known.Update.Meta)
+	if !ok || meta.Agent != "Codex" || meta.Model != "" || meta.DefaultModel != "" {
+		t.Fatalf("after top-level override meta = %#v (ok=%v), want Agent=Codex and empty model", meta, ok)
+	}
+
+	// Re-apply a metadata model, then clear with top-level model: null.
+	metaRestore := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","_meta":{"monkeyssh":{"model":"GPT-5.4"}}}}`)
+	bridge.retainChildLocked(metaRestore)
+	known = bridge.childAssociations[bridge.childIndex["c-patch"]]
+	if known.Update.Model != nil {
+		t.Fatalf("after meta model update top-level Model = %s, want nil", known.Update.Model)
+	}
+	clearPatch := classify(`{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-patch","model":null}}`)
+	bridge.retainChildLocked(clearPatch)
+	known = bridge.childAssociations[bridge.childIndex["c-patch"]]
+	if string(known.Update.Model) != "null" {
+		t.Fatalf("after model: null Model = %s, want null", known.Update.Model)
+	}
+	meta, ok = parseAcpChildMonkeySSHMeta(known.Update.Meta)
+	if !ok || meta.Agent != "Codex" || meta.Model != "" {
+		t.Fatalf("after model: null meta = %#v (ok=%v), want Agent=Codex and empty model", meta, ok)
+	}
+
+	// 3. A later history load must not overwrite a known child's retained model
+	//    or agent identity, while still preserving its permissionPolicy: ask.
+	liveBridge := newTestAcpBridge()
+	if !liveBridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-hist","title":"Latest","_meta":{"monkeyssh":{"agent":"Codex","providerId":"builtin:codex-acp","model":"GPT-5.4"}}}}}`), "", nil) {
+		t.Fatal("initial publish rejected")
+	}
+	liveBridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"root"}}`)))
+	if !liveBridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"c-hist","title":"Old","model":"GPT-5.3","_meta":{"monkeyssh":{"agent":"Claude Code","model":"Claude Opus 4.6","permissionPolicy":"ask"}}}}}`), "", nil) {
+		t.Fatal("historical publish rejected")
+	}
+	histKnown := liveBridge.childAssociations[liveBridge.childIndex["c-hist"]]
+	if string(histKnown.Update.Title) != `"Latest"` {
+		t.Fatalf("historical load overwrote title: %s", histKnown.Update.Title)
+	}
+	if histKnown.Update.Model != nil {
+		t.Fatalf("historical load overwrote top-level model: %s", histKnown.Update.Model)
+	}
+	meta, ok = parseAcpChildMonkeySSHMeta(histKnown.Update.Meta)
+	if !ok || meta.Agent != "Codex" || meta.Model != "GPT-5.4" || meta.PermissionPolicy != "ask" {
+		t.Fatalf("historical load meta = %#v (ok=%v), want Codex / GPT-5.4 / ask", meta, ok)
 	}
 }
