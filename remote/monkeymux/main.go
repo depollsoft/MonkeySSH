@@ -10357,7 +10357,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 		if initialSessionID := bridge.setOnSessionChange(func(sessionID string) {
 			s.updateNativeAcpSessionID(window.id, bridgeID, sessionID)
 		}); initialSessionID != "" {
-			s.updateNativeAcpSessionID(window.id, bridgeID, initialSessionID)
+			s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
 		}
 		frame, err := json.Marshal(acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
@@ -10379,31 +10379,56 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	}()
 }
 
+// seedNativeAcpSessionID records an already-established ACP bridge session ID
+// when attaching a session-change callback, without overwriting a newer session
+// ID reported concurrently by that callback.
+func (s *muxServer) seedNativeAcpSessionID(windowID, bridgeID, sessionID string) {
+	s.setNativeAcpSessionID(windowID, bridgeID, sessionID, false)
+}
+
 // updateNativeAcpSessionID records a native ACP window's active session ID and
 // broadcasts a window_updated frame so attached clients can proactively load
 // newly initialized native windows even before a session title arrives.
 func (s *muxServer) updateNativeAcpSessionID(windowID, bridgeID, sessionID string) {
+	s.setNativeAcpSessionID(windowID, bridgeID, sessionID, true)
+}
+
+func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, overwrite bool) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" || windowID == "" || bridgeID == "" {
 		return
 	}
 	s.mu.Lock()
-	window := s.windowByIDLocked(windowID)
-	if window == nil || window.closed ||
-		window.nativeAcpBridgeID != bridgeID ||
-		window.nativeAcpSessionID == sessionID {
+	if s.closed {
 		s.mu.Unlock()
 		return
 	}
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed ||
+		window.nativeAcpBridgeID != bridgeID ||
+		window.nativeAcpSessionID == sessionID ||
+		(!overwrite && window.nativeAcpSessionID != "") {
+		s.mu.Unlock()
+		return
+	}
+	if window.nativeAcpSessionID != "" {
+		window.agentSessionTitle = ""
+	}
 	window.nativeAcpSessionID = sessionID
 	snapshot := s.snapshotLocked(window)
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.bumpStateRevisionLocked()
 	window.lastBroadcast = time.Now()
-	s.mu.Unlock()
-	s.broadcast(controlResponse{
-		Type:    "window_updated",
-		Session: s.session,
-		Window:  &snapshot,
+	s.broadcastLocked(controlResponse{
+		Type:          "window_updated",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        &snapshot,
 	})
+	s.mu.Unlock()
 }
 
 type runCommandOptions struct {
@@ -18248,6 +18273,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	sessionAssigned := w.agentSessionAssigned
 	sessionIdentityExact := w.agentSessionIdentityExact
 	bridgeID := w.nativeAcpBridgeID
+	knownNativeSessionID := w.nativeAcpSessionID
 	windowCreatedAt := w.createdAt
 	procPid := 0
 	if process != nil {
@@ -18291,7 +18317,9 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		!isGenericRuntimeCommandName(command) {
 		versionTool = ""
 	}
-	sessionTitle := w.readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID, now)
+	sessionTitle, nativeSessionID := w.readAgentSessionTitleAndNativeSessionID(
+		tool, sessionID, sessionPath, bridgeID, knownNativeSessionID, now,
+	)
 	var pidStarted time.Time
 	var pidImage string
 	sessions := agentRegistry[tool].sessions
@@ -18384,8 +18412,11 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.resetWheelGovernorIfInactiveLocked()
 	}
 	if w.agentSessionPath == sessionPath && w.nativeAcpBridgeID == bridgeID &&
-		w.agentSessionID == boundSessionID {
+		w.agentSessionID == boundSessionID && w.nativeAcpSessionID == knownNativeSessionID {
 		w.agentSessionTitle = sessionTitle
+		if nativeSessionID != "" {
+			w.nativeAcpSessionID = nativeSessionID
+		}
 	}
 	if w.agentSessionID == "" && sessionID != "" && s.allowAgentSessionFallbackLocked(w, tool, sessionID) {
 		w.agentSessionID = sessionID
@@ -20017,11 +20048,12 @@ func (s *muxServer) startAgentSessionTitleRefresher() {
 // It reports false once the server has closed.
 func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 	type titleSource struct {
-		window      *muxWindow
-		tool        string
-		sessionID   string
-		sessionPath string
-		bridgeID    string
+		window             *muxWindow
+		tool               string
+		sessionID          string
+		sessionPath        string
+		bridgeID           string
+		nativeAcpSessionID string
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -20036,11 +20068,12 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 	for _, window := range s.windows {
 		if !window.closed {
 			sources = append(sources, titleSource{
-				window:      window,
-				tool:        window.agentToolLocked(),
-				sessionID:   window.agentSessionID,
-				sessionPath: window.agentSessionPath,
-				bridgeID:    window.nativeAcpBridgeID,
+				window:             window,
+				tool:               window.agentToolLocked(),
+				sessionID:          window.agentSessionID,
+				sessionPath:        window.agentSessionPath,
+				bridgeID:           window.nativeAcpBridgeID,
+				nativeAcpSessionID: window.nativeAcpSessionID,
 			})
 		}
 	}
@@ -20049,14 +20082,15 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 	for _, source := range sources {
 		window := source.window
 		title, nativeSessionID := window.readAgentSessionTitleAndNativeSessionID(
-			source.tool, source.sessionID, source.sessionPath, source.bridgeID, now,
+			source.tool, source.sessionID, source.sessionPath, source.bridgeID, source.nativeAcpSessionID, now,
 		)
 		s.mu.Lock()
 		if s.windowByIDLocked(window.id) != window || window.closed ||
 			window.agentToolLocked() != source.tool ||
 			window.agentSessionID != source.sessionID ||
 			window.agentSessionPath != source.sessionPath ||
-			window.nativeAcpBridgeID != source.bridgeID {
+			window.nativeAcpBridgeID != source.bridgeID ||
+			window.nativeAcpSessionID != source.nativeAcpSessionID {
 			s.mu.Unlock()
 			continue
 		}

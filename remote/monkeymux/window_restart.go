@@ -592,7 +592,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	if initialSessionID := bridge.setOnSessionChange(func(sessionID string) {
 		s.updateNativeAcpSessionID(window.id, bridgeID, sessionID)
 	}); initialSessionID != "" {
-		s.updateNativeAcpSessionID(window.id, bridgeID, initialSessionID)
+		s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
 	}
 	frame, err := json.Marshal(acpWireMessage{
 		Version:  acpBridgeProtocolVersion,

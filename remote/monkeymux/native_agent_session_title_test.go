@@ -528,3 +528,123 @@ func TestNativeAgentSessionTitleFallsBackToAnyAgentStore(t *testing.T) {
 		}
 	}
 }
+
+func TestQuietTitleRefreshDoesNotRevertNativeAcpSessionID(t *testing.T) {
+	bridgeID := "dddddddddddddddddddddddddddddddd"
+	var (
+		statusInfo acpBridgeInfo
+		statusErr  error
+		statusHook func()
+		calls      int
+	)
+	stubPiTitleBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
+		if id != bridgeID {
+			return acpBridgeInfo{}, errors.New("unknown bridge")
+		}
+		calls++
+		if statusHook != nil {
+			hook := statusHook
+			statusHook = nil
+			hook()
+		}
+		return statusInfo, statusErr
+	})
+
+	window := &muxWindow{
+		id:                  "@1",
+		name:                "Claude Code",
+		command:             "monkeymux acp wait " + bridgeID,
+		nativeAcpBridgeID:   bridgeID,
+		nativeAcpProviderID: "builtin:claude-code",
+	}
+	server, control := newPiTitleTestServer(window)
+	resetControl := func() {
+		_ = control.String()
+		control.Reset()
+	}
+
+	// 1. Prime cache with session S1.
+	statusInfo = acpBridgeInfo{ID: bridgeID, SessionID: "session-1", SessionTitle: "Session One"}
+	server.refreshQuietAgentSessionTitles()
+	if window.nativeAcpSessionID != "session-1" || window.agentSessionTitle != "Session One" {
+		t.Fatalf("after initial refresh got session=%q title=%q", window.nativeAcpSessionID, window.agentSessionTitle)
+	}
+	if calls != 1 {
+		t.Fatalf("initial status calls = %d, want 1", calls)
+	}
+
+	// 2. Bridge loads/forks session-2 inside the 5s lookup window. The cache
+	// must be bypassed so session-1 is never restored or re-broadcast.
+	resetControl()
+	statusInfo = acpBridgeInfo{ID: bridgeID, SessionID: "session-2", SessionTitle: "Session Two"}
+	server.updateNativeAcpSessionID(window.id, bridgeID, "session-2")
+	if window.nativeAcpSessionID != "session-2" || window.agentSessionTitle != "" {
+		t.Fatalf("after updateNativeAcpSessionID got session=%q title=%q", window.nativeAcpSessionID, window.agentSessionTitle)
+	}
+	if !strings.Contains(control.String(), `"nativeAcpSessionId":"session-2"`) ||
+		!strings.Contains(control.String(), `"stateRevision":`) {
+		t.Fatalf("expected session-2 update with stateRevision, got %s", control.String())
+	}
+
+	resetControl()
+	server.refreshQuietAgentSessionTitles()
+	if calls != 2 {
+		t.Fatalf("expected immediate cache bypass on session change, calls = %d, want 2", calls)
+	}
+	if window.nativeAcpSessionID != "session-2" || window.agentSessionTitle != "Session Two" {
+		t.Fatalf("after session-2 refresh got session=%q title=%q", window.nativeAcpSessionID, window.agentSessionTitle)
+	}
+	if strings.Contains(control.String(), `"session-1"`) {
+		t.Fatalf("stale session-1 was broadcast: %s", control.String())
+	}
+
+	// 3. Transient lookup error after advancing to session-3 must not revert
+	// to session-2, and must leave the cache unprimed for the next tick.
+	resetControl()
+	statusErr = errors.New("temporary bridge timeout")
+	server.updateNativeAcpSessionID(window.id, bridgeID, "session-3")
+	resetControl()
+	server.refreshQuietAgentSessionTitles()
+	if calls != 3 {
+		t.Fatalf("expected refresh attempt for session-3, calls = %d, want 3", calls)
+	}
+	if window.nativeAcpSessionID != "session-3" || window.agentSessionTitle != "" {
+		t.Fatalf("after failed session-3 refresh got session=%q title=%q", window.nativeAcpSessionID, window.agentSessionTitle)
+	}
+	if strings.Contains(control.String(), `"session-2"`) {
+		t.Fatalf("stale session-2 was broadcast on error: %s", control.String())
+	}
+	statusErr = nil
+	statusInfo = acpBridgeInfo{ID: bridgeID, SessionID: "session-3", SessionTitle: "Session Three"}
+	server.refreshQuietAgentSessionTitles()
+	if calls != 4 {
+		t.Fatalf("expected retry on next tick after failed stale refresh, calls = %d, want 4", calls)
+	}
+	if window.nativeAcpSessionID != "session-3" || window.agentSessionTitle != "Session Three" {
+		t.Fatalf("after recovered session-3 refresh got session=%q title=%q", window.nativeAcpSessionID, window.agentSessionTitle)
+	}
+
+	// 4. Concurrent session change while refreshQuietAgentSessionTitles is
+	// reading bridge status must discard the stale read.
+	window.nativeAgentTitle.mu.Lock()
+	window.nativeAgentTitle.state.checkedAt = time.Time{}
+	window.nativeAgentTitle.mu.Unlock()
+	statusInfo = acpBridgeInfo{ID: bridgeID, SessionID: "session-3", SessionTitle: "Session Three Updated"}
+	statusHook = func() {
+		server.updateNativeAcpSessionID(window.id, bridgeID, "session-4")
+	}
+	resetControl()
+	server.refreshQuietAgentSessionTitles()
+	if window.nativeAcpSessionID != "session-4" || window.agentSessionTitle != "" {
+		t.Fatalf("in-flight stale refresh overwrote session-4: session=%q title=%q", window.nativeAcpSessionID, window.agentSessionTitle)
+	}
+	if strings.Contains(control.String(), `"session-3"`) {
+		t.Fatalf("in-flight stale refresh broadcast session-3: %s", control.String())
+	}
+
+	// 5. seedNativeAcpSessionID must not overwrite an existing session ID.
+	server.seedNativeAcpSessionID(window.id, bridgeID, "session-0")
+	if window.nativeAcpSessionID != "session-4" {
+		t.Fatalf("seedNativeAcpSessionID overwrote existing session: got %q", window.nativeAcpSessionID)
+	}
+}
