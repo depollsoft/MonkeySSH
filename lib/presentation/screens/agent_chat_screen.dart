@@ -53,6 +53,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
+import '../../domain/services/acp_pending_draft_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
@@ -554,6 +555,28 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (widget.connectOnMount) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _ensureConnected());
     }
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _consumePendingComposerContext(),
+    );
+  }
+
+  void _consumePendingComposerContext() {
+    if (!mounted) return;
+    final pending = ref
+        .read(acpPendingComposerContextProvider.notifier)
+        .consume(_key);
+    if (pending == null || pending.isEmpty) return;
+    for (final attachment in pending.attachments) {
+      _composer.addAttachment(attachment);
+    }
+    final prompt = pending.promptText.trim();
+    if (prompt.isNotEmpty) {
+      final existing = _composer.text.trim();
+      final merged = existing.isEmpty ? prompt : '$existing\n\n$prompt';
+      _composer.setText(merged);
+    }
+    (widget.composerFocusController ?? _ownComposerFocusController)
+        .requestFocus();
   }
 
   /// What the user has seen: everything when following the newest output,
@@ -662,6 +685,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     // Messages handed back under the old key, and not yet in the composer,
     // come along.
     ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
+    ref.read(acpPendingComposerContextProvider.notifier).rekey(_key, next);
     _inlineTerminals.rekey(_key, next);
     _openChats
       ..remove(_key, _isOnScreen)
@@ -2062,6 +2086,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<Map<AcpSessionKey, AcpPendingComposerContext>>(
+      acpPendingComposerContextProvider,
+      (_, next) {
+        if (next.containsKey(_key) ||
+            (_key.bridgeId.isNotEmpty &&
+                next.keys.any(
+                  (k) =>
+                      k.hostId == _key.hostId &&
+                      k.providerId == _key.providerId &&
+                      k.bridgeId == _key.bridgeId &&
+                      (k.acpSessionId.isEmpty || _key.acpSessionId.isEmpty),
+                ))) {
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _consumePendingComposerContext(),
+          );
+        }
+      },
+    );
     final screen = _buildScreen(context);
     // Embedded chats use the terminal screen's shortcuts.
     if (widget.embedded) {

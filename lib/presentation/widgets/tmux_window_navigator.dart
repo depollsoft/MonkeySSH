@@ -19,6 +19,7 @@ import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
+import '../../domain/models/terminal_chat_bridge.dart';
 import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_manager.dart';
@@ -26,6 +27,7 @@ import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/host_agent_features_service.dart';
+import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/monkeymux_window_layout.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/settings_service.dart';
@@ -1035,6 +1037,29 @@ class TmuxCloseWindowAction extends TmuxNavigatorAction {
   final String? windowId;
 }
 
+/// Promote a live MonkeyMux terminal agent window into a native ACP chat in
+/// place.
+class TmuxPromoteWindowToAcpAction extends TmuxNavigatorAction {
+  /// Creates a promote action for [window].
+  const TmuxPromoteWindowToAcpAction(this.window);
+
+  /// The terminal window to promote.
+  final TmuxWindow window;
+}
+
+/// Demote a MonkeyMux native ACP chat window back into a resumed terminal CLI
+/// window in place.
+class TmuxDemoteAcpWindowToTerminalAction extends TmuxNavigatorAction {
+  /// Creates a demote action for [window].
+  const TmuxDemoteAcpWindowToTerminalAction(this.window, {this.session});
+
+  /// The native ACP window to demote.
+  final TmuxWindow window;
+
+  /// Optional tracked local session state for [window].
+  final AcpSessionState? session;
+}
+
 /// Returns a safe diagnostics category for a tmux navigator action.
 String diagnosticTmuxNavigatorActionKind(TmuxNavigatorAction action) =>
     switch (action) {
@@ -1048,6 +1073,8 @@ String diagnosticTmuxNavigatorActionKind(TmuxNavigatorAction action) =>
       TmuxResumeSessionAction() => 'resume_session',
       TmuxUpgradeAction() => 'upgrade',
       TmuxCloseWindowAction() => 'close_window',
+      TmuxPromoteWindowToAcpAction() => 'promote_window_to_acp',
+      TmuxDemoteAcpWindowToTerminalAction() => 'demote_acp_window_to_terminal',
     };
 
 class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
@@ -1955,6 +1982,29 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     );
     final hasWindowId = window.id != null && window.id!.trim().isNotEmpty;
     final canEdit = _canEditLayout && hasWindowId;
+    final isMonkeyMux = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
+    final muxService = widget.remoteMultiplexerService is MonkeyMuxService
+        ? widget.remoteMultiplexerService as MonkeyMuxService
+        : null;
+    final serverSupportsPromoteDemote =
+        isMonkeyMux &&
+        muxService != null &&
+        muxService.supportsWindowPromoteDemote(
+          widget.session,
+          widget.tmuxSessionName,
+        );
+    final promoteEligibility = evaluateTerminalPromoteEligibility(
+      window: window,
+      isMonkeyMux: isMonkeyMux,
+      serverSupportsPromoteDemote: serverSupportsPromoteDemote,
+      isWindowsHost: widget.session.remoteIsWindows,
+    );
+    final demoteEligibility = evaluateTerminalDemoteEligibility(
+      window: window,
+      session: nativeSession,
+      isMonkeyMux: isMonkeyMux,
+      serverSupportsPromoteDemote: serverSupportsPromoteDemote,
+    );
     return MuxWindowRow(
       key: muxWindowRowKey(window),
       presentation: presentation,
@@ -1973,6 +2023,20 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
           ? () => unawaited(_moveWindowAdjacent(window, delta: 1))
           : null,
       onEnterArrange: _canArrangeWindows ? _toggleArrangeMode : null,
+      promoteEligibility: promoteEligibility,
+      onPromoteToNativeChat: promoteEligibility.canPromote
+          ? () => Navigator.pop(context, TmuxPromoteWindowToAcpAction(window))
+          : null,
+      demoteEligibility: demoteEligibility,
+      onDropToTerminal: demoteEligibility.canDemote
+          ? () => Navigator.pop(
+              context,
+              TmuxDemoteAcpWindowToTerminalAction(
+                window,
+                session: nativeSession,
+              ),
+            )
+          : null,
       autofocus: widget.focusActiveWindow && _showsOnScreen(window),
       onClose: () => unawaited(
         _confirmCloseWindow(window, displayTitle: presentation.title),
@@ -2590,6 +2654,10 @@ class MuxWindowRow extends StatefulWidget {
     this.onMoveEarlier,
     this.onMoveLater,
     this.onEnterArrange,
+    this.promoteEligibility = const TerminalPromoteEligibility.hidden(),
+    this.onPromoteToNativeChat,
+    this.demoteEligibility = const TerminalDemoteEligibility.hidden(),
+    this.onDropToTerminal,
     super.key,
   });
 
@@ -2646,6 +2714,18 @@ class MuxWindowRow extends StatefulWidget {
   /// Enters Arrange mode from this row's context menu.
   final VoidCallback? onEnterArrange;
 
+  /// Eligibility for promoting this terminal window to Native Chat.
+  final TerminalPromoteEligibility promoteEligibility;
+
+  /// Promotes this terminal window in place to Native Chat.
+  final VoidCallback? onPromoteToNativeChat;
+
+  /// Eligibility for demoting this native chat window to a terminal.
+  final TerminalDemoteEligibility demoteEligibility;
+
+  /// Demotes this native chat window in place to a resumed terminal CLI.
+  final VoidCallback? onDropToTerminal;
+
   @override
   State<MuxWindowRow> createState() => _MuxWindowRowState();
 }
@@ -2688,7 +2768,11 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     BuildContext menuContext, {
     Offset? position,
   }) async {
-    if (!widget.canEditLayout || widget.arranging) return;
+    final hasMenuActions =
+        widget.canEditLayout ||
+        widget.promoteEligibility.showAction ||
+        widget.demoteEligibility.showAction;
+    if (!hasMenuActions || widget.arranging) return;
     final p = widget.presentation;
     if (p.window == null) return;
     if (position == null) {
@@ -2698,7 +2782,17 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       context: menuContext,
       globalPosition: position,
       isPinned: p.isPinned,
-      showArrange: widget.onEnterArrange != null,
+      showPin: widget.canEditLayout,
+      showArrange: widget.canEditLayout && widget.onEnterArrange != null,
+      showOpenInNativeChat: widget.promoteEligibility.showAction,
+      canOpenInNativeChat:
+          widget.promoteEligibility.canPromote &&
+          widget.onPromoteToNativeChat != null,
+      openInNativeChatDisabledReason: widget.promoteEligibility.disabledReason,
+      showDropToTerminal: widget.demoteEligibility.showAction,
+      canDropToTerminal:
+          widget.demoteEligibility.canDemote && widget.onDropToTerminal != null,
+      dropToTerminalDisabledReason: widget.demoteEligibility.disabledReason,
     );
     if (!mounted || action == null) return;
     switch (action) {
@@ -2706,6 +2800,10 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         widget.onTogglePin?.call();
       case MuxWindowContextAction.arrange:
         widget.onEnterArrange?.call();
+      case MuxWindowContextAction.openInNativeChat:
+        widget.onPromoteToNativeChat?.call();
+      case MuxWindowContextAction.dropToTerminal:
+        widget.onDropToTerminal?.call();
       case MuxWindowContextAction.close:
         widget.onClose();
     }
@@ -2749,7 +2847,11 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         : (widget.inBar ? 30.0 : 44.0);
     final arrangeControlSize = minTouchTarget;
     final showContextMenu =
-        !orphan && widget.canEditLayout && !widget.arranging;
+        !orphan &&
+        !widget.arranging &&
+        (widget.canEditLayout ||
+            widget.promoteEligibility.showAction ||
+            widget.demoteEligibility.showAction);
 
     Widget? trailing;
     if (widget.arranging) {
