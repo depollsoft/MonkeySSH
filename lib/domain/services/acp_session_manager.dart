@@ -1970,8 +1970,11 @@ class AcpSessionManager {
         final AcpSessionLaunchResult restarted;
         var startFreshSession =
             key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
+        var hasConfirmedHistory =
+            !startFreshSession &&
+            !controller.canFallbackToFreshSessionOnMissing;
         var fallbackToFreshSessionOnMissing =
-            !startFreshSession && controller.canFallbackToFreshSessionOnMissing;
+            !startFreshSession && !hasConfirmedHistory;
         var previousTitle = startFreshSession
             ? null
             : controller.state.title?.trim();
@@ -1990,6 +1993,7 @@ class AcpSessionManager {
             recheckBeforeSuspend: () => checkPreconditions()?.value,
             startFreshSession: startFreshSession,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
           );
         } else {
@@ -2010,9 +2014,11 @@ class AcpSessionManager {
           }
           startFreshSession =
               key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
-          fallbackToFreshSessionOnMissing =
+          hasConfirmedHistory =
               !startFreshSession &&
-              controller.canFallbackToFreshSessionOnMissing;
+              !controller.canFallbackToFreshSessionOnMissing;
+          fallbackToFreshSessionOnMissing =
+              !startFreshSession && !hasConfirmedHistory;
           previousTitle = startFreshSession
               ? null
               : controller.state.title?.trim();
@@ -2035,6 +2041,7 @@ class AcpSessionManager {
             onSessionPublished: onSessionPublished,
             reservation: reservation,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
           );
         }
@@ -2224,8 +2231,11 @@ class AcpSessionManager {
         final AcpSessionLaunchResult restarted;
         var startFreshSession =
             key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
+        var hasConfirmedHistory =
+            !startFreshSession &&
+            !controller.canFallbackToFreshSessionOnMissing;
         var fallbackToFreshSessionOnMissing =
-            !startFreshSession && controller.canFallbackToFreshSessionOnMissing;
+            !startFreshSession && !hasConfirmedHistory;
         if (replaceInPlace) {
           restarted = await _replaceBridgeAndSession(
             key: key,
@@ -2237,6 +2247,7 @@ class AcpSessionManager {
             reservation: reservation,
             startFreshSession: startFreshSession,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
           );
         } else {
@@ -2260,9 +2271,11 @@ class AcpSessionManager {
           }
           startFreshSession =
               key.acpSessionId.isEmpty || controller.isConfirmedEmptyForRestart;
-          fallbackToFreshSessionOnMissing =
+          hasConfirmedHistory =
               !startFreshSession &&
-              controller.canFallbackToFreshSessionOnMissing;
+              !controller.canFallbackToFreshSessionOnMissing;
+          fallbackToFreshSessionOnMissing =
+              !startFreshSession && !hasConfirmedHistory;
           try {
             await _stopAll([key], waitForRemoteBridgeExit: true);
           } on Object catch (error) {
@@ -2280,6 +2293,7 @@ class AcpSessionManager {
             workspace: workspace,
             reservation: reservation,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
           );
         }
@@ -3418,6 +3432,7 @@ class AcpSessionManager {
     AcpSessionLaunchResult? Function()? recheckBeforeSuspend,
     bool startFreshSession = false,
     bool fallbackToFreshSessionOnMissing = false,
+    bool hadConfirmedHistory = false,
     bool publishProvisional = false,
   }) async {
     final Object connector = _connector;
@@ -3579,6 +3594,7 @@ class AcpSessionManager {
           reservation: reservation,
           fallbackToFreshSessionOnMissing:
               sessionId != null && fallbackToFreshSessionOnMissing,
+          hadConfirmedHistory: sessionId != null && hadConfirmedHistory,
           publishProvisional: publishProvisional,
         );
       } finally {
@@ -3732,6 +3748,7 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
     bool fallbackToFreshSessionOnMissing = false,
+    bool hadConfirmedHistory = false,
     bool publishProvisional = false,
   }) async {
     try {
@@ -3748,6 +3765,7 @@ class AcpSessionManager {
         onSessionPublished: onSessionPublished,
         reservation: reservation,
         fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+        hadConfirmedHistory: hadConfirmedHistory,
         publishProvisional: publishProvisional,
       );
     } finally {
@@ -3768,6 +3786,7 @@ class AcpSessionManager {
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
     bool fallbackToFreshSessionOnMissing = false,
+    bool hadConfirmedHistory = false,
     bool publishProvisional = false,
   }) async {
     final startedAt = _clock();
@@ -3830,6 +3849,7 @@ class AcpSessionManager {
       reservation: reservation,
       fallbackToFreshSessionOnMissing:
           sessionId != null && fallbackToFreshSessionOnMissing,
+      hadConfirmedHistory: sessionId != null && hadConfirmedHistory,
       publishProvisional: publishProvisional,
     );
   }
@@ -3857,6 +3877,7 @@ class AcpSessionManager {
     ({String? value})? selectionBaseline,
     _BackgroundAttach? background,
     bool fallbackToFreshSessionOnMissing = false,
+    bool hadConfirmedHistory = false,
     bool publishProvisional = false,
   }) async {
     final bridgeKey = AcpBridgeKey(
@@ -3904,6 +3925,7 @@ class AcpSessionManager {
       freshBridge: startedBridge || loadStoredSession,
       unarchiveBeforeEstablish: unarchiveFirst,
       fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+      hadConfirmedHistory: hadConfirmedHistory,
       detachedTurnPollInterval: _detachedTurnPollInterval,
       openedByUser: selectOnSuccess,
     ).._acquireLease(attachment);
@@ -6584,6 +6606,7 @@ class _SessionController {
     required Duration detachedTurnPollInterval,
     bool unarchiveBeforeEstablish = false,
     bool fallbackToFreshSessionOnMissing = false,
+    bool hadConfirmedHistory = false,
     this.openedByUser = true,
   }) : _manager = manager,
        _providerLabel = providerLabel,
@@ -6596,6 +6619,7 @@ class _SessionController {
        _freshBridge = freshBridge,
        _unarchiveBeforeEstablish = unarchiveBeforeEstablish,
        _fallbackToFreshSessionOnMissing = fallbackToFreshSessionOnMissing,
+       _hadConfirmedHistory = hadConfirmedHistory,
        _detachedTurnPollInterval = detachedTurnPollInterval;
 
   final AcpSessionManager _manager;
@@ -6650,6 +6674,7 @@ class _SessionController {
   bool _freshBridge;
   bool _unarchiveBeforeEstablish;
   bool _fallbackToFreshSessionOnMissing;
+  final bool _hadConfirmedHistory;
   var _startedEmptyWithoutHistory = false;
   var _loadedHistoryCleanly = false;
   var _hadPromptSubmission = false;
@@ -6665,6 +6690,7 @@ class _SessionController {
   /// directly instead of trying to resume an unpersisted session ID.
   bool get isConfirmedEmptyForRestart =>
       _startedEmptyWithoutHistory &&
+      !_hadConfirmedHistory &&
       !_hadPromptSubmission &&
       !_hadCompletedTurn &&
       !_historyRestoreUnavailable &&
@@ -6688,6 +6714,7 @@ class _SessionController {
   /// restart whose `session/load` or `session/resume` reports a missing
   /// session may safely fall back to a fresh `session/new` session.
   bool get canFallbackToFreshSessionOnMissing =>
+      !_hadConfirmedHistory &&
       !_hadCompletedTurn &&
       !_state.timeline.overflowed &&
       _state.lastStopReason == null &&
@@ -6698,7 +6725,9 @@ class _SessionController {
       _state.v2BackgroundWork.isEmpty &&
       !_state.timeline.entries.any(
         (entry) =>
-            entry is! AcpMessageEntry || entry.role != AcpMessageRole.user,
+            entry is! AcpMessageEntry ||
+            entry.role != AcpMessageRole.user ||
+            !entry.isLocalPrompt,
       );
   // A new controller has no local prompts, even after a complete bridge replay:
   // providers can omit prompt echoes and return only setup from session/resume.
@@ -12453,6 +12482,8 @@ class _SessionController {
   /// reference count a second time. A detached original therefore can never
   /// stop a bridge still used by a fork.
   Future<void> detach(AcpDetachReason reason) async {
+    _startedEmptyWithoutHistory = false;
+    _loadedHistoryCleanly = false;
     if (!_holdsAttachment) {
       if (_state.remoteWriter != null) return;
       if (_state.status == AcpConnectionStatus.failed) {
@@ -12525,6 +12556,8 @@ class _SessionController {
   /// intact so reconnecting can recover the original remote bridge.
   void _markDetachedForReplacementRecovery({required AcpDetachReason reason}) {
     if (_disposed) return;
+    _startedEmptyWithoutHistory = false;
+    _loadedHistoryCleanly = false;
     _update(
       (s) => s.copyWith(
         status: AcpConnectionStatus.detached,
@@ -12546,6 +12579,8 @@ class _SessionController {
     required AcpClientCapabilityService? priorCapabilityService,
     required AcpInitializeResult? priorInitialization,
   }) async {
+    _startedEmptyWithoutHistory = false;
+    _loadedHistoryCleanly = false;
     _stopDetachedTurnMonitor();
     await _cancelSubscriptions();
     await _releaseLease();
@@ -12791,6 +12826,8 @@ class _SessionController {
       final detachedTurnRunning =
           wasDetached && remoteBridge.inFlightTurnCount > 0;
       _historyRestoreUnavailable = false;
+      _startedEmptyWithoutHistory = false;
+      _loadedHistoryCleanly = false;
       if (!detachedTurnRunning) {
         _holdHistoryReplayPublication();
         try {
@@ -12801,6 +12838,15 @@ class _SessionController {
           );
           await _drainHistoryReplayNotifications();
           _applyHistoryUnavailableWarningIfNeeded();
+          if (_loadedHistoryCleanly &&
+              !_historyRestoreUnavailable &&
+              !_hadConfirmedHistory &&
+              !_hadCompletedTurn &&
+              !_hadPromptSubmission &&
+              _timelineBuilder.snapshot().isEmpty &&
+              !_timelineBuilder.snapshot().overflowed) {
+            _startedEmptyWithoutHistory = true;
+          }
         } finally {
           _finishHistoryReplayPublication();
         }
@@ -13083,6 +13129,8 @@ class _SessionController {
         case MonkeyMuxAcpTransportStatus.heldElsewhere:
           // Read-only until the user takes over. Requests awaiting a decision
           // now belong to the device holding the input.
+          _startedEmptyWithoutHistory = false;
+          _loadedHistoryCleanly = false;
           attachment.markTerminated();
           next = next.copyWith(
             status: AcpConnectionStatus.detached,
