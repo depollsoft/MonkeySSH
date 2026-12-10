@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
@@ -193,6 +194,34 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         );
       },
     );
+
+    test('a question another device answered is dropped unanswered', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!
+        ..request('elicit-1', 'elicitation/create', {
+          ..._form,
+          'sessionId': key.acpSessionId,
+        });
+      await _pump();
+      final shown = stateOf(key).pendingElicitations.single;
+
+      agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 'elicit-1'});
+      await _pump();
+      expect(stateOf(key).pendingElicitations, isEmpty);
+      // The bridge already has the other device's answer.
+      expect(agent.responses.containsKey('elicit-1'), isFalse);
+
+      // A form submitted after that answers nothing.
+      await expectLater(
+        manager.acceptElicitation(
+          key,
+          shown.requestKey,
+          content: {'strategy': 'safe'},
+        ),
+        throwsStateError,
+      );
+      expect(agent.responses.containsKey('elicit-1'), isFalse);
+    });
 
     test('an elicitation sent while a session loads is shown before the load '
         'finishes', () async {
