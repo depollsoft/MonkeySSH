@@ -833,6 +833,35 @@ void registerWidgetAiSessionPickerTests() {
         expect(find.byKey(filterKey), findsOneWidget);
       });
 
+      testWidgets(
+        'keeps autocorrect and keyboard suggestions enabled in the filter '
+        'field so swipe typing and dictation stay available',
+        (tester) async {
+          await openPicker(
+            tester,
+            loadSessions: (_) =>
+                Stream<DiscoveredSessionsResult>.value(result(numbered(8))),
+          );
+
+          final editable = tester.widget<EditableText>(
+            find.descendant(
+              of: find.byKey(filterKey),
+              matching: find.byType(EditableText),
+            ),
+          );
+          expect(editable.autocorrect, isTrue);
+          expect(editable.enableSuggestions, isTrue);
+
+          await tester.tap(find.byKey(filterKey));
+          await tester.pump();
+
+          final clientArgs = tester.testTextInput.setClientArgs;
+          expect(clientArgs, isNotNull);
+          expect(clientArgs!['autocorrect'], isTrue);
+          expect(clientArgs['enableSuggestions'], isTrue);
+        },
+      );
+
       testWidgets('an empty result says so and can refresh', (tester) async {
         var loads = 0;
 
