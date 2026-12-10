@@ -511,6 +511,8 @@ class AcpSessionManager {
     String? existingSessionId,
     AcpSessionWorkspaceOptions? workspace,
     bool unarchiveFirst = false,
+    bool fallbackToFreshSessionOnMissing = false,
+    bool hadConfirmedHistory = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     if (_disposed) throw const AcpConnectionClosedException();
@@ -556,6 +558,8 @@ class AcpSessionManager {
       chooseAuthentication: chooseAuthentication,
       replace: replace,
       unarchiveFirst: unarchiveFirst,
+      fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+      hadConfirmedHistory: hadConfirmedHistory,
       onSessionPublished: onSessionPublished,
     );
   }
@@ -574,6 +578,8 @@ class AcpSessionManager {
     required List<AcpSessionKey> replace,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     bool unarchiveFirst = false,
+    bool fallbackToFreshSessionOnMissing = false,
+    bool hadConfirmedHistory = false,
   }) async {
     try {
       await _stopSessions(replace);
@@ -601,6 +607,9 @@ class AcpSessionManager {
                 chooseAuthentication: chooseAuthentication,
                 replace: const <AcpSessionKey>[],
                 unarchiveFirst: unarchiveFirst,
+                fallbackToFreshSessionOnMissing:
+                    fallbackToFreshSessionOnMissing,
+                hadConfirmedHistory: hadConfirmedHistory,
                 onSessionPublished: onSessionPublished,
               ),
             ),
@@ -623,6 +632,8 @@ class AcpSessionManager {
             permissionPolicy: permissionPolicy,
             workspace: workspace,
             unarchiveFirst: unarchiveFirst,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hadConfirmedHistory,
             onSessionPublished: onSessionPublished,
             reservation: _reserveSlot(),
           ),
@@ -3910,6 +3921,12 @@ class AcpSessionManager {
         );
     _attachments[bridgeKey.value] = attachment;
 
+    final inheritedConfirmedHistory =
+        hadConfirmedHistory ||
+        (replacing != null &&
+            existingSessionId != null &&
+            replacing.state.key.acpSessionId == existingSessionId &&
+            !replacing.canFallbackToFreshSessionOnMissing);
     final controller = _SessionController(
       manager: this,
       attachment: attachment,
@@ -3925,7 +3942,7 @@ class AcpSessionManager {
       freshBridge: startedBridge || loadStoredSession,
       unarchiveBeforeEstablish: unarchiveFirst,
       fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
-      hadConfirmedHistory: hadConfirmedHistory,
+      hadConfirmedHistory: inheritedConfirmedHistory,
       detachedTurnPollInterval: _detachedTurnPollInterval,
       openedByUser: selectOnSuccess,
     ).._acquireLease(attachment);
@@ -4103,6 +4120,10 @@ class AcpSessionManager {
       final retrySessionId = controller._fellBackToFreshSession
           ? null
           : existingSessionId;
+      final retryConfirmedHistory =
+          retrySessionId != null && inheritedConfirmedHistory;
+      final retryFallbackOnMissing =
+          retrySessionId != null && fallbackToFreshSessionOnMissing;
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -4129,6 +4150,8 @@ class AcpSessionManager {
                         chooseAuthentication: chooseAuthentication,
                         replace: replace,
                         unarchiveFirst: pendingUnarchive,
+                        fallbackToFreshSessionOnMissing: retryFallbackOnMissing,
+                        hadConfirmedHistory: retryConfirmedHistory,
                         onSessionPublished: onSessionPublished,
                       )
                     : _launchProviderSession(
@@ -4141,6 +4164,8 @@ class AcpSessionManager {
                         existingSessionId: retrySessionId,
                         workspace: workspace.options,
                         unarchiveFirst: pendingUnarchive,
+                        fallbackToFreshSessionOnMissing: retryFallbackOnMissing,
+                        hadConfirmedHistory: retryConfirmedHistory,
                         onSessionPublished: onSessionPublished,
                       )
               : ({
@@ -7218,6 +7243,8 @@ class _SessionController {
         _historyReplayPublicationHeld) {
       return;
     }
+    _startedEmptyWithoutHistory = false;
+    _loadedHistoryCleanly = false;
     _applyReceivedSessionUpdates();
     // A prompt whose blocks were all too large to announce has nothing to
     // show, and its turn runs all the same.
@@ -12380,6 +12407,7 @@ class _SessionController {
         diagnostics: _diagnostics,
         permissionPolicy: _permissionPolicy,
         freshBridge: false,
+        hadConfirmedHistory: !canFallbackToFreshSessionOnMissing,
         detachedTurnPollInterval: _detachedTurnPollInterval,
       ).._acquireLease(attachment);
       final key = await forkController.adoptForked(
@@ -12976,6 +13004,7 @@ class _SessionController {
       }
       if (_disposed || generation != _detachedTurnMonitorGeneration) return;
       _stopDetachedTurnMonitor();
+      _hadCompletedTurn = true;
       _backgroundWork.endAgentTurn();
       _update(
         (s) => s.copyWith(
