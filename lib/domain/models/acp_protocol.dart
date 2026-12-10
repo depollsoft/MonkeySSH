@@ -1653,6 +1653,7 @@ final class AcpSessionSetupResult implements AcpExtensible {
     this.modes,
     this.models,
     this.configOptions = const <AcpSessionConfigOption>[],
+    this.hasConfigOptions = false,
     this.availableCommands,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
@@ -1676,6 +1677,7 @@ final class AcpSessionSetupResult implements AcpExtensible {
         json['configOptions'],
         AcpSessionConfigOption.fromJson,
       ),
+      hasConfigOptions: json['configOptions'] is List,
       availableCommands: json['availableCommands'] is List
           ? AcpJson.objectList(
               json['availableCommands'],
@@ -1705,6 +1707,10 @@ final class AcpSessionSetupResult implements AcpExtensible {
 
   /// Generic session configuration options.
   final List<AcpSessionConfigOption> configOptions;
+
+  /// Whether `configOptions` was explicitly present in the payload (including
+  /// an explicit empty list `[]` that clears previously advertised options).
+  final bool hasConfigOptions;
 
   /// Available slash commands returned on v2 session setup responses, or `null`
   /// when omitted.

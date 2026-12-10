@@ -233,10 +233,12 @@ type acpBridgeClient struct {
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
-	// written next, before the live send queue is read.
-	primed      []acpWireMessage
-	replay      []acpReplayEvent
-	replayAfter uint64
+	// written next, followed by primedAfterReplay, before the live send
+	// queue is read.
+	primed            []acpWireMessage
+	primedAfterReplay []acpWireMessage
+	replay            []acpReplayEvent
+	replayAfter       uint64
 	// Writer lease details from the hello, guarded by the bridge's mu.
 	label      string
 	token      string
@@ -251,6 +253,7 @@ type acpBridgeClient struct {
 	sessions       []string
 	backgroundWork bool
 	openURLAware   bool
+	sessionSetup   bool
 	lastSeen       time.Time
 	acceptedInputs uint64
 	ackedSequence  uint64
@@ -422,6 +425,9 @@ type acpBridge struct {
 	orchestratorMcpForceDeny    bool
 	disableChildOrchestratorMcp bool
 	sessionOptions              map[string]handoffSessionOptions
+	sessionSetups               map[string]*acpStoredSessionSetup
+	sessionSetupOrder           []string
+	sessionOptionRequests       map[string]acpSessionOptionRequest
 	optionsSeq                  uint64
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
@@ -2044,6 +2050,15 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	if isAcpSessionSetupMethod(envelope.method) {
 		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
 	}
+	if isAcpSessionOptionMethod(envelope.method) {
+		if req, ok := parseAcpSessionOptionRequest(envelope.method, envelope.Params); ok && len(b.sessionOptionRequests) < acpSessionOptionRequestsMax {
+			if b.sessionOptionRequests == nil {
+				b.sessionOptionRequests = make(map[string]acpSessionOptionRequest)
+			}
+			req.observedSeq = b.sessionSetupObservedSeqLocked(req.sessionID, req.method, req.configID)
+			b.sessionOptionRequests[id] = req
+		}
+	}
 	if envelope.method == "session/set_title" {
 		if req, ok := parseAcpSetTitleRequest(envelope.Params); ok && len(b.setTitleRequests) < acpMaxSetTitleRequests {
 			if b.setTitleRequests == nil {
@@ -2100,6 +2115,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
 	delete(b.sessionSetupRequests, id)
+	delete(b.sessionOptionRequests, id)
 	delete(b.setTitleRequests, id)
 	delete(b.stagedLoadTitles, id)
 	b.finishLoadingSessionLocked(id)
@@ -2633,6 +2649,8 @@ func (b *acpBridge) publishRouted(
 	if eventType == "output" && b.observeBackgroundUpdateLocked(envelope, now) && b.state == "running" {
 		bgSnapshotFrame, hasBgSnapshot = b.backgroundWorkSnapshotFrameLocked(now, true)
 	}
+	var sessionSetupFrame acpWireMessage
+	hasSessionSetup := false
 	if pendingID != "" {
 		b.pendingRequests[pendingID] = struct{}{}
 		if isAcpMcpOverAcpRequestMethod(envelope.method) {
@@ -2765,6 +2783,10 @@ func (b *acpBridge) publishRouted(
 					}
 					b.sessionID = effectiveSessionID
 					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
+					if frame, ok := b.recordSessionSetupLocked(effectiveSessionID, envelope.Result); ok && b.state == "running" {
+						sessionSetupFrame = frame
+						hasSessionSetup = true
+					}
 				}
 			}
 			b.completeHandoffSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
@@ -2776,6 +2798,15 @@ func (b *acpBridge) publishRouted(
 				succeeded,
 			)
 			delete(b.sessionSetupRequests, providerResponseID)
+		}
+		if optReq, ok := b.sessionOptionRequests[providerResponseID]; ok {
+			if len(envelope.Error) == 0 {
+				if frame, ok := b.applySessionOptionResponseLocked(optReq, envelope.Result); ok && b.state == "running" {
+					sessionSetupFrame = frame
+					hasSessionSetup = true
+				}
+			}
+			delete(b.sessionOptionRequests, providerResponseID)
 		}
 		if staged, ok := b.stagedLoadTitles[providerResponseID]; ok {
 			if len(envelope.Error) == 0 {
@@ -2883,6 +2914,15 @@ func (b *acpBridge) publishRouted(
 			switch transcriptKind {
 			case "current_model_update", "current_mode_update", "config_option_update":
 				b.observeSessionOptionsUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+				if frame, ok := b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params); ok {
+					sessionSetupFrame = frame
+					hasSessionSetup = true
+				}
+			case "available_commands_update":
+				if frame, ok := b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params); ok {
+					sessionSetupFrame = frame
+					hasSessionSetup = true
+				}
 			}
 		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
@@ -2901,7 +2941,8 @@ func (b *acpBridge) publishRouted(
 			frame = passiveAcpFrame(message)
 		}
 		if !tryEnqueueAcpClient(client, frame) ||
-			(hasBgSnapshot && client.backgroundWork && !tryEnqueueAcpClient(client, bgSnapshotFrame)) {
+			(hasBgSnapshot && client.backgroundWork && !tryEnqueueAcpClient(client, bgSnapshotFrame)) ||
+			(hasSessionSetup && client.sessionSetup && !tryEnqueueAcpClient(client, sessionSetupFrame)) {
 			detached = append(detached, client)
 		}
 	}
@@ -3189,6 +3230,7 @@ func (b *acpBridge) handleAttach(
 		shared:         lease.shared,
 		backgroundWork: slices.Contains(hello.Capabilities, acpBackgroundWorkCapability),
 		openURLAware:   slices.Contains(hello.Capabilities, acpOpenURLCapability),
+		sessionSetup:   slices.Contains(hello.Capabilities, acpSessionSetupCapability),
 		lastSeen:       now,
 		displaced:      make(chan struct{}),
 	}
@@ -3351,6 +3393,12 @@ func (b *acpBridge) handleAttach(
 		if slices.Contains(hello.Capabilities, "transcript_tail") {
 			primed = b.appendTranscriptTailLocked(primed)
 		}
+		// Send the authoritative setup snapshot after transcript_tail so
+		// earlier retained selector updates cannot overwrite newer values
+		// applied via set_config_option / set_model / set_mode responses.
+		if b.state == "running" && client.sessionSetup {
+			primed = b.appendPrimedSessionSetupsLocked(primed)
+		}
 		// Preserve unresolved provider requests independently of the tail budget.
 		for _, event := range replay {
 			if event.pendingID == "" || event.message.Type != "output" {
@@ -3401,6 +3449,9 @@ func (b *acpBridge) handleAttach(
 		client.replay = replay
 		client.replayAfter = hello.LastAck
 		client.replayPassive = b.replayPassiveLocked(client, replay, hello.LastAck)
+		if b.state == "running" && client.sessionSetup {
+			client.primedAfterReplay = b.appendPrimedSessionSetupsLocked(nil)
+		}
 		if replay != nil {
 			// writeClientReplay releases the hold only for a non-nil
 			// snapshot; an attach before any provider output has nothing
@@ -3841,6 +3892,12 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer)
 			return false
 		}
 	}
+	for _, message := range client.primedAfterReplay {
+		if !write(message) {
+			return false
+		}
+	}
+	client.primedAfterReplay = nil
 	if err := bw.Flush(); err != nil {
 		b.detachClient(client.id)
 		return false
