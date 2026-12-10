@@ -12,7 +12,8 @@ import 'acp_thread_projection.dart' show acpUserPromptSummary;
 import 'acp_tool_chrome.dart' show AcpCardMetrics, AcpToolExpandTransition;
 import 'acp_user_prompt.dart';
 
-const int _kQueuedStackPageSize = 6;
+/// Number of queued prompts revealed per page inside an expanded stack.
+const int kAcpQueuedStackPageSize = 6;
 const double _kDeckLipStep = 5;
 const double _kCardInset = 14;
 const double _kIndexBadgeSize = 20;
@@ -771,6 +772,8 @@ class AcpQueuedPromptStack extends StatefulWidget {
     this.expanded,
     this.initiallyExpanded = false,
     this.onExpandedChanged,
+    this.visibleLimit,
+    this.onVisibleLimitChanged,
     this.revealEntryId,
     this.revealToken,
     this.onSteer,
@@ -802,6 +805,14 @@ class AcpQueuedPromptStack extends StatefulWidget {
 
   /// Called when the user toggles expansion.
   final ValueChanged<bool>? onExpandedChanged;
+
+  /// Controlled maximum number of queued prompts revealed before "Show more".
+  /// When null, pagination is managed internally starting at
+  /// [kAcpQueuedStackPageSize].
+  final int? visibleLimit;
+
+  /// Called when the user taps "Show more" with the new visible limit.
+  final ValueChanged<int>? onVisibleLimitChanged;
 
   /// Entry ID inside [entries] to reveal and highlight when [revealToken]
   /// changes (used by transcript search).
@@ -874,7 +885,7 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
       widget.initiallyExpanded ||
       widget.revealToken != null ||
       _hasEditingEntry(widget.entries, widget.editingMessageId);
-  int _visibleLimit = _kQueuedStackPageSize;
+  int _internalVisibleLimit = kAcpQueuedStackPageSize;
 
   bool get _isExpanded => widget.expanded ?? _internalExpanded;
 
@@ -885,27 +896,43 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
       editingMessageId != null &&
       entries.any((entry) => entry.localMessageId == editingMessageId);
 
-  void _ensureVisibleIndex(int index) {
-    if (index >= _visibleLimit) {
-      _visibleLimit =
-          ((index ~/ _kQueuedStackPageSize) + 1) * _kQueuedStackPageSize;
-    }
-  }
+  static int _pageLimitForIndex(int index) =>
+      ((index ~/ kAcpQueuedStackPageSize) + 1) * kAcpQueuedStackPageSize;
 
-  void _ensureTargetEntriesVisible() {
+  int _minimumVisibleLimitForTargets() {
+    var requiredLimit = 0;
     final revealEntryId = widget.revealEntryId;
     if (widget.revealToken != null && revealEntryId != null) {
       final index = widget.entries.indexWhere(
         (entry) => entry.id == revealEntryId,
       );
-      if (index >= 0) _ensureVisibleIndex(index);
+      if (index >= 0) {
+        requiredLimit = math.max(requiredLimit, _pageLimitForIndex(index));
+      }
     }
     final editingId = widget.editingMessageId;
     if (editingId != null) {
       final index = widget.entries.indexWhere(
         (entry) => entry.localMessageId == editingId,
       );
-      if (index >= 0) _ensureVisibleIndex(index);
+      if (index >= 0) {
+        requiredLimit = math.max(requiredLimit, _pageLimitForIndex(index));
+      }
+    }
+    return requiredLimit;
+  }
+
+  int get _effectiveVisibleLimit {
+    final controlled = widget.visibleLimit;
+    if (controlled == null) return _internalVisibleLimit;
+    return math.max(controlled, _minimumVisibleLimitForTargets());
+  }
+
+  void _ensureTargetEntriesVisible() {
+    if (widget.visibleLimit != null) return;
+    final requiredLimit = _minimumVisibleLimitForTargets();
+    if (requiredLimit > _internalVisibleLimit) {
+      _internalVisibleLimit = requiredLimit;
     }
   }
 
@@ -937,6 +964,14 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
       setState(() => _internalExpanded = next);
     }
     widget.onExpandedChanged?.call(next);
+  }
+
+  void _showMore() {
+    final next = _effectiveVisibleLimit + kAcpQueuedStackPageSize;
+    if (widget.visibleLimit == null) {
+      setState(() => _internalVisibleLimit = next);
+    }
+    widget.onVisibleLimitChanged?.call(next);
   }
 
   bool _isSteering(AcpUserPromptEntry entry) =>
@@ -994,7 +1029,7 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
       leadEntry: leadEntry,
     );
 
-    final visibleCount = math.min(count, _visibleLimit);
+    final visibleCount = math.min(count, _effectiveVisibleLimit);
     final remainingCount = count - visibleCount;
 
     final card = DecoratedBox(
@@ -1118,9 +1153,7 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
                         Divider(height: 1, thickness: 1, color: dividerColor),
                         InkWell(
                           key: const ValueKey('acp-queued-stack-show-more'),
-                          onTap: () => setState(
-                            () => _visibleLimit += _kQueuedStackPageSize,
-                          ),
+                          onTap: _showMore,
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(
                               minHeight: AcpCardMetrics.minRowHeight,
@@ -1133,7 +1166,7 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
                               child: Center(
                                 child: Text(
                                   'Show '
-                                  '${math.min(_kQueuedStackPageSize, remainingCount)}'
+                                  '${math.min(kAcpQueuedStackPageSize, remainingCount)}'
                                   ' more ($remainingCount remaining)',
                                   style: mono.copyWith(
                                     fontSize: 12,

@@ -219,6 +219,13 @@ class AcpUserPromptBubbleShape extends ShapeBorder {
   int get hashCode => Object.hash(radius, side, paintTop, paintBottom);
 }
 
+/// Returns the widget key anchoring part [sourcePartIndex] of [entryId] when
+/// rendered inside an unsegmented [AcpUserPromptParts] column.
+ValueKey<String> acpUserPromptPartAnchorKey(
+  String entryId,
+  int sourcePartIndex,
+) => ValueKey<String>('acp-user-prompt-part-$entryId-$sourcePartIndex');
+
 /// Renders the ordered content parts of an [AcpUserPromptEntry].
 ///
 /// Text parts render as selectable text (collapsing large pasted/long text
@@ -465,6 +472,7 @@ class AcpUserPromptParts extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final visibleParts = parts ?? entry.parts;
+    final anchorParts = parts == null;
     final partGap = compact ? 6.0 : FluttyTheme.spacingSm;
     return Column(
       crossAxisAlignment: stretch
@@ -474,11 +482,17 @@ class AcpUserPromptParts extends StatelessWidget {
       children: [
         for (var i = 0; i < visibleParts.length; i++) ...[
           if (i > 0) SizedBox(height: partGap),
-          _buildPart(
-            context,
-            visibleParts[i],
-            sourceIndex: partSourceIndex ?? i,
-          ),
+          if (anchorParts)
+            KeyedSubtree(
+              key: acpUserPromptPartAnchorKey(entry.id, i),
+              child: _buildPart(context, visibleParts[i], sourceIndex: i),
+            )
+          else
+            _buildPart(
+              context,
+              visibleParts[i],
+              sourceIndex: partSourceIndex ?? i,
+            ),
         ],
       ],
     );

@@ -181,7 +181,7 @@ Iterable<String> acpUserPromptExpansionKeysForChildKey(
   AcpUserPromptEntry entry,
   String childKey,
 ) sync* {
-  final sourceIndex = _userPromptSourceIndexForChildKey(entry.id, childKey);
+  final sourceIndex = acpUserPromptSourceIndexForChildKey(entry.id, childKey);
   if (sourceIndex == null ||
       sourceIndex < 0 ||
       sourceIndex >= entry.parts.length) {
@@ -193,7 +193,10 @@ Iterable<String> acpUserPromptExpansionKeysForChildKey(
   }
 }
 
-int? _userPromptSourceIndexForChildKey(String entryId, String childKey) {
+/// Returns the source index in [AcpUserPromptEntry.parts] addressed by
+/// [childKey] for [entryId], or `null` if [childKey] does not address a part
+/// of [entryId].
+int? acpUserPromptSourceIndexForChildKey(String entryId, String childKey) {
   if (childKey == entryId || childKey.startsWith('$entryId-user-part-')) {
     return 0;
   }
