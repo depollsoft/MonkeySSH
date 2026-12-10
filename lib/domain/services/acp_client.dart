@@ -17,6 +17,11 @@ export '../models/acp_updates.dart' show AcpExtensionNotification;
 /// `protocolVersion` is unsupported (`-32022`).
 const int acpUnsupportedProtocolVersionErrorCode = -32022;
 
+/// Bridge-emitted notification carrying a session's latest setup options
+/// (models, modes, configOptions, availableCommands) for attaching or shared
+/// clients.
+const String kAcpBridgeSessionSetupMethod = 'monkeyssh/session/setup';
+
 /// A requested operation is not advertised by the initialized ACP agent.
 final class AcpUnsupportedCapabilityException implements Exception {
   /// Creates an unsupported-capability error.
@@ -77,6 +82,12 @@ final class AcpClient {
   final _backgroundWorkSnapshots =
       StreamController<AcpBackgroundWorkSnapshot>.broadcast(sync: true);
   AcpBackgroundWorkSnapshot? _latestBackgroundWorkSnapshot;
+  final _sessionSetups = StreamController<AcpSessionSetupResult>.broadcast(
+    sync: true,
+  );
+  final LinkedHashMap<String, AcpSessionSetupResult> _latestSessionSetups =
+      LinkedHashMap<String, AcpSessionSetupResult>();
+  static const _maxRetainedSessionSetups = 64;
   final _extensionNotifications =
       StreamController<AcpExtensionNotification>.broadcast(sync: true);
   // Exactly one capability router answers provider-to-client requests. Keep a
@@ -211,6 +222,16 @@ final class AcpClient {
   /// connection, retained so controllers subscribed after attach still see it.
   AcpBackgroundWorkSnapshot? get latestBackgroundWorkSnapshot =>
       _latestBackgroundWorkSnapshot;
+
+  /// Session setup snapshots primed or broadcast by a MonkeyMux bridge
+  /// (`monkeyssh/session/setup`), carrying models, modes, config options, and
+  /// available commands for sessions already established on the bridge.
+  Stream<AcpSessionSetupResult> get sessionSetups => _sessionSetups.stream;
+
+  /// Most recent bridge-primed setup snapshot received for [sessionId],
+  /// retained so controllers subscribed after attach still see it.
+  AcpSessionSetupResult? latestSessionSetupFor(String sessionId) =>
+      sessionId.isEmpty ? null : _latestSessionSetups[sessionId];
 
   /// Unknown or provider-extension JSON-RPC notifications (for example
   /// `github.com/copilot/sessionEvent`, `_session/retrying`, or `mcp/message`).
@@ -1136,6 +1157,7 @@ final class AcpClient {
     await _queueReplies.close();
     await _queueDone.close();
     await _backgroundWorkSnapshots.close();
+    await _sessionSetups.close();
     await _authStatusUpdates.close();
     await _extensionNotifications.close();
   }
@@ -1272,6 +1294,22 @@ final class AcpClient {
         if (snapshot != null) {
           _latestBackgroundWorkSnapshot = snapshot;
           _backgroundWorkSnapshots.add(snapshot);
+        }
+        return;
+      case kAcpBridgeSessionSetupMethod:
+        final params = AcpJson.object(notification.params);
+        if (params != null) {
+          final setup = AcpSessionSetupResult.fromJson(params);
+          final sessionId = setup.sessionId;
+          if (sessionId != null && sessionId.isNotEmpty) {
+            _latestSessionSetups
+              ..remove(sessionId)
+              ..[sessionId] = setup;
+            while (_latestSessionSetups.length > _maxRetainedSessionSetups) {
+              _latestSessionSetups.remove(_latestSessionSetups.keys.first);
+            }
+            _sessionSetups.add(setup);
+          }
         }
         return;
       case 'session/update':

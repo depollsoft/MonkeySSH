@@ -798,6 +798,7 @@ final class AcpClientCapabilityService {
     AcpPermissionPolicy policy,
   ) {
     if (sessionId.isEmpty) return;
+    if (_sessionPermissionPolicies[sessionId] == policy) return;
     _sessionPermissionPolicies[sessionId] = policy;
     _sessionPolicyRevisions[sessionId] = ++_stateRevision;
   }

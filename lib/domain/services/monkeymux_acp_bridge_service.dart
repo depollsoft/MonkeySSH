@@ -108,6 +108,12 @@ const _backgroundHistoryCreditBytes = 32 * 1024;
 /// Bridge capability advertising live `open_url` browser-redirect frames.
 const monkeyMuxAcpOpenUrlCapability = 'open_url';
 
+/// Bridge capability advertising primed `monkeyssh/session/setup` snapshots.
+const monkeyMuxAcpSessionSetupCapability = 'session_setup';
+
+/// JSON-RPC notification method carrying bridge-primed session setup snapshots.
+const monkeyMuxAcpSessionSetupMethod = 'monkeyssh/session/setup';
+
 /// OSC payload prefix emitted by the interactive sign-in terminal's browser
 /// shim (`\x1b]777;monkeyssh-auth-url;<nonce>;<url>\x07`).
 const acpSignInBrowserOscPrefix = '777;monkeyssh-auth-url;';
@@ -2587,6 +2593,7 @@ final class MonkeyMuxAcpTransport
           monkeyMuxAcpSharedQueueCapability,
           kAcpBackgroundWorkBridgeCapability,
           monkeyMuxAcpOpenUrlCapability,
+          monkeyMuxAcpSessionSetupCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,
@@ -3583,6 +3590,14 @@ final class MonkeyMuxAcpTransport
       return;
     }
     if (sequence == 0) {
+      // During pending-only attach, buffer bridge-primed session setup frames
+      // behind queued transcript_tail frames so replay drains before the
+      // authoritative setup snapshot is delivered on replay_end.
+      if (_acceptsPendingFrames &&
+          data['method'] == monkeyMuxAcpSessionSetupMethod) {
+        _pendingReplayFrames.addLast(output!);
+        return;
+      }
       // Direct, unsequenced bridge output (such as non-replayed MCP UI RPC
       // responses) is delivered immediately without touching replay cursors
       // or sending sequence acknowledgements.

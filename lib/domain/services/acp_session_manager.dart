@@ -5654,6 +5654,15 @@ class _BridgeAttachment {
       // one.
       ..sharesBridge = (() => _session.sharesAttach)
       ..hasChatFor = hasChatFor;
+    // Register every already-open chat's permission policies and allowed roots
+    // before attaching to client.serverRequests, so pending permissions or
+    // writes replayed during attach are evaluated with the session's policy
+    // instead of falling back to Ask on a shared bridge.
+    for (final chat in _openSessions.keys.toList(growable: false)) {
+      chat
+        .._syncPermissionPolicies(service)
+        .._syncAllowedRoots(service);
+    }
     final retainedInitialization = _initialization;
     if (retainedInitialization != null) {
       service.attach(client);
@@ -7010,6 +7019,9 @@ class _SessionController {
   _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
+  final Queue<({int afterEnqueued, AcpSessionSetupResult setup})>
+  _pendingBridgeSessionSetups =
+      Queue<({int afterEnqueued, AcpSessionSetupResult setup})>();
   // Notifications that were history when they arrived: bridge replay or a
   // session/load in flight. They get no live time.
   final _historicalNotifications = Expando<bool>('historical ACP update');
@@ -7090,6 +7102,7 @@ class _SessionController {
   final _peerPromptMessageIds = <Object, String>{};
   static const _maxPeerPromptMessageIds = 32;
   StreamSubscription<void>? _backgroundWorkChangesSub;
+  StreamSubscription<AcpSessionSetupResult>? _sessionSetupsSub;
   var _handoffConfigGeneration = 0;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
@@ -7195,12 +7208,29 @@ class _SessionController {
     _update((state) => state.copyWith(cwd: cwd));
   }
 
+  void _syncPermissionPolicies([AcpClientCapabilityService? targetService]) {
+    final service = targetService ?? attachment.capabilityService;
+    if (service == null) return;
+    if (_key.acpSessionId.isNotEmpty) {
+      service.setSessionPermissionPolicy(_key.acpSessionId, _permissionPolicy);
+    }
+    for (final child in _childParents.keys) {
+      service.setSessionPermissionPolicy(
+        child,
+        _effectiveChildPermissionPolicy(child),
+      );
+    }
+    if (_replacementSessionId case final replacement?) {
+      service.setSessionPermissionPolicy(replacement, _permissionPolicy);
+    }
+  }
+
   /// Gives this session's fs/terminal requests its own root set on the
   /// shared capability service: the working directory, plus the additional
   /// directories only when the agent advertises them and so was sent them.
   /// A new session's id is known only once session/new returns; until then
   /// only the bridge's working directory is allowed.
-  void _syncAllowedRoots() {
+  void _syncAllowedRoots([AcpClientCapabilityService? targetService]) {
     final shared =
         (attachment.initialization ?? _state.initialization)
             ?.agentCapabilities
@@ -7209,7 +7239,7 @@ class _SessionController {
         false;
     final root = _key.acpSessionId;
     if (root.isEmpty) return;
-    final service = attachment.capabilityService;
+    final service = targetService ?? attachment.capabilityService;
     if (service == null) return;
     final rootDirectories = shared
         ? _workspace.additionalDirectories
@@ -8179,9 +8209,6 @@ class _SessionController {
       bridgeId: bridgeId,
       acpSessionId: existingSessionId ?? '',
     );
-    // Joining a chat whose turn is running sends the agent nothing, so the
-    // bridge hears of this chat here.
-    if (existingSessionId != null) _setOpenSessionId(existingSessionId);
     _state = AcpSessionState(
       key: _key,
       providerLabel: _providerLabel,
@@ -8191,6 +8218,13 @@ class _SessionController {
       createdAt: now,
       lastActivityAt: now,
     );
+    // Joining a chat whose turn is running sends the agent nothing, so the
+    // bridge hears of this chat here.
+    if (existingSessionId != null) {
+      _setOpenSessionId(existingSessionId);
+      _syncPermissionPolicies();
+      _syncAllowedRoots();
+    }
 
     final reattachingLiveBridge =
         existingSessionId != null && liveBridge != null;
@@ -8238,19 +8272,9 @@ class _SessionController {
         (s) => s.copyWith(initialization: init, authMethods: init.authMethods),
       );
       _noteAuthAndModelProviders();
+      _syncPermissionPolicies();
       _syncAllowedRoots();
       if (reattachingLiveBridge) _subscribeCapabilityRequests();
-
-      // The capability service answers a session it has no policy for with the
-      // policy the bridge started with, or by asking when other devices share
-      // the bridge. Register this session's own choice before the load, which
-      // can ask for permission or write a file.
-      if (existingSessionId != null) {
-        attachment.capabilityService?.setSessionPermissionPolicy(
-          existingSessionId,
-          _permissionPolicy,
-        );
-      }
 
       // For an existing session, the id is already known, so subscribe to session
       // updates BEFORE issuing session/load or session/resume. History replay is
@@ -8342,10 +8366,7 @@ class _SessionController {
         acpSessionId: resolvedSessionId,
       );
       _setOpenSessionId(resolvedSessionId);
-      attachment.capabilityService?.setSessionPermissionPolicy(
-        resolvedSessionId,
-        _permissionPolicy,
-      );
+      _syncPermissionPolicies();
       _syncAllowedRoots();
       if (reattachingActiveTurn) _activeTurnToken++;
       _update(
@@ -9244,8 +9265,10 @@ class _SessionController {
           final notification = _pendingSessionUpdates.removeFirst();
           _sessionUpdatesApplied += 1;
           _applySessionUpdate(notification, toTimeline: false);
+          _drainDueBridgeSessionSetups();
           replayedTail.add(notification);
         }
+        _drainDueBridgeSessionSetups();
       } else {
         _applyReceivedSessionUpdates();
       }
@@ -9556,7 +9579,8 @@ class _SessionController {
       (s) => s.copyWith(
         modeState: result.modes,
         modelState: result.models,
-        configOptions: result.configOptions.isEmpty
+        configOptions:
+            !(result.hasConfigOptions || result.configOptions.isNotEmpty)
             ? s.configOptions
             : _bounded(result.configOptions, _maxSessionListEntries),
         availableCommands: result.availableCommands == null
@@ -9641,6 +9665,43 @@ class _SessionController {
       (_) => _syncBackgroundWork(),
     );
     _syncBackgroundWork();
+    _sessionSetupsSub?.cancel();
+    _sessionSetupsSub = attachment.client.sessionSetups.listen(
+      _onBridgeSessionSetup,
+    );
+    if (_key.acpSessionId.isNotEmpty) {
+      final cachedSetup = attachment.client.latestSessionSetupFor(
+        _key.acpSessionId,
+      );
+      if (cachedSetup != null) _onBridgeSessionSetup(cachedSetup);
+    }
+  }
+
+  void _onBridgeSessionSetup(AcpSessionSetupResult result) {
+    if (_disposed ||
+        _key.acpSessionId.isEmpty ||
+        result.sessionId != _key.acpSessionId) {
+      return;
+    }
+    if (_pendingSessionUpdates.isNotEmpty ||
+        _pendingBridgeSessionSetups.isNotEmpty) {
+      _pendingBridgeSessionSetups.addLast((
+        afterEnqueued: _sessionUpdatesEnqueued,
+        setup: result,
+      ));
+      _scheduleSessionUpdatePump();
+      return;
+    }
+    _applySetupResult(result);
+  }
+
+  void _drainDueBridgeSessionSetups() {
+    while (!_disposed &&
+        _pendingBridgeSessionSetups.isNotEmpty &&
+        _pendingBridgeSessionSetups.first.afterEnqueued <=
+            _sessionUpdatesApplied) {
+      _applySetupResult(_pendingBridgeSessionSetups.removeFirst().setup);
+    }
   }
 
   AcpBackgroundWork _effectiveBackgroundWork() => attachment.backgroundWorkFor(
@@ -10543,6 +10604,7 @@ class _SessionController {
     var yieldCount = 0;
     _coalescingSessionUpdateNotifications = true;
     try {
+      _drainDueBridgeSessionSetups();
       while (_sessionUpdatesApplied < targetAppliedCount &&
           _pendingSessionUpdates.isNotEmpty &&
           !_disposed) {
@@ -10556,6 +10618,7 @@ class _SessionController {
           }
           _applySessionUpdate(notification);
           _sessionUpdatesApplied += 1;
+          _drainDueBridgeSessionSetups();
           updateCount += 1;
           unpublishedCount += 1;
           turnCount += 1;
@@ -10597,7 +10660,9 @@ class _SessionController {
         }
       }
       _sessionUpdatePumpFuture = null;
-      if (_pendingSessionUpdates.isNotEmpty && !_disposed) {
+      if ((_pendingSessionUpdates.isNotEmpty ||
+              _pendingBridgeSessionSetups.isNotEmpty) &&
+          !_disposed) {
         _scheduleSessionUpdatePump();
       }
       if (yieldCount > 0) {
@@ -10620,9 +10685,11 @@ class _SessionController {
     final coalescing = _coalescingSessionUpdateNotifications;
     _coalescingSessionUpdateNotifications = true;
     try {
+      _drainDueBridgeSessionSetups();
       while (_pendingSessionUpdates.isNotEmpty) {
         _applySessionUpdate(_pendingSessionUpdates.removeFirst());
         _sessionUpdatesApplied += 1;
+        _drainDueBridgeSessionSetups();
       }
     } finally {
       _coalescingSessionUpdateNotifications = coalescing;
@@ -10654,6 +10721,7 @@ class _SessionController {
       final appliedThroughHighWater =
           _sessionUpdatesApplied == _sessionUpdatesEnqueued &&
           _pendingSessionUpdates.isEmpty &&
+          _pendingBridgeSessionSetups.isEmpty &&
           _sessionUpdatePumpFuture == null;
       if (appliedThroughHighWater) {
         stableTurns += 1;
@@ -13101,26 +13169,7 @@ class _SessionController {
     // A handed-off chat approves on its own only when this one does.
     unawaited(_configureHandoff());
     // A new session still being set up gets the choice once it is named.
-    if (_key.acpSessionId.isNotEmpty) {
-      attachment.capabilityService?.setSessionPermissionPolicy(
-        _key.acpSessionId,
-        policy,
-      );
-    }
-    for (final child in _childParents.keys) {
-      attachment.capabilityService?.setSessionPermissionPolicy(
-        child,
-        _effectiveChildPermissionPolicy(child),
-      );
-    }
-    // A stored session loading in this chat's place answers to the same
-    // control, so a change made while it loads applies to it at once.
-    if (_replacementSessionId case final replacement?) {
-      attachment.capabilityService?.setSessionPermissionPolicy(
-        replacement,
-        policy,
-      );
-    }
+    _syncPermissionPolicies();
     _update((state) => state.copyWith(permissionPolicy: policy));
   }
 
@@ -13592,6 +13641,8 @@ class _SessionController {
         _manager._attachments[bridgeKey.value] = target;
       }
       _acquireLease(target);
+      _syncPermissionPolicies();
+      _syncAllowedRoots();
       _subscribeTransport();
       _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
@@ -13608,6 +13659,7 @@ class _SessionController {
       }
       unawaited(_configureHandoff());
       unawaited(attachment.authStatus.refresh());
+      _syncPermissionPolicies();
       _syncAllowedRoots();
       _subscribeCapabilityRequests();
       final remoteTurnRunning = remoteBridge.inFlightTurnCount > 0;
@@ -13751,6 +13803,8 @@ class _SessionController {
       _manager._attachments[bridgeKey.value] = target;
     }
     _acquireLease(target);
+    _syncPermissionPolicies();
+    _syncAllowedRoots();
     // Only a transport this reattach opened is paced; a shared one carries
     // sessions the user may be watching.
     setBackgroundIngest(
@@ -13775,6 +13829,7 @@ class _SessionController {
       _update((s) => s.copyWith(initialization: init));
       unawaited(_configureHandoff());
       unawaited(attachment.authStatus.refresh());
+      _syncPermissionPolicies();
       _syncAllowedRoots();
       _subscribeCapabilityRequests();
       final detachedTurnRunning =
@@ -14361,9 +14416,12 @@ class _SessionController {
     _queueDoneSub = null;
     await _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = null;
+    await _sessionSetupsSub?.cancel();
+    _sessionSetupsSub = null;
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();
+    _pendingBridgeSessionSetups.clear();
     _sessionUpdatesApplied = _sessionUpdatesEnqueued;
     await _capabilityRequestsSub?.cancel();
     await _transportSub?.cancel();

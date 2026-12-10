@@ -286,10 +286,14 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     this.syncTransportStates = false,
     this.defaultProviderLabel = 'Copilot CLI',
     this.supportsAgentHandoff = false,
+    this.sharesAttach = false,
   });
 
   /// Whether attached bridges advertise the agent handoff tools.
   final bool supportsAgentHandoff;
+
+  /// Whether attached bridges use shared-attach multi-client semantics.
+  bool sharesAttach;
 
   /// Creates the [FakeAcpTransport] for each [connect] call.
   final FakeAcpTransport Function(
@@ -312,7 +316,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   final MonkeyMuxAcpBridgeMetadata Function(String bridgeId)? metadataBuilder;
 
   /// Optional host capability binding returned by [resolveCapabilityBinding].
-  final AcpHostCapabilityBinding? capabilityBinding;
+  AcpHostCapabilityBinding? capabilityBinding;
 
   /// Optional prompt delivery resolver forwarded to [AcpBridgeSession].
   final AcpInputDelivery Function(String sessionId)? promptDelivery;
@@ -486,6 +490,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
         return true;
       },
       supportsAgentHandoff: () => supportsAgentHandoff,
+      sharesAttach: () => sharesAttach,
       isTransportConnected: () =>
           isTransportConnectedByBridge[bridgeId] ?? false,
       reconnectNow: ({bool resetAttempts = false}) {
