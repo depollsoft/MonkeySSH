@@ -4190,7 +4190,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? null
         : session.activeNativeAcpSessionKey;
     session.setTerminalParsingPaused(
-      paused: _activeNativeAcpSessionKey != null,
+      paused:
+          _activeNativeAcpSessionKey != null &&
+          session.remoteMuxBackend == RemoteMuxBackend.monkeyMux,
     );
 
     try {
@@ -8722,10 +8724,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _clearPendingInitialMuxWindowTargets();
         final activeBridgeId = activeTmuxWindow(windows)?.nativeAcpBridgeId;
         final manager = ref.read(acpSessionManagerProvider);
-        final tracked = manager.state.byKeyValue(target.value);
+        final tracked =
+            manager.state.byKeyValue(target.value) ??
+            (target.acpSessionId.isEmpty
+                ? manager.state.sessions
+                      .where(
+                        (candidate) =>
+                            candidate.key.hostId == target.hostId &&
+                            candidate.key.providerId == target.providerId &&
+                            candidate.key.bridgeId == target.bridgeId &&
+                            candidate.isLive,
+                      )
+                      .firstOrNull
+                : null);
         if (manager.setupFailure(target) != null ||
             (tracked != null && tracked.isLive)) {
-          _openNativeAcpSession(target);
+          _openNativeAcpSession(tracked?.key ?? target);
           // Keep suppressing the server's already-active native window so the
           // next window-list refresh does not replace this view.
           if (activeBridgeId != null) {
@@ -11308,13 +11322,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     final activeSession = _observedSession ?? _activeSession();
-    if (activeSession == null ||
-        (!allowWithoutMux &&
-            (!_isTmuxActive ||
-                _activeMuxBackend != RemoteMuxBackend.monkeyMux))) {
+    final isMonkeyMuxActive =
+        _isTmuxActive && _activeMuxBackend == RemoteMuxBackend.monkeyMux;
+    if (activeSession == null || (!allowWithoutMux && !isMonkeyMuxActive)) {
       return;
     }
-    activeSession.setTerminalParsingPaused(paused: true);
+    // Only MonkeyMux can replay terminal output after pausing; keep parsing
+    // non-replayable shells so output arriving while viewing a windowless chat
+    // is never discarded.
+    if (isMonkeyMuxActive) {
+      activeSession.setTerminalParsingPaused(paused: true);
+    }
     final launch = _nativeAcpLaunchState;
     if (launch != null) {
       DiagnosticsLogService.instance.info(
@@ -11706,7 +11724,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onFontSizeCommitted: _commitNativeAgentFontSize,
       onExitEmbedded: _showTerminalViewport,
       onEmbeddedSetupRemoved: () => _handleNativeAcpSetupRemoved(key),
-      onSessionChanged: _openNativeAcpSession,
+      onSessionChanged: (nextKey) =>
+          _openNativeAcpSession(nextKey, allowWithoutMux: true),
       onSessionRekeyed: _adoptNativeAcpSessionKey,
       onPreviewChanged: _updateNativeAcpPreview,
       onNativePreviewChanged: _updateNativeAcpPreviewSnapshot,
