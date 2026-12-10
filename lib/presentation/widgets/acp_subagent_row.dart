@@ -2,11 +2,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../models/acp_subagent_presentation.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_live_tool_ticker.dart';
 import 'acp_subagent_controls.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+import 'agent_tool_icon.dart';
 import 'cursor_block.dart';
 
 /// Text scale threshold above which status labels move under the title so
@@ -124,7 +126,23 @@ class AcpSubagentRow extends StatelessWidget {
     final stackStatus =
         MediaQuery.textScalerOf(context).scale(1) >=
         kAcpStackStatusTextScaleThreshold;
-    final displayTitle = agent.title.replaceAll(' · ', '\u00A0· ');
+    final rawDisplayTitle = acpSubagentDisplayTitle(
+      agent.title,
+      agentLabel: agent.agentLabel,
+    );
+    final displayTitle = rawDisplayTitle.replaceAll(' · ', '\u00A0· ');
+    final runtimeText = acpSubagentRuntimeText(
+      agentLabel: agent.agentLabel,
+      modelLabel: agent.modelLabel,
+    );
+    final agentTool = acpSubagentAgentTool(
+      providerId: agent.agentProviderId,
+      agentLabel: agent.agentLabel,
+    );
+    final runtimeColor = legibleColor(
+      colors.onSurfaceVariant,
+      background: background,
+    );
     final statusText = Text(
       statusDisplay,
       maxLines: 1,
@@ -147,6 +165,39 @@ class AcpSubagentRow extends StatelessWidget {
           overflow: TextOverflow.ellipsis,
           style: titleStyle,
         ),
+        if (runtimeText != null) ...[
+          const SizedBox(height: 2),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (agent.agentLabel != null ||
+                  agent.agentProviderId != null) ...[
+                Padding(
+                  padding: EdgeInsets.only(top: compact ? 2 : 2.5),
+                  child: AgentToolIcon(
+                    tool: agentTool,
+                    toolName: agent.agentLabel,
+                    size: compact ? 11.5 : 12.5,
+                    color: runtimeColor,
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+              Expanded(
+                child: Text(
+                  runtimeText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontSize: compact ? 11.5 : 12,
+                    fontWeight: FontWeight.w500,
+                    color: runtimeColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         if (description != null) ...[
           const SizedBox(height: 1),
           Text(
@@ -173,7 +224,12 @@ class AcpSubagentRow extends StatelessWidget {
     );
     final semanticsLabel = [
       'Subagent',
-      agent.title,
+      rawDisplayTitle,
+      if (agent.agentLabel != null &&
+          agent.agentLabel!.trim().toLowerCase() !=
+              rawDisplayTitle.trim().toLowerCase())
+        agent.agentLabel!,
+      ?agent.modelLabel,
       ?description,
       agent.statusLabel,
       if (progress != null)

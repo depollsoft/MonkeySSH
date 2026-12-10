@@ -2864,6 +2864,9 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	if params.SessionID != own {
 		// A subagent of the agent: part of the conversation as it is.
 		if replay != anyReplayDrop {
+			if params.Update.Kind == "subagent_update" {
+				shown = a.stampSubagentRuntime(shown, backend)
+			}
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
@@ -2948,8 +2951,103 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		}
 	default:
 		if replay != anyReplayDrop {
+			if params.Update.Kind == "subagent_update" {
+				shown = a.stampSubagentRuntime(shown, backend)
+			}
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 	}
+}
+
+// stampSubagentRuntime adds missing MonkeySSH agent and model metadata to a
+// subagent_update coming from backend so an any-agent chat preserves which
+// agent and model ran a subagent even after the chat switches to another agent.
+func (a *anyAgentRouter) stampSubagentRuntime(raw json.RawMessage, backend *anyBackend) json.RawMessage {
+	a.mu.Lock()
+	agentLabel := strings.TrimSpace(backend.agent.Label)
+	agentID := strings.TrimSpace(backend.agent.ID)
+	providerID := strings.TrimSpace(backend.agent.ProviderID)
+	modelLabel := strings.TrimSpace(backend.currentModel)
+	if modelLabel != "" {
+		for _, m := range backend.models {
+			if m.ID == backend.currentModel && strings.TrimSpace(m.Name) != "" {
+				modelLabel = strings.TrimSpace(m.Name)
+				break
+			}
+		}
+	}
+	a.mu.Unlock()
+	if agentLabel == "" && agentID == "" && providerID == "" && modelLabel == "" {
+		return raw
+	}
+	var envelope, params, update map[string]json.RawMessage
+	if json.Unmarshal(raw, &envelope) != nil ||
+		json.Unmarshal(envelope["params"], &params) != nil ||
+		json.Unmarshal(params["update"], &update) != nil {
+		return raw
+	}
+	var meta map[string]json.RawMessage
+	if len(update["_meta"]) > 0 {
+		_ = json.Unmarshal(update["_meta"], &meta)
+	}
+	if meta == nil {
+		meta = map[string]json.RawMessage{}
+	}
+	var mssh map[string]any
+	if len(meta["monkeyssh"]) > 0 {
+		_ = json.Unmarshal(meta["monkeyssh"], &mssh)
+	}
+	if mssh == nil {
+		mssh = map[string]any{}
+	}
+	changed := false
+	setIfMissing := func(key, value string) {
+		if value == "" {
+			return
+		}
+		if existing, ok := mssh[key].(string); ok && strings.TrimSpace(existing) != "" {
+			return
+		}
+		mssh[key] = value
+		changed = true
+	}
+	// If the subagent already names a different agent (e.g. a handoff), keep
+	// its own identity and do not stamp this backend's model onto it.
+	if existingAgent, ok := mssh["agent"].(string); !ok || strings.TrimSpace(existingAgent) == "" {
+		setIfMissing("agent", agentLabel)
+		setIfMissing("agentId", agentID)
+		setIfMissing("providerId", providerID)
+		if _, hasTopModel := update["model"]; !hasTopModel {
+			setIfMissing("model", modelLabel)
+		}
+	}
+	if !changed {
+		return raw
+	}
+	encodedMssh, err := json.Marshal(mssh)
+	if err != nil {
+		return raw
+	}
+	meta["monkeyssh"] = encodedMssh
+	encodedMeta, err := json.Marshal(meta)
+	if err != nil {
+		return raw
+	}
+	update["_meta"] = encodedMeta
+	encodedUpdate, err := json.Marshal(update)
+	if err != nil {
+		return raw
+	}
+	params["update"] = encodedUpdate
+	encodedParams, err := json.Marshal(params)
+	if err != nil {
+		return raw
+	}
+	envelope["params"] = encodedParams
+	rewritten, err := json.Marshal(envelope)
+	if err != nil {
+		return raw
+	}
+	return rewritten
 }

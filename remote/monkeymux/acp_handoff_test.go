@@ -559,15 +559,16 @@ func TestHandoffWaitingCallReturnsTheOtherAgentsFinalMessage(t *testing.T) {
 	// the moment the task was handed off: its name and task, the task as the
 	// message it answers, what it streamed, and its end.
 	shown := rig.shown("t1")
+	const codexMeta = `"_meta":{"monkeyssh":{"agent":"Codex","agentId":"codex","providerId":"builtin:codex"}}`
 	for _, want := range []string{
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{` +
 			`"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex · Review calc.py",` +
-			`"capabilities":{"cancel":{}},"state":{"state":"running"}}}}`,
+			`"capabilities":{"cancel":{}},"state":{"state":"running"},` + codexMeta + `}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Review calc.py"}}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looking."}}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"tool_call","toolCallId":"1","title":"Read"}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"add() is correct."}}}}`,
-		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","state":{"state":"idle","stopReason":"end_turn"}}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","state":{"state":"idle","stopReason":"end_turn"},` + codexMeta + `}}}`,
 	} {
 		if got := rig.frame(func(data string) bool { return strings.Contains(data, shown) }); !handoffJSONEqual(t, got, want) {
 			t.Fatalf("frame = %s\nwant    %s", got, want)
@@ -1017,8 +1018,9 @@ func TestHandoffAgentIsPartOfAHistoryLoad(t *testing.T) {
 		return strings.Contains(data, shown) || strings.Contains(data, `"id":2`) || strings.Contains(data, "toolCallId")
 	}
 	const toolCall = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"9","status":"completed","rawOutput":"Task t1: Codex finished. Its final message:\n\nLooks right."}}}`
+	const codexMeta = `"_meta":{"monkeyssh":{"agent":"Codex","agentId":"codex","providerId":"builtin:codex"}}`
 	agentPart := []string{
-		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex · Review"}}}`,
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"` + shown + `","title":"Codex · Review",` + codexMeta + `}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Review calc.py"}}}}`,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + shown + `","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looks right."}}}}`,
 	}
@@ -1033,7 +1035,7 @@ func TestHandoffAgentIsPartOfAHistoryLoad(t *testing.T) {
 		want := append(append(append([]string{}, replayed...), agentPart...), fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{}}`, id),
 			// Its state is told again once the load is over, since a client
 			// takes a state only from a live update.
-			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"`+shown+`","state":{"state":"idle","stopReason":"end_turn"}}}}`)
+			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":{"sessionUpdate":"subagent_update","sessionId":"`+shown+`","state":{"state":"idle","stopReason":"end_turn"},`+codexMeta+`}}}`)
 		for _, frame := range want {
 			if got := rig.frame(history); !handoffJSONEqual(t, got, frame) {
 				t.Fatalf("%s: frame = %s\nwant    %s", name, got, frame)
@@ -1360,4 +1362,87 @@ func TestHandoffDelegateTaskSchemaRequiresSummary(t *testing.T) {
 		return
 	}
 	t.Fatal("delegate_task tool not found")
+}
+
+func TestHandoffSubagentUpdateAnnouncesDiscoveredModelAndRetainsMeta(t *testing.T) {
+	child := newHandoffTestAgent(t, "Looks good.")
+	child.newSessionResult = `{"sessionId":"child-1","models":{"currentModelId":"gpt-5.4","availableModels":[{"modelId":"gpt-5.4","name":"GPT-5.4"},{"modelId":"gpt-5.4-mini","name":"GPT-5.4 Mini"}]}}`
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"Review calc.py","summary":"Review calc.py","wait_seconds":30}`); isError {
+		t.Fatalf("delegate_task failed: %s", text)
+	}
+	shown := rig.shown("t1")
+
+	var sawModelAnnouncement bool
+	var sawIdleWithModel bool
+	for {
+		frame := rig.frame(func(data string) bool { return strings.Contains(data, shown) })
+		if strings.Contains(frame, `"sessionUpdate":"subagent_update"`) &&
+			strings.Contains(frame, `"model":"GPT-5.4"`) &&
+			strings.Contains(frame, `"agent":"Codex"`) {
+			if strings.Contains(frame, `"state":"running"`) {
+				sawModelAnnouncement = true
+			}
+			if strings.Contains(frame, `"state":"idle"`) {
+				sawIdleWithModel = true
+				break
+			}
+		}
+	}
+	if !sawModelAnnouncement || !sawIdleWithModel {
+		t.Fatalf("sawModelAnnouncement=%v sawIdleWithModel=%v", sawModelAnnouncement, sawIdleWithModel)
+	}
+
+	// Verify bridge childAssociation retained both agent and model metadata,
+	// and merging an Ask override preserves them.
+	merged := mergeAcpChildRetainedMeta(
+		json.RawMessage(`{"monkeyssh":{"agent":"Codex","agentId":"codex","providerId":"builtin:codex","model":"GPT-5.4"}}`),
+		json.RawMessage(`{"monkeyssh":{"permissionPolicy":"ask"}}`),
+	)
+	meta, ok := parseAcpChildMonkeySSHMeta(merged)
+	if !ok || meta.Agent != "Codex" || meta.Model != "GPT-5.4" || meta.PermissionPolicy != "ask" {
+		t.Fatalf("merged meta = %#v (ok=%v)", meta, ok)
+	}
+}
+
+func TestAnyAgentStampSubagentRuntime(t *testing.T) {
+	router := &anyAgentRouter{}
+	backend := &anyBackend{
+		agent: handoffAgent{
+			ID:         "claude",
+			Label:      "Claude Code",
+			ProviderID: "builtin:claude-agent-acp",
+		},
+		currentModel: "claude-opus-4-6",
+		models: []anyModel{
+			{ID: "claude-opus-4-6", Name: "Claude Opus 4.6"},
+		},
+	}
+
+	native := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child-1","title":"Scout"}}}`)
+	stamped := router.stampSubagentRuntime(native, backend)
+	var decoded struct {
+		Params struct {
+			Update struct {
+				Meta struct {
+					MonkeySSH acpChildMonkeySSHMeta `json:"monkeyssh"`
+				} `json:"_meta"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(stamped, &decoded); err != nil {
+		t.Fatalf("unmarshal stamped: %v", err)
+	}
+	got := decoded.Params.Update.Meta.MonkeySSH
+	if got.Agent != "Claude Code" || got.AgentID != "claude" || got.ProviderID != "builtin:claude-agent-acp" || got.Model != "Claude Opus 4.6" {
+		t.Fatalf("stamped meta = %#v", got)
+	}
+
+	// A handoff subagent that already names a different agent must not be
+	// overwritten with the backend's agent or model.
+	handoff := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"handoff-1","title":"Codex · Check","_meta":{"monkeyssh":{"agent":"Codex","agentId":"codex"}}}}}`)
+	kept := router.stampSubagentRuntime(handoff, backend)
+	if string(kept) != string(handoff) {
+		t.Fatalf("handoff frame modified:\ngot  %s\nwant %s", kept, handoff)
+	}
 }

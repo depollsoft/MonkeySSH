@@ -107,8 +107,12 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 		reported["stopReason"] = "cancelled"
 	}
 	turn := task.turn
+	model := task.currentModelLabelLocked()
+	agentLabel := strings.TrimSpace(task.agent.Label)
+	agentID := strings.TrimSpace(task.agent.ID)
+	providerID := strings.TrimSpace(task.agent.ProviderID)
 	s.mu.Unlock()
-	said := fmt.Sprintf("%d %s %s", turn, reported["state"], reported["stopReason"])
+	said := fmt.Sprintf("%d %s %s %s", turn, reported["state"], reported["stopReason"], model)
 	if said == task.announced && !repeat {
 		return
 	}
@@ -125,9 +129,25 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 	if task.cwdOverride && task.cwd != "" {
 		update["cwd"] = task.cwd
 	}
+	msshMeta := map[string]any{}
+	if agentLabel != "" {
+		msshMeta["agent"] = agentLabel
+	}
+	if agentID != "" {
+		msshMeta["agentId"] = agentID
+	}
+	if providerID != "" {
+		msshMeta["providerId"] = providerID
+	}
+	if model != "" {
+		msshMeta["model"] = model
+	}
 	if task.requireApprovalOverride {
+		msshMeta["permissionPolicy"] = "ask"
+	}
+	if len(msshMeta) > 0 {
 		update["_meta"] = map[string]any{
-			"monkeyssh": map[string]any{"permissionPolicy": "ask"},
+			"monkeyssh": msshMeta,
 		}
 	}
 	b.addHostChild(task.shown)
@@ -292,12 +312,15 @@ func (s *handoffBridgeState) relay(b *acpBridge, task *handoffTask, frame acpHos
 	case len(frame.envelope.ID) > 0 && len(frame.envelope.Method) > 0:
 		s.relayRequest(b, task, frame)
 	case frame.envelope.method == "session/update":
-		s.observeHandoffSessionUpdate(task, frame.envelope.Params)
+		modelChanged := s.observeHandoffSessionUpdate(task, frame.envelope.Params)
 		if handoffRelaysUpdate(frame.envelope.Params) {
 			s.mu.Lock()
 			own := task.childSession
 			s.mu.Unlock()
 			b.hostPublishLive(handoffShowAs(frame.data, own, task.shown))
+		}
+		if modelChanged {
+			go s.announce(b, task, false)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_subagent_presentation.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'agent_tool_icon.dart';
 
 /// Supplies subagent actions to rows rendered deep in the thread: stopping a
 /// child from its header and bringing a linked child's entry into view.
@@ -156,10 +157,25 @@ class AcpSessionLinkChip extends StatelessWidget {
       );
     }
     final label = acpSubagentLabel(link.title, link.role);
-    final detail = acpSubagentDetail(
-      label,
-      acpSubagentStateLabel(link.liveState),
+    final displayName = acpSubagentDisplayTitle(
+      label.name,
+      agentLabel: link.agentLabel,
     );
+    final runtimeText = acpSubagentRuntimeText(
+      agentLabel: link.agentLabel,
+      modelLabel: link.modelLabel,
+    );
+    final agentTool = acpSubagentAgentTool(
+      providerId: link.agentProviderId,
+      agentLabel: link.agentLabel,
+    );
+    final stateLabel = acpSubagentStateLabel(link.liveState);
+    final detail = runtimeText != null
+        ? [runtimeText, ?label.role, ?stateLabel].join(' · ')
+        : acpSubagentDetail(label, stateLabel);
+    final iconColor = link.liveState == 'running'
+        ? scheme.primary
+        : scheme.onSurfaceVariant;
     final open = onOpen;
     final body = Padding(
       padding: const EdgeInsets.symmetric(
@@ -169,13 +185,16 @@ class AcpSessionLinkChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(
-            Icons.account_tree_outlined,
-            size: 16,
-            color: link.liveState == 'running'
-                ? scheme.primary
-                : scheme.onSurfaceVariant,
-          ),
+          if (link.agentLabel != null || link.agentProviderId != null)
+            AgentToolIcon(
+              tool: agentTool,
+              toolName: link.agentLabel,
+              size: 16,
+              color: iconColor,
+              fallbackIcon: Icons.account_tree_outlined,
+            )
+          else
+            Icon(Icons.account_tree_outlined, size: 16, color: iconColor),
           const SizedBox(width: FluttyTheme.spacingSm),
           Flexible(
             child: Column(
@@ -183,7 +202,7 @@ class AcpSessionLinkChip extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  label.name,
+                  displayName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall?.copyWith(
@@ -210,7 +229,7 @@ class AcpSessionLinkChip extends StatelessWidget {
     );
     return Semantics(
       button: open != null,
-      label: [label.name, if (detail.isNotEmpty) detail].join(', '),
+      label: [displayName, if (detail.isNotEmpty) detail].join(', '),
       onTap: open == null ? null : () => open(link.sessionId),
       excludeSemantics: true,
       child: Material(

@@ -313,6 +313,10 @@ final class AcpCopilotEventBridge {
         AcpJson.string(data, 'agentName') ??
         AcpJson.string(data, 'title');
     final description = AcpJson.string(data, 'description');
+    final model =
+        AcpJson.string(data, 'modelName') ??
+        AcpJson.string(data, 'model') ??
+        AcpJson.string(data, 'modelId');
     final prompt = AcpJson.string(data, 'prompt');
     final childSessionId = '$kAcpCopilotTaskSessionPrefix$toolCallId';
     return AcpCopilotEventResult(
@@ -327,6 +331,7 @@ final class AcpCopilotEventBridge {
             if (title != null && title.trim().isNotEmpty) 'title': title,
             if (description != null && description.trim().isNotEmpty)
               'description': description,
+            if (model != null && model.trim().isNotEmpty) 'model': model,
           }),
         ),
         if (prompt != null && prompt.trim().isNotEmpty)

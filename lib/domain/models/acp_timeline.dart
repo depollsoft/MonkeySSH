@@ -831,6 +831,38 @@ String acpScopedToolId(String? child, String id) =>
 /// `subagent_update` patches.
 typedef AcpChildLabel = ({String? title, String? description});
 
+/// Remembered runtime identity (`agent`, `providerId`, `model`) from a child
+/// session's `subagent_update` patches.
+@immutable
+final class AcpChildRuntime {
+  /// Creates an immutable child runtime snapshot.
+  const AcpChildRuntime({this.agent, this.providerId, this.model});
+
+  /// Human-readable agent label (for example `Codex` or `Claude Code`).
+  final String? agent;
+
+  /// Canonical provider or short handoff identifier (for example `codex` or
+  /// `builtin:codex-acp`).
+  final String? providerId;
+
+  /// Human-readable model name or identifier (for example `GPT-5.4`).
+  final String? model;
+
+  /// Whether no runtime metadata is recorded.
+  bool get isEmpty => agent == null && providerId == null && model == null;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpChildRuntime &&
+          agent == other.agent &&
+          providerId == other.providerId &&
+          model == other.model;
+
+  @override
+  int get hashCode => Object.hash(agent, providerId, model);
+}
+
 /// Maximum number of child-session labels retained across timeline trimming.
 const int _kMaxRetainedChildLabels = 256;
 
@@ -929,11 +961,13 @@ final class AcpTimeline {
     this.source,
     this.cursors = const AcpSessionCursors.empty(),
     Map<String, AcpChildLabel> childLabels = const {},
+    Map<String, AcpChildRuntime> childRuntimes = const {},
     Map<String, AcpDisplayTerminal> terminals = const {},
     this.legacyPlanUpdateSequence = 0,
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
        queuedPrompts = List.unmodifiable(queuedPrompts),
        childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels),
+       childRuntimes = Map<String, AcpChildRuntime>.unmodifiable(childRuntimes),
        terminals = Map<String, AcpDisplayTerminal>.unmodifiable(terminals);
 
   /// Creates the shared empty timeline.
@@ -944,6 +978,7 @@ final class AcpTimeline {
       source = null,
       cursors = const AcpSessionCursors.empty(),
       childLabels = const <String, AcpChildLabel>{},
+      childRuntimes = const <String, AcpChildRuntime>{},
       terminals = const <String, AcpDisplayTerminal>{},
       legacyPlanUpdateSequence = 0;
 
@@ -972,6 +1007,10 @@ final class AcpTimeline {
   /// Latest `title` and `description` seen for each child session announced in
   /// this timeline, retained even after its launch record is trimmed.
   final Map<String, AcpChildLabel> childLabels;
+
+  /// Latest runtime identity (`agent`, `providerId`, `model`) seen for each
+  /// child session announced in this timeline, retained across trimming.
+  final Map<String, AcpChildRuntime> childRuntimes;
 
   /// Latest ACP v2 agent-owned display terminal snapshots keyed by scoped
   /// terminal identifier (`terminalId` for root, scoped for child sessions).
@@ -1007,6 +1046,10 @@ final class AcpTimeline {
             childLabels,
             other.childLabels,
           ) &&
+          const MapEquality<String, AcpChildRuntime>().equals(
+            childRuntimes,
+            other.childRuntimes,
+          ) &&
           const MapEquality<String, AcpDisplayTerminal>().equals(
             terminals,
             other.terminals,
@@ -1020,6 +1063,7 @@ final class AcpTimeline {
     const ListEquality<AcpTimelineEntry>().hash(entries),
     const ListEquality<AcpMessageEntry>().hash(queuedPrompts),
     const MapEquality<String, AcpChildLabel>().hash(childLabels),
+    const MapEquality<String, AcpChildRuntime>().hash(childRuntimes),
     const MapEquality<String, AcpDisplayTerminal>().hash(terminals),
   );
 }
@@ -1538,12 +1582,18 @@ class AcpTimelineBuilder {
   String? _suppressedUserEchoMessageId;
   final _cursors = AcpSessionCursorTracker();
   final _childLabels = <String, AcpChildLabel>{};
+  final _childRuntimes = <String, AcpChildRuntime>{};
   final _evictedChildren = <String>{};
   final _terminals = <String, _MutableDisplayTerminal>{};
   static const _kMaxRetainedTerminals = 256;
 
   /// Latest `title` and `description` seen for each announced child session.
   Map<String, AcpChildLabel> get childLabels => Map.unmodifiable(_childLabels);
+
+  /// Latest runtime identity (`agent`, `providerId`, `model`) seen for each
+  /// announced child session.
+  Map<String, AcpChildRuntime> get childRuntimes =>
+      Map.unmodifiable(_childRuntimes);
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
@@ -2541,6 +2591,7 @@ class AcpTimelineBuilder {
     source: _source,
     cursors: _cursors.snapshot(),
     childLabels: _childLabels,
+    childRuntimes: _childRuntimes,
     terminals: {
       for (final MapEntry(:key, :value) in _terminals.entries)
         key: value.snapshot(),
@@ -2740,6 +2791,7 @@ class AcpTimelineBuilder {
         _openMessages.remove(id);
       }
       _rememberChildLabel(id, wire);
+      _rememberChildRuntime(id, wire);
     }
     final index = _entries.indexWhere(
       (entry) =>
@@ -2806,6 +2858,16 @@ class AcpTimelineBuilder {
         'recipientSessionId',
       ]) {
         if (wire.containsKey(key)) fields[key] = wire[key];
+      }
+      if (kind == 'child') {
+        final runtime = _childRuntimes[id];
+        if (runtime != null) {
+          if (runtime.agent != null) fields['agent'] = runtime.agent;
+          if (runtime.providerId != null) {
+            fields['providerId'] = runtime.providerId;
+          }
+          if (runtime.model != null) fields['model'] = runtime.model;
+        }
       }
       if (kind == 'child' && wire.containsKey('prompt')) {
         final rawPrompt = wire['prompt'];
@@ -3798,6 +3860,69 @@ class AcpTimelineBuilder {
       _childLabels.remove(_childLabels.keys.first);
     }
     _childLabels[id] = (title: title, description: description);
+  }
+
+  void _rememberChildRuntime(String id, Map<String, Object?> wire) {
+    final meta = AcpJson.object(wire['_meta']);
+    final mssh = AcpJson.object(meta?['monkeyssh']);
+
+    String? firstString(Map<String, Object?>? map, List<String> keys) {
+      if (map == null) return null;
+      for (final key in keys) {
+        final normalized = _normalizeChildLabel(map[key]);
+        if (normalized != null) return normalized;
+      }
+      return null;
+    }
+
+    String? providerMetaModel() {
+      if (meta == null) return null;
+      for (final MapEntry(:value) in acpProviderToolMetaNamespaces(meta)) {
+        final found = firstString(value, const [
+          'modelName',
+          'model',
+          'modelId',
+          'model_name',
+          'model_id',
+        ]);
+        if (found != null) return found;
+      }
+      return null;
+    }
+
+    final incomingAgent =
+        firstString(mssh, const ['agent', 'agentLabel', 'providerLabel']) ??
+        firstString(wire, const ['agent', 'agentLabel', 'providerLabel']);
+    final incomingProviderId =
+        firstString(mssh, const ['providerId', 'agentId']) ??
+        firstString(wire, const ['providerId', 'agentId']);
+    final incomingModel =
+        firstString(mssh, const ['model', 'modelName', 'modelId']) ??
+        firstString(wire, const ['modelName', 'model', 'modelId']) ??
+        providerMetaModel();
+    final clearsModel =
+        incomingModel == null &&
+        wire.containsKey('model') &&
+        wire['model'] == null;
+
+    if (incomingAgent == null &&
+        incomingProviderId == null &&
+        incomingModel == null &&
+        !clearsModel) {
+      return;
+    }
+
+    final previous = _childRuntimes.remove(id);
+    final merged = AcpChildRuntime(
+      agent: incomingAgent ?? previous?.agent,
+      providerId: incomingProviderId ?? previous?.providerId,
+      model: clearsModel ? null : (incomingModel ?? previous?.model),
+    );
+    if (merged.isEmpty) return;
+    if (_childRuntimes.length >= _kMaxRetainedChildLabels) {
+      _childRuntimes.remove(_childRuntimes.keys.first);
+    }
+    _childRuntimes[id] = merged;
   }
 
   void _markChildEvicted(String id) {

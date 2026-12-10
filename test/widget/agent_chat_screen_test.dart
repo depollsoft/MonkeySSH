@@ -560,7 +560,14 @@ void main() {
       );
       await tester.tap(panelWatch);
       await settleLayout();
-      expect(find.text('Subagent · Working'), findsOneWidget);
+      expect(find.text('Copilot CLI · '), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.text('Working'),
+        ),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey('acp-search-match-highlight')),
         findsOneWidget,
@@ -569,7 +576,14 @@ void main() {
       await settleLayout();
       await tester.tap(find.text('Reconnect review'));
       await settleLayout();
-      expect(find.text('Subagent · Working'), findsOneWidget);
+      expect(find.text('Copilot CLI · '), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.text('Working'),
+        ),
+        findsOneWidget,
+      );
       expect(find.text('Watch CI'), findsOneWidget);
       final childActions = tester
           .widget<AcpMessageThread>(find.byType(AcpMessageThread))
@@ -606,7 +620,11 @@ void main() {
       );
       await settleLayout();
       expect(find.text('Review complete'), findsOneWidget);
-      expect(find.text('Subagent · Idle'), findsOneWidget);
+      expect(find.text('Copilot CLI · '), findsOneWidget);
+      expect(
+        find.descendant(of: find.byType(AppBar), matching: find.text('Idle')),
+        findsOneWidget,
+      );
       await tester.pageBack();
       await settleLayout();
       expect(find.text('Review complete'), findsNothing);
@@ -621,7 +639,11 @@ void main() {
         find.descendant(of: panel, matching: find.text('Reconnect review')),
       );
       await settleLayout();
-      expect(find.text('Subagent · Idle'), findsOneWidget);
+      expect(find.text('Copilot CLI · '), findsOneWidget);
+      expect(
+        find.descendant(of: find.byType(AppBar), matching: find.text('Idle')),
+        findsOneWidget,
+      );
       expect(find.text('Review complete'), findsOneWidget);
       final trimmed = AcpTimelineBuilder()
         ..apply(
@@ -726,10 +748,114 @@ void main() {
 
     // The tool card's session link opens the subagent's own window.
     expect(find.text('Read notes'), findsNothing);
-    await tester.tap(find.text('Subagent · general-purpose · Working').first);
+    await tester.tap(
+      find.text('Copilot CLI · general-purpose · Working').first,
+    );
     await tester.pumpAndSettle();
     expect(find.text('Read notes'), findsOneWidget);
-    expect(find.text('Subagent · general-purpose · Working'), findsOneWidget);
+    expect(find.text('Copilot CLI · '), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(AppBar), matching: find.text('Working')),
+      findsOneWidget,
+    );
+    expect(find.text('Subagent · general-purpose'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('subagent window displays agent and model for native and '
+      'handed-off subagents and updates live when model arrives', (
+    tester,
+  ) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final timeline = AcpTimelineBuilder()
+      ..apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'handoff-12345678-t1',
+          'title': 'Codex · Review calc.py',
+          'description': 'Security review',
+          '_meta': {
+            'monkeyssh': {
+              'agent': 'Codex',
+              'agentId': 'codex',
+              'providerId': AcpBuiltinProviderIds.codex,
+            },
+          },
+        }),
+      );
+    final session =
+        fakeAcpSession(
+          modelState: const AcpModelState(
+            currentModelId: 'claude-opus-4-6',
+            availableModels: [
+              AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+            ],
+          ),
+          timeline: timeline.snapshot(),
+        ).copyWith(
+          childStates: const {
+            'handoff-12345678-t1': (
+              status: 'running',
+              title: 'Codex · Review calc.py',
+              description: 'Security review',
+              canCancel: true,
+              stopping: false,
+            ),
+          },
+        );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // Handoff subagent row shows clean title and Codex without inheriting the
+    // parent Claude Opus 4.6 model before Codex reports its own model.
+    expect(find.text('Review calc.py'), findsOneWidget);
+    expect(find.text('Codex'), findsOneWidget);
+    expect(find.textContaining('Claude Opus 4.6'), findsNothing);
+
+    await tester.tap(find.text('Review calc.py'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('Codex · '), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(AppBar), matching: find.text('Working')),
+      findsOneWidget,
+    );
+    expect(find.text('Subagent · Security review'), findsOneWidget);
+
+    // Once Codex reports its model, the open subagent window updates live.
+    timeline.apply(
+      AcpSessionUpdate.fromJson({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'handoff-12345678-t1',
+        '_meta': {
+          'monkeyssh': {
+            'agent': 'Codex',
+            'agentId': 'codex',
+            'providerId': AcpBuiltinProviderIds.codex,
+            'model': 'GPT-5.4',
+          },
+        },
+      }),
+    );
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [session.copyWith(timeline: timeline.snapshot())],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('Codex · GPT-5.4 · '), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(AppBar), matching: find.text('Working')),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -1375,7 +1501,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('has been trimmed'), findsOneWidget);
       if (title == 'Reconnect review') {
-        expect(find.text('Subagent · Working'), findsOneWidget);
+        expect(find.text('Copilot CLI · '), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(AppBar),
+            matching: find.text('Working'),
+          ),
+          findsOneWidget,
+        );
         await tester.pageBack();
       } else {
         expect(

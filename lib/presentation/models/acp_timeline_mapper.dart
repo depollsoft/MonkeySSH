@@ -20,7 +20,9 @@ import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_protocol.dart' as d;
 import '../../domain/models/acp_session_state.dart' as d;
 import '../../domain/models/acp_timeline.dart' as d;
+import '../../domain/models/acp_tool_meta.dart';
 import '../../domain/models/acp_updates.dart' as d;
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/mcp_ui.dart';
 import '../../domain/services/acp_copilot_event_bridge.dart'
     show kAcpCopilotTaskSessionPrefix;
@@ -241,6 +243,11 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
     announcedParentScope[child.id] = child.scope;
   }
   final rememberedLabels = state.timeline.childLabels;
+  final runtimeResolver = _SubagentRuntimeResolver(
+    state,
+    announcedRecords: announcedRecords,
+    announcedParentScope: announcedParentScope,
+  );
   final participants = {
     state.key.acpSessionId: 'Main agent',
     for (final id in {
@@ -287,6 +294,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
                   announced: announced,
                   labels: rememberedLabels,
                   live: state.childStates,
+                  runtimeFor: runtimeResolver.resolveForChildId,
                 )
               : null,
           terminals: timelineTerminals,
@@ -313,6 +321,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
     entries,
     state,
     announcedRecords: announcedRecords,
+    runtimeResolver: runtimeResolver,
   );
   entries
     ..clear()
@@ -554,6 +563,7 @@ List<AcpSubagentTranscriptEntry> acpSessionSubagents(
   final agents = acpSubagents(entries).toList();
   final retained = {for (final agent in agents) agent.launchToolCallId};
   late final liveActivity = _subagentToolActivity(session, const []);
+  late final runtimeResolver = _SubagentRuntimeResolver(session);
   for (final child in session.childStates.entries) {
     final group = d.acpChildGroup(child.key);
     if (retained.contains(group)) continue;
@@ -562,12 +572,19 @@ List<AcpSubagentTranscriptEntry> acpSessionSubagents(
       child.value.title ?? remembered?.title,
       child.value.description ?? remembered?.description,
     );
+    final runtime = runtimeResolver.resolveForChildId(
+      child.key,
+      fallbackTitle: label.named ? label.name : null,
+    );
     agents.add(
       AcpSubagentTranscriptEntry(
         id: 'subagent-$group',
         launchToolCallId: group,
         sessionId: child.key,
         toolActivity: liveActivity[group],
+        agentLabel: runtime.agentLabel,
+        agentProviderId: runtime.agentProviderId,
+        modelLabel: runtime.modelLabel,
         owner: AcpStatusEntry(
           id: 'retained-$group',
           message: label.name,
@@ -968,10 +985,470 @@ final class _SubagentPromptResolver {
   }
 }
 
+const _subagentModelInputKeys = <String>[
+  'modelName',
+  'model_name',
+  'model',
+  'modelId',
+  'model_id',
+];
+
+const _subagentInheritedModelValues = <String>{'inherit', 'parent'};
+
+typedef _ResolvedSubagentRuntime = ({
+  String? agentLabel,
+  String? agentProviderId,
+  String? modelLabel,
+});
+
+String? _nonBlankText(Object? value) {
+  if (value is! String) return null;
+  final trimmed = value.trim();
+  return trimmed.isEmpty ? null : trimmed;
+}
+
+String? _extractSubagentModelFromTool(d.AcpToolCallEntry tool) {
+  final map = asToolJsonMap(tool.rawInput);
+  if (map != null && map.isNotEmpty) {
+    final lowerToActual = <String, String>{};
+    for (final key in map.keys) {
+      lowerToActual.putIfAbsent(key.toLowerCase(), () => key);
+    }
+    for (final key in _subagentModelInputKeys) {
+      final actual = map.containsKey(key)
+          ? key
+          : lowerToActual[key.toLowerCase()];
+      if (actual == null) continue;
+      final value = _nonBlankText(map[actual]);
+      if (value != null) return value;
+    }
+  }
+  for (final key in _subagentModelInputKeys) {
+    final direct = _nonBlankText(tool.meta[key]);
+    if (direct != null) return direct;
+  }
+  for (final MapEntry(:value) in acpProviderToolMetaNamespaces(tool.meta)) {
+    for (final key in _subagentModelInputKeys) {
+      final nested = _nonBlankText(value[key]);
+      if (nested != null) return nested;
+    }
+  }
+  return null;
+}
+
+String? _extractHandoffAgentFromTool(d.AcpToolCallEntry tool) {
+  final map = asToolJsonMap(tool.rawInput);
+  if (map == null || map.isEmpty) return null;
+  final toolName = (resolveAcpToolName(tool) ?? tool.title ?? '')
+      .trim()
+      .toLowerCase();
+  final rawAgent = _nonBlankText(map['agent']);
+  if (rawAgent == null) return null;
+  if (toolName == 'delegate_task' ||
+      toolName.endsWith(':delegate_task') ||
+      toolName.endsWith('/delegate_task') ||
+      acpSubagentAgentDescriptor(rawAgent) != null) {
+    return rawAgent;
+  }
+  return null;
+}
+
+AgentDescriptor? _inferHandoffAgentFromTitle(String? title) {
+  final trimmed = title?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final sep = trimmed.indexOf('·');
+  if (sep > 0) {
+    final prefix = trimmed.substring(0, sep).trim();
+    final matched = acpSubagentAgentDescriptor(prefix);
+    if (matched != null) return matched;
+  }
+  return acpSubagentAgentDescriptor(trimmed);
+}
+
+bool _isSameAgentRuntime(
+  _ResolvedSubagentRuntime parent, {
+  String? candidateLabel,
+  String? candidateProviderId,
+}) {
+  final parentTool = acpSubagentAgentTool(
+    providerId: parent.agentProviderId,
+    agentLabel: parent.agentLabel,
+  );
+  final candidateTool = acpSubagentAgentTool(
+    providerId: candidateProviderId,
+    agentLabel: candidateLabel,
+  );
+  if (parentTool != null && candidateTool != null) {
+    return parentTool == candidateTool;
+  }
+  if (candidateProviderId != null &&
+      parent.agentProviderId != null &&
+      candidateProviderId.toLowerCase() ==
+          parent.agentProviderId!.toLowerCase()) {
+    return true;
+  }
+  if (candidateLabel != null &&
+      parent.agentLabel != null &&
+      candidateLabel.toLowerCase() == parent.agentLabel!.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+final class _SubagentRuntimeResolver {
+  _SubagentRuntimeResolver(
+    this._state, {
+    Map<String, d.AcpActivityRecord> announcedRecords = const {},
+    Map<String, String?> announcedParentScope = const {},
+  }) : _announcedRecords = announcedRecords,
+       _announcedParentScope = announcedParentScope;
+
+  final d.AcpSessionState _state;
+  final Map<String, d.AcpActivityRecord> _announcedRecords;
+  final Map<String, String?> _announcedParentScope;
+
+  ({
+    _ResolvedSubagentRuntime root,
+    Map<String, String> modelNamesById,
+    Map<String, String> modelNamesByLowerId,
+  })?
+  _rootInfo;
+
+  ({
+    Map<String, d.AcpToolCallEntry> toolsById,
+    Map<String, List<d.AcpToolCallEntry>> toolsBySessionRef,
+  })?
+  _toolIndex;
+
+  final Map<String, _ResolvedSubagentRuntime> _resolvedByChildId =
+      <String, _ResolvedSubagentRuntime>{};
+
+  ({
+    _ResolvedSubagentRuntime root,
+    Map<String, String> modelNamesById,
+    Map<String, String> modelNamesByLowerId,
+  })
+  _ensureRootInfo() {
+    final cached = _rootInfo;
+    if (cached != null) return cached;
+
+    final byId = <String, String>{};
+    final byLowerId = <String, String>{};
+    void recordModel(String id, String name) {
+      final trimmedId = id.trim();
+      if (trimmedId.isEmpty) return;
+      final display = name.trim().isEmpty ? trimmedId : name.trim();
+      byId.putIfAbsent(trimmedId, () => display);
+      byLowerId.putIfAbsent(trimmedId.toLowerCase(), () => display);
+    }
+
+    if (_state.key.providerId == kAgentAnyProviderId) {
+      String? activeAgentLabel;
+      String? activeProviderId;
+      String? activeModelLabel;
+      for (final option in _state.configOptions) {
+        if (option is! d.AcpSelectConfigOption ||
+            option.id != kAcpAnyAgentModelOptionId) {
+          continue;
+        }
+        final current = option.currentValue.trim();
+        final slash = current.indexOf('/');
+        final agentPrefix = slash > 0 ? current.substring(0, slash) : '';
+        final rawModelPart = slash >= 0 ? current.substring(slash + 1) : '';
+        for (final group in option.groups) {
+          for (final item in group.options) {
+            if (item.value.trim() == current) {
+              activeAgentLabel = _nonBlankText(group.name);
+              activeModelLabel = _nonBlankText(item.name);
+            }
+            if (agentPrefix.isNotEmpty &&
+                item.value.startsWith('$agentPrefix/')) {
+              recordModel(
+                item.value.substring(agentPrefix.length + 1),
+                item.name,
+              );
+            }
+          }
+        }
+        for (final item in option.options) {
+          if (item.value.trim() == current) {
+            activeModelLabel ??= _nonBlankText(item.name);
+          }
+        }
+        if (agentPrefix.isNotEmpty) {
+          final descriptor = acpSubagentAgentDescriptor(agentPrefix);
+          activeProviderId = descriptor?.identity.acpProviderId ?? agentPrefix;
+          activeAgentLabel ??= descriptor?.identity.label;
+        }
+        if (activeModelLabel == null && rawModelPart.isNotEmpty) {
+          activeModelLabel = rawModelPart;
+        }
+        break;
+      }
+      return _rootInfo = (
+        root: (
+          agentLabel: activeAgentLabel,
+          agentProviderId: activeProviderId,
+          modelLabel: activeModelLabel,
+        ),
+        modelNamesById: byId,
+        modelNamesByLowerId: byLowerId,
+      );
+    }
+
+    String? currentModelLabel;
+    for (final option in _state.configOptions) {
+      if (option is! d.AcpSelectConfigOption) continue;
+      final category = (option.category ?? '').trim().toLowerCase();
+      final id = option.id.trim().toLowerCase();
+      if (category != 'model' && id != 'model') continue;
+      for (final item in option.options) {
+        recordModel(item.value, item.name);
+      }
+      for (final group in option.groups) {
+        for (final item in group.options) {
+          recordModel(item.value, item.name);
+        }
+      }
+      final current = option.currentValue.trim();
+      if (current.isNotEmpty) {
+        currentModelLabel =
+            byId[current] ?? byLowerId[current.toLowerCase()] ?? current;
+      }
+      break;
+    }
+
+    final legacyModels = _state.modelState;
+    if (legacyModels != null) {
+      for (final model in legacyModels.availableModels) {
+        recordModel(model.id, model.name);
+      }
+      if (currentModelLabel == null) {
+        final current = legacyModels.currentModelId.trim();
+        if (current.isNotEmpty) {
+          currentModelLabel =
+              byId[current] ?? byLowerId[current.toLowerCase()] ?? current;
+        }
+      }
+    }
+
+    return _rootInfo = (
+      root: (
+        agentLabel: _nonBlankText(_state.providerLabel),
+        agentProviderId: _nonBlankText(_state.key.providerId),
+        modelLabel: currentModelLabel,
+      ),
+      modelNamesById: byId,
+      modelNamesByLowerId: byLowerId,
+    );
+  }
+
+  ({
+    Map<String, d.AcpToolCallEntry> toolsById,
+    Map<String, List<d.AcpToolCallEntry>> toolsBySessionRef,
+  })
+  _ensureToolIndex() {
+    final cached = _toolIndex;
+    if (cached != null) return cached;
+    final toolsById = <String, d.AcpToolCallEntry>{};
+    final toolsBySessionRef = <String, List<d.AcpToolCallEntry>>{};
+    for (final entry in _state.timeline.entries) {
+      if (entry is! d.AcpToolCallEntry) continue;
+      toolsById[entry.toolCallId] = entry;
+      for (final item in entry.content) {
+        if (item case d.AcpToolSessionReference(:final sessionId)
+            when sessionId.isNotEmpty) {
+          toolsBySessionRef.putIfAbsent(sessionId, () => []).add(entry);
+        }
+      }
+    }
+    return _toolIndex = (
+      toolsById: toolsById,
+      toolsBySessionRef: toolsBySessionRef,
+    );
+  }
+
+  d.AcpToolCallEntry? _findLaunchingTool({
+    required String? childSessionId,
+    required String? parentSession,
+    required AcpTimelineEntry? owner,
+  }) {
+    final index = _ensureToolIndex();
+    if (owner is AcpToolCallEntry) {
+      return index.toolsById[owner.toolCall.id];
+    }
+    if (childSessionId != null &&
+        childSessionId.startsWith(kAcpCopilotTaskSessionPrefix)) {
+      final rawToolId = childSessionId.substring(
+        kAcpCopilotTaskSessionPrefix.length,
+      );
+      if (rawToolId.isNotEmpty) {
+        return (parentSession == null
+                ? null
+                : index.toolsById[d.acpScopedToolId(
+                    parentSession,
+                    rawToolId,
+                  )]) ??
+            index.toolsById[rawToolId];
+      }
+    }
+    if (childSessionId != null) {
+      final candidates = index.toolsBySessionRef[childSessionId];
+      if (candidates != null) {
+        for (final tool in candidates) {
+          if (d.acpChildSessionId(tool.parentToolCallId) != parentSession) {
+            continue;
+          }
+          if (_isSubagentFollowUpTool(tool)) continue;
+          return tool;
+        }
+      }
+    }
+    return null;
+  }
+
+  _ResolvedSubagentRuntime resolve({
+    required String? childSessionId,
+    required String? parentSession,
+    required AcpTimelineEntry? owner,
+    _ResolvedSubagentRuntime? parentRuntime,
+    String? fallbackTitle,
+  }) {
+    final rootInfo = _ensureRootInfo();
+    final effectiveParent = parentRuntime ?? rootInfo.root;
+    final rememberedRuntime = childSessionId == null
+        ? null
+        : _state.timeline.childRuntimes[childSessionId];
+    final announcedFields = childSessionId == null
+        ? null
+        : _announcedRecords[childSessionId]?.fields;
+
+    final explicitAgent =
+        rememberedRuntime?.agent ?? _nonBlankText(announcedFields?['agent']);
+    final explicitProviderId =
+        rememberedRuntime?.providerId ??
+        _nonBlankText(announcedFields?['providerId']);
+    final explicitModel =
+        rememberedRuntime?.model ?? _nonBlankText(announcedFields?['model']);
+
+    final launchingTool = _findLaunchingTool(
+      childSessionId: childSessionId,
+      parentSession: parentSession,
+      owner: owner,
+    );
+    final toolModel = launchingTool == null
+        ? null
+        : _extractSubagentModelFromTool(launchingTool);
+    final toolAgentRaw = launchingTool == null
+        ? null
+        : _extractHandoffAgentFromTool(launchingTool);
+    final toolAgentDescriptor = toolAgentRaw == null
+        ? null
+        : acpSubagentAgentDescriptor(toolAgentRaw);
+
+    final isHandoff =
+        childSessionId != null && childSessionId.startsWith('handoff-');
+    AgentDescriptor? inferredHandoffDescriptor;
+    if (isHandoff && explicitAgent == null && toolAgentRaw == null) {
+      final candidateTitle =
+          fallbackTitle ??
+          switch (owner) {
+            AcpStatusEntry(:final message) => message,
+            AcpToolCallEntry(:final toolCall) =>
+              toolCall.reason ?? toolCall.title,
+            _ => null,
+          } ??
+          _state.childStates[childSessionId]?.title ??
+          _nonBlankText(announcedFields?['title']) ??
+          _state.timeline.childLabels[childSessionId]?.title;
+      inferredHandoffDescriptor = _inferHandoffAgentFromTitle(candidateTitle);
+    }
+
+    final namedAgentLabel =
+        explicitAgent ??
+        toolAgentDescriptor?.identity.label ??
+        toolAgentRaw ??
+        inferredHandoffDescriptor?.identity.label;
+    final namedProviderId =
+        explicitProviderId ??
+        toolAgentDescriptor?.identity.acpProviderId ??
+        inferredHandoffDescriptor?.identity.acpProviderId;
+
+    final isDifferentAgent =
+        isHandoff ||
+        ((namedAgentLabel != null || namedProviderId != null) &&
+            !_isSameAgentRuntime(
+              effectiveParent,
+              candidateLabel: namedAgentLabel,
+              candidateProviderId: namedProviderId,
+            ));
+
+    final agentLabel =
+        namedAgentLabel ?? (isHandoff ? null : effectiveParent.agentLabel);
+    final agentProviderId =
+        namedProviderId ??
+        (isDifferentAgent
+            ? acpSubagentAgentDescriptor(agentLabel)?.identity.acpProviderId
+            : effectiveParent.agentProviderId);
+
+    var rawModel = explicitModel ?? toolModel;
+    if (rawModel != null &&
+        _subagentInheritedModelValues.contains(rawModel.toLowerCase())) {
+      rawModel = null;
+    }
+
+    final String? modelLabel;
+    if (rawModel != null) {
+      modelLabel = isDifferentAgent
+          ? rawModel
+          : (rootInfo.modelNamesById[rawModel] ??
+                rootInfo.modelNamesByLowerId[rawModel.toLowerCase()] ??
+                rawModel);
+    } else {
+      modelLabel = isDifferentAgent ? null : effectiveParent.modelLabel;
+    }
+
+    final resolved = (
+      agentLabel: agentLabel,
+      agentProviderId: agentProviderId,
+      modelLabel: modelLabel,
+    );
+    if (childSessionId != null) {
+      _resolvedByChildId[childSessionId] = resolved;
+    }
+    return resolved;
+  }
+
+  _ResolvedSubagentRuntime resolveForChildId(
+    String childSessionId, {
+    String? fallbackTitle,
+    Set<String>? visited,
+  }) {
+    final cached = _resolvedByChildId[childSessionId];
+    if (cached != null) return cached;
+    final seen = visited ?? <String>{};
+    if (!seen.add(childSessionId)) {
+      return _ensureRootInfo().root;
+    }
+    final parentScope = _announcedParentScope[childSessionId];
+    final parentRuntime = parentScope == null
+        ? _ensureRootInfo().root
+        : resolveForChildId(parentScope, visited: seen);
+    return resolve(
+      childSessionId: childSessionId,
+      parentSession: parentScope,
+      owner: null,
+      parentRuntime: parentRuntime,
+      fallbackTitle: fallbackTitle,
+    );
+  }
+}
+
 List<AcpTimelineEntry> _nestSubagentEntries(
   List<AcpTimelineEntry> source,
   d.AcpSessionState state, {
   required Map<String, d.AcpActivityRecord> announcedRecords,
+  required _SubagentRuntimeResolver runtimeResolver,
 }) {
   final liveActivity = _subagentToolActivity(state, source);
   final promptResolver = _SubagentPromptResolver(
@@ -994,6 +1471,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     AcpTimelineEntry entry,
     int depth,
     String? parentSession,
+    _ResolvedSubagentRuntime? parentRuntime,
   ) {
     final group = _groupId(entry);
     if (group == null) return entry;
@@ -1004,9 +1482,15 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     if (!announced && (children == null || children.isEmpty)) return entry;
     final childSessionId = d.acpChildSessionId(group);
     final scope = childSessionId ?? parentSession;
+    final runtime = runtimeResolver.resolve(
+      childSessionId: childSessionId,
+      parentSession: parentSession,
+      owner: entry,
+      parentRuntime: parentRuntime,
+    );
     final nestedEntries = [
       for (final child in children ?? const <AcpTimelineEntry>[])
-        groupEntry(child, depth + 1, scope),
+        groupEntry(child, depth + 1, scope, runtime),
     ];
     final initialPrompt = promptResolver.resolve(
       group: group,
@@ -1021,12 +1505,17 @@ List<AcpTimelineEntry> _nestSubagentEntries(
       launchToolCallId: group,
       sessionId: scope,
       toolActivity: liveActivity[group],
+      agentLabel: runtime.agentLabel,
+      agentProviderId: runtime.agentProviderId,
+      modelLabel: runtime.modelLabel,
       owner: entry,
       entries: [?initialPrompt, ...nestedEntries],
     );
   }
 
-  final result = [for (final entry in topLevel) groupEntry(entry, 0, null)];
+  final result = [
+    for (final entry in topLevel) groupEntry(entry, 0, null, null),
+  ];
   for (final parent in childrenByParent.keys.toList(growable: false)) {
     final orphaned = childrenByParent.remove(parent);
     if (orphaned != null && orphaned.isNotEmpty) {
@@ -1042,8 +1531,14 @@ List<AcpTimelineEntry> _nestSubagentEntries(
               child?.description ?? remembered?.description,
             );
       final status = acpSubagentStateLabel(child?.status);
+      final runtime = runtimeResolver.resolve(
+        childSessionId: childId,
+        parentSession: null,
+        owner: null,
+        fallbackTitle: label?.named == true ? label?.name : null,
+      );
       final nestedEntries = [
-        for (final child in orphaned) groupEntry(child, 0, childId),
+        for (final child in orphaned) groupEntry(child, 0, childId, runtime),
       ];
       final initialPrompt = promptResolver.resolve(
         group: parent,
@@ -1058,6 +1553,9 @@ List<AcpTimelineEntry> _nestSubagentEntries(
           launchToolCallId: parent,
           sessionId: childId,
           toolActivity: liveActivity[parent],
+          agentLabel: runtime.agentLabel,
+          agentProviderId: runtime.agentProviderId,
+          modelLabel: runtime.modelLabel,
           owner: label == null
               ? null
               : AcpStatusEntry(
@@ -1378,6 +1876,8 @@ AcpToolCallEntry _mapToolCall(
     Map<String, Map<String, Object?>> announced,
     Map<String, d.AcpChildLabel> labels,
     Map<String, d.AcpChildActivity> live,
+    _ResolvedSubagentRuntime Function(String childId, {String? fallbackTitle})
+    runtimeFor,
   })?
   sessions,
   Map<String, d.AcpDisplayTerminal> terminals = const {},
@@ -1521,12 +2021,19 @@ AcpToolCallEntry _mapToolCall(
                 fields?['description'] ??
                 remembered?.description,
           );
+          final runtime = sessions.runtimeFor(
+            sessionId,
+            fallbackTitle: label.named ? label.name : null,
+          );
           return AcpSessionLink(
             sessionId: sessionId,
             title: label.named ? label.name : null,
             role: label.role,
             liveState: live?.status,
             isSubagent: true,
+            agentLabel: runtime.agentLabel,
+            agentProviderId: runtime.agentProviderId,
+            modelLabel: runtime.modelLabel,
           );
         });
       case d.AcpUnknownToolContent():
