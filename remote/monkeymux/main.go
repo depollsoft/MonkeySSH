@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.296"
+	monkeyMuxVersion                  = "0.1.300"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -99,6 +99,7 @@ const (
 	runCommandOptionsCapability       = "run-command-options-v1"
 	runCommandStreamCapability        = "run-command-stream-v1"
 	runCommandWindowsRawCmdCapability = "run-command-windows-raw-cmd-v1"
+	windowRestartCapability           = "window-restart"
 	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
 	attachTransitionTimeout           = 3 * time.Second
@@ -392,6 +393,8 @@ var capabilities = []string{
 	runCommandStreamCapability,
 	runCommandWindowsRawCmdCapability,
 	orchestratorMcpCapability,
+	windowRestartCapability,
+	windowLayoutCapability,
 }
 
 var (
@@ -738,6 +741,17 @@ type controlMessage struct {
 	Orchestrator          bool  `json:"orchestrator,omitempty"`
 	OrchestratorMcp       *bool `json:"orchestratorMcp,omitempty"`
 	WindowOrchestratorMcp *bool `json:"windowOrchestratorMcp,omitempty"`
+
+	// StartInYoloMode applies YOLO flags when restarting a terminal agent
+	// window (window-restart). ReplaceBridgeID swaps an existing native ACP
+	// bridge window in place without dropping the workspace window count.
+	StartInYoloMode bool   `json:"startInYoloMode,omitempty"`
+	ReplaceBridgeID string `json:"replaceBridgeId,omitempty"`
+
+	// Pinned and BeforeWindowID configure pin_window and move_window
+	// (window-layout-v1).
+	Pinned         *bool            `json:"pinned,omitempty"`
+	BeforeWindowID nullableWindowID `json:"beforeWindowId,omitzero"`
 }
 
 type controlResponse struct {
@@ -747,7 +761,11 @@ type controlResponse struct {
 	Error              string                 `json:"error,omitempty"`
 	Version            string                 `json:"version,omitempty"`
 	Session            string                 `json:"session,omitempty"`
+	ServerID           string                 `json:"serverId,omitempty"`
 	Capabilities       []string               `json:"capabilities,omitempty"`
+	OrderRevision      uint64                 `json:"orderRevision,omitempty"`
+	StateRevision      uint64                 `json:"stateRevision,omitempty"`
+	AppliedRequestID   string                 `json:"appliedRequestId,omitempty"`
 	Windows            []windowSnapshot       `json:"windows,omitempty"`
 	Window             *windowSnapshot        `json:"window,omitempty"`
 	WindowContent      *windowContentSnapshot `json:"windowContent,omitempty"`
@@ -777,6 +795,7 @@ type windowSnapshot struct {
 	Index                     int                       `json:"index"`
 	Name                      string                    `json:"name"`
 	Active                    bool                      `json:"active"`
+	Pinned                    bool                      `json:"pinned,omitempty"`
 	CurrentCommand            string                    `json:"currentCommand,omitempty"`
 	CurrentPath               string                    `json:"currentPath,omitempty"`
 	PanePid                   int                       `json:"panePid,omitempty"`
@@ -790,6 +809,8 @@ type windowSnapshot struct {
 	AgentSessionPath          string                    `json:"agentSessionPath,omitempty"`
 	AgentSessionIdentityExact bool                      `json:"agentSessionIdentityExact,omitempty"`
 	AgentSessionTitle         string                    `json:"agentSessionTitle,omitempty"`
+	AgentVersion              string                    `json:"agentVersion,omitempty"`
+	AgentResumable            *bool                     `json:"agentResumable,omitempty"`
 	NativeAcpBridgeID         string                    `json:"nativeAcpBridgeId,omitempty"`
 	NativeAcpProviderID       string                    `json:"nativeAcpProviderId,omitempty"`
 	NativeAcpSessionID        string                    `json:"nativeAcpSessionId,omitempty"`
@@ -855,6 +876,7 @@ type restoreWindowState struct {
 	ID                        string `json:"id,omitempty"`
 	Index                     int    `json:"index,omitempty"`
 	Name                      string `json:"name,omitempty"`
+	Pinned                    bool   `json:"pinned,omitempty"`
 	Cwd                       string `json:"cwd,omitempty"`
 	CurrentCommand            string `json:"currentCommand,omitempty"`
 	PanePid                   int    `json:"panePid,omitempty"`
@@ -875,6 +897,7 @@ type restoreWindowState struct {
 	RestoreCommand           string                    `json:"restoreCommand,omitempty"`
 	NativeAcpBridgeID        string                    `json:"nativeAcpBridgeId,omitempty"`
 	NativeAcpProviderID      string                    `json:"nativeAcpProviderId,omitempty"`
+	OrchestratorMcpDisabled  bool                      `json:"orchestratorMcpDisabled,omitempty"`
 	LastActivityEpochSeconds int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	HistoryBase64            string                    `json:"historyBase64,omitempty"`
 	HistoryStartsAtGround    bool                      `json:"historyStartsAtGround,omitempty"`
@@ -921,6 +944,9 @@ type muxServer struct {
 	resizeMu                         sync.Mutex
 	attachTransitionMu               sync.Mutex
 	windows                          []*muxWindow
+	serverID                         string
+	orderRevision                    uint64
+	stateRevision                    uint64
 	activeID                         string
 	lastActiveID                     string
 	nextID                           int
@@ -944,8 +970,10 @@ type muxServer struct {
 	keyboardModesUsed bool
 	// orchestratorMcpOverride is an in-memory fallback used only when the
 	// server has no bound socketPath (unit tests). On real servers the policy
-	// file beside socketPath is the single source of truth.
-	orchestratorMcpOverride *bool
+	// file beside socketPath is the single source of truth; orchestratorMcpForceDeny
+	// ensures a failed policy-file write on deny still fails closed in memory.
+	orchestratorMcpOverride  *bool
+	orchestratorMcpForceDeny bool
 	// pendingResizeSyntheticRedraw preserves, across a viewport-transition
 	// deferral, whether a deferred forced redraw needs the synthetic one-cell
 	// resize dance (e.g. a theme change, whose SIGWINCH at an unchanged size
@@ -1000,6 +1028,15 @@ type muxServer struct {
 	// idleShutdownDeferred records that the last window closed while a start
 	// was pending; that start failing re-runs the idle shutdown decision.
 	idleShutdownDeferred bool
+	// nextWindowOrder assigns strictly increasing stable ordering tokens to
+	// windows so overlapping in-place restarts always restore each replacement
+	// to its original relative slot regardless of completion order.
+	nextWindowOrder uint64
+	// replacingBridges tracks native ACP bridge IDs whose in-place replacement
+	// is currently running, guarded by mu. Keeping this independent of window
+	// membership prevents a second replacement request from racing after the
+	// old window has been retired.
+	replacingBridges map[string]struct{}
 	// socketRepublishers tracks the path-healing goroutine so close cannot
 	// return while it still owns a replacement listener with unlink disabled.
 	socketRepublishers sync.WaitGroup
@@ -1031,6 +1068,8 @@ type muxWindow struct {
 	id                        string
 	envToken                  string
 	index                     int
+	order                     uint64
+	pinned                    bool
 	name                      string
 	cwd                       string
 	command                   string
@@ -1046,10 +1085,19 @@ type muxWindow struct {
 	agentIdentityServer       *muxServer
 	agentSessionIdentityExact bool
 	agentSessionTitle         string
+	agentVersion              string
+	agentVersionTool          string
+	agentVersionPid           int
+	agentVersionStarted       time.Time
+	agentVersionImage         string
+	agentVersionProbed        bool
+	agentSessionPersisted     bool
+	agentSessionPersistedKey  string
 	nativeAgentTitle          nativeAgentSessionTitle
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
 	nativeAcpSessionID        string
+	orchestratorMcpDisabled   bool
 	foregroundPid             int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
@@ -1066,6 +1114,7 @@ type muxWindow struct {
 	foregroundCommandPid         int
 	foregroundCommand            string
 	lastForegroundCommandRefresh time.Time
+	lastProcessStartRefresh      time.Time
 	paneTitle                    string
 	pty                          muxPty
 	ptyResizeMu                  sync.Mutex
@@ -1183,6 +1232,9 @@ type muxWindow struct {
 	alert                                bool
 	closed                               bool
 	closing                              bool
+	restarting                           bool
+	exitedDuringRestart                  bool
+	createdAt                            time.Time
 	redrawForwardingPaused               bool
 	redrawForwardingGeneration           int
 	redrawForwardingReplay               []byte
@@ -1321,6 +1373,8 @@ type windowBroadcastIdentity struct {
 	agentSessionPath          string
 	agentSessionIdentityExact bool
 	agentSessionTitle         string
+	agentVersion              string
+	agentResumable            bool
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
 	nativeAcpSessionID        string
@@ -1551,6 +1605,8 @@ func main() {
 		mcpProxyCommand(os.Args[2:])
 	case orchestratorMcpSubcommand, orchestratorMcpAliasSubcommand:
 		orchestratorMcpCommand(os.Args[2:])
+	case "set-orchestrator-mcp":
+		setOrchestratorMcpCommand(os.Args[2:])
 	case handoffSubcommand:
 		handoffMcpCommand(os.Args[2:])
 	case anyAgentSubcommand:
@@ -3897,6 +3953,7 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 			ID:                        window.ID,
 			Index:                     window.Index,
 			Name:                      window.Name,
+			Pinned:                    window.Pinned,
 			Cwd:                       window.CurrentPath,
 			CurrentCommand:            window.CurrentCommand,
 			PanePid:                   window.PanePid,
@@ -4278,9 +4335,7 @@ func normalizedAgentWorkspacePath(value string) string {
 	return filepath.Clean(workspace)
 }
 
-var processStartedAtForMetadata = func(pid int) time.Time {
-	return inspectProcess(pid).started
-}
+var processStartedAtForMetadata = processStartTime
 
 var processTableForMetadata = readProcessTable
 
@@ -4435,9 +4490,17 @@ var processOpenFilePathsForMetadata = defaultProcessOpenFilePathsForMetadata
 var processWorkingDirectoryForMetadata = defaultProcessWorkingDirectoryForMetadata
 
 func cachedProcessTable(now time.Time) map[int]processInfo {
+	return processTableSnapshot(now, false)
+}
+
+func refreshCachedProcessTable(now time.Time) map[int]processInfo {
+	return processTableSnapshot(now, true)
+}
+
+func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
 	commandProcessTableCache.mu.Lock()
 	defer commandProcessTableCache.mu.Unlock()
-	if !commandProcessTableCache.loadedAt.IsZero() &&
+	if !force && !commandProcessTableCache.loadedAt.IsZero() &&
 		now.Sub(commandProcessTableCache.loadedAt) < processMetadataInterval {
 		return commandProcessTableCache.processes
 	}
@@ -4985,7 +5048,9 @@ func serveSession(
 	server.socketPath = socket
 	server.socketIdentity = identity
 	if initialWindow.orchestratorMcp != nil {
-		server.setOrchestratorMcpEnabled(*initialWindow.orchestratorMcp)
+		if err := server.setOrchestratorMcpEnabled(*initialWindow.orchestratorMcp); err != nil {
+			return err
+		}
 		// Clear the server-level policy flag before creating the initial
 		// window so starting a server with `--orchestrator-mcp off` does not
 		// bake a permanent per-window MONKEYMUX_ORCHESTRATOR_MCP=0 opt-out
@@ -5034,6 +5099,9 @@ func newMuxServerWithSize(session string, width int, height int) *muxServer {
 		height:          height,
 		publishedWidth:  width,
 		publishedHeight: height,
+		serverID:        newServerInstanceID(),
+		orderRevision:   1,
+		stateRevision:   1,
 		attachClients:   map[net.Conn]*attachClient{},
 		controls:        map[*controlClient]struct{}{},
 	}
@@ -5043,7 +5111,11 @@ func (s *muxServer) isOrchestratorMcpEnabled() bool {
 	s.mu.Lock()
 	sock := s.socketPath
 	override := s.orchestratorMcpOverride
+	forceDeny := s.orchestratorMcpForceDeny
 	s.mu.Unlock()
+	if forceDeny {
+		return false
+	}
 	if sock != "" {
 		if dir, err := orchestratorPolicyDirForSocket(sock); err == nil {
 			if enabled, exists := readOrchestratorMcpPolicy(dir); exists {
@@ -5057,17 +5129,32 @@ func (s *muxServer) isOrchestratorMcpEnabled() bool {
 	return orchestratorMcpEnabled(osEnvironSlice())
 }
 
-func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) {
-	v := enabled
+func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
 	s.mu.Lock()
 	sock := s.socketPath
-	s.orchestratorMcpOverride = &v
 	s.mu.Unlock()
 	if sock != "" {
-		if dir, err := orchestratorPolicyDirForSocket(sock); err == nil {
-			_ = writeOrchestratorMcpPolicy(dir, enabled)
+		dir, err := orchestratorPolicyDirForSocket(sock)
+		if err == nil {
+			err = writeOrchestratorMcpPolicy(dir, enabled)
+		}
+		if err != nil {
+			if !enabled {
+				v := false
+				s.mu.Lock()
+				s.orchestratorMcpForceDeny = true
+				s.orchestratorMcpOverride = &v
+				s.mu.Unlock()
+			}
+			return err
 		}
 	}
+	v := enabled
+	s.mu.Lock()
+	s.orchestratorMcpForceDeny = false
+	s.orchestratorMcpOverride = &v
+	s.mu.Unlock()
+	return nil
 }
 
 func readInitialEnvFile(path string) ([]string, error) {
@@ -5264,18 +5351,29 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		return err
 	}
 
+	reservedIDs, maxReservedID := reserveRestoreWindowIDs(restore.Windows)
+	if maxReservedID > 0 {
+		s.mu.Lock()
+		if maxReservedID > s.nextID {
+			s.nextID = maxReservedID
+		}
+		s.mu.Unlock()
+	}
+
 	var activeID string
 	var firstID string
 	var pendingRedraw []string
 	restored := 0
-	for _, state := range restore.Windows {
+	for i, state := range restore.Windows {
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
+		options.windowID = reservedIDs[i]
 		window, err := s.createWindow(options)
 		if err != nil && options.programResume != nil {
 			// The reported command could not start; restore the usual way
 			// instead of losing the window.
 			state.ProgramResume = nil
 			options = createWindowOptionsForRestore(state, restore.StartInYoloMode)
+			options.windowID = reservedIDs[i]
 			window, err = s.createWindow(options)
 		}
 		if err != nil {
@@ -5397,11 +5495,17 @@ func createWindowOptionsForRestore(
 	state restoreWindowState,
 	startInYoloMode bool,
 ) createWindowOptions {
+	var restoreOrchestratorMcp *bool
+	if state.OrchestratorMcpDisabled {
+		disabled := false
+		restoreOrchestratorMcp = &disabled
+	}
 	if isNativeAcpRestoreWindow(state) {
 		args, _ := nativeAcpWindowArguments(state.NativeAcpBridgeID)
 		agentTool := nativeAgentToolForProvider(state.NativeAcpProviderID)
 		return createWindowOptions{
 			name:                  firstNonEmptyString(state.Name, state.PaneTitle, "Native agent"),
+			pinned:                state.Pinned,
 			cwd:                   state.Cwd,
 			args:                  args,
 			paneTitle:             firstNonEmptyString(state.PaneTitle, state.Name),
@@ -5409,6 +5513,7 @@ func createWindowOptionsForRestore(
 			agentToolConfirmed:    agentTool != "",
 			nativeAcpBridgeID:     state.NativeAcpBridgeID,
 			nativeAcpProviderID:   state.NativeAcpProviderID,
+			orchestratorMcp:       restoreOrchestratorMcp,
 			cursorVisible:         state.CursorVisible,
 			cursorVisibilityKnown: state.CursorVisibilityKnown,
 			privateModes:          privateModesForRestore(state.PrivateModes),
@@ -5523,6 +5628,7 @@ func createWindowOptionsForRestore(
 	}
 	return createWindowOptions{
 		name:                      firstNonEmptyString(state.Name, state.PaneTitle, state.CurrentCommand, "shell"),
+		pinned:                    state.Pinned,
 		cwd:                       state.Cwd,
 		command:                   command,
 		env:                       env,
@@ -5538,6 +5644,7 @@ func createWindowOptionsForRestore(
 		agentSessionDir:           state.AgentSessionDir,
 		agentSessionPath:          state.AgentSessionPath,
 		agentSessionIdentityExact: state.AgentSessionIdentityExact,
+		orchestratorMcp:           restoreOrchestratorMcp,
 		cursorVisible:             state.CursorVisible,
 		cursorVisibilityKnown:     state.CursorVisibilityKnown,
 		privateModes:              privateModesForRestore(state.PrivateModes),
@@ -5568,7 +5675,9 @@ func isShellRestoreWindow(state restoreWindowState) bool {
 }
 
 type createWindowOptions struct {
+	windowID                  string
 	name                      string
+	pinned                    bool
 	cwd                       string
 	command                   string
 	args                      []string
@@ -5601,6 +5710,12 @@ type createWindowOptions struct {
 	// background creates the window without switching the active window when
 	// another window is already active.
 	background bool
+	// replaceOrder and activateOnlyIfNoActive let in-place restarts keep the
+	// replaced window's stable relative slot across overlapping restarts
+	// without stealing focus if the user switched to another window while the
+	// restart was in flight.
+	replaceOrder           uint64
+	activateOnlyIfNoActive bool
 }
 
 func newWindowAgentTool(
@@ -5653,6 +5768,9 @@ func (s *muxServer) createWindowWithStarter(
 	var replay []byte
 	var snapshots []windowSnapshot
 	var addedSnapshot *windowSnapshot
+	var serverID string
+	var orderRevision uint64
+	var stateRevision uint64
 	var foregroundProcessGroup int
 	var refreshPendingFocus bool
 	var refreshPendingResize bool
@@ -5754,7 +5872,9 @@ func (s *muxServer) createWindowWithStarter(
 	// orchestrator_mcp=false). Ordinary windows consult the host policy file
 	// dynamically at agent launch time, so live host toggles reach existing
 	// shells without restarting windows.
-	if options.orchestratorMcp != nil && !*options.orchestratorMcp {
+	orchestratorMcpDisabled := (options.orchestratorMcp != nil && !*options.orchestratorMcp) ||
+		!orchestratorMcpEnabled(options.env)
+	if orchestratorMcpDisabled {
 		env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "0")
 	}
 	if sessionName != "" {
@@ -5810,12 +5930,32 @@ func (s *muxServer) createWindowWithStarter(
 	s.windowWatchers.Add(2)
 	s.pendingWindowStarts.Done() // Transfer ownership to the watchers under s.mu.
 	s.idleShutdownDeferred = false
-	s.nextID++
+	windowID := ""
+	if num, ok := parseWindowIDNumber(options.windowID); ok &&
+		s.windowByIDLocked(fmt.Sprintf("@%d", num)) == nil {
+		windowID = fmt.Sprintf("@%d", num)
+		if num > s.nextID {
+			s.nextID = num
+		}
+	} else {
+		s.nextID++
+		windowID = fmt.Sprintf("@%d", s.nextID)
+	}
+	s.ensureWindowOrdersLocked()
+	windowOrder := options.replaceOrder
+	if windowOrder == 0 {
+		s.nextWindowOrder++
+		windowOrder = s.nextWindowOrder
+	} else if windowOrder > s.nextWindowOrder {
+		s.nextWindowOrder = windowOrder
+	}
 	window := &muxWindow{
 		agentSessionWatch:         sessionWatch,
-		id:                        fmt.Sprintf("@%d", s.nextID),
+		id:                        windowID,
 		envToken:                  windowEnvToken,
 		index:                     len(s.windows),
+		order:                     windowOrder,
+		pinned:                    options.pinned,
 		name:                      name,
 		cwd:                       cwd,
 		command:                   filepath.Base(cmd.Path),
@@ -5829,6 +5969,7 @@ func (s *muxServer) createWindowWithStarter(
 		agentSessionIdentityExact: options.agentSessionIdentityExact,
 		nativeAcpBridgeID:         options.nativeAcpBridgeID,
 		nativeAcpProviderID:       options.nativeAcpProviderID,
+		orchestratorMcpDisabled:   orchestratorMcpDisabled,
 		foregroundPid:             proc.Pid(),
 		foregroundCommand:         filepath.Base(cmd.Path),
 		foregroundCommandPid:      proc.Pid(),
@@ -5847,6 +5988,7 @@ func (s *muxServer) createWindowWithStarter(
 		proc:                      proc,
 		history:                   append([]byte(nil), options.history...),
 		historyGraphemeClusterOff: options.historyGraphemeClusterOff,
+		createdAt:                 time.Now(),
 		lastActivity:              time.Now(),
 		cursorVisible:             cursorVisible,
 		cursorVisibilityKnown:     options.cursorVisibilityKnown,
@@ -5868,14 +6010,28 @@ func (s *muxServer) createWindowWithStarter(
 			accepted: 1,
 		}}
 	}
-	s.windows = append(s.windows, window)
+	if options.replaceOrder != 0 {
+		pos := len(s.windows)
+		for i, candidate := range s.windows {
+			if candidate.order > window.order {
+				pos = i
+				break
+			}
+		}
+		s.windows = append(s.windows, nil)
+		copy(s.windows[pos+1:], s.windows[pos:])
+		s.windows[pos] = window
+	} else {
+		s.windows = append(s.windows, window)
+	}
+	s.normalizeWindowPartitionLocked()
 	// The pty started with the cell size known then; a client may have
 	// reported another one while the program was starting.
 	if window.setCellPixelSize(s.cellWidthPx, s.cellHeightPx) {
 		window.reportCellPixelSize()
 	}
-	selectWindow := !options.background || s.activeID == ""
-	if selectWindow {
+	shouldActivate := !(options.background || options.activateOnlyIfNoActive) || s.activeID == ""
+	if shouldActivate {
 		if s.activeID != "" && s.activeID != window.id {
 			s.lastActiveID = s.activeID
 		}
@@ -5888,29 +6044,34 @@ func (s *muxServer) createWindowWithStarter(
 		s.enforceGlobalKittyImageBudgetLocked()
 	}
 	var imageFollowUp []byte
-	if selectWindow {
+	if shouldActivate {
 		s.clearAlertsLocked(window.id)
 		replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(window, nil)
 		foregroundProcessGroup = window.foregroundProcessGroupLocked()
+	}
+	serverID = s.serverIDLocked()
+	orderRevision = s.bumpOrderRevisionLocked()
+	stateRevision = s.stateRevisionLocked()
+	snapshots = s.snapshotsLocked()
+	addedSnapshot = snapshotByID(snapshots, window.id)
+	if shouldActivate {
 		refreshPendingFocus =
 			s.pendingFocusRefreshConn != nil &&
 				s.pendingFocusRefreshConn == s.attachConn
 		refreshPendingResize =
 			s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0
 	}
-	snapshots = s.snapshotsLocked()
-	addedSnapshot = snapshotByID(snapshots, window.id)
 	s.mu.Unlock()
 
 	// attachMu has been held since before activation, as in
 	// selectWindowWithSkip, so a concurrent selection cannot publish another
 	// window's screen between this activation and its replay.
 	redrew := false
-	if selectWindow {
+	if shouldActivate {
 		redrew = s.broadcastAttachReplayAndResizeLocked(replay, imageFollowUp, window)
 	}
 	s.attachMu.Unlock()
-	if selectWindow && (refreshPendingFocus || refreshPendingResize) {
+	if shouldActivate && (refreshPendingFocus || refreshPendingResize) {
 		s.refreshPendingClientViewport(refreshPendingFocus, refreshPendingResize)
 	}
 	if redrew {
@@ -5933,20 +6094,29 @@ func (s *muxServer) createWindowWithStarter(
 		s.markWindowClosed(window.id)
 	}()
 	s.broadcast(controlResponse{
-		Type:    "window_added",
-		Session: s.session,
-		Window:  addedSnapshot,
+		Type:          "window_added",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        addedSnapshot,
 	})
 	s.broadcast(controlResponse{
-		Type:    "window_list",
-		Session: s.session,
-		Windows: snapshots,
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
 	})
-	if selectWindow {
+	if shouldActivate {
 		s.broadcast(controlResponse{
-			Type:    "active_window_changed",
-			Session: s.session,
-			Windows: snapshots,
+			Type:          "active_window_changed",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Windows:       snapshots,
 		})
 	}
 	return window, nil
@@ -6033,6 +6203,7 @@ type windowInjectedInput struct {
 	bracketedPaste bool
 	submit         bool
 	submitDelay    time.Duration
+	orchestrator   bool
 	onDone         func(error)
 }
 
@@ -6130,7 +6301,7 @@ func (s *muxServer) enqueueWindowInjectedInput(
 	bracketedPaste bool,
 	onDone func(error),
 ) error {
-	return s.enqueueWindowInjectedInputWithSubmit(windowID, data, bracketedPaste, false, 0, onDone)
+	return s.enqueueWindowInjectedInputWithSubmit(windowID, data, bracketedPaste, false, 0, false, onDone)
 }
 
 func (s *muxServer) enqueueWindowInjectedInputWithSubmit(
@@ -6139,6 +6310,7 @@ func (s *muxServer) enqueueWindowInjectedInputWithSubmit(
 	bracketedPaste bool,
 	submit bool,
 	submitDelay time.Duration,
+	orchestrator bool,
 	onDone func(error),
 ) error {
 	s.mu.Lock()
@@ -6169,6 +6341,7 @@ func (s *muxServer) enqueueWindowInjectedInputWithSubmit(
 		bracketedPaste: bracketedPaste,
 		submit:         submit,
 		submitDelay:    submitDelay,
+		orchestrator:   orchestrator,
 		onDone:         onDone,
 	})
 	q.pendingBytes += len(copied)
@@ -6199,14 +6372,20 @@ func (s *muxServer) drainWindowInjectedInput(window *muxWindow) {
 		q.pendingBytes -= len(item.data)
 		q.mu.Unlock()
 		var err error
-		if len(item.data) > 0 {
+		if item.orchestrator && !s.isOrchestratorMcpEnabled() {
+			err = errors.New(orchestratorMcpDisabledErrMsg)
+		} else if len(item.data) > 0 {
 			err = s.writeWindowInput(window.id, item.data, item.bracketedPaste)
 		}
 		if err == nil && item.submit {
 			if item.submitDelay > 0 {
 				time.Sleep(item.submitDelay)
 			}
-			err = s.writeWindowInput(window.id, []byte("\r"), false)
+			if item.orchestrator && !s.isOrchestratorMcpEnabled() {
+				err = errors.New(orchestratorMcpDisabledErrMsg)
+			} else {
+				err = s.writeWindowInput(window.id, []byte("\r"), false)
+			}
 		}
 		if item.onDone != nil {
 			item.onDone(err)
@@ -6395,23 +6574,25 @@ func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
 	before := window.broadcastIdentityLocked()
 	s.mu.Unlock()
 	s.refreshProcessMetadata(window.id)
-	var snapshot *windowSnapshot
 	s.mu.Lock()
 	window.metadataRefreshInFlight = false
-	if s.windowByIDLocked(window.id) == window && !window.closed &&
+	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
 		window.broadcastIdentityLocked() != before {
 		snap := s.snapshotLocked(window)
-		snapshot = &snap
+		serverID := s.serverIDLocked()
+		orderRevision := s.orderRevisionLocked()
+		stateRevision := s.bumpStateRevisionLocked()
 		window.lastBroadcast = time.Now()
-	}
-	s.mu.Unlock()
-	if snapshot != nil {
-		s.broadcast(controlResponse{
-			Type:    "window_updated",
-			Session: s.session,
-			Window:  snapshot,
+		s.broadcastLocked(controlResponse{
+			Type:          "window_updated",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Window:        &snap,
 		})
 	}
+	s.mu.Unlock()
 }
 
 func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
@@ -6426,7 +6607,7 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	var shouldWrite bool
 	var refreshPendingFocus bool
 	var refreshPendingResize bool
-	var snapshot *windowSnapshot
+	var shouldBroadcastUpdate bool
 	var maxAttachSequence uint64
 	var outputGeneration uint64
 	now := time.Now()
@@ -6610,8 +6791,7 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		window.notificationOscSeq != wasNotificationOscSeq ||
 		window.lastBroadcast.IsZero() ||
 		now.Sub(window.lastBroadcast) >= windowUpdateMinInterval {
-		snap := s.snapshotLocked(window)
-		snapshot = &snap
+		shouldBroadcastUpdate = true
 		window.lastBroadcast = now
 	}
 	if shouldWrite {
@@ -6760,16 +6940,24 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 			s.pendingResizeWidth > 0 &&
 				s.pendingResizeHeight > 0 &&
 				terminalViewportTransitionSafe(window)
+		if shouldBroadcastUpdate && !s.closed {
+			snap := s.snapshotLocked(window)
+			serverID := s.serverIDLocked()
+			orderRevision := s.orderRevisionLocked()
+			stateRevision := s.bumpStateRevisionLocked()
+			window.lastBroadcast = time.Now()
+			s.broadcastLocked(controlResponse{
+				Type:          "window_updated",
+				Session:       s.session,
+				ServerID:      serverID,
+				OrderRevision: orderRevision,
+				StateRevision: stateRevision,
+				Window:        &snap,
+			})
+		}
 	}
 	s.mu.Unlock()
 
-	if snapshot != nil {
-		s.broadcast(controlResponse{
-			Type:    "window_updated",
-			Session: s.session,
-			Window:  snapshot,
-		})
-	}
 	if refreshPendingFocus || refreshPendingResize {
 		s.refreshPendingClientViewport(refreshPendingFocus, refreshPendingResize)
 	}
@@ -6959,6 +7147,16 @@ func (s *muxServer) markWindowClosed(windowID string) {
 		s.attachMu.Unlock()
 		return
 	}
+	if window.restarting {
+		window.exitedDuringRestart = true
+		windowPty = window.pty
+		s.mu.Unlock()
+		s.attachMu.Unlock()
+		if windowPty != nil {
+			_ = window.closePty(windowPty)
+		}
+		return
+	}
 	s.retireWindowLocked(window)
 	if s.lastActiveID == windowID {
 		s.lastActiveID = ""
@@ -7007,6 +7205,9 @@ func (s *muxServer) markWindowClosed(windowID string) {
 		}
 	}
 	s.refreshWindowVisibilityLocked()
+	serverID := s.serverIDLocked()
+	orderRevision := s.bumpOrderRevisionLocked()
+	stateRevision := s.stateRevisionLocked()
 	snapshots := s.snapshotsLocked()
 	s.notePushWindowClosed(windowID, nativeAcpBridgeID)
 	// Commit an idle shutdown under the same lock that retired the last
@@ -7034,20 +7235,29 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	}
 
 	s.broadcast(controlResponse{
-		Type:    "window_removed",
-		Session: s.session,
-		Window:  &windowSnapshot{ID: windowID},
+		Type:          "window_removed",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        &windowSnapshot{ID: windowID},
 	})
 	s.broadcast(controlResponse{
-		Type:    "window_list",
-		Session: s.session,
-		Windows: snapshots,
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
 	})
 	if activeChanged {
 		s.broadcast(controlResponse{
-			Type:    "active_window_changed",
-			Session: s.session,
-			Windows: snapshots,
+			Type:          "active_window_changed",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Windows:       snapshots,
 		})
 		if redrew {
 			signalForegroundResize(foregroundProcessGroup)
@@ -9015,7 +9225,10 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 
 func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello controlMessage) {
 	if hello.OrchestratorMcp != nil {
-		s.setOrchestratorMcpEnabled(*hello.OrchestratorMcp)
+		if err := s.setOrchestratorMcpEnabled(*hello.OrchestratorMcp); err != nil {
+			_ = conn.Close()
+			return
+		}
 	}
 	var foregroundProcessGroup int
 	var redrawWindow *muxWindow
@@ -9245,23 +9458,32 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 	}
 	s.controls[client] = struct{}{}
 	attachCount := len(s.attachClients)
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.stateRevisionLocked()
 	initialWindows := s.snapshotsLocked()
 	// Enqueue hello and the initial window_list while still holding s.mu so
 	// neither a concurrent broadcast nor the background metadata refresh below
 	// can queue a newer window_updated ahead of this cached list.
 	client.send(controlResponse{
-		Type:         "hello",
-		Status:       "ok",
-		Version:      monkeyMuxVersion,
-		Session:      s.session,
-		Capabilities: capabilities,
-		AttachCount:  attachCount,
+		Type:          "hello",
+		Status:        "ok",
+		Version:       monkeyMuxVersion,
+		Session:       s.session,
+		ServerID:      serverID,
+		Capabilities:  capabilities,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		AttachCount:   attachCount,
 	})
 	client.send(controlResponse{
-		Type:    "window_list",
-		Status:  "ok",
-		Session: s.session,
-		Windows: initialWindows,
+		Type:          "window_list",
+		Status:        "ok",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       initialWindows,
 	})
 	if s.listener != nil {
 		s.triggerBackgroundMetadataRefreshLocked()
@@ -9304,7 +9526,10 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, errors.New("missing orchestratorMcp flag"))
 			return
 		}
-		s.setOrchestratorMcpEnabled(*request.OrchestratorMcp)
+		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+			client.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
+			return
+		}
 		client.send(controlResponse{
 			ID:      request.ID,
 			Type:    "orchestrator_mcp_updated",
@@ -9320,18 +9545,28 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		})
 	case "list_windows":
 		respond := func() {
+			s.refreshAllProcessMetadataAndBroadcastChanges()
 			callerID := ""
 			if request.WindowToken != "" {
 				callerID = s.windowIDForToken(request.WindowToken)
 			}
+			s.mu.Lock()
+			windows := s.snapshotsLocked()
+			serverID := s.serverIDLocked()
+			rev := s.orderRevisionLocked()
+			stateRev := s.stateRevisionLocked()
 			client.send(controlResponse{
 				ID:             request.ID,
 				Type:           "window_list",
 				Status:         "ok",
 				Session:        s.session,
-				Windows:        s.snapshots(),
+				ServerID:       serverID,
+				OrderRevision:  rev,
+				StateRevision:  stateRev,
+				Windows:        windows,
 				CallerWindowID: callerID,
 			})
+			s.mu.Unlock()
 		}
 		if client != nil && client.conn != nil {
 			go respond()
@@ -9368,12 +9603,22 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, err)
 			return
 		}
+		s.refreshWindowProcessMetadataAndBroadcast(window)
+		s.mu.Lock()
+		snap := s.snapshotLocked(window)
+		serverID := s.serverIDLocked()
+		rev := s.orderRevisionLocked()
+		stateRev := s.stateRevisionLocked()
+		s.mu.Unlock()
 		client.send(controlResponse{
-			ID:      request.ID,
-			Type:    "window_created",
-			Status:  "ok",
-			Session: s.session,
-			Window:  ptrWindowSnapshot(s.snapshot(window)),
+			ID:            request.ID,
+			Type:          "window_created",
+			Status:        "ok",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: rev,
+			StateRevision: stateRev,
+			Window:        ptrWindowSnapshot(snap),
 		})
 	case "rename_window":
 		id := request.WindowID
@@ -9425,6 +9670,10 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		} else {
 			respond()
 		}
+	case "pin_window":
+		s.handlePinWindowRequest(client, request)
+	case "move_window":
+		s.handleMoveWindowRequest(client, request)
 	case "select_window":
 		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
@@ -9495,6 +9744,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if shouldShutdown {
 			go s.closeIfIdle()
 		}
+	case "restart_window":
+		client.restartWindowAsync(s, request)
 	case attachDeliveredRequest:
 		// A client reports after every write to its terminal, so this is not
 		// answered: the reply would only be read and dropped. Mark it
@@ -9653,6 +9904,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				request.BracketedPaste,
 				request.Submit,
 				submitDelay,
+				request.Orchestrator,
 				func(err error) {
 					if err != nil {
 						client.sendError(request, err)
@@ -9672,6 +9924,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			request.BracketedPaste,
 			request.Submit,
 			submitDelay,
+			request.Orchestrator,
 			func(err error) { done <- err },
 		); err != nil {
 			client.sendError(request, err)
@@ -10024,8 +10277,14 @@ func offerAgentHandoff(bridge *acpBridge) {
 }
 
 func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage) {
+	if !request.Orchestrator && request.OrchestratorMcp != nil {
+		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+			c.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
+			return
+		}
+	}
 	commandKey := fmt.Sprintf("%s/acp/%d", request.ID, time.Now().UnixNano())
-	ctx, cancel := context.WithTimeout(context.Background(), socketTimeout)
+	ctx, cancel := context.WithCancel(context.Background())
 	if !c.trackCommand(commandKey, cancel) {
 		cancel()
 		c.sendError(request, errRunCommandClientClosed)
@@ -10034,15 +10293,20 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 	go func() {
 		defer c.untrackCommand(commandKey)
 		defer cancel()
+		if handled, err := c.replaceAcpBridgeWindow(ctx, s, request); handled {
+			if err != nil {
+				c.sendError(request, err)
+			}
+			return
+		}
 		s.mu.Lock()
 		muxSession := s.session
 		muxSocket := s.socketPath
 		s.mu.Unlock()
-		if !request.Orchestrator && request.OrchestratorMcp != nil {
-			s.setOrchestratorMcpEnabled(*request.OrchestratorMcp)
-		}
+		startCtx, startCancel := context.WithTimeout(ctx, socketTimeout)
+		defer startCancel()
 		bridge, err := startAcpBridgeInProcess(
-			ctx,
+			startCtx,
 			request.ProviderID,
 			request.Provider,
 			request.Command,
@@ -10070,6 +10334,11 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 		if windowName == "" {
 			windowName = request.Provider
 		}
+		var windowOrchestratorMcp *bool
+		if request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp {
+			disabled := false
+			windowOrchestratorMcp = &disabled
+		}
 		window, err := s.createWindow(createWindowOptions{
 			name:                windowName,
 			cwd:                 request.Cwd,
@@ -10077,6 +10346,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			background:          request.Background,
 			nativeAcpBridgeID:   bridgeID,
 			nativeAcpProviderID: request.ProviderID,
+			orchestratorMcp:     windowOrchestratorMcp,
 		})
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)
@@ -10265,11 +10535,17 @@ func (s *muxServer) broadcastLocked(response controlResponse) {
 // refresh, ensuring no newer window_updated can be queued ahead of it.
 func (s *muxServer) broadcastWindowListCached(eventType string) {
 	s.mu.Lock()
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.stateRevisionLocked()
 	snaps := s.snapshotsLocked()
 	s.broadcastLocked(controlResponse{
-		Type:    eventType,
-		Session: s.session,
-		Windows: snaps,
+		Type:          eventType,
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snaps,
 	})
 	if !s.closed && s.listener != nil {
 		s.triggerBackgroundMetadataRefreshLocked()
@@ -10320,27 +10596,39 @@ func (s *muxServer) refreshAllProcessMetadataAndBroadcastChanges() {
 	windows := append([]*muxWindow(nil), s.windows...)
 	s.mu.Unlock()
 	for _, window := range windows {
-		s.mu.Lock()
-		if s.closed || window.closed {
-			s.mu.Unlock()
-			continue
-		}
-		before := window.broadcastIdentityLocked()
-		s.mu.Unlock()
-
-		s.refreshProcessMetadata(window.id)
-
-		s.mu.Lock()
-		if !s.closed && !window.closed && window.broadcastIdentityLocked() != before {
-			snap := s.snapshotLocked(window)
-			s.broadcastLocked(controlResponse{
-				Type:    "window_updated",
-				Session: s.session,
-				Window:  &snap,
-			})
-		}
-		s.mu.Unlock()
+		s.refreshWindowProcessMetadataAndBroadcast(window)
 	}
+}
+
+func (s *muxServer) refreshWindowProcessMetadataAndBroadcast(window *muxWindow) {
+	s.mu.Lock()
+	if s.closed || window == nil || window.closed {
+		s.mu.Unlock()
+		return
+	}
+	before := window.broadcastIdentityLocked()
+	s.mu.Unlock()
+
+	s.refreshProcessMetadata(window.id)
+
+	s.mu.Lock()
+	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
+		window.broadcastIdentityLocked() != before {
+		snap := s.snapshotLocked(window)
+		serverID := s.serverIDLocked()
+		orderRevision := s.orderRevisionLocked()
+		stateRevision := s.bumpStateRevisionLocked()
+		window.lastBroadcast = time.Now()
+		s.broadcastLocked(controlResponse{
+			Type:          "window_updated",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Window:        &snap,
+		})
+	}
+	s.mu.Unlock()
 }
 
 func (s *muxServer) snapshotsLocked() []windowSnapshot {
@@ -10383,49 +10671,7 @@ func (s *muxServer) restoreSnapshotWithResumeCandidates() (
 		if window.closed {
 			continue
 		}
-		state := restoreWindowState{
-			ID:                        window.id,
-			Index:                     window.index,
-			Name:                      window.name,
-			Cwd:                       window.cwd,
-			CurrentCommand:            window.currentCommandLocked(),
-			LaunchCommand:             window.launchCommand,
-			RestoreCommand:            window.restoreCommand,
-			PanePid:                   window.metadataProcessIDLocked(),
-			PaneTitle:                 window.paneTitle,
-			AgentTool:                 window.agentToolLocked(),
-			AgentToolConfirmed:        window.agentToolConfirmedLocked(),
-			AgentSessionID:            window.agentSessionID,
-			AgentSessionDir:           window.agentSessionDir,
-			AgentSessionPath:          window.agentSessionPath,
-			AgentSessionIdentityExact: window.agentSessionIdentityExact,
-			NativeAcpBridgeID:         window.nativeAcpBridgeID,
-			NativeAcpProviderID:       window.nativeAcpProviderID,
-			LastActivityEpochSeconds:  window.lastActivity.Unix(),
-			CursorVisible:             window.cursorVisible,
-			CursorVisibilityKnown:     window.cursorVisibilityKnown,
-			PrivateModes:              copyPrivateModes(window.privateModes),
-			TerminalProgress:          copyTerminalProgressSnapshot(window.terminalProgress),
-			InsertModeEnabled:         window.insertModeEnabled,
-			InsertModeKnown:           window.insertModeKnown,
-			ApplicationKeypadEnabled:  window.applicationKeypadEnabled,
-			ApplicationKeypadKnown:    window.applicationKeypadKnown,
-			Active:                    s.activeID == window.id,
-		}
-		s.snapshotAgentIdentityLocked(window, &state)
-		if isShellRestoreWindow(state) && len(window.history) > 0 {
-			tail, historyStart := window.historyTailWithParserLocked()
-			history := terminalHistoryAtGroundBoundaries(tail, historyStart)
-			if len(history) > 0 {
-				state.HistoryBase64 = base64.StdEncoding.EncodeToString(history)
-				state.HistoryStartsAtGround = true
-				skipped := advanceReplayStartToTerminalGround(tail, 0, historyStart)
-				screen := window.screenLocked()
-				state.HistoryGraphemeClusterOff = !screen.GraphemeClusterAt(
-					screen.Written() - int64(len(tail)-skipped),
-				)
-			}
-		}
+		state := s.restoreWindowStateLocked(window)
 		if candidates := window.programResumeCandidatesLocked(); len(candidates) > 0 {
 			resumes[len(restore.Windows)] = candidates
 		}
@@ -10451,6 +10697,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		Index:                     window.index,
 		Name:                      window.name,
 		Active:                    s.activeID == window.id,
+		Pinned:                    window.pinned,
 		Notifications:             copyPendingWindowOscNotifications(window.notificationOscs),
 		CurrentCommand:            window.currentCommandLocked(),
 		CurrentPath:               window.cwd,
@@ -10465,6 +10712,8 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		AgentSessionPath:          window.agentSessionPath,
 		AgentSessionIdentityExact: window.agentSessionIdentityExact,
 		AgentSessionTitle:         window.agentSessionTitle,
+		AgentVersion:              window.agentVersion,
+		AgentResumable:            window.agentResumableSnapshotLocked(),
 		NativeAcpBridgeID:         window.nativeAcpBridgeID,
 		NativeAcpProviderID:       window.nativeAcpProviderID,
 		NativeAcpSessionID:        window.nativeAcpSessionID,
@@ -10755,6 +11004,7 @@ func (s *muxServer) selectWindowWithoutReplay(windowID string) error {
 	}
 	window.alert = false
 	window.notificationOscs = nil
+	s.bumpStateRevisionLocked()
 	s.mu.Unlock()
 	s.attachMu.Unlock()
 	s.broadcastWindowListCached("active_window_changed")
@@ -10854,6 +11104,7 @@ func (s *muxServer) selectWindowWithSkip(
 	}
 	window.alert = false
 	window.notificationOscs = nil
+	s.bumpStateRevisionLocked()
 	s.pendingFocusRefreshConn = nil
 	s.pendingResizeWidth = 0
 	s.pendingResizeHeight = 0
@@ -11012,6 +11263,9 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	windowPty = window.pty
 	s.reindexWindowsLocked()
 	s.refreshWindowVisibilityLocked()
+	serverID := s.serverIDLocked()
+	orderRevision := s.bumpOrderRevisionLocked()
+	stateRevision := s.stateRevisionLocked()
 	snapshots = s.snapshotsLocked()
 	shouldShutdown = openCount <= 1 || len(snapshots) == 0
 	s.mu.Unlock()
@@ -11033,20 +11287,29 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	s.notePushWindowClosed(windowID, nativeAcpBridgeID)
 
 	s.broadcast(controlResponse{
-		Type:    "window_removed",
-		Session: s.session,
-		Window:  &windowSnapshot{ID: windowID},
+		Type:          "window_removed",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        &windowSnapshot{ID: windowID},
 	})
 	s.broadcast(controlResponse{
-		Type:    "window_list",
-		Session: s.session,
-		Windows: snapshots,
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
 	})
 	if activeChanged {
 		s.broadcast(controlResponse{
-			Type:    "active_window_changed",
-			Session: s.session,
-			Windows: snapshots,
+			Type:          "active_window_changed",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Windows:       snapshots,
 		})
 		if redrew {
 			signalForegroundResize(foregroundProcessGroup)
@@ -17919,6 +18182,8 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 		agentSessionPath:          w.agentSessionPath,
 		agentSessionIdentityExact: w.agentSessionIdentityExact,
 		agentSessionTitle:         w.agentSessionTitle,
+		agentVersion:              w.agentVersion,
+		agentResumable:            w.agentResumableLocked(),
 		nativeAcpBridgeID:         w.nativeAcpBridgeID,
 		nativeAcpProviderID:       w.nativeAcpProviderID,
 		nativeAcpSessionID:        w.nativeAcpSessionID,
@@ -17948,6 +18213,14 @@ func (s *muxServer) refreshAllProcessMetadata() {
 }
 
 func (s *muxServer) refreshProcessMetadata(windowID string) {
+	s.refreshProcessMetadataWithForce(windowID, false)
+}
+
+func (s *muxServer) refreshProcessMetadataForce(windowID string) {
+	s.refreshProcessMetadataWithForce(windowID, true)
+}
+
+func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool) {
 	s.mu.Lock()
 	if windowID == "" {
 		windowID = s.activeID
@@ -17955,7 +18228,7 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	w := s.windowByIDLocked(windowID)
 	now := time.Now()
 	if w == nil || w.closed || w.pty == nil ||
-		(!w.lastProcessMetadataRefresh.IsZero() &&
+		(!force && !w.lastProcessMetadataRefresh.IsZero() &&
 			now.Sub(w.lastProcessMetadataRefresh) < processMetadataInterval) {
 		s.mu.Unlock()
 		return
@@ -17972,10 +18245,26 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	sessionID := w.agentSessionID
 	boundSessionID := sessionID
 	sessionPath := w.agentSessionPath
+	sessionAssigned := w.agentSessionAssigned
+	sessionIdentityExact := w.agentSessionIdentityExact
 	bridgeID := w.nativeAcpBridgeID
+	windowCreatedAt := w.createdAt
+	procPid := 0
+	if process != nil {
+		procPid = process.Pid()
+	}
+	prevVersionProbed := w.agentVersionProbed
+	prevVersionTool := w.agentVersionTool
+	prevVersionPid := w.agentVersionPid
+	prevVersionStarted := w.agentVersionStarted
+	prevVersionImage := w.agentVersionImage
+	prevStartRefresh := w.lastProcessStartRefresh
+	prevPersistedKey := w.agentSessionPersistedKey
+	prevPersisted := w.agentSessionPersisted
 	// Skip exec'ing `ps` when the foreground process group is unchanged and we
 	// already know its command, rechecking periodically for exec-in-place.
-	needCommandLookup := wasInitialRefresh ||
+	needCommandLookup := force ||
+		wasInitialRefresh ||
 		pgrp <= 0 ||
 		pgrp != w.foregroundCommandPid ||
 		w.foregroundCommand == "" ||
@@ -17986,16 +18275,93 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 
 	command := existingCommand
 	if needCommandLookup {
-		command = commandNameForProcessGroup(pgrp)
+		if force {
+			command = commandNameForProcessGroupWithProcesses(pgrp, refreshCachedProcessTable(now))
+		} else {
+			command = commandNameForProcessGroup(pgrp)
+		}
 	}
 	tool := identity.agentTool
 	if bridgeID == "" && command != "" {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
 	}
+	versionTool := tool
+	if bridgeID == "" && command != "" &&
+		agentToolFromCommandName(command) == "" &&
+		!isGenericRuntimeCommandName(command) {
+		versionTool = ""
+	}
 	sessionTitle := w.readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID, now)
-	if sessions := agentRegistry[tool].sessions; bridgeID == "" && sessionID == "" && sessions != nil && sessions.periodicFallback != nil && pgrp > 0 {
-		if started := processStartedAtForMetadata(pgrp); !started.IsZero() {
-			sessionID = sessions.periodicFallback(identity.cwd, started)
+	var pidStarted time.Time
+	var pidImage string
+	sessions := agentRegistry[tool].sessions
+	needPeriodicFallback := bridgeID == "" &&
+		tool != "" &&
+		sessionID == "" &&
+		sessions != nil &&
+		sessions.periodicFallback != nil &&
+		pgrp > 0
+	needStartLookup := false
+	if bridgeID == "" && (versionTool != "" || needPeriodicFallback) && pgrp > 0 {
+		needStartLookup = (versionTool != "" && (!prevVersionProbed ||
+			prevVersionTool != versionTool ||
+			prevVersionPid != pgrp ||
+			prevStartRefresh.IsZero() ||
+			now.Sub(prevStartRefresh) >= processCommandRecheckInterval)) ||
+			(needPeriodicFallback && prevVersionStarted.IsZero())
+		if !needStartLookup {
+			pidStarted = prevVersionStarted
+			pidImage = prevVersionImage
+		} else {
+			pidStarted = processStartedAtForMetadata(pgrp)
+			if pidStarted.IsZero() && pgrp == procPid {
+				pidStarted = windowCreatedAt
+			}
+			if versionTool != "" {
+				pidImage = processImageIdentityForMetadata(pgrp)
+			}
+		}
+	}
+	if needPeriodicFallback && !pidStarted.IsZero() {
+		sessionID = sessions.periodicFallback(identity.cwd, pidStarted)
+	}
+	var probedVersion string
+	shouldUpdateVersion := false
+	if bridgeID == "" {
+		if versionTool == "" || pgrp <= 0 {
+			shouldUpdateVersion = prevVersionProbed || prevVersionTool != "" || prevVersionPid != 0
+		} else {
+			sameProcess := prevVersionProbed &&
+				prevVersionTool == versionTool &&
+				prevVersionPid == pgrp &&
+				prevVersionStarted.Equal(pidStarted)
+			// An exec-in-place upgrade preserves PID and start timestamp but
+			// changes the running executable or script identity. Ignore a
+			// script-path drop alone (when a runtime like Node overwrites its
+			// cmdline via process.title without replacing the executable).
+			imageChanged := sameProcess &&
+				prevVersionImage != "" &&
+				pidImage != "" &&
+				prevVersionImage != pidImage &&
+				!strings.HasPrefix(prevVersionImage, pidImage+"\x00")
+			if !sameProcess || imageChanged {
+				versionRefTime := pidStarted
+				if imageChanged {
+					versionRefTime = now
+				}
+				probedVersion = detectRunningAgentVersionForMetadata(versionTool, pgrp, versionRefTime, command)
+				shouldUpdateVersion = true
+			}
+		}
+	}
+	persistedKey := ""
+	persistedChecked := false
+	persistedExists := false
+	if bridgeID == "" && tool != "" && sessionID != "" && sessionAssigned && !sessionIdentityExact {
+		persistedKey = tool + "\x00" + sessionID
+		if !prevPersisted || prevPersistedKey != persistedKey {
+			persistedChecked = true
+			persistedExists = agentSessionExistsInStore(tool, sessionID)
 		}
 	}
 
@@ -18024,6 +18390,36 @@ func (s *muxServer) refreshProcessMetadata(windowID string) {
 	if w.agentSessionID == "" && sessionID != "" && s.allowAgentSessionFallbackLocked(w, tool, sessionID) {
 		w.agentSessionID = sessionID
 		w.agentSessionIdentityExact = true
+	}
+	if shouldUpdateVersion {
+		if versionTool == "" || pgrp <= 0 {
+			w.agentVersion = ""
+			w.agentVersionTool = ""
+			w.agentVersionPid = 0
+			w.agentVersionStarted = time.Time{}
+			w.agentVersionImage = ""
+			w.agentVersionProbed = false
+			w.lastProcessStartRefresh = time.Time{}
+		} else {
+			w.agentVersion = probedVersion
+			w.agentVersionTool = versionTool
+			w.agentVersionPid = pgrp
+			w.agentVersionStarted = pidStarted
+			w.agentVersionImage = pidImage
+			w.agentVersionProbed = true
+			if needStartLookup {
+				w.lastProcessStartRefresh = now
+			}
+		}
+	} else if needStartLookup && bridgeID == "" && versionTool != "" && pgrp > 0 {
+		if w.agentVersionImage == "" && pidImage != "" {
+			w.agentVersionImage = pidImage
+		}
+		w.lastProcessStartRefresh = now
+	}
+	if persistedChecked && w.agentSessionID == sessionID && w.agentToolLocked() == tool {
+		w.agentSessionPersisted = persistedExists
+		w.agentSessionPersistedKey = persistedKey
 	}
 }
 
@@ -18090,10 +18486,13 @@ func (w *muxWindow) focusModeActiveLocked() bool {
 }
 
 func commandNameForProcessGroup(pgrp int) string {
+	return commandNameForProcessGroupWithProcesses(pgrp, cachedProcessTable(time.Now()))
+}
+
+func commandNameForProcessGroupWithProcesses(pgrp int, processes map[int]processInfo) string {
 	if pgrp <= 0 {
 		return ""
 	}
-	processes := cachedProcessTable(time.Now())
 	info := processes[pgrp]
 	directCommand := commandNameFromProcessFields(info.comm, info.args)
 	if directCommand != "" &&
@@ -19675,13 +20074,19 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			continue
 		}
 		snapshot := s.snapshotLocked(window)
+		serverID := s.serverIDLocked()
+		orderRevision := s.orderRevisionLocked()
+		stateRevision := s.bumpStateRevisionLocked()
 		window.lastBroadcast = time.Now()
-		s.mu.Unlock()
-		s.broadcast(controlResponse{
-			Type:    "window_updated",
-			Session: s.session,
-			Window:  &snapshot,
+		s.broadcastLocked(controlResponse{
+			Type:          "window_updated",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Window:        &snapshot,
 		})
+		s.mu.Unlock()
 	}
 	return true
 }

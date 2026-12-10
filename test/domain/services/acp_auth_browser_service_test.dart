@@ -142,7 +142,11 @@ final class _AuthTestConnector implements AcpBridgeConnector {
   ) async => throw UnimplementedError();
 
   @override
-  Future<void> stopBridge(int hostId, String bridgeId) async {}
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {}
 
   @override
   AcpBridgeSession connect({

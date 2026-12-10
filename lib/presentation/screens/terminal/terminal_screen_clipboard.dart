@@ -470,6 +470,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   /// Pastes the clipboard into the terminal. [promptText], when given, is
   /// pasted instead of the clipboard, through the same review.
   Future<void> _pasteClipboard({String? promptText}) async {
+    if (_isRestartingActiveTerminalWindow) return;
     var inputGeneration = _terminalUserInputGeneration;
     // Whatever path the paste takes, it goes only where it was asked for.
     final inputTarget = _terminalInputTarget;
@@ -839,6 +840,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   }
 
   Future<void> _pastePickedMedia() async {
+    if (_isRestartingActiveTerminalWindow) return;
     unawaited(
       ref
           .read(telemetryServiceProvider)
@@ -868,6 +870,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   }
 
   Future<void> _pastePickedFiles() async {
+    if (_isRestartingActiveTerminalWindow) return;
     unawaited(
       ref
           .read(telemetryServiceProvider)
@@ -1737,6 +1740,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   Future<void> _pasteKeyboardToolbarSnippet(
     KeyboardToolbarSnippet selectedSnippet,
   ) async {
+    if (_isRestartingActiveTerminalWindow) return;
     final snippetRepo = ref.read(snippetRepositoryProvider);
     // Until stored snippets are upgraded for key tokens, an old `{key:esc}`
     // is text and must be pasted as text.
@@ -1797,8 +1801,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
               'Confirm the rendered command before inserting it.',
           confirmLabel: 'Insert command',
         );
-    if (!shouldInsert) {
-      _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
+    if (!shouldInsert || _isRestartingActiveTerminalWindow) {
+      if (!_isRestartingActiveTerminalWindow) {
+        _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
+      }
       return;
     }
 
@@ -1884,10 +1890,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     connected: _readCurrentConnectionState() == SshConnectionState.connected,
     windowChanges: _muxWindowChangeGeneration,
     nativeAgent: _activeNativeAcpSessionKey,
+    restartingTerminalWindow: _isRestartingActiveTerminalWindow,
   );
 
   /// Shows snippet picker and inserts selected snippet into terminal.
   Future<void> _showSnippetPicker() async {
+    if (_isRestartingActiveTerminalWindow) return;
     final snippetRepo = ref.read(snippetRepositoryProvider);
     final snippets = await snippetRepo.getAll();
 
@@ -2006,77 +2014,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       Map<String, String> values,
     })?
   >
-  _substituteVariables(BuildContext context, Snippet snippet) async {
-    final variables = extractSnippetVariables(snippet.command);
-
-    if (variables.isEmpty) {
-      return (
+  _substituteVariables(BuildContext context, Snippet snippet) =>
+      promptSnippetVariables(
+        context,
+        snippetName: snippet.name,
         command: snippet.command,
-        hadVariableSubstitution: false,
-        values: const <String, String>{},
       );
-    }
-
-    final values = <String, String>{};
-    final formKey = GlobalKey<FormState>();
-
-    final result = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Variables for "${snippet.name}"'),
-        content: Form(
-          key: formKey,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (final variable in variables) ...[
-                  TextFormField(
-                    onChanged: (value) => values[variable] = value,
-                    decoration: InputDecoration(
-                      labelText: variable,
-                      hintText: 'Enter value for $variable',
-                    ),
-                    validator: (value) {
-                      if (value == null || value.isEmpty) {
-                        return 'Please enter a value';
-                      }
-                      return null;
-                    },
-                  ),
-                  const SizedBox(height: 12),
-                ],
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (formKey.currentState!.validate()) {
-                Navigator.pop(context, true);
-              }
-            },
-            child: const Text('Insert'),
-          ),
-        ],
-      ),
-    );
-
-    if (result != true) return null;
-    return (
-      command: snippet.command.replaceAllMapped(
-        snippetVariablePattern,
-        (match) => values[match.group(1)]!,
-      ),
-      hadVariableSubstitution: true,
-      values: values,
-    );
-  }
 
   Future<bool> _reviewImportedAutoConnectCommand(
     TerminalCommandReview review,

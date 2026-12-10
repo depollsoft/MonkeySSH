@@ -1140,6 +1140,127 @@ void main() {
     );
   });
 
+  test('followsContentEnd pins tail growth in layout with bounded steps and '
+      'respects scroll state, jumpTo, and resizes', () {
+    var follow = true;
+    final physics = ViewportEndAnchoredScrollPhysics(
+      followsContentEnd: () => follow,
+    );
+    FixedScrollMetrics metrics({
+      required double pixels,
+      double viewport = 360,
+      double min = 0,
+      double max = 500,
+    }) => FixedScrollMetrics(
+      minScrollExtent: min,
+      maxScrollExtent: max,
+      pixels: pixels,
+      viewportDimension: viewport,
+      axisDirection: AxisDirection.down,
+      devicePixelRatio: 1,
+    );
+    double adjust(
+      FixedScrollMetrics oldPosition,
+      FixedScrollMetrics newPosition, {
+      bool isScrolling = false,
+      double velocity = 0,
+    }) => physics.adjustPositionForNewDimensions(
+      oldPosition: oldPosition,
+      newPosition: newPosition,
+      isScrolling: isScrolling || velocity != 0,
+      velocity: velocity,
+    );
+
+    // First overflow (0 -> >0) and incremental growth while at the end pin on
+    // the same layout pass.
+    expect(adjust(metrics(pixels: 0, max: 0), metrics(pixels: 0, max: 48)), 48);
+    expect(
+      adjust(metrics(pixels: 500, max: 500), metrics(pixels: 500, max: 540)),
+      540,
+    );
+
+    // Large extrapolated jumps step by at most one viewport per layout cycle
+    // and stop retrying after the retry cap.
+    final leapStart = metrics(pixels: 0, viewport: 360, max: 0);
+    expect(
+      adjust(leapStart, metrics(pixels: 0, viewport: 360, max: 1244)),
+      360,
+    );
+    expect(
+      adjust(leapStart, metrics(pixels: 360, viewport: 360, max: 522)),
+      522,
+    );
+    expect(
+      adjust(leapStart, metrics(pixels: 522, viewport: 360, max: 522)),
+      522,
+    );
+
+    final cappedStart = metrics(pixels: 0, viewport: 100, max: 0);
+    for (var cycle = 0; cycle < 4; cycle++) {
+      expect(
+        adjust(
+          cappedStart,
+          metrics(pixels: cycle * 100.0, viewport: 100, max: 2000),
+        ),
+        (cycle + 1) * 100.0,
+      );
+    }
+    expect(
+      adjust(cappedStart, metrics(pixels: 400, viewport: 100, max: 2000)),
+      400,
+      reason: 'retry cap prevents exceeding RenderViewport layout cycles',
+    );
+
+    // Reading away from the end or jumping away from it is never pulled back.
+    expect(
+      adjust(metrics(pixels: 200, max: 500), metrics(pixels: 200, max: 540)),
+      200,
+    );
+    expect(
+      adjust(
+        metrics(pixels: 500, min: -1000, max: 500),
+        metrics(pixels: -1000, min: -1000, max: 540),
+      ),
+      -1000,
+    );
+
+    // Active gestures, velocity, overscroll, and disabled follow delegate to
+    // parent physics.
+    expect(
+      adjust(
+        metrics(pixels: 500, max: 500),
+        metrics(pixels: 500, max: 540),
+        isScrolling: true,
+      ),
+      500,
+    );
+    expect(
+      adjust(
+        metrics(pixels: 500, max: 500),
+        metrics(pixels: 500, max: 540),
+        velocity: 120,
+      ),
+      500,
+    );
+    expect(
+      adjust(metrics(pixels: 520, max: 500), metrics(pixels: 520, max: 540)),
+      520,
+    );
+    follow = false;
+    expect(
+      adjust(metrics(pixels: 500, max: 500), metrics(pixels: 500, max: 540)),
+      500,
+    );
+    follow = true;
+
+    // A viewport grow (e.g. keyboard closing) while at the end clamps once and
+    // marks the resize resolved so the retry cycle does not subtract the delta
+    // a second time.
+    final kbOpen = metrics(pixels: 500, viewport: 300, max: 500);
+    expect(adjust(kbOpen, metrics(pixels: 500, viewport: 500, max: 300)), 300);
+    expect(adjust(kbOpen, metrics(pixels: 300, viewport: 500, max: 300)), 300);
+  });
+
   testWidgets('preserves loaded history until new followed content arrives', (
     tester,
   ) async {
@@ -4390,6 +4511,130 @@ void main() {
       height.value = 500;
       await tester.pump();
       expect(position.pixels, closeTo(before + 100, 1));
+    },
+  );
+
+  testWidgets(
+    'streaming growth at the tail stays above bottomOverlayInset on the first frame',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      const bottomInset = 96.0;
+      final thoughtText = ValueNotifier<String>('Initial reasoning line.');
+      addTearDown(thoughtText.dispose);
+      final followTail = ValueNotifier<bool>(true);
+      addTearDown(followTail.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              width: 390,
+              height: 360,
+              child: ListenableBuilder(
+                listenable: Listenable.merge([thoughtText, followTail]),
+                builder: (_, _) => AcpMessageThread(
+                  controller: controller,
+                  followTail: followTail.value,
+                  bottomOverlayInset: bottomInset,
+                  entries: [
+                    AcpThoughtEntry(
+                      id: 'stream-thought',
+                      status: AcpStreamStatus.streaming,
+                      markdown: thoughtText.value,
+                    ),
+                    const AcpUsageEntry(
+                      id: 'stream-usage',
+                      usage: AcpUsage(
+                        contextUsedTokens: 216000,
+                        contextWindow: 872000,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Expand the streaming thought card just like the user viewing live
+      // reasoning above the context row and floating composer.
+      await tester.tap(find.text('Initial reasoning line.'));
+      await tester.pumpAndSettle();
+      expect(find.text('Thinking…'), findsOneWidget);
+
+      final viewportBottom = tester
+          .getRect(find.byType(CustomScrollView))
+          .bottom;
+      final overlayTop = viewportBottom - bottomInset;
+      final position = controller.position;
+
+      // First chunk pushes the transcript past the viewport height in one jump
+      // (even past the cache window); subsequent small and multi-paragraph
+      // chunks extend an already-scrolled tail. Every frame must keep the
+      // expanded thought card mounted and the usage row above bottomOverlayInset.
+      var previousMax = position.maxScrollExtent;
+      final firstChunk = List.generate(
+        5,
+        (i) =>
+            'Streaming paragraph $i explaining how the bridge routes shared '
+            'ACP client frames without duplicating terminal execution.',
+      ).join('\n\n');
+      final chunks = <String>[
+        firstChunk,
+        // Small incremental line wrap matching token-by-token streaming.
+        '$firstChunk\n\nOne more streamed line that wraps onto a new row.',
+        // Another multi-line growth chunk.
+        List.generate(
+          8,
+          (i) =>
+              'Streaming paragraph $i explaining how the bridge routes shared '
+              'ACP client frames without duplicating terminal execution.',
+        ).join('\n\n'),
+      ];
+      for (var index = 0; index < chunks.length; index++) {
+        thoughtText.value = chunks[index];
+        await tester.pump();
+
+        expect(
+          find.text('Thinking…'),
+          findsOneWidget,
+          reason: 'chunk $index must keep the thought card expanded',
+        );
+        expect(position.maxScrollExtent, greaterThan(previousMax));
+        expect(
+          position.pixels,
+          closeTo(position.maxScrollExtent, 0.5),
+          reason:
+              'chunk $index must reach the new tail on the same frame instead '
+              'of waiting for a post-frame jump',
+        );
+        expect(
+          tester.getRect(find.byType(AcpUsageView)).bottom,
+          lessThanOrEqualTo(overlayTop + 0.5),
+          reason:
+              'chunk $index must not push the usage row behind the floating '
+              'bottom overlay on frame 1',
+        );
+        previousMax = position.maxScrollExtent;
+      }
+
+      // Once the user scrolls away from the tail, further streaming leaves
+      // their reading position alone.
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 140));
+      await tester.pumpAndSettle();
+      followTail.value = false;
+      await tester.pump();
+      final readingOffset = position.pixels;
+      expect(readingOffset, lessThan(position.maxScrollExtent - 50));
+
+      thoughtText.value =
+          '${thoughtText.value}\n\nAnother streamed paragraph while scrolled up.';
+      await tester.pump();
+      expect(position.pixels, closeTo(readingOffset, 0.5));
     },
   );
 }

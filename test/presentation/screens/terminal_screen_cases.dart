@@ -408,7 +408,25 @@ class _LifecycleSshSession extends SshSession {
 class _MockMonetizationService extends Mock implements MonetizationService {}
 
 class _MockAgentManagementService extends Mock
-    implements AgentManagementService {}
+    implements AgentManagementService {
+  @override
+  Stream<({int connectionId, Map<String, String?> versions})>
+  get installedVersionsStream => const Stream.empty();
+
+  @override
+  String? cachedInstalledVersion(
+    SshSession session,
+    AgentRuntimeDefinition definition,
+  ) => null;
+
+  @override
+  Future<String?> probeInstalledVersion(
+    SshSession session,
+    AgentRuntimeDefinition definition, {
+    bool forceRefresh = false,
+    SshExecPriority priority = SshExecPriority.low,
+  }) async => null;
+}
 
 Future<void> _completeSftpClose(Invocation _) async {}
 
@@ -576,6 +594,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   int runningServerStatusFromInstalledHelpersCalls = 0;
   bool hasLiveControlChannelValue = false;
   bool supportsBracketedPasteControlInputValue = false;
+  bool supportsWindowRestartValue = false;
   bool focusClientChangedValue = true;
   MonkeyMuxImageReplayResult imageReplayResult = MonkeyMuxImageReplayResult(
     served: const <int>{},
@@ -607,6 +626,10 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
     SshSession session,
     String sessionName,
   ) => supportsBracketedPasteControlInputValue;
+
+  @override
+  bool supportsWindowRestart(SshSession session, String sessionName) =>
+      supportsWindowRestartValue;
 
   @override
   Future<MonkeyMuxServerStatus?> runningServerStatus(
@@ -26317,8 +26340,319 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(acpManager.retriedSetups, [publishedKey]);
         },
       );
+
+      testWidgets(
+        'reconnecting clears cached outdated terminal snapshots before new windows load',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final management = _FakeOutdatedAgentManagementService()
+            ..installedVersion = '2.1.50';
+          addTearDown(management.dispose);
+
+          final reconnectClient = _MockSshClient();
+          final reconnectShell = _MockShellChannel();
+          final reconnectDone = Completer<void>();
+          final reconnectStdout = StreamController<Uint8List>.broadcast();
+          addTearDown(reconnectStdout.close);
+          _stubTrueColorLoginShell(reconnectClient, reconnectShell);
+          when(() => reconnectShell.stdout)
+              .thenAnswer((_) => reconnectStdout.stream);
+          when(() => reconnectShell.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => reconnectShell.done)
+              .thenAnswer((_) => reconnectDone.future);
+          when(() => reconnectShell.write(any())).thenAnswer((_) {});
+          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
+              .thenAnswer((_) {});
+          when(reconnectShell.close).thenAnswer((_) {});
+
+          final reconnectSession = SshSession(
+            connectionId: session.connectionId + 1,
+            hostId: host.id,
+            client: reconnectClient,
+            config: session.config,
+          )..getOrCreateTerminal();
+          final activeSessions = _TestActiveSessionsNotifier(
+            session,
+            reconnectSession: reconnectSession,
+          )..disconnectedConnectionIds.add(reconnectSession.connectionId);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.tmux,
+          );
+          final idleEpoch = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 90;
+          final conn1Windows = [
+            TmuxWindow(
+              index: 0,
+              id: '@1',
+              panePid: 401,
+              name: 'claude',
+              isActive: true,
+              currentCommand: 'claude',
+              currentPath: '/srv/app',
+              agentTool: AgentLaunchTool.claudeCode,
+              activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+              lastActivityEpochSeconds: idleEpoch,
+            ),
+          ];
+          final conn2BarWindowsCompleter = Completer<List<TmuxWindow>>();
+          var conn2ListCalls = 0;
+          when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+          when(() => monkeyMuxService.clearCache(any()))
+              .thenAnswer((_) async {});
+          when(() => tmuxService.foregroundSessionNameOrThrow(session))
+              .thenAnswer((_) async => 'work');
+          when(() => tmuxService.foregroundSessionNameOrThrow(reconnectSession))
+              .thenAnswer((_) async => 'work');
+          stubTmuxWindows(tmuxService, 'work', conn1Windows);
+          when(() => tmuxService.prefetchInstalledAgentTools(reconnectSession))
+              .thenAnswer((_) async {});
+          when(() => tmuxService.listWindows(reconnectSession, 'work'))
+              .thenAnswer((_) {
+                conn2ListCalls += 1;
+                if (conn2ListCalls == 1) {
+                  return Future<List<TmuxWindow>>.value(const [
+                    TmuxWindow(
+                      index: 0,
+                      id: '@1',
+                      panePid: 999,
+                      name: 'zsh',
+                      isActive: true,
+                      currentCommand: 'zsh',
+                    ),
+                  ]);
+                }
+                return conn2BarWindowsCompleter.future;
+              });
+          when(() => tmuxService.watchWindowChanges(reconnectSession, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(
+            () => tmuxService.refreshTerminalTheme(
+              reconnectSession,
+              'work',
+              any(),
+              extraFlags: any(named: 'extraFlags'),
+              forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
+            ),
+          ).thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            activeSessions: activeSessions,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            agentManagementService: management,
+          );
+          await _settle(tester);
+
+          // Upgrade installed Claude Code on connection 1 -> offer appears.
+          management.emitVersion(session.connectionId, 'cli:claude', '2.1.55');
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(
+            find.byKey(const ValueKey('agent-outdated-restart-banner')),
+            findsOneWidget,
+          );
+
+          // Disconnect and reconnect to connection 2. Mux detection sets
+          // _isTmuxActive = true while the new bar's window list is still
+          // pending (before onWindowsChanged delivers connection 2's windows).
+          await activeSessions.disconnect(session.connectionId);
+          await _settle(tester);
+          await tester.tap(find.text('Reconnect'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          expect(conn2ListCalls, greaterThanOrEqualTo(2));
+          expect(
+            find.byKey(const ValueKey('agent-outdated-restart-banner')),
+            findsNothing,
+          );
+
+          // Even if an installed-version event arrives for connection 2 before
+          // its windows arrive, the stale connection-1 snapshot is never used.
+          management.emitVersion(
+            reconnectSession.connectionId,
+            'cli:claude',
+            '2.1.60',
+          );
+          await tester.pump();
+          expect(
+            find.byKey(const ValueKey('agent-outdated-restart-banner')),
+            findsNothing,
+          );
+
+          // Connection 2 finishes loading an unrelated shell window with the
+          // same `@1` ID -> still no restart offer.
+          conn2BarWindowsCompleter.complete(const [
+            TmuxWindow(
+              index: 0,
+              id: '@1',
+              panePid: 999,
+              name: 'zsh',
+              isActive: true,
+              currentCommand: 'zsh',
+            ),
+          ]);
+          await _settle(tester);
+          expect(
+            find.byKey(const ValueKey('agent-outdated-restart-banner')),
+            findsNothing,
+          );
+        },
+      );
+
+      testWidgets(
+        'plain-tmux restart blocks terminal input while awaiting restart probes',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final management = _FakeOutdatedAgentManagementService()
+            ..installedVersion = '2.1.50';
+          addTearDown(management.dispose);
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.tmux,
+          );
+          final idleEpoch = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 90;
+          final activeWindow = TmuxWindow(
+            index: 0,
+            id: '@1',
+            panePid: 401,
+            name: 'claude',
+            isActive: true,
+            currentCommand: 'claude',
+            currentPath: '/srv/app',
+            agentTool: AgentLaunchTool.claudeCode,
+            activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+            lastActivityEpochSeconds: idleEpoch,
+          );
+          final restartStarted = Completer<void>();
+          final restartGate = Completer<void>();
+          addTearDown(() {
+            if (!restartGate.isCompleted) restartGate.complete();
+          });
+
+          when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+          when(() => monkeyMuxService.clearCache(any()))
+              .thenAnswer((_) async {});
+          when(() => tmuxService.foregroundSessionNameOrThrow(session))
+              .thenAnswer((_) async => 'work');
+          stubTmuxWindows(tmuxService, 'work', [activeWindow]);
+          when(
+            () => tmuxService.restartAgentWindow(
+              session,
+              'work',
+              window: activeWindow,
+              startInYoloMode: any(named: 'startInYoloMode'),
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).thenAnswer((_) async {
+            if (!restartStarted.isCompleted) restartStarted.complete();
+            await restartGate.future;
+          });
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            agentManagementService: management,
+          );
+          await _settle(tester);
+
+          management.emitVersion(session.connectionId, 'cli:claude', '2.1.55');
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(
+            find.byKey(const ValueKey('agent-outdated-restart-banner')),
+            findsOneWidget,
+          );
+          expect(
+            tester
+                .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+                .readOnly,
+            isFalse,
+          );
+
+          // Tapping Restart immediately marks the restarting target read-only
+          // and blocks terminal output writes while probes are awaited.
+          shellWrites.clear();
+          await tester.tap(
+            find.byKey(const ValueKey('agent-outdated-restart-action')),
+          );
+          await tester.pump();
+          await restartStarted.future;
+
+          expect(
+            tester
+                .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+                .readOnly,
+            isTrue,
+          );
+          session.terminal?.textInput('new turn\r');
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(shellWrites, isEmpty);
+
+          // Completing the restart restores terminal input.
+          restartGate.complete();
+          await _settle(tester);
+          expect(
+            tester
+                .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+                .readOnly,
+            isFalse,
+          );
+          session.terminal?.textInput('ls\r');
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(shellWrites.map(utf8.decode).join(), contains('ls'));
+        },
+      );
     }
   });
+}
+
+class _FakeOutdatedAgentManagementService extends _MockAgentManagementService {
+  final StreamController<({int connectionId, Map<String, String?> versions})>
+  _controller =
+      StreamController<
+        ({int connectionId, Map<String, String?> versions})
+      >.broadcast();
+
+  String? installedVersion;
+
+  @override
+  Stream<({int connectionId, Map<String, String?> versions})>
+  get installedVersionsStream => _controller.stream;
+
+  @override
+  String? cachedInstalledVersion(
+    SshSession session,
+    AgentRuntimeDefinition definition,
+  ) => installedVersion;
+
+  @override
+  Future<String?> probeInstalledVersion(
+    SshSession session,
+    AgentRuntimeDefinition definition, {
+    bool forceRefresh = false,
+    SshExecPriority priority = SshExecPriority.low,
+  }) async => installedVersion;
+
+  void emitVersion(int connectionId, String definitionId, String? version) {
+    installedVersion = version;
+    _controller.add((
+      connectionId: connectionId,
+      versions: {definitionId: version},
+    ));
+  }
+
+  Future<void> dispose() => _controller.close();
 }
 
 class _RecordingAppReviewPromptService implements AppReviewPromptService {

@@ -59,6 +59,7 @@ type orchestratorClient struct {
 	windowID       string
 	windowToken    string
 	bridgeID       string
+	sessionScope   string
 	nextReqID      atomic.Uint64
 }
 
@@ -2478,7 +2479,10 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 	}
 	switch action {
 	case "list":
-		resp, err := acpBridgeWatch(ctx, c.bridgeID, acpOrchestratorWatchRequest{Action: "list"})
+		resp, err := acpBridgeWatch(ctx, c.bridgeID, acpOrchestratorWatchRequest{
+			Action:       "list",
+			SessionScope: c.sessionScope,
+		})
 		if err != nil {
 			return orchestratorErrorOutcome("failed to list watches: %v", err)
 		}
@@ -2488,8 +2492,9 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 			return orchestratorErrorOutcome("`watch_id` is required when `action` is \"cancel\"")
 		}
 		resp, err := acpBridgeWatch(ctx, c.bridgeID, acpOrchestratorWatchRequest{
-			Action:  "cancel",
-			WatchID: strings.TrimSpace(args.WatchID),
+			Action:       "cancel",
+			WatchID:      strings.TrimSpace(args.WatchID),
+			SessionScope: c.sessionScope,
 		})
 		if err != nil {
 			return orchestratorErrorOutcome("failed to cancel watch: %v", err)
@@ -2548,6 +2553,7 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		}
 		resp, err := acpBridgeWatch(ctx, c.bridgeID, acpOrchestratorWatchRequest{
 			Action:         "start",
+			SessionScope:   c.sessionScope,
 			Session:        session,
 			WindowIDs:      ids,
 			Mode:           mode,

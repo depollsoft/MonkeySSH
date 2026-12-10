@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
@@ -180,6 +181,35 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
           });
         },
       );
+
+      test('a request another client answered is withdrawn '
+          'unanswered', () async {
+        final transport = _Transport();
+        final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+        addTearDown(client.close);
+        final cancelledIds = <Object>[];
+        client.serverRequestCancellations.listen(cancelledIds.add);
+        final routed = <AcpJsonRpcServerRequest>[];
+        client.serverRequests.listen(routed.add);
+        transport.sendRequest('shared', 'session/request_permission');
+        await _settle();
+        final request = routed.single;
+        final cancelled = request.cancelled;
+        transport.send({
+          'jsonrpc': '2.0',
+          'method': kAcpPeerRequestResolvedMethod,
+          'params': {'requestId': 'shared'},
+        });
+        await _settle();
+        await cancelled;
+
+        expect(cancelledIds, ['shared']);
+        expect(request.isCancelled, isTrue);
+        // The agent has its answer from the other client: none goes out,
+        // now or when a choice made here arrives late.
+        await request.respond({'outcome': 'selected'});
+        expect(transport.responsesFor('shared'), isEmpty);
+      });
 
       test('forwards elicitation completions by id once the router '
           'listens', () async {

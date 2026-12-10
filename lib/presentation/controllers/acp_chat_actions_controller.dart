@@ -74,11 +74,13 @@ class AcpChatActionsController {
   VoidCallback? _openTasks;
   VoidCallback? _exportTranscript;
   VoidCallback? _resumeSession;
+  VoidCallback? _restartSession;
   VoidCallback? _openSettings;
   VoidCallback? _openModelProviders;
   VoidCallback? _reconnect;
   VoidCallback? _renameSession;
   VoidCallback? _forkSession;
+  VoidCallback? _refreshAuth;
   VoidCallback? _signOut;
   final ValueNotifier<AcpChatActivityChip?> _activityChip =
       ValueNotifier<AcpChatActivityChip?>(null);
@@ -134,6 +136,9 @@ class AcpChatActionsController {
   /// Opens the picker that loads an earlier session into this conversation.
   void resumeSession() => _resumeSession?.call();
 
+  /// Restarts the agent process and resumes the current session.
+  void restartSession() => _restartSession?.call();
+
   /// Opens the session configuration sheet (model, effort, mode, permissions).
   void openSettings() => _openSettings?.call();
 
@@ -149,6 +154,9 @@ class AcpChatActionsController {
   /// Forks the current session into a new conversation.
   void forkSession() => _forkSession?.call();
 
+  /// Asks the agent to refresh its sign-in status.
+  void refreshAuth() => _refreshAuth?.call();
+
   /// Signs out of the session's provider on this host.
   void signOut() => _signOut?.call();
 
@@ -158,12 +166,14 @@ class AcpChatActionsController {
     required VoidCallback openSearch,
     required VoidCallback exportTranscript,
     required VoidCallback resumeSession,
+    VoidCallback? restartSession,
     VoidCallback? openTasks,
     VoidCallback? openSettings,
     VoidCallback? openModelProviders,
     VoidCallback? reconnect,
     VoidCallback? renameSession,
     VoidCallback? forkSession,
+    VoidCallback? refreshAuth,
     VoidCallback? signOut,
   }) {
     final ownerChanged = !identical(_owner, owner);
@@ -172,11 +182,13 @@ class AcpChatActionsController {
     _openTasks = openTasks;
     _exportTranscript = exportTranscript;
     _resumeSession = resumeSession;
+    _restartSession = restartSession;
     _openSettings = openSettings;
     _openModelProviders = openModelProviders;
     _reconnect = reconnect;
     _renameSession = renameSession;
     _forkSession = forkSession;
+    _refreshAuth = refreshAuth;
     _signOut = signOut;
     if (ownerChanged) {
       _clearActivityChipSafely();
@@ -191,11 +203,13 @@ class AcpChatActionsController {
     _openTasks = null;
     _exportTranscript = null;
     _resumeSession = null;
+    _restartSession = null;
     _openSettings = null;
     _openModelProviders = null;
     _reconnect = null;
     _renameSession = null;
     _forkSession = null;
+    _refreshAuth = null;
     _signOut = null;
     _clearActivityChipSafely();
   }

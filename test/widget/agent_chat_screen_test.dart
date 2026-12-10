@@ -67,6 +67,7 @@ import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_row.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
+import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/image_viewer_screen.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_edge_fade.dart';
@@ -729,6 +730,112 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Read notes'), findsOneWidget);
     expect(find.text('Subagent · general-purpose · Working'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('subagent windows display their prompt as the first message for '
+      'both RFD session_message and Copilot task subagents', (tester) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final timeline = AcpTimelineBuilder();
+    void add(Map<String, Object?> update, [String? child]) {
+      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
+    }
+
+    // RFD subagent (Claude/Codex): prompt arrives as incoming session_message.
+    add({
+      'sessionUpdate': 'subagent_update',
+      'sessionId': 'rfd-scout',
+      'title': 'RFD Scout',
+      'description': 'Explore',
+    });
+    add({
+      'sessionUpdate': 'session_message',
+      'messageId': 'm-rfd',
+      'senderSessionId': 'session-1',
+      'recipientSessionId': 'rfd-scout',
+      'content': [
+        {'type': 'text', 'text': 'Check auth guards in router.dart'},
+      ],
+    }, 'rfd-scout');
+    add({
+      'sessionUpdate': 'agent_message_chunk',
+      'content': {'type': 'text', 'text': 'All auth guards verified.'},
+    }, 'rfd-scout');
+
+    // Copilot CLI subagent: prompt lives in the launching tool call's rawInput.
+    add({
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'tc-task-1',
+      'title': 'Explore widgets',
+      'status': 'completed',
+      'rawInput': {
+        'agent_type': 'explore',
+        'description': 'Explore widgets',
+        'prompt': 'List every subagent widget file',
+      },
+    });
+    add({
+      'sessionUpdate': 'subagent_update',
+      'sessionId': 'copilot-task:tc-task-1',
+      'title': 'Copilot Scout',
+      'description': 'Explore widgets',
+    });
+    add({
+      'sessionUpdate': 'agent_message_chunk',
+      'content': {'type': 'text', 'text': 'Found acp_subagent_window.dart.'},
+    }, 'copilot-task:tc-task-1');
+
+    final session = fakeAcpSession(timeline: timeline.snapshot());
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+
+    // Open RFD subagent window and verify prompt renders visibly as first
+    // message above the agent reply (not hidden in a collapsed status row).
+    await tester.tap(find.text('RFD Scout'));
+    await tester.pumpAndSettle();
+    final rfdPrompt = find.descendant(
+      of: find.byType(AcpUserPromptView),
+      matching: find.text(
+        'Check auth guards in router.dart',
+        findRichText: true,
+      ),
+    );
+    final rfdReply = find.text('All auth guards verified.', findRichText: true);
+    expect(rfdPrompt, findsOneWidget);
+    expect(rfdReply, findsOneWidget);
+    expect(find.text('Main agent → RFD Scout'), findsNothing);
+    expect(
+      tester.getTopLeft(rfdPrompt).dy,
+      lessThan(tester.getTopLeft(rfdReply).dy),
+    );
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // Open Copilot subagent window and verify prompt extracted from rawInput
+    // renders visibly above the subagent reply.
+    await tester.tap(find.text('Copilot Scout'));
+    await tester.pumpAndSettle();
+    final copilotPrompt = find.descendant(
+      of: find.byType(AcpUserPromptView),
+      matching: find.text(
+        'List every subagent widget file',
+        findRichText: true,
+      ),
+    );
+    final copilotReply = find.text(
+      'Found acp_subagent_window.dart.',
+      findRichText: true,
+    );
+    expect(copilotPrompt, findsOneWidget);
+    expect(copilotReply, findsOneWidget);
+    expect(
+      tester.getTopLeft(copilotPrompt).dy,
+      lessThan(tester.getTopLeft(copilotReply).dy),
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -2205,6 +2312,108 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final embedded in [false, true]) {
+    testWidgets(
+      'slash autocomplete keeps a multiline composer visible with the keyboard '
+      '${embedded ? 'embedded' : 'standalone'}',
+      (tester) async {
+        const size = Size(390, 800);
+        await tester.binding.setSurfaceSize(size);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final inset = ValueNotifier<double>(0);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              availableCommands: [
+                for (var index = 0; index < 24; index++)
+                  AcpAvailableCommand(
+                    name: 'command-$index',
+                    description:
+                        'A command with a description that wraps '
+                        'onto another line on a phone.',
+                  ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(() {
+          manager.dispose();
+          inset.dispose();
+        });
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            embedded: embedded,
+            keyboardInset: inset,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(
+                MemorySettingsService(),
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        final field = find.byType(TextField);
+        final draft = '${List.filled(12, 'A line of the draft').join('\n')}\n';
+        await tester.enterText(field, draft);
+        inset.value = 400;
+        await tester.pumpAndSettle();
+
+        final surface = find.byKey(const ValueKey('acp-composer-surface'));
+        final before = tester.getRect(surface);
+        final editable = tester.element(find.byType(EditableText));
+        await tester.enterText(field, '$draft/');
+        await tester.pumpAndSettle();
+
+        void expectComposerVisible({double keyboardShift = 0}) {
+          final rect = tester.getRect(surface);
+          expect(rect, before.shift(Offset(0, -keyboardShift)));
+          expect(rect.top, greaterThanOrEqualTo(0));
+          expect(rect.bottom, lessThanOrEqualTo(size.height - inset.value));
+          expect(tester.element(find.byType(EditableText)), same(editable));
+          expect(field.hitTestable(), findsOneWidget);
+          expect(findTooltip('Send').hitTestable(), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+
+        expectComposerVisible();
+        final picker = find.byKey(const ValueKey('acp-slash-picker'));
+        final pickerRect = tester.getRect(picker);
+        expect(pickerRect.top, greaterThanOrEqualTo(embedded ? 0 : 56));
+        expect(pickerRect.bottom, lessThanOrEqualTo(before.top));
+        expect(pickerRect.height, lessThan(240));
+
+        inset.value = 510;
+        await tester.pumpAndSettle();
+        expectComposerVisible(keyboardShift: 110);
+        expect(tester.getSize(picker).height, lessThan(pickerRect.height));
+        inset.value = 400;
+        await tester.pumpAndSettle();
+        expectComposerVisible();
+
+        await tester.scrollUntilVisible(
+          find.text('/command-23'),
+          100,
+          scrollable: find.descendant(
+            of: picker,
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('/command-23'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('/command-23'));
+        await tester.pumpAndSettle();
+        expect(picker, findsNothing);
+        expect(
+          tester.widget<TextField>(field).controller!.text,
+          '$draft/command-23 ',
+        );
+        expectComposerVisible();
+      },
+    );
+  }
 
   testWidgets('Copilot Fusion tier is set with the model command', (
     tester,

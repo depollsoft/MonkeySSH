@@ -556,6 +556,16 @@ final class AcpPendingRequestRegistry {
     return pending;
   }
 
+  /// The pending request whose [AcpPendingClientRequest.decisionKey] is
+  /// [decisionKey], or `null` once it was answered, withdrawn, or followed by
+  /// a later request under the same ID.
+  AcpPendingClientRequest? forDecision(String decisionKey) {
+    for (final request in _requests.values) {
+      if (request.decisionKey == decisionKey) return request;
+    }
+    return null;
+  }
+
   /// Removes [id] after it has been answered.
   void remove(String id) {
     final removed = _requests.remove(id);
@@ -801,9 +811,30 @@ final class AcpClientCapabilityService {
     enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
   );
 
+  /// Whether other devices may be attached to this bridge at the same time,
+  /// each with chats of its own. Set by whoever attaches this service.
+  bool Function() sharesBridge = () => false;
+
+  /// Whether a chat this device has open on the bridge shows requests about
+  /// a session: the chat's own, a subagent's, or a stored session loading in
+  /// its place. Set by whoever attaches this service.
+  bool Function(String sessionId) hasChatFor = (_) => true;
+
   /// Active permission policy for [sessionId].
-  AcpPermissionPolicy permissionPolicyForSession(String sessionId) =>
-      _sessionPermissionPolicies[sessionId] ?? permissionPolicy;
+  ///
+  /// A session with no policy of its own gets [permissionPolicy], except on a
+  /// bridge other devices share. There this device asks about every session
+  /// that no chat it has open shows. Such a session may be open on another
+  /// device, where it answers to the choice made on that device. That covers
+  /// a session this device never set up, and one whose chat it detached while
+  /// another of its chats keeps the connection, which keeps its policy for
+  /// when it reattaches. The device shows no request for such a session,
+  /// which leaves the answer to a device that does.
+  AcpPermissionPolicy permissionPolicyForSession(String sessionId) {
+    final own = _sessionPermissionPolicies[sessionId];
+    if (!sharesBridge()) return own ?? permissionPolicy;
+    return own != null && hasChatFor(sessionId) ? own : AcpPermissionPolicy.ask;
+  }
 
   /// Records a `tool_call` or `tool_call_update` for fail-closed workspace
   /// containment evaluation under [AcpPermissionPolicy.autoAcceptEdits].
@@ -989,6 +1020,9 @@ final class AcpClientCapabilityService {
     }
     return notifier;
   }
+
+  /// Whether this capability service has been permanently closed.
+  bool get isClosed => _closed;
 
   /// Starts routing server requests from [client].
   ///
@@ -1503,6 +1537,9 @@ final class AcpClientCapabilityService {
     _ensureRequestActive(request);
     final currentRootSessionId = _rootSessionIds[sessionId];
     final stateChanged =
+        // Its chat may have been detached while the paths were checked.
+        (!requestRequiresApproval &&
+            permissionPolicyForSession(sessionId) != policy) ||
         (_sessionPolicyRevisions[sessionId] ?? 0) != policyRevision ||
         (_sessionRootRevisions[sessionId] ?? 0) != sessionRootsRevision ||
         currentRootSessionId != rootSessionId ||

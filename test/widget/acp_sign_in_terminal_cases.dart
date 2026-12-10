@@ -5,14 +5,24 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_auth_browser_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
+import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
+import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
+import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
+import 'package:xterm/xterm.dart' show CellOffset;
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
@@ -410,5 +420,410 @@ void registerWidgetAcpSignInTerminalTests() {
         expect(sessions[2].isClosed, isTrue);
       },
     );
+
+    testWidgets(
+      'uses normal mobile terminal IME, selection, zoom, and dynamic password detection',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              terminalTheme: TerminalThemes.dracula,
+              fontFamily: 'JetBrains Mono',
+              fontSize: 16,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        var imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isFalse);
+        expect(imeHandler.resolveTextBeforeCursor, isNotNull);
+        expect(imeHandler.controller, isNotNull);
+        expect(imeHandler.tapToShowKeyboard, isTrue);
+
+        final view = tester.widget<MonkeyTerminalView>(
+          find.byType(MonkeyTerminalView),
+        );
+        expect(view.useSystemSelection, isTrue);
+        expect(view.suppressLongPressDragSelection, isTrue);
+        expect(view.textStyle.fontSize, 16);
+        expect(find.byType(TerminalPinchZoomGestureHandler), findsOneWidget);
+        expect(findTooltip('Show keyboard'), findsOneWidget);
+
+        // Password prompts dynamically enable sensitiveInput, stay latched
+        // across echoed masking characters, and clear on Enter.
+        process.emit('Password: ');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isTrue);
+
+        process.emit('*');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isTrue);
+
+        process.emit('**');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isTrue);
+
+        imeHandler.terminal.onOutput?.call('\r');
+        await tester.pump();
+        await tester.pump();
+        imeHandler = tester.widget<TerminalTextInputHandler>(
+          find.byType(TerminalTextInputHandler),
+        );
+        expect(imeHandler.sensitiveInput, isFalse);
+
+        // Moving to a new line or overwriting the same line in-place clears a
+        // latched sensitive prompt.
+        process.emit('\r\nPassphrase: ');
+        await tester.pump();
+        await tester.pump();
+        expect(
+          tester
+              .widget<TerminalTextInputHandler>(
+                find.byType(TerminalTextInputHandler),
+              )
+              .sensitiveInput,
+          isTrue,
+        );
+        process.emit('\r\x1b[KEmail: ');
+        await tester.pump();
+        await tester.pump();
+        expect(
+          tester
+              .widget<TerminalTextInputHandler>(
+                find.byType(TerminalTextInputHandler),
+              )
+              .sensitiveInput,
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets(
+      'expands snippet variables and executes key-sequence tokens from keyboard toolbar',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        const snippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Login code',
+          command: '{{code}}{key:enter}',
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              snippets: const [snippet],
+              snippetKeyTokensReady: true,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Variables for "Login code"'), findsOneWidget);
+        await tester.enterText(find.byType(TextFormField), '482910');
+        await tester.tap(find.widgetWithText(FilledButton, 'Insert'));
+        await tester.pumpAndSettle();
+
+        final sent = utf8.decode(process.written.expand((b) => b).toList());
+        expect(sent, '482910\r');
+      },
+    );
+
+    testWidgets(
+      'keeps cached snippet key tokens literal until keyTokensReady is verified',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        const legacySnippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Mongo index',
+          command: 'db.c.createIndex({key:esc})',
+        );
+        final loaderCompleter =
+            Completer<
+              ({
+                List<KeyboardToolbarSnippet> snippets,
+                List<KeyboardToolbarSnippetFolder> folders,
+                bool keyTokensReady,
+              })
+            >();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              snippets: const [legacySnippet],
+              onLoadSnippets: () => loaderCompleter.future,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Selecting a cached snippet before readiness loads must paste the
+        // literal text rather than sending ESC (\x1b).
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(
+            () => toolbar.onSnippetPasteRequested!(legacySnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          utf8.decode(process.written.expand((b) => b).toList()),
+          'db.c.createIndex({key:esc})',
+        );
+
+        // Even if the lazy load fails, literal fallback remains preserved.
+        process.written.clear();
+        loaderCompleter.completeError(StateError('db read failed'));
+        await tester.pumpAndSettle();
+        unawaited(
+          Future<void>.sync(
+            () => toolbar.onSnippetPasteRequested!(legacySnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          utf8.decode(process.written.expand((b) => b).toList()),
+          'db.c.createIndex({key:esc})',
+        );
+      },
+    );
+
+    testWidgets(
+      'runAcpTerminalSignIn checks SnippetRepository.keyTokensReady for cached snippets',
+      (tester) async {
+        registerFallbackValue(const SSHPtyConfig());
+        registerFallbackValue(Uint8List(0));
+        final snippetRepo = MockSnippetRepository();
+        var keyTokensReady = false;
+        final pendingRefresh = Completer<List<Snippet>>();
+        addTearDown(() {
+          if (!pendingRefresh.isCompleted) {
+            pendingRefresh.complete(const <Snippet>[]);
+          }
+        });
+        when(snippetRepo.keyTokensReady)
+            .thenAnswer((_) async => keyTokensReady);
+        when(snippetRepo.getAll).thenAnswer((_) => pendingRefresh.future);
+        when(snippetRepo.getAllFolders)
+            .thenAnswer((_) async => const <SnippetFolder>[]);
+        const cachedSnippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Legacy literal',
+          command: '{key:esc}',
+        );
+
+        final written = <List<int>>[];
+        final session = MockSshSession();
+        when(() => session.remoteIsWindows).thenReturn(false);
+        when(() => session.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          _,
+        ) async {
+          final channel = MockSSHSession();
+          final stdout = StreamController<Uint8List>.broadcast();
+          final stderr = StreamController<Uint8List>.broadcast();
+          final done = Completer<void>();
+          addTearDown(() async {
+            await stdout.close();
+            await stderr.close();
+          });
+          when(() => channel.stdout).thenAnswer((_) => stdout.stream);
+          when(() => channel.stderr).thenAnswer((_) => stderr.stream);
+          when(() => channel.done).thenAnswer((_) => done.future);
+          when(() => channel.exitCode).thenReturn(null);
+          when(() => channel.resizeTerminal(any(), any())).thenReturn(null);
+          when(() => channel.write(any())).thenAnswer((invocation) {
+            written.add(
+              List<int>.from(invocation.positionalArguments.first as Uint8List),
+            );
+          });
+          when(channel.close).thenAnswer((_) {
+            if (!done.isCompleted) done.complete();
+          });
+          return channel;
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              snippetRepositoryProvider.overrideWithValue(snippetRepo),
+            ],
+            child: MaterialApp(
+              theme: ThemeData(platform: TargetPlatform.iOS),
+              home: Consumer(
+                builder: (context, ref, _) {
+                  ref.watch(snippetRepositoryProvider);
+                  return Scaffold(
+                    body: ElevatedButton(
+                      onPressed: () {
+                        unawaited(
+                          runAcpTerminalSignIn(
+                            context,
+                            ref,
+                            _launch,
+                            session: session,
+                            snippets: const [cachedSnippet],
+                          ),
+                        );
+                      },
+                      child: const Text('open'),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        // Migration has not run yet, so keyTokensReady() is false even while
+        // the lazy refresh is still pending.
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(
+            () => toolbar.onSnippetPasteRequested!(cachedSnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(utf8.decode(written.expand((b) => b).toList()), '{key:esc}');
+
+        await tester.tap(findTooltip('Cancel sign-in'));
+        await tester.pumpAndSettle();
+
+        // Once migration is complete, cached snippets parse key tokens before
+        // the background snippet refresh finishes.
+        keyTokensReady = true;
+        written.clear();
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        final migratedToolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(
+            () => migratedToolbar.onSnippetPasteRequested!(cachedSnippet),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(utf8.decode(written.expand((b) => b).toList()), '\x1b');
+      },
+    );
+
+    testWidgets(
+      'forwards mobile touch taps to mouse-tracking TUIs and OSC 133 prompts',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Enable SGR mouse tracking and verify a touch tap is forwarded.
+        process.emit('\x1b[?1000h\x1b[?1006h');
+        await tester.pump();
+        await tester.pump();
+
+        final terminalFinder = find.byType(MonkeyTerminalView);
+        final tapPoint =
+            tester.getTopLeft(terminalFinder) + const Offset(200, 120);
+        await tester.tapAt(tapPoint);
+        await tester.pump(const Duration(milliseconds: 400));
+
+        final mouseSent = utf8.decode(
+          process.written.expand((b) => b).toList(),
+        );
+        expect(mouseSent, contains('\x1b[<0;'));
+        expect(mouseSent, contains('M'));
+        expect(mouseSent, contains('m'));
+
+        // Turn mouse tracking off and emit an OSC 133 clickable prompt; tapping
+        // earlier on the prompt line sends cursor-left moves.
+        process.written.clear();
+        process.emit(
+          '\x1b[?1000l\x1b[?1006l\x1b[2J\x1b[H'
+          '\x1b]133;A;cl=line\x07\$ \x1b]133;B\x07abcdef',
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final viewState = tester.state<MonkeyTerminalViewState>(terminalFinder);
+        final render = viewState.renderTerminal;
+        final cursorRow = viewState.widget.terminal.buffer.absoluteCursorY;
+        final targetCell = render.localToGlobal(
+          render.getOffset(CellOffset(2, cursorRow)) +
+              render.cellSize.center(Offset.zero),
+        );
+        await tester.tapAt(targetCell);
+        await tester.pump();
+
+        final promptSent = utf8.decode(
+          process.written.expand((b) => b).toList(),
+        );
+        expect(promptSent, '\x1b[D' * 6);
+      },
+    );
+
+    testWidgets('tapping Done closes the process and resolves to true', (
+      tester,
+    ) async {
+      final session = await _open(tester);
+      expect(session.result(), isNull);
+
+      await tester.tap(find.widgetWithText(TextButton, 'Done'));
+      await tester.pumpAndSettle();
+
+      expect(session.processes.single.closed, isTrue);
+      expect(session.result(), isTrue);
+    });
   });
 }

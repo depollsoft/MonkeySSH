@@ -20,7 +20,7 @@ func TestRestoreArmsCodexLockedResumeWatch(t *testing.T) {
 	codexHome := t.TempDir()
 	t.Setenv("CODEX_HOME", codexHome)
 	binDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nexec sleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SHELL", "/bin/sh")
@@ -77,6 +77,9 @@ func TestRestoredCodexResumePressesRWhenTheLockFrees(t *testing.T) {
 	binDir := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "key")
 	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then\n" +
+		"  exit 0\n" +
+		"fi\n" +
 		"stty -icanon -echo min 1\n" +
 		"printf '\\033[2J\\033[H  This conversation is open in another app  r to retry\\r\\n" +
 		"      Close it there and press R to continue here.\\r\\n'\n" +

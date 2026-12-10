@@ -4,12 +4,88 @@ package main
 
 import (
 	"cmp"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
+
+func processStartTime(pid int) time.Time {
+	return inspectProcess(pid).started
+}
+
+// processExecutablePath returns the resolved executable path of pid from
+// /proc/<pid>/exe, stripping Linux's " (deleted)" suffix when the binary was
+// replaced on disk after launch.
+func processExecutablePath(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(target, " (deleted)")
+}
+
+// processExecutableIdentity returns the executable path and kernel dev:ino of
+// /proc/<pid>/exe so exec-in-place into a replaced binary at the same path
+// invalidates cached version metadata while an on-disk upgrade of a running
+// process keeps its inode unchanged.
+func processExecutableIdentity(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	exePath := filepath.Join("/proc", strconv.Itoa(pid), "exe")
+	target, _ := os.Readlink(exePath)
+	target = strings.TrimSuffix(target, " (deleted)")
+	var stat syscall.Stat_t
+	if err := syscall.Stat(exePath, &stat); err == nil {
+		return fmt.Sprintf("%s\x00%d:%d", target, stat.Dev, stat.Ino)
+	}
+	return target
+}
+
+// processExecutableMatchesDiskPath reports whether resolvedDiskPath refers to
+// the same file (dev/ino) as /proc/<pid>/exe, and whether the running image
+// could be inspected.
+func processExecutableMatchesDiskPath(pid int, resolvedDiskPath string) (matched bool, checked bool) {
+	if pid <= 0 || resolvedDiskPath == "" {
+		return false, false
+	}
+	exeLink := filepath.Join("/proc", strconv.Itoa(pid), "exe")
+	rawTarget, readErr := os.Readlink(exeLink)
+	procInfo, procErr := os.Stat(exeLink)
+	if procErr != nil {
+		if readErr == nil && strings.HasSuffix(rawTarget, " (deleted)") {
+			return false, true
+		}
+		return false, false
+	}
+	diskInfo, diskErr := os.Stat(resolvedDiskPath)
+	if diskErr != nil {
+		return false, true
+	}
+	return os.SameFile(procInfo, diskInfo), true
+}
+
+// processExecutableDirectProbePath returns /proc/<pid>/exe when it can be
+// stat'd so version detection can probe a replaced running image directly
+// instead of reading the replacement file on disk.
+func processExecutableDirectProbePath(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	exeLink := filepath.Join("/proc", strconv.Itoa(pid), "exe")
+	if _, err := os.Stat(exeLink); err != nil {
+		return ""
+	}
+	return exeLink
+}
 
 // processCommandLine returns a process's argument vector as /proc records it,
 // with every argument boundary, empty arguments included.

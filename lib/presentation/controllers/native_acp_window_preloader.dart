@@ -652,7 +652,8 @@ class NativeAcpWindowPreloader {
 
   bool _heldByAnotherDevice(MonkeyMuxAcpBridgeMetadata bridge) {
     final writer = bridge.writer;
-    return writer != null && writer.label != _deviceLabel();
+    // A device that shares the chat is joined, not displaced.
+    return writer != null && !writer.shared && writer.label != _deviceLabel();
   }
 
   static bool _canResume(MonkeyMuxAcpBridgeMetadata bridge) =>

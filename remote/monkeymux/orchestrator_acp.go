@@ -23,12 +23,14 @@ const (
 	acpOrchestratorConfigureCommand   = "orchestrator_configure"
 	acpOrchestratorInitSessionCommand = "orchestrator_init_session"
 	acpOrchestratorWatchCommand       = "orchestrator_watch"
+	acpOrchestratorSetPolicyCommand   = "set_orchestrator_mcp"
 
 	orchestratorAcpMaxTranscriptEntries = 200
 	orchestratorAcpMaxTranscriptChars   = 64 * 1024
 	orchestratorAcpMaxPromptWaitSeconds = 60
 	orchestratorAcpMaxPromptBytes       = 256 * 1024
 	orchestratorAcpMaxPendingSummary    = 512
+	orchestratorMaxScopesPerBridge      = 64
 )
 
 type acpOrchestratorTranscriptRequest struct {
@@ -158,6 +160,7 @@ func (b *acpBridge) setOrchestratorContext(session, socket, windowID string) {
 func (b *acpBridge) setOrchestratorMcpEnabled(enabled bool) {
 	v := enabled
 	b.mu.Lock()
+	b.orchestratorMcpForceDeny = false
 	b.orchestratorMcp = &v
 	b.mu.Unlock()
 }
@@ -168,11 +171,75 @@ func (b *acpBridge) setDisableChildOrchestratorMcp(disabled bool) {
 	b.mu.Unlock()
 }
 
+// applyOrchestratorMcpPolicyLocked updates the bridge's effective orchestrator
+// MCP policy under b.mu. When the bridge belongs to a MonkeyMux server socket,
+// the host-wide policy file is persisted atomically before reporting success;
+// on a write failure for a deny, the bridge still fails closed in memory.
+func (b *acpBridge) applyOrchestratorMcpPolicyLocked(enabled bool) error {
+	if b.muxSocket != "" {
+		dir, err := orchestratorPolicyDirForSocket(b.muxSocket)
+		if err != nil {
+			if !enabled {
+				b.orchestratorMcpForceDeny = true
+			}
+			return err
+		}
+		if err := writeOrchestratorMcpPolicy(dir, enabled); err != nil {
+			if !enabled {
+				b.orchestratorMcpForceDeny = true
+			}
+			return err
+		}
+		b.orchestratorMcp = nil
+		b.orchestratorMcpForceDeny = false
+		return nil
+	}
+	v := enabled
+	b.orchestratorMcpForceDeny = false
+	b.orchestratorMcp = &v
+	return nil
+}
+
+func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message acpWireMessage) {
+	if message.OrchestratorMcp == nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "missing orchestratorMcp flag",
+		})
+		return
+	}
+	enabled := *message.OrchestratorMcp
+	b.mu.Lock()
+	err := b.applyOrchestratorMcpPolicyLocked(enabled)
+	b.mu.Unlock()
+	if !enabled {
+		b.stopOrchestratorWatches()
+	}
+	if err != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   fmt.Sprintf("failed to update orchestrator MCP policy: %v", err),
+		})
+		return
+	}
+	_ = writeAcpWireFrame(conn, acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     acpOrchestratorSetPolicyCommand,
+		BridgeID: b.id,
+	})
+}
+
 func (b *acpBridge) isOrchestratorMcpEnabled() bool {
 	b.mu.Lock()
+	forceDeny := b.orchestratorMcpForceDeny
 	override := b.orchestratorMcp
 	sock := b.muxSocket
 	b.mu.Unlock()
+	if forceDeny {
+		return false
+	}
 	if override != nil {
 		return *override
 	}
@@ -261,6 +328,14 @@ func (b *acpBridge) offersOrchestratorMcp() bool {
 // entry into ACP session setup requests when the bridge belongs to a MonkeyMux
 // session and no "monkeymux" entry is already present.
 func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMessage {
+	return b.injectOrchestratorMcpServerForRequest(raw, "", "")
+}
+
+func (b *acpBridge) injectOrchestratorMcpServerForRequest(
+	raw json.RawMessage,
+	method string,
+	requestID string,
+) json.RawMessage {
 	if !b.offersOrchestratorMcp() {
 		return raw
 	}
@@ -290,6 +365,20 @@ func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMes
 	exe, exeArgs, err := orchestratorMcpCommandSpec(socket, session, windowID, "", bridgeID)
 	if err != nil {
 		return raw
+	}
+	if method == "" {
+		_ = json.Unmarshal(msg["method"], &method)
+	}
+	seedSessionID := ""
+	if method == "session/load" || method == "session/resume" {
+		if requested := acpSessionID(msg["params"]); validAcpSessionID(requested) {
+			seedSessionID = requested
+		}
+	}
+	if requestID != "" || seedSessionID != "" {
+		if scopeToken := b.registerOrchestratorScope(requestID, seedSessionID); scopeToken != "" {
+			exeArgs = append(slices.Clone(exeArgs), "--session-scope", scopeToken)
+		}
 	}
 	entry := map[string]any{
 		"name":    orchestratorMcpServerName,

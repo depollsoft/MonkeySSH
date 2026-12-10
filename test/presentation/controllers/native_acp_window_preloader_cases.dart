@@ -226,6 +226,24 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(reconnectedBridges(), ['own-quiet']);
     });
 
+    test('joins a chat another device shares', () async {
+      manager.remoteBridges = [
+        _bridge(
+          'shared',
+          writer: MonkeyMuxAcpLeaseHolder(
+            label: 'iPad',
+            lastActiveAt: DateTime(2026, 11, 29),
+            stale: false,
+            shared: true,
+          ),
+        ),
+      ];
+      update([_nativeWindow(1, 'shared')]);
+      await pumpEventQueue();
+
+      expect(reconnectedBridges(), ['shared']);
+    });
+
     test('reattaches a session the lost connection detached', () async {
       manager
         ..remoteBridges = [_bridge('parked', sessionId: '', reportsCwd: false)]

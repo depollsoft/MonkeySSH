@@ -292,8 +292,8 @@ void registerDomainServicesMonkeymuxServiceTests() {
           isNot(contains('--orchestrator-mcp')),
         );
         expect(monkeyMuxVersionSupportsOrchestratorMcp(null), isFalse);
-        expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.294'), isFalse);
-        expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.295'), isTrue);
+        expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.299'), isFalse);
+        expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.300'), isTrue);
         expect(monkeyMuxVersionSupportsOrchestratorMcp('0.2.0'), isTrue);
       });
 

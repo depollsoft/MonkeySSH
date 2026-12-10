@@ -828,12 +828,13 @@ TerminalFoldLayout resolveTerminalFoldLayout(
 /// Whether Back should leave the connection screen.
 ///
 /// Native ACP focus replaces the terminal viewport but does not create a new
-/// navigation level. An open find bar and expanded mux chrome each consume a
-/// Back action first, the find bar before the mux chrome.
+/// navigation level. An open find bar, Arrange mode, and expanded mux chrome
+/// each consume a Back action first, in that order.
 bool resolveTerminalScreenCanPop({
   required bool isTmuxBarExpanded,
+  bool isTmuxBarArranging = false,
   bool isFindBarOpen = false,
-}) => !isTmuxBarExpanded && !isFindBarOpen;
+}) => !isTmuxBarExpanded && !isTmuxBarArranging && !isFindBarOpen;
 
 /// Whether the terminal shell should resize for the system keyboard.
 ///
@@ -1182,19 +1183,25 @@ activeTmuxWindowTerminalModeSignature(Iterable<TmuxWindow>? windows) {
 List<TmuxWindow>? resolveTmuxBarDisplayedWindows(
   Iterable<TmuxWindow>? windows, {
   int? pendingSelectedWindowIndex,
+  String? pendingSelectedWindowKey,
 }) {
   final windowList = windows?.toList(growable: false);
-  if (windowList == null || pendingSelectedWindowIndex == null) {
+  if (windowList == null ||
+      (pendingSelectedWindowKey == null &&
+          pendingSelectedWindowIndex == null)) {
     return windowList;
   }
-  if (!windowList.any((window) => window.index == pendingSelectedWindowIndex)) {
+  bool matchesPending(TmuxWindow window) => pendingSelectedWindowKey != null
+      ? window.stableKey == pendingSelectedWindowKey
+      : window.index == pendingSelectedWindowIndex;
+  if (!windowList.any(matchesPending)) {
     return windowList;
   }
 
   var didChangeActiveWindow = false;
   final displayedWindows = <TmuxWindow>[];
   for (final window in windowList) {
-    final shouldBeActive = window.index == pendingSelectedWindowIndex;
+    final shouldBeActive = matchesPending(window);
     if (window.isActive != shouldBeActive) {
       didChangeActiveWindow = true;
       displayedWindows.add(window.copyWith(isActive: shouldBeActive));
@@ -1222,6 +1229,27 @@ int? resolveTmuxBarPendingSelectedWindowIndex(
     return null;
   }
   return pendingSelectedWindowIndex;
+}
+
+/// Resolves whether the tmux bar should keep or clear its key-based optimistic
+/// selection after the multiplexer reports a new window list.
+String? resolveTmuxBarPendingSelectedWindowKey(
+  Iterable<TmuxWindow>? windows, {
+  String? pendingSelectedWindowKey,
+}) {
+  if (pendingSelectedWindowKey == null || windows == null) {
+    return pendingSelectedWindowKey;
+  }
+  final windowList = windows.toList(growable: false);
+  if (!windowList.any(
+    (window) => window.stableKey == pendingSelectedWindowKey,
+  )) {
+    return null;
+  }
+  if (activeTmuxWindow(windowList)?.stableKey == pendingSelectedWindowKey) {
+    return null;
+  }
+  return pendingSelectedWindowKey;
 }
 
 /// Resolves the compact label shown in the tmux bar handle.
@@ -1424,6 +1452,98 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
     row--;
     column = buffer.viewWidth;
   }
+}
+
+/// Builds a text snapshot of [line] along with per-column string offsets.
+({String text, List<int> columnOffsets}) buildTerminalLineSnapshot(
+  BufferLine line,
+  int viewWidth, {
+  required bool preserveTrailingPadding,
+  int preserveOffset = 0,
+}) {
+  final builder = StringBuffer();
+  final columnOffsets = List<int>.filled(viewWidth + 1, 0);
+  var col = 0;
+
+  while (col < viewWidth) {
+    final startOffset = builder.length;
+    columnOffsets[col] = startOffset;
+    final codePoint = line.getCodePoint(col);
+    final width = line.getWidth(col);
+
+    if (codePoint == 0) {
+      builder.writeCharCode(0x20);
+      columnOffsets[col + 1] = builder.length;
+      col++;
+      continue;
+    }
+
+    builder.write(line.getGrapheme(col));
+    final step = (width <= 0 ? 1 : width).clamp(1, viewWidth - col);
+    for (var i = col + 1; i < col + step; i++) {
+      columnOffsets[i] = startOffset;
+    }
+    columnOffsets[col + step] = builder.length;
+    col += step;
+  }
+
+  final rawText = builder.toString();
+  final resolvedLength = resolveTerminalLineSnapshotTextLength(
+    text: rawText,
+    preserveOffset: preserveOffset,
+    preserveTrailingPadding: preserveTrailingPadding,
+  );
+  if (resolvedLength == rawText.length) {
+    return (text: rawText, columnOffsets: columnOffsets);
+  }
+  return (
+    text: rawText.substring(0, resolvedLength),
+    columnOffsets: [
+      for (final offset in columnOffsets)
+        if (offset > resolvedLength) resolvedLength else offset,
+    ],
+  );
+}
+
+/// Resolves the wrapped line text appearing before [terminal]'s cursor.
+///
+/// Used by [TerminalTextInputHandler] to distinguish a stray leading swipe
+/// space from the separator needed between existing terminal text and the next
+/// swiped word.
+String? terminalTextBeforeCursor(Terminal terminal) {
+  final buffer = terminal.buffer;
+  final row = buffer.absoluteCursorY;
+  if (row < 0 || row >= buffer.height) {
+    return null;
+  }
+
+  var startRow = row;
+  while (startRow > 0 && buffer.lines[startRow].isWrapped) {
+    startRow--;
+  }
+
+  var endRow = row;
+  while (endRow + 1 < buffer.height && buffer.lines[endRow + 1].isWrapped) {
+    endRow++;
+  }
+
+  final builder = StringBuffer();
+  final cursorColumn = buffer.cursorX.clamp(0, buffer.viewWidth);
+  var cursorOffset = 0;
+  for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
+    final lineSnapshot = buildTerminalLineSnapshot(
+      buffer.lines[lineIndex],
+      buffer.viewWidth,
+      preserveTrailingPadding: lineIndex < endRow,
+      preserveOffset: lineIndex == row ? cursorColumn : 0,
+    );
+    if (lineIndex == row) {
+      cursorOffset = builder.length + lineSnapshot.columnOffsets[cursorColumn];
+    }
+    builder.write(lineSnapshot.text);
+  }
+
+  return builder.toString().substring(0, cursorOffset);
 }
 
 const _minTerminalFontSize = 8.0;
@@ -3450,8 +3570,7 @@ bool didDisplayedMuxWindowChange(
 ({
   String? currentCommand,
   AgentLaunchTool? foregroundAgentTool,
-  String? id,
-  int index,
+  String stableKey,
   bool isActive,
   int? panePid,
   String? paneStartCommand,
@@ -3459,8 +3578,7 @@ bool didDisplayedMuxWindowChange(
 _tmuxWindowRefreshIdentity(TmuxWindow window) => (
   currentCommand: window.currentCommand,
   foregroundAgentTool: window.foregroundAgentTool,
-  id: window.id,
-  index: window.index,
+  stableKey: window.stableKey,
   isActive: window.isActive,
   panePid: window.panePid,
   paneStartCommand: window.paneStartCommand,

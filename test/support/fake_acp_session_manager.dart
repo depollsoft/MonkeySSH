@@ -478,6 +478,63 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return super.closingMuxWindow(hostId: hostId, bridgeId: bridgeId);
   }
 
+  /// Keys [restartSession] was called with.
+  final List<AcpSessionKey> restartedSessions = <AcpSessionKey>[];
+
+  /// When set, [restartSession] returns this session key (and emits it).
+  AcpSessionState? restartSessionState;
+
+  /// Optional error returned by [restartSession].
+  AcpSessionError? restartSessionError;
+
+  /// Optional key published via `onSessionPublished` before [restartSessionGate]
+  /// completes (and retained if [restartSessionError] fails after publish).
+  AcpSessionKey? restartPublishedKey;
+
+  /// Optional gate delaying completion of [restartSession].
+  Completer<void>? restartSessionGate;
+
+  /// Bridges reported as shared by [isBridgeShared].
+  final Set<String> sharedBridgeIds = <String>{};
+
+  @override
+  bool isBridgeShared(AcpSessionKey key) =>
+      sharedBridgeIds.contains(key.bridgeId);
+
+  @override
+  Future<AcpSessionLaunchResult> restartSession(
+    AcpSessionKey key, {
+    AcpAuthenticationChooser? chooseAuthentication,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    restartedSessions.add(key);
+    final publishedKey = restartPublishedKey ?? restartSessionState?.key;
+    final remaining = _current.sessions
+        .where((session) => session.key != key)
+        .toList();
+    if (restartPublishedKey != null) {
+      emit(AcpSessionManagerState(sessions: remaining));
+      onSessionPublished?.call(restartPublishedKey!);
+    }
+    final gate = restartSessionGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    final error = restartSessionError;
+    if (error != null) {
+      return AcpSessionLaunchFailed(publishedKey ?? key, error);
+    }
+    final next = restartSessionState;
+    if (next == null) {
+      return AcpSessionLaunchStarted(key);
+    }
+    emit(AcpSessionManagerState(sessions: [...remaining, next]));
+    if (restartPublishedKey == null) {
+      onSessionPublished?.call(next.key);
+    }
+    return AcpSessionLaunchStarted(next.key);
+  }
+
   @override
   Future<void> stopSession(AcpSessionKey key) async {
     stopped.add(key.value);
@@ -992,9 +1049,61 @@ class FakeAcpSessionManager extends AcpSessionManager {
     stoppedUnusedBridges.add(key.value);
   }
 
+  /// Sessions restarted through [restartAfterSignIn].
+  final List<String> restartedAfterSignIn = <String>[];
+
+  /// Detailed calls made to [restartAfterSignIn], including [requireRestart].
+  final List<({String key, bool requireRestart})> restartAfterSignInCalls = [];
+
+  /// Optional custom handler for [restartAfterSignIn].
+  Future<AcpSessionLaunchResult> Function(
+    AcpSessionKey key, {
+    bool requireRestart,
+  })?
+  onRestartAfterSignIn;
+
   @override
-  Future<AcpSessionLaunchResult> restartAfterSignIn(AcpSessionKey key) async =>
-      AcpSessionLaunchStarted(key);
+  Future<AcpSessionLaunchResult> restartAfterSignIn(
+    AcpSessionKey key, {
+    bool requireRestart = false,
+  }) async {
+    restartedAfterSignIn.add(key.value);
+    restartAfterSignInCalls.add((
+      key: key.value,
+      requireRestart: requireRestart,
+    ));
+    final handler = onRestartAfterSignIn;
+    if (handler != null) {
+      return handler(key, requireRestart: requireRestart);
+    }
+    return AcpSessionLaunchStarted(key);
+  }
+
+  /// Sessions refreshed through [refreshAuthStatus].
+  final List<String> refreshedAuthKeys = <String>[];
+
+  /// Optional custom handler for [refreshAuthStatus].
+  Future<AcpAuthStatus?> Function(AcpSessionKey key)? onRefreshAuthStatus;
+
+  /// Default result returned by [refreshAuthStatus] when [onRefreshAuthStatus]
+  /// is null.
+  AcpAuthStatus? refreshAuthResult;
+
+  /// Optional gate holding [refreshAuthStatus] until completed.
+  Completer<void>? refreshAuthGate;
+
+  @override
+  Future<AcpAuthStatus?> refreshAuthStatus(
+    AcpSessionKey key, {
+    Duration? waitForChange,
+  }) async {
+    refreshedAuthKeys.add(key.value);
+    final gate = refreshAuthGate;
+    if (gate != null) await gate.future;
+    final handler = onRefreshAuthStatus;
+    if (handler != null) return handler(key);
+    return refreshAuthResult;
+  }
 
   @override
   Future<AcpSessionError?> logout(AcpSessionKey key) async {

@@ -71,6 +71,7 @@ import '../widgets/file_picker_helpers.dart';
 import '../widgets/host_setup_checklist.dart';
 import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
+import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
 import '../widgets/panel_header.dart';
 import '../widgets/premium_access.dart';
@@ -3683,6 +3684,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       context: context,
       ref: ref,
       title: window.displayTitle,
+      isPinned: window.isPinned,
     );
     if (!confirmed || !mounted) return;
     final session = ref
@@ -3956,6 +3958,92 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     ),
   );
 
+  bool _canEditWindowLayout(TmuxWindow window) {
+    if (_badge.muxBackend != RemoteMuxBackend.monkeyMux) return false;
+    final windowId = window.id?.trim();
+    final sessionName = _badge.sessionName;
+    if (windowId == null || windowId.isEmpty || sessionName == null) {
+      return false;
+    }
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    if (session == null) return false;
+    final layoutService = resolveMuxWindowLayoutService(
+      _serviceForBackend(_badge.muxBackend),
+    );
+    return layoutService
+            ?.windowLayoutSupportListenable(session, sessionName)
+            ?.value ??
+        false;
+  }
+
+  Future<void> _openWindowContextMenu(
+    BuildContext menuContext,
+    TmuxWindow window, {
+    Offset? globalPosition,
+  }) async {
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    final sessionName = _badge.sessionName;
+    final windowId = window.id?.trim();
+    final layoutService = resolveMuxWindowLayoutService(
+      _serviceForBackend(_badge.muxBackend),
+    );
+    if (session == null ||
+        sessionName == null ||
+        windowId == null ||
+        windowId.isEmpty ||
+        layoutService == null) {
+      return;
+    }
+    if (globalPosition == null) {
+      unawaited(HapticFeedback.mediumImpact());
+    }
+    // Home orders connection windows by attention and recency rather than
+    // canonical partition order, so omit Arrange here and expose only
+    // Pin/Unpin and Close.
+    final action = await showMuxWindowContextMenu(
+      context: menuContext,
+      globalPosition: globalPosition,
+      isPinned: window.isPinned,
+      pinMovesToTop: false,
+      showArrange: false,
+    );
+    if (!mounted || action == null) return;
+    Future<void> runLayout(Future<void> op) async {
+      try {
+        await op;
+      } on MonkeyMuxWindowLayoutException catch (error) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+      } on Object {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not update window order.')),
+        );
+      }
+    }
+
+    switch (action) {
+      case MuxWindowContextAction.togglePin:
+        await runLayout(
+          layoutService.pinWindow(
+            session,
+            sessionName,
+            windowId: windowId,
+            pinned: !window.isPinned,
+          ),
+        );
+      case MuxWindowContextAction.arrange:
+        break;
+      case MuxWindowContextAction.close:
+        await _closeWindow(window);
+    }
+  }
+
   Widget _buildMuxWindowRowShell(
     ThemeData theme, {
     required int windowIndex,
@@ -3966,72 +4054,85 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     required Widget status,
     required VoidCallback onTap,
     required VoidCallback onClose,
+    VoidCallback? onLongPress,
+    GestureTapDownCallback? onSecondaryTapDown,
     String? subtitle,
     Key? rowKey,
     Key? closeKey,
-  }) => InkWell(
-    key: rowKey,
-    onTap: onTap,
-    borderRadius: BorderRadius.circular(6),
-    child: Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
-      child: Row(
-        children: [
-          Container(
-            width: 22,
-            height: 22,
-            decoration: BoxDecoration(
-              color: indexBackgroundColor,
-              borderRadius: BorderRadius.circular(4),
-            ),
-            alignment: Alignment.center,
-            child: Text(
-              '$windowIndex',
-              style: theme.textTheme.labelSmall?.copyWith(
-                fontSize: 10,
-                color: indexTextColor,
-                fontWeight: FontWeight.bold,
+  }) {
+    Widget row = InkWell(
+      key: rowKey,
+      onTap: onTap,
+      onLongPress: onLongPress,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+        child: Row(
+          children: [
+            Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: indexBackgroundColor,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                '$windowIndex',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontSize: 10,
+                  color: indexTextColor,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
-          ),
-          const SizedBox(width: 6),
-          Padding(padding: const EdgeInsets.only(right: 6), child: icon),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                titleRow,
-                if (subtitle != null)
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      fontSize: 10,
-                      color: theme.colorScheme.onSurfaceVariant,
+            const SizedBox(width: 6),
+            Padding(padding: const EdgeInsets.only(right: 6), child: icon),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  titleRow,
+                  if (subtitle != null)
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 10,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(left: 6, right: 6),
-            child: status,
-          ),
-          GestureDetector(
-            key: closeKey,
-            onTap: onClose,
-            child: Icon(
-              Icons.close,
-              size: 14,
-              color: theme.colorScheme.onSurfaceVariant,
+            Padding(
+              padding: const EdgeInsets.only(left: 6, right: 6),
+              child: status,
             ),
-          ),
-        ],
+            GestureDetector(
+              key: closeKey,
+              onTap: onClose,
+              child: Icon(
+                Icons.close,
+                size: 14,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
       ),
-    ),
-  );
+    );
+    if (onSecondaryTapDown != null) {
+      row = GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onSecondaryTapDown: onSecondaryTapDown,
+        child: row,
+      );
+    }
+    return row;
+  }
 
   Widget _buildNativeAcpWindowRow(
     ThemeData theme,
@@ -4047,69 +4148,101 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       isActive: false,
     );
     final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
+    final canEdit = serverWindow != null && _canEditWindowLayout(serverWindow);
+    final isPinned = serverWindow?.isPinned ?? false;
 
-    return _buildMuxWindowRowShell(
-      theme,
-      rowKey: ValueKey('connection-native-acp-window-${key.value}'),
-      closeKey: ValueKey('connection-native-acp-close-${key.value}'),
-      windowIndex: windowIndex,
-      indexBackgroundColor: theme.colorScheme.surfaceContainerHighest,
-      indexTextColor: identityColor,
-      icon: AcpNativeBadgeOverlay(
-        size: 16,
-        color: identityColor,
-        badgeKey: ValueKey('connection-native-acp-indicator-${key.value}'),
-        child: AgentToolIcon(
-          key: ValueKey('connection-native-acp-agent-icon-${key.value}'),
-          tool: agentTool,
-          size: 14,
+    return Builder(
+      key: ValueKey('connection-window-item-session-${key.value}'),
+      builder: (rowContext) => _buildMuxWindowRowShell(
+        theme,
+        rowKey: ValueKey('connection-native-acp-window-${key.value}'),
+        closeKey: ValueKey('connection-native-acp-close-${key.value}'),
+        windowIndex: windowIndex,
+        indexBackgroundColor: theme.colorScheme.surfaceContainerHighest,
+        indexTextColor: identityColor,
+        icon: AcpNativeBadgeOverlay(
+          size: 16,
           color: identityColor,
-        ),
-      ),
-      titleRow: Text(
-        entry.title,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.labelSmall?.copyWith(
-          color: theme.colorScheme.onSurface,
-        ),
-      ),
-      subtitle: '${session.providerLabel} · ${acpCwdSummary(session.cwd)}',
-      status: status,
-      onTap: () => unawaited(
-        context.push<void>(
-          buildAgentChatLocation(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
+          badgeKey: ValueKey('connection-native-acp-indicator-${key.value}'),
+          child: AgentToolIcon(
+            key: ValueKey('connection-native-acp-agent-icon-${key.value}'),
+            tool: agentTool,
+            size: 14,
+            color: identityColor,
           ),
         ),
-      ),
-      onClose: () => unawaited(() async {
-        // A server-owned window closes like any window, with the
-        // close confirmation; a session without one confirms first.
-        if (serverWindow != null) {
-          await _closeWindow(serverWindow);
-          return;
-        }
-        final confirmed = await confirmMuxWindowClose(
-          context: context,
-          ref: ref,
-          title: entry.title,
-        );
-        if (!confirmed || !mounted) return;
-        try {
-          await ref.read(acpSessionManagerProvider).stopSession(key);
-        } on Object {
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Could not stop the native session. Try again.'),
+        titleRow: Row(
+          children: [
+            Flexible(
+              child: Text(
+                entry.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onSurface,
+                ),
+              ),
             ),
+            if (isPinned) ...[
+              const SizedBox(width: 4),
+              Icon(
+                Icons.push_pin,
+                size: 11,
+                color: theme.colorScheme.onSurfaceVariant,
+                semanticLabel: 'Pinned',
+              ),
+            ],
+          ],
+        ),
+        subtitle: '${session.providerLabel} · ${acpCwdSummary(session.cwd)}',
+        status: status,
+        onLongPress: canEdit
+            ? () => unawaited(_openWindowContextMenu(rowContext, serverWindow))
+            : null,
+        onSecondaryTapDown: canEdit
+            ? (details) => unawaited(
+                _openWindowContextMenu(
+                  rowContext,
+                  serverWindow,
+                  globalPosition: details.globalPosition,
+                ),
+              )
+            : null,
+        onTap: () => unawaited(
+          context.push<void>(
+            buildAgentChatLocation(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+            ),
+          ),
+        ),
+        onClose: () => unawaited(() async {
+          // A server-owned window closes like any window, with the
+          // close confirmation; a session without one confirms first.
+          if (serverWindow != null) {
+            await _closeWindow(serverWindow);
+            return;
+          }
+          final confirmed = await confirmMuxWindowClose(
+            context: context,
+            ref: ref,
+            title: entry.title,
           );
-        }
-      }()),
+          if (!confirmed || !mounted) return;
+          try {
+            await ref.read(acpSessionManagerProvider).stopSession(key);
+          } on Object {
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Could not stop the native session. Try again.'),
+              ),
+            );
+          }
+        }()),
+      ),
     );
   }
 
@@ -4187,40 +4320,78 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           : Icons.terminal,
     );
 
-    return _buildMuxWindowRowShell(
-      theme,
-      windowIndex: window.index,
-      indexBackgroundColor: window.isActive
-          ? theme.colorScheme.primary
-          : theme.colorScheme.surfaceContainerHighest,
-      indexTextColor: window.isActive
-          ? theme.colorScheme.onPrimary
-          : theme.colorScheme.onSurfaceVariant,
-      icon: window.isNativeAcp
-          ? AcpNativeBadgeOverlay(
-              size: 16,
-              color: iconColor,
-              badgeKey: ValueKey(
-                'connection-native-acp-window-indicator-${window.stableKey}',
+    final canEdit = _canEditWindowLayout(window);
+    return Builder(
+      key: ValueKey('connection-window-item-${window.stableKey}'),
+      builder: (rowContext) => _buildMuxWindowRowShell(
+        theme,
+        rowKey: ValueKey('connection-window-row-${window.stableKey}'),
+        closeKey: ValueKey('connection-window-close-${window.stableKey}'),
+        windowIndex: window.index,
+        indexBackgroundColor: window.isActive
+            ? theme.colorScheme.primary
+            : theme.colorScheme.surfaceContainerHighest,
+        indexTextColor: window.isActive
+            ? theme.colorScheme.onPrimary
+            : theme.colorScheme.onSurfaceVariant,
+        icon: window.isNativeAcp
+            ? AcpNativeBadgeOverlay(
+                size: 16,
+                color: iconColor,
+                badgeKey: ValueKey(
+                  'connection-native-acp-window-indicator-${window.stableKey}',
+                ),
+                child: agentIcon,
+              )
+            : agentIcon,
+        titleRow: Row(
+          children: [
+            Flexible(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: window.isActive
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurface,
+                  fontWeight: window.isActive
+                      ? FontWeight.bold
+                      : FontWeight.normal,
+                ),
               ),
-              child: agentIcon,
-            )
-          : agentIcon,
-      titleRow: Text(
-        title,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.labelSmall?.copyWith(
-          color: window.isActive
-              ? theme.colorScheme.primary
-              : theme.colorScheme.onSurface,
-          fontWeight: window.isActive ? FontWeight.bold : FontWeight.normal,
+            ),
+            if (window.isPinned) ...[
+              const SizedBox(width: 4),
+              Icon(
+                Icons.push_pin,
+                key: ValueKey(
+                  'connection-window-pin-indicator-${window.stableKey}',
+                ),
+                size: 11,
+                color: theme.colorScheme.onSurfaceVariant,
+                semanticLabel: 'Pinned',
+              ),
+            ],
+          ],
         ),
+        subtitle: secondaryTitle,
+        status: status,
+        onLongPress: canEdit
+            ? () => unawaited(_openWindowContextMenu(rowContext, window))
+            : null,
+        onSecondaryTapDown: canEdit
+            ? (details) => unawaited(
+                _openWindowContextMenu(
+                  rowContext,
+                  window,
+                  globalPosition: details.globalPosition,
+                ),
+              )
+            : null,
+        onTap: () => _switchAndOpenWindow(window),
+        onClose: () => unawaited(_closeWindow(window)),
       ),
-      subtitle: secondaryTitle,
-      status: status,
-      onTap: () => _switchAndOpenWindow(window),
-      onClose: () => unawaited(_closeWindow(window)),
     );
   }
 }

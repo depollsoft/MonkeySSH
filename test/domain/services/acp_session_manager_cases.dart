@@ -769,6 +769,9 @@ class _FakeConnector implements AcpBridgeConnector {
   int _bridgeCounter = 0;
   int bridgeStatusInFlightTurnCount = 0;
   bool skippedHistoricalReplay = false;
+
+  /// Whether the bridge lets other devices attach beside this one.
+  bool sharesAttach = false;
   Future<void> Function(_FakeAcpServer server)? waitForReplay;
   final Map<String, int> lastDeliveredSequences = <String, int>{};
   final Map<String, List<int>> connectionAcknowledgements =
@@ -777,6 +780,13 @@ class _FakeConnector implements AcpBridgeConnector {
 
   /// Background-ingest switches per bridge, in order.
   final Map<String, List<bool>> backgroundIngest = <String, List<bool>>{};
+
+  /// What each bridge was told this device has open, in order.
+  final Map<String, List<Set<String>>> openSessions =
+      <String, List<Set<String>>>{};
+
+  /// How many requests the agent had been sent when the bridge was told.
+  final Map<String, List<int>> openSessionsToldAfter = <String, List<int>>{};
   final Map<String, bool> isTransportConnectedByBridge = <String, bool>{};
   final List<({String bridgeId, bool resetAttempts})> reconnectNowCalls = [];
   bool reconnectNowResult = true;
@@ -859,7 +869,11 @@ class _FakeConnector implements AcpBridgeConnector {
   );
 
   @override
-  Future<void> stopBridge(int hostId, String bridgeId) async {
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+  }) async {
     stoppedBridges.add(bridgeId);
     if (stopError case final error?) throw error;
     await stopGate;
@@ -904,6 +918,7 @@ class _FakeConnector implements AcpBridgeConnector {
       transportStates: states.stream,
       transportErrors: errors.stream,
       skippedHistoricalReplay: () => skippedHistoricalReplay,
+      sharesAttach: () => sharesAttach,
       lastDeliveredSequence: () => lastDeliveredSequences[bridgeId] ?? 0,
       promptDeliveryByRequestId: promptDeliveryByRequestId,
       isTransportConnected: () =>
@@ -919,6 +934,12 @@ class _FakeConnector implements AcpBridgeConnector {
       setBackgroundIngest: ({required background}) => backgroundIngest
           .putIfAbsent(bridgeId, () => <bool>[])
           .add(background),
+      setOpenSessions: (sessions) {
+        openSessions.putIfAbsent(bridgeId, () => <Set<String>>[]).add(sessions);
+        openSessionsToldAfter
+            .putIfAbsent(bridgeId, () => <int>[])
+            .add(server.methods.length);
+      },
       beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         await client.close();
@@ -2952,6 +2973,166 @@ void registerDomainServicesAcpSessionManagerTests() {
         // A successful write responds with a null JSON-RPC result, so check
         // presence rather than non-null.
         expect(server.permissionResponses.containsKey(requestId), isTrue);
+      });
+
+      test('asks about a chat only another device has open, whatever this '
+          'device auto-approves', () async {
+        final fileSystem = _FakeCapabilityFileSystem();
+        final sharedConnector = _FakeConnector(
+          capabilityBinding: AcpHostCapabilityBinding(
+            fileSystem: fileSystem,
+            terminalExecutor: _FakeCapabilityTerminalExecutor(),
+          ),
+        )..sharesAttach = true;
+        final sharedManager = buildManagerWith(sharedConnector);
+        final result = await sharedManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          autoApprovePermissions: true,
+        );
+        final key = (result as AcpSessionLaunchStarted).key;
+        final server = sharedConnector.servers[key.bridgeId]!;
+
+        // Another device forked this chat and has the fork set to ask. The
+        // bridge sends its permission request to every device, and may send
+        // this one its file write.
+        final theirPermission = server.requestPermission('their-fork', 't1');
+        final theirWrite = server.pushServerRequest('fs/write_text_file', {
+          'sessionId': 'their-fork',
+          'path': '/repo/theirs.txt',
+          'content': 'theirs',
+        });
+        await _pump();
+
+        expect(server.permissionResponses, isNot(contains(theirPermission)));
+        expect(server.permissionResponses, isNot(contains(theirWrite)));
+        expect(fileSystem.writes, isEmpty);
+        // This device does not have that chat open, so it shows neither.
+        final state = sharedManager.state.byKeyValue(key.value)!;
+        expect(state.pendingPermissions, isEmpty);
+        expect(state.pendingWrites, isEmpty);
+
+        // Its own chat still follows its own choice.
+        final ownPermission = server.requestPermission(key.acpSessionId, 't2');
+        final ownWrite = server.pushServerRequest('fs/write_text_file', {
+          'sessionId': key.acpSessionId,
+          'path': '/repo/mine.txt',
+          'content': 'mine',
+        });
+        await _pump();
+
+        expect(server.permissionResponses, contains(ownPermission));
+        expect(server.permissionResponses, contains(ownWrite));
+        expect(fileSystem.writes['/repo/mine.txt'], 'mine');
+      });
+
+      test('asks about a chat it detached while a fork keeps the connection, '
+          'on a bridge other devices share', () async {
+        isPro = true;
+        for (final shares in [true, false]) {
+          final fileSystem = _FakeCapabilityFileSystem();
+          final custom = _FakeConnector(
+            capabilityBinding: AcpHostCapabilityBinding(
+              fileSystem: fileSystem,
+              terminalExecutor: _FakeCapabilityTerminalExecutor(),
+            ),
+          )..sharesAttach = shares;
+          final target = buildManagerWith(custom);
+          final started = await target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+            autoApprovePermissions: true,
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          final fork = await target.forkSession(key);
+          final forkKey = (fork as AcpSessionLaunchStarted).key;
+          final server = custom.servers[key.bridgeId]!;
+          await target.detachSession(key);
+
+          // Another device may have the detached chat open, set to ask.
+          final permission = server.requestPermission(key.acpSessionId, 't1');
+          final write = server.pushServerRequest('fs/write_text_file', {
+            'sessionId': key.acpSessionId,
+            'path': '/repo/detached.txt',
+            'content': 'detached',
+          });
+          // The fork is still open here, and follows its own choice.
+          final forkPermission = server.requestPermission(
+            forkKey.acpSessionId,
+            't2',
+          );
+          await _pump();
+
+          expect(server.permissionResponses, contains(forkPermission));
+          expect(
+            server.permissionResponses,
+            shares ? isNot(contains(permission)) : contains(permission),
+          );
+          expect(
+            server.permissionResponses,
+            shares ? isNot(contains(write)) : contains(write),
+          );
+          expect(fileSystem.writes.containsKey('/repo/detached.txt'), !shares);
+          if (!shares) continue;
+
+          // Both wait for the chat to be opened again, here or elsewhere.
+          final reattached = await target.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+          expect(reattached, isA<AcpSessionLaunchStarted>());
+          await _pump();
+          final state = target.state.byKeyValue(key.value)!;
+          expect(state.pendingPermissions, hasLength(1));
+          expect(state.pendingWrites, hasLength(1));
+        }
+      });
+
+      test('a decision on a request another device answered does not answer '
+          'the next request under its ID', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          .._pushPermission('reused', key.acpSessionId, 't1');
+        await _pump();
+        final stale = manager.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(stale, hasLength(1));
+
+        // Another device answers it, and the agent uses the ID again for a
+        // request with the same options before this card is redrawn.
+        server.pushNotification('monkeyssh/peer/request_resolved', {
+          'requestId': 'reused',
+        });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          isEmpty,
+        );
+        server._pushPermission('reused', key.acpSessionId, 't2');
+        await _pump();
+        final current = manager.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(current.single.toolCallId, 't2');
+
+        await expectLater(
+          manager.respondToPermission(key, stale.single.requestKey, 'allow'),
+          throwsStateError,
+        );
+        expect(server.permissionResponses, isNot(contains('reused')));
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          hasLength(1),
+        );
+
+        await manager.respondToPermission(
+          key,
+          current.single.requestKey,
+          'allow',
+        );
+        expect(server.permissionResponses, contains('reused'));
       });
 
       test(
@@ -8579,6 +8760,58 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      test('says it has a chat open when it rejoins one whose turn is '
+          'running', () async {
+        final key = await startCopilot();
+        connector.bridgeStatusInFlightTurnCount = 1;
+        final now = DateTime.now();
+        connector.remoteMetadata = [
+          MonkeyMuxAcpBridgeMetadata(
+            id: key.bridgeId,
+            providerId: key.providerId,
+            sessionId: key.acpSessionId,
+            cwd: '/repo',
+            provider: 'Copilot CLI',
+            commandHash: 'hash',
+            state: MonkeyMuxAcpProviderState.running,
+            clientCount: 0,
+            pendingRequestCount: 0,
+            inFlightTurnCount: 1,
+            lastActivity: now,
+            startedAt: now,
+            nextSequence: 5,
+          ),
+        ];
+        await manager.dispose();
+        // Closing the connection says enough: the bridge keeps what it knew
+        // until this device attaches again.
+        expect(connector.openSessions[key.bridgeId], [
+          {key.acpSessionId},
+        ]);
+        connector.openSessions.clear();
+        connector.openSessionsToldAfter.clear();
+
+        final restoredManager = buildManagerWith(connector);
+        final result = await restoredManager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+
+        expect(result, isA<AcpSessionLaunchStarted>());
+        // Nothing it sent the agent names the chat.
+        final attachedServer = connector.servers[key.bridgeId]!;
+        expect(attachedServer.methods, isNot(contains('session/resume')));
+        expect(attachedServer.methods, isNot(contains('session/load')));
+        expect(connector.openSessions[key.bridgeId], [
+          {key.acpSessionId},
+        ]);
+        // Said before the connection opened, so its hello carries it.
+        expect(connector.openSessionsToldAfter[key.bridgeId], [0]);
+      });
+
       for (final (savedId, expectedId) in [
         ('adapter-id', 'conversation-id'),
         ('native-id', 'native-id'),
@@ -9290,6 +9523,27 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.detached,
         );
         expect(connector.stoppedBridges, isEmpty);
+      });
+
+      test('tells the bridge which chats this device has open', () async {
+        isPro = true;
+        final key = await startCopilot();
+        final declared = connector.openSessions[key.bridgeId]!;
+        expect(declared.last, {key.acpSessionId});
+
+        final fork = await manager.forkSession(key);
+        final forkKey = (fork as AcpSessionLaunchStarted).key;
+        expect(declared.last, {key.acpSessionId, forkKey.acpSessionId});
+
+        // The fork keeps the connection, so the bridge hears that the
+        // original closed.
+        await manager.detachSession(key);
+        expect(declared.last, {forkKey.acpSessionId});
+
+        // Closing the last chat closes the connection, which says enough.
+        final told = declared.length;
+        await manager.detachSession(forkKey);
+        expect(declared, hasLength(told));
       });
 
       test(
@@ -10553,6 +10807,104 @@ void registerDomainServicesAcpSessionManagerTests() {
         final afterExit = manager.state.byKeyValue(key.value)!.backgroundWork;
         expect(afterExit.commands, isEmpty);
         expect(afterExit.watches['toolu_mon']?.description, 'CI checks');
+      });
+
+      test('a command shown in a display terminal ends when the terminal '
+          'reports an exit status', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (final update in probeDisplayTerminalBackgroundBash()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['toolu_bg'],
+        );
+
+        for (final update in probeDisplayTerminalExit()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
+      test('a display terminal attached by a content chunk ends its command '
+          'when it exits', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (final update in [
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'call_1',
+            'title': 'sleep 8',
+            'kind': 'execute',
+            'status': 'in_progress',
+            'rawInput': {'command': 'sleep 8', 'run_in_background': true},
+          },
+          {
+            'sessionUpdate': 'tool_call_content_chunk',
+            'toolCallId': 'call_1',
+            'content': {'type': 'terminal', 'terminalId': 'term_1'},
+          },
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call_1',
+            'status': 'completed',
+          },
+        ]) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['call_1'],
+        );
+
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'term_1',
+          'exitStatus': {'exitCode': 0},
+        });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
+      });
+
+      test('a display terminal exit ends a command restored from a bridge '
+          'snapshot', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..pushNotification(kAcpBackgroundWorkSnapshotMethod, {
+            'commands': [
+              {
+                'sessionId': key.acpSessionId,
+                'toolCallId': 'toolu_bg',
+                'title': 'sleep 8; echo done',
+                'command': 'sleep 8; echo done',
+              },
+            ],
+            'watches': <Object?>[],
+          });
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands.keys,
+          ['toolu_bg'],
+        );
+
+        for (final update in probeDisplayTerminalExit()) {
+          server.pushUpdate(key.acpSessionId, update);
+        }
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.backgroundWork.commands,
+          isEmpty,
+        );
       });
 
       test('Copilot CLI async bash clears active work once read_bash reports '

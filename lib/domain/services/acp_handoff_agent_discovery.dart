@@ -180,14 +180,28 @@ final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
     },
   );
   // Chats learn at once when a host's agent handoff setting changes (through
-  // Host Edit or backup import).
+  // Host Edit or backup import), and drop cached grants if the stream fails.
   ref
     ..listen<AsyncValue<Map<int, HostAgentFeatures>>>(
       allHostAgentFeaturesProvider,
       (previous, next) {
+        if (next.hasError) {
+          final prevMap = latestByHost ?? previous?.asData?.value;
+          latestByHost = null;
+          if (prevMap == null) {
+            service.settingChanged();
+            return;
+          }
+          for (final entry in prevMap.entries) {
+            if (entry.value.agentHandoff) {
+              service.settingChanged(hostId: entry.key);
+            }
+          }
+          return;
+        }
         final nextMap = next.asData?.value;
         if (nextMap == null) return;
-        final prevMap = previous?.asData?.value ?? latestByHost;
+        final prevMap = latestByHost ?? previous?.asData?.value;
         latestByHost = nextMap;
         if (prevMap == null) {
           service.settingChanged();

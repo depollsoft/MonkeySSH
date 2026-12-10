@@ -2,6 +2,7 @@ import '../services/shell_quoting.dart';
 import '../services/windows_remote_powershell.dart';
 import 'agent_catalog.dart';
 import 'agent_worktree.dart';
+import 'command_names.dart';
 import 'remote_multiplexer.dart';
 import 'tmux_flags.dart';
 import 'tmux_state.dart';
@@ -159,15 +160,48 @@ enum _ShellQuoteMode { none, single, double }
 const _backslashCodeUnit = 0x5C;
 
 final _whitespacePattern = RegExp(r'\s+');
+final _posixBlankPattern = RegExp(r'[ \t]+');
 final _unsafeWindowsShellArgumentPattern = RegExp(r'["%!$`\r\n\u201c-\u201e]');
 final _plainWindowsExecutableTokenPattern = RegExp(r'^[A-Za-z0-9_.-]+$');
 final _unquotedTmuxFlagTokenPattern = RegExp(r'^[A-Za-z0-9_./~:=,+-]+$');
 final _leadingCdCommandPattern = RegExp(
   r'''^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*''',
 );
+final _leadingPosixCdCommandPattern = RegExp(
+  r'''^cd[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^ \t\r\n]+)[ \t]*&&[ \t]*''',
+);
 final _leadingEnvironmentAssignmentPattern = RegExp(
   r'''^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\S+)\s+''',
 );
+final _leadingPosixEnvironmentAssignmentPattern = RegExp(
+  r'''^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*'|[^ \t\r\n]+)[ \t]+''',
+);
+
+String _trimPosixBlankLeft(String value) {
+  var start = 0;
+  while (start < value.length &&
+      (value.codeUnitAt(start) == 0x20 || value.codeUnitAt(start) == 0x09)) {
+    start++;
+  }
+  return start == 0 ? value : value.substring(start);
+}
+
+String _trimPosixBlank(String value) {
+  var start = 0;
+  var end = value.length;
+  while (start < end &&
+      (value.codeUnitAt(start) == 0x20 || value.codeUnitAt(start) == 0x09)) {
+    start++;
+  }
+  while (end > start &&
+      (value.codeUnitAt(end - 1) == 0x20 ||
+          value.codeUnitAt(end - 1) == 0x09)) {
+    end--;
+  }
+  return start == 0 && end == value.length
+      ? value
+      : value.substring(start, end);
+}
 
 final Map<AgentLaunchTool, List<RegExp>> _yoloConflictPatterns = {
   for (final descriptor in agentCatalog)
@@ -555,11 +589,338 @@ bool _chainsOutsideQuotes(String command) {
   return quote != null;
 }
 
+typedef _ShellWordToken = ({String value, bool hasShellExpansion});
+
+/// Splits [value] into POSIX shell words while tracking whether any unquoted
+/// or double-quoted shell expansion syntax appears in a word.
+///
+/// Returns `null` when [value] has unbalanced quotes, a trailing unescaped
+/// backslash, an unquoted shell comment, or an unquoted newline.
+List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
+  final words = <_ShellWordToken>[];
+  final current = StringBuffer();
+  var started = false;
+  var hasShellExpansion = false;
+  var quote = _ShellQuoteMode.none;
+  for (var index = 0; index < value.length; index++) {
+    final character = value[index];
+    switch (quote) {
+      case _ShellQuoteMode.single:
+        if (character == "'") {
+          quote = _ShellQuoteMode.none;
+        } else {
+          current.write(character);
+        }
+      case _ShellQuoteMode.double:
+        if (character == '"') {
+          quote = _ShellQuoteMode.none;
+        } else if (character.codeUnitAt(0) == _backslashCodeUnit) {
+          if (index + 1 >= value.length) {
+            return null;
+          }
+          final next = value[index + 1];
+          if (r'"\$`'.contains(next)) {
+            current.write(value[++index]);
+          } else if (next == '\n') {
+            index++;
+          } else {
+            current.write(character);
+          }
+        } else {
+          if (character == r'$' || character == '`') {
+            hasShellExpansion = true;
+          }
+          current.write(character);
+        }
+      case _ShellQuoteMode.none:
+        if (character == '\n' || character == '\r') {
+          return null;
+        }
+        if (character == ' ' || character == '\t') {
+          if (started) {
+            words.add((
+              value: current.toString(),
+              hasShellExpansion: hasShellExpansion,
+            ));
+            current.clear();
+            started = false;
+            hasShellExpansion = false;
+          }
+          continue;
+        }
+        final isWordStart = !started;
+        if (isWordStart && character == '#') {
+          return null;
+        }
+        started = true;
+        if (character == "'") {
+          quote = _ShellQuoteMode.single;
+        } else if (character == '"') {
+          quote = _ShellQuoteMode.double;
+        } else if (character.codeUnitAt(0) == _backslashCodeUnit) {
+          if (index + 1 >= value.length) {
+            return null;
+          }
+          final next = value[++index];
+          if (next == '\n' || next == '\r') {
+            return null;
+          }
+          current.write(next);
+        } else {
+          if (r'$`*?[]{}()'.contains(character) ||
+              (character == '~' &&
+                  (isWordStart ||
+                      (index > 0 &&
+                          (value[index - 1] == '=' ||
+                              value[index - 1] == ':'))))) {
+            hasShellExpansion = true;
+          }
+          current.write(character);
+        }
+    }
+  }
+  if (quote != _ShellQuoteMode.none) {
+    return null;
+  }
+  if (started) {
+    words.add((
+      value: current.toString(),
+      hasShellExpansion: hasShellExpansion,
+    ));
+  }
+  return words;
+}
+
+/// POSIX shell bootstrap executed under `/bin/sh -c` when restarting a
+/// plain-tmux agent pane so non-POSIX `default-shell` settings (such as fish)
+/// still exec into the user's login shell cleanly.
+const tmuxRestartLoginShellBootstrap =
+    r's="${SHELL:-/bin/sh}"; [ -x "$s" ] || s=/bin/sh; exec "$s" -l';
+
+/// Returns whether [paneStartCommand] is the login-shell bootstrap that
+/// `TmuxService.restartAgentWindow` passes to `tmux respawn-pane`.
+bool isTmuxRestartLoginShellCommand(String? paneStartCommand) {
+  final trimmed = paneStartCommand?.trim();
+  if (trimmed == null || trimmed.isEmpty) return false;
+  var remaining = trimmed;
+  if (remaining.length >= 2 &&
+      ((remaining.startsWith('"') && remaining.endsWith('"')) ||
+          (remaining.startsWith("'") && remaining.endsWith("'")))) {
+    final outerWords = _splitShellWords(remaining);
+    if (outerWords.length == 1 &&
+        _whitespacePattern.hasMatch(outerWords.single)) {
+      remaining = outerWords.single.trim();
+    }
+  }
+  final words = _splitShellWords(remaining);
+  return words.length == 3 &&
+      words[0] == '/bin/sh' &&
+      words[1] == '-c' &&
+      words[2] == tmuxRestartLoginShellBootstrap;
+}
+
+bool _isPlainShellStartCommand(String command) {
+  if (_leadingPosixEnvironmentAssignmentPattern.hasMatch(command) ||
+      _chainsOutsideQuotes(command)) {
+    return false;
+  }
+  final words = _tokenizeStrictShellWords(command);
+  if (words == null || words.isEmpty) return false;
+  if (words.first.hasShellExpansion ||
+      !isShellCommandBasename(words.first.value)) {
+    return false;
+  }
+  for (final token in words.skip(1)) {
+    if (token.hasShellExpansion) return false;
+    final word = token.value;
+    if (word != '-l' &&
+        word != '-i' &&
+        word != '-il' &&
+        word != '-li' &&
+        word != '--login' &&
+        word != '--interactive') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Resolves the launch profile to preserve when restarting a plain-tmux
+/// [tool] pane from its [paneStartCommand] or [liveLaunchProfile].
+///
+/// For tools without isolated launch profiles, returns `(determinable: true,
+/// launchProfile: null)`. For profile-aware tools (such as Hermes and
+/// OpenClaw), returns `determinable: true` only when:
+/// - [paneStartCommand] directly invokes [tool] without shell chaining,
+///   leading environment assignments, unresolved shell expansions, or
+///   ambiguous/conflicting/invalid profile flags; or
+/// - [paneStartCommand] is blank, a plain interactive/login shell, or the
+///   restart login-shell bootstrap, AND [liveLaunchProfile] observed a valid
+///   live profile for [tool] from the currently running process.
+///
+/// For tools whose omitted profile flag follows a mutable active-profile file
+/// (such as Hermes's `active_profile`), an explicit profile (for example
+/// `--profile work` or `--profile default`) is required; implicit `null`
+/// profiles return `determinable: false` so callers withhold restart rather
+/// than resuming into a different profile's session store.
+({bool determinable, String? launchProfile}) resolveTerminalAgentLaunchProfile(
+  AgentLaunchTool tool,
+  String? paneStartCommand, {
+  TmuxAgentLaunchProfile? liveLaunchProfile,
+}) {
+  final profileConfig = agentDescriptorFor(tool).launchProfile;
+  if (profileConfig == null) {
+    return (determinable: true, launchProfile: null);
+  }
+  final requiresExplicitProfile = profileConfig.activeProfileFile != null;
+  final trimmed = paneStartCommand == null
+      ? null
+      : _trimPosixBlank(paneStartCommand);
+  if (trimmed == null ||
+      trimmed.isEmpty ||
+      isTmuxRestartLoginShellCommand(trimmed) ||
+      _isPlainShellStartCommand(trimmed)) {
+    if (liveLaunchProfile != null && liveLaunchProfile.tool == tool) {
+      final profile = liveLaunchProfile.profile;
+      if (profile == null) {
+        if (requiresExplicitProfile) {
+          return (determinable: false, launchProfile: null);
+        }
+        return (determinable: true, launchProfile: null);
+      }
+      if (profile.trim() == profile &&
+          !profile.startsWith('-') &&
+          isValidAgentLaunchProfileName(profile)) {
+        return (determinable: true, launchProfile: profile);
+      }
+    }
+    return (determinable: false, launchProfile: null);
+  }
+
+  var remaining = trimmed;
+  // tmux's `#{pane_start_command}` may wrap a single shell-command argument
+  // containing spaces in outer quotes (e.g. `"hermes --profile work"`).
+  if (remaining.length >= 2 &&
+      ((remaining.startsWith('"') && remaining.endsWith('"')) ||
+          (remaining.startsWith("'") && remaining.endsWith("'")))) {
+    final outerWords = _tokenizeStrictShellWords(remaining);
+    if (outerWords == null) {
+      return (determinable: false, launchProfile: null);
+    }
+    if (outerWords.length == 1 &&
+        _posixBlankPattern.hasMatch(outerWords.single.value) &&
+        !_isSingleToolExecutablePath(outerWords.single.value, tool)) {
+      remaining = _trimPosixBlank(outerWords.single.value);
+    }
+  }
+
+  while (true) {
+    final cdMatch = _leadingPosixCdCommandPattern.firstMatch(remaining);
+    if (cdMatch == null) break;
+    remaining = _trimPosixBlankLeft(remaining.substring(cdMatch.end));
+  }
+  if (remaining.isEmpty ||
+      _leadingPosixEnvironmentAssignmentPattern.hasMatch(remaining) ||
+      _chainsOutsideQuotes(remaining)) {
+    return (determinable: false, launchProfile: null);
+  }
+
+  final words = _tokenizeStrictShellWords(remaining);
+  if (words == null ||
+      words.isEmpty ||
+      words.first.hasShellExpansion ||
+      !_matchesSingleToolExecutableToken(words.first.value, tool)) {
+    return (determinable: false, launchProfile: null);
+  }
+
+  final longOption = profileConfig.profileOption;
+  final shortOption = profileConfig.shortProfileOption;
+  final longPrefix = '$longOption=';
+  String? profile;
+  var seenProfile = false;
+  for (var index = 1; index < words.length; index++) {
+    final token = words[index];
+    final word = token.value;
+    if (word == '--' && !token.hasShellExpansion) break;
+    if (token.hasShellExpansion) {
+      return (determinable: false, launchProfile: null);
+    }
+    if (tool == AgentLaunchTool.openclaw && word == '--dev') {
+      return (determinable: false, launchProfile: null);
+    }
+    if (word == longOption || (shortOption != null && word == shortOption)) {
+      if (index + 1 >= words.length) {
+        return (determinable: false, launchProfile: null);
+      }
+      final valueToken = words[++index];
+      if (valueToken.hasShellExpansion) {
+        return (determinable: false, launchProfile: null);
+      }
+      final rawValue = valueToken.value;
+      final value = rawValue.trim();
+      if (value.isEmpty ||
+          value != rawValue ||
+          value.startsWith('-') ||
+          !isValidAgentLaunchProfileName(value)) {
+        return (determinable: false, launchProfile: null);
+      }
+      if (seenProfile && profile != value) {
+        return (determinable: false, launchProfile: null);
+      }
+      seenProfile = true;
+      profile = value;
+      continue;
+    }
+    if (word.startsWith(longPrefix)) {
+      final rawValue = word.substring(longPrefix.length);
+      final value = rawValue.trim();
+      if (value.isEmpty ||
+          value != rawValue ||
+          value.startsWith('-') ||
+          !isValidAgentLaunchProfileName(value)) {
+        return (determinable: false, launchProfile: null);
+      }
+      if (seenProfile && profile != value) {
+        return (determinable: false, launchProfile: null);
+      }
+      seenProfile = true;
+      profile = value;
+      continue;
+    }
+    if (shortOption != null &&
+        word.startsWith(shortOption) &&
+        word.length > shortOption.length &&
+        !word.startsWith('--')) {
+      return (determinable: false, launchProfile: null);
+    }
+  }
+  if (profile == null && requiresExplicitProfile) {
+    return (determinable: false, launchProfile: null);
+  }
+  return (determinable: true, launchProfile: profile);
+}
+
+bool _isSingleToolExecutablePath(String token, AgentLaunchTool tool) {
+  final slashIndex = token.lastIndexOf(RegExp(r'[\\/]'));
+  if (slashIndex < 0) return false;
+  final basename = token.substring(slashIndex + 1);
+  if (basename.isEmpty || _whitespacePattern.hasMatch(basename)) return false;
+  return agentLaunchToolForCommandName(basename) == tool;
+}
+
+bool _matchesSingleToolExecutableToken(String token, AgentLaunchTool tool) {
+  if (!_whitespacePattern.hasMatch(token)) {
+    return agentLaunchToolForCommandName(token) == tool;
+  }
+  return _isSingleToolExecutablePath(token, tool);
+}
+
 /// Builds the base shell command for resuming a saved [tool] session.
 String buildAgentResumeCommand(
   AgentLaunchTool tool,
   String sessionId, {
   bool startInYoloMode = false,
+  String? launchProfile,
   bool windows = false,
   String? executable,
 }) {
@@ -597,8 +958,13 @@ String buildAgentResumeCommand(
       _formatWindowsExecutableToken(effectiveExecutable)
     else
       _quoteShellArgument(effectiveExecutable),
+    ...buildAgentGlobalLaunchArguments(
+      tool,
+      startInYoloMode: startInYoloMode,
+      launchProfile: launchProfile,
+      windows: windows,
+    ),
     ...tool.launchArguments,
-    if (startInYoloMode) ...tool.yoloArguments,
     ...descriptor.resume.buildArguments(sessionId, quoteArg: quoteArg),
   ];
   final command = commandParts.join(' ');

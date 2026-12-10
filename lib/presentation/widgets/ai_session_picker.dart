@@ -1503,8 +1503,6 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       controller: _filterController,
       onChanged: _setQuery,
       textInputAction: TextInputAction.search,
-      autocorrect: false,
-      enableSuggestions: false,
       style: theme.textTheme.bodyMedium?.copyWith(color: colorScheme.onSurface),
       decoration: InputDecoration(
         isDense: true,

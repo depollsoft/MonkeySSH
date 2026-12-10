@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/services/acp_handoff_agent_discovery.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -532,7 +533,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           'work',
           enabled: any(named: 'enabled'),
         ),
-      ).thenAnswer((_) async {});
+      ).thenAnswer((_) async => true);
 
       final container = ProviderContainer(
         overrides: [
@@ -574,6 +575,153 @@ void registerDomainServicesAcpHandoffServiceTests() {
       verify(
         () => mockMux.setOrchestratorMcp(mockSession, 'work', enabled: false),
       ).called(1);
+    });
+
+    test('hostOrchestratorSyncProvider updates host-wide policy on SSH '
+        'connections without an attached MonkeyMux workspace', () async {
+      final controller = StreamController<Map<int, HostAgentFeatures>>();
+      addTearDown(controller.close);
+
+      final mockRepo = MockHostRepository();
+      when(mockRepo.watchAllAgentFeatures).thenAnswer((_) => controller.stream);
+
+      final mockSsh = MockSshService();
+      final detachedSession = MockSshSession();
+      when(() => detachedSession.isClosing).thenReturn(false);
+      when(() => detachedSession.remoteMuxBackend)
+          .thenReturn(RemoteMuxBackend.monkeyMux);
+      when(() => detachedSession.remoteMuxSessionName).thenReturn(null);
+      when(() => mockSsh.getSessionsForHost(1)).thenReturn([detachedSession]);
+
+      final mockMux = MockMonkeyMuxService();
+      when(
+        () => mockMux.setHostOrchestratorMcp(
+          detachedSession,
+          enabled: any(named: 'enabled'),
+        ),
+      ).thenAnswer((_) async => true);
+
+      final container = ProviderContainer(
+        overrides: [
+          hostRepositoryProvider.overrideWithValue(mockRepo),
+          sshServiceProvider.overrideWithValue(mockSsh),
+          monkeyMuxServiceProvider.overrideWithValue(mockMux),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final sub = container.listen<void>(
+        hostOrchestratorSyncProvider,
+        (_, _) {},
+      );
+      addTearDown(sub.close);
+
+      controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
+      await _pump();
+      verifyZeroInteractions(mockMux);
+
+      // Disabling orchestrator on a detached SSH / direct ACP host must still
+      // revoke remote policy via setHostOrchestratorMcp.
+      controller.add(const {1: HostAgentFeatures()});
+      await _pump();
+      verify(
+        () => mockMux.setHostOrchestratorMcp(detachedSession, enabled: false),
+      ).called(1);
+
+      // Stream error after an enabled snapshot fails closed and recovers once
+      // the database stream emits again.
+      controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
+      await _pump();
+      verify(
+        () => mockMux.setHostOrchestratorMcp(detachedSession, enabled: true),
+      ).called(1);
+
+      controller.addError(StateError('db read failed'));
+      await _pump();
+      verify(
+        () => mockMux.setHostOrchestratorMcp(detachedSession, enabled: false),
+      ).called(1);
+
+      controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
+      await _pump();
+      verify(
+        () => mockMux.setHostOrchestratorMcp(detachedSession, enabled: true),
+      ).called(1);
+    });
+
+    test('acpHandoffServiceProvider invalidates cached grants and refreshes '
+        'open chats when allHostAgentFeaturesProvider errors', () async {
+      final controller = StreamController<Map<int, HostAgentFeatures>>();
+      addTearDown(controller.close);
+
+      final mockRepo = MockHostRepository();
+      when(mockRepo.watchAllAgentFeatures).thenAnswer((_) => controller.stream);
+      var dbReadable = true;
+      when(() => mockRepo.getAgentFeatures(1)).thenAnswer((_) async {
+        if (!dbReadable) {
+          throw StateError('db unreadable');
+        }
+        return const HostAgentFeatures(agentHandoff: true);
+      });
+
+      final mockSsh = MockSshService();
+      when(() => mockSsh.getSessionsForHost(any())).thenReturn(const []);
+      final mockMux = MockMonkeyMuxService();
+      final testConnector = FakeAcpBridgeConnector(
+        supportsAgentHandoff: true,
+        metadataBuilder: fakeAcpBridgeMetadata,
+      );
+      final testManager = AcpSessionManager(
+        connector: testConnector,
+        recentSessions: AcpRecentSessionsService(SettingsService(database)),
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+        detachedTurnPollInterval: const Duration(milliseconds: 10),
+      );
+      addTearDown(testManager.dispose);
+
+      final container = ProviderContainer(
+        overrides: [
+          hostRepositoryProvider.overrideWithValue(mockRepo),
+          sshServiceProvider.overrideWithValue(mockSsh),
+          monkeyMuxServiceProvider.overrideWithValue(mockMux),
+          acpSessionManagerProvider.overrideWithValue(testManager),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      container.read(acpHandoffServiceProvider);
+      controller.add(const {1: HostAgentFeatures(agentHandoff: true)});
+      await _pump();
+
+      final firstResult = await testManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/repo',
+      );
+      await _pump();
+      final firstKey = (firstResult as AcpSessionLaunchStarted).key;
+      final firstWire = testConnector.transports[firstKey.bridgeId]!;
+      expect(handoffServer(firstWire), isNotNull);
+      expect(configs(firstWire).last['enabled'], isTrue);
+
+      // Database stream errors while DB is unreadable: cached grant must drop,
+      // open chat refreshes to disabled, and new chats fail closed.
+      dbReadable = false;
+      controller.addError(StateError('db unreadable'));
+      await _pump();
+      expect(configs(firstWire).last['enabled'], isFalse);
+
+      final secondResult = await testManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/repo',
+      );
+      await _pump();
+      final secondKey = (secondResult as AcpSessionLaunchStarted).key;
+      final secondWire = testConnector.transports[secondKey.bridgeId]!;
+      expect(handoffServer(secondWire), isNull);
+      expect(configs(secondWire).last['enabled'], isFalse);
     });
   });
 }

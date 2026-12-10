@@ -1691,3 +1691,635 @@ func TestOrchestratorNotifyUserRecentSessionsResizeAndIncrementalRead(t *testing
 		t.Fatalf("expected unchanged terminal read, got %s", secondOut.Text)
 	}
 }
+
+func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+
+	// Thread 1: set_orchestrator_mcp propagates policy write failure and fails closed.
+	t.Run("policy_write_failure_propagates_and_fails_closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("cannot test unwritable directory as root")
+		}
+		server, sock := startOrchestratorTestServer(t, "orch-ro")
+		sockDir := filepath.Dir(sock)
+		if err := server.setOrchestratorMcpEnabled(true); err != nil {
+			t.Fatalf("enable orchestrator: %v", err)
+		}
+		if err := os.Chmod(sockDir, 0o500); err != nil {
+			t.Fatalf("chmod read-only: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sockDir, 0o700) })
+
+		conn, enc, dec, _, err := dialControlClient("orch-ro")
+		if err != nil {
+			t.Fatalf("dialControlClient: %v", err)
+		}
+		defer conn.Close()
+
+		off := false
+		if _, err := sendControlRequest(enc, dec, controlMessage{
+			ID:              "deny-ro",
+			Type:            "set_orchestrator_mcp",
+			OrchestratorMcp: &off,
+		}, "failed"); err == nil {
+			t.Fatal("expected set_orchestrator_mcp(false) to fail when policy dir is read-only")
+		}
+		// Even though the stale file on disk still says enabled:true, this server
+		// must fail closed immediately.
+		if server.isOrchestratorMcpEnabled() {
+			t.Fatal("expected server to fail closed in memory after failed deny persistence")
+		}
+
+		// Restoring writability lets a subsequent enable succeed and clear force-deny.
+		if err := os.Chmod(sockDir, 0o700); err != nil {
+			t.Fatalf("chmod writable: %v", err)
+		}
+		on := true
+		if _, err := sendControlRequest(enc, dec, controlMessage{
+			ID:              "enable-ok",
+			Type:            "set_orchestrator_mcp",
+			OrchestratorMcp: &on,
+		}, "failed"); err != nil {
+			t.Fatalf("expected set_orchestrator_mcp(true) to recover: %v", err)
+		}
+		if !server.isOrchestratorMcpEnabled() {
+			t.Fatal("expected server to re-enable once policy persistence succeeds")
+		}
+	})
+
+	// Thread 2: queued orchestrator terminal prompts recheck policy before payload
+	// and before delayed submit, while ordinary user input stays unaffected.
+	t.Run("queued_orchestrator_input_rechecks_policy_before_submit", func(t *testing.T) {
+		server, _ := startOrchestratorTestServer(t, "orch-q")
+		if err := server.setOrchestratorMcpEnabled(true); err != nil {
+			t.Fatalf("enable: %v", err)
+		}
+		win, err := server.createWindow(createWindowOptions{
+			name: "sink",
+			args: []string{"/bin/sh", "-c", "stty -echo 2>/dev/null; cat >/dev/null"},
+		})
+		if err != nil {
+			t.Fatalf("createWindow: %v", err)
+		}
+
+		firstDone := make(chan error, 1)
+		secondDone := make(chan error, 1)
+		if err := server.enqueueWindowInjectedInputWithSubmit(
+			win.id,
+			[]byte("first"),
+			false,
+			true,
+			250*time.Millisecond,
+			true,
+			func(err error) { firstDone <- err },
+		); err != nil {
+			t.Fatalf("enqueue first: %v", err)
+		}
+		if err := server.enqueueWindowInjectedInputWithSubmit(
+			win.id,
+			[]byte("second"),
+			false,
+			true,
+			0,
+			true,
+			func(err error) { secondDone <- err },
+		); err != nil {
+			t.Fatalf("enqueue second: %v", err)
+		}
+
+		// Disable while the first prompt is sleeping in its submit delay.
+		time.Sleep(40 * time.Millisecond)
+		if err := server.setOrchestratorMcpEnabled(false); err != nil {
+			t.Fatalf("disable: %v", err)
+		}
+		if err := <-firstDone; err == nil || !strings.Contains(err.Error(), orchestratorMcpDisabledErrMsg) {
+			t.Fatalf("expected delayed submit to be rejected after disable, got %v", err)
+		}
+		if err := <-secondDone; err == nil || !strings.Contains(err.Error(), orchestratorMcpDisabledErrMsg) {
+			t.Fatalf("expected queued second orchestrator prompt to be rejected, got %v", err)
+		}
+
+		// Ordinary user input (orchestrator=false) must still succeed.
+		userDone := make(chan error, 1)
+		if err := server.enqueueWindowInjectedInputWithSubmit(
+			win.id,
+			[]byte("user"),
+			false,
+			true,
+			0,
+			false,
+			func(err error) { userDone <- err },
+		); err != nil {
+			t.Fatalf("enqueue user input: %v", err)
+		}
+		if err := <-userDone; err != nil {
+			t.Fatalf("expected user input to succeed while orchestrator disabled, got %v", err)
+		}
+	})
+
+	// Thread 3: start_acp_bridge applies orchestratorMcp synchronously so a
+	// subsequent set_orchestrator_mcp(false) on the same control connection wins.
+	t.Run("start_acp_bridge_applies_policy_synchronously", func(t *testing.T) {
+		server, _ := startOrchestratorTestServer(t, "orch-sync")
+		conn, enc, dec, _, err := dialControlClient("orch-sync")
+		if err != nil {
+			t.Fatalf("dialControlClient: %v", err)
+		}
+		defer conn.Close()
+
+		on := true
+		off := false
+		// Pipeline start_acp_bridge(orchestratorMcp: true) then set_orchestrator_mcp(false).
+		if err := enc.Encode(controlMessage{
+			ID:              "start-1",
+			Type:            "start_acp_bridge",
+			ProviderID:      "custom:test",
+			Provider:        "Test",
+			Command:         "/bin/sh -c 'sleep 0.2; exit 1'",
+			Cwd:             t.TempDir(),
+			OrchestratorMcp: &on,
+		}); err != nil {
+			t.Fatalf("encode start_acp_bridge: %v", err)
+		}
+		if err := enc.Encode(controlMessage{
+			ID:              "disable-1",
+			Type:            "set_orchestrator_mcp",
+			OrchestratorMcp: &off,
+		}); err != nil {
+			t.Fatalf("encode set_orchestrator_mcp: %v", err)
+		}
+
+		gotStart, gotDisable := false, false
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for !gotStart || !gotDisable {
+			var resp controlResponse
+			if err := dec.Decode(&resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			switch resp.ID {
+			case "start-1":
+				gotStart = true
+			case "disable-1":
+				if resp.Status != "ok" {
+					t.Fatalf("expected disable-1 ok, got %+v", resp)
+				}
+				gotDisable = true
+			}
+		}
+		if server.isOrchestratorMcpEnabled() {
+			t.Fatal("expected set_orchestrator_mcp(false) after start_acp_bridge(true) to stay disabled")
+		}
+	})
+
+	// Thread 7: per-window orchestrator_mcp=false opt-out persists in restore
+	// metadata and survives both standard and ProgramResume restoration.
+	t.Run("restore_preserves_window_orchestrator_opt_out", func(t *testing.T) {
+		server, _ := startOrchestratorTestServer(t, "orch-rest")
+		off := false
+		win, err := server.createWindow(createWindowOptions{
+			name:            "leaf-worker",
+			args:            []string{"/bin/sh", "-c", "sleep 30"},
+			orchestratorMcp: &off,
+		})
+		if err != nil {
+			t.Fatalf("createWindow: %v", err)
+		}
+		server.mu.Lock()
+		state := server.restoreWindowStateLocked(win)
+		server.mu.Unlock()
+		if !state.OrchestratorMcpDisabled {
+			t.Fatal("expected restoreWindowState.OrchestratorMcpDisabled to be true")
+		}
+
+		// Both standard restore and ProgramResume restore must keep orchestratorMcp=false.
+		opts := createWindowOptionsForRestore(state, false)
+		if opts.orchestratorMcp == nil || *opts.orchestratorMcp {
+			t.Fatalf("expected standard restore to keep orchestratorMcp=false, got %v", opts.orchestratorMcp)
+		}
+		stateWithResume := state
+		stateWithResume.ProgramResume = &programResumeState{
+			Argv: []string{"/bin/sh", "-c", "sleep 30"},
+			Cwd:  t.TempDir(),
+		}
+		resumeOpts := createWindowOptionsForRestore(stateWithResume, false)
+		if resumeOpts.orchestratorMcp == nil || *resumeOpts.orchestratorMcp {
+			t.Fatalf("expected ProgramResume restore to keep orchestratorMcp=false, got %v", resumeOpts.orchestratorMcp)
+		}
+		restored, err := server.createWindow(resumeOpts)
+		if err != nil {
+			t.Fatalf("createWindow restored: %v", err)
+		}
+		server.mu.Lock()
+		restoredDisabled := restored.orchestratorMcpDisabled
+		server.mu.Unlock()
+		if !restoredDisabled {
+			t.Fatal("expected restored window to retain orchestratorMcpDisabled=true")
+		}
+	})
+}
+
+func TestOrchestratorNotifyUserDeduplicatesAfterPreferenceFilter(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	server, _ := startOrchestratorTestServer(t, "orch-push-dedup")
+
+	endpoint := newPushTestEndpoint(t)
+	notifier := newPushNotifier()
+	notifier.endpoint = endpoint.server.URL
+	notifier.sleep = func(time.Duration) {}
+	now := time.Unix(1_700_000_000, 0)
+	notifier.now = func() time.Time { return now }
+	server.push = notifier
+	t.Cleanup(notifier.inflight.Wait)
+
+	device := newPushTestDevice(t, 1)
+	allowAll := []string{pushEventAttention, pushEventFinished, pushEventBell, pushEventNotice}
+	noNotices := []string{pushEventAttention, pushEventFinished, pushEventBell}
+
+	// Older saved host enables notices; newer saved host for the same device disables notices.
+	resp1 := server.pushControlResponse(controlMessage{
+		ID:   "reg-a",
+		Type: "push_register",
+		Push: &pushControlRequest{
+			DeviceID:  device.record.DeviceID,
+			Ticket:    device.record.Ticket,
+			PublicKey: device.record.PublicKey,
+			HostRef:   "host-a",
+			Events:    &allowAll,
+		},
+	})
+	if resp1.Status != "ok" {
+		t.Fatalf("reg-a failed: %+v", resp1)
+	}
+	now = now.Add(10 * time.Second)
+	resp2 := server.pushControlResponse(controlMessage{
+		ID:   "reg-b",
+		Type: "push_register",
+		Push: &pushControlRequest{
+			DeviceID:  device.record.DeviceID,
+			Ticket:    device.record.Ticket,
+			PublicKey: device.record.PublicKey,
+			HostRef:   "host-b",
+			Events:    &noNotices,
+		},
+	})
+	if resp2.Status != "ok" {
+		t.Fatalf("reg-b failed: %+v", resp2)
+	}
+
+	notifyResp := server.pushControlResponse(controlMessage{
+		ID:   "notify-alert",
+		Type: "push_orchestrator_notify",
+		Push: &pushControlRequest{
+			Kind:    pushKindAlert,
+			Message: "Need attention",
+		},
+	})
+	if notifyResp.Status != "ok" || notifyResp.Push == nil {
+		t.Fatalf("unexpected notify response: %+v", notifyResp)
+	}
+	if notifyResp.Push.DeliveredDevices != 1 || notifyResp.Push.SkippedPreference != 0 || notifyResp.Push.Result != pushResultSent {
+		t.Fatalf("expected delivery via host-a registration, got %+v", notifyResp.Push)
+	}
+	if got := endpoint.received(); len(got) != 1 {
+		t.Fatalf("expected 1 push payload delivered, got %d", len(got))
+	}
+}
+
+func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T) {
+	// Threads 5 & 6: rejected lease probe must not change policy; failed policy
+	// persistence on attach must fail handshake and fail closed.
+	t.Run("rejected_lease_probe_and_failed_policy_write", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("cannot test unwritable directory as root")
+		}
+		sockDir := shortTempDir(t)
+		t.Setenv("XDG_RUNTIME_DIR", sockDir)
+		fakeSock := filepath.Join(sockDir, "mux.sock")
+		if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+			t.Fatalf("write initial policy: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		bridge, err := startAcpBridgeInProcess(
+			ctx,
+			"custom:probe",
+			"Probe",
+			"/bin/sh -c 'cat >/dev/null'",
+			sockDir,
+			func(b *acpBridge) {
+				b.setOrchestratorContext("sess", fakeSock, "@1")
+			},
+		)
+		if err != nil {
+			t.Fatalf("startAcpBridgeInProcess: %v", err)
+		}
+		t.Cleanup(bridge.stop)
+
+		// Writer A acquires the exclusive input lease.
+		connA, err := dialAcpBridge(bridge.id)
+		if err != nil {
+			t.Fatalf("dial A: %v", err)
+		}
+		defer connA.Close()
+		if err := writeAcpWireFrame(connA, acpWireMessage{
+			Version:      acpBridgeProtocolVersion,
+			Type:         "hello",
+			BridgeID:     bridge.id,
+			Capabilities: []string{acpWriterLeaseCapability},
+			ClientToken:  "writer-a-token-1234567890",
+			DeviceLabel:  "Device A",
+		}); err != nil {
+			t.Fatalf("write hello A: %v", err)
+		}
+		helloA, err := readAcpWireFrame(bufio.NewReader(connA))
+		if err != nil || helloA.Type != "hello" || !helloA.CanSend {
+			t.Fatalf("expected writer A canSend=true, got %+v err=%v", helloA, err)
+		}
+
+		// Rejected lease probe from Writer B (no takeover) carrying orchestratorMcp=false
+		// must NOT overwrite the host policy.
+		off := false
+		connB, err := dialAcpBridge(bridge.id)
+		if err != nil {
+			t.Fatalf("dial B: %v", err)
+		}
+		if err := writeAcpWireFrame(connB, acpWireMessage{
+			Version:         acpBridgeProtocolVersion,
+			Type:            "hello",
+			BridgeID:        bridge.id,
+			Capabilities:    []string{acpWriterLeaseCapability},
+			ClientToken:     "writer-b-token-1234567890",
+			DeviceLabel:     "Device B",
+			OrchestratorMcp: &off,
+		}); err != nil {
+			_ = connB.Close()
+			t.Fatalf("write hello B: %v", err)
+		}
+		helloB, err := readAcpWireFrame(bufio.NewReader(connB))
+		_ = connB.Close()
+		if err != nil || helloB.Type != "hello" || helloB.CanSend {
+			t.Fatalf("expected rejected probe for B, got %+v err=%v", helloB, err)
+		}
+		if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || !enabled {
+			t.Fatalf("rejected lease probe modified host policy: enabled=%v ok=%v", enabled, ok)
+		}
+		if !bridge.isOrchestratorMcpEnabled() {
+			t.Fatal("rejected lease probe disabled bridge policy")
+		}
+
+		// Now make the policy dir unwritable and attempt a takeover with orchestratorMcp=false:
+		// handshake must fail with an error frame AND bridge must fail closed.
+		if err := os.Chmod(sockDir, 0o500); err != nil {
+			t.Fatalf("chmod read-only: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sockDir, 0o700) })
+
+		connC, err := dialAcpBridge(bridge.id)
+		if err != nil {
+			t.Fatalf("dial C: %v", err)
+		}
+		if err := writeAcpWireFrame(connC, acpWireMessage{
+			Version:         acpBridgeProtocolVersion,
+			Type:            "hello",
+			BridgeID:        bridge.id,
+			Capabilities:    []string{acpWriterLeaseCapability},
+			ClientToken:     "writer-c-token-1234567890",
+			DeviceLabel:     "Device C",
+			Takeover:        true,
+			OrchestratorMcp: &off,
+		}); err != nil {
+			_ = connC.Close()
+			t.Fatalf("write hello C: %v", err)
+		}
+		replyC, err := readAcpWireFrame(bufio.NewReader(connC))
+		_ = connC.Close()
+		if err != nil || replyC.Type != "error" {
+			t.Fatalf("expected error frame when policy persistence fails, got %+v err=%v", replyC, err)
+		}
+		if bridge.isOrchestratorMcpEnabled() {
+			t.Fatal("expected bridge to fail closed after failed deny persistence")
+		}
+	})
+
+	// Thread 8: session-scoped orchestrator watches wake the originating session
+	// after a fork and isolate list/cancel across sessions.
+	t.Run("watch_wakes_originating_session_after_fork", func(t *testing.T) {
+		t.Setenv("SHELL", "/bin/sh")
+		server, sock := startOrchestratorTestServer(t, "orch-fork-watch")
+		sockDir := filepath.Dir(sock)
+		if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+			t.Fatalf("write policy: %v", err)
+		}
+
+		// Target terminal window that exits immediately so condition="closed" triggers fast.
+		targetWin, err := server.createWindow(createWindowOptions{
+			name: "short-job",
+			args: []string{"/bin/sh", "-c", "sleep 0.25"},
+		})
+		if err != nil {
+			t.Fatalf("createWindow target: %v", err)
+		}
+
+		// Fake ACP provider records every session/new, session/fork, and session/prompt
+		// into a log file and replies with distinct session IDs sess-A and sess-B.
+		logPath := filepath.Join(t.TempDir(), "provider.log")
+		scriptPath := filepath.Join(t.TempDir(), "fake_acp.sh")
+		script := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  printf '%%s\n' "$line" >> %q
+  id=$(printf '%%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"stdio":true}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"sess-A"}}\n' "$id"
+      ;;
+    *'"method":"session/fork"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"sess-B"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`, logPath)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake_acp.sh: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		bridge, err := startAcpBridgeInProcess(
+			ctx,
+			"custom:fork-watch",
+			"ForkWatch",
+			scriptPath,
+			t.TempDir(),
+			func(b *acpBridge) {
+				b.setOrchestratorContext("orch-fork-watch", sock, "@99")
+			},
+		)
+		if err != nil {
+			t.Fatalf("startAcpBridgeInProcess: %v", err)
+		}
+		t.Cleanup(bridge.stop)
+
+		if _, err := bridge.hostRequest(ctx, "initialize", map[string]any{"protocolVersion": 1}); err != nil {
+			t.Fatalf("initialize: %v", err)
+		}
+		if _, err := bridge.hostRequest(ctx, "session/new", map[string]any{"cwd": "/tmp", "mcpServers": []any{}}); err != nil {
+			t.Fatalf("session/new: %v", err)
+		}
+		if _, err := bridge.hostRequest(ctx, "session/fork", map[string]any{"sessionId": "sess-A", "cwd": "/tmp", "mcpServers": []any{}}); err != nil {
+			t.Fatalf("session/fork: %v", err)
+		}
+
+		// Confirm bridge.sessionID is now sess-B while both scopes exist.
+		bridge.mu.Lock()
+		latestSession := bridge.sessionID
+		bridge.mu.Unlock()
+		if latestSession != "sess-B" {
+			t.Fatalf("expected bridge.sessionID=sess-B after fork, got %q", latestSession)
+		}
+
+		// Extract the two injected --session-scope tokens from provider.log.
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read provider log: %v", err)
+		}
+		extractScope := func(method string) string {
+			for _, line := range strings.Split(string(logBytes), "\n") {
+				if !strings.Contains(line, `"method":"`+method+`"`) {
+					continue
+				}
+				var msg struct {
+					Params struct {
+						McpServers []struct {
+							Name string   `json:"name"`
+							Args []string `json:"args"`
+						} `json:"mcpServers"`
+					} `json:"params"`
+				}
+				if json.Unmarshal([]byte(line), &msg) != nil {
+					continue
+				}
+				for _, srv := range msg.Params.McpServers {
+					if srv.Name != orchestratorMcpServerName {
+						continue
+					}
+					for i := 0; i+1 < len(srv.Args); i++ {
+						if srv.Args[i] == "--session-scope" {
+							return srv.Args[i+1]
+						}
+					}
+				}
+			}
+			return ""
+		}
+		scopeA := extractScope("session/new")
+		scopeB := extractScope("session/fork")
+		if scopeA == "" || scopeB == "" || scopeA == scopeB {
+			t.Fatalf("expected distinct scope tokens for A and B, got A=%q B=%q", scopeA, scopeB)
+		}
+
+		// Register a watch using session A's scope even though latest bridge.sessionID is sess-B.
+		startResp, err := acpBridgeWatch(ctx, bridge.id, acpOrchestratorWatchRequest{
+			Action:         "start",
+			SessionScope:   scopeA,
+			Session:        "orch-fork-watch",
+			WindowIDs:      []string{targetWin.id},
+			Mode:           "any",
+			Condition:      "closed",
+			TimeoutSeconds: 5,
+		})
+		if err != nil || startResp.Watch == nil || startResp.Watch.SessionID != "sess-A" {
+			t.Fatalf("expected watch scoped to sess-A, got resp=%+v err=%v", startResp, err)
+		}
+
+		// Session B's list/cancel must not see or cancel session A's watch.
+		listB, err := acpBridgeWatch(ctx, bridge.id, acpOrchestratorWatchRequest{
+			Action:       "list",
+			SessionScope: scopeB,
+		})
+		if err != nil || len(listB.Watches) != 0 {
+			t.Fatalf("expected scope B to see 0 watches, got %+v err=%v", listB, err)
+		}
+		if _, err := acpBridgeWatch(ctx, bridge.id, acpOrchestratorWatchRequest{
+			Action:       "cancel",
+			WatchID:      startResp.Watch.WatchID,
+			SessionScope: scopeB,
+		}); err == nil {
+			t.Fatal("expected scope B cancel of scope A watch to fail")
+		}
+
+		// Wait for the wakeup prompt to reach provider.log and verify it targeted sess-A.
+		deadline := time.Now().Add(5 * time.Second)
+		wokeA := false
+		wokeB := false
+		for time.Now().Before(deadline) {
+			data, _ := os.ReadFile(logPath)
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.Contains(line, `"method":"session/prompt"`) {
+					if strings.Contains(line, `"sessionId":"sess-A"`) {
+						wokeA = true
+					}
+					if strings.Contains(line, `"sessionId":"sess-B"`) {
+						wokeB = true
+					}
+				}
+			}
+			if wokeA || wokeB {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !wokeA || wokeB {
+			data, _ := os.ReadFile(logPath)
+			t.Fatalf("expected watch wakeup for sess-A only (wokeA=%v wokeB=%v); log:\n%s", wokeA, wokeB, string(data))
+		}
+	})
+
+	// Thread 10 (Go CLI): setHostOrchestratorMcpPolicy updates policy file, live
+	// MonkeyMux servers, and live ACP bridges without requiring an attached workspace.
+	t.Run("set_host_orchestrator_policy_updates_file_server_and_bridge", func(t *testing.T) {
+		t.Setenv("SHELL", "/bin/sh")
+		server, sock := startOrchestratorTestServer(t, "orch-cli-sync")
+		sockDir := filepath.Dir(sock)
+		if err := server.setOrchestratorMcpEnabled(true); err != nil {
+			t.Fatalf("enable: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		bridge, err := startAcpBridgeInProcess(
+			ctx,
+			"custom:cli-sync",
+			"CliSync",
+			"/bin/sh -c 'cat >/dev/null'",
+			t.TempDir(),
+			func(b *acpBridge) {
+				b.setOrchestratorContext("orch-cli-sync", sock, "@1")
+			},
+		)
+		if err != nil {
+			t.Fatalf("startAcpBridgeInProcess: %v", err)
+		}
+		t.Cleanup(bridge.stop)
+
+		if err := setHostOrchestratorMcpPolicy(false); err != nil {
+			t.Fatalf("setHostOrchestratorMcpPolicy(false): %v", err)
+		}
+		if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || enabled {
+			t.Fatalf("expected policy file disabled, got enabled=%v ok=%v", enabled, ok)
+		}
+		if server.isOrchestratorMcpEnabled() {
+			t.Fatal("expected live server to be disabled")
+		}
+		if bridge.isOrchestratorMcpEnabled() {
+			t.Fatal("expected live ACP bridge to be disabled")
+		}
+	})
+}

@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 final _bridgeIdPattern = RegExp(r'^[a-f0-9]{32}$');
@@ -15,6 +18,11 @@ const monkeyMuxAcpBridgeMaxFrameBytes = 20 * 1024 * 1024;
 /// Bridge hello capability: the bridge reports who holds the input lease and
 /// accepts a request to take it over.
 const monkeyMuxAcpWriterLeaseCapability = 'writer_lease';
+
+/// Bridge hello capability: clients that list it attach to a chat together.
+/// Each receives the agent's output and may write, instead of one holding
+/// the input lease and the rest being turned away.
+const monkeyMuxAcpSharedAttachCapability = 'shared_attach';
 
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
@@ -66,6 +74,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.pendingPermissionCount,
     this.pendingInputCount,
     this.activeSubagentCount = 0,
+    this.inFlightSessionRefs,
     this.writer,
   });
 
@@ -114,6 +123,20 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// Number of in-flight client-to-provider requests.
   final int inFlightTurnCount;
 
+  /// The sessions [inFlightTurnCount] counts a request or a turn for, each
+  /// as the hex SHA-256 of its ID. Null when the helper does not say: it
+  /// predates the list, or the sessions are too many to list.
+  final Set<String>? inFlightSessionRefs;
+
+  /// Whether a request or a turn is in flight for [sessionId]. A bridge can
+  /// run several chats, and one that does not list its busy sessions
+  /// answers for them all.
+  bool hasTurnInFlightFor(String sessionId) {
+    final refs = inFlightSessionRefs;
+    if (refs == null) return inFlightTurnCount > 0;
+    return refs.contains(sha256.convert(utf8.encode(sessionId)).toString());
+  }
+
   /// Number of child sessions the agent last reported `running` or
   /// `requires_action` in a `subagent_update`, which keep working after the
   /// prompt that started them returned. Zero from a helper that predates it.
@@ -140,6 +163,7 @@ final class MonkeyMuxAcpLeaseHolder {
     required this.lastActiveAt,
     required this.stale,
     this.label,
+    this.shared = false,
   });
 
   /// Short device description that client supplied, if any.
@@ -151,6 +175,10 @@ final class MonkeyMuxAcpLeaseHolder {
   /// Whether the holder has been silent long enough that the next attach
   /// takes the lease without asking.
   final bool stale;
+
+  /// Whether the holder shares the chat: this device attaches beside it and
+  /// both can write, so there is nothing to take over.
+  final bool shared;
 }
 
 /// Result of starting a persistent bridge.
@@ -308,6 +336,9 @@ enum MonkeyMuxAcpBridgeErrorKind {
 
   /// The provider process exited.
   providerExited,
+
+  /// The remote bridge and provider did not finish stopping in time.
+  stopTimeout,
 
   /// The SSH channel detached or could not reconnect.
   sshChannel,

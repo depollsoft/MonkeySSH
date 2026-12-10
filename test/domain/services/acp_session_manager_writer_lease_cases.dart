@@ -69,6 +69,10 @@ class _Connector extends FakeAcpBridgeConnector {
   /// device took the chat back in the meantime.
   MonkeyMuxAcpRemoteWriter? heldDespiteTakeOver;
 
+  /// When set, the holder shares the chat: the bridge lists it as such, and
+  /// an attach joins it.
+  bool holderShares = false;
+
   /// When set, the next attach drops before answering anything.
   bool failNextAttach = false;
 
@@ -96,6 +100,7 @@ class _Connector extends FakeAcpBridgeConnector {
               label: writer.label,
               lastActiveAt: writer.lastActiveAt,
               stale: false,
+              shared: holderShares,
             ),
     );
   }
@@ -116,7 +121,9 @@ class _Connector extends FakeAcpBridgeConnector {
     required bool takeOver,
   })
   get transportFactory => (_, bridgeId, stateController, {required takeOver}) {
-    final writer = takeOver ? heldDespiteTakeOver : heldBy;
+    final writer = takeOver
+        ? heldDespiteTakeOver
+        : (holderShares ? null : heldBy);
     final fail = failNextAttach;
     failNextAttach = false;
     final agent = _Agent(
@@ -244,6 +251,23 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
         expect(connector.takeOvers, [false]);
       },
     );
+
+    test('re-opening a held chat joins a holder that shares it', () async {
+      // An app that does not share took the chat from this device.
+      connector.heldBy = ipad;
+      final held = (await open()) as AcpSessionLaunchStarted;
+      expect(stateOf(held.key).remoteWriter, ipad);
+      // A device that shares has it now.
+      connector.holderShares = true;
+
+      final result = (await open()) as AcpSessionLaunchStarted;
+
+      final state = stateOf(result.key);
+      expect(state.remoteWriter, isNull);
+      expect(state.status, AcpConnectionStatus.ready);
+      // Nothing was taken from the other device.
+      expect(connector.takeOvers, [false, false]);
+    });
 
     test(
       'reopening a sibling chat reuses the input this device took',

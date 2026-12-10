@@ -681,15 +681,14 @@ func (s *muxServer) sendOrchestratorPushNotify(request controlMessage) controlRe
 		}
 	}
 
+	recipients := pushRecipients(devices, kind, alerts)
+	res.SkippedPreference = len(uniqueDevices) - len(recipients)
+
 	view := s.pushView(notifier.presenceClientIDs())
 	now := notifier.now()
-	admitted := make([]pushDeviceRecord, 0, len(uniqueDevices))
+	admitted := make([]pushDeviceRecord, 0, len(recipients))
 	notifier.mu.Lock()
-	for _, device := range uniqueDevices {
-		if !device.wantsEvent(kind, alerts) {
-			res.SkippedPreference++
-			continue
-		}
+	for _, device := range recipients {
 		if !push.Force && windowID != "" && notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) {
 			res.SkippedAttending++
 			continue

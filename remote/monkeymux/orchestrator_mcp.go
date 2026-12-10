@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -1599,6 +1600,7 @@ func orchestratorMcpCommand(args []string) {
 	windowID := fs.String("window", "", "Caller window ID")
 	windowToken := fs.String("window-token", "", "Caller window identity token")
 	bridgeID := fs.String("bridge-id", "", "Caller native ACP bridge ID")
+	sessionScope := fs.String("session-scope", "", "Caller ACP session scope token")
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
 		os.Exit(2)
@@ -1613,7 +1615,76 @@ func orchestratorMcpCommand(args []string) {
 	)
 	client := newOrchestratorClient(sock, sess, win, tok)
 	client.bridgeID = bridge
+	client.sessionScope = strings.TrimSpace(*sessionScope)
 	if err := runOrchestratorMcpServer(os.Stdin, os.Stdout, client.callTool); err != nil {
+		os.Exit(1)
+	}
+}
+
+func setHostOrchestratorMcpPolicy(enabled bool) error {
+	dir, dirErr := runtimeDirectory()
+	var writeErr error
+	if dirErr != nil {
+		writeErr = dirErr
+	} else {
+		writeErr = writeOrchestratorMcpPolicy(dir, enabled)
+	}
+	// Never enable live servers/bridges if persisting the host policy failed;
+	// on a failed deny, still propagate fail-closed state to running processes.
+	if writeErr != nil && enabled {
+		return writeErr
+	}
+	value := enabled
+	if sessions, err := listRunningSessions(); err == nil {
+		for _, info := range sessions {
+			if info.name == "" {
+				continue
+			}
+			conn, enc, dec, _, dialErr := dialControlClient(info.name)
+			if dialErr != nil {
+				continue
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = sendControlRequest(enc, dec, controlMessage{
+				ID:              "set-policy",
+				Type:            "set_orchestrator_mcp",
+				OrchestratorMcp: &value,
+			}, "failed to update orchestrator policy")
+			_ = conn.Close()
+		}
+	}
+	if bridgeIDs, err := listAcpBridgeIDs(); err == nil {
+		for _, id := range bridgeIDs {
+			conn, dialErr := dialAcpBridge(id)
+			if dialErr != nil {
+				continue
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version:         acpBridgeProtocolVersion,
+				Type:            "command",
+				Command:         acpOrchestratorSetPolicyCommand,
+				OrchestratorMcp: &value,
+			})
+			_, _ = readAcpWireFrame(bufio.NewReader(conn))
+			_ = conn.Close()
+		}
+	}
+	return writeErr
+}
+
+func setOrchestratorMcpCommand(args []string) {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: monkeymux set-orchestrator-mcp on|off")
+		os.Exit(2)
+	}
+	parsed, err := parseOrchestratorMcpFlag(args[0])
+	if err != nil || parsed == nil {
+		fmt.Fprintf(os.Stderr, "invalid orchestrator policy value %q (expected on or off)\n", args[0])
+		os.Exit(2)
+	}
+	if err := setHostOrchestratorMcpPolicy(*parsed); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to update orchestrator policy: %v\n", err)
 		os.Exit(1)
 	}
 }

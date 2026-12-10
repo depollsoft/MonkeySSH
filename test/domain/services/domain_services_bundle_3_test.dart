@@ -3,6 +3,7 @@
 import 'acp_custom_provider_host_service_cases.dart';
 import 'acp_custom_provider_service_cases.dart';
 import 'acp_json_rpc_connection_cases.dart';
+import 'acp_session_manager_shared_attach_cases.dart';
 import 'acp_session_manager_writer_lease_cases.dart';
 import 'agent_worktree_launcher_cases.dart';
 import 'app_link_service_cases.dart';
@@ -22,6 +23,7 @@ void main() {
   registerDomainServicesAcpCustomProviderHostServiceTests();
   registerDomainServicesAcpCustomProviderServiceTests();
   registerDomainServicesAcpJsonRpcConnectionTests();
+  registerDomainServicesAcpSessionManagerSharedAttachTests();
   registerDomainServicesAcpSessionManagerWriterLeaseTests();
   registerDomainServicesAgentWorktreeLauncherTests();
   registerDomainServicesAppLinkServiceTests();

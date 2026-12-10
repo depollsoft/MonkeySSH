@@ -638,6 +638,7 @@ func acpBridgeInitSession(
 type acpOrchestratorWatchRequest struct {
 	Action         string   `json:"action"` // "start", "list", "cancel"
 	WatchID        string   `json:"watchId,omitempty"`
+	SessionScope   string   `json:"sessionScope,omitempty"`
 	Session        string   `json:"session,omitempty"`
 	WindowIDs      []string `json:"windowIds,omitempty"`
 	Mode           string   `json:"mode,omitempty"`
@@ -650,6 +651,7 @@ type acpOrchestratorWatchRequest struct {
 
 type orchestratorWatchInfo struct {
 	WatchID        string   `json:"watchId"`
+	SessionID      string   `json:"sessionId,omitempty"`
 	Session        string   `json:"session"`
 	WindowIDs      []string `json:"windowIds"`
 	Mode           string   `json:"mode"`
@@ -668,25 +670,127 @@ type acpOrchestratorWatchResponse struct {
 }
 
 type orchestratorActiveWatch struct {
-	info   orchestratorWatchInfo
-	cancel context.CancelFunc
+	sessionID string
+	info      orchestratorWatchInfo
+	cancel    context.CancelFunc
+}
+
+type orchestratorSessionScope struct {
+	token     string
+	sessionID string
 }
 
 type orchestratorWatchState struct {
 	mu      sync.Mutex
 	nextID  uint64
 	watches map[string]*orchestratorActiveWatch
+	setups  map[string]string
+	scopes  []*orchestratorSessionScope
+}
+
+func (b *acpBridge) ensureOrchestratorWatchStateLocked() *orchestratorWatchState {
+	if b.orchestratorWatches == nil {
+		b.orchestratorWatches = &orchestratorWatchState{
+			watches: map[string]*orchestratorActiveWatch{},
+			setups:  map[string]string{},
+		}
+	}
+	return b.orchestratorWatches
 }
 
 func (b *acpBridge) ensureOrchestratorWatchState() *orchestratorWatchState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.orchestratorWatches == nil {
-		b.orchestratorWatches = &orchestratorWatchState{
-			watches: map[string]*orchestratorActiveWatch{},
+	return b.ensureOrchestratorWatchStateLocked()
+}
+
+func (b *acpBridge) registerOrchestratorScope(requestID, seedSessionID string) string {
+	token := newWindowEnvToken()
+	if token == "" {
+		return ""
+	}
+	state := b.ensureOrchestratorWatchState()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if requestID != "" {
+		state.setups[requestID] = token
+	}
+	scope := &orchestratorSessionScope{
+		token:     token,
+		sessionID: strings.TrimSpace(seedSessionID),
+	}
+	state.scopes = append(state.scopes, scope)
+	if len(state.scopes) > orchestratorMaxScopesPerBridge {
+		state.scopes = slices.Delete(state.scopes, 0, len(state.scopes)-orchestratorMaxScopesPerBridge)
+	}
+	return token
+}
+
+func (b *acpBridge) completeOrchestratorSetupLocked(
+	requestID string,
+	resultSessionID string,
+	requestedSessionID string,
+	succeeded bool,
+) {
+	state := b.orchestratorWatches
+	if state == nil || requestID == "" {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	token, ok := state.setups[requestID]
+	if !ok {
+		return
+	}
+	delete(state.setups, requestID)
+	sessionID := strings.TrimSpace(resultSessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(requestedSessionID)
+	}
+	if !succeeded || !validAcpSessionID(sessionID) {
+		return
+	}
+	for _, known := range state.scopes {
+		if known.token == token {
+			known.sessionID = sessionID
 		}
 	}
-	return b.orchestratorWatches
+}
+
+func (b *acpBridge) forgetOrchestratorSetup(requestID string) {
+	if requestID == "" {
+		return
+	}
+	b.mu.Lock()
+	state := b.orchestratorWatches
+	b.mu.Unlock()
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	delete(state.setups, requestID)
+	state.mu.Unlock()
+}
+
+func (b *acpBridge) orchestratorScopeSessionID(token string) (string, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	b.mu.Lock()
+	state := b.orchestratorWatches
+	b.mu.Unlock()
+	if state == nil {
+		return "", false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for _, known := range state.scopes {
+		if known.token == token {
+			return known.sessionID, true
+		}
+	}
+	return "", false
 }
 
 func (b *acpBridge) stopOrchestratorWatches() {
@@ -734,9 +838,25 @@ func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWir
 
 	switch action {
 	case "list":
+		scopedSessionID := ""
+		if strings.TrimSpace(req.SessionScope) != "" {
+			sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+			if !ok || sid == "" {
+				_ = writeAcpWireFrame(conn, acpWireMessage{
+					Version: acpBridgeProtocolVersion,
+					Type:    "error",
+					Error:   "unknown or unbound ACP session scope",
+				})
+				return
+			}
+			scopedSessionID = sid
+		}
 		state.mu.Lock()
 		list := make([]orchestratorWatchInfo, 0, len(state.watches))
 		for _, w := range state.watches {
+			if scopedSessionID != "" && w.sessionID != scopedSessionID {
+				continue
+			}
 			list = append(list, w.info)
 		}
 		state.mu.Unlock()
@@ -762,10 +882,26 @@ func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWir
 			})
 			return
 		}
+		scopedSessionID := ""
+		if strings.TrimSpace(req.SessionScope) != "" {
+			sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+			if !ok || sid == "" {
+				_ = writeAcpWireFrame(conn, acpWireMessage{
+					Version: acpBridgeProtocolVersion,
+					Type:    "error",
+					Error:   "unknown or unbound ACP session scope",
+				})
+				return
+			}
+			scopedSessionID = sid
+		}
 		state.mu.Lock()
 		if watchID == "*" || strings.EqualFold(watchID, "all") {
 			cancels := make([]context.CancelFunc, 0, len(state.watches))
 			for id, w := range state.watches {
+				if scopedSessionID != "" && w.sessionID != scopedSessionID {
+					continue
+				}
 				cancels = append(cancels, w.cancel)
 				delete(state.watches, id)
 			}
@@ -785,6 +921,9 @@ func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWir
 			return
 		}
 		active, ok := state.watches[watchID]
+		if ok && scopedSessionID != "" && active.sessionID != scopedSessionID {
+			ok = false
+		}
 		if ok {
 			delete(state.watches, watchID)
 		}
@@ -835,6 +974,18 @@ func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWir
 			})
 			return
 		}
+		if strings.TrimSpace(req.SessionScope) != "" {
+			scopedSessionID, ok := b.orchestratorScopeSessionID(req.SessionScope)
+			if !ok || scopedSessionID == "" {
+				_ = writeAcpWireFrame(conn, acpWireMessage{
+					Version: acpBridgeProtocolVersion,
+					Type:    "error",
+					Error:   "unknown or unbound ACP session scope",
+				})
+				return
+			}
+			callerSessionID = scopedSessionID
+		}
 		if callerSessionID == "" {
 			_ = writeAcpWireFrame(conn, acpWireMessage{
 				Version: acpBridgeProtocolVersion,
@@ -872,6 +1023,7 @@ func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWir
 		watchID := fmt.Sprintf("w%d", state.nextID)
 		info := orchestratorWatchInfo{
 			WatchID:        watchID,
+			SessionID:      callerSessionID,
 			Session:        cmp.Or(strings.TrimSpace(req.Session), muxSession),
 			WindowIDs:      slices.Clone(req.WindowIDs),
 			Mode:           req.Mode,
@@ -882,8 +1034,9 @@ func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWir
 			StartedAtUnix:  time.Now().Unix(),
 		}
 		state.watches[watchID] = &orchestratorActiveWatch{
-			info:   info,
-			cancel: cancel,
+			sessionID: callerSessionID,
+			info:      info,
+			cancel:    cancel,
 		}
 		state.mu.Unlock()
 

@@ -207,11 +207,13 @@ final class AcpJsonRpcServerRequest {
   /// Whether a response (including a cancellation error) has been sent.
   bool get isAnswered => _answered;
 
-  /// Whether the peer withdrew this request with `$/cancel_request`.
+  /// Whether the peer withdrew this request, with `$/cancel_request` or
+  /// through [AcpJsonRpcConnection.withdrawInboundRequest].
   ///
-  /// The connection has already answered it with `-32800`; later [respond]
-  /// and [respondError] calls are silently ignored so slow work that finishes
-  /// afterward never double-answers.
+  /// The connection has already answered a cancelled one with `-32800`, and
+  /// a withdrawn one needs no answer; later [respond] and [respondError]
+  /// calls are silently ignored so slow work that finishes afterward never
+  /// double-answers.
   bool get isCancelled => _cancelledByPeer;
 
   /// Completes when the peer cancels this request. Never errors.
@@ -245,6 +247,13 @@ final class AcpJsonRpcServerRequest {
       'Request cancelled',
       null,
     );
+  }
+
+  void _withdraw() {
+    if (_answered) return;
+    _markAnswered();
+    _cancelledByPeer = true;
+    _cancellation.complete();
   }
 
   void _markAnswered() {
@@ -719,6 +728,19 @@ final class AcpJsonRpcConnection {
     _pending.remove(pending.id);
     pending.timer?.cancel();
     pending.cancellation?._unbind(pending);
+    return true;
+  }
+
+  /// Withdraws the unanswered peer request [id] without answering it, and
+  /// reports whether there was one.
+  ///
+  /// For a transport shared with other clients, whose far side reports that
+  /// another client answered the request or serves it now. The request then
+  /// reads as cancelled by the peer.
+  bool withdrawInboundRequest(AcpRequestId id) {
+    final request = _inboundRequests.remove(id);
+    if (request == null) return false;
+    request._withdraw();
     return true;
   }
 

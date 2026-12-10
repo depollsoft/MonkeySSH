@@ -1590,6 +1590,33 @@ class AcpTimelineBuilder {
     return messageId;
   }
 
+  /// Appends a prompt another client sent the agent, to show here as that
+  /// client shows it. The agent may echo it as it echoes this client's own
+  /// prompts, and the echo is then taken for this entry.
+  ///
+  /// Unlike [appendLocalUserPrompt] this keeps the echoes this client still
+  /// waits for: the other client's prompt can arrive before the agent echoes
+  /// one this client sent.
+  String appendPeerUserPrompt(List<AcpContentBlock> content) {
+    final messageId = '$_localUserMessageIdPrefix${_nextLocalUserMessageId++}';
+    final entry = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: AcpMessageRole.user,
+        order: _nextOrder++,
+        messageId: messageId,
+        startedAt: _clock(),
+        content: content,
+      ),
+    );
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    _entries.add(entry);
+    _openMessages.remove(null);
+    _pendingLocalUserMessageId ??= messageId;
+    _rememberPromptEcho(messageId, content);
+    _enforceLimits();
+    return messageId;
+  }
+
   /// Marks a queued local prompt as dispatched to the agent.
   ///
   /// This is a turn boundary: a late unlabelled chunk from the previous turn
@@ -2780,6 +2807,14 @@ class AcpTimelineBuilder {
       ]) {
         if (wire.containsKey(key)) fields[key] = wire[key];
       }
+      if (kind == 'child' && wire.containsKey('prompt')) {
+        final rawPrompt = wire['prompt'];
+        if (rawPrompt is String) {
+          fields['prompt'] = rawPrompt;
+        } else if (rawPrompt == null) {
+          fields.remove('prompt');
+        }
+      }
       final field = kind == 'compaction' ? 'summary' : 'content';
       if (update.kind.endsWith('_chunk')) {
         final block = AcpJson.objectField(wire, 'content');
@@ -2798,9 +2833,34 @@ class AcpTimelineBuilder {
         );
       }
     }
-    if (_approximateJsonBytes(fields) > _limits.maxEntryBytes) {
-      fields.clear();
-      _overflowed = true;
+    if (_encodeJsonBytes(fields) > _limits.maxEntryBytes) {
+      if (fields.containsKey('prompt')) {
+        final prompt = fields.remove('prompt');
+        if (prompt is String) {
+          final baseBytes = _encodeJsonBytes(fields);
+          // `,"prompt":` adds 10 bytes inside the object, whereas
+          // `_truncatedContentBlock` counts 23 bytes of `AcpTextContent`
+          // framing around the same JSON-encoded string.
+          final remaining = _limits.maxEntryBytes - baseBytes + 13;
+          if (remaining > 0) {
+            final truncated = _truncatedContentBlock(
+              AcpTextContent(prompt),
+              remaining,
+            );
+            if (truncated is AcpTextContent) {
+              fields['prompt'] = truncated.text;
+              if (_encodeJsonBytes(fields) > _limits.maxEntryBytes) {
+                fields.remove('prompt');
+              }
+            }
+          }
+        }
+        _overflowed = true;
+      }
+      if (_encodeJsonBytes(fields) > _limits.maxEntryBytes) {
+        fields.clear();
+        _overflowed = true;
+      }
     }
     final record = AcpActivityRecord(
       order: order,
