@@ -365,9 +365,18 @@ class AppDatabase extends _$AppDatabase {
        super(_openConnection(databaseFileFuture));
 
   /// Creates a database for testing with an in-memory database.
-  AppDatabase.forTesting(super.e)
+  ///
+  /// Closes query streams synchronously when listeners cancel unless [e] is
+  /// already a [DatabaseConnection], preventing Drift's cache-retention timer
+  /// from outliving widget tests or deadlocking [close] during teardown.
+  AppDatabase.forTesting(QueryExecutor e)
     : _databaseFileFuture = null,
-      _appleDatabaseFilePolicyApplier = _noOpAppleDatabaseFilePolicy;
+      _appleDatabaseFilePolicyApplier = _noOpAppleDatabaseFilePolicy,
+      super(
+        e is DatabaseConnection
+            ? e
+            : DatabaseConnection(e, closeStreamsSynchronously: true),
+      );
 
   final Future<File>? _databaseFileFuture;
   final AppleDatabaseFilePolicyApplier _appleDatabaseFilePolicyApplier;

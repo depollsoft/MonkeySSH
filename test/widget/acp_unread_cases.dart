@@ -12,8 +12,10 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as d;
 import 'package:monkeyssh/domain/models/acp_updates.dart' as d;
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
@@ -57,6 +59,9 @@ Widget _chat(
     overrides: [
       acpSessionManagerProvider.overrideWithValue(manager),
       sshServiceProvider.overrideWithValue(ssh),
+      hostAgentFeaturesProvider.overrideWith(
+        (_, _) => Stream.value(const HostAgentFeatures()),
+      ),
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),

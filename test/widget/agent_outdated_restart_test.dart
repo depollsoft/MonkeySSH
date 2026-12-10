@@ -13,8 +13,10 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_outdated_restart.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -127,6 +129,9 @@ Widget _wrapChat(
       settingsServiceProvider.overrideWithValue(MemorySettingsService()),
       agentManagementServiceProvider.overrideWithValue(
         effectiveAgentManagement,
+      ),
+      hostAgentFeaturesProvider.overrideWith(
+        (_, _) => Stream.value(const HostAgentFeatures()),
       ),
       sshServiceProvider.overrideWithValue(effectiveSshService),
     ],
