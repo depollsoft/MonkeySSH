@@ -439,31 +439,37 @@ func findAcpSelectConfigOptionValues(rawOptions json.RawMessage, category, fallb
 	return append(byCat, byID...)
 }
 
-func syncLegacySetupFromConfigOptions(entry *acpStoredSessionSetup) {
+func syncLegacySetupFromConfigOptions(entry *acpStoredSessionSetup) (matchedModel bool, matchedMode bool) {
 	if entry == nil {
-		return
+		return false, false
 	}
 	rawOptions, ok := entry.fields["configOptions"]
 	if !ok || !acpHasNonEmptyArrayJSON(rawOptions) {
-		return
+		return false, false
 	}
 	modelCandidates := findAcpSelectConfigOptionValues(rawOptions, "model", "model")
 	if len(modelCandidates) > 0 {
+		hasLegacyModelField := false
 		for _, key := range []string{"models", "modelState"} {
 			raw, exists := entry.fields[key]
 			if !exists {
 				continue
 			}
+			hasLegacyModelField = true
 			for _, candidate := range modelCandidates {
 				hasList, found := acpLegacyObjectContainsID(raw, "availableModels", []string{"modelId", "id"}, candidate.value)
 				if hasList && !found {
 					continue
 				}
+				matchedModel = true
 				if patched, ok := patchAcpObjectStringField(raw, []string{"currentModelId", "modelId"}, candidate.value); ok {
 					entry.fields[key] = patched
 				}
 				break
 			}
+		}
+		if !hasLegacyModelField {
+			matchedModel = true
 		}
 	}
 	modeCandidates := findAcpSelectConfigOptionValues(rawOptions, "mode", "mode")
@@ -478,13 +484,22 @@ func syncLegacySetupFromConfigOptions(entry *acpStoredSessionSetup) {
 				} else if acpIsPermissionLikeModeID(candidate.id) {
 					continue
 				}
+				matchedMode = true
 				if patched, ok := patchAcpObjectStringField(raw, []string{"currentModeId", "modeId"}, candidate.value); ok {
 					entry.fields["modes"] = patched
 				}
 				break
 			}
+		} else {
+			for _, candidate := range modeCandidates {
+				if !acpIsPermissionLikeModeID(candidate.id) {
+					matchedMode = true
+					break
+				}
+			}
 		}
 	}
+	return matchedModel, matchedMode
 }
 
 func patchAcpProviderMetaMode(rawMeta json.RawMessage, modeID string) (json.RawMessage, bool) {
@@ -781,13 +796,13 @@ func (b *acpBridge) observeSessionSetupUpdateLocked(sessionID, kind string, para
 			rawOpts := slices.Clone(bytes.TrimSpace(notification.Update.ConfigOptions))
 			markConfigOptionsObserved(entry, rawOpts)
 			entry.fields["configOptions"] = rawOpts
-			if len(findAcpSelectConfigOptionValues(rawOpts, "model", "model")) > 0 {
+			matchedModel, matchedMode := syncLegacySetupFromConfigOptions(entry)
+			if matchedModel {
 				entry.modelObservedSeq++
 			}
-			if len(findAcpSelectConfigOptionValues(rawOpts, "mode", "mode")) > 0 {
+			if matchedMode {
 				entry.modeObservedSeq++
 			}
-			syncLegacySetupFromConfigOptions(entry)
 			return b.sessionSetupFrameLocked(sessionID, entry)
 		}
 	case "available_commands_update":
@@ -844,13 +859,13 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 			rawOpts := slices.Clone(bytes.TrimSpace(answer.ConfigOptions))
 			markConfigOptionsObserved(entry, rawOpts)
 			entry.fields["configOptions"] = rawOpts
-			if len(findAcpSelectConfigOptionValues(rawOpts, "model", "model")) > 0 {
+			matchedModel, matchedMode := syncLegacySetupFromConfigOptions(entry)
+			if matchedModel {
 				entry.modelObservedSeq++
 			}
-			if len(findAcpSelectConfigOptionValues(rawOpts, "mode", "mode")) > 0 {
+			if matchedMode {
 				entry.modeObservedSeq++
 			}
-			syncLegacySetupFromConfigOptions(entry)
 			var list []json.RawMessage
 			if json.Unmarshal(answer.ConfigOptions, &list) == nil && len(list) > 0 {
 				if b.sessionOptions == nil {

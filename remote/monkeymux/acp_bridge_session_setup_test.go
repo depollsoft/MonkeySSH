@@ -469,16 +469,17 @@ func TestAcpBridgeSessionSetupDoesNotConflateUnrelatedModeControls(t *testing.T)
 		t.Fatal("failed to publish session/new response")
 	}
 
-	// Selecting legacy mode "plan" must not write "plan" into approval_mode.
+	// Selecting legacy mode "plan" while an unrelated approval_mode update
+	// arrives in flight must still apply the "plan" fallback on empty {} and
+	// must neither write "plan" into approval_mode nor overwrite legacy mode
+	// with "ask".
 	setModeReq := json.RawMessage(`{"jsonrpc":"2.0","id":"mode-1","method":"session/set_mode","params":{"sessionId":"sess-mode-1","modeId":"plan"}}`)
 	bridge.trackClientRequest(parseAcpEnvelope(setModeReq))
-	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"mode-1","result":{}}`), "", nil) {
-		t.Fatal("failed to publish set_mode response")
-	}
-
-	// Updating approval_mode to "ask" must not overwrite legacy modes.currentModeId.
 	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-mode-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"approval_mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"yolo","name":"YOLO"}]}]}}}`), "", nil) {
 		t.Fatal("failed to publish config_option_update")
+	}
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"mode-1","result":{}}`), "", nil) {
+		t.Fatal("failed to publish set_mode response")
 	}
 
 	conn, reader, _ := attachSessionSetupTestClient(t, bridge, "phone-unrelated-mode", true, "pending")
