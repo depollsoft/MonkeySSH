@@ -453,6 +453,7 @@ class AcpQueuedPromptStackHeaderSegment extends StatelessWidget {
     required this.entries,
     required this.onCollapse,
     super.key,
+    this.headerFocusNode,
     this.steeringMessageId,
     this.editingMessageId,
   }) : assert(entries.length > 0, 'entries must not be empty');
@@ -462,6 +463,10 @@ class AcpQueuedPromptStackHeaderSegment extends StatelessWidget {
 
   /// Called when the user taps the header to collapse the stack.
   final VoidCallback onCollapse;
+
+  /// Optional focus node attached to the header disclosure button so keyboard
+  /// focus persists across grouped/virtualized projection switches.
+  final FocusNode? headerFocusNode;
 
   /// Local message ID currently awaiting steer acknowledgement.
   final String? steeringMessageId;
@@ -521,6 +526,7 @@ class AcpQueuedPromptStackHeaderSegment extends StatelessWidget {
             child: ExcludeSemantics(
               child: InkWell(
                 key: const ValueKey('acp-queued-stack-header'),
+                focusNode: headerFocusNode,
                 onTap: onCollapse,
                 child: _buildQueuedStackHeader(
                   context,
@@ -772,6 +778,7 @@ class AcpQueuedPromptStack extends StatefulWidget {
     this.expanded,
     this.initiallyExpanded = false,
     this.onExpandedChanged,
+    this.headerFocusNode,
     this.visibleLimit,
     this.onVisibleLimitChanged,
     this.revealEntryId,
@@ -805,6 +812,10 @@ class AcpQueuedPromptStack extends StatefulWidget {
 
   /// Called when the user toggles expansion.
   final ValueChanged<bool>? onExpandedChanged;
+
+  /// Optional focus node attached to the header disclosure button so keyboard
+  /// focus persists across grouped/virtualized projection switches.
+  final FocusNode? headerFocusNode;
 
   /// Controlled maximum number of queued prompts revealed before "Show more".
   /// When null, pagination is managed internally starting at
@@ -1064,6 +1075,7 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
                   child: ExcludeSemantics(
                     child: InkWell(
                       key: const ValueKey('acp-queued-stack-header'),
+                      focusNode: widget.headerFocusNode,
                       onTap: _toggleExpanded,
                       child: AnimatedContainer(
                         duration: animDuration,
@@ -1394,6 +1406,12 @@ class _QueuedPromptStackItem extends StatelessWidget {
       background: activePillFill,
     );
 
+    final statusPillTextStyle = mono.copyWith(
+      color: primaryOnActivePill,
+      fontSize: 11.5,
+      fontWeight: FontWeight.w600,
+    );
+
     Widget buildInlineStatusPill({
       required IconData icon,
       required String label,
@@ -1414,17 +1432,33 @@ class _QueuedPromptStackItem extends StatelessWidget {
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: mono.copyWith(
-                  color: primaryOnActivePill,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                ),
+                style: statusPillTextStyle,
               ),
             ),
           ],
         ),
       ),
     );
+
+    Size measureInlineStatusPillSize(String label) {
+      final resolvedStyle = DefaultTextStyle.of(context).style
+          .merge(statusPillTextStyle);
+      final painter = TextPainter(
+        text: TextSpan(text: label, style: resolvedStyle),
+        maxLines: 1,
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        locale: Localizations.maybeLocaleOf(context),
+        textHeightBehavior: DefaultTextHeightBehavior.maybeOf(context),
+      )..layout();
+      final iconSize = 13 * iconScale;
+      final size = Size(
+        7 + iconSize + 4 + painter.width + 7,
+        3 + math.max(iconSize, painter.height) + 3,
+      );
+      painter.dispose();
+      return size;
+    }
 
     final partsWidget = AcpUserPromptParts(
       entry: entry,
@@ -1544,6 +1578,19 @@ class _QueuedPromptStackItem extends StatelessWidget {
                 ),
                 pill,
               ],
+            );
+    } else if (isMultiple && hasActionSlot) {
+      final editingPillSlot = Padding(
+        padding: EdgeInsetsDirectional.only(
+          start: contentStartInset - actionStartInset,
+        ),
+        child: SizedBox.fromSize(size: measureInlineStatusPillSize('editing')),
+      );
+      leadingAction = steerButton == null
+          ? editingPillSlot
+          : Stack(
+              alignment: AlignmentDirectional.centerStart,
+              children: [editingPillSlot, steerButton],
             );
     } else {
       leadingAction = steerButton ?? const SizedBox.shrink();

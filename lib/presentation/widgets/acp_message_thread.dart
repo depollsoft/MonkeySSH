@@ -438,6 +438,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   };
   final Map<String, FocusNode> _userPromptToggleFocusNodes =
       <String, FocusNode>{};
+  final Map<String, FocusNode> _queuedStackHeaderFocusNodes =
+      <String, FocusNode>{};
   bool _hasInitializedAnchor = false;
   AcpThreadScrollAnchor? _scrollAnchor;
   int _anchorRunStartEntryIndex = 0;
@@ -549,17 +551,28 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         hasExpandedVirtualAcpUserText(entry, _expandedActivities),
   );
 
-  void _setQueuedStackExpanded(bool expanded) {
+  void _setQueuedStackExpanded(bool expanded, {String? headerFocusEntryId}) {
     if (_queuedStackExpanded == expanded) return;
+    final switchedProjection = _anyQueuedEntryHasExpandedVirtualText();
+    final restoreHeaderFocus =
+        switchedProjection &&
+        headerFocusEntryId != null &&
+        (_queuedStackHeaderFocusNodes[headerFocusEntryId]?.hasPrimaryFocus ??
+            false);
     setState(() {
       _queuedStackExpanded = expanded;
-      if (_anyQueuedEntryHasExpandedVirtualText()) {
+      if (switchedProjection) {
         _refreshTranscriptDisclosure();
       }
     });
     _scheduleStickyUpdate();
     if (expanded && _followsContentEnd()) {
       _scheduleTailAnchor(reset: true);
+    }
+    if (restoreHeaderFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_restoreQueuedStackHeaderFocus(headerFocusEntryId));
+      });
     }
   }
 
@@ -779,6 +792,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       node.dispose();
     }
     _userPromptToggleFocusNodes.clear();
+    for (final node in _queuedStackHeaderFocusNodes.values) {
+      node.dispose();
+    }
+    _queuedStackHeaderFocusNodes.clear();
     super.dispose();
   }
 
@@ -799,6 +816,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _splitBeforeEntryIndex = nextSplit;
     _updateQueueMarkers();
     _pruneUserPromptToggleFocusNodes();
+    _pruneQueuedStackHeaderFocusNodes();
 
     if (widget.entries.isEmpty) {
       _hasInitializedAnchor = false;
@@ -1109,6 +1127,38 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted) return;
       node = _userPromptToggleFocusNodes[key];
+    }
+    if (node != null && node.canRequestFocus && node.context != null) {
+      node.requestFocus();
+    }
+  }
+
+  FocusNode _queuedStackHeaderFocusNode(String firstEntryId) =>
+      _queuedStackHeaderFocusNodes.putIfAbsent(
+        firstEntryId,
+        () => FocusNode(debugLabel: 'acp-queued-stack-header-$firstEntryId'),
+      );
+
+  void _pruneQueuedStackHeaderFocusNodes() {
+    if (_queuedStackHeaderFocusNodes.isEmpty) return;
+    final entryIds = <String>{for (final entry in widget.entries) entry.id};
+    final staleKeys = <String>[
+      for (final key in _queuedStackHeaderFocusNodes.keys)
+        if (!entryIds.contains(key)) key,
+    ];
+    for (final key in staleKeys) {
+      _queuedStackHeaderFocusNodes.remove(key)?.dispose();
+    }
+  }
+
+  Future<void> _restoreQueuedStackHeaderFocus(String firstEntryId) async {
+    if (!mounted) return;
+    var node = _queuedStackHeaderFocusNodes[firstEntryId];
+    if (node == null) return;
+    if (node.context == null) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      node = _queuedStackHeaderFocusNodes[firstEntryId];
     }
     if (node != null && node.canRequestFocus && node.context != null) {
       node.requestFocus();
@@ -2682,10 +2732,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           }
         }
       }
+      final headerFocusEntryId = groupEntries.first.id;
       content = AcpQueuedPromptStack(
         entries: groupEntries,
         expanded: _queuedStackExpanded,
-        onExpandedChanged: _setQueuedStackExpanded,
+        onExpandedChanged: (expanded) => _setQueuedStackExpanded(
+          expanded,
+          headerFocusEntryId: headerFocusEntryId,
+        ),
+        headerFocusNode: _queuedStackHeaderFocusNode(headerFocusEntryId),
         visibleLimit: _queuedStackVisibleLimit,
         onVisibleLimitChanged: _setQueuedStackVisibleLimit,
         revealEntryId: matchingEntryId,
@@ -2727,11 +2782,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       );
     } else if (threadChild.queuedStackSegment case final segment?) {
       if (segment.kind == AcpQueuedStackSegmentKind.header) {
+        final headerFocusEntryId = segment.groupEntries.first.id;
         content = AcpQueuedPromptStackHeaderSegment(
           entries: segment.groupEntries,
+          headerFocusNode: _queuedStackHeaderFocusNode(headerFocusEntryId),
           steeringMessageId: widget.steeringMessageId,
           editingMessageId: widget.editingQueuedMessageId,
-          onCollapse: () => _setQueuedStackExpanded(false),
+          onCollapse: () => _setQueuedStackExpanded(
+            false,
+            headerFocusEntryId: headerFocusEntryId,
+          ),
         );
       } else {
         final queuedEntry = entry as AcpUserPromptEntry;

@@ -4718,6 +4718,182 @@ void main() {
     },
   );
 
+  testWidgets('virtualized queued stack header preserves keyboard focus across '
+      'collapse and re-expand', (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final hugePaste = List.generate(
+      80,
+      (index) => '2026-12-09T20:00:$index INFO queued.focus line_$index',
+    ).join('\n');
+    final entries = <AcpTimelineEntry>[
+      const AcpAssistantMessageEntry(id: 'a1', markdown: 'Working…'),
+      AcpUserPromptEntry(
+        id: 'q1',
+        localMessageId: 'local-q1',
+        queued: true,
+        parts: [AcpTextPart(hugePaste)],
+      ),
+      AcpUserPromptEntry(
+        id: 'q2',
+        localMessageId: 'local-q2',
+        queued: true,
+        parts: const [AcpTextPart('Second queued follow-up')],
+      ),
+    ];
+
+    await tester.pumpWidget(
+      wrap(
+        SizedBox(
+          width: 360,
+          height: 520,
+          child: AcpMessageThread(
+            controller: controller,
+            entries: entries,
+            onCancelQueuedPrompt: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final headerFinder = find.byKey(const ValueKey('acp-queued-stack-header'));
+    await tester.tap(headerFinder);
+    await tester.pumpAndSettle();
+
+    // Expand the oversized paste so the stack switches to virtualized rows.
+    await tester.tap(find.byKey(const ValueKey('acp-user-text-toggle-q1-0')));
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpQueuedPromptStackHeaderSegment), findsOneWidget);
+    expect(find.byType(AcpQueuedPromptStack), findsNothing);
+
+    // Focus the virtualized header and collapse with Enter: focus must stay
+    // on the collapsed grouped stack header.
+    final virtualHeader = tester.widget<InkWell>(headerFinder);
+    expect(virtualHeader.focusNode, isNotNull);
+    virtualHeader.focusNode!.requestFocus();
+    await tester.pump();
+    expect(virtualHeader.focusNode!.hasPrimaryFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpQueuedPromptStack), findsOneWidget);
+    expect(find.byType(AcpQueuedPromptStackHeaderSegment), findsNothing);
+    final collapsedHeader = tester.widget<InkWell>(headerFinder);
+    expect(collapsedHeader.focusNode, same(virtualHeader.focusNode));
+    expect(collapsedHeader.focusNode!.hasPrimaryFocus, isTrue);
+
+    // Re-expand with Space back to virtualized rows: focus must stay on the
+    // virtualized header, then survive another Space collapse.
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpQueuedPromptStackHeaderSegment), findsOneWidget);
+    final reExpandedHeader = tester.widget<InkWell>(headerFinder);
+    expect(reExpandedHeader.focusNode!.hasPrimaryFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpQueuedPromptStack), findsOneWidget);
+    expect(
+      tester.widget<InkWell>(headerFinder).focusNode!.hasPrimaryFocus,
+      isTrue,
+    );
+  });
+
+  testWidgets(
+    'editing a multi-message queue without Steer preserves height and control '
+    'positions at narrow width and large text',
+    (tester) async {
+      final entries = <AcpTimelineEntry>[
+        AcpUserPromptEntry(
+          id: 'q1',
+          localMessageId: 'local-1',
+          queued: true,
+          parts: const [AcpTextPart('First follow-up while setting up')],
+        ),
+        AcpUserPromptEntry(
+          id: 'q2',
+          localMessageId: 'local-2',
+          queued: true,
+          parts: const [AcpTextPart('Second follow-up while setting up')],
+        ),
+      ];
+
+      Widget buildThread({String? editing}) => wrap(
+        MediaQuery(
+          data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 220,
+              child: AcpMessageThread(
+                entries: entries,
+                onEditQueuedPrompt: (_) {},
+                onCancelQueuedPrompt: (_) {},
+                editingQueuedMessageId: editing,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildThread());
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('editing'), findsNothing);
+
+      final stack = find.byType(AcpQueuedPromptStack);
+      final firstRow = find.byKey(const ValueKey('queued-stack-item-q1'));
+      final secondRow = find.byKey(const ValueKey('queued-stack-item-q2'));
+      final firstCancel = find.descendant(
+        of: firstRow,
+        matching: find.byKey(const ValueKey('acp-queued-cancel')),
+      );
+
+      final beforeStackRect = tester.getRect(stack);
+      final beforeFirstRowRect = tester.getRect(firstRow);
+      final beforeSecondRowRect = tester.getRect(secondRow);
+      final beforeCancelRect = tester.getRect(firstCancel);
+
+      await tester.pumpWidget(buildThread(editing: 'local-1'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      expect(find.text('editing'), findsOneWidget);
+      expect(find.text('editing').hitTestable(), findsOneWidget);
+      expect(
+        find
+            .descendant(
+              of: firstRow,
+              matching: find.byKey(const ValueKey('acp-queued-edit')),
+            )
+            .hitTestable(),
+        findsNothing,
+      );
+      expect(
+        tester.getRect(stack).height,
+        moreOrLessEquals(beforeStackRect.height, epsilon: 0.5),
+      );
+      expect(
+        tester.getRect(firstRow).height,
+        moreOrLessEquals(beforeFirstRowRect.height, epsilon: 0.5),
+      );
+      expect(
+        tester.getRect(secondRow).top,
+        moreOrLessEquals(beforeSecondRowRect.top, epsilon: 0.5),
+      );
+      expect(
+        tester.getRect(firstCancel).top,
+        moreOrLessEquals(beforeCancelRect.top, epsilon: 0.5),
+      );
+      expect(
+        tester.getRect(firstCancel).left,
+        moreOrLessEquals(beforeCancelRect.left, epsilon: 0.5),
+      );
+    },
+  );
+
   testWidgets('dispatches each entry type', (tester) async {
     await tester.pumpWidget(
       wrap(
