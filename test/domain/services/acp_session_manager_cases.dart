@@ -3923,6 +3923,16 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(model(), 'sonnet');
         expect(deferred(), {'model'});
 
+        // So does what the bridge tells every device the agent answered
+        // the change with.
+        server.pushNotification(kAcpBridgeSessionSetupMethod, {
+          'sessionId': key.acpSessionId,
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+
         // The turn it waited for ends: the choice is in force.
         server.completeNextPrompt();
         await turn;
@@ -3946,6 +3956,25 @@ void registerDomainServicesAcpSessionManagerTests() {
         });
         await _pump();
         expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        // The bridge's word that the agent now runs the model chosen ends
+        // the wait too, and one that names no options changes nothing.
+        server.configOptionsAnswer = options('haiku');
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(deferred(), {'model'});
+        server.pushNotification(kAcpBridgeSessionSetupMethod, {
+          'sessionId': key.acpSessionId,
+        });
+        await _pump();
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+        server.pushNotification(kAcpBridgeSessionSetupMethod, {
+          'sessionId': key.acpSessionId,
+          'configOptions': options('sonnet'),
+        });
+        await _pump();
+        expect(model(), 'sonnet');
         expect(deferred(), isEmpty);
         server.completeNextPrompt();
         await next;

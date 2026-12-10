@@ -9575,14 +9575,23 @@ class _SessionController {
   }
 
   void _applySetupResult(AcpSessionSetupResult result) {
+    // The bridge passes on what the agent answered a change with, to every
+    // device. For a choice the agent applies when the turn ends that is the
+    // old value, and it does not undo the choice shown as waiting.
+    final configOptions =
+        result.hasConfigOptions || result.configOptions.isNotEmpty
+        ? _withDeferredConfigValues(
+            _bounded(result.configOptions, _maxSessionListEntries),
+          )
+        : null;
     _update(
       (s) => s.copyWith(
         modeState: result.modes,
         modelState: result.models,
-        configOptions:
-            !(result.hasConfigOptions || result.configOptions.isNotEmpty)
-            ? s.configOptions
-            : _bounded(result.configOptions, _maxSessionListEntries),
+        configOptions: configOptions ?? s.configOptions,
+        deferredConfigOptionIds: configOptions == null
+            ? null
+            : _deferredConfigValues.keys.toSet(),
         availableCommands: result.availableCommands == null
             ? s.availableCommands
             : _bounded(result.availableCommands!, _maxSessionListEntries),
