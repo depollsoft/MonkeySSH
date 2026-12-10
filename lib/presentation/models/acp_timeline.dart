@@ -58,6 +58,9 @@ final class AcpSessionLink extends Equatable {
     this.role,
     this.liveState,
     this.isSubagent = false,
+    this.agentLabel,
+    this.agentProviderId,
+    this.modelLabel,
   });
 
   /// The referenced session, for navigation. Shown only when nothing
@@ -78,8 +81,26 @@ final class AcpSessionLink extends Equatable {
   /// Whether this is an announced child with an entry in the transcript.
   final bool isSubagent;
 
+  /// Human-readable agent this linked subagent runs in, when known.
+  final String? agentLabel;
+
+  /// Canonical provider or agent identifier for [agentLabel], when known.
+  final String? agentProviderId;
+
+  /// Human-readable model this linked subagent uses, when known.
+  final String? modelLabel;
+
   @override
-  List<Object?> get props => [sessionId, title, role, liveState, isSubagent];
+  List<Object?> get props => [
+    sessionId,
+    title,
+    role,
+    liveState,
+    isSubagent,
+    agentLabel,
+    agentProviderId,
+    modelLabel,
+  ];
 }
 
 /// A single, ordered item in a rendered ACP conversation timeline.
@@ -227,6 +248,9 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     this.owner,
     this.sessionId,
     this.toolActivity,
+    this.agentLabel,
+    this.agentProviderId,
+    this.modelLabel,
   }) : entries = List.unmodifiable(entries);
 
   /// ACP workspace used by this agent's relative paths and terminals.
@@ -234,6 +258,18 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
 
   /// Confirmed work shown beneath this subagent's summary.
   final AcpSubagentToolActivity? toolActivity;
+
+  /// Human-readable agent this subagent is running in (for example `Codex`
+  /// or `Claude Code`), when known.
+  final String? agentLabel;
+
+  /// Canonical provider or agent identifier used to pick the brand icon for
+  /// [agentLabel], when known.
+  final String? agentProviderId;
+
+  /// Human-readable model this subagent is using (for example `GPT-5.4` or
+  /// `Claude Haiku 4.5`), when known.
+  final String? modelLabel;
 
   /// Tool call that launched the subagent.
   final String launchToolCallId;
@@ -295,6 +331,9 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     entries,
     sessionId,
     toolActivity,
+    agentLabel,
+    agentProviderId,
+    modelLabel,
   ];
 }
 

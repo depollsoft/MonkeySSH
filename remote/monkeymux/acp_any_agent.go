@@ -180,6 +180,11 @@ type anySession struct {
 	turn      *anyBackend
 	turnDone  *sync.Cond
 	cancelled int
+	// stampedSubagents tracks root-announced child session ids whose initial
+	// subagent_update has already been observed, so later status-only patches
+	// never overwrite an earlier explicit or previous-backend model.
+	stampedSubagents     map[string]struct{}
+	stampedSubagentOrder []string
 }
 
 type anyRoute struct {
@@ -2863,6 +2868,8 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	}
 	if params.SessionID != own {
 		// A subagent of the agent: part of the conversation as it is.
+		// Leave nested subagent_update frames unstamped so they inherit
+		// runtime metadata from their announcing parent subagent.
 		if replay != anyReplayDrop {
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
@@ -2948,8 +2955,155 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		}
 	default:
 		if replay != anyReplayDrop {
+			if params.Update.Kind == "subagent_update" {
+				shown = a.stampSubagentRuntime(session, shown, backend)
+			}
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 	}
+}
+
+const anyMaxTrackedStampedSubagents = 512
+
+func (s *anySession) markStampedSubagentLocked(childID string) bool {
+	if s == nil || childID == "" {
+		return false
+	}
+	if _, seen := s.stampedSubagents[childID]; seen {
+		return true
+	}
+	if s.stampedSubagents == nil {
+		s.stampedSubagents = make(map[string]struct{})
+	}
+	for len(s.stampedSubagentOrder) >= anyMaxTrackedStampedSubagents {
+		evicted := s.stampedSubagentOrder[0]
+		s.stampedSubagentOrder = s.stampedSubagentOrder[1:]
+		delete(s.stampedSubagents, evicted)
+	}
+	s.stampedSubagents[childID] = struct{}{}
+	s.stampedSubagentOrder = append(s.stampedSubagentOrder, childID)
+	return false
+}
+
+func anyHasExplicitSubagentModel(update map[string]json.RawMessage) bool {
+	for _, key := range []string{"model", "modelName", "modelId"} {
+		raw, ok := update[key]
+		if !ok {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func anyHasExplicitMetaModel(mssh map[string]any) bool {
+	for _, key := range []string{"model", "modelName", "modelId"} {
+		if value, ok := mssh[key].(string); ok && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// stampSubagentRuntime adds missing MonkeySSH agent and model metadata to the
+// initial root-level subagent_update coming from backend so an any-agent chat
+// preserves which agent and model ran a subagent even after the chat switches
+// to another agent or model. Later patches for the same child session are left
+// untouched so status-only updates never overwrite an earlier explicit model.
+func (a *anyAgentRouter) stampSubagentRuntime(session *anySession, raw json.RawMessage, backend *anyBackend) json.RawMessage {
+	var envelope, params, update map[string]json.RawMessage
+	if json.Unmarshal(raw, &envelope) != nil ||
+		json.Unmarshal(envelope["params"], &params) != nil ||
+		json.Unmarshal(params["update"], &update) != nil {
+		return raw
+	}
+	var childID string
+	_ = json.Unmarshal(update["sessionId"], &childID)
+	childID = strings.TrimSpace(childID)
+
+	a.mu.Lock()
+	alreadySeen := session.markStampedSubagentLocked(childID)
+	agentLabel := strings.TrimSpace(backend.agent.Label)
+	agentID := strings.TrimSpace(backend.agent.ID)
+	providerID := strings.TrimSpace(backend.agent.ProviderID)
+	modelLabel := strings.TrimSpace(backend.currentModel)
+	if modelLabel != "" {
+		for _, m := range backend.models {
+			if m.ID == backend.currentModel && strings.TrimSpace(m.Name) != "" {
+				modelLabel = strings.TrimSpace(m.Name)
+				break
+			}
+		}
+	}
+	a.mu.Unlock()
+	if alreadySeen || (agentLabel == "" && agentID == "" && providerID == "" && modelLabel == "") {
+		return raw
+	}
+	var meta map[string]json.RawMessage
+	if len(update["_meta"]) > 0 {
+		_ = json.Unmarshal(update["_meta"], &meta)
+	}
+	if meta == nil {
+		meta = map[string]json.RawMessage{}
+	}
+	var mssh map[string]any
+	if len(meta["monkeyssh"]) > 0 {
+		_ = json.Unmarshal(meta["monkeyssh"], &mssh)
+	}
+	if mssh == nil {
+		mssh = map[string]any{}
+	}
+	changed := false
+	setIfMissing := func(key, value string) {
+		if value == "" {
+			return
+		}
+		if existing, ok := mssh[key].(string); ok && strings.TrimSpace(existing) != "" {
+			return
+		}
+		mssh[key] = value
+		changed = true
+	}
+	// If the subagent already names a different agent (e.g. a handoff), keep
+	// its own identity and do not stamp this backend's model onto it.
+	if existingAgent, ok := mssh["agent"].(string); !ok || strings.TrimSpace(existingAgent) == "" {
+		setIfMissing("agent", agentLabel)
+		setIfMissing("agentId", agentID)
+		setIfMissing("providerId", providerID)
+		if !anyHasExplicitSubagentModel(update) && !anyHasExplicitMetaModel(mssh) {
+			setIfMissing("defaultModel", modelLabel)
+		}
+	}
+	if !changed {
+		return raw
+	}
+	encodedMssh, err := json.Marshal(mssh)
+	if err != nil {
+		return raw
+	}
+	meta["monkeyssh"] = encodedMssh
+	encodedMeta, err := json.Marshal(meta)
+	if err != nil {
+		return raw
+	}
+	update["_meta"] = encodedMeta
+	encodedUpdate, err := json.Marshal(update)
+	if err != nil {
+		return raw
+	}
+	params["update"] = encodedUpdate
+	encodedParams, err := json.Marshal(params)
+	if err != nil {
+		return raw
+	}
+	envelope["params"] = encodedParams
+	rewritten, err := json.Marshal(envelope)
+	if err != nil {
+		return raw
+	}
+	return rewritten
 }

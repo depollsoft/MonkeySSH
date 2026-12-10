@@ -1075,6 +1075,9 @@ func (b *acpBridge) hostChildFramesLocked(child string) []json.RawMessage {
 		if association.Update.Description != nil {
 			update["description"] = association.Update.Description
 		}
+		if association.Update.Model != nil {
+			update["model"] = association.Update.Model
+		}
 		if association.Update.Meta != nil {
 			update["_meta"] = association.Update.Meta
 		}

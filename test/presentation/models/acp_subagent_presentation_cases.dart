@@ -2,10 +2,14 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/services/acp_copilot_event_bridge.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_subagent_presentation.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
@@ -273,13 +277,22 @@ void registerAcpSubagentPresentationTests() {
           role: 'general-purpose',
           liveState: 'running',
           isSubagent: true,
+          agentLabel: 'Claude',
+          agentProviderId: 'claude',
         ),
-        p.AcpSessionLink(sessionId: 'bare', isSubagent: true),
+        p.AcpSessionLink(
+          sessionId: 'bare',
+          isSubagent: true,
+          agentLabel: 'Claude',
+          agentProviderId: 'claude',
+        ),
         p.AcpSessionLink(
           sessionId: 'evicted',
           title: 'Explore',
           liveState: 'idle',
           isSubagent: true,
+          agentLabel: 'Claude',
+          agentProviderId: 'claude',
         ),
         p.AcpSessionLink(sessionId: 'root', title: 'Main agent'),
         p.AcpSessionLink(sessionId: 'stranger'),
@@ -1439,5 +1452,627 @@ void registerAcpSubagentPresentationTests() {
         'Peer → Scout',
       );
     });
+
+    test('formats subagent runtime text, titles, and agent tools', () {
+      expect(
+        acpSubagentRuntimeText(agentLabel: 'Codex', modelLabel: 'GPT-5.4'),
+        'Codex · GPT-5.4',
+      );
+      expect(acpSubagentRuntimeText(agentLabel: 'Claude Code'), 'Claude Code');
+      expect(acpSubagentRuntimeText(modelLabel: 'Haiku 4.5'), 'Haiku 4.5');
+      expect(acpSubagentRuntimeText(agentLabel: '  '), isNull);
+
+      expect(
+        acpSubagentDisplayTitle('Codex · Review calc.py', agentLabel: 'Codex'),
+        'Review calc.py',
+      );
+      expect(acpSubagentDisplayTitle('Codex', agentLabel: 'Codex'), 'Codex');
+      expect(
+        acpSubagentDisplayTitle(
+          'Claude Agent · Review PR #1141',
+          agentLabel: 'Claude',
+        ),
+        'Claude Agent · Review PR #1141',
+      );
+
+      expect(
+        acpSubagentAgentTool(providerId: AcpBuiltinProviderIds.codex),
+        AgentLaunchTool.codex,
+      );
+      expect(
+        acpSubagentAgentTool(agentLabel: 'Claude Code'),
+        AgentLaunchTool.claudeCode,
+      );
+    });
+
+    test('resolves agent and model across native, override, handoff, nested, '
+        'trimmed, and any-agent subagents', () {
+      final now = DateTime(2026);
+      final builder = AcpTimelineBuilder()
+        // 1. Native subagent inheriting parent agent and model.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'native-default',
+            'title': 'Check tests',
+          }),
+        )
+        // 2. Native tool-launched subagent overriding model via rawInput.
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'agent-call-1',
+            'title': 'Explore auth',
+            'status': 'in_progress',
+            'rawInput': {
+              'description': 'Explore auth',
+              'model': 'claude-haiku-4-5',
+              'prompt': 'Inspect auth',
+            },
+            '_meta': {'subagent': true},
+          }),
+        )
+        // 3. Native tool-launched subagent with model: "inherit".
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'agent-call-inherit',
+            'title': 'Inherit model task',
+            'status': 'in_progress',
+            'rawInput': {'model': 'inherit', 'prompt': 'Use parent model'},
+            '_meta': {'subagent': true},
+          }),
+        )
+        // 4. Handed-off Codex subagent with explicit monkeyssh runtime meta.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'handoff-12345678-t1',
+            'title': 'Codex · Review calc.py',
+            '_meta': {
+              'monkeyssh': {
+                'agent': 'Codex',
+                'agentId': 'codex',
+                'providerId': AcpBuiltinProviderIds.codex,
+                'model': 'GPT-5.4',
+              },
+            },
+          }),
+        )
+        // 5. Nested child inside the handed-off Codex subagent inherits
+        // Codex + GPT-5.4 instead of the root Claude session.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'codex-nested',
+            'title': 'Run unit tests',
+          }),
+          childSessionId: 'handoff-12345678-t1',
+        )
+        // 6. Handed-off subagent whose model is not yet known must not
+        // inherit the root Claude model.
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'handoff-12345678-t2',
+            'title': 'Pi · Audit docs',
+            '_meta': {
+              'monkeyssh': {
+                'agent': 'Pi',
+                'agentId': 'pi',
+                'providerId': AcpBuiltinProviderIds.pi,
+              },
+            },
+          }),
+        );
+
+      final session = AcpSessionState(
+        key: AcpSessionKey.of(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          bridgeId: 'bridge',
+          acpSessionId: 'root',
+        ),
+        providerLabel: 'Claude Code',
+        cwd: '/repo',
+        status: AcpConnectionStatus.ready,
+        createdAt: now,
+        lastActivityAt: now,
+        configOptions: const [
+          AcpSelectConfigOption(
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            currentValue: 'claude-opus-4-6',
+            options: [
+              AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+              AcpConfigValue(
+                value: 'claude-haiku-4-5',
+                name: 'Claude Haiku 4.5',
+              ),
+            ],
+          ),
+        ],
+        timeline: builder.snapshot(),
+        childStates: {
+          'native-default': _live('running'),
+          'handoff-12345678-t1': _live('running'),
+          'codex-nested': _live('running'),
+          'handoff-12345678-t2': _live('running'),
+          'trimmed-handoff': _live('running', title: 'Trimmed worker'),
+        },
+      );
+
+      final entries = mapAcpSessionTimeline(session);
+      final byId = {
+        for (final agent in acpSessionSubagents(session, entries))
+          agent.sessionId ?? agent.launchToolCallId: agent,
+      };
+
+      expect(byId['native-default']?.agentLabel, 'Claude Code');
+      expect(byId['native-default']?.modelLabel, 'Claude Opus 4.6');
+
+      expect(byId['agent-call-1']?.agentLabel, 'Claude Code');
+      expect(byId['agent-call-1']?.modelLabel, 'Claude Haiku 4.5');
+
+      expect(byId['agent-call-inherit']?.agentLabel, 'Claude Code');
+      expect(byId['agent-call-inherit']?.modelLabel, 'Claude Opus 4.6');
+
+      expect(byId['handoff-12345678-t1']?.agentLabel, 'Codex');
+      expect(
+        byId['handoff-12345678-t1']?.agentProviderId,
+        AcpBuiltinProviderIds.codex,
+      );
+      expect(byId['handoff-12345678-t1']?.modelLabel, 'GPT-5.4');
+
+      expect(byId['codex-nested']?.agentLabel, 'Codex');
+      expect(byId['codex-nested']?.modelLabel, 'GPT-5.4');
+
+      expect(byId['handoff-12345678-t2']?.agentLabel, 'Pi');
+      expect(byId['handoff-12345678-t2']?.modelLabel, isNull);
+
+      expect(byId['trimmed-handoff']?.agentLabel, 'Claude Code');
+      expect(byId['trimmed-handoff']?.modelLabel, 'Claude Opus 4.6');
+
+      // Any-agent chat resolves active agent/model from any_agent_model and
+      // preserves stamped historical subagents after switching backends.
+      final anyBuilder = AcpTimelineBuilder()
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'old-claude-sub',
+            'title': 'Earlier search',
+            '_meta': {
+              'monkeyssh': {
+                'agent': 'Claude Code',
+                'providerId': AcpBuiltinProviderIds.claudeAgent,
+                'model': 'Claude Opus 4.6',
+              },
+            },
+          }),
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'new-codex-sub',
+            'title': 'Current review',
+          }),
+        );
+      final anySession = AcpSessionState(
+        key: AcpSessionKey.of(
+          hostId: 1,
+          providerId: kAgentAnyProviderId,
+          bridgeId: 'bridge-any',
+          acpSessionId: 'any-root',
+        ),
+        providerLabel: 'Any agent',
+        cwd: '/repo',
+        status: AcpConnectionStatus.ready,
+        createdAt: now,
+        lastActivityAt: now,
+        configOptions: const [
+          AcpSelectConfigOption(
+            id: kAcpAnyAgentModelOptionId,
+            name: 'Model',
+            category: 'model',
+            currentValue: 'codex/gpt-5.4',
+            groups: [
+              AcpConfigValueGroup(
+                id: 'codex',
+                name: 'Codex',
+                options: [
+                  AcpConfigValue(value: 'codex/gpt-5.4', name: 'GPT-5.4'),
+                ],
+              ),
+            ],
+          ),
+        ],
+        timeline: anyBuilder.snapshot(),
+      );
+      final anyById = {
+        for (final agent in acpSessionSubagents(
+          anySession,
+          mapAcpSessionTimeline(anySession),
+        ))
+          agent.sessionId!: agent,
+      };
+      expect(anyById['old-claude-sub']?.agentLabel, 'Claude Code');
+      expect(anyById['old-claude-sub']?.modelLabel, 'Claude Opus 4.6');
+      expect(anyById['new-codex-sub']?.agentLabel, 'Codex');
+      expect(anyById['new-codex-sub']?.modelLabel, 'GPT-5.4');
+    });
+
+    test('Copilot subagent.started forwards model onto subagent_update', () {
+      final bridge = AcpCopilotEventBridge();
+      final result = bridge.handleExtensionNotification(
+        const AcpExtensionNotification(
+          method: kAcpCopilotSessionEventMethod,
+          params: {
+            'sessionId': 'root',
+            'type': 'subagent.started',
+            'data': {
+              'toolCallId': 'call-1',
+              'agentDisplayName': 'Explore',
+              'model': 'claude-haiku-4.5',
+            },
+          },
+          raw: <String, Object?>{},
+        ),
+      );
+      final update =
+          result.synthesizedUpdates.single.update as AcpActivityUpdate;
+      expect(update.fields['model'], 'claude-haiku-4.5');
+    });
+
+    test(
+      'explicit model: null clears both childRuntimes and activity fields',
+      () {
+        final now = DateTime(2026);
+        // Case 1: Handoff subagent keeps agent metadata while clearing model.
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'handoff-12345678-t1',
+              'title': 'Codex · Review',
+              '_meta': {
+                'monkeyssh': {
+                  'agent': 'Codex',
+                  'providerId': AcpBuiltinProviderIds.codex,
+                  'model': 'GPT-5.4',
+                },
+              },
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'handoff-12345678-t1',
+              'model': null,
+            }),
+          )
+          // Case 2: Native subagent whose only runtime metadata was `model`.
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'native-clear',
+              'title': 'Scout',
+              'model': 'claude-haiku-4-5',
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'native-clear',
+              'model': null,
+            }),
+          );
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.childRuntimes['handoff-12345678-t1']?.agent, 'Codex');
+        expect(snapshot.childRuntimes['handoff-12345678-t1']?.model, isNull);
+        expect(snapshot.childRuntimes['native-clear'], isNull);
+        final records = {
+          for (final entry in snapshot.entries.whereType<AcpActivityRecord>())
+            entry.id: entry,
+        };
+        expect(
+          records['handoff-12345678-t1']?.fields.containsKey('model'),
+          isFalse,
+        );
+        expect(records['native-clear']?.fields.containsKey('model'), isFalse);
+
+        final session = AcpSessionState(
+          key: AcpSessionKey.of(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            bridgeId: 'bridge',
+            acpSessionId: 'root',
+          ),
+          providerLabel: 'Claude Code',
+          cwd: '/repo',
+          status: AcpConnectionStatus.ready,
+          createdAt: now,
+          lastActivityAt: now,
+          modelState: const AcpModelState(
+            currentModelId: 'claude-opus-4-6',
+            availableModels: [
+              AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+              AcpModelInfo(id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5'),
+            ],
+          ),
+          timeline: snapshot,
+        );
+        final byId = {
+          for (final agent in acpSessionSubagents(
+            session,
+            mapAcpSessionTimeline(session),
+          ))
+            agent.sessionId!: agent,
+        };
+        expect(byId['handoff-12345678-t1']?.agentLabel, 'Codex');
+        expect(byId['handoff-12345678-t1']?.modelLabel, isNull);
+        // After clearing explicit model, native child falls back to parent.
+        expect(byId['native-clear']?.modelLabel, 'Claude Opus 4.6');
+      },
+    );
+
+    test('trimmed nested subagent retains announcing parent association for runtime resolution', () {
+      final now = DateTime(2026);
+      final builder =
+          AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 2))
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'handoff-codex-1',
+                'title': 'Codex · Audit',
+                '_meta': {
+                  'monkeyssh': {
+                    'agent': 'Codex',
+                    'providerId': AcpBuiltinProviderIds.codex,
+                    'model': 'GPT-5.4',
+                  },
+                },
+              }),
+            )
+            ..apply(
+              AcpActivityUpdate({
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'nested-worker',
+                'title': 'Nested worker',
+              }),
+              childSessionId: 'handoff-codex-1',
+            )
+            // Push enough entries to evict both announcements while leaving a
+            // live message inside `nested-worker` and a session reference to it.
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Inspecting diffs'},
+              }),
+              childSessionId: 'nested-worker',
+            )
+            ..apply(
+              AcpToolCallUpdate.fromJson({
+                'sessionUpdate': 'tool_call',
+                'toolCallId': 'ref-nested',
+                'title': 'Wait on worker',
+                'status': 'completed',
+                'content': [
+                  {'type': 'session', 'sessionId': 'nested-worker'},
+                ],
+              }),
+            );
+
+      final snapshot = builder.snapshot();
+      expect(
+        snapshot.childRuntimes['nested-worker']?.parentSessionId,
+        'handoff-codex-1',
+      );
+
+      final session = AcpSessionState(
+        key: AcpSessionKey.of(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          bridgeId: 'bridge',
+          acpSessionId: 'root',
+        ),
+        providerLabel: 'Claude Code',
+        cwd: '/repo',
+        status: AcpConnectionStatus.ready,
+        createdAt: now,
+        lastActivityAt: now,
+        modelState: const AcpModelState(
+          currentModelId: 'claude-opus-4-6',
+          availableModels: [
+            AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+          ],
+        ),
+        childStates: {'nested-worker': _live('running')},
+        timeline: snapshot,
+      );
+
+      final mapped = mapAcpSessionTimeline(session);
+      final orphan = mapped
+          .whereType<p.AcpSubagentTranscriptEntry>()
+          .singleWhere((a) => a.sessionId == 'nested-worker');
+      expect(orphan.agentLabel, 'Codex');
+      expect(orphan.agentProviderId, AcpBuiltinProviderIds.codex);
+      expect(orphan.modelLabel, 'GPT-5.4');
+
+      final link = mapped
+          .whereType<p.AcpToolCallEntry>()
+          .single
+          .toolCall
+          .sessionLinks
+          .single;
+      expect(link.agentLabel, 'Codex');
+      expect(link.modelLabel, 'GPT-5.4');
+
+      // Also when every entry is trimmed and only childStates/childRuntimes remain.
+      final trimmedOnlySession = session.copyWith(
+        timeline: AcpTimeline(
+          childLabels: snapshot.childLabels,
+          childRuntimes: snapshot.childRuntimes,
+        ),
+      );
+      final retained = acpSessionSubagents(
+        trimmedOnlySession,
+        mapAcpSessionTimeline(trimmedOnlySession),
+      ).singleWhere((a) => a.sessionId == 'nested-worker');
+      expect(retained.agentLabel, 'Codex');
+      expect(retained.modelLabel, 'GPT-5.4');
+    });
+
+    test(
+      'launch-tool model override takes precedence over stamped defaultModel',
+      () {
+        final now = DateTime(2026);
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpToolCallUpdate.fromJson({
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'launch-haiku',
+              'title': 'Agent',
+              'status': 'completed',
+              'rawInput': {'model': 'claude-haiku-4-5', 'prompt': 'Check fast'},
+              'content': [
+                {'type': 'session', 'sessionId': 'child-haiku'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'child-haiku',
+              'title': 'Fast scout',
+              '_meta': {
+                'monkeyssh': {
+                  'agent': 'Claude Code',
+                  'providerId': AcpBuiltinProviderIds.claudeAgent,
+                  'defaultModel': 'Claude Opus 4.6',
+                },
+              },
+            }),
+          )
+          ..apply(
+            AcpToolCallUpdate.fromJson({
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'launch-inherit',
+              'title': 'Agent',
+              'status': 'completed',
+              'rawInput': {'model': 'inherit', 'prompt': 'Deep dive'},
+              'content': [
+                {'type': 'session', 'sessionId': 'child-inherit'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'child-inherit',
+              'title': 'Deep scout',
+              '_meta': {
+                'monkeyssh': {
+                  'agent': 'Claude Code',
+                  'providerId': AcpBuiltinProviderIds.claudeAgent,
+                  'defaultModel': 'Claude Opus 4.6',
+                },
+              },
+            }),
+          );
+
+        final session = AcpSessionState(
+          key: AcpSessionKey.of(
+            hostId: 1,
+            providerId: kAgentAnyProviderId,
+            bridgeId: 'bridge-any',
+            acpSessionId: 'any-root',
+          ),
+          providerLabel: 'Any agent',
+          cwd: '/repo',
+          status: AcpConnectionStatus.ready,
+          createdAt: now,
+          lastActivityAt: now,
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: kAcpAnyAgentModelOptionId,
+              name: 'Model',
+              category: 'model',
+              currentValue: 'claude/claude-opus-4-6',
+              groups: [
+                AcpConfigValueGroup(
+                  id: 'claude',
+                  name: 'Claude Code',
+                  options: [
+                    AcpConfigValue(
+                      value: 'claude/claude-opus-4-6',
+                      name: 'Claude Opus 4.6',
+                    ),
+                    AcpConfigValue(
+                      value: 'claude/claude-haiku-4-5',
+                      name: 'Claude Haiku 4.5',
+                    ),
+                  ],
+                ),
+                AcpConfigValueGroup(
+                  id: 'codex',
+                  name: 'Codex',
+                  options: [
+                    AcpConfigValue(value: 'codex/gpt-5.4', name: 'GPT-5.4'),
+                  ],
+                ),
+              ],
+            ),
+          ],
+          timeline: builder.snapshot(),
+        );
+
+        final byId = {
+          for (final agent in acpSessionSubagents(
+            session,
+            mapAcpSessionTimeline(session),
+          ))
+            agent.sessionId!: agent,
+        };
+        expect(byId['child-haiku']?.agentLabel, 'Claude Code');
+        expect(byId['child-haiku']?.modelLabel, 'Claude Haiku 4.5');
+        expect(byId['child-inherit']?.agentLabel, 'Claude Code');
+        expect(byId['child-inherit']?.modelLabel, 'Claude Opus 4.6');
+
+        // After switching the any-agent chat to Codex/GPT-5.4, the inherited
+        // historical child still retains its stamped Claude Opus 4.6 default.
+        final switchedSession = session.copyWith(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: kAcpAnyAgentModelOptionId,
+              name: 'Model',
+              category: 'model',
+              currentValue: 'codex/gpt-5.4',
+              groups: [
+                AcpConfigValueGroup(
+                  id: 'codex',
+                  name: 'Codex',
+                  options: [
+                    AcpConfigValue(value: 'codex/gpt-5.4', name: 'GPT-5.4'),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        );
+        final switchedById = {
+          for (final agent in acpSessionSubagents(
+            switchedSession,
+            mapAcpSessionTimeline(switchedSession),
+          ))
+            agent.sessionId!: agent,
+        };
+        expect(switchedById['child-inherit']?.agentLabel, 'Claude Code');
+        expect(switchedById['child-inherit']?.modelLabel, 'Claude Opus 4.6');
+        expect(switchedById['child-haiku']?.agentLabel, 'Claude Code');
+        expect(switchedById['child-haiku']?.modelLabel, 'claude-haiku-4-5');
+      },
+    );
   });
 }
