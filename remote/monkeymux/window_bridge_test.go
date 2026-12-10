@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"net"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWindowPromoteDemoteCapabilityAdvertised(t *testing.T) {
@@ -57,13 +61,82 @@ func TestDefaultResolveAnyAgentDemoteTarget(t *testing.T) {
 		t.Fatalf("got (%q, %q), want (cursor-agent, uuid)", tool, sessionID)
 	}
 
+	// An unresolved plain router UUID must be rejected rather than passed as
+	// a backend CLI session ID.
 	tool, sessionID = defaultResolveAnyAgentDemoteTarget(
 		"plain-uuid",
 		"codex",
 		"33333333-3333-4333-8333-333333333333",
 	)
-	if tool != "codex" || sessionID != "33333333-3333-4333-8333-333333333333" {
-		t.Fatalf("got (%q, %q), want (codex, uuid)", tool, sessionID)
+	if tool != "" || sessionID != "" {
+		t.Fatalf("got (%q, %q), want empty for unresolved router UUID", tool, sessionID)
+	}
+}
+
+func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	b := &acpBridge{
+		id:                   "bridge-idle-test",
+		state:                "running",
+		sessionID:            "session-parent",
+		done:                 make(chan struct{}),
+		clients:              map[string]*acpBridgeClient{},
+		pendingRequests:      map[string]struct{}{},
+		claimedRequests:      map[string]bool{},
+		inFlightTurns:        map[string]struct{}{},
+		inFlightAuthRequests: map[string]struct{}{},
+		sessionSetupRequests: map[string]string{},
+		sessionTitles:        map[string]string{"session-parent": "Parent", "session-fork": "Fork"},
+		now:                  func() time.Time { return now },
+	}
+
+	callStopIfIdle := func(sessionID string) acpWireMessage {
+		t.Helper()
+		serverConn, clientConn := net.Pipe()
+		defer clientConn.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer serverConn.Close()
+			b.handleStopIfIdleCommand(serverConn, sessionID)
+		}()
+		reply, err := readAcpWireFrame(bufio.NewReader(clientConn))
+		if err != nil {
+			t.Fatalf("readAcpWireFrame: %v", err)
+		}
+		<-done
+		return reply
+	}
+
+	// Unknown session is rejected without stopping.
+	reply := callStopIfIdle("session-other")
+	if reply.Type != "error" || !strings.Contains(reply.Error, "does not belong") {
+		t.Fatalf("unknown session reply = %+v", reply)
+	}
+
+	// In-flight turn rejects idle stop.
+	b.inFlightTurns["turn-1"] = struct{}{}
+	reply = callStopIfIdle("session-parent")
+	if reply.Type != "error" || !strings.Contains(reply.Error, "responding") {
+		t.Fatalf("busy turn reply = %+v", reply)
+	}
+	delete(b.inFlightTurns, "turn-1")
+
+	// Pending request rejects idle stop.
+	b.pendingRequests["req-1"] = struct{}{}
+	reply = callStopIfIdle("session-fork")
+	if reply.Type != "error" || !strings.Contains(reply.Error, "in progress") {
+		t.Fatalf("pending request reply = %+v", reply)
+	}
+	delete(b.pendingRequests, "req-1")
+
+	// Idle stop succeeds for a known fork session and blocks further provider input.
+	reply = callStopIfIdle("session-fork")
+	if reply.Type != "stopping" {
+		t.Fatalf("idle reply = %+v, want stopping", reply)
+	}
+	if err := b.queueProviderInput(json.RawMessage(`{"jsonrpc":"2.0"}`), make(chan error, 1)); err != errAcpProviderInputClosed {
+		t.Fatalf("queueProviderInput after stop-if-idle = %v, want errAcpProviderInputClosed", err)
 	}
 }
 

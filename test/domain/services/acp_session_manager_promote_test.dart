@@ -83,6 +83,7 @@ class _FakePromoteConnector
     implements AcpBridgeConnector, AcpTerminalWindowPromoteConnector {
   final _transports = <String, _MinimalAcpTransport>{};
   int promoteCalls = 0;
+  int? lastPromoteConnectionId;
   int _nextBridge = 1;
 
   String nextPromotedAgentTool = 'claude';
@@ -110,9 +111,11 @@ class _FakePromoteConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
     promoteCalls++;
+    lastPromoteConnectionId = connectionId;
     return MonkeyMuxWindowPromoteResult(
       bridgeId: _allocBridgeId(),
       windowId: windowId,
@@ -241,6 +244,7 @@ void main() {
 
         final result = await manager.promoteTerminalWindowToSession(
           hostId: 1,
+          connectionId: 42,
           windowId: '@2',
           providerId: AcpBuiltinProviderIds.claudeAgent,
           cwd: '/repo',
@@ -249,6 +253,7 @@ void main() {
         expect(result, isA<AcpSessionLaunchStarted>());
         final started = result as AcpSessionLaunchStarted;
         expect(connector.promoteCalls, 1);
+        expect(connector.lastPromoteConnectionId, 42);
         expect(
           started.key.acpSessionId,
           '11111111-1111-4111-8111-111111111111',

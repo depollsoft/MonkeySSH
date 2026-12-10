@@ -64,22 +64,32 @@ final class AcpPendingComposerContextNotifier
     state = Map<AcpSessionKey, AcpPendingComposerContext>.unmodifiable(next);
   }
 
-  /// Atomically removes and returns the pending context for [sessionKey], if
-  /// any. Also matches by `(hostId, bridgeId, providerId)` when a session
-  /// rekeyed from an empty provisional `acpSessionId`.
-  AcpPendingComposerContext? consume(AcpSessionKey sessionKey) {
-    var matchedKey = state.containsKey(sessionKey) ? sessionKey : null;
-    if (matchedKey == null && sessionKey.bridgeId.isNotEmpty) {
+  AcpSessionKey? _matchingKey(AcpSessionKey sessionKey) {
+    if (state.containsKey(sessionKey)) return sessionKey;
+    if (sessionKey.bridgeId.isNotEmpty) {
       for (final key in state.keys) {
         if (key.hostId == sessionKey.hostId &&
             key.providerId == sessionKey.providerId &&
             key.bridgeId == sessionKey.bridgeId &&
             (key.acpSessionId.isEmpty || sessionKey.acpSessionId.isEmpty)) {
-          matchedKey = key;
-          break;
+          return key;
         }
       }
     }
+    return null;
+  }
+
+  /// Returns the pending context for [sessionKey] without removing it, if any.
+  AcpPendingComposerContext? peek(AcpSessionKey sessionKey) {
+    final matchedKey = _matchingKey(sessionKey);
+    return matchedKey == null ? null : state[matchedKey];
+  }
+
+  /// Atomically removes and returns the pending context for [sessionKey], if
+  /// any. Also matches by `(hostId, bridgeId, providerId)` when a session
+  /// rekeyed from an empty provisional `acpSessionId`.
+  AcpPendingComposerContext? consume(AcpSessionKey sessionKey) {
+    final matchedKey = _matchingKey(sessionKey);
     if (matchedKey == null) return null;
     final value = state[matchedKey];
     final next = Map<AcpSessionKey, AcpPendingComposerContext>.of(state)

@@ -108,5 +108,93 @@ void main() {
         'git commit -m "a;b" \\ \n\t',
       );
     });
+
+    test(
+      'no-output command preserves empty output and excludes next prompt input',
+      () {
+        final tracker = TerminalCommandMarkTracker();
+        createWiredTerminal(tracker).write(
+          '\x1b]133;A\x07\$ \x1b]133;B\x07true\r\n'
+          '\x1b]133;C\x07\x1b]133;D;0\x07'
+          '\x1b]133;A\x07\$ \x1b]133;B\x07echo next\r\n'
+          '\x1b]133;C\x07next\r\n\x1b]133;D;0\x07',
+        );
+
+        final blocks = tracker.commandBlocks();
+        expect(blocks, hasLength(2));
+        expect(blocks[0].command, 'true');
+        expect(blocks[0].output, isEmpty);
+        expect(blocks[0].exitCode, 0);
+        expect(blocks[1].command, 'echo next');
+        expect(blocks[1].output, 'next');
+      },
+    );
+
+    test('preserves full-width CJK glyphs in captured commands', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07cat 文件.txt\r\n'
+        '\x1b]133;C\x07hello\r\n\x1b]133;D;0\x07',
+      );
+
+      final blocks = tracker.commandBlocks();
+      expect(blocks, hasLength(1));
+      expect(blocks.single.command, 'cat 文件.txt');
+      expect(blocks.single.output, 'hello');
+    });
+
+    test('deduplicates same-row C replay without finalizing running block', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07watch\r\n'
+        '\x1b]133;C\x07'
+        '\x1b]133;C\x07'
+        'streamed line\r\n',
+      );
+
+      final blocks = tracker.commandBlocks();
+      expect(blocks, hasLength(1));
+      expect(blocks.single.isRunning, isTrue);
+      expect(blocks.single.output, 'streamed line');
+    });
+
+    test('primary 133;P;k=i finalizes previous block while k=c does not', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;P;k=i\x07\$ \x1b]133;B\x07echo first\r\n'
+        '\x1b]133;C\x07first\r\n'
+        '\x1b]133;P;k=i\x07\$ \x1b]133;B\x07echo second\r\n'
+        '\x1b]133;P;k=c\x07> \r\n'
+        '\x1b]133;C\x07second\r\n\x1b]133;D;0\x07',
+      );
+
+      final blocks = tracker.commandBlocks();
+      expect(blocks, hasLength(2));
+      expect(blocks[0].isRunning, isFalse);
+      expect(blocks[0].output, 'first');
+      expect(blocks[1].output, 'second');
+    });
+
+    test(
+      'tracks idle shell prompt and pending input state for rerun safety',
+      () {
+        final tracker = TerminalCommandMarkTracker();
+        final terminal = createWiredTerminal(tracker)
+          ..write(
+            '\x1b]133;A\x07\$ \x1b]133;B\x07sleep 1\r\n'
+            '\x1b]133;C\x07working\r\n',
+          );
+        expect(tracker.isAtIdlePrompt, isFalse);
+        expect(tracker.hasPendingPromptInput, isFalse);
+
+        terminal.write('\x1b]133;D;0\x07\x1b]133;A\x07\$ \x1b]133;B\x07');
+        expect(tracker.isAtIdlePrompt, isTrue);
+        expect(tracker.hasPendingPromptInput, isFalse);
+
+        terminal.write('echo draft');
+        expect(tracker.isAtIdlePrompt, isTrue);
+        expect(tracker.hasPendingPromptInput, isTrue);
+      },
+    );
   });
 }

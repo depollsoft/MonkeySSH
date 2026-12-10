@@ -216,6 +216,46 @@ class TerminalCommandMarkTracker {
     return terminal.isUsingAltBuffer;
   }
 
+  /// Whether shell integration indicates the terminal is currently idle at a
+  /// shell prompt (not on the alternate buffer and no command is running).
+  bool get isAtIdlePrompt {
+    final terminal = _terminal;
+    if (terminal == null || terminal.isUsingAltBuffer) return false;
+    _pruneDetached();
+    final latest = _activeBlocks.lastOrNull;
+    if (latest != null && latest.isRunning) return false;
+    return identical(_pendingBuffer, terminal.buffer) &&
+        ((_pendingPromptAnchor?.attached ?? false) ||
+            (_pendingCommandAnchor?.attached ?? false));
+  }
+
+  /// Whether the user has already typed non-whitespace input at the active
+  /// idle shell prompt.
+  bool get hasPendingPromptInput {
+    if (!isAtIdlePrompt) return false;
+    final terminal = _terminal;
+    final cmdAnchor = _pendingCommandAnchor;
+    if (terminal == null || cmdAnchor == null || !cmdAnchor.attached) {
+      return false;
+    }
+    final buffer = terminal.buffer;
+    final lineCount = buffer.lines.length;
+    if (cmdAnchor.y < 0 || cmdAnchor.y >= lineCount) return false;
+    final endRow = math.min(
+      math.max(cmdAnchor.y, buffer.absoluteCursorY),
+      lineCount - 1,
+    );
+    for (var row = cmdAnchor.y; row <= endRow; row++) {
+      final line = buffer.lines[row];
+      final startCol = row == cmdAnchor.y ? math.max(0, cmdAnchor.x) : 0;
+      if (startCol >= line.length) continue;
+      if (line.getText(startCol, line.length).trim().isNotEmpty) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Attaches this tracker to a persistent terminal.
   void attach(Terminal terminal) {
     if (identical(_terminal, terminal)) return;
@@ -272,15 +312,25 @@ class TerminalCommandMarkTracker {
               }
             }
           }
-        } else if (_pendingPromptAnchor == null ||
-            !identical(_pendingBuffer, buffer)) {
-          _clearPending();
-          _pendingBuffer = buffer;
-          _pendingPromptAnchor = buffer.createAnchorFromOffset(
-            CellOffset(buffer.cursorX, buffer.absoluteCursorY),
-          );
+          return false;
         }
-        return false;
+        // OSC 133;P marks a prompt; k=c (continuation) and k=s (secondary)
+        // belong to the current prompt, whereas primary prompts (omitted k or
+        // k=i, including MonkeyMux replays) end any still-running block.
+        final isContinuationOrSecondary = args.skip(1).any((param) {
+          final normalized = param.trim().toLowerCase();
+          return normalized == 'k=c' || normalized == 'k=s';
+        });
+        if (isContinuationOrSecondary) {
+          return false;
+        }
+        final finalized = _finalizeRunningBlock(buffer, exitCode: null);
+        _clearPending();
+        _pendingBuffer = buffer;
+        _pendingPromptAnchor = buffer.createAnchorFromOffset(
+          CellOffset(buffer.cursorX, buffer.absoluteCursorY),
+        );
+        return finalized;
       case 'B':
       case 'I':
         if (!identical(_pendingBuffer, buffer)) {
@@ -307,6 +357,20 @@ class TerminalCommandMarkTracker {
         }
         return false;
       case 'C':
+        // Deduplicate same-row repeated C markers (such as MonkeyMux
+        // deferred-wrap replay) BEFORE finalizing the running block so the
+        // block stays open and captures subsequent output.
+        _pruneDetached();
+        final previous = _activeBlocks.lastOrNull;
+        if (previous != null &&
+            previous.outputAnchor.y == buffer.absoluteCursorY) {
+          if (identical(_pendingBuffer, buffer) &&
+              _pendingExplicitCommand != null) {
+            previous.explicitCommand = _pendingExplicitCommand;
+          }
+          _clearPending();
+          return false;
+        }
         _finalizeRunningBlock(buffer, exitCode: null);
         return _addCommandBlock(
           buffer,
@@ -550,16 +614,21 @@ class TerminalCommandMarkTracker {
     );
     final scanEnd = math.min(outputRow, lineCount - 1);
     final semanticLines = <String>[];
+    final outputColLimit = math.max(0, tracked.outputAnchor.x);
     for (var row = scanStart; row <= scanEnd; row++) {
       final line = buffer.lines[row];
+      final colLimit = row == outputRow
+          ? math.min(line.length, outputColLimit)
+          : line.length;
       final buf = StringBuffer();
       var sawInput = false;
-      for (var col = 0; col < line.length; col++) {
+      for (var col = 0; col < colLimit; col++) {
         if (line.getSemanticContent(col) != SemanticContent.input) continue;
         final width = line.getWidth(col);
         if (width == 0) continue;
         sawInput = true;
-        final text = line.getText(col, col + 1);
+        final glyphEnd = math.min(col + width, line.length);
+        final text = line.getText(col, glyphEnd);
         buf.write(text.isEmpty ? ' ' : text);
       }
       if (!sawInput) continue;
@@ -637,7 +706,7 @@ class TerminalCommandMarkTracker {
         startRow: startRow,
         startCol: startCol,
         endRowInclusive: math.max(startRow, rawEndRow),
-        endColExclusive: endCol > 0 ? endCol : null,
+        endColExclusive: endCol >= 0 ? endCol : null,
       );
     }
 
@@ -686,9 +755,11 @@ class TerminalCommandMarkTracker {
             ? line.getText(startCol, colEnd).trimRight()
             : '';
       } else if (row == clampedEnd && endColExclusive != null) {
-        text = line
-            .getText(0, math.min(endColExclusive, line.length))
-            .trimRight();
+        text = endColExclusive > 0
+            ? line
+                  .getText(0, math.min(endColExclusive, line.length))
+                  .trimRight()
+            : '';
       }
       if (row > startRow && line.isWrapped && lines.isNotEmpty) {
         lines[lines.length - 1] += text;

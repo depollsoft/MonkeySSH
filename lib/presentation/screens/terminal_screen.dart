@@ -11932,6 +11932,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       return manager.promoteTerminalWindowToSession(
         hostId: session.hostId,
+        connectionId: session.connectionId,
         windowId: windowId,
         providerId: providerId,
         cwd: cwd,
@@ -12010,7 +12011,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           break;
       }
     } finally {
+      _nativeAcpPendingNavigationGenerations.remove(navigationGeneration);
       _finishNativeAcpLaunch(session, launchGeneration);
+      await _retryPendingNativeAcpCloseRecovery();
     }
   }
 
@@ -12077,8 +12080,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       hostId: session.hostId,
       bridgeId: bridgeId,
     );
-    final wasViewingDemotedBridge =
-        _activeNativeAcpSessionKey?.bridgeId == bridgeId;
     try {
       await _monkeyMuxService.demoteAcpWindowToTerminal(
         session,
@@ -12117,7 +12118,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     for (final key in closingKeys) {
       _nativeAcpScrollStates.remove(key.value);
     }
-    if (wasViewingDemotedBridge && mounted) {
+    if (mounted && _activeNativeAcpSessionKey?.bridgeId == bridgeId) {
       _showTerminalViewport();
     }
     DiagnosticsLogService.instance.info(
@@ -16269,10 +16270,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     await _openCommandBlockActions(selected);
   }
 
+  bool _isReadyForShellRerun() {
+    if (_readCurrentConnectionState() != SshConnectionState.connected ||
+        _isRestartingActiveTerminalWindow ||
+        _isUsingAltBuffer) {
+      return false;
+    }
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null) return false;
+    return session.terminalCommandMarkTracker.isAtIdlePrompt;
+  }
+
   Future<void> _openCommandBlockActions(TerminalCommandBlock block) async {
-    final canRerun =
-        _readCurrentConnectionState() == SshConnectionState.connected &&
-        !_isRestartingActiveTerminalWindow;
+    final canRerun = _isReadyForShellRerun();
     final action = await showTerminalCommandBlockActionSheet(
       context,
       block: block,
@@ -16311,11 +16321,56 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _rerunCommandBlock(TerminalCommandBlock block) async {
     final command = block.command.trim();
     if (command.isEmpty) return;
-    if (_readCurrentConnectionState() != SshConnectionState.connected ||
-        _isRestartingActiveTerminalWindow) {
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null || !_isReadyForShellRerun()) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Wait for the shell prompt before rerunning.'),
+          ),
+        );
+      }
       return;
     }
+    final hasExistingInput =
+        session.terminalCommandMarkTracker.hasPendingPromptInput;
+    if (hasExistingInput) {
+      final replace = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Replace current input?'),
+          content: const Text(
+            'There is unfinished input at the shell prompt. Replace it and '
+            'rerun this command?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Replace & Rerun'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || replace != true || !_isReadyForShellRerun()) {
+        return;
+      }
+    }
     _handleTerminalUserInput();
+    if (hasExistingInput) {
+      // Clear any existing prompt input before pasting so the rerun command
+      // does not concatenate onto unfinished text.
+      if (session.remoteIsWindows) {
+        _terminal.keyInput(TerminalKey.escape);
+      } else {
+        _terminal
+          ..keyInput(TerminalKey.keyE, ctrl: true)
+          ..keyInput(TerminalKey.keyU, ctrl: true);
+      }
+    }
     _terminal
       ..paste(command)
       ..keyInput(TerminalKey.enter);
@@ -16384,6 +16439,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               bridgeId: matchingWindow.nativeAcpBridgeId!,
               providerId: matchingWindow.nativeAcpProviderId!,
               workingDirectory: matchingWindow.currentPath ?? paneCwd,
+              requestedSessionId: sessionKey.acpSessionId.isNotEmpty
+                  ? sessionKey.acpSessionId
+                  : null,
             );
           } else {
             _openNativeAcpSession(sessionKey, allowWithoutMux: true);

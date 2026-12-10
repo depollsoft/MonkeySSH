@@ -10,9 +10,10 @@ import (
 )
 
 var (
-	startAcpBridgeForPromote     = startAcpBridgeInProcess
-	resolveAnyAgentDemoteTarget  = defaultResolveAnyAgentDemoteTarget
-	waitForCodexSessionOnPromote = waitForCodexSession
+	startAcpBridgeForPromote           = startAcpBridgeInProcess
+	resolveAnyAgentDemoteTarget        = defaultResolveAnyAgentDemoteTarget
+	waitForCodexSessionOnPromote       = waitForCodexSession
+	stopNativeAcpBridgeIfIdleForDemote = requestAcpBridgeStopIfIdleAndWait
 )
 
 // promoteWindowToAcp gracefully shuts down a live CLI agent running in a
@@ -258,10 +259,11 @@ func defaultResolveAnyAgentDemoteTarget(
 	requestedTool string,
 	requestedSessionID string,
 ) (string, string) {
-	if nativeSessionID != "" {
+	routerSessionID := firstNonEmptyString(strings.TrimSpace(requestedSessionID), strings.TrimSpace(nativeSessionID))
+	if routerSessionID != "" {
 		if dir, err := defaultAnyStoreDir(); err == nil {
 			if store, err := newAnyStore(dir); err == nil {
-				meta, ok := store.loadMeta(nativeSessionID)
+				meta, ok := store.loadMeta(routerSessionID)
 				store.close()
 				if ok && meta.Agent != "" {
 					if backend, hasBackend := meta.Backends[meta.Agent]; hasBackend && strings.TrimSpace(backend.SessionID) != "" {
@@ -273,16 +275,14 @@ func defaultResolveAnyAgentDemoteTarget(
 				}
 			}
 		}
-		if agent, native, adopted := anyAdoptedSession(nativeSessionID); adopted {
+		if agent, native, adopted := anyAdoptedSession(routerSessionID); adopted {
 			if tool := normalizeAgentToolForDemote(agent); tool != "" && strings.TrimSpace(native) != "" {
 				return tool, strings.TrimSpace(native)
 			}
 		}
-	}
-	tool := normalizeAgentToolForDemote(requestedTool)
-	sessionID := strings.TrimSpace(requestedSessionID)
-	if tool != "" && sessionID != "" {
-		return tool, sessionID
+		// Never fall back to trusting an unresolved any-agent router UUID as a
+		// backend CLI session ID.
+		return "", ""
 	}
 	return "", ""
 }
@@ -366,7 +366,10 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 
 	// Resolve target CLI tool and exact session ID before stopping the bridge
-	// so invalid/non-resumable windows remain intact.
+	// so invalid/non-resumable windows remain intact. Prefer the caller's
+	// selected ACP session ID over the window's latest session ID so returning
+	// to a parent chat on a forked bridge resumes that exact session.
+	selectedAcpSessionID := strings.TrimSpace(request.AgentSessionID)
 	nativeSessionID := windowNativeSessionID
 	if nativeSessionID == "" {
 		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
@@ -375,18 +378,21 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 	var tool string
 	var sessionID string
+	var validatedBridgeSessionID string
 	if providerID == anyAgentProviderID {
+		validatedBridgeSessionID = firstNonEmptyString(selectedAcpSessionID, nativeSessionID)
 		tool, sessionID = resolveAnyAgentDemoteTarget(
 			nativeSessionID,
 			request.AgentTool,
-			request.AgentSessionID,
+			selectedAcpSessionID,
 		)
 	} else {
 		tool = nativeAgentToolForProvider(providerID)
 		if tool == "" && request.AgentTool != "" {
 			tool = normalizeAgentToolForDemote(request.AgentTool)
 		}
-		sessionID = firstNonEmptyString(nativeSessionID, strings.TrimSpace(request.AgentSessionID))
+		validatedBridgeSessionID = selectedAcpSessionID
+		sessionID = firstNonEmptyString(selectedAcpSessionID, nativeSessionID)
 	}
 	if tool == "" {
 		rollbackWindow()
@@ -405,9 +411,10 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		return nil, fmt.Errorf("session ID is not valid for agent %q", tool)
 	}
 
-	// Confirm the native ACP bridge stops before retiring its window or
-	// launching the CLI so the two processes never contend for session locks.
-	if err := stopNativeAcpBridgeForWindow(bridgeID); err != nil {
+	// Atomically verify the bridge is idle across all clients/forks/subagents
+	// and that the selected session belongs to it, then confirm shutdown before
+	// retiring the window or launching the CLI.
+	if err := stopNativeAcpBridgeIfIdleForDemote(bridgeID, validatedBridgeSessionID); err != nil {
 		rollbackWindow()
 		return nil, fmt.Errorf("stop native ACP bridge: %w", err)
 	}

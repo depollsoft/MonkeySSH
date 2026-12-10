@@ -529,6 +529,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     // Messages handed back by a failed setup go into the composer as soon
     // as it can take them: now, after a send it is preparing, or later.
     _composer.addListener(_takeReturnedPrompts);
+    _composer.addListener(_consumePendingComposerContext);
     WidgetsBinding.instance.addPostFrameCallback((_) => _takeReturnedPrompts());
     if (_key.acpSessionId.isEmpty) {
       final named = _sessionIn(manager.state);
@@ -560,23 +561,39 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
+  bool _consumingPendingComposerContext = false;
+
   void _consumePendingComposerContext() {
-    if (!mounted) return;
-    final pending = ref
-        .read(acpPendingComposerContextProvider.notifier)
-        .consume(_key);
+    if (!mounted || _consumingPendingComposerContext || !_composer.isEditable) {
+      return;
+    }
+    final notifier = ref.read(acpPendingComposerContextProvider.notifier);
+    final pending = notifier.peek(_key);
     if (pending == null || pending.isEmpty) return;
-    for (final attachment in pending.attachments) {
-      _composer.addAttachment(attachment);
+    _consumingPendingComposerContext = true;
+    try {
+      var appliedAny = false;
+      for (final attachment in pending.attachments) {
+        if (_composer.addAttachment(attachment)) {
+          appliedAny = true;
+        }
+      }
+      final prompt = pending.promptText.trim();
+      if (prompt.isNotEmpty) {
+        final existing = _composer.text.trim();
+        final merged = existing.isEmpty ? prompt : '$existing\n\n$prompt';
+        _composer.setText(merged);
+        if (_composer.text.trim().isNotEmpty) {
+          appliedAny = true;
+        }
+      }
+      if (!appliedAny) return;
+      notifier.consume(_key);
+      (widget.composerFocusController ?? _ownComposerFocusController)
+          .requestFocus();
+    } finally {
+      _consumingPendingComposerContext = false;
     }
-    final prompt = pending.promptText.trim();
-    if (prompt.isNotEmpty) {
-      final existing = _composer.text.trim();
-      final merged = existing.isEmpty ? prompt : '$existing\n\n$prompt';
-      _composer.setText(merged);
-    }
-    (widget.composerFocusController ?? _ownComposerFocusController)
-        .requestFocus();
   }
 
   /// What the user has seen: everything when following the newest output,
@@ -1005,6 +1022,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
     _composer.removeListener(_takeReturnedPrompts);
+    _composer.removeListener(_consumePendingComposerContext);
     final activitySheetRoute = _ongoingActivitySheetRoute;
     _ongoingActivitySheetRoute = null;
     // A server-driven window switch can remove this chat underneath its routes.

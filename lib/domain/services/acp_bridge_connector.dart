@@ -312,6 +312,9 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
 abstract interface class AcpTerminalWindowPromoteConnector {
   /// Gracefully stops the CLI agent running in [windowId] and starts a
   /// persistent native ACP bridge in the same `@N` window slot.
+  ///
+  /// When [connectionId] is provided, promotion targets that exact SSH
+  /// connection/workspace instead of picking the first session on [hostId].
   Future<MonkeyMuxWindowPromoteResult> promoteTerminalWindow({
     required int hostId,
     required String windowId,
@@ -319,6 +322,7 @@ abstract interface class AcpTerminalWindowPromoteConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
   });
 }
@@ -338,6 +342,7 @@ final class MonkeyMuxAcpBridgeConnector
   MonkeyMuxAcpBridgeConnector({
     required MonkeyMuxAcpBridgeService bridgeService,
     required Future<SshSession> Function(int hostId) sessionResolver,
+    Future<SshSession> Function(int connectionId)? connectionSessionResolver,
     MonkeyMuxService? monkeyMux,
     Future<HostAgentFeatures> Function(int hostId)? agentFeaturesReader,
     HostOrchestratorPolicyCoordinator? orchestratorPolicyCoordinator,
@@ -346,12 +351,15 @@ final class MonkeyMuxAcpBridgeConnector
   }) : _bridgeService = bridgeService,
        _monkeyMux = monkeyMux,
        _sessionResolver = sessionResolver,
+       _connectionSessionResolver = connectionSessionResolver,
        _agentFeaturesReader = agentFeaturesReader,
        _orchestratorPolicyCoordinator = orchestratorPolicyCoordinator;
 
   final MonkeyMuxAcpBridgeService _bridgeService;
   final MonkeyMuxService? _monkeyMux;
   final Future<SshSession> Function(int hostId) _sessionResolver;
+  final Future<SshSession> Function(int connectionId)?
+  _connectionSessionResolver;
   final Future<HostAgentFeatures> Function(int hostId)? _agentFeaturesReader;
   final HostOrchestratorPolicyCoordinator? _orchestratorPolicyCoordinator;
 
@@ -554,9 +562,18 @@ final class MonkeyMuxAcpBridgeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
-    final session = await _sessionResolver(hostId);
+    final session = connectionId != null && _connectionSessionResolver != null
+        ? await _connectionSessionResolver(connectionId)
+        : await _sessionResolver(hostId);
+    if (connectionId != null && session.connectionId != connectionId) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'The originating MonkeyMux workspace connection is no longer active.',
+      );
+    }
     final builtin = acpBuiltinProviderForId(providerId);
     final command =
         builtin != null &&

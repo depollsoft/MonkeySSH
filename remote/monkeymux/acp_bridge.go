@@ -147,6 +147,9 @@ type acpWireMessage struct {
 	// Sessions lists the sessions a sharing client has open, in its hello
 	// and in each "sessions" frame it sends when that changes.
 	Sessions []string `json:"sessions,omitempty"`
+	// SessionID optionally identifies a single ACP session for commands such
+	// as stop-if-idle.
+	SessionID string `json:"sessionId,omitempty"`
 	// Browser-open interception fields; see acp_browser.go.
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
@@ -719,6 +722,133 @@ func requestAcpBridgeStop(id string) error {
 	})
 }
 
+type acpBridgeCommandError struct {
+	message string
+}
+
+func (e *acpBridgeCommandError) Error() string { return e.message }
+
+func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
+	conn, err := dialAcpBridge(id)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
+		return err
+	}
+	if err := writeAcpWireFrame(conn, acpWireMessage{
+		Version:   acpBridgeProtocolVersion,
+		Type:      "command",
+		Command:   "stop-if-idle",
+		SessionID: strings.TrimSpace(sessionID),
+	}); err != nil {
+		return err
+	}
+	reply, err := readAcpWireFrame(bufio.NewReader(conn))
+	if err != nil {
+		return err
+	}
+	switch reply.Type {
+	case "stopping":
+		return nil
+	case "error":
+		msg := strings.TrimSpace(reply.Error)
+		if msg == "" {
+			msg = "ACP bridge refused idle stop"
+		}
+		return &acpBridgeCommandError{message: msg}
+	default:
+		return fmt.Errorf("unexpected ACP bridge reply %q", reply.Type)
+	}
+}
+
+func requestAcpBridgeStopIfIdleIfRunning(id string, sessionID string) (string, bool, error) {
+	socket, err := acpSocketPath(id)
+	if err != nil {
+		return "", false, err
+	}
+	deadline := time.Now().Add(acpStopRetryWindow)
+	for {
+		err = requestAcpBridgeStopIfIdle(id, sessionID)
+		if err == nil {
+			return socket, true, nil
+		}
+		var cmdErr *acpBridgeCommandError
+		if errors.As(err, &cmdErr) {
+			if cmdErr.message == "unknown ACP bridge command" {
+				// Compatibility fallback for older bridges that predate
+				// stop-if-idle: inspect bridge-wide status before stopping.
+				info, statusErr := acpBridgeStatus(id)
+				if statusErr != nil {
+					return socket, false, statusErr
+				}
+				if reason := acpBridgeInfoBusyReason(info); reason != "" {
+					return socket, false, errors.New(reason)
+				}
+				if trimmed := strings.TrimSpace(sessionID); trimmed != "" &&
+					info.SessionID != "" &&
+					trimmed != info.SessionID {
+					return socket, false, errors.New("selected ACP session does not match this native window")
+				}
+				return requestAcpBridgeStopIfRunning(id)
+			}
+			return socket, false, err
+		}
+		refused := isStaleUnixSocketError(err)
+		if refused || acpBridgeSocketGone(socket, err) {
+			switch probeAcpBridgeLifetime(socket) {
+			case acpBridgeLifetimeFree:
+				removeAcpBridgeResidue(socket)
+				return socket, false, nil
+			case acpBridgeLifetimeAbsent:
+				if !refused {
+					return socket, false, nil
+				}
+			case acpBridgeLifetimeHeld:
+				err = errAcpBridgeUnreachable
+			default:
+				err = errAcpBridgeLivenessUnknown
+			}
+		} else if !isTransientAcpStatusError(err) {
+			return socket, false, err
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(acpStopRetryInterval)
+	}
+	if isStaleUnixSocketError(err) {
+		_ = os.Remove(socket)
+		return socket, false, nil
+	}
+	return socket, false, err
+}
+
+func acpBridgeInfoBusyReason(info acpBridgeInfo) string {
+	if info.InFlightTurn > 0 {
+		return "native ACP chat is still responding"
+	}
+	if info.PendingPermission > 0 || info.PendingInput > 0 || info.LegacyPendingAttention > 0 {
+		return "native ACP chat has pending approvals or input requests"
+	}
+	if info.PendingRequest > 0 {
+		return "native ACP chat has requests in progress"
+	}
+	if info.ActiveChildren > 0 {
+		return "native ACP chat has active subagents running"
+	}
+	return ""
+}
+
+func requestAcpBridgeStopIfIdleAndWait(id string, sessionID string) error {
+	socket, running, err := requestAcpBridgeStopIfIdleIfRunning(id, sessionID)
+	if err != nil || !running {
+		return err
+	}
+	return waitForAcpBridgeStopExit(id, socket)
+}
+
 // acpBridgeSocketGone reports whether err, from reaching the bridge listening
 // at socket, shows that no bridge runs there: the socket refuses connections
 // (a bridge exited without unlinking it) or does not exist. Callers resolve
@@ -820,6 +950,10 @@ func requestAcpBridgeStopAndWait(id string) error {
 	if err != nil || !running {
 		return err
 	}
+	return waitForAcpBridgeStopExit(id, socket)
+}
+
+func waitForAcpBridgeStopExit(id string, socket string) error {
 	deadline := time.Now().Add(acpStopWaitTimeout)
 	var refusedSince time.Time
 	for {
@@ -3199,6 +3333,8 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 			BridgeID: b.id,
 		})
 		b.stop()
+	case "stop-if-idle":
+		b.handleStopIfIdleCommand(conn, message.SessionID)
 	default:
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
@@ -4060,7 +4196,7 @@ func (b *acpBridge) writeProvider(data json.RawMessage) error {
 func (b *acpBridge) queueProviderInput(data json.RawMessage, done chan<- error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.stdin == nil {
+	if b.state != "running" || b.stdin == nil {
 		return errAcpProviderInputClosed
 	}
 	if len(b.providerInput) >= acpProviderInputMaxFrames ||
@@ -4153,6 +4289,93 @@ func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 	return len(b.clients) == 0 && len(b.pendingRequests) == 0 &&
 		len(b.inFlightTurns) == 0 && len(b.push.activeTurns) == 0 && b.activeSubagentCountLocked(now) == 0 &&
 		now.Sub(b.lastActivity) >= acpIdleTimeout
+}
+
+func (b *acpBridge) hasKnownSessionLocked(sessionID string) bool {
+	if sessionID == "" {
+		return true
+	}
+	if b.sessionID == sessionID {
+		return true
+	}
+	if b.sessionSetups != nil && b.sessionSetups[sessionID] != nil {
+		return true
+	}
+	if b.sessionTitles != nil && b.sessionTitles[sessionID] != "" {
+		return true
+	}
+	if b.sessionOptions != nil {
+		if _, ok := b.sessionOptions[sessionID]; ok {
+			return true
+		}
+	}
+	return b.sessionID == "" && len(b.sessionSetups) == 0 && len(b.sessionTitles) == 0
+}
+
+func (b *acpBridge) busyReasonLocked(now time.Time) string {
+	b.settleHeldTurnsLocked(now)
+	if len(b.inFlightTurns) > 0 || len(b.push.activeTurns) > 0 {
+		return "native ACP chat is still responding"
+	}
+	pending := b.push.pendingAttentionLocked(b.pendingRequests)
+	if pending.permission > 0 || pending.input > 0 {
+		return "native ACP chat has pending approvals or input requests"
+	}
+	if len(b.pendingRequests) > 0 ||
+		len(b.claimedRequests) > 0 ||
+		len(b.inFlightAuthRequests) > 0 ||
+		len(b.sessionSetupRequests) > 0 {
+		return "native ACP chat has requests in progress"
+	}
+	if len(b.providerInput) > 0 || b.providerInputWriting {
+		return "native ACP chat is sending input"
+	}
+	if b.activeSubagentCountLocked(now) > 0 {
+		return "native ACP chat has active subagents running"
+	}
+	return ""
+}
+
+func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID string) {
+	b.mu.Lock()
+	if b.state != "running" {
+		b.mu.Unlock()
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     "stopping",
+			BridgeID: b.id,
+		})
+		return
+	}
+	if trimmed := strings.TrimSpace(requestedSessionID); trimmed != "" && !b.hasKnownSessionLocked(trimmed) {
+		b.mu.Unlock()
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "selected ACP session does not belong to this native window",
+		})
+		return
+	}
+	if reason := b.busyReasonLocked(b.clock()); reason != "" {
+		b.mu.Unlock()
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   reason,
+		})
+		return
+	}
+	// Mark stopped before releasing b.mu so no concurrent client or orchestrator
+	// prompt can queue new provider input between the idle check and shutdown.
+	b.state = "stopped"
+	b.lastActivity = time.Now()
+	b.mu.Unlock()
+	_ = writeAcpWireFrame(conn, acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     "stopping",
+		BridgeID: b.id,
+	})
+	b.stop()
 }
 
 func (b *acpBridge) stop() {

@@ -237,11 +237,13 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwd(t *testing.T) 
 	writeFakeClaudeBinary(t, claudePath, "2.0.0", logPath)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	origStop := stopNativeAcpBridgeForWindow
-	t.Cleanup(func() { stopNativeAcpBridgeForWindow = origStop })
+	origStop := stopNativeAcpBridgeIfIdleForDemote
+	t.Cleanup(func() { stopNativeAcpBridgeIfIdleForDemote = origStop })
 	var stoppedBridge atomic.Value
-	stopNativeAcpBridgeForWindow = func(id string) error {
+	var stoppedSession atomic.Value
+	stopNativeAcpBridgeIfIdleForDemote = func(id string, sessionID string) error {
 		stoppedBridge.Store(id)
+		stoppedSession.Store(sessionID)
 		return nil
 	}
 
@@ -249,7 +251,8 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwd(t *testing.T) 
 	t.Cleanup(server.close)
 
 	const bridgeID = "0123456789abcdef0123456789abcdef"
-	const sessionUUID = "22222222-2222-4222-8222-222222222222"
+	const parentSessionUUID = "22222222-2222-4222-8222-222222222222"
+	const forkSessionUUID = "33333333-3333-4333-8333-333333333333"
 
 	w0, err := server.createWindow(createWindowOptions{name: "shell-0", cwd: home, command: "sleep 60", pinned: true})
 	if err != nil {
@@ -266,7 +269,9 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwd(t *testing.T) 
 	if err != nil {
 		t.Fatalf("create native window w1: %v", err)
 	}
-	server.seedNativeAcpSessionID(w1.id, bridgeID, sessionUUID)
+	// Simulate a forked bridge where the window's latest session is the fork,
+	// while the user explicitly selects the parent session to demote.
+	server.seedNativeAcpSessionID(w1.id, bridgeID, forkSessionUUID)
 	w2, err := server.createWindow(createWindowOptions{name: "shell-2", cwd: home, command: "sleep 60"})
 	if err != nil {
 		t.Fatalf("create w2: %v", err)
@@ -276,15 +281,19 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwd(t *testing.T) 
 	}
 
 	demoted, err := server.demoteAcpWindowToTerminal(controlMessage{
-		ID:       "req-demote",
-		Type:     "demote_acp_window_to_terminal",
-		WindowID: w1.id,
+		ID:             "req-demote",
+		Type:           "demote_acp_window_to_terminal",
+		WindowID:       w1.id,
+		AgentSessionID: parentSessionUUID,
 	})
 	if err != nil {
 		t.Fatalf("demoteAcpWindowToTerminal failed: %v", err)
 	}
 	if got, _ := stoppedBridge.Load().(string); got != bridgeID {
 		t.Fatalf("stopped bridge = %q, want %q", got, bridgeID)
+	}
+	if got, _ := stoppedSession.Load().(string); got != parentSessionUUID {
+		t.Fatalf("stopped session = %q, want %q", got, parentSessionUUID)
 	}
 	if demoted.id != w1.id {
 		t.Fatalf("demoted window ID = %q, want preserved %q", demoted.id, w1.id)
@@ -301,14 +310,14 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwd(t *testing.T) 
 	if !snaps[1].Pinned || !snaps[1].Active || snaps[1].Index != 1 {
 		t.Fatalf("demoted snapshot = %+v, want pinned=true active=true index=1", snaps[1])
 	}
-	if snaps[1].NativeAcpBridgeID != "" || snaps[1].AgentTool != "claude" || snaps[1].AgentSessionID != sessionUUID || !snaps[1].AgentSessionIdentityExact {
+	if snaps[1].NativeAcpBridgeID != "" || snaps[1].AgentTool != "claude" || snaps[1].AgentSessionID != parentSessionUUID || !snaps[1].AgentSessionIdentityExact {
 		t.Fatalf("demoted agent snapshot = %+v", snaps[1])
 	}
 
 	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
 		data, _ := os.ReadFile(logPath)
 		text := string(data)
-		return strings.Contains(text, "2.0.0|") && strings.Contains(text, "--resume "+sessionUUID)
+		return strings.Contains(text, "2.0.0|") && strings.Contains(text, "--resume "+parentSessionUUID)
 	}, func() {
 		data, _ := os.ReadFile(logPath)
 		t.Fatalf("timed out waiting for demoted claude --resume; log=%q", string(data))
@@ -320,10 +329,10 @@ func TestDemoteAcpWindowRejectsNonResumableAgentWithoutStoppingBridge(t *testing
 	setTestHomeDir(t, home)
 	t.Setenv("SHELL", "/bin/sh")
 
-	origStop := stopNativeAcpBridgeForWindow
-	t.Cleanup(func() { stopNativeAcpBridgeForWindow = origStop })
+	origStop := stopNativeAcpBridgeIfIdleForDemote
+	t.Cleanup(func() { stopNativeAcpBridgeIfIdleForDemote = origStop })
 	var stopCalls atomic.Int32
-	stopNativeAcpBridgeForWindow = func(string) error {
+	stopNativeAcpBridgeIfIdleForDemote = func(string, string) error {
 		stopCalls.Add(1)
 		return nil
 	}

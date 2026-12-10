@@ -511,6 +511,7 @@ class AcpSessionManager {
     required String windowId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -567,6 +568,7 @@ class AcpSessionManager {
 
     return _promoteResolved(
       hostId: hostId,
+      connectionId: connectionId,
       windowId: windowId,
       promoteConnector: promoteConnector,
       launch: resolved,
@@ -582,6 +584,7 @@ class AcpSessionManager {
 
   Future<AcpSessionLaunchResult> _promoteResolved({
     required int hostId,
+    required int? connectionId,
     required String windowId,
     required AcpTerminalWindowPromoteConnector promoteConnector,
     required _ResolvedLaunch launch,
@@ -608,6 +611,7 @@ class AcpSessionManager {
             _reservationsChanged().then(
               (_) => _promoteResolved(
                 hostId: hostId,
+                connectionId: connectionId,
                 windowId: windowId,
                 promoteConnector: promoteConnector,
                 launch: launch,
@@ -630,6 +634,7 @@ class AcpSessionManager {
         return _Continue(
           _promoteBridgeAndAttach(
             hostId: hostId,
+            connectionId: connectionId,
             windowId: windowId,
             promoteConnector: promoteConnector,
             launch: launch,
@@ -648,6 +653,7 @@ class AcpSessionManager {
 
   Future<AcpSessionLaunchResult> _promoteBridgeAndAttach({
     required int hostId,
+    required int? connectionId,
     required String windowId,
     required AcpTerminalWindowPromoteConnector promoteConnector,
     required _ResolvedLaunch launch,
@@ -664,6 +670,7 @@ class AcpSessionManager {
       if (_disposed) throw const AcpConnectionClosedException();
       final promoted = await promoteConnector.promoteTerminalWindow(
         hostId: hostId,
+        connectionId: connectionId,
         windowId: windowId,
         providerId: launch.providerId,
         providerLabel: launch.label,
@@ -14033,6 +14040,16 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
       final session = sshService.getSessionsForHost(hostId).firstOrNull;
       if (session == null) {
         throw StateError('No active SSH session for host $hostId.');
+      }
+      return session;
+    },
+    connectionSessionResolver: (connectionId) async {
+      final session = sshService.getSession(connectionId);
+      if (session == null) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'The originating MonkeyMux workspace connection is no longer active.',
+        );
       }
       return session;
     },
