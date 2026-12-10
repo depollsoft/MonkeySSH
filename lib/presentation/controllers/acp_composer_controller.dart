@@ -14,6 +14,7 @@ import '../../domain/models/acp_content.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/acp_timeline.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/acp_writer_lease.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
@@ -288,6 +289,15 @@ class AcpComposerController extends ChangeNotifier {
   final Map<String, _QueuedSubmission> _queuedSubmissions =
       <String, _QueuedSubmission>{};
   String? _editingQueuedMessageId;
+
+  /// Whether an edit is being handed to the session, which can send the
+  /// edited prompt before that returns.
+  var _savingQueuedEdit = false;
+
+  /// What the prompt being edited held when it was opened, to tell whether
+  /// the user changed it.
+  var _editingOriginalText = '';
+  var _editingOriginalAttachmentIds = const <String>[];
   _StashedDraft? _stashedDraft;
   List<AcpContentBlock> _editingPreservedBlocks = const <AcpContentBlock>[];
 
@@ -628,7 +638,24 @@ class AcpComposerController extends ChangeNotifier {
     _turnRecovery = recovery;
     var editingChanged = false;
     final editingId = _editingQueuedMessageId;
-    if (editingId != null && !_queuedSubmissions.containsKey(editingId)) {
+    final editedSubmission = editingId == null
+        ? null
+        : _queuedSubmissions[editingId];
+    if (editingId != null &&
+        editedSubmission != null &&
+        session != null &&
+        !_savingQueuedEdit &&
+        _sendState == _SendState.idle &&
+        session.timeline.entries.any(
+          (entry) => entry is AcpMessageEntry && entry.messageId == editingId,
+        )) {
+      // The host sends queued prompts itself, and sent this one as it was:
+      // before it heard the prompt was open here, or while this device was
+      // away too long to keep its hold on it.
+      _leaveEditKeepingChanges(editingId);
+      _recomputeSlash();
+      editingChanged = true;
+    } else if (editingId != null && editedSubmission == null) {
       final stillQueued =
           session != null &&
           session.timeline.queuedPrompts.any(
@@ -637,7 +664,9 @@ class AcpComposerController extends ChangeNotifier {
       final heldElsewhere =
           session?.transportState?.status ==
           MonkeyMuxAcpTransportStatus.heldElsewhere;
-      if (!stillQueued && (heldElsewhere || _sendState == _SendState.idle)) {
+      if (!stillQueued &&
+          !_savingQueuedEdit &&
+          (heldElsewhere || _sendState == _SendState.idle)) {
         if (heldElsewhere) {
           // Another device took input while editing a queued prompt created
           // before this composer existed: preserve the user's edits alongside
@@ -661,10 +690,7 @@ class AcpComposerController extends ChangeNotifier {
           _noteRestoreRetryable(true);
           _restoreInSendOrder(editedText, editedAttachments, ++_submissions);
         } else {
-          _exitEditingQueuedPrompt(
-            restoreStashedDraft: true,
-            expectedMessageId: editingId,
-          );
+          _leaveEditKeepingChanges(editingId);
         }
         _recomputeSlash();
         editingChanged = true;
@@ -990,6 +1016,10 @@ class AcpComposerController extends ChangeNotifier {
       _selectionCollapsed = true;
       _editingPreservedBlocks = List<AcpContentBlock>.unmodifiable(preserved);
     }
+    _editingOriginalText = _text;
+    _editingOriginalAttachmentIds = [
+      for (final attachment in _attachments) attachment.id,
+    ];
     _recomputeSlash();
     notifyListeners();
     return true;
@@ -1024,6 +1054,39 @@ class AcpComposerController extends ChangeNotifier {
       notifyListeners();
     }
     return cancelled;
+  }
+
+  /// Leaves edit mode for the queued prompt [editingId], which can no longer
+  /// be changed: it was sent as it was, or it is gone. What the user changed
+  /// in it stays in the composer, ahead of the draft they set aside to edit
+  /// it, with the reason.
+  void _leaveEditKeepingChanges(String editingId) {
+    final changed =
+        _text != _editingOriginalText ||
+        !listEquals([
+          for (final attachment in _attachments) attachment.id,
+        ], _editingOriginalAttachmentIds);
+    final editedText = _text;
+    final editedAttachments = [
+      for (final attachment in _attachments)
+        attachment.copyWith(
+          status: AcpComposerAttachmentStatus.ready,
+          clearProgress: true,
+          clearError: true,
+        ),
+    ];
+    _exitEditingQueuedPrompt(
+      restoreStashedDraft: true,
+      expectedMessageId: editingId,
+    );
+    if (!changed) return;
+    _text = _text.isEmpty ? editedText : '$editedText\n\n$_text';
+    _caret = editedText.length;
+    _selectionCollapsed = true;
+    _attachments.insertAll(0, editedAttachments);
+    if (_error == null || _error == _sendFailedError) {
+      _error = _editTooLateError;
+    }
   }
 
   void _exitEditingQueuedPrompt({
@@ -1274,6 +1337,7 @@ class AcpComposerController extends ChangeNotifier {
         return false;
       }
       final bool replaced;
+      _savingQueuedEdit = true;
       try {
         replaced = _manager.replaceQueuedPromptWithMcpUiModelContext(
           sessionKey,
@@ -1296,15 +1360,15 @@ class AcpComposerController extends ChangeNotifier {
         _applyPendingRestore();
         notifyListeners();
         return false;
+      } finally {
+        _savingQueuedEdit = false;
       }
       if (_disposed) {
         return replaced;
       }
       if (!replaced) {
-        _exitEditingQueuedPrompt(
-          restoreStashedDraft: true,
-          expectedMessageId: editingMessageId,
-        );
+        // Sent, removed, or open on another device first.
+        _leaveEditKeepingChanges(editingMessageId);
         _applyPendingRestore();
         _recomputeSlash();
         notifyListeners();
@@ -1408,6 +1472,9 @@ class AcpComposerController extends ChangeNotifier {
         notifyListeners();
       }
     } on Object catch (error) {
+      // A prompt left in the host's queue when its chat closed is still
+      // sent: it is no failure, and restoring it would send it twice.
+      if (error is AcpPromptStaysQueuedException) return;
       // A queued prompt the user explicitly cancelled must disappear quietly
       // without restoring text or showing an error.
       if (error is AcpQueuedPromptCancelledException) {
@@ -1569,6 +1636,11 @@ class AcpComposerController extends ChangeNotifier {
   static const _sendFailedError = AcpComposerError(
     AcpComposerErrorKind.send,
     'Your message could not be sent. Try again.',
+  );
+
+  static const _editTooLateError = AcpComposerError(
+    AcpComposerErrorKind.send,
+    'This message could no longer be changed. Your edit is kept here.',
   );
 
   static const _queueFullEditError = AcpComposerError(

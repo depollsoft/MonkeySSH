@@ -205,6 +205,9 @@ class _FakeAcpServer implements AcpTransport {
   final Map<Object, Object?> permissionResponses = <Object, Object?>{};
   final Queue<Object> _heldPromptIds = Queue<Object>();
   bool holdPrompts = false;
+
+  /// What `session/set_config_option` is answered with, when set.
+  List<Map<String, Object?>>? configOptionsAnswer;
   int _sessionCounter = 0;
   int _serverRequestId = 0;
   bool closed = false;
@@ -460,14 +463,16 @@ class _FakeAcpServer implements AcpTransport {
         }
       case 'session/set_config_option':
         _reply(id, {
-          'configOptions': [
-            {
-              'type': 'boolean',
-              'id': 'reasoning',
-              'name': 'Reasoning',
-              'value': true,
-            },
-          ],
+          'configOptions':
+              configOptionsAnswer ??
+              [
+                {
+                  'type': 'boolean',
+                  'id': 'reasoning',
+                  'name': 'Reasoning',
+                  'value': true,
+                },
+              ],
         });
       case 'session/close':
         final params = (message['params']! as Map).cast<String, Object?>();
@@ -733,7 +738,8 @@ class _FakeCapabilityTerminalProcess implements AcpTerminalProcess {
 
 /// Fake connector that records bridge lifecycle calls and wires each bridge to
 /// a controllable [_FakeAcpServer].
-class _FakeConnector implements AcpBridgeConnector {
+class _FakeConnector
+    implements AcpBridgeConnector, AcpUnattachedBridgeStopConnector {
   _FakeConnector({this.serverFactory, this.capabilityBinding});
 
   /// Stands in for a transport that builds a load's history on a worker.
@@ -747,6 +753,13 @@ class _FakeConnector implements AcpBridgeConnector {
   final AcpHostCapabilityBinding? capabilityBinding;
 
   final List<String> startedBridges = <String>[];
+
+  /// The session each bridge start named, in order.
+  final List<String?> startResumeSessionIds = <String?>[];
+
+  /// The bridge that already runs a session a start names, as the host
+  /// answers when another device's agent has it.
+  String? Function(String sessionId)? bridgeRunningSession;
   List<String>? lastLaunchArgv;
   final List<String> stoppedBridges = <String>[];
   final Set<String> availableBridges = <String>{};
@@ -799,8 +812,15 @@ class _FakeConnector implements AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   }) async {
     if (startError case final error?) throw error;
+    startResumeSessionIds.add(resumeSessionId);
+    if (resumeSessionId != null) {
+      if (bridgeRunningSession?.call(resumeSessionId) case final running?) {
+        return MonkeyMuxAcpBridgeStartResult(bridgeId: running, existing: true);
+      }
+    }
     final bridgeId = 'bridge-${++_bridgeCounter}';
     lastLaunchArgv = launchArgv;
     startedBridges.add(bridgeId);
@@ -878,6 +898,20 @@ class _FakeConnector implements AcpBridgeConnector {
     if (stopError case final error?) throw error;
     await stopGate;
     availableBridges.remove(bridgeId);
+  }
+
+  /// Whether another device is attached to every bridge.
+  bool attachedElsewhere = false;
+
+  /// Bridges asked to stop if no client is attached.
+  final List<String> askedToStopIfUnattached = <String>[];
+
+  @override
+  Future<bool> stopBridgeIfUnattached(int hostId, String bridgeId) async {
+    askedToStopIfUnattached.add(bridgeId);
+    if (attachedElsewhere) return false;
+    await stopBridge(hostId, bridgeId);
+    return true;
   }
 
   /// Holds each bridge stop until it completes.
@@ -1180,6 +1214,29 @@ void registerDomainServicesAcpSessionManagerTests() {
         await gatedManager.stopSession(provisional);
         expect(gatedManager.state.byKeyValue(key.value), isNull);
         expect(gatedConnector.stoppedBridges, [key.bridgeId]);
+      });
+
+      test('a setup that fails leaves its bridge running when another '
+          'device has joined it', () async {
+        build(failNewSession: true);
+        // A start on another device was answered with the bridge this one
+        // started, and that device is attached to it.
+        gatedConnector.attachedElsewhere = true;
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        answerNewSession(provisional);
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        // Only the host knows who is attached, so it is asked.
+        expect(gatedConnector.askedToStopIfUnattached, [provisional.bridgeId]);
+        expect(gatedConnector.stoppedBridges, isEmpty);
+        expect(gatedManager.state.sessions, isEmpty);
+
+        // With nobody else attached the bridge is stopped, as before.
+        gatedConnector.attachedElsewhere = false;
+        final again = await launchUntilPublished();
+        answerNewSession(published.last);
+        expect(await again, isA<AcpSessionLaunchFailed>());
+        expect(gatedConnector.stoppedBridges, [published.last.bridgeId]);
       });
 
       test('hands a queued prompt back to the chat when setup fails, and '
@@ -3818,6 +3875,251 @@ void registerDomainServicesAcpSessionManagerTests() {
     });
 
     group('prompt lifecycle', () {
+      test('a model chosen while a turn runs stays chosen until the agent '
+          'applies it', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..holdPrompts = true
+          // The agent accepts the change and answers with the model the
+          // running turn still uses.
+          ..configOptionsAnswer = options('haiku');
+        String model() =>
+            (manager.state.byKeyValue(key.value)!.configOptions.single
+                    as AcpSelectConfigOption)
+                .currentValue;
+        Set<String> deferred() =>
+            manager.state.byKeyValue(key.value)!.deferredConfigOptionIds;
+
+        // With no turn running, what the agent answers is what is in force.
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        final turn = manager.prompt(key, const [AcpTextContent('work')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+
+        // Another report during the turn still lists the old model.
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+
+        // So does what the bridge tells every device the agent answered
+        // the change with.
+        server.pushNotification(kAcpBridgeSessionSetupMethod, {
+          'sessionId': key.acpSessionId,
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+
+        // The turn it waited for ends: the choice is in force.
+        server.completeNextPrompt();
+        await turn;
+        expect(model(), 'sonnet');
+        expect(deferred(), isEmpty);
+
+        // An agent that reports the new model during the turn has applied it.
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': options('sonnet'),
+          })
+          ..configOptionsAnswer = options('sonnet');
+        final next = manager.prompt(key, const [AcpTextContent('more')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'haiku');
+        expect(deferred(), {'model'});
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        // The bridge's word that the agent now runs the model chosen ends
+        // the wait too, and one that names no options changes nothing.
+        server.configOptionsAnswer = options('haiku');
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(deferred(), {'model'});
+        server.pushNotification(kAcpBridgeSessionSetupMethod, {
+          'sessionId': key.acpSessionId,
+        });
+        await _pump();
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+        server.pushNotification(kAcpBridgeSessionSetupMethod, {
+          'sessionId': key.acpSessionId,
+          'configOptions': options('sonnet'),
+        });
+        await _pump();
+        expect(model(), 'sonnet');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await next;
+      });
+
+      test('a model another device chose while a turn runs replaces the one '
+          'chosen here', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+              {'value': 'opus', 'name': 'Opus'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..holdPrompts = true
+          ..configOptionsAnswer = options('haiku');
+        String model() =>
+            (manager.state.byKeyValue(key.value)!.configOptions.single
+                    as AcpSelectConfigOption)
+                .currentValue;
+        Set<String> deferred() =>
+            manager.state.byKeyValue(key.value)!.deferredConfigOptionIds;
+        // The bridge passes on the agent's answer to the other device's
+        // change, and names the change.
+        Future<void> otherDeviceChose(
+          Object? value, {
+          String answered = 'haiku',
+        }) {
+          server.pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': options(answered),
+            '_meta': {
+              'monkeyssh': {
+                'requestedConfig': {'configId': 'model', 'value': value},
+              },
+            },
+          });
+          return _pump();
+        }
+
+        // With no turn running, what the agent answered is in force.
+        await otherDeviceChose('opus');
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        final turn = manager.prompt(key, const [AcpTextContent('work')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+
+        // The agent answers the other device with the model the turn still
+        // uses. That choice is the one waiting now.
+        await otherDeviceChose('opus');
+        expect(model(), 'opus');
+        expect(deferred(), {'model'});
+
+        // The agent applies it as the turn ends, and this device agrees.
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('opus'),
+        });
+        await _pump();
+        expect(model(), 'opus');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await turn;
+        expect(model(), 'opus');
+
+        // A choice the agent applied at once ends the wait for one made
+        // here, and a name that is no choice is not taken for one.
+        final next = manager.prompt(key, const [AcpTextContent('more')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(deferred(), {'model'});
+        await otherDeviceChose(null);
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+        await otherDeviceChose('opus', answered: 'opus');
+        expect(model(), 'opus');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await next;
+
+        // A report that names no change, as an older bridge sends, gives
+        // the setting a third value: neither the choice made here nor the
+        // model that choice replaced. Something else changed it, and the
+        // report is what is in force.
+        server.configOptionsAnswer = options('opus');
+        final last = manager.prompt(key, const [AcpTextContent('again')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await last;
+        expect(model(), 'haiku');
+
+        // Choosing the model the turn already uses ends the wait for
+        // another, and so does an agent that stops offering the one chosen.
+        server.configOptionsAnswer = options('haiku');
+        final back = manager.prompt(key, const [AcpTextContent('back')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(deferred(), {'model'});
+        await manager.setConfigOption(key, configId: 'model', value: 'haiku');
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              ...options('haiku').single,
+              'options': [
+                {'value': 'haiku', 'name': 'Haiku'},
+                {'value': 'opus', 'name': 'Opus'},
+              ],
+            },
+          ],
+        });
+        await _pump();
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await back;
+      });
+
       test('prompt returns a stop reason and clears streaming', () async {
         final key = await startCopilot();
         final result = await manager.prompt(key, [
@@ -8895,6 +9197,95 @@ void registerDomainServicesAcpSessionManagerTests() {
         final recents = await manager.loadRecentSessions();
         expect(recents.map((recent) => recent.key), contains(resumedKey));
         expect(recents.map((recent) => recent.key), isNot(contains(key)));
+      });
+
+      test('resuming a session whose agent another device already started '
+          'joins that agent', () async {
+        final key = await startCopilot();
+        await manager.detachSession(key);
+        connector.availableBridges.remove(key.bridgeId);
+        // The other device restarted the chat: its bridge runs the session.
+        const theirs = 'bridge-theirs';
+        connector
+          ..availableBridges.add(theirs)
+          ..bridgeRunningSession = (sessionId) =>
+              sessionId == key.acpSessionId ? theirs : null;
+
+        final result = await manager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+
+        expect(result, isA<AcpSessionLaunchStarted>());
+        final joined = (result as AcpSessionLaunchStarted).key;
+        expect(joined.bridgeId, theirs);
+        expect(joined.acpSessionId, key.acpSessionId);
+        expect(connector.startResumeSessionIds, [null, key.acpSessionId]);
+        // No second agent was started for the session.
+        expect(connector.startedBridges, [key.bridgeId]);
+        expect(manager.state.byKeyValue(key.value), isNull);
+        expect(manager.state.byKeyValue(joined.value)!.isLive, isTrue);
+        expect(manager.state.selectedKey, joined.value);
+        expect(connector.servers[theirs]!.methods, contains('session/load'));
+        final recents = await manager.loadRecentSessions();
+        expect(recents.map((recent) => recent.key), contains(joined));
+        expect(recents.map((recent) => recent.key), isNot(contains(key)));
+      });
+
+      test('a session that fails to open on another device\'s agent leaves '
+          'that agent running', () async {
+        const theirs = 'bridge-theirs';
+        final custom = _FakeConnector(
+          serverFactory: (_, bridgeId) => _FakeAcpServer(
+            loadErrorMessage: bridgeId == theirs ? 'No such session' : null,
+          ),
+        );
+        final customManager = buildManagerWith(custom);
+        final started = await customManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        await customManager.detachSession(key);
+        custom
+          ..availableBridges.remove(key.bridgeId)
+          ..availableBridges.add(theirs)
+          ..bridgeRunningSession = (_) => theirs;
+
+        final result = await customManager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+
+        expect(result, isA<AcpSessionLaunchFailed>());
+        // The other device is still using it.
+        expect(custom.stoppedBridges, isNot(contains(theirs)));
+        expect(custom.availableBridges, contains(theirs));
+      });
+
+      test('a start the host refuses says what was refused, not that '
+          'MonkeyMux could not be prepared', () async {
+        connector.startError = monkeyMuxAcpStartRefused(
+          'working directory is unavailable',
+        );
+
+        final result = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo/gone',
+        );
+
+        final error = (result as AcpSessionLaunchFailed).error;
+        expect(error.kind, AcpSessionErrorKind.bridgeUnavailable);
+        expect(error.message, contains('folder'));
+        expect(error.message, isNot(contains('prepared')));
       });
 
       test(

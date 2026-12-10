@@ -102,6 +102,7 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
         choices: partition.visible,
         hiddenChoices: partition.hidden,
         onSelected: (value) => setConfigOption(option.id, value),
+        appliesNextTurn: session.deferredConfigOptionIds.contains(option.id),
       ),
     );
   }

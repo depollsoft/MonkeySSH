@@ -2103,6 +2103,9 @@ class MonkeyMuxService
   /// When [replaceBridgeId] is provided, verifies that the active workspace
   /// control channel is attached and advertises `window-restart-v1` before
   /// requesting in-place replacement.
+  ///
+  /// [resumeSessionId] names the session the agent is started to load, so
+  /// the server can answer with the bridge that already runs it.
   Future<TerminalClientCommandResult> startAcpBridge(
     SshSession session,
     String sessionName, {
@@ -2112,6 +2115,7 @@ class MonkeyMuxService
     required String cwd,
     bool? orchestratorMcp,
     String? replaceBridgeId,
+    String? resumeSessionId,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -2161,15 +2165,21 @@ class MonkeyMuxService
           'replacement.',
         );
       }
-      final response = await observer.runCommand({
-        'type': 'start_acp_bridge',
-        'providerId': providerId,
-        'provider': provider,
-        'command': command,
-        'cwd': cwd,
-        'orchestratorMcp': ?orchestratorMcp,
-        'replaceBridgeId': normalizedReplaceBridgeId,
-      }, priority: priority);
+      final _MonkeyMuxControlResponse response;
+      try {
+        response = await observer.runCommand({
+          'type': 'start_acp_bridge',
+          'providerId': providerId,
+          'provider': provider,
+          'command': command,
+          'cwd': cwd,
+          'orchestratorMcp': ?orchestratorMcp,
+          'replaceBridgeId': normalizedReplaceBridgeId,
+          'resumeSessionId': ?resumeSessionId,
+        }, priority: priority);
+      } on _MonkeyMuxControlCommandException catch (error) {
+        throw monkeyMuxAcpStartRefused(error.message);
+      }
       return TerminalClientCommandResult(
         output: response.data ?? '',
         // The server omits a zero exit code (`omitempty`), so a reply without
@@ -2177,20 +2187,28 @@ class MonkeyMuxService
         exitCode: response.exitCode ?? 0,
       );
     }
-    final response = await _runControlCommand(
-      session,
-      sessionName,
-      {
-        'type': 'start_acp_bridge',
-        'providerId': providerId,
-        'provider': provider,
-        'command': command,
-        'cwd': cwd,
-        'orchestratorMcp': ?orchestratorMcp,
-      },
-      priority: priority,
-      useWorkspaceChannel: true,
-    );
+    final _MonkeyMuxControlResponse response;
+    try {
+      response = await _runControlCommand(
+        session,
+        sessionName,
+        {
+          'type': 'start_acp_bridge',
+          'providerId': providerId,
+          'provider': provider,
+          'command': command,
+          'cwd': cwd,
+          'orchestratorMcp': ?orchestratorMcp,
+          'resumeSessionId': ?resumeSessionId,
+        },
+        priority: priority,
+        useWorkspaceChannel: true,
+      );
+    } on _MonkeyMuxControlCommandException catch (error) {
+      // The server answered, and said why not. Anything else here is the
+      // helper or the connection failing.
+      throw monkeyMuxAcpStartRefused(error.message);
+    }
     return TerminalClientCommandResult(
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without

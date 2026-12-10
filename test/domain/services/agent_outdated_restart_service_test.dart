@@ -329,6 +329,13 @@ class _RestartTestConnector
   final List<List<String>> startedArgvs = <List<String>>[];
   final List<List<String>> replacedArgvs = <List<String>>[];
   final List<bool> replaceRefreshFlags = <bool>[];
+
+  /// The session each in-place replacement named, in order.
+  final List<String?> replaceResumeSessionIds = <String?>[];
+
+  /// The bridge another device's restart of the chat began, which the host
+  /// names instead of starting a second one.
+  _InMemoryBridge? restartedElsewhere;
   final List<String> events = <String>[];
   final List<bool> legacyGuardReleaseFlags = <bool>[];
   bool failNextStartBridge = false;
@@ -393,6 +400,7 @@ class _RestartTestConnector
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   }) async {
     events.add('startBridge');
     if (failNextStartBridge) {
@@ -455,16 +463,21 @@ class _RestartTestConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
+    String? resumeSessionId,
   }) async {
     events.add('replaceBridge');
     replacedBridges.add(replaceBridgeId);
     replacedArgvs.add(List<String>.of(launchArgv));
     replaceRefreshFlags.add(refreshExecutable);
+    replaceResumeSessionIds.add(resumeSessionId);
     final handler = onReplaceBridge;
     if (handler != null) {
       await handler(hostId, replaceBridgeId);
     }
     bridges[replaceBridgeId]?.state = MonkeyMuxAcpProviderState.stopped;
+    if (restartedElsewhere case final theirs?) {
+      return MonkeyMuxAcpBridgeStartResult(bridgeId: theirs.id, existing: true);
+    }
     return MonkeyMuxAcpBridgeStartResult(bridgeId: _spawnBridge().id);
   }
 
@@ -1570,6 +1583,43 @@ void main() {
       final lastBridge = connector.bridges.values.last;
       expect(lastBridge.loadedSessionIds, ['sess-host-turn']);
       expect(lastBridge.newSessionCount, 0);
+    });
+
+    test('an in-place restart another device made first joins the agent '
+        'that restart began', () async {
+      final connector = _RestartTestConnector();
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      // A chat with a turn in it is resumed; an empty one starts afresh.
+      await manager.prompt(oldKey, const []);
+      // An agent that cannot load a session: one this device started for the
+      // chat would be no use, and the one already running it is.
+      connector.loadSession = false;
+      final theirs = connector._spawnBridge();
+      connector.restartedElsewhere = theirs;
+
+      final restarted = await manager.restartSession(oldKey);
+
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      final nextKey = (restarted as AcpSessionLaunchStarted).key;
+      expect(nextKey.bridgeId, theirs.id);
+      expect(nextKey.acpSessionId, oldKey.acpSessionId);
+      expect(connector.replaceResumeSessionIds, [oldKey.acpSessionId]);
+      // The other device's agent is the chat's only one, and stays up.
+      expect(connector.bridges, hasLength(2));
+      expect(connector.stoppedBridges, isEmpty);
+      expect(manager.state.byKeyValue(oldKey.value), isNull);
+      expect(manager.state.byKeyValue(nextKey.value)!.isLive, isTrue);
     });
 
     test('falls back to stopBridge + startBridge when in-place unsupported and uses refreshed argv', () async {

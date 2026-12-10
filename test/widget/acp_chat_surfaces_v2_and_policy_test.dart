@@ -199,6 +199,36 @@ void main() {
       ]);
     });
 
+    test('buildAcpQuickSelectors marks a choice the agent applies after the '
+        'running turn', () {
+      const model = AcpSelectConfigOption(
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        currentValue: 'smart',
+        options: [
+          AcpConfigValue(value: 'fast', name: 'Fast'),
+          AcpConfigValue(value: 'smart', name: 'Smart'),
+        ],
+      );
+      List<AcpQuickSelectorData> selectors(Set<String> deferred) =>
+          buildAcpQuickSelectors(
+            fakeAcpSession(configOptions: const [model])
+                .copyWith(deferredConfigOptionIds: deferred),
+            providerId: 'custom:agent',
+            setConfigOption: (_, _) async {},
+            setModel: (_) async {},
+            setMode: (_) async {},
+          );
+
+      bool marked(Set<String> deferred) =>
+          selectors(deferred)
+              .singleWhere((selector) => selector.label == 'Model')
+              .appliesNextTurn;
+      expect(marked(const {'model'}), isTrue);
+      expect(marked(const {}), isFalse);
+    });
+
     test('buildAcpQuickSelectors recognizes Mistral Vibe category thinking as Effort', () async {
       final configSets = <(String, Object)>[];
       final selectors = buildAcpQuickSelectors(

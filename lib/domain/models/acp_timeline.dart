@@ -1690,6 +1690,46 @@ class AcpTimelineBuilder {
     return messageId;
   }
 
+  /// Shows a prompt that waits in a queue this client does not keep, such as
+  /// the bridge's, as waiting here under [messageId].
+  void adoptQueuedUserPrompt(String messageId, List<AcpContentBlock> content) {
+    _queuedPrompts[messageId] = _boundedMessageEntry(
+      AcpMessageEntry(
+        role: AcpMessageRole.user,
+        order: -1,
+        messageId: messageId,
+        queued: true,
+        startedAt: _clock(),
+        content: content,
+      ),
+    );
+  }
+
+  /// Puts the waiting prompts in [order]. One that [order] leaves out keeps
+  /// its place after those it names.
+  void reorderQueuedUserPrompts(List<String> order) {
+    final waiting = Map<String, AcpMessageEntry>.of(_queuedPrompts);
+    _queuedPrompts.clear();
+    for (final id in order) {
+      final entry = waiting.remove(id);
+      if (entry != null) _queuedPrompts[id] = entry;
+    }
+    _queuedPrompts.addAll(waiting);
+  }
+
+  /// Moves the prompt waiting under [messageId] into the conversation as one
+  /// another client sent the agent, and returns whether one waited there.
+  ///
+  /// Like [appendPeerUserPrompt] this keeps the echoes this client still
+  /// waits for.
+  bool markPeerUserPromptSent(String messageId, List<AcpContentBlock> content) {
+    if (!_promoteQueuedPromptIfPresent(messageId)) return false;
+    _pendingLocalUserMessageId ??= messageId;
+    _rememberPromptEcho(messageId, content);
+    _enforceLimits();
+    return true;
+  }
+
   /// Marks a queued local prompt as dispatched to the agent.
   ///
   /// This is a turn boundary: a late unlabelled chunk from the previous turn

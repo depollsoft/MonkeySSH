@@ -58,6 +58,7 @@ Future<void> showAcpConfigOptions(
         onSetMode: (modeId) => manager.setMode(sessionKey, modeId),
         onSetModel: (modelId) => manager.setModel(sessionKey, modelId),
         enabled: session?.status == AcpConnectionStatus.ready,
+        deferredOptionIds: session?.deferredConfigOptionIds ?? const {},
       );
     },
   );
@@ -103,6 +104,7 @@ class AcpConfigOptionControls extends StatefulWidget {
     this.onSetModel,
     this.enabled = true,
     this.embedded = false,
+    this.deferredOptionIds = const <String>{},
   });
 
   /// The generic configuration options advertised by the session.
@@ -125,6 +127,10 @@ class AcpConfigOptionControls extends StatefulWidget {
 
   /// Whether the controls accept input.
   final bool enabled;
+
+  /// The options whose value was chosen while a turn ran, which the agent
+  /// applies once that turn ends.
+  final Set<String> deferredOptionIds;
 
   /// Lays the controls out inside a form that has its own heading, padding
   /// and scrolling: no "Session settings" title, safe area or scroll view,
@@ -378,6 +384,13 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(current ?? currentValue),
+          if (widget.deferredOptionIds.contains(id))
+            Text(
+              'Applies after the current turn',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
           if (error != null)
             Text(
               error,

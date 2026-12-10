@@ -82,6 +82,8 @@ final class AcpBridgeSession {
     bool Function({bool resetAttempts})? reconnectNow,
     void Function({required bool background})? setBackgroundIngest,
     void Function(Set<String> sessions)? setOpenSessions,
+    bool Function()? sharesQueue,
+    bool Function(Map<String, Object?> op)? sendQueueOp,
     this.beginHistoryLoad,
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
        _onClose = onClose,
@@ -96,7 +98,9 @@ final class AcpBridgeSession {
        _promptDeliveryByRequestId = promptDeliveryByRequestId,
        _waitForReplay = waitForReplay,
        _setBackgroundIngest = setBackgroundIngest,
-       _setOpenSessions = setOpenSessions;
+       _setOpenSessions = setOpenSessions,
+       _sharesQueue = sharesQueue,
+       _sendQueueOp = sendQueueOp;
 
   /// Requests current bridge metadata over the attached transport.
   final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
@@ -156,6 +160,19 @@ final class AcpBridgeSession {
   void setOpenSessions(Set<String> sessions) =>
       _setOpenSessions?.call(sessions);
 
+  final bool Function()? _sharesQueue;
+  final bool Function(Map<String, Object?> op)? _sendQueueOp;
+
+  /// Whether the bridge keeps each session's queue of prompts and sends from
+  /// it, so every device sharing a chat shows and can change the same queue.
+  /// Known once the bridge has said hello.
+  bool get sharesQueue => _sharesQueue?.call() ?? false;
+
+  /// Sends the bridge one change to a session's queue, and returns whether
+  /// it was written. The bridge answers a change that carries a `ref` on
+  /// [AcpClient.queueReplies].
+  bool sendQueueOp(Map<String, Object?> op) => _sendQueueOp?.call(op) ?? false;
+
   /// Starts a worker isolate that builds a loading session's transcript, on
   /// transports that can hand their output to one.
   final AcpHistoryLoadStarter? beginHistoryLoad;
@@ -197,6 +214,10 @@ final class AcpBridgeSession {
 abstract interface class AcpBridgeConnector {
   /// Starts a new persistent provider bridge on [hostId] and returns its
   /// opaque identifier.
+  ///
+  /// [resumeSessionId] names the session the agent is started to load. When
+  /// a bridge on the host already runs that session, nothing starts and the
+  /// result names that bridge ([MonkeyMuxAcpBridgeStartResult.existing]).
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
     required int hostId,
     required String providerId,
@@ -204,6 +225,7 @@ abstract interface class AcpBridgeConnector {
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   });
 
   /// Lists running bridges on [hostId], installing or updating MonkeyMux after
@@ -263,6 +285,14 @@ typedef AcpLegacyRestartWorkspaceRelease = Future<void> Function({
   required bool replacementStarted,
 });
 
+/// Optional capability implemented by connectors whose host can stop a bridge
+/// only when no client is attached to it.
+abstract interface class AcpUnattachedBridgeStopConnector {
+  /// Stops [bridgeId] on [hostId] unless a client is attached to it, and
+  /// returns whether it is stopping.
+  Future<bool> stopBridgeIfUnattached(int hostId, String bridgeId);
+}
+
 /// Optional capability implemented by connectors that can atomically replace a
 /// live MonkeyMux workspace ACP bridge window in place without dropping the
 /// workspace window count to zero.
@@ -294,6 +324,11 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
   /// Stops [replaceBridgeId] and starts a fresh bridge in the same workspace
   /// window slot, refreshing executable discovery when [refreshExecutable] is
   /// true so a newly installed agent binary is picked up.
+  ///
+  /// [resumeSessionId] names the session the new agent loads. When another
+  /// device restarted the chat first, [replaceBridgeId] has already stopped
+  /// and the result names the bridge that restart began
+  /// ([MonkeyMuxAcpBridgeStartResult.existing]).
   Future<MonkeyMuxAcpBridgeStartResult> replaceBridge({
     required int hostId,
     required String replaceBridgeId,
@@ -303,13 +338,17 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
+    String? resumeSessionId,
   });
 }
 
 /// Production [AcpBridgeConnector] backed by [MonkeyMuxAcpBridgeService] and
 /// the typed ACP JSON-RPC client.
 final class MonkeyMuxAcpBridgeConnector
-    implements AcpBridgeConnector, AcpInPlaceBridgeReplacementConnector {
+    implements
+        AcpBridgeConnector,
+        AcpInPlaceBridgeReplacementConnector,
+        AcpUnattachedBridgeStopConnector {
   /// Creates a connector.
   ///
   /// [sessionResolver] resolves the active [SshSession] for a saved host. It
@@ -372,6 +411,7 @@ final class MonkeyMuxAcpBridgeConnector
     required List<String> launchArgv,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
+    String? resumeSessionId,
   }) async {
     final session = await _sessionResolver(hostId);
     // Restoring an expired bridge can supply the default command without
@@ -398,6 +438,7 @@ final class MonkeyMuxAcpBridgeConnector
       cwd: cwd,
       orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
       confirmInstall: confirmInstall,
+      resumeSessionId: resumeSessionId,
     );
   }
 
@@ -497,6 +538,7 @@ final class MonkeyMuxAcpBridgeConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
+    String? resumeSessionId,
   }) async {
     final session = await _sessionResolver(hostId);
     if (_monkeyMux == null || MonkeyMuxService.workspaceName(session) == null) {
@@ -523,6 +565,7 @@ final class MonkeyMuxAcpBridgeConnector
       cwd: cwd,
       confirmInstall: confirmInstall,
       replaceBridgeId: replaceBridgeId,
+      resumeSessionId: resumeSessionId,
     );
   }
 
@@ -587,6 +630,12 @@ final class MonkeyMuxAcpBridgeConnector
   }
 
   @override
+  Future<bool> stopBridgeIfUnattached(int hostId, String bridgeId) async {
+    final session = await _sessionResolver(hostId);
+    return _bridgeService.stopIfUnattached(session, bridgeId);
+  }
+
+  @override
   AcpBridgeSession connect({
     required int hostId,
     required String bridgeId,
@@ -630,6 +679,8 @@ final class MonkeyMuxAcpBridgeConnector
       setBackgroundIngest: ({required background}) =>
           transport.backgroundIngest = background,
       setOpenSessions: transport.setOpenSessions,
+      sharesQueue: () => transport.sharesQueue,
+      sendQueueOp: transport.sendQueueOp,
       beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,
     );

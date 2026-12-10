@@ -5440,7 +5440,9 @@ class _AcpQuickSelector extends StatefulWidget {
 
   /// What the pill selects, set small above its value: `model`, `effort`.
   static String _captionOf(AcpQuickSelectorData selector) =>
-      selector.label.toLowerCase();
+      selector.appliesNextTurn
+      ? '${selector.label.toLowerCase()} · next turn'
+      : selector.label.toLowerCase();
 
   // Keeps the theme's line height: an ellipsized label clips to its line box,
   // and one shorter than the font cuts off descenders.

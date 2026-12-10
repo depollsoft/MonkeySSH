@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -277,6 +278,153 @@ void registerAcpClientTests() {
       expect(listRequests, hasLength(2));
       expect((listRequests.last['params'] as Map?)?['cursor'], 'page-2');
       await client.close();
+    });
+
+    test('keeps what the bridge last said waits in each session, with the '
+        'content it gave once', () async {
+      final transport = _ServerTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      addTearDown(client.close);
+      var told = 0;
+      client.sharedQueues.listen((_) => told++);
+      Future<void> queue(String session, Object? prompts) async {
+        transport.send({
+          'jsonrpc': '2.0',
+          'method': kAcpQueueMethod,
+          'params': {'sessionId': session, 'prompts': prompts},
+        });
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      Map<String, Object?> listed(String id, int rev, [String? text]) => {
+        'id': id,
+        'rev': rev,
+        if (text != null)
+          'prompt': [
+            {'type': 'text', 'text': text},
+          ],
+      };
+      List<String> waiting(String session) => [
+        for (final prompt in client.sharedQueueFor(session)!.prompts)
+          [
+            '${prompt.id}@${prompt.revision}',
+            if (prompt.heldElsewhere) ' held',
+            '=${prompt.content?.whereType<AcpTextContent>().single.text}',
+          ].join(),
+      ];
+
+      expect(client.sharedQueueFor('s'), isNull);
+      await queue('s', [listed('a', 1, 'first')]);
+      expect(waiting('s'), ['a@1=first']);
+
+      // The bridge then names a prompt alone. One it never gave the content
+      // of has none, and a malformed or repeated one is left out.
+      await queue('s', [
+        listed('b', 2, 'second'),
+        listed('a', 1)..['held'] = true,
+        listed('c', 3),
+        listed('', 4, 'unnamed'),
+        'not a prompt',
+        listed('b', 9, 'again'),
+        {'id': 'd', 'rev': 'one'},
+      ]);
+      expect(waiting('s'), ['b@2=second', 'a@1 held=first', 'c@3=null']);
+      expect(told, 2);
+
+      // Content it gave for one revision is not another's.
+      await queue('s', [listed('a', 2), listed('b', 2)]);
+      expect(waiting('s'), ['a@2=null', 'b@2=second']);
+
+      // Each session has its own, and a frame that is not a queue changes
+      // nothing.
+      await queue('t', const <Object?>[]);
+      await queue('s', 7);
+      await queue('', [listed('a', 1, 'nowhere')]);
+      expect(waiting('t'), isEmpty);
+      expect(waiting('s'), ['a@2=null', 'b@2=second']);
+      expect(told, 4);
+
+      // No more than a queue holds, for no more sessions than a bridge
+      // keeps queues for.
+      await queue('s', [for (var i = 0; i < 20; i++) listed('p$i', 1, 'x')]);
+      expect(waiting('s'), hasLength(16));
+      for (var i = 0; i < 64; i++) {
+        await queue('more-$i', const <Object?>[]);
+      }
+      expect(client.sharedQueueFor('t'), isNull);
+      expect(client.sharedQueueFor('more-0'), isNotNull);
+    });
+
+    test('reads the answers to its changes to a queue, and how the turn of '
+        'a queued prompt ended', () async {
+      final transport = _ServerTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      addTearDown(client.close);
+      final replies = <String>[];
+      final done = <String>[];
+      client.queueReplies.listen(
+        (reply) => replies.add('${reply.ref} ${reply.ok} ${reply.reason}'),
+      );
+      client.queueDone.listen(
+        (turn) => done.add(
+          '${turn.sessionId} ${turn.id} ${turn.requestId} '
+          '${turn.result?['stopReason']} ${turn.error?['code']} ${turn.busy}',
+        ),
+      );
+      for (final (method, params) in <(String, Object?)>[
+        (kAcpQueueReplyMethod, {'ref': 'r1', 'ok': true}),
+        (kAcpQueueReplyMethod, {'ref': 'r2', 'ok': false, 'reason': 'held'}),
+        (kAcpQueueReplyMethod, {'ref': '', 'ok': true}),
+        (kAcpQueueReplyMethod, {'ref': 'r3'}),
+        (kAcpQueueReplyMethod, 'r4'),
+        (
+          kAcpQueueDoneMethod,
+          {
+            'sessionId': 's',
+            'id': 'a',
+            'requestId': 'monkeymux-host-1',
+            'result': {'stopReason': 'end_turn'},
+            'busy': true,
+          },
+        ),
+        (
+          kAcpQueueDoneMethod,
+          {
+            'sessionId': 's',
+            'id': 'b',
+            'requestId': 7,
+            'error': {'code': -32000, 'message': 'no'},
+          },
+        ),
+        // Neither an answer nor an error, both, and no request.
+        (kAcpQueueDoneMethod, {'sessionId': 's', 'id': 'c', 'requestId': 1}),
+        (
+          kAcpQueueDoneMethod,
+          {
+            'sessionId': 's',
+            'id': 'c',
+            'requestId': 1,
+            'result': <String, Object?>{},
+            'error': <String, Object?>{},
+          },
+        ),
+        (
+          kAcpQueueDoneMethod,
+          {'sessionId': 's', 'id': 'c', 'result': <String, Object?>{}},
+        ),
+        (
+          kAcpQueueDoneMethod,
+          {'sessionId': 's', 'id': '', 'requestId': 1, 'result': {}},
+        ),
+      ]) {
+        transport.send({'jsonrpc': '2.0', 'method': method, 'params': params});
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(replies, ['r1 true null', 'r2 false held']);
+      expect(done, [
+        's a monkeymux-host-1 end_turn null true',
+        's b 7 null -32000 false',
+      ]);
     });
 
     test('exposes typed updates and permission server requests', () async {

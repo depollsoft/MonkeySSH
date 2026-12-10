@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -835,6 +836,79 @@ func TestAcpSharedAttachWithdrawsASteerTheAgentDeclined(t *testing.T) {
 	if withdrawn.Method != acpPeerPromptWithdrawnMethod || withdrawn.Params.SessionID != "s" ||
 		string(withdrawn.Params.RequestID) != `"steer-2"` {
 		t.Fatalf("frame = %#v, want the second steer withdrawn", withdrawn)
+	}
+}
+
+func TestAcpSharedAttachTellsTheOtherDevicesOfAConfigurationChange(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	const options = `[{"type":"select","id":"model","name":"Model","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"}]}]`
+	changeTo := func(id string, value string) string {
+		return `{"jsonrpc":"2.0","id":"` + id + `","method":"session/set_config_option","params":{"sessionId":"s","configId":"model","value":` + value + `}}`
+	}
+	change := func(id string) string { return changeTo(id, `"opus"`) }
+
+	sendTestClientInput(t, iphone, change("model-1"))
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"model-1","result":{"configOptions":`+options+`}}`)
+	readSharedOutput(t, ipadReader, ipad, 1)
+	readSharedOutput(t, iphoneReader, iphone, 1)
+	// The iPhone read the answer. The iPad is sent what the answer said, as
+	// the update an agent sends when its configuration changes.
+	message := readTestAcpFrame(t, ipadReader, ipad)
+	var update struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				SessionUpdate string          `json:"sessionUpdate"`
+				ConfigOptions json.RawMessage `json:"configOptions"`
+				Meta          struct {
+					MonkeySSH struct {
+						RequestedConfig json.RawMessage `json:"requestedConfig"`
+					} `json:"monkeyssh"`
+				} `json:"_meta"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(message.Data, &update); err != nil {
+		t.Fatal(err)
+	}
+	// The agent answered with the model it still runs: it changes at the
+	// end of the turn. So the iPad is also told what was asked for.
+	if message.Sequence != 2 || message.Passive || update.Method != "session/update" ||
+		update.Params.SessionID != "s" ||
+		update.Params.Update.SessionUpdate != "config_option_update" ||
+		string(update.Params.Update.ConfigOptions) != options ||
+		string(update.Params.Update.Meta.MonkeySSH.RequestedConfig) != `{"configId":"model","value":"opus"}` {
+		t.Fatalf("frame = %#v (data %s), want the configuration the agent answered with and the change asked for",
+			message, message.Data)
+	}
+	readSharedPassive(t, iphoneReader, iphone, 2)
+
+	// A change the agent refused changed nothing.
+	sendTestClientInput(t, iphone, change("model-2"))
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"model-2","error":{"code":-32602,"message":"no such model"}}`)
+	readSharedOutput(t, ipadReader, ipad, 3)
+	readSharedOutput(t, iphoneReader, iphone, 3)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	readSharedOutput(t, ipadReader, ipad, 4)
+	readSharedOutput(t, iphoneReader, iphone, 4)
+
+	// A change too large to name is passed on without its name.
+	sendTestClientInput(t, iphone, changeTo("model-3", `"`+strings.Repeat("m", acpConfigOptionRequestedMaxBytes)+`"`))
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"model-3","result":{"configOptions":`+options+`}}`)
+	readSharedOutput(t, ipadReader, ipad, 5)
+	readSharedOutput(t, iphoneReader, iphone, 5)
+	unnamed := readTestAcpFrame(t, ipadReader, ipad)
+	if unnamed.Sequence != 6 || !bytes.Contains(unnamed.Data, []byte(`"configOptions"`)) ||
+		bytes.Contains(unnamed.Data, []byte(`_meta`)) {
+		t.Fatalf("frame = %#v (data %s), want the configuration alone", unnamed, unnamed.Data)
 	}
 }
 
