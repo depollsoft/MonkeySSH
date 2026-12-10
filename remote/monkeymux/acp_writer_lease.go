@@ -19,9 +19,9 @@ const acpWriterLeaseCapability = "writer_lease"
 // capabilities is what the bridge's hello advertises.
 func (b *acpBridge) capabilities() []string {
 	if b.offersHandoff() {
-		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
+		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
 	}
-	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
+	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpBackgroundWorkCapability, acpOpenURLCapability}
 }
 
 const acpDeviceLabelMaxRunes = 48
@@ -297,7 +297,7 @@ func (b *acpBridge) touchClient(clientID string) {
 	}
 	stale := b.reapStaleSharedLocked(now, nil)
 	b.expireDetachedLocked(now)
-	queued := len(b.notices) > 0 || len(b.providerReplies) > 0
+	queued := len(b.notices) > 0 || len(b.providerReplies) > 0 || len(b.queuesChanged) > 0
 	b.mu.Unlock()
 	for _, client := range stale {
 		client.cancel()

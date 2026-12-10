@@ -5791,6 +5791,68 @@ touch "$HOME/installed"
   });
 
   group('stop with waitForExit', () {
+    test('stops a bridge only if no client is attached to it, and says '
+        'which it was', () async {
+      for (final (answer, stopping) in [
+        ('stopping', true),
+        ('in_use', false),
+      ]) {
+        final commands = <String>[];
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              commands.add(invocation.positionalArguments.first as String);
+              final channel = _TestChannel();
+              when(() => channel.session.exitCode).thenReturn(0);
+              scheduleMicrotask(() async {
+                channel.addText(
+                  _frame({'version': 1, 'type': answer, 'bridgeId': _bridgeId}),
+                );
+                await channel.remoteClose();
+              });
+              return channel.session;
+            });
+
+        expect(
+          await _bridgeService().stopIfUnattached(
+            _sshSession(client),
+            _bridgeId,
+          ),
+          stopping,
+        );
+        expect(decodeMonkeyMuxLoginShellSafeCommand(commands.single), [
+          '/helper',
+          'acp',
+          'stop',
+          '--unattached',
+          _bridgeId,
+        ]);
+      }
+
+      // An answer about another bridge, or one that is neither, is no
+      // answer.
+      for (final frame in [
+        {'version': 1, 'type': 'in_use', 'bridgeId': 'f' * 32},
+        {'version': 1, 'type': 'stopped', 'bridgeId': _bridgeId},
+      ]) {
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = _TestChannel();
+              when(() => channel.session.exitCode).thenReturn(0);
+              scheduleMicrotask(() async {
+                channel.addText(_frame(frame));
+                await channel.remoteClose();
+              });
+              return channel.session;
+            });
+        await expectLater(
+          _bridgeService().stopIfUnattached(_sshSession(client), _bridgeId),
+          throwsA(isA<MonkeyMuxAcpBridgeException>()),
+        );
+      }
+    });
+
     test('runs acp stop --wait and verifies stopped response', () async {
       final commands = <String>[];
       final client = MockSshClient();

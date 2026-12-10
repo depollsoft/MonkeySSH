@@ -24,6 +24,10 @@ const monkeyMuxAcpWriterLeaseCapability = 'writer_lease';
 /// the input lease and the rest being turned away.
 const monkeyMuxAcpSharedAttachCapability = 'shared_attach';
 
+/// Capability a bridge advertises when it keeps each session's queue of
+/// prompts and sends from it, and a client when it queues prompts there.
+const monkeyMuxAcpSharedQueueCapability = 'shared_queue';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;

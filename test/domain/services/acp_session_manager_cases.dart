@@ -738,7 +738,8 @@ class _FakeCapabilityTerminalProcess implements AcpTerminalProcess {
 
 /// Fake connector that records bridge lifecycle calls and wires each bridge to
 /// a controllable [_FakeAcpServer].
-class _FakeConnector implements AcpBridgeConnector {
+class _FakeConnector
+    implements AcpBridgeConnector, AcpUnattachedBridgeStopConnector {
   _FakeConnector({this.serverFactory, this.capabilityBinding});
 
   /// Stands in for a transport that builds a load's history on a worker.
@@ -897,6 +898,20 @@ class _FakeConnector implements AcpBridgeConnector {
     if (stopError case final error?) throw error;
     await stopGate;
     availableBridges.remove(bridgeId);
+  }
+
+  /// Whether another device is attached to every bridge.
+  bool attachedElsewhere = false;
+
+  /// Bridges asked to stop if no client is attached.
+  final List<String> askedToStopIfUnattached = <String>[];
+
+  @override
+  Future<bool> stopBridgeIfUnattached(int hostId, String bridgeId) async {
+    askedToStopIfUnattached.add(bridgeId);
+    if (attachedElsewhere) return false;
+    await stopBridge(hostId, bridgeId);
+    return true;
   }
 
   /// Holds each bridge stop until it completes.
@@ -1199,6 +1214,29 @@ void registerDomainServicesAcpSessionManagerTests() {
         await gatedManager.stopSession(provisional);
         expect(gatedManager.state.byKeyValue(key.value), isNull);
         expect(gatedConnector.stoppedBridges, [key.bridgeId]);
+      });
+
+      test('a setup that fails leaves its bridge running when another '
+          'device has joined it', () async {
+        build(failNewSession: true);
+        // A start on another device was answered with the bridge this one
+        // started, and that device is attached to it.
+        gatedConnector.attachedElsewhere = true;
+        final launching = await launchUntilPublished();
+        final provisional = published.single;
+        answerNewSession(provisional);
+        expect(await launching, isA<AcpSessionLaunchFailed>());
+        // Only the host knows who is attached, so it is asked.
+        expect(gatedConnector.askedToStopIfUnattached, [provisional.bridgeId]);
+        expect(gatedConnector.stoppedBridges, isEmpty);
+        expect(gatedManager.state.sessions, isEmpty);
+
+        // With nobody else attached the bridge is stopped, as before.
+        gatedConnector.attachedElsewhere = false;
+        final again = await launchUntilPublished();
+        answerNewSession(published.last);
+        expect(await again, isA<AcpSessionLaunchFailed>());
+        expect(gatedConnector.stoppedBridges, [published.last.bridgeId]);
       });
 
       test('hands a queued prompt back to the chat when setup fails, and '
@@ -3908,6 +3946,94 @@ void registerDomainServicesAcpSessionManagerTests() {
         });
         await _pump();
         expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await next;
+      });
+
+      test('a model another device chose while a turn runs replaces the one '
+          'chosen here', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+              {'value': 'opus', 'name': 'Opus'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..holdPrompts = true
+          ..configOptionsAnswer = options('haiku');
+        String model() =>
+            (manager.state.byKeyValue(key.value)!.configOptions.single
+                    as AcpSelectConfigOption)
+                .currentValue;
+        Set<String> deferred() =>
+            manager.state.byKeyValue(key.value)!.deferredConfigOptionIds;
+        // The bridge passes on the agent's answer to the other device's
+        // change, and names the change.
+        Future<void> otherDeviceChose(
+          Object? value, {
+          String answered = 'haiku',
+        }) {
+          server.pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': options(answered),
+            '_meta': {
+              'monkeyssh': {
+                'requestedConfig': {'configId': 'model', 'value': value},
+              },
+            },
+          });
+          return _pump();
+        }
+
+        // With no turn running, what the agent answered is in force.
+        await otherDeviceChose('opus');
+        expect(model(), 'haiku');
+        expect(deferred(), isEmpty);
+
+        final turn = manager.prompt(key, const [AcpTextContent('work')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(model(), 'sonnet');
+
+        // The agent answers the other device with the model the turn still
+        // uses. That choice is the one waiting now.
+        await otherDeviceChose('opus');
+        expect(model(), 'opus');
+        expect(deferred(), {'model'});
+
+        // The agent applies it as the turn ends, and this device agrees.
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('opus'),
+        });
+        await _pump();
+        expect(model(), 'opus');
+        expect(deferred(), isEmpty);
+        server.completeNextPrompt();
+        await turn;
+        expect(model(), 'opus');
+
+        // A choice the agent applied at once ends the wait for one made
+        // here, and a name that is no choice is not taken for one.
+        final next = manager.prompt(key, const [AcpTextContent('more')]);
+        await _pump();
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        expect(deferred(), {'model'});
+        await otherDeviceChose(null);
+        expect(model(), 'sonnet');
+        expect(deferred(), {'model'});
+        await otherDeviceChose('opus', answered: 'opus');
+        expect(model(), 'opus');
         expect(deferred(), isEmpty);
         server.completeNextPrompt();
         await next;

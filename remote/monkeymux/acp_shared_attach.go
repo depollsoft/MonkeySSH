@@ -102,8 +102,27 @@ const acpDeclaredSessionsMax = 64
 // closes any chat, without sending the provider anything.
 func (b *acpBridge) declareSessions(client *acpBridgeClient, sessions []string) {
 	b.mu.Lock()
+	previous := client.sessions
 	client.sessions = boundedAcpDeclaredSessions(sessions)
+	stalled := false
+	if client.sharedQueue && b.clients[client.id] == client {
+		// A chat it has just opened may have prompts queued. It is told
+		// their content again: a client keeps none for a chat it closed.
+		for _, session := range client.sessions {
+			if slices.Contains(previous, session) {
+				continue
+			}
+			delete(client.queueSent, session)
+			if !b.sendQueueLocked(client, session) {
+				stalled = true
+				break
+			}
+		}
+	}
 	b.mu.Unlock()
+	if stalled {
+		b.detachClient(client.id)
+	}
 }
 
 func boundedAcpDeclaredSessions(sessions []string) []string {
@@ -500,6 +519,7 @@ func (b *acpBridge) removeClientLocked(client *acpBridgeClient, now time.Time, k
 	}
 	b.promotePrimaryLocked(now)
 	b.settleDirectedLocked(now)
+	b.releaseLeftQueueHoldsLocked(now)
 }
 
 // expireDetachedLocked ends the places kept for devices that did not come
@@ -515,6 +535,7 @@ func (b *acpBridge) expireDetachedLocked(now time.Time) {
 	if expired {
 		b.promotePrimaryLocked(now)
 		b.settleDirectedLocked(now)
+		b.releaseLeftQueueHoldsLocked(now)
 	}
 }
 
@@ -544,6 +565,7 @@ func (b *acpBridge) displaceSharedLocked(writer *acpBridgeClient) []*acpBridgeCl
 		}
 	}
 	clear(b.detached)
+	b.releaseLeftQueueHoldsLocked(b.clock())
 	return disconnect
 }
 
@@ -694,28 +716,8 @@ func (b *acpBridge) publishPeerPrompt(client *acpBridgeClient, envelope acpEnvel
 	if json.Unmarshal(envelope.Params, &prompt) != nil || !validAcpSessionID(prompt.SessionID) {
 		return ""
 	}
-	// Bounded like the transcript's copy of a prompt: a block that does not
-	// fit, such as a large image, shows only on the device that sent it
-	// until the conversation is next loaded.
-	blocks := make([]json.RawMessage, 0, len(prompt.Prompt))
-	remaining := acpPromptTranscriptMaxBytes
-	for _, block := range prompt.Prompt {
-		if len(block) > remaining {
-			continue
-		}
-		remaining -= len(block)
-		blocks = append(blocks, block)
-	}
-	data, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  acpPeerPromptMethod,
-		"params": map[string]any{
-			"sessionId": prompt.SessionID,
-			"requestId": envelope.ID,
-			"prompt":    blocks,
-		},
-	})
-	if err != nil {
+	data := acpPeerPromptNotice(prompt.SessionID, envelope.ID, prompt.Prompt, "")
+	if data == nil {
 		return ""
 	}
 	b.publishNotice(data, acpEventRoute{except: client.identity()})
@@ -781,6 +783,9 @@ func (b *acpBridge) settleAnnouncedSteerLocked(key string, response acpEnvelope)
 type acpConfigOptionRequest struct {
 	device  string
 	session string
+	// requested is the change that was asked for, as
+	// {"configId":...,"value":...}, or nil when it is too large to pass on.
+	requested json.RawMessage
 }
 
 const (
@@ -788,6 +793,9 @@ const (
 	// acpConfigOptionRequestsMax bounds the unanswered configuration
 	// changes whose answer the bridge passes on.
 	acpConfigOptionRequestsMax = 64
+	// acpConfigOptionRequestedMaxBytes bounds the change an answer the
+	// bridge passes on names.
+	acpConfigOptionRequestedMaxBytes = 1024
 )
 
 // noteConfigOptionRequestLocked remembers which device asked for a change to
@@ -805,7 +813,18 @@ func (b *acpBridge) noteConfigOptionRequestLocked(id string, clientID string, en
 	if b.configOptionRequests == nil {
 		b.configOptionRequests = make(map[string]acpConfigOptionRequest)
 	}
-	b.configOptionRequests[id] = acpConfigOptionRequest{device: client.identity(), session: session}
+	request := acpConfigOptionRequest{device: client.identity(), session: session}
+	var params struct {
+		ConfigID string          `json:"configId"`
+		Value    json.RawMessage `json:"value"`
+	}
+	if json.Unmarshal(envelope.Params, &params) == nil && params.ConfigID != "" && len(params.Value) > 0 {
+		requested, err := json.Marshal(map[string]any{"configId": params.ConfigID, "value": params.Value})
+		if err == nil && len(requested) <= acpConfigOptionRequestedMaxBytes {
+			request.requested = requested
+		}
+	}
+	b.configOptionRequests[id] = request
 }
 
 // settleConfigOptionRequestLocked tells the other devices the configuration
@@ -813,6 +832,11 @@ func (b *acpBridge) noteConfigOptionRequestLocked(id string, clientID string, en
 // the device that asked can read the answer, and an agent need not also
 // report a change it was asked for: the others would go on showing the old
 // model.
+//
+// The update also names the change that was asked for. An agent that takes a
+// change during a turn and applies it when the turn ends answers with the
+// old value, and the others can then show the choice as pending, as the
+// device that made it does, or drop a pending choice of their own.
 func (b *acpBridge) settleConfigOptionRequestLocked(key string, response acpEnvelope) {
 	request, asked := b.configOptionRequests[key]
 	if !asked {
@@ -829,16 +853,19 @@ func (b *acpBridge) settleConfigOptionRequestLocked(key string, response acpEnve
 		!bytes.HasPrefix(bytes.TrimSpace(result.ConfigOptions), []byte("[")) {
 		return
 	}
+	update := map[string]any{
+		"sessionUpdate": "config_option_update",
+		"configOptions": result.ConfigOptions,
+	}
+	if request.requested != nil {
+		update["_meta"] = map[string]any{
+			"monkeyssh": map[string]any{"requestedConfig": request.requested},
+		}
+	}
 	data, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "session/update",
-		"params": map[string]any{
-			"sessionId": request.session,
-			"update": map[string]any{
-				"sessionUpdate": "config_option_update",
-				"configOptions": result.ConfigOptions,
-			},
-		},
+		"params":  map[string]any{"sessionId": request.session, "update": update},
 	})
 	if err != nil {
 		return
@@ -923,6 +950,7 @@ func (b *acpBridge) publishNotice(data json.RawMessage, route acpEventRoute) {
 // could not be queued is the only one its request will get, so the provider
 // is failed, as it is when it cannot be told a request was cancelled.
 func (b *acpBridge) flushSettled() {
+	b.flushQueues()
 	if b.flushSettledQueues() {
 		return
 	}

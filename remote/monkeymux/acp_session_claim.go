@@ -28,10 +28,22 @@ var acpSessionStartWait = acpStopWaitTimeout + 2*socketTimeout + time.Second
 
 const (
 	// acpOpenSessionIDsMax bounds the sessions a bridge's status lists, and
-	// acpOpenSessionIDMaxBytes the length of each.
+	// acpOpenSessionIDMaxBytes the length of each. A longer id is listed by
+	// its digest: see acpOpenSessionRef.
 	acpOpenSessionIDsMax     = 16
 	acpOpenSessionIDMaxBytes = 256
 )
+
+// acpOpenSessionRef is how a bridge's status names a session its agent has
+// open: the id, or the id's digest when it is too long to list whole. A
+// status is read for every start, and a session id can be 4096 bytes.
+func acpOpenSessionRef(sessionID string) string {
+	if len(sessionID) <= acpOpenSessionIDMaxBytes {
+		return sessionID
+	}
+	sum := sha256.Sum256([]byte(sessionID))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 
 // errAcpSessionStartBusy answers a start that outwaited another start of its
 // session.
@@ -147,7 +159,8 @@ func acpBridgeRunsSession(info acpBridgeInfo, providerID string, sessionID strin
 	if info.State != "running" || info.HandoffChild || info.ProviderID != providerID {
 		return false
 	}
-	return info.SessionID == sessionID || slices.Contains(info.OpenSessionIDs, sessionID)
+	return info.SessionID == sessionID ||
+		slices.Contains(info.OpenSessionIDs, acpOpenSessionRef(sessionID))
 }
 
 // claimAcpSessionStart begins starting an agent for sessionID. It returns the
@@ -186,20 +199,21 @@ func claimAcpSessionStart(
 // those its clients show.
 func (b *acpBridge) openSessionIDsLocked() []string {
 	listed := func(id string) bool {
-		return id != b.sessionID && len(id) <= acpOpenSessionIDMaxBytes && validAcpSessionID(id)
+		return id != b.sessionID && validAcpSessionID(id)
 	}
 	var shown []string
 	for _, client := range b.clients {
 		for _, id := range client.sessions {
-			if listed(id) && id != b.resumeSessionID && !slices.Contains(shown, id) {
-				shown = append(shown, id)
+			ref := acpOpenSessionRef(id)
+			if listed(id) && id != b.resumeSessionID && !slices.Contains(shown, ref) {
+				shown = append(shown, ref)
 			}
 		}
 	}
 	slices.Sort(shown)
 	var ids []string
 	if listed(b.resumeSessionID) {
-		ids = append(ids, b.resumeSessionID)
+		ids = append(ids, acpOpenSessionRef(b.resumeSessionID))
 	}
 	return append(ids, shown[:min(len(shown), acpOpenSessionIDsMax-len(ids))]...)
 }

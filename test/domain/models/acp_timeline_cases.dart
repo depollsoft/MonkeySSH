@@ -1998,6 +1998,60 @@ void registerDomainModelsAcpTimelineTests() {
         expect(withRestricted.imageResults, AcpToolImageResults.restricted);
       });
 
+      test('shows the prompts that wait in a queue kept elsewhere, in that '
+          "queue's order, until another client sends them", () {
+        const a = 'monkeyssh-user-q-a';
+        const b = 'monkeyssh-user-q-b';
+        final builder = AcpTimelineBuilder();
+        final mine = builder.appendLocalUserPrompt(const [
+          AcpTextContent('mine'),
+        ], queued: true);
+        builder
+          ..adoptQueuedUserPrompt(a, const [AcpTextContent('a')])
+          ..adoptQueuedUserPrompt(b, const [AcpTextContent('b')]);
+        List<String?> waiting() => [
+          for (final entry in builder.snapshot().queuedPrompts) entry.messageId,
+        ];
+        expect(waiting(), [mine, a, b]);
+        // They wait like this client's own, with the same controls.
+        expect(
+          builder.snapshot().queuedPrompts.every(
+            (entry) => entry.queued && entry.isLocalPrompt,
+          ),
+          isTrue,
+        );
+        expect(builder.snapshot().entries, isEmpty);
+
+        // An order that leaves one out, and names one that does not wait.
+        builder.reorderQueuedUserPrompts([b, 'gone', mine]);
+        expect(waiting(), [b, mine, a]);
+
+        expect(
+          builder.markPeerUserPromptSent(b, const [AcpTextContent('b')]),
+          isTrue,
+        );
+        expect(
+          builder.markPeerUserPromptSent(b, const [AcpTextContent('b')]),
+          isFalse,
+        );
+        expect(waiting(), [mine, a]);
+        final sent = builder.snapshot().entries.single as AcpMessageEntry;
+        expect(sent.messageId, b);
+        expect(sent.queued, isFalse);
+
+        // The agent's echo of it, which names it, is that entry.
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message',
+            'messageId': 'remote-b',
+            'content': [
+              {'type': 'text', 'text': 'b'},
+            ],
+          }),
+        );
+        expect(builder.snapshot().entries, hasLength(1));
+      });
+
       test('promotes a queued prompt to the front and deduplicates v2 user_message steer echoes', () {
         final builder = AcpTimelineBuilder()
           ..appendLocalUserPrompt(const [AcpTextContent('first')]);

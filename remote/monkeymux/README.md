@@ -92,9 +92,15 @@ monkeymux acp start --provider-id ID --provider LABEL --command COMMAND --cwd DI
 monkeymux acp attach BRIDGE_ID       # `connect` is an alias
 monkeymux acp list
 monkeymux acp status BRIDGE_ID
-monkeymux acp stop BRIDGE_ID
+monkeymux acp stop [--wait | --unattached] BRIDGE_ID
 monkeymux acp gc
 ```
+
+`stop --unattached` stops the bridge only if no client is attached to it, and
+prints `{"type":"in_use"}` when one still is after three seconds. The app
+uses it for a bridge it started and then gave up, because a start by another
+device may have been answered with that bridge meanwhile. A bridge left
+running with no client stops by itself once idle.
 
 Each bridge holds an exclusive lock on `monkeymux-acp-ID.alive` beside its
 socket while it runs, and the OS drops that lock when the process ends. `stop`
@@ -123,8 +129,9 @@ restart holds the session from before the old agent stops until the new one
 answers. A restart of a bridge that still runs always restarts it. Bridge
 metadata lists the sessions a bridge has open beside `sessionId` in
 `openSessionIds` (the one it was started to load, and those its clients
-show), and marks the bridge of a handed-off task with `handoffChild`, which
-never counts as running a chat's session. A start that names no session
+show; an id over 256 bytes is listed as `sha256:` and its hex digest), and
+marks the bridge of a handed-off task with `handoffChild`, which never counts
+as running a chat's session. A start that names no session
 starts a new agent, as before.
 
 `attach` speaks newline-delimited JSON over its stdin/stdout. Its first frame is
@@ -263,7 +270,70 @@ carries `configOptions`, the bridge publishes them to the other sharing
 clients as a `session/update` with `sessionUpdate:"config_option_update"`,
 and their model and mode selectors follow. An agent that defers a change made
 during a turn answers with the old values and reports the new ones itself
-when the turn ends.
+when the turn ends. So the update also names the change that was asked for,
+in `_meta.monkeyssh.requestedConfig` as `{"configId":...,"value":...}` (left
+out above 1 KiB). The app shows that choice as pending on every device, and
+the last one asked for replaces a pending choice made on another device.
+
+A bridge that advertises `shared_queue` keeps each session's queue of prompts
+and sends from it, for a sharing client that lists `shared_queue` in its
+hello. A prompt sent while a turn runs then waits in the bridge, not on the
+device it was typed on. Every device with the chat open shows the same queue
+and can edit, cancel or steer with any prompt in it, and the bridge sends the
+next one when the turn ends whether or not a device is attached. A prompt
+sent to an idle session with nothing queued still goes straight from the
+device as `session/prompt`.
+
+A client changes a queue with a `queue` frame:
+`{"type":"queue","data":{"op":...,"ref":...,"sessionId":...,"id":...,"prompt":[...],"first":true}}`.
+The client chooses `id`, which names the prompt on every device, and `ref`,
+which names the change. The operations are:
+
+- `add` queues `prompt` last, or first with `first`. Adding a prompt that is
+  already queued changes nothing and succeeds. Adding one that was sent or
+  cancelled is refused as `gone`, so a client that sends the change again
+  after a dropped connection cannot queue a prompt twice.
+- `replace` changes the content and ends a hold.
+- `remove` cancels the prompt, even one another device holds.
+- `take` removes the prompt so the client can steer the running turn with
+  it. It can be added again, with `first`, if the agent declines the steer.
+- `promote` moves the prompt to the front, behind one that is being sent.
+- `hold` and `release` mark the prompt as open in a device's composer. The
+  bridge sends nothing while the first prompt is held. A hold ends when its
+  device gives up its place, 15 seconds after its connection drops.
+
+The bridge answers each change, before any queue notice that reflects it:
+`{"method":"monkeyssh/queue/reply","params":{"ref":...,"ok":false,"reason":...}}`.
+`reason` is `invalid`, `full`, `gone`, or `held` for a prompt another device
+holds. A session's queue holds up to 16 prompts and 12 MiB, and the bridge
+keeps queues for up to 64 sessions. The app puts a prompt refused as `full`
+back in the composer.
+
+To each such client with the session open, the bridge sends
+`{"method":"monkeyssh/queue","params":{"sessionId":...,"prompts":[{"id":...,"rev":...,"prompt":[...],"held":true}]}}`:
+everything that waits, in the order it will be sent, and an empty list when
+nothing does. It is sent when the queue changes, with the hello for the
+sessions the hello names, and when a `sessions` frame names a new one. The
+frame has no sequence and is not replayed, since each one replaces the last.
+`rev` changes with the content. `prompt` is left out when the client was
+already sent that `rev`, and for a prompt the client itself added or
+replaced. `held` marks a prompt another device holds.
+
+The bridge sends the first prompt once the session has no prompt, steer,
+load or setup in flight and the prompt is not held. If a client without
+`shared_queue` is attached, it also waits 750 ms, so that client's own queued
+prompt goes first. It publishes `monkeyssh/peer/prompt` with a `queueId`
+naming the queued prompt and the `requestId` of its own request, then the
+queue without the prompt, then writes the request to the provider. If the
+write fails it publishes `monkeyssh/peer/prompt_withdrawn`, puts the prompt
+first in the queue again and sends nothing more until a provider is running.
+
+No client sent that request, so none gets the provider's answer. When the
+turn ends the bridge publishes, sequenced,
+`{"method":"monkeyssh/queue/done","params":{"sessionId":...,"id":...,"requestId":...,"result":{...},"error":{...},"busy":true}}`
+with either the provider's `result` or its `error`. `busy` means another
+prompt or steer of the session is still in flight. After an error the bridge
+goes on to the next prompt.
 
 While a history load is in flight, the `session/update` frames it replays go
 only to the client that asked for it. Two things go to every client: a

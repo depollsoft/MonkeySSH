@@ -1395,6 +1395,41 @@ final class MonkeyMuxAcpBridgeService {
     );
   }
 
+  /// Stops [bridgeId] unless a client is attached to it, and returns whether
+  /// it is stopping.
+  ///
+  /// This is for a bridge the caller started and then gave up. A start by
+  /// another device may have been answered with that bridge meanwhile, and
+  /// its agent is then that device's to keep.
+  Future<bool> stopIfUnattached(SshSession session, String bridgeId) async {
+    _validateBridgeId(bridgeId);
+    final installation = await _installer.ensureInstalled(
+      session,
+      priority: SshExecPriority.normal,
+    );
+    final message = await _runHelper(session, installation, [
+      'acp',
+      'stop',
+      '--unattached',
+      bridgeId,
+    ]);
+    final type = message['type'];
+    if (type != 'in_use') _requireType(message, 'stopping');
+    if (_readBridgeId(message['bridgeId']) != bridgeId) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.invalidFrame,
+        'The helper answered for a different bridge.',
+      );
+    }
+    final stopping = type != 'in_use';
+    _diagnostics.info(
+      'acp.bridge',
+      stopping ? 'stop_success' : 'stop_spared_in_use',
+      fields: {'connectionId': session.connectionId, 'bridgeId': bridgeId},
+    );
+    return stopping;
+  }
+
   Future<void> _sendStopRequest(
     SshSession session,
     MonkeyMuxInstallation installation,
@@ -2224,6 +2259,33 @@ final class MonkeyMuxAcpTransport
     }
   }
 
+  /// Whether the bridge's last hello advertised `shared_queue`, so a prompt
+  /// that has to wait is queued in the bridge, which sends it.
+  bool get sharesQueue => _bridgeSharesQueue;
+  var _bridgeSharesQueue = false;
+
+  /// Sends the bridge one change to a session's queue of prompts, and
+  /// returns whether it was written. The bridge answers a change that
+  /// carries a `ref`. One that was not written, or not answered before the
+  /// channel dropped, is for the caller to send again once connected: the
+  /// bridge takes each change twice without harm.
+  bool sendQueueOp(Map<String, Object?> op) {
+    if (!_connected || !_bridgeSharesQueue || _closed || _terminalFailure) {
+      return false;
+    }
+    try {
+      _sendWire({
+        'version': monkeyMuxAcpBridgeProtocolVersion,
+        'type': 'queue',
+        'data': op,
+      });
+      return true;
+    } on Object catch (error) {
+      _handleChannelLoss(_generation, error);
+      return false;
+    }
+  }
+
   /// Whether the bridge's last hello advertised `open_url` (and therefore
   /// delivers sensitive auth-URL polling responses privately without replay).
   bool get supportsPrivateAuthUrlPolling => _supportsPrivateAuthUrlPolling;
@@ -2521,6 +2583,7 @@ final class MonkeyMuxAcpTransport
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
           monkeyMuxAcpSharedAttachCapability,
+          monkeyMuxAcpSharedQueueCapability,
           kAcpBackgroundWorkBridgeCapability,
           monkeyMuxAcpOpenUrlCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
@@ -3278,6 +3341,10 @@ final class MonkeyMuxAcpTransport
     _bridgeSharesAttach =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpSharedAttachCapability);
+    _bridgeSharesQueue =
+        _bridgeSharesAttach &&
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpSharedQueueCapability);
     _supportsPrivateAuthUrlPolling =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpOpenUrlCapability);

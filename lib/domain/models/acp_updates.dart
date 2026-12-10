@@ -1834,6 +1834,20 @@ final class AcpConfigOptionsUpdate extends AcpSessionUpdate {
   /// Complete configuration state.
   final List<AcpSessionConfigOption> options;
 
+  /// The change another device sharing the chat asked for, when the bridge
+  /// sent this update to pass on the agent's answer to it. An agent that
+  /// applies a change at the end of the turn answers with the old value, so
+  /// [options] alone would not show what was chosen.
+  ({String configId, Object value})? get requestedConfig {
+    final requested = AcpJson.object(
+      AcpJson.object(meta['monkeyssh'])?['requestedConfig'],
+    );
+    final configId = requested?['configId'];
+    final value = requested?['value'];
+    if (configId is! String || configId.isEmpty || value == null) return null;
+    return (configId: configId, value: value);
+  }
+
   @override
   final AcpJsonMap meta;
 

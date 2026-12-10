@@ -150,6 +150,9 @@ type acpWireMessage struct {
 	// Existing marks a "started" frame that names a bridge which was already
 	// running the session the start asked for; see acp_session_claim.go.
 	Existing bool `json:"existing,omitempty"`
+	// Unattached asks, in a stop command, that the bridge stop only if no
+	// client is attached to it. It answers "in_use" when one is.
+	Unattached bool `json:"unattached,omitempty"`
 	// Browser-open interception fields; see acp_browser.go.
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
@@ -259,7 +262,12 @@ type acpBridgeClient struct {
 	replayPassive map[uint64]struct{}
 	// sessions lists the sessions a sharing client says it has open, guarded
 	// by the bridge's mu.
-	sessions       []string
+	sessions []string
+	// sharedQueue is set for a sharing client that queues prompts in the
+	// bridge, and queueSent maps the queued prompts whose content it has
+	// been sent, by session, to their revisions; see acp_shared_queue.go.
+	sharedQueue    bool
+	queueSent      map[string]map[string]uint64
 	backgroundWork bool
 	openURLAware   bool
 	lastSeen       time.Time
@@ -372,6 +380,14 @@ type acpBridge struct {
 	// configOptionRequests holds the unanswered configuration changes of
 	// sharing clients; see settleConfigOptionRequestLocked.
 	configOptionRequests map[string]acpConfigOptionRequest
+	// queues holds the prompts waiting for each session, queuesChanged the
+	// sessions whose queue the clients are yet to be told of, and queueSpent
+	// the prompts that left a queue for good; see acp_shared_queue.go.
+	queues               map[string]*acpSessionQueue
+	queueRev             uint64
+	queuesChanged        map[string]struct{}
+	queueSpent           map[string]struct{}
+	queueSpentOrder      []string
 	stagedLoadTitles     map[string]map[string]acpStagedTitle
 	sessionTitles        map[string]string
 	sessionTitleSeq      map[string]uint64
@@ -490,7 +506,7 @@ func acpCommand(args []string) {
 }
 
 func acpUsageAndExit() {
-	fmt.Fprintln(os.Stderr, "usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR [--resume-session ID] | attach <bridge-id> | connect <bridge-id> | list | status <bridge-id> | wait <bridge-id> | stop [--wait] <bridge-id> | gc")
+	fmt.Fprintln(os.Stderr, "usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR [--resume-session ID] | attach <bridge-id> | connect <bridge-id> | list | status <bridge-id> | wait <bridge-id> | stop [--wait | --unattached] <bridge-id> | gc")
 	os.Exit(2)
 }
 
@@ -746,6 +762,54 @@ func requestAcpBridgeStop(id string) error {
 	})
 }
 
+// requestAcpBridgeStopUnattached asks the bridge to stop unless a client is
+// attached to it, and returns errAcpBridgeInUse when one is.
+func requestAcpBridgeStopUnattached(id string) error {
+	conn, err := dialAcpBridge(id)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
+		return err
+	}
+	if err := writeAcpWireFrame(conn, acpWireMessage{
+		Version:    acpBridgeProtocolVersion,
+		Type:       "command",
+		Command:    "stop",
+		Unattached: true,
+	}); err != nil {
+		return err
+	}
+	answer, err := readAcpWireFrame(bufio.NewReader(conn))
+	if err != nil {
+		return err
+	}
+	if answer.Type == "in_use" {
+		return errAcpBridgeInUse
+	}
+	return nil
+}
+
+// stopAcpBridgeIfUnattached stops the bridge unless a client is attached to
+// it, and reports whether it is stopping. The client that started a bridge
+// and gave it up asks for this as it closes its own connection, so one that
+// is still attached is waited for briefly. A bridge that is left running
+// with no client stops by itself once idle.
+func stopAcpBridgeIfUnattached(id string) (bool, error) {
+	deadline := time.Now().Add(acpStopUnattachedWait)
+	for {
+		_, _, err := requestAcpBridgeStopIfRunningWith(id, requestAcpBridgeStopUnattached)
+		if !errors.Is(err, errAcpBridgeInUse) {
+			return err == nil, err
+		}
+		if !time.Now().Before(deadline) {
+			return false, nil
+		}
+		time.Sleep(acpStopUnattachedRetry)
+	}
+}
+
 // acpBridgeSocketGone reports whether err, from reaching the bridge listening
 // at socket, shows that no bridge runs there: the socket refuses connections
 // (a bridge exited without unlinking it) or does not exist. Callers resolve
@@ -766,9 +830,16 @@ var (
 	errAcpBridgeUnreachable     = errors.New("ACP bridge is running but unreachable")
 	errAcpBridgeLivenessUnknown = errors.New("ACP bridge liveness could not be checked")
 	errAcpBridgeStopTimeout     = errors.New("ACP bridge did not stop")
+	errAcpBridgeInUse           = errors.New("ACP bridge has a client attached")
 )
 
-var acpStopWaitTimeout = 5 * time.Second
+var (
+	acpStopWaitTimeout = 5 * time.Second
+	// acpStopUnattachedWait is how long a stop that spares an attached
+	// client waits for the asking client's own connection to close.
+	acpStopUnattachedWait  = 3 * time.Second
+	acpStopUnattachedRetry = 100 * time.Millisecond
+)
 
 func isAcpConnectionResetError(err error) bool {
 	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
@@ -798,13 +869,19 @@ func isAcpConnectionResetError(err error) bool {
 // listening in another one (XDG_RUNTIME_DIR changed after it started) looks
 // missing here, but then no attach, list or status call can reach it either.
 func requestAcpBridgeStopIfRunning(id string) (string, bool, error) {
+	return requestAcpBridgeStopIfRunningWith(id, requestAcpBridgeStop)
+}
+
+// requestAcpBridgeStopIfRunningWith is requestAcpBridgeStopIfRunning for a
+// stop asked with request.
+func requestAcpBridgeStopIfRunningWith(id string, request func(string) error) (string, bool, error) {
 	socket, err := acpSocketPath(id)
 	if err != nil {
 		return "", false, err
 	}
 	deadline := time.Now().Add(acpStopRetryWindow)
 	for {
-		err = requestAcpBridgeStop(id)
+		err = request(id)
 		if err == nil {
 			return socket, true, nil
 		}
@@ -903,12 +980,32 @@ func requestAcpBridgeStopAndWait(id string) error {
 // reports stopped.
 func acpStopCommand(args []string) {
 	wait := false
+	unattached := false
 	if len(args) > 0 && args[0] == "--wait" {
 		wait = true
+		args = args[1:]
+	} else if len(args) > 0 && args[0] == "--unattached" {
+		unattached = true
 		args = args[1:]
 	}
 	if len(args) != 1 || !validAcpBridgeID(args[0]) {
 		acpUsageAndExit()
+	}
+	if unattached {
+		stopping, err := stopAcpBridgeIfUnattached(args[0])
+		if err != nil {
+			fatal(errors.New("unable to stop ACP bridge"))
+		}
+		answer := "stopping"
+		if !stopping {
+			answer = "in_use"
+		}
+		printAcpJSON(acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     answer,
+			BridgeID: args[0],
+		})
+		return
 	}
 	if wait {
 		if err := requestAcpBridgeStopAndWait(args[0]); err != nil {
@@ -3194,6 +3291,14 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 	case acpOrchestratorSetPolicyCommand:
 		b.handleOrchestratorSetPolicyCommand(conn, message)
 	case "stop":
+		if message.Unattached && !b.claimUnattachedStop() {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version:  acpBridgeProtocolVersion,
+				Type:     "in_use",
+				BridgeID: b.id,
+			})
+			return
+		}
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
 			Type:     "stopping",
@@ -3229,6 +3334,7 @@ func (b *acpBridge) handleAttach(
 		token:          lease.token,
 		leaseAware:     lease.aware,
 		shared:         lease.shared,
+		sharedQueue:    lease.shared && slices.Contains(hello.Capabilities, acpSharedQueueCapability),
 		backgroundWork: slices.Contains(hello.Capabilities, acpBackgroundWorkCapability),
 		openURLAware:   slices.Contains(hello.Capabilities, acpOpenURLCapability),
 		lastSeen:       now,
@@ -3455,6 +3561,10 @@ func (b *acpBridge) handleAttach(
 	}
 	b.clients[clientID] = client
 	delete(b.detached, client.identity())
+	// A device whose place was given up above is editing nothing now. The
+	// client is told the queues of the chats its hello named.
+	b.releaseLeftQueueHoldsLocked(now)
+	client.primed = append(client.primed, b.primedQueuesLocked(client)...)
 	b.mu.Unlock()
 	if canSend && hello.OrchestratorMcp != nil && !*hello.OrchestratorMcp {
 		b.stopOrchestratorWatches()
@@ -3564,6 +3674,8 @@ func (b *acpBridge) handleAttach(
 			if client.shared {
 				b.declareSessions(client, message.Sessions)
 			}
+		case "queue":
+			b.queueOp(client, message.Data)
 		case "status":
 			info := b.snapshot()
 			b.enqueue(client, acpWireMessage{
@@ -4140,6 +4252,19 @@ func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 	return len(b.clients) == 0 && len(b.pendingRequests) == 0 &&
 		len(b.inFlightTurns) == 0 && len(b.push.activeTurns) == 0 && b.activeSubagentCountLocked(now) == 0 &&
 		now.Sub(b.lastActivity) >= acpIdleTimeout
+}
+
+// claimUnattachedStop reports whether no client is attached, and if so marks
+// the bridge stopped at once: a client that attaches before stop has run
+// finds a bridge that is stopping, not an agent about to be taken from it.
+func (b *acpBridge) claimUnattachedStop() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.clients) > 0 {
+		return false
+	}
+	b.state = "stopped"
+	return true
 }
 
 func (b *acpBridge) stop() {

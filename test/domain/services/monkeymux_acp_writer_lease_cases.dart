@@ -198,6 +198,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       expect(hello['capabilities'], [
         'writer_lease',
         'shared_attach',
+        'shared_queue',
         'background_work',
         'open_url',
         'transcript_tail',
@@ -766,6 +767,57 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         await _waitUntil(() => channels.length == 3 && transport.isConnected);
         expect(channels.last.frames.first.containsKey('sessions'), isFalse);
         expect(declared(channels.last), shares ? [isEmpty] : isEmpty);
+        await transport.close();
+      }
+    });
+
+    test('writes a change to a queue of prompts only to a bridge that keeps '
+        'one, and says whether it did', () async {
+      const op = {'op': 'add', 'ref': 'r1', 'sessionId': 's', 'id': 'q1'};
+      List<Object?> written(_Channel channel) => [
+        for (final frame in channel.frames)
+          if (frame['type'] == 'queue') frame['data'],
+      ];
+      for (final keepsQueue in [true, false]) {
+        var answers = true;
+        void hello(_Channel channel) => channel.send(
+          _hello(canSend: true)
+            ..['capabilities'] = [
+              'writer_lease',
+              'shared_attach',
+              if (keepsQueue) 'shared_queue',
+            ],
+        );
+        final (:transport, :channels) = _open(
+          answer: (channel, _) {
+            if (answers) hello(channel);
+          },
+        );
+        // Not written before the bridge has said what it does.
+        expect(transport.sharesQueue, isFalse);
+        expect(transport.sendQueueOp(op), isFalse);
+        await _waitUntil(() => transport.isConnected);
+        expect(transport.sharesQueue, keepsQueue);
+        // An older bridge is never sent a frame it would refuse.
+        expect(transport.sendQueueOp(op), keepsQueue);
+        expect(written(channels.single), keepsQueue ? [op] : isEmpty);
+
+        // Nor is it written to a channel that dropped, or to the next
+        // before the bridge has answered its hello: the caller sends it
+        // again once connected.
+        answers = false;
+        await channels.single.remoteClose();
+        expect(transport.sendQueueOp(op), isFalse);
+        await _waitUntil(
+          () =>
+              channels.length == 2 &&
+              channels.last.frames.any((frame) => frame['type'] == 'hello'),
+        );
+        expect(transport.sendQueueOp(op), isFalse);
+        hello(channels.last);
+        await _waitUntil(() => transport.isConnected);
+        expect(written(channels.last), isEmpty);
+        expect(transport.sendQueueOp(op), keepsQueue);
         await transport.close();
       }
     });

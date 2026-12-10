@@ -353,6 +353,21 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
 
   /// `takeOver` flags passed to [connect] in order.
   final List<bool> takeOvers = <bool>[];
+
+  /// Whether each bridge keeps its sessions' queues of prompts and sends
+  /// from them.
+  bool sharesQueue = false;
+
+  /// Whether a change to a bridge's queue is written. Off, the connection
+  /// is down and the change is the client's to send again.
+  bool writesQueueOps = true;
+
+  /// Called with each change to a bridge's queue as it is written.
+  void Function(String bridgeId, Map<String, Object?> op)? onQueueOp;
+
+  /// The changes to each bridge's queue its clients wrote, in order.
+  final Map<String, List<Map<String, Object?>>> queueOps =
+      <String, List<Map<String, Object?>>>{};
   final Map<String, bool> isTransportConnectedByBridge = <String, bool>{};
   final List<({String bridgeId, bool resetAttempts})> reconnectNowCalls = [];
   bool reconnectNowResult = true;
@@ -463,6 +478,13 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       transportStates: states.stream,
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,
+      sharesQueue: () => sharesQueue,
+      sendQueueOp: (op) {
+        if (!writesQueueOps) return false;
+        queueOps.putIfAbsent(bridgeId, () => []).add(op);
+        onQueueOp?.call(bridgeId, op);
+        return true;
+      },
       supportsAgentHandoff: () => supportsAgentHandoff,
       isTransportConnected: () =>
           isTransportConnectedByBridge[bridgeId] ?? false,

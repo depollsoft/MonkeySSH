@@ -153,6 +153,38 @@ func TestAcpBridgeRunsSession(t *testing.T) {
 	}
 }
 
+func TestAcpBridgeStatusNamesALongSessionByItsDigest(t *testing.T) {
+	t.Parallel()
+	bridge, _ := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	// Far too long to list whole, with room for its fork's name.
+	long := strings.Repeat("s", 4000)
+	bridge.resumeSessionID = long
+	ipad, ipadReader := attachTestClient(t, bridge, acpWireMessage{
+		Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability},
+		DeviceLabel:  "iPad",
+		ClientToken:  testTokenIPad,
+		Sessions:     []string{long + "-fork", long + "-fork"},
+	})
+	readTestAcpFrame(t, ipadReader, ipad)
+
+	info := bridge.snapshot()
+	if len(info.OpenSessionIDs) != 2 {
+		t.Fatalf("open sessions = %d, want the one to load and its fork, once", len(info.OpenSessionIDs))
+	}
+	for _, ref := range info.OpenSessionIDs {
+		if len(ref) > acpOpenSessionIDMaxBytes {
+			t.Fatalf("a session is listed in %d bytes, want at most %d", len(ref), acpOpenSessionIDMaxBytes)
+		}
+	}
+	info.State, info.ProviderID = "running", "test:agent"
+	for id, want := range map[string]bool{long: true, long + "-fork": true, long + "-other": false, long[:3999]: false} {
+		if got := acpBridgeRunsSession(info, "test:agent", id); got != want {
+			t.Errorf("runs a session of %d bytes = %v, want %v", len(id), got, want)
+		}
+	}
+}
+
 func TestAcpBridgeStatusListsTheSessionsItsAgentHasOpen(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)
