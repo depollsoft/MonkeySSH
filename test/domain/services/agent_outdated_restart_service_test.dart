@@ -123,22 +123,44 @@ class _InMemoryBridge {
     this.id, {
     required this.version,
     this.loadSession = true,
+    this.resumeSession = false,
     this.holdPrompt,
     this.authMethods = const <Map<String, Object?>>[],
+    this.newSessionId = 'sess-1',
+    this.newSessionError,
+    this.loadSessionError,
+    this.resumeSessionError,
+    this.onLoadSession,
   });
 
   final String id;
   final String version;
   final bool loadSession;
+  final bool resumeSession;
   final Completer<void>? holdPrompt;
   final List<Map<String, Object?>> authMethods;
+  final String newSessionId;
+  ({int code, String message, Object? data})? newSessionError;
+  ({int code, String message, Object? data})? loadSessionError;
+  ({int code, String message, Object? data})? resumeSessionError;
+  Future<void> Function(
+    AcpJsonRpcConnection agentConn,
+    AcpJsonRpcServerRequest request,
+    String sessionId,
+  )?
+  onLoadSession;
 
   MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running;
   int connectCount = 0;
   int promptCount = 0;
+  int newSessionCount = 0;
   bool failPromptsWithAuthRequired = false;
+  bool forkSession = false;
+  String nextForkSessionId = 'sess-fork';
+  AcpJsonRpcConnection? latestAgentConn;
 
   final List<String> loadedSessionIds = <String>[];
+  final List<String> resumedSessionIds = <String>[];
   // ignore: close_sinks
   final StreamController<MonkeyMuxAcpTransportState> transportStates =
       StreamController<MonkeyMuxAcpTransportState>.broadcast();
@@ -182,6 +204,7 @@ class _InMemoryBridge {
         onClose: closePair,
       ),
     );
+    latestAgentConn = agentConn;
     agentConn.serverRequests.listen((request) async {
       switch (request.method) {
         case 'initialize':
@@ -191,15 +214,60 @@ class _InMemoryBridge {
               'name': 'copilot',
               'version': version,
             },
-            'agentCapabilities': <String, Object?>{'loadSession': loadSession},
+            'agentCapabilities': <String, Object?>{
+              'loadSession': loadSession,
+              if (resumeSession || forkSession)
+                'sessionCapabilities': <String, Object?>{
+                  if (resumeSession) 'resume': <String, Object?>{},
+                  if (forkSession) 'fork': <String, Object?>{},
+                },
+            },
             if (authMethods.isNotEmpty) 'authMethods': authMethods,
           });
+        case 'session/fork':
+          await request.respond(<String, Object?>{
+            'sessionId': nextForkSessionId,
+          });
         case 'session/new':
-          await request.respond(<String, Object?>{'sessionId': 'sess-1'});
+          newSessionCount++;
+          if (newSessionError case final error?) {
+            await request.respondError(
+              error.code,
+              error.message,
+              data: error.data,
+            );
+            return;
+          }
+          await request.respond(<String, Object?>{'sessionId': newSessionId});
         case 'session/load':
           final id =
               (request.params! as Map<String, Object?>)['sessionId']! as String;
           loadedSessionIds.add(id);
+          if (onLoadSession case final handler?) {
+            await handler(agentConn, request, id);
+            return;
+          }
+          if (loadSessionError case final error?) {
+            await request.respondError(
+              error.code,
+              error.message,
+              data: error.data,
+            );
+            return;
+          }
+          await request.respond(<String, Object?>{'sessionId': id});
+        case 'session/resume':
+          final id =
+              (request.params! as Map<String, Object?>)['sessionId']! as String;
+          resumedSessionIds.add(id);
+          if (resumeSessionError case final error?) {
+            await request.respondError(
+              error.code,
+              error.message,
+              data: error.data,
+            );
+            return;
+          }
           await request.respond(<String, Object?>{'sessionId': id});
         case 'session/prompt':
           if (failPromptsWithAuthRequired) {
@@ -238,7 +306,19 @@ class _RestartTestConnector
   final bool inPlaceSupported;
   int _nextId = 1;
   final List<String> versionsToLaunch = <String>['0.0.410', '0.0.415'];
+  final List<String> sessionIdsToCreate = <String>[];
   bool loadSession = true;
+  bool resumeSession = false;
+  bool forkSession = false;
+  ({int code, String message, Object? data})? nextNewSessionError;
+  ({int code, String message, Object? data})? nextLoadSessionError;
+  ({int code, String message, Object? data})? nextResumeSessionError;
+  Future<void> Function(
+    AcpJsonRpcConnection agentConn,
+    AcpJsonRpcServerRequest request,
+    String sessionId,
+  )?
+  nextOnLoadSession;
   Completer<void>? holdPrompt;
   List<Map<String, Object?>> authMethods = const <Map<String, Object?>>[];
 
@@ -277,13 +357,30 @@ class _RestartTestConnector
     final version = versionsToLaunch.isNotEmpty
         ? versionsToLaunch.removeAt(0)
         : '0.0.415';
+    final newSessionId = sessionIdsToCreate.isNotEmpty
+        ? sessionIdsToCreate.removeAt(0)
+        : 'sess-1';
+    final newSessionError = nextNewSessionError;
+    nextNewSessionError = null;
+    final loadError = nextLoadSessionError;
+    nextLoadSessionError = null;
+    final resumeError = nextResumeSessionError;
+    nextResumeSessionError = null;
+    final onLoad = nextOnLoadSession;
+    nextOnLoadSession = null;
     final bridge = _InMemoryBridge(
       id,
       version: version,
       loadSession: loadSession,
+      resumeSession: resumeSession,
       holdPrompt: holdPrompt,
       authMethods: authMethods,
-    );
+      newSessionId: newSessionId,
+      newSessionError: newSessionError,
+      loadSessionError: loadError,
+      resumeSessionError: resumeError,
+      onLoadSession: onLoad,
+    )..forkSession = forkSession;
     bridges[id] = bridge;
     return bridge;
   }
@@ -671,6 +768,9 @@ void main() {
           '0.0.410',
         );
 
+        // Send a prompt so the session has conversation history to resume.
+        await manager.prompt(oldKey, const []);
+
         final restarted = await manager.restartSession(oldKey);
         expect(restarted, isA<AcpSessionLaunchStarted>());
         final nextKey = (restarted as AcpSessionLaunchStarted).key;
@@ -698,6 +798,779 @@ void main() {
         expect(manager.state.byKeyValue(oldKey.value), isNull);
       },
     );
+
+    test('starts a fresh session instead of resuming when restarting a session with no messages', () async {
+      final connector = _RestartTestConnector()
+        ..sessionIdsToCreate.addAll(['sess-empty', 'sess-fresh']);
+      final recents = _MemoryRecentSessions();
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: recents,
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      expect(oldKey.acpSessionId, 'sess-empty');
+
+      // Simulate a real CLI whose session/load fails for an unpersisted session.
+      connector.nextLoadSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final published = <AcpSessionKey>[];
+      final restarted = await manager.restartSession(
+        oldKey,
+        onSessionPublished: published.add,
+      );
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      final nextKey = (restarted as AcpSessionLaunchStarted).key;
+      expect(nextKey.bridgeId, isNot(oldKey.bridgeId));
+      expect(nextKey.acpSessionId, 'sess-fresh');
+      expect(published, hasLength(1));
+      expect(published.single.bridgeId, nextKey.bridgeId);
+      expect(published.single.acpSessionId, isEmpty);
+
+      final nextBridge = connector.bridges[nextKey.bridgeId]!;
+      expect(nextBridge.loadedSessionIds, isEmpty);
+      expect(nextBridge.resumedSessionIds, isEmpty);
+      expect(nextBridge.newSessionCount, 1);
+      expect(
+        manager.state
+            .byKeyValue(nextKey.value)
+            ?.initialization
+            ?.agentInfo
+            ?.version,
+        '0.0.415',
+      );
+      expect(manager.state.byKeyValue(oldKey.value), isNull);
+      expect(recents.items.any((item) => item.key == oldKey), isFalse);
+      expect(recents.items.any((item) => item.key == nextKey), isTrue);
+    });
+
+    test('starts a fresh session on legacy restart when session has had no messages', () async {
+      final connector = _RestartTestConnector(inPlaceSupported: false)
+        ..sessionIdsToCreate.addAll(['sess-empty', 'sess-fresh']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+
+      connector.nextLoadSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final restarted = await manager.restartSession(oldKey);
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      final nextKey = (restarted as AcpSessionLaunchStarted).key;
+      expect(nextKey.acpSessionId, 'sess-fresh');
+      final nextBridge = connector.bridges[nextKey.bridgeId]!;
+      expect(nextBridge.loadedSessionIds, isEmpty);
+      expect(nextBridge.newSessionCount, 1);
+    });
+
+    test('falls back to a fresh session when resume-only restart reports missing session, but preserves existing ones', () async {
+      final connector = _RestartTestConnector()
+        ..loadSession = false
+        ..resumeSession = true;
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      // Resume a stored session on a resume-only provider: the client has no
+      // local transcript, so it must still try session/resume first.
+      final opened = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        acpSessionId: 'stored-1',
+        cwd: '/work',
+      );
+      final firstKey = (opened as AcpSessionLaunchStarted).key;
+
+      // 1) When the stored session exists on disk, restart preserves it.
+      final preserved = await manager.restartSession(firstKey);
+      expect(preserved, isA<AcpSessionLaunchStarted>());
+      final secondKey = (preserved as AcpSessionLaunchStarted).key;
+      expect(secondKey.acpSessionId, 'stored-1');
+      expect(connector.bridges[secondKey.bridgeId]!.resumedSessionIds, [
+        'stored-1',
+      ]);
+      expect(connector.bridges[secondKey.bridgeId]!.newSessionCount, 0);
+
+      // 2) When the stored session is missing on disk, restart falls back to
+      // session/new on the same fresh bridge.
+      connector.sessionIdsToCreate.add('sess-fresh');
+      connector.nextResumeSessionError = (
+        code: -32603,
+        message: 'Internal error',
+        data: const <String, Object?>{
+          'details': 'No conversation found with session ID: stored-1',
+        },
+      );
+      final fallback = await manager.restartSession(secondKey);
+      expect(fallback, isA<AcpSessionLaunchStarted>());
+      final thirdKey = (fallback as AcpSessionLaunchStarted).key;
+      expect(thirdKey.acpSessionId, 'sess-fresh');
+      final thirdBridge = connector.bridges[thirdKey.bridgeId]!;
+      expect(thirdBridge.resumedSessionIds, ['stored-1']);
+      expect(thirdBridge.newSessionCount, 1);
+    });
+
+    test('does not silently fall back to a fresh session when session/load fails on a session with completed turns', () async {
+      final connector = _RestartTestConnector()
+        ..sessionIdsToCreate.addAll(['sess-with-history', 'sess-unused']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      await manager.prompt(oldKey, const []);
+
+      connector.nextLoadSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final result = await manager.restartSession(oldKey);
+      expect(result, isA<AcpSessionLaunchFailed>());
+      final nextBridge = connector.bridges.values.last;
+      expect(nextBridge.loadedSessionIds, ['sess-with-history']);
+      expect(nextBridge.newSessionCount, 0);
+    });
+
+    test('restartAfterSignIn falls back to a fresh session when unauthenticated prompt left session unpersisted', () async {
+      final connector = _RestartTestConnector()
+        ..sessionIdsToCreate.addAll(['sess-unpersisted', 'sess-fresh'])
+        ..authMethods = const [
+          {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
+        ];
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      connector.bridges[oldKey.bridgeId]!.failPromptsWithAuthRequired = true;
+
+      await expectLater(
+        manager.prompt(oldKey, const []),
+        throwsA(isA<AcpRemoteException>()),
+      );
+
+      // After signing in, the restarted CLI does not have the unpersisted
+      // session ID on disk, so restartAfterSignIn falls back to session/new.
+      connector.nextLoadSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final restarted = await manager.restartAfterSignIn(
+        oldKey,
+        requireRestart: true,
+      );
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      final nextKey = (restarted as AcpSessionLaunchStarted).key;
+      expect(nextKey.acpSessionId, 'sess-fresh');
+      final nextBridge = connector.bridges[nextKey.bridgeId]!;
+      expect(nextBridge.loadedSessionIds, ['sess-unpersisted']);
+      expect(nextBridge.newSessionCount, 1);
+    });
+
+    test('missing-session fallback does not swallow authentication errors during restart', () async {
+      final connector = _RestartTestConnector()
+        ..loadSession = false
+        ..resumeSession = true
+        ..authMethods = const [
+          {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
+        ];
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final opened = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        acpSessionId: 'stored-1',
+        cwd: '/work',
+      );
+      final oldKey = (opened as AcpSessionLaunchStarted).key;
+
+      connector.nextResumeSessionError = (
+        code: -32000,
+        message: 'Authentication required',
+        data: null,
+      );
+      final result = await manager.restartSession(oldKey);
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(
+        (result as AcpSessionLaunchFailed).error.kind,
+        AcpSessionErrorKind.authenticationRequired,
+      );
+      expect(connector.bridges.values.last.newSessionCount, 0);
+    });
+
+    test('does not fall back on restartAfterSignIn after a completed turn even when a later prompt fails pre-admission', () async {
+      final connector = _RestartTestConnector()
+        ..sessionIdsToCreate.addAll(['sess-with-turn', 'sess-unused'])
+        ..authMethods = const [
+          {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
+        ];
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldBridge = connector.bridges[oldKey.bridgeId]!;
+
+      // Turn 1 completes with no assistant output or usage.
+      await manager.prompt(oldKey, const []);
+
+      // Turn 2 clears lastStopReason on queue and fails pre-admission with
+      // authenticationRequired.
+      oldBridge.failPromptsWithAuthRequired = true;
+      await expectLater(
+        manager.prompt(oldKey, const []),
+        throwsA(isA<AcpRemoteException>()),
+      );
+      expect(manager.state.byKeyValue(oldKey.value)?.lastStopReason, isNull);
+
+      // Because Turn 1 already completed, restartAfterSignIn must NOT
+      // silently replace the conversation when session/load reports missing.
+      connector.nextLoadSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final result = await manager.restartAfterSignIn(
+        oldKey,
+        requireRestart: true,
+      );
+      expect(result, isA<AcpSessionLaunchFailed>());
+      final nextBridge = connector.bridges.values.last;
+      expect(nextBridge.loadedSessionIds, ['sess-with-turn']);
+      expect(nextBridge.newSessionCount, 0);
+    });
+
+    test('does not mark a synthetic replay_idle session/load result as confirmed empty', () async {
+      final loadGate = Completer<void>();
+      final connector = _RestartTestConnector()
+        ..nextOnLoadSession = (agentConn, request, sessionId) async {
+          // Emit a qualifying setup-only notification while session/load
+          // stays pending so replay_idle completes before messages arrive.
+          await agentConn.notify(
+            'session/update',
+            params: <String, Object?>{
+              'sessionId': sessionId,
+              'update': <String, Object?>{
+                'sessionUpdate': 'available_commands_update',
+                'availableCommands': const <Map<String, Object?>>[],
+              },
+            },
+          );
+          await loadGate.future;
+          try {
+            await request.respond(<String, Object?>{'sessionId': sessionId});
+          } on AcpConnectionClosedException {
+            // The first bridge was closed after restart replaced it.
+          }
+        };
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+        sessionLoadReplayIdleGap: const Duration(milliseconds: 20),
+      );
+      addTearDown(() async {
+        if (!loadGate.isCompleted) loadGate.complete();
+        await manager.dispose();
+      });
+
+      final opened = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        acpSessionId: 'stored-slow-load',
+        cwd: '/work',
+      );
+      final key = (opened as AcpSessionLaunchStarted).key;
+      expect(key.acpSessionId, 'stored-slow-load');
+
+      final restarted = await manager.restartSession(key);
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      final nextKey = (restarted as AcpSessionLaunchStarted).key;
+      expect(nextKey.acpSessionId, 'stored-slow-load');
+      final nextBridge = connector.bridges[nextKey.bridgeId]!;
+      expect(nextBridge.loadedSessionIds, ['stored-slow-load']);
+      expect(nextBridge.newSessionCount, 0);
+    });
+
+    test('limits missing-session fallback and fresh-session auth override to initial setup, not later reconnects', () async {
+      final connector = _RestartTestConnector()
+        ..loadSession = false
+        ..resumeSession = true;
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final opened = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        acpSessionId: 'stored-missing',
+        cwd: '/work',
+      );
+      final firstKey = (opened as AcpSessionLaunchStarted).key;
+
+      // Initial restart falls back from missing stored-missing to sess-fresh.
+      connector.sessionIdsToCreate.add('sess-fresh');
+      connector.nextResumeSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final fallback = await manager.restartSession(firstKey);
+      expect(fallback, isA<AcpSessionLaunchStarted>());
+      final freshKey = (fallback as AcpSessionLaunchStarted).key;
+      expect(freshKey.acpSessionId, 'sess-fresh');
+      final freshBridge = connector.bridges[freshKey.bridgeId]!;
+      expect(freshBridge.newSessionCount, 1);
+
+      // Detach, then reconnect on the same bridge while resume rejects with
+      // -32002: fallback permission must NOT survive initial setup.
+      await manager.detachSession(freshKey);
+      freshBridge.resumeSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final reconnected = await manager.reconnectSession(
+        hostId: freshKey.hostId,
+        providerId: freshKey.providerId,
+        bridgeId: freshKey.bridgeId,
+        acpSessionId: freshKey.acpSessionId,
+        cwd: '/work',
+      );
+      expect(reconnected, isA<AcpSessionLaunchFailed>());
+      expect(freshBridge.newSessionCount, 1);
+    });
+
+    test('fresh restartAfterSignIn publishes provisional session so failed session/new retains a working retry', () async {
+      for (final inPlace in [true, false]) {
+        final connector = _RestartTestConnector(inPlaceSupported: inPlace)
+          ..sessionIdsToCreate.addAll(['sess-empty', 'sess-fail', 'sess-ok']);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/work',
+        );
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+
+        connector.nextNewSessionError = (
+          code: -32603,
+          message: 'Temporary startup error',
+          data: null,
+        );
+        final failed = await manager.restartAfterSignIn(
+          oldKey,
+          requireRestart: true,
+        );
+        expect(failed, isA<AcpSessionLaunchFailed>());
+        final failedKey = (failed as AcpSessionLaunchFailed).key;
+        expect(failedKey, isNotNull);
+        expect(manager.setupFailure(failedKey!), isNotNull);
+
+        // Retrying the failed setup launches a fresh session cleanly.
+        final retried = await manager.retrySetup(failedKey);
+        expect(retried, isA<AcpSessionLaunchStarted>());
+        final nextKey = (retried as AcpSessionLaunchStarted).key;
+        expect(nextKey.acpSessionId, 'sess-ok');
+        expect(manager.setupFailure(failedKey), isNull);
+        expect(manager.state.byKeyValue(nextKey.value)?.isLive, isTrue);
+      }
+    });
+
+    test('preserves confirmed-history evidence across consecutive restarts on resume-only providers', () async {
+      for (final inPlace in [true, false]) {
+        final connector = _RestartTestConnector(inPlaceSupported: inPlace)
+          ..loadSession = false
+          ..resumeSession = true
+          ..sessionIdsToCreate.addAll(['sess-consec']);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/work',
+        );
+        final key1 = (started as AcpSessionLaunchStarted).key;
+        await manager.prompt(key1, const []);
+
+        // First restart preserves sess-consec via session/resume (no transcript
+        // is replayed because loadSession is false).
+        final firstRestart = await manager.restartSession(key1);
+        expect(firstRestart, isA<AcpSessionLaunchStarted>());
+        final key2 = (firstRestart as AcpSessionLaunchStarted).key;
+        expect(key2.acpSessionId, 'sess-consec');
+
+        // Second restart must still know this conversation has confirmed
+        // history and refuse to replace it with session/new on -32002.
+        connector.nextResumeSessionError = (
+          code: -32002,
+          message: 'Session not found',
+          data: null,
+        );
+        final secondRestart = await manager.restartSession(key2);
+        expect(secondRestart, isA<AcpSessionLaunchFailed>());
+        final lastBridge = connector.bridges.values.last;
+        expect(lastBridge.resumedSessionIds, ['sess-consec']);
+        expect(lastBridge.newSessionCount, 0);
+      }
+    });
+
+    test('clears empty-session confirmation across detach and reconnect on resume-only providers', () async {
+      final connector = _RestartTestConnector()
+        ..loadSession = false
+        ..resumeSession = true
+        ..sessionIdsToCreate.addAll(['sess-initial', 'sess-unused']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+      expect(key.acpSessionId, 'sess-initial');
+
+      // Detach and reconnect without loadSession: the session could have
+      // advanced on another device while detached, so emptiness is no longer
+      // confirmed and restart must try session/resume first.
+      await manager.detachSession(key);
+      final reconnected = await manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/work',
+      );
+      expect(reconnected, isA<AcpSessionLaunchStarted>());
+
+      final restarted = await manager.restartSession(key);
+      expect(restarted, isA<AcpSessionLaunchStarted>());
+      final nextKey = (restarted as AcpSessionLaunchStarted).key;
+      expect(nextKey.acpSessionId, 'sess-initial');
+      final nextBridge = connector.bridges[nextKey.bridgeId]!;
+      expect(nextBridge.resumedSessionIds, ['sess-initial']);
+      expect(nextBridge.newSessionCount, 0);
+    });
+
+    test('rejects missing-session fallback when restored history contains replayed user messages', () async {
+      final connector = _RestartTestConnector()
+        ..nextOnLoadSession = (agentConn, request, sessionId) async {
+          await agentConn.notify(
+            'session/update',
+            params: <String, Object?>{
+              'sessionId': sessionId,
+              'update': <String, Object?>{
+                'sessionUpdate': 'user_message_chunk',
+                'content': <String, Object?>{
+                  'type': 'text',
+                  'text': 'Earlier saved prompt',
+                },
+              },
+            },
+          );
+          await request.respond(<String, Object?>{'sessionId': sessionId});
+        };
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final opened = await manager.resumeProviderSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        acpSessionId: 'stored-user-only',
+        cwd: '/work',
+      );
+      final key = (opened as AcpSessionLaunchStarted).key;
+      expect(manager.state.byKeyValue(key.value)?.timeline.entries, isNotEmpty);
+
+      connector.nextLoadSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final result = await manager.restartSession(key);
+      expect(result, isA<AcpSessionLaunchFailed>());
+      final nextBridge = connector.bridges.values.last;
+      expect(nextBridge.loadedSessionIds, ['stored-user-only']);
+      expect(nextBridge.newSessionCount, 0);
+    });
+
+    test('preserves confirmed-history guard across setup retries on resume-only providers', () async {
+      final connector = _RestartTestConnector()
+        ..loadSession = false
+        ..resumeSession = true
+        ..sessionIdsToCreate.addAll(['sess-retry']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key1 = (started as AcpSessionLaunchStarted).key;
+      await manager.prompt(key1, const []);
+
+      // First restart fails transiently during session/resume.
+      connector.nextResumeSessionError = (
+        code: -32603,
+        message: 'Transient failure',
+        data: null,
+      );
+      final failed = await manager.restartSession(key1);
+      expect(failed, isA<AcpSessionLaunchFailed>());
+      final failedKey = (failed as AcpSessionLaunchFailed).key!;
+      expect(manager.setupFailure(failedKey), isNotNull);
+
+      // Setup retry succeeds and restores sess-retry.
+      final retried = await manager.retrySetup(failedKey);
+      expect(retried, isA<AcpSessionLaunchStarted>());
+      final key2 = (retried as AcpSessionLaunchStarted).key;
+      expect(key2.acpSessionId, 'sess-retry');
+
+      // A later restart whose session/resume reports -32002 must still refuse
+      // to replace the conversation with session/new.
+      connector.nextResumeSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final secondRestart = await manager.restartSession(key2);
+      expect(secondRestart, isA<AcpSessionLaunchFailed>());
+      final lastBridge = connector.bridges.values.last;
+      expect(lastBridge.resumedSessionIds, ['sess-retry']);
+      expect(lastBridge.newSessionCount, 0);
+    });
+
+    test('carries confirmed-history guard into forked sessions on resume-only providers', () async {
+      final connector = _RestartTestConnector()
+        ..loadSession = false
+        ..resumeSession = true
+        ..forkSession = true
+        ..sessionIdsToCreate.addAll(['sess-parent']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final parentKey = (started as AcpSessionLaunchStarted).key;
+      connector.bridges[parentKey.bridgeId]!.nextForkSessionId = 'sess-fork';
+      await manager.prompt(parentKey, const []);
+
+      final forked = await manager.forkSession(parentKey);
+      expect(forked, isA<AcpSessionLaunchStarted>());
+      final forkKey = (forked as AcpSessionLaunchStarted).key;
+      expect(forkKey.acpSessionId, 'sess-fork');
+
+      // Close parent so the fork can restart on its own bridge.
+      await manager.closeSession(parentKey);
+
+      connector.nextResumeSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final restarted = await manager.restartSession(forkKey);
+      expect(restarted, isA<AcpSessionLaunchFailed>());
+      final lastBridge = connector.bridges.values.last;
+      expect(lastBridge.resumedSessionIds, ['sess-fork']);
+      expect(lastBridge.newSessionCount, 0);
+    });
+
+    test('preserves confirmed-history guard when reclaiming a session held elsewhere', () async {
+      final connector = _RestartTestConnector()
+        ..loadSession = false
+        ..resumeSession = true
+        ..sessionIdsToCreate.addAll(['sess-reclaim']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+      await manager.prompt(key, const []);
+
+      // Another device takes input ownership.
+      connector.bridges[key.bridgeId]!.transportStates.add(
+        MonkeyMuxAcpTransportState(
+          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+          bridgeId: key.bridgeId,
+          lastDeliveredSequence: 1,
+          writer: MonkeyMuxAcpRemoteWriter(
+            label: 'iPad',
+            lastActiveAt: DateTime.utc(2026, 12, 8),
+            leaseLost: true,
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Reclaim the same session via takeOver (replaces controller).
+      final reclaimed = await manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/work',
+        takeOver: true,
+      );
+      expect(reclaimed, isA<AcpSessionLaunchStarted>());
+
+      connector.nextResumeSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final restarted = await manager.restartSession(key);
+      expect(restarted, isA<AcpSessionLaunchFailed>());
+      final lastBridge = connector.bridges.values.last;
+      expect(lastBridge.resumedSessionIds, ['sess-reclaim']);
+      expect(lastBridge.newSessionCount, 0);
+    });
+
+    test('tracks completed remote host turns as confirmed history', () async {
+      final connector = _RestartTestConnector()
+        ..sessionIdsToCreate.addAll(['sess-host-turn']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+        detachedTurnPollInterval: const Duration(milliseconds: 10),
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.copilotCli,
+        cwd: '/work',
+      );
+      final key = (started as AcpSessionLaunchStarted).key;
+      final bridge = connector.bridges[key.bridgeId]!;
+
+      // A host-generated prompt arrives and its remote turn completes with
+      // no assistant output (readStatus reports inFlightTurnCount == 0).
+      await bridge.latestAgentConn!.notify(
+        'monkeyssh/host/prompt',
+        params: <String, Object?>{
+          'sessionId': key.acpSessionId,
+          'prompt': const <Map<String, Object?>>[
+            <String, Object?>{'type': 'text', 'text': 'Host triggered turn'},
+          ],
+        },
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(
+        manager.state.byKeyValue(key.value)?.promptStatus,
+        AcpPromptStatus.idle,
+      );
+
+      connector.nextLoadSessionError = (
+        code: -32002,
+        message: 'Session not found',
+        data: null,
+      );
+      final restarted = await manager.restartSession(key);
+      expect(restarted, isA<AcpSessionLaunchFailed>());
+      final lastBridge = connector.bridges.values.last;
+      expect(lastBridge.loadedSessionIds, ['sess-host-turn']);
+      expect(lastBridge.newSessionCount, 0);
+    });
 
     test('falls back to stopBridge + startBridge when in-place unsupported and uses refreshed argv', () async {
       final connector = _RestartTestConnector(inPlaceSupported: false)
