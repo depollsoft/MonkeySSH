@@ -1506,8 +1506,20 @@ func buildOrchestratorAcpShellCommandForOS(goos string, argv []string, env map[s
 	for _, a := range argv {
 		parts = append(parts, shellQuote(a))
 	}
-	return orchestratorPosixLaunchPrefix + strings.Join(parts, " "), nil
+	return orchestratorPosixSaveDirectory + orchestratorPosixLaunchPrefix +
+		orchestratorPosixRestoreDirectory + strings.Join(parts, " "), nil
 }
+
+// The bridge starts the command in the window's working directory, and a
+// startup file may change directory (`cd "$HOME"`). The provider reads its
+// configuration and resolves relative paths from where it starts, so the
+// launch returns to that directory after sourcing, and gives up rather than
+// start the provider somewhere else. The app's command enters the directory
+// it was asked for at the same point.
+const (
+	orchestratorPosixSaveDirectory    = `__monkeymux_acp_cwd=$PWD; `
+	orchestratorPosixRestoreDirectory = `cd -- "$__monkeymux_acp_cwd" || exit 1; unset __monkeymux_acp_cwd; `
+)
 
 // orchestratorPosixFastPathEntries are the agent install directories
 // (agentPosixPathEntries) followed by the user, Homebrew and system
@@ -1536,7 +1548,9 @@ var orchestratorPosixFastPathExport = `export PATH="` +
 // orchestrator the environment the app gives the same provider: it is the
 // start of every POSIX command buildMonkeyMuxAcpProviderCommand builds
 // (lib/domain/services/monkeymux_acp_bridge_service.dart), and
-// testdata/acp_posix_launch_prefix.json holds it for both test suites.
+// testdata/acp_posix_launch_prefix.json holds it for both test suites. Here
+// it sits between orchestratorPosixSaveDirectory and
+// orchestratorPosixRestoreDirectory.
 //
 // The server runs a bridge's command as `$SHELL -c` with its own environment,
 // which over SSH has a bare PATH. npm adapters such as claude-agent-acp,

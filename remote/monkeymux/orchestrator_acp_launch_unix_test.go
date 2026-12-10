@@ -36,7 +36,9 @@ func TestOrchestratorAcpPosixLaunchPrefixMatchesApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := fixture.PosixLaunchPrefix + "exec '/bin/agent'"; command != want {
+	want := orchestratorPosixSaveDirectory + fixture.PosixLaunchPrefix +
+		orchestratorPosixRestoreDirectory + "exec '/bin/agent'"
+	if command != want {
 		t.Fatalf("command = %q, want %q", command, want)
 	}
 }
@@ -114,6 +116,77 @@ func TestOrchestratorAcpPosixLaunchFindsInterpreterFromStartupFiles(t *testing.T
 			}
 			if got, want := strings.TrimSpace(string(out)), "interpreter ran "+adapter; got != want {
 				t.Fatalf("output = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// newAcpBridge starts the command in the window's working directory. A
+// startup file that changes directory must not move the provider out of it.
+func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
+	cases := []struct {
+		name        string
+		shell       string
+		startupFile string
+	}{
+		{name: "sh .profile", shell: "/bin/sh", startupFile: ".profile"},
+		{name: "zsh .zshrc", shell: "/bin/zsh", startupFile: ".zshrc"},
+		{name: "bash .bashrc", shell: "/bin/bash", startupFile: ".bashrc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := os.Stat(tc.shell); err != nil {
+				t.Skipf("%s not installed", tc.shell)
+			}
+			home := t.TempDir()
+			// A name the shell must quote, and macOS temp directories are
+			// symlinks: compare resolved paths.
+			project := filepath.Join(t.TempDir(), "my project")
+			if err := os.MkdirAll(project, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte("cd \"$HOME\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			command, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/pwd", "-P"}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := func(dir string) (string, error) {
+				cmd := exec.Command(tc.shell, "-c", command) // nosemgrep
+				cmd.Dir = dir
+				cmd.Env = []string{
+					"HOME=" + home,
+					"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+					"SHELL=" + tc.shell,
+				}
+				out, err := cmd.CombinedOutput()
+				return strings.TrimSpace(string(out)), err
+			}
+			got, err := run(project)
+			if err != nil {
+				t.Fatalf("launch failed: %v\n%s", err, got)
+			}
+			want, err := filepath.EvalSymlinks(project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("provider started in %q, want %q", got, want)
+			}
+
+			// A directory that cannot be entered again ends the launch
+			// instead of starting the provider where the profile left it.
+			gone := filepath.Join(t.TempDir(), "gone")
+			if err := os.Mkdir(gone, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			remove := "rmdir \"" + gone + "\"\ncd \"$HOME\"\n"
+			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte(remove), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := run(gone); err == nil {
+				t.Fatalf("launch from a removed directory ran the provider: %q", out)
 			}
 		})
 	}
