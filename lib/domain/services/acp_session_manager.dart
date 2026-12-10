@@ -6818,6 +6818,9 @@ class _SessionController {
   _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
+  final Queue<({int afterEnqueued, AcpSessionSetupResult setup})>
+  _pendingBridgeSessionSetups =
+      Queue<({int afterEnqueued, AcpSessionSetupResult setup})>();
   // Notifications that were history when they arrived: bridge replay or a
   // session/load in flight. They get no live time.
   final _historicalNotifications = Expando<bool>('historical ACP update');
@@ -8524,8 +8527,10 @@ class _SessionController {
           final notification = _pendingSessionUpdates.removeFirst();
           _sessionUpdatesApplied += 1;
           _applySessionUpdate(notification, toTimeline: false);
+          _drainDueBridgeSessionSetups();
           replayedTail.add(notification);
         }
+        _drainDueBridgeSessionSetups();
       } else {
         _applyReceivedSessionUpdates();
       }
@@ -8933,7 +8938,25 @@ class _SessionController {
         result.sessionId != _key.acpSessionId) {
       return;
     }
+    if (_pendingSessionUpdates.isNotEmpty ||
+        _pendingBridgeSessionSetups.isNotEmpty) {
+      _pendingBridgeSessionSetups.addLast((
+        afterEnqueued: _sessionUpdatesEnqueued,
+        setup: result,
+      ));
+      _scheduleSessionUpdatePump();
+      return;
+    }
     _applySetupResult(result);
+  }
+
+  void _drainDueBridgeSessionSetups() {
+    while (!_disposed &&
+        _pendingBridgeSessionSetups.isNotEmpty &&
+        _pendingBridgeSessionSetups.first.afterEnqueued <=
+            _sessionUpdatesApplied) {
+      _applySetupResult(_pendingBridgeSessionSetups.removeFirst().setup);
+    }
   }
 
   AcpBackgroundWork _effectiveBackgroundWork() => attachment.backgroundWorkFor(
@@ -9836,6 +9859,7 @@ class _SessionController {
     var yieldCount = 0;
     _coalescingSessionUpdateNotifications = true;
     try {
+      _drainDueBridgeSessionSetups();
       while (_sessionUpdatesApplied < targetAppliedCount &&
           _pendingSessionUpdates.isNotEmpty &&
           !_disposed) {
@@ -9849,6 +9873,7 @@ class _SessionController {
           }
           _applySessionUpdate(notification);
           _sessionUpdatesApplied += 1;
+          _drainDueBridgeSessionSetups();
           updateCount += 1;
           unpublishedCount += 1;
           turnCount += 1;
@@ -9890,7 +9915,9 @@ class _SessionController {
         }
       }
       _sessionUpdatePumpFuture = null;
-      if (_pendingSessionUpdates.isNotEmpty && !_disposed) {
+      if ((_pendingSessionUpdates.isNotEmpty ||
+              _pendingBridgeSessionSetups.isNotEmpty) &&
+          !_disposed) {
         _scheduleSessionUpdatePump();
       }
       if (yieldCount > 0) {
@@ -9913,9 +9940,11 @@ class _SessionController {
     final coalescing = _coalescingSessionUpdateNotifications;
     _coalescingSessionUpdateNotifications = true;
     try {
+      _drainDueBridgeSessionSetups();
       while (_pendingSessionUpdates.isNotEmpty) {
         _applySessionUpdate(_pendingSessionUpdates.removeFirst());
         _sessionUpdatesApplied += 1;
+        _drainDueBridgeSessionSetups();
       }
     } finally {
       _coalescingSessionUpdateNotifications = coalescing;
@@ -9947,6 +9976,7 @@ class _SessionController {
       final appliedThroughHighWater =
           _sessionUpdatesApplied == _sessionUpdatesEnqueued &&
           _pendingSessionUpdates.isEmpty &&
+          _pendingBridgeSessionSetups.isEmpty &&
           _sessionUpdatePumpFuture == null;
       if (appliedThroughHighWater) {
         stableTurns += 1;
@@ -13418,6 +13448,7 @@ class _SessionController {
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();
+    _pendingBridgeSessionSetups.clear();
     _sessionUpdatesApplied = _sessionUpdatesEnqueued;
     await _capabilityRequestsSub?.cancel();
     await _transportSub?.cancel();

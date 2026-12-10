@@ -34,16 +34,20 @@ var acpSessionSetupKeys = []string{
 }
 
 type acpStoredSessionSetup struct {
-	fields map[string]json.RawMessage
+	fields            map[string]json.RawMessage
+	modelObservedSeq  uint64
+	modeObservedSeq   uint64
+	configObservedSeq uint64
 }
 
 type acpSessionOptionRequest struct {
-	sessionID string
-	method    string
-	configID  string
-	value     json.RawMessage
-	modelID   string
-	modeID    string
+	sessionID   string
+	method      string
+	configID    string
+	value       json.RawMessage
+	modelID     string
+	modeID      string
+	observedSeq uint64
 }
 
 func isAcpSessionOptionMethod(method string) bool {
@@ -62,6 +66,7 @@ func parseAcpSessionOptionRequest(method string, params json.RawMessage) (acpSes
 	var raw struct {
 		SessionID string          `json:"sessionId"`
 		ConfigID  string          `json:"configId"`
+		ID        string          `json:"id"`
 		Value     json.RawMessage `json:"value"`
 		ModelID   string          `json:"modelId"`
 		ModeID    string          `json:"modeId"`
@@ -72,7 +77,7 @@ func parseAcpSessionOptionRequest(method string, params json.RawMessage) (acpSes
 	req := acpSessionOptionRequest{
 		sessionID: raw.SessionID,
 		method:    method,
-		configID:  strings.TrimSpace(raw.ConfigID),
+		configID:  strings.TrimSpace(cmp.Or(raw.ConfigID, raw.ID)),
 		modelID:   strings.TrimSpace(raw.ModelID),
 		modeID:    strings.TrimSpace(raw.ModeID),
 	}
@@ -194,6 +199,20 @@ func patchAcpObjectStringField(raw json.RawMessage, keys []string, value string)
 	return marshaled, true
 }
 
+func acpConfigOptionItemID(item map[string]json.RawMessage) string {
+	for _, key := range []string{"configId", "id"} {
+		if raw, ok := item[key]; ok {
+			var id string
+			if json.Unmarshal(raw, &id) == nil {
+				if trimmed := strings.TrimSpace(id); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func patchAcpConfigOptionValue(rawOptions json.RawMessage, configID string, value json.RawMessage) (json.RawMessage, bool) {
 	if !acpHasNonEmptyArrayJSON(rawOptions) || configID == "" || !acpHasNonEmptyJSON(value) {
 		return rawOptions, false
@@ -204,8 +223,7 @@ func patchAcpConfigOptionValue(rawOptions json.RawMessage, configID string, valu
 	}
 	changed := false
 	for i := range items {
-		var id string
-		if json.Unmarshal(items[i]["id"], &id) != nil || strings.TrimSpace(id) != configID {
+		if acpConfigOptionItemID(items[i]) != configID {
 			continue
 		}
 		if !bytes.Equal(bytes.TrimSpace(items[i]["currentValue"]), value) {
@@ -318,13 +336,11 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 		if !isSelect(item) {
 			continue
 		}
-		var itemCat, itemID string
+		var itemCat string
 		if rawCat, ok := item["category"]; ok {
 			_ = json.Unmarshal(rawCat, &itemCat)
 		}
-		if rawID, ok := item["id"]; ok {
-			_ = json.Unmarshal(rawID, &itemID)
-		}
+		itemID := acpConfigOptionItemID(item)
 		catMatch := category != "" && strings.EqualFold(strings.TrimSpace(itemCat), category)
 		idMatch := fallbackID != "" && strings.EqualFold(strings.TrimSpace(itemID), fallbackID)
 		if !catMatch && !idMatch {
@@ -382,6 +398,7 @@ func findAcpSelectConfigOptionValues(rawOptions json.RawMessage, category, fallb
 		return nil
 	}
 	var items []struct {
+		ConfigID     string          `json:"configId"`
 		ID           string          `json:"id"`
 		Category     string          `json:"category"`
 		Type         string          `json:"type"`
@@ -410,10 +427,11 @@ func findAcpSelectConfigOptionValues(rawOptions json.RawMessage, category, fallb
 		if val == "" {
 			continue
 		}
+		itemID := strings.TrimSpace(cmp.Or(item.ConfigID, item.ID))
 		if category != "" && strings.EqualFold(strings.TrimSpace(item.Category), category) {
-			byCat = append(byCat, acpSelectConfigCandidate{id: item.ID, value: val})
-		} else if fallbackID != "" && strings.EqualFold(strings.TrimSpace(item.ID), fallbackID) {
-			byID = append(byID, acpSelectConfigCandidate{id: item.ID, value: val})
+			byCat = append(byCat, acpSelectConfigCandidate{id: itemID, value: val})
+		} else if fallbackID != "" && strings.EqualFold(itemID, fallbackID) {
+			byID = append(byID, acpSelectConfigCandidate{id: itemID, value: val})
 		}
 	}
 	return append(byCat, byID...)
@@ -563,6 +581,7 @@ func (b *acpBridge) patchSessionSetupModelLocked(sessionID, modelID string) (acp
 	if raw, ok := entry.fields["configOptions"]; ok {
 		if patched, ok := patchAcpSelectConfigOptionByCategoryOrID(raw, "model", "model", modelID); ok {
 			entry.fields["configOptions"] = patched
+			entry.configObservedSeq++
 			changed = true
 		}
 	}
@@ -590,6 +609,7 @@ func (b *acpBridge) patchSessionSetupModeLocked(sessionID, modeID string) (acpWi
 	if raw, ok := entry.fields["configOptions"]; ok {
 		if patched, ok := patchAcpSelectConfigOptionByCategoryOrID(raw, "mode", "mode", modeID); ok {
 			entry.fields["configOptions"] = patched
+			entry.configObservedSeq++
 			changed = true
 		}
 	}
@@ -603,6 +623,23 @@ func (b *acpBridge) patchSessionSetupModeLocked(sessionID, modeID string) (acpWi
 		return acpWireMessage{}, false
 	}
 	return b.sessionSetupFrameLocked(sessionID, entry)
+}
+
+func (b *acpBridge) sessionSetupObservedSeqLocked(sessionID, method string) uint64 {
+	entry := b.sessionSetups[sessionID]
+	if entry == nil {
+		return 0
+	}
+	switch method {
+	case "session/set_model":
+		return entry.modelObservedSeq
+	case "session/set_mode":
+		return entry.modeObservedSeq
+	case "session/set_config_option":
+		return entry.configObservedSeq
+	default:
+		return 0
+	}
 }
 
 // observeSessionSetupUpdateLocked keeps the retained setup snapshot aligned
@@ -632,7 +669,15 @@ func (b *acpBridge) observeSessionSetupUpdateLocked(sessionID, kind string, para
 	case "config_option_update":
 		if acpIsArrayJSON(notification.Update.ConfigOptions) {
 			entry := b.ensureSessionSetupLocked(sessionID)
-			entry.fields["configOptions"] = slices.Clone(bytes.TrimSpace(notification.Update.ConfigOptions))
+			entry.configObservedSeq++
+			rawOpts := slices.Clone(bytes.TrimSpace(notification.Update.ConfigOptions))
+			entry.fields["configOptions"] = rawOpts
+			if len(findAcpSelectConfigOptionValues(rawOpts, "model", "model")) > 0 {
+				entry.modelObservedSeq++
+			}
+			if len(findAcpSelectConfigOptionValues(rawOpts, "mode", "mode")) > 0 {
+				entry.modeObservedSeq++
+			}
 			syncLegacySetupFromConfigOptions(entry)
 			return b.sessionSetupFrameLocked(sessionID, entry)
 		}
@@ -645,11 +690,15 @@ func (b *acpBridge) observeSessionSetupUpdateLocked(sessionID, kind string, para
 	case "current_model_update":
 		reported := strings.TrimSpace(cmp.Or(notification.Update.CurrentModelID, notification.Update.ModelID))
 		if reported != "" {
+			entry := b.ensureSessionSetupLocked(sessionID)
+			entry.modelObservedSeq++
 			return b.patchSessionSetupModelLocked(sessionID, reported)
 		}
 	case "current_mode_update":
 		reported := strings.TrimSpace(cmp.Or(notification.Update.CurrentModeID, notification.Update.ModeID))
 		if reported != "" {
+			entry := b.ensureSessionSetupLocked(sessionID)
+			entry.modeObservedSeq++
 			return b.patchSessionSetupModeLocked(sessionID, reported)
 		}
 	}
@@ -673,6 +722,7 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 		}
 		if json.Unmarshal(rawResult, &answer) == nil && acpIsArrayJSON(answer.ConfigOptions) {
 			entry := b.ensureSessionSetupLocked(req.sessionID)
+			entry.configObservedSeq++
 			entry.fields["configOptions"] = slices.Clone(bytes.TrimSpace(answer.ConfigOptions))
 			syncLegacySetupFromConfigOptions(entry)
 			var list []json.RawMessage
@@ -686,6 +736,11 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 				b.bumpOptionsUpdateLocked()
 			}
 			return b.sessionSetupFrameLocked(req.sessionID, entry)
+		}
+		// Only synthesize the requested value when no authoritative
+		// config_option_update arrived since the request was sent.
+		if b.sessionSetupObservedSeqLocked(req.sessionID, req.method) != req.observedSeq {
+			return acpWireMessage{}, false
 		}
 		if req.configID != "" && len(req.value) > 0 {
 			if b.sessionOptions != nil {
@@ -712,7 +767,16 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 			}
 		}
 	case "session/set_model":
-		reported := strings.TrimSpace(cmp.Or(parseHandoffSetModelResult(rawResult), req.modelID))
+		explicit := strings.TrimSpace(parseHandoffSetModelResult(rawResult))
+		reported := explicit
+		if reported == "" {
+			// Only fall back to the requested model when no authoritative
+			// current_model_update arrived while this RPC was in flight.
+			if b.sessionSetupObservedSeqLocked(req.sessionID, req.method) != req.observedSeq {
+				return acpWireMessage{}, false
+			}
+			reported = strings.TrimSpace(req.modelID)
+		}
 		if reported != "" {
 			if b.sessionOptions == nil {
 				b.sessionOptions = map[string]handoffSessionOptions{}
@@ -728,7 +792,16 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 			return b.patchSessionSetupModelLocked(req.sessionID, reported)
 		}
 	case "session/set_mode":
-		reported := strings.TrimSpace(cmp.Or(parseHandoffSetModeResult(rawResult), req.modeID))
+		explicit := strings.TrimSpace(parseHandoffSetModeResult(rawResult))
+		reported := explicit
+		if reported == "" {
+			// Only fall back to the requested mode when no authoritative
+			// current_mode_update arrived while this RPC was in flight.
+			if b.sessionSetupObservedSeqLocked(req.sessionID, req.method) != req.observedSeq {
+				return acpWireMessage{}, false
+			}
+			reported = strings.TrimSpace(req.modeID)
+		}
 		if reported != "" {
 			if b.sessionOptions == nil {
 				b.sessionOptions = map[string]handoffSessionOptions{}

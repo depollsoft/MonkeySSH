@@ -896,6 +896,107 @@ void main() {
         );
       },
     );
+
+    test('buffers primed session setup behind pending transcript tail until '
+        'replay_end', () async {
+      final diagnostics = _DecodeDiagnostics();
+      late _TestChannel channel;
+      channel = _TestChannel(
+        onWrite: (value) {
+          if (_decodeFrame(utf8.encode(value))['type'] != 'hello') return;
+          channel.addText(
+            _frame({
+                  'version': 1,
+                  'type': 'hello',
+                  'bridgeId': _bridgeId,
+                  'clientId': _otherBridgeId,
+                  'canSend': true,
+                  'replayMode': 'pending',
+                  'capabilities': [
+                    monkeyMuxAcpSessionSetupCapability,
+                    'transcript_tail',
+                  ],
+                  'bridge': _metadata(nextSequence: 5, pendingRequestCount: 0),
+                }) +
+                _frame({
+                  'version': 1,
+                  'type': 'pending',
+                  'bridgeId': _bridgeId,
+                  'data': {
+                    'jsonrpc': '2.0',
+                    'method': 'session/update',
+                    'params': {
+                      'sessionId': 'session-1',
+                      'update': {
+                        'sessionUpdate': 'config_option_update',
+                        'configOptions': [
+                          {
+                            'id': 'model',
+                            'category': 'model',
+                            'type': 'select',
+                            'currentValue': 'model-a',
+                            'options': [
+                              {'value': 'model-a', 'name': 'Model A'},
+                              {'value': 'model-b', 'name': 'Model B'},
+                            ],
+                          },
+                        ],
+                      },
+                    },
+                  },
+                }) +
+                _frame({
+                  'version': 1,
+                  'type': 'output',
+                  'bridgeId': _bridgeId,
+                  'data': {
+                    'jsonrpc': '2.0',
+                    'method': kAcpBridgeSessionSetupMethod,
+                    'params': {
+                      'sessionId': 'session-1',
+                      'configOptions': [
+                        {
+                          'id': 'model',
+                          'category': 'model',
+                          'type': 'select',
+                          'currentValue': 'model-b',
+                          'options': [
+                            {'value': 'model-a', 'name': 'Model A'},
+                            {'value': 'model-b', 'name': 'Model B'},
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                }) +
+                _frame({
+                  'version': 1,
+                  'type': 'replay_end',
+                  'bridgeId': _bridgeId,
+                  'replayMode': 'pending',
+                }),
+          );
+        },
+      );
+      final client = MockSshClient();
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => channel.session);
+      final transport = _bridgeService(diagnostics: diagnostics).connect(
+        sessionProvider: () async => _sshSession(client),
+        bridgeId: _bridgeId,
+        providerId: 'antigravity',
+        reconnectBackoff: const [],
+      );
+      addTearDown(transport.close);
+      final delivered = <String>[];
+      final sub = transport.incomingFrames.listen((frame) {
+        final method = frame.message['method'];
+        if (method is String) delivered.add(method);
+      });
+      addTearDown(sub.cancel);
+      await _waitUntil(() => delivered.length == 2);
+      expect(delivered, ['session/update', kAcpBridgeSessionSetupMethod]);
+    });
   });
 
   // The MonkeyMux orchestrator builds the same launch for the native ACP

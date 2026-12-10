@@ -480,50 +480,73 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         ..availableBridges.add(bridgeId);
       turnsInFlight = 1;
       onInitialize = (wire) {
-        wire.notify(kAcpBridgeSessionSetupMethod, {
-          'sessionId': sessionId,
-          'modes': {
-            'currentModeId': 'agent',
-            'availableModes': [
-              {'id': 'agent', 'name': 'Agent'},
-              {'id': 'plan', 'name': 'Plan'},
-            ],
-          },
-          'models': {
-            'currentModelId': 'gemini-3-pro',
-            'availableModels': [
-              {'modelId': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
-              {'modelId': 'claude-opus-4', 'name': 'Claude Opus 4'},
-            ],
-          },
-          'configOptions': [
-            {
-              'id': 'model',
-              'name': 'Model',
-              'category': 'model',
-              'type': 'select',
-              'currentValue': 'gemini-3-pro',
-              'options': [
-                {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
-                {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
+        // A stale retained config_option_update arrives right before the
+        // authoritative monkeyssh/session/setup in the same synchronous burst;
+        // deferred session-update pumping must not overwrite setup.
+        wire
+          ..notify('session/update', {
+            'sessionId': sessionId,
+            'update': {
+              'sessionUpdate': 'config_option_update',
+              'configOptions': [
+                {
+                  'id': 'model',
+                  'name': 'Model',
+                  'category': 'model',
+                  'type': 'select',
+                  'currentValue': 'claude-opus-4',
+                  'options': [
+                    {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+                    {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
+                  ],
+                },
               ],
             },
-            {
-              'id': 'approval_mode',
-              'name': 'Approval',
-              'category': 'mode',
-              'type': 'select',
-              'currentValue': 'yolo',
-              'options': [
-                {'value': 'ask', 'name': 'Ask'},
-                {'value': 'yolo', 'name': 'YOLO'},
+          })
+          ..notify(kAcpBridgeSessionSetupMethod, {
+            'sessionId': sessionId,
+            'modes': {
+              'currentModeId': 'agent',
+              'availableModes': [
+                {'id': 'agent', 'name': 'Agent'},
+                {'id': 'plan', 'name': 'Plan'},
               ],
             },
-          ],
-          'availableCommands': [
-            {'name': 'compact', 'description': 'Compact context'},
-          ],
-        });
+            'models': {
+              'currentModelId': 'gemini-3-pro',
+              'availableModels': [
+                {'modelId': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+                {'modelId': 'claude-opus-4', 'name': 'Claude Opus 4'},
+              ],
+            },
+            'configOptions': [
+              {
+                'id': 'model',
+                'name': 'Model',
+                'category': 'model',
+                'type': 'select',
+                'currentValue': 'gemini-3-pro',
+                'options': [
+                  {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+                  {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
+                ],
+              },
+              {
+                'id': 'approval_mode',
+                'name': 'Approval',
+                'category': 'mode',
+                'type': 'select',
+                'currentValue': 'yolo',
+                'options': [
+                  {'value': 'ask', 'name': 'Ask'},
+                  {'value': 'yolo', 'name': 'YOLO'},
+                ],
+              },
+            ],
+            'availableCommands': [
+              {'name': 'compact', 'description': 'Compact context'},
+            ],
+          });
       };
 
       final result = await manager.reconnectSession(

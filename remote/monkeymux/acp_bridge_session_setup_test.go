@@ -585,3 +585,116 @@ func TestAcpBridgeSessionSetupPersistsProviderMetaModesAndEmptyConfigClear(t *te
 		t.Fatalf("metadata-only mode selection = (fast=%v, deep=%v), want (false, true): %s", fastSelected, deepSelected, setupRaw)
 	}
 }
+
+func TestAcpBridgeOptionFallbacksDoNotOverwriteAuthoritativeUpdates(t *testing.T) {
+	bridge := newTestAcpBridge()
+	defer close(bridge.done)
+
+	newReq := json.RawMessage(`{"jsonrpc":"2.0","id":"init-auth","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(newReq))
+	newResp := json.RawMessage(`{"jsonrpc":"2.0","id":"init-auth","result":{` +
+		`"sessionId":"sess-auth-1",` +
+		`"models":{"currentModelId":"haiku","availableModels":[{"modelId":"haiku","name":"Haiku"},{"modelId":"sonnet","name":"Sonnet"},{"modelId":"opus","name":"Opus"}]},` +
+		`"modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"agent","name":"Agent"},{"id":"plan","name":"Plan"}]},` +
+		`"configOptions":[` +
+		`{"id":"model","category":"model","type":"select","currentValue":"haiku","options":[{"value":"haiku","name":"Haiku"},{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]},` +
+		`{"id":"effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}` +
+		`]}}`)
+	if !bridge.publish("output", newResp, "", nil) {
+		t.Fatal("failed to publish session/new response")
+	}
+
+	// 1. Request Opus, provider authoritatively reports Sonnet, then returns {}.
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"m1","method":"session/set_model","params":{"sessionId":"sess-auth-1","modelId":"opus"}}`)))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-auth-1","update":{"sessionUpdate":"current_model_update","currentModelId":"sonnet"}}}`), "", nil) {
+		t.Fatal("failed to publish current_model_update")
+	}
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"m1","result":{}}`), "", nil) {
+		t.Fatal("failed to publish empty set_model response")
+	}
+
+	// 2. Request plan, provider authoritatively reports agent, then returns {}.
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"m2","method":"session/set_mode","params":{"sessionId":"sess-auth-1","modeId":"plan"}}`)))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-auth-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"agent"}}}`), "", nil) {
+		t.Fatal("failed to publish current_mode_update")
+	}
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"m2","result":{}}`), "", nil) {
+		t.Fatal("failed to publish empty set_mode response")
+	}
+
+	// 3. Request effort=high, provider authoritatively reports effort=low, then returns {}.
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"m3","method":"session/set_config_option","params":{"sessionId":"sess-auth-1","configId":"effort","value":"high"}}`)))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-auth-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"haiku","name":"Haiku"},{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]},{"id":"effort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}]}}}`), "", nil) {
+		t.Fatal("failed to publish config_option_update")
+	}
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"m3","result":{}}`), "", nil) {
+		t.Fatal("failed to publish empty set_config_option response")
+	}
+
+	conn, reader, _ := attachSessionSetupTestClient(t, bridge, "phone-auth-check", true, "pending")
+	defer conn.Close()
+	var setupData string
+	for range 12 {
+		frame := readTestAcpFrame(t, reader, conn)
+		if frame.Type == "replay_end" {
+			break
+		}
+		if strings.Contains(string(frame.Data), acpSessionSetupMethod) {
+			setupData = string(frame.Data)
+		}
+	}
+	if !strings.Contains(setupData, `"currentModelId":"sonnet"`) || strings.Contains(setupData, `"currentModelId":"opus"`) {
+		t.Fatalf("fallback overwrote authoritative model: %s", setupData)
+	}
+	if !strings.Contains(setupData, `"currentModeId":"agent"`) || strings.Contains(setupData, `"currentModeId":"plan"`) {
+		t.Fatalf("fallback overwrote authoritative mode: %s", setupData)
+	}
+	if !strings.Contains(setupData, `"currentValue":"low"`) || strings.Contains(setupData, `"currentValue":"high"`) {
+		t.Fatalf("fallback overwrote authoritative config option: %s", setupData)
+	}
+	bridge.mu.Lock()
+	opts := bridge.sessionOptions["sess-auth-1"]
+	bridge.mu.Unlock()
+	if got := opts.modelSpec().current; got != "sonnet" {
+		t.Fatalf("sessionOptions model = %q, want sonnet", got)
+	}
+	if got := opts.modeSpec().current; got != "agent" {
+		t.Fatalf("sessionOptions mode = %q, want agent", got)
+	}
+}
+
+func TestAcpBridgeSessionSetupMatchesV2ConfigIdOptions(t *testing.T) {
+	bridge := newTestAcpBridge()
+	defer close(bridge.done)
+
+	newReq := json.RawMessage(`{"jsonrpc":"2.0","id":"init-v2","method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
+	bridge.trackClientRequest(parseAcpEnvelope(newReq))
+	newResp := json.RawMessage(`{"jsonrpc":"2.0","id":"init-v2","result":{` +
+		`"sessionId":"sess-v2-1",` +
+		`"configOptions":[{"configId":"model","category":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]}]` +
+		`}}`)
+	if !bridge.publish("output", newResp, "", nil) {
+		t.Fatal("failed to publish session/new response")
+	}
+
+	bridge.trackClientRequest(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"set-v2","method":"session/set_config_option","params":{"sessionId":"sess-v2-1","configId":"model","value":"model-b"}}`)))
+	if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"set-v2","result":{}}`), "", nil) {
+		t.Fatal("failed to publish set_config_option response")
+	}
+
+	conn, reader, _ := attachSessionSetupTestClient(t, bridge, "phone-v2-configid", true, "pending")
+	defer conn.Close()
+	var setupData string
+	for range 6 {
+		frame := readTestAcpFrame(t, reader, conn)
+		if frame.Type == "replay_end" {
+			break
+		}
+		if strings.Contains(string(frame.Data), acpSessionSetupMethod) {
+			setupData = string(frame.Data)
+		}
+	}
+	if !strings.Contains(setupData, `"currentValue":"model-b"`) {
+		t.Fatalf("v2 configId option was not patched on empty response: %s", setupData)
+	}
+}
