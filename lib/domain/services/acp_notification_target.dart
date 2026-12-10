@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import '../models/acp_session_keys.dart';
 import '../models/remote_multiplexer.dart';
 import '../models/tmux_state.dart';
@@ -5,14 +7,52 @@ import 'diagnostics_log_service.dart';
 import 'push/push_event.dart';
 import 'ssh_service.dart';
 
-/// Finds the open connection whose MonkeyMux workspace owns a native window.
+/// Resolved live MonkeyMux connection and optional workspace window owning a
+/// native ACP target.
+@immutable
+final class ResolvedAcpNotificationTarget {
+  /// Creates a resolved native ACP navigation target.
+  const ResolvedAcpNotificationTarget({
+    required this.connectionId,
+    this.tmuxSessionName,
+    this.tmuxWindowIndex,
+    this.tmuxWindowId,
+  });
+
+  /// Live SSH connection ID whose MonkeyMux workspace hosts the target.
+  final int connectionId;
+
+  /// MonkeyMux workspace session name, when known.
+  final String? tmuxSessionName;
+
+  /// Matching MonkeyMux window index, when verified from window listing.
+  final int? tmuxWindowIndex;
+
+  /// Matching MonkeyMux window ID, when verified from window listing.
+  final String? tmuxWindowId;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ResolvedAcpNotificationTarget &&
+          connectionId == other.connectionId &&
+          tmuxSessionName == other.tmuxSessionName &&
+          tmuxWindowIndex == other.tmuxWindowIndex &&
+          tmuxWindowId == other.tmuxWindowId;
+
+  @override
+  int get hashCode =>
+      Object.hash(connectionId, tmuxSessionName, tmuxWindowIndex, tmuxWindowId);
+}
+
+/// Finds the open connection and MonkeyMux window owning a native ACP target.
 /// Prefers the connection already showing the chat when several share a
 /// workspace, but verifies window membership before trusting saved focus.
-Future<int?> resolveAcpNotificationConnection({
+Future<ResolvedAcpNotificationTarget?> resolveAcpNotificationTarget({
   required AcpSessionKey target,
   required Iterable<SshSession> sessions,
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
-}) => _resolveNativeAcpConnection(
+}) => _resolveNativeAcpTarget(
   hostId: target.hostId,
   matchesFocus: (session) => session.activeNativeAcpSessionKey == target,
   matchesWindow: (window) =>
@@ -21,6 +61,19 @@ Future<int?> resolveAcpNotificationConnection({
   sessions: sessions,
   listWindows: listWindows,
 );
+
+/// Finds the open connection whose MonkeyMux workspace owns a native window.
+/// Prefers the connection already showing the chat when several share a
+/// workspace, but verifies window membership before trusting saved focus.
+Future<int?> resolveAcpNotificationConnection({
+  required AcpSessionKey target,
+  required Iterable<SshSession> sessions,
+  required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
+}) async => (await resolveAcpNotificationTarget(
+  target: target,
+  sessions: sessions,
+  listWindows: listWindows,
+))?.connectionId;
 
 /// Finds the open connection whose MonkeyMux workspace owns [bridgeId] on
 /// [hostId], preferring one already showing that bridge (and [acpSessionRef]
@@ -31,7 +84,7 @@ Future<int?> resolveAcpBridgeConnection({
   required Iterable<SshSession> sessions,
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
   String? acpSessionRef,
-}) => _resolveNativeAcpConnection(
+}) async => (await _resolveNativeAcpTarget(
   hostId: hostId,
   matchesFocus: (session) {
     final active = session.activeNativeAcpSessionKey;
@@ -48,9 +101,9 @@ Future<int?> resolveAcpBridgeConnection({
       window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
   sessions: sessions,
   listWindows: listWindows,
-);
+))?.connectionId;
 
-Future<int?> _resolveNativeAcpConnection({
+Future<ResolvedAcpNotificationTarget?> _resolveNativeAcpTarget({
   required int hostId,
   required bool Function(SshSession) matchesFocus,
   required bool Function(TmuxWindow) matchesWindow,
@@ -78,8 +131,15 @@ Future<int?> _resolveNativeAcpConnection({
     }
     try {
       final windows = await listWindows(session, workspace);
-      if (windows.any(matchesWindow)) {
-        return session.connectionId;
+      for (final window in windows) {
+        if (matchesWindow(window)) {
+          return ResolvedAcpNotificationTarget(
+            connectionId: session.connectionId,
+            tmuxSessionName: workspace,
+            tmuxWindowIndex: window.index,
+            tmuxWindowId: window.id,
+          );
+        }
       }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
@@ -94,12 +154,20 @@ Future<int?> _resolveNativeAcpConnection({
     return null;
   }).toList();
   for (final lookup in lookups) {
-    final connectionId = await lookup;
-    if (connectionId != null) return connectionId;
+    final resolved = await lookup;
+    if (resolved != null) return resolved;
   }
   for (final session in candidates) {
     if (matchesFocus(session)) {
-      return session.connectionId;
+      final workspace = session.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+          ? session.remoteMuxSessionName
+          : null;
+      return ResolvedAcpNotificationTarget(
+        connectionId: session.connectionId,
+        tmuxSessionName: workspace != null && workspace.isNotEmpty
+            ? workspace
+            : null,
+      );
     }
   }
   return null;

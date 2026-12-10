@@ -441,25 +441,28 @@ final class WaitingOnYouItem {
   AgentLaunchTool? get tool =>
       agentLaunchToolForBuiltinAcpProviderId(key.providerId);
 
-  /// The session's chat, where its pending request is shown.
-  String get chatLocation => buildAgentChatLocation(
+  /// The session inside its owning terminal, where its MonkeyMux window and
+  /// pending request are shown.
+  String get chatLocation => terminalLocation();
+
+  /// The session inside the MonkeyMux window on [connectionId] (when known)
+  /// that hosts its bridge, the same destination a notification tap resolves
+  /// to.
+  String terminalLocation([
+    int? connectionId,
+    String? tmuxSessionName,
+    int? tmuxWindowIndex,
+    String? tmuxWindowId,
+  ]) => buildAgentChatLocation(
     hostId: key.hostId,
     providerId: key.providerId,
     bridgeId: key.bridgeId,
     acpSessionId: key.acpSessionId,
+    connectionId: connectionId,
+    tmuxSessionName: tmuxSessionName,
+    tmuxWindowIndex: tmuxWindowIndex,
+    tmuxWindowId: tmuxWindowId,
   );
-
-  /// The session inside the MonkeyMux window on [connectionId] that hosts its
-  /// bridge, the same destination a notification tap resolves to.
-  String terminalLocation(int connectionId) => Uri(
-    path: '/terminal/${key.hostId}',
-    queryParameters: <String, String>{
-      'connectionId': '$connectionId',
-      acpAgentChatProviderQueryKey: key.providerId,
-      acpAgentChatBridgeQueryKey: key.bridgeId,
-      acpAgentChatSessionQueryKey: key.acpSessionId,
-    },
-  ).toString();
 
   @override
   bool operator ==(Object other) =>
@@ -750,24 +753,30 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
 
 /// Resolves where Open should land for [item].
 ///
-/// A tracked session opens its chat. An untracked one opens inside the
-/// connected MonkeyMux workspace whose window hosts its bridge, found with the
-/// same lookup a notification tap uses; with no such window (a bridge started
-/// outside a workspace), its chat reattaches it directly.
+/// Always opens inside the connected MonkeyMux workspace whose window hosts
+/// [item]'s bridge (whether tracked or untracked), using the same lookup a
+/// notification tap uses. When no live window lookup matches, still opens the
+/// host's terminal route with the native target so the terminal attaches and
+/// selects the MonkeyMux window rather than opening a standalone chat without
+/// the MonkeyMux bar.
 Future<String> resolveWaitingOnYouLocation(
   WaitingOnYouItem item, {
   required Iterable<SshSession> sessions,
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
 }) async {
-  if (item.tracked) return item.chatLocation;
-  final connectionId = await resolveAcpNotificationConnection(
+  final resolved = await resolveAcpNotificationTarget(
     target: item.key,
     sessions: sessions,
     listWindows: listWindows,
   );
-  return connectionId == null
-      ? item.chatLocation
-      : item.terminalLocation(connectionId);
+  return resolved == null
+      ? item.terminalLocation()
+      : item.terminalLocation(
+          resolved.connectionId,
+          resolved.tmuxSessionName,
+          resolved.tmuxWindowIndex,
+          resolved.tmuxWindowId,
+        );
 }
 
 /// Agent identities on [session]'s host whose reported allowance is low.

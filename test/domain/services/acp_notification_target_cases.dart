@@ -258,5 +258,44 @@ void registerAcpNotificationTargetTests() {
       expect(queried, [2]);
       expect(result, 2);
     });
+
+    test(
+      'resolveAcpNotificationTarget returns connection, workspace, and window',
+      () async {
+        final result = await resolveAcpNotificationTarget(
+          target: target,
+          sessions: [connection(1), connection(2)],
+          listWindows: (session, workspace) async =>
+              session.connectionId == 2 ? [window] : [],
+        );
+        expect(
+          result,
+          const ResolvedAcpNotificationTarget(
+            connectionId: 2,
+            tmuxSessionName: 'workspace-2',
+            tmuxWindowIndex: 2,
+            tmuxWindowId: '@3',
+          ),
+        );
+      },
+    );
+
+    test('resolveAcpNotificationTarget falls back to saved focus workspace when lookup fails', () async {
+      final result = await resolveAcpNotificationTarget(
+        target: target,
+        sessions: [
+          connection(1),
+          connection(2)..activeNativeAcpSessionKey = target,
+        ],
+        listWindows: (_, _) async => throw StateError('Disconnected'),
+      );
+      expect(
+        result,
+        const ResolvedAcpNotificationTarget(
+          connectionId: 2,
+          tmuxSessionName: 'workspace-2',
+        ),
+      );
+    });
   });
 }

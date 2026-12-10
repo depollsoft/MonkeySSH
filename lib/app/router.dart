@@ -12,7 +12,6 @@ import '../domain/services/local_notification_service.dart';
 import '../domain/services/port_forward_browser_service.dart';
 import '../domain/services/push/push_event.dart';
 import '../domain/services/telemetry_service.dart';
-import '../presentation/screens/agent_chat_screen.dart';
 import '../presentation/screens/app_review_demo_screen.dart';
 import '../presentation/screens/auth_setup_screen.dart';
 import '../presentation/screens/home_screen.dart';
@@ -85,110 +84,10 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/terminal/:hostId',
         name: Routes.terminal,
-        pageBuilder: (context, state) {
-          final hostId = int.tryParse(state.pathParameters['hostId'] ?? '');
-          final connectionId = int.tryParse(
-            state.uri.queryParameters['connectionId'] ?? '',
-          );
-          final initialTmuxSessionName =
-              state.uri.queryParameters['tmuxSession'];
-          final initialTmuxWindowIndex = int.tryParse(
-            state.uri.queryParameters['tmuxWindow'] ?? '',
-          );
-          final initialTmuxWindowId = state.uri.queryParameters['tmuxWindowId'];
-          final initiallyExpandTmuxWindows =
-              state.uri.queryParameters['expandTmux'] == '1';
-          final initiallyShowKeyboard =
-              state.uri.queryParameters['showKeyboard'] == '1';
-          final pasteDemoImage =
-              state.uri.queryParameters['pasteDemoImage'] == '1';
-          final linkTap = state.uri.queryParameters[appLinkTapQueryKey];
-          final startPresetAgent =
-              state.uri.queryParameters[appLinkPresetRunQueryKey] == '1';
-          if (hostId == null) {
-            return _buildTerminalPage(
-              state: state,
-              child: const Scaffold(
-                body: Center(child: Text('Invalid host ID')),
-              ),
-            );
-          }
-          final providerId =
-              state.uri.queryParameters[acpAgentChatProviderQueryKey];
-          final bridgeId =
-              state.uri.queryParameters[acpAgentChatBridgeQueryKey];
-          final sessionId =
-              state.uri.queryParameters[acpAgentChatSessionQueryKey];
-          final rawSessionRef =
-              state.uri.queryParameters[acpAgentChatSessionRefQueryKey];
-          final initialNativeAcpSessionKey =
-              providerId != null &&
-                  providerId.isNotEmpty &&
-                  bridgeId != null &&
-                  bridgeId.isNotEmpty &&
-                  sessionId != null &&
-                  sessionId.isNotEmpty
-              ? AcpSessionKey.of(
-                  hostId: hostId,
-                  providerId: providerId,
-                  bridgeId: bridgeId,
-                  acpSessionId: sessionId,
-                )
-              : null;
-          final initialNativeAcpBridgeId =
-              initialNativeAcpSessionKey == null &&
-                  bridgeId != null &&
-                  isValidMonkeyMuxAcpBridgeId(bridgeId)
-              ? bridgeId
-              : null;
-          final initialNativeAcpSessionRef =
-              initialNativeAcpBridgeId != null &&
-                  rawSessionRef != null &&
-                  isValidPushSessionRef(rawSessionRef)
-              ? rawSessionRef
-              : null;
-          return _buildTerminalPage(
-            state: state,
-            child: TerminalScreen(
-              key: ValueKey<Object>(
-                Object.hash(
-                  hostId,
-                  connectionId,
-                  initialTmuxSessionName,
-                  initialTmuxWindowIndex,
-                  initialTmuxWindowId,
-                  initialNativeAcpSessionKey,
-                  initialNativeAcpBridgeId,
-                  initialNativeAcpSessionRef,
-                  state.uri.queryParameters['notificationTap'],
-                  linkTap,
-                  startPresetAgent,
-                  initiallyExpandTmuxWindows,
-                  initiallyShowKeyboard,
-                  pasteDemoImage,
-                ),
-              ),
-              hostId: hostId,
-              connectionId: connectionId,
-              initialNativeAcpSessionKey: initialNativeAcpSessionKey,
-              initialNativeAcpBridgeId: initialNativeAcpBridgeId,
-              initialNativeAcpSessionRef: initialNativeAcpSessionRef,
-              initialTmuxSessionName: initialTmuxSessionName,
-              initialTmuxWindowIndex: initialTmuxWindowIndex,
-              initialTmuxWindowId: initialTmuxWindowId,
-              initialTmuxWindowRequiresVisibleSession:
-                  state.uri.queryParameters['notificationTap'] != null ||
-                  linkTap != null,
-              openedFromNotification:
-                  state.uri.queryParameters['notificationTap'] != null,
-              openedFromLink: linkTap != null,
-              startPresetAgent: startPresetAgent,
-              initiallyExpandTmuxWindows: initiallyExpandTmuxWindows,
-              initiallyShowKeyboard: initiallyShowKeyboard,
-              pasteDemoImage: pasteDemoImage,
-            ),
-          );
-        },
+        pageBuilder: (context, state) => _buildTerminalRoutePage(
+          state: state,
+          hostId: int.tryParse(state.pathParameters['hostId'] ?? ''),
+        ),
       ),
       GoRoute(
         path: '/hosts',
@@ -293,18 +192,9 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             );
           }
-          return _buildSlideUpPage<void>(
-            state: state,
-            child: AgentChatScreen(
-              key: ValueKey<String>(
-                'agent-chat:$hostId:$providerId:$bridgeId:$acpSessionId',
-              ),
-              hostId: hostId,
-              providerId: providerId,
-              bridgeId: bridgeId,
-              acpSessionId: acpSessionId,
-            ),
-          );
+          // Native chats always open embedded inside their owning terminal so
+          // the MonkeyMux bar and connection controls are never lost.
+          return _buildTerminalRoutePage(state: state, hostId: hostId);
         },
       ),
       GoRoute(
@@ -461,6 +351,105 @@ HomeScreenTab _homeScreenTabFromRoute(String? tab) => switch (tab) {
   'snippets' => HomeScreenTab.snippets,
   _ => HomeScreenTab.hosts,
 };
+
+_LiveMaterialPage<void> _buildTerminalRoutePage({
+  required GoRouterState state,
+  required int? hostId,
+}) {
+  final connectionId = int.tryParse(
+    state.uri.queryParameters['connectionId'] ?? '',
+  );
+  final initialTmuxSessionName = state.uri.queryParameters['tmuxSession'];
+  final initialTmuxWindowIndex = int.tryParse(
+    state.uri.queryParameters['tmuxWindow'] ?? '',
+  );
+  final initialTmuxWindowId = state.uri.queryParameters['tmuxWindowId'];
+  final initiallyExpandTmuxWindows =
+      state.uri.queryParameters['expandTmux'] == '1';
+  final initiallyShowKeyboard =
+      state.uri.queryParameters['showKeyboard'] == '1';
+  final pasteDemoImage = state.uri.queryParameters['pasteDemoImage'] == '1';
+  final linkTap = state.uri.queryParameters[appLinkTapQueryKey];
+  final startPresetAgent =
+      state.uri.queryParameters[appLinkPresetRunQueryKey] == '1';
+  if (hostId == null) {
+    return _buildTerminalPage(
+      state: state,
+      child: const Scaffold(body: Center(child: Text('Invalid host ID'))),
+    );
+  }
+  final providerId = state.uri.queryParameters[acpAgentChatProviderQueryKey];
+  final bridgeId = state.uri.queryParameters[acpAgentChatBridgeQueryKey];
+  final sessionId = state.uri.queryParameters[acpAgentChatSessionQueryKey];
+  final rawSessionRef =
+      state.uri.queryParameters[acpAgentChatSessionRefQueryKey];
+  final initialNativeAcpSessionKey =
+      providerId != null &&
+          providerId.isNotEmpty &&
+          bridgeId != null &&
+          bridgeId.isNotEmpty &&
+          sessionId != null
+      ? AcpSessionKey.of(
+          hostId: hostId,
+          providerId: providerId,
+          bridgeId: bridgeId,
+          acpSessionId: sessionId,
+        )
+      : null;
+  final initialNativeAcpBridgeId =
+      initialNativeAcpSessionKey == null &&
+          bridgeId != null &&
+          isValidMonkeyMuxAcpBridgeId(bridgeId)
+      ? bridgeId
+      : null;
+  final initialNativeAcpSessionRef =
+      initialNativeAcpBridgeId != null &&
+          rawSessionRef != null &&
+          isValidPushSessionRef(rawSessionRef)
+      ? rawSessionRef
+      : null;
+  return _buildTerminalPage(
+    state: state,
+    child: TerminalScreen(
+      key: ValueKey<Object>(
+        Object.hash(
+          hostId,
+          connectionId,
+          initialTmuxSessionName,
+          initialTmuxWindowIndex,
+          initialTmuxWindowId,
+          initialNativeAcpSessionKey,
+          initialNativeAcpBridgeId,
+          initialNativeAcpSessionRef,
+          state.uri.queryParameters['notificationTap'],
+          linkTap,
+          startPresetAgent,
+          initiallyExpandTmuxWindows,
+          initiallyShowKeyboard,
+          pasteDemoImage,
+        ),
+      ),
+      hostId: hostId,
+      connectionId: connectionId,
+      initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+      initialNativeAcpBridgeId: initialNativeAcpBridgeId,
+      initialNativeAcpSessionRef: initialNativeAcpSessionRef,
+      initialTmuxSessionName: initialTmuxSessionName,
+      initialTmuxWindowIndex: initialTmuxWindowIndex,
+      initialTmuxWindowId: initialTmuxWindowId,
+      initialTmuxWindowRequiresVisibleSession:
+          state.uri.queryParameters['notificationTap'] != null ||
+          linkTap != null,
+      openedFromNotification:
+          state.uri.queryParameters['notificationTap'] != null,
+      openedFromLink: linkTap != null,
+      startPresetAgent: startPresetAgent,
+      initiallyExpandTmuxWindows: initiallyExpandTmuxWindows,
+      initiallyShowKeyboard: initiallyShowKeyboard,
+      pasteDemoImage: pasteDemoImage,
+    ),
+  );
+}
 
 _LiveMaterialPage<void> _buildTerminalPage({
   required GoRouterState state,

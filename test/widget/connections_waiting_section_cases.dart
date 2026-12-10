@@ -284,6 +284,7 @@ void registerWidgetConnectionsWaitingSectionTests() {
         windows.complete([
           TmuxWindow(
             index: 2,
+            id: '@5',
             name: 'agent',
             isActive: false,
             nativeAcpBridgeId: item.key.bridgeId,
@@ -291,12 +292,51 @@ void registerWidgetConnectionsWaitingSectionTests() {
           ),
         ]);
         await tester.pumpAndSettle();
-        expect(opened, [item.terminalLocation(20)]);
+        expect(opened, [item.terminalLocation(20, 'mmux', 2, '@5')]);
         expect(
           find.byKey(const ValueKey('waiting-on-you-opening')),
           findsNothing,
         );
       });
+
+      testWidgets(
+        'tracked sessions also resolve and open inside the hosting workspace',
+        (tester) async {
+          stubWindows();
+          final trackedItem = _item(reason: AttentionReason.input);
+          final opened = <String>[];
+          await tester.pumpWidget(
+            _harness(
+              items: [trackedItem],
+              opened: opened,
+              monkeyMux: monkeyMux,
+            ),
+          );
+          await tester.tap(_chevron);
+          await tester.pump();
+          expect(
+            find.byKey(const ValueKey('waiting-on-you-opening')),
+            findsOneWidget,
+          );
+
+          windows.complete([
+            TmuxWindow(
+              index: 1,
+              id: '@2',
+              name: 'agent',
+              isActive: false,
+              nativeAcpBridgeId: trackedItem.key.bridgeId,
+              nativeAcpProviderId: trackedItem.key.providerId,
+            ),
+          ]);
+          await tester.pumpAndSettle();
+          expect(opened, [trackedItem.terminalLocation(20, 'mmux', 1, '@2')]);
+          expect(
+            find.byKey(const ValueKey('waiting-on-you-opening')),
+            findsNothing,
+          );
+        },
+      );
 
       testWidgets('does not open after the user navigated away', (
         tester,
