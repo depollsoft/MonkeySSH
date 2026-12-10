@@ -893,6 +893,27 @@ void main() {
     );
   });
 
+  // The MonkeyMux orchestrator builds the same launch for the native ACP
+  // windows it opens (orchestratorPosixLaunchPrefix); its Go test reads the
+  // same fixture, so a change here has to be made there too.
+  test('starts every POSIX provider command with the shared launch prefix', () {
+    final fixture = jsonDecode(
+      File('remote/monkeymux/testdata/acp_posix_launch_prefix.json')
+          .readAsStringSync(),
+    ) as Map<String, Object?>;
+    final prefix = fixture['posixLaunchPrefix']! as String;
+
+    final command = buildMonkeyMuxAcpProviderCommand(const [
+      '/usr/local/bin/claude-agent-acp',
+    ], isWindows: false);
+
+    expect(command, startsWith(prefix));
+    expect(
+      command.substring(prefix.length),
+      "exec '/usr/local/bin/claude-agent-acp'",
+    );
+  });
+
   test('quotes exact provider argv on POSIX and Windows', () {
     final posix = buildMonkeyMuxAcpProviderCommand(const [
       'copilot',
