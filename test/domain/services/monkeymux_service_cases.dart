@@ -3094,6 +3094,183 @@ void registerDomainServicesMonkeymuxServiceTests() {
       );
     }
 
+    group('MonkeyMuxService.setHostOrchestratorMcp', () {
+      setUpAll(() {
+        registerFallbackValue(Uint8List(0));
+        registerFallbackValue(SshExecPriority.normal);
+      });
+
+      test('discovers newest compatible installed helper when bundled install '
+          'requires confirmation', () async {
+        final home = await Directory.systemTemp.createTemp(
+          'monkeymux orch helper ',
+        );
+        addTearDown(() => home.delete(recursive: true));
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 925);
+
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenThrow(const MonkeyMuxInstallConfirmationRequiredException());
+
+        // Install an older incompatible helper (0.1.290), two compatible
+        // helpers (0.1.300 and 0.1.305), and a symlinked 0.1.310 that must
+        // be ignored.
+        final binaries = {
+          '0.1.290': '0.1.290',
+          '0.1.300': '0.1.300',
+          '0.1.305': '0.1.305',
+        };
+        for (final entry in binaries.entries) {
+          final helper = File(
+            '${home.path}/.monkeyssh/bin/monkeymux/${entry.key}/linux-amd64/monkeymux',
+          );
+          await helper.parent.create(recursive: true);
+          await helper.writeAsString(
+            '#!/bin/sh\n'
+            'if [ "\$1" = version ]; then printf "%s\\n" "${entry.value}"; '
+            'exit 0; fi\n'
+            'if [ "\$1" = set-orchestrator-mcp ]; then exit 0; fi\n'
+            'exit 1\n',
+          );
+          final chmod = await Process.run('chmod', ['700', helper.path]);
+          expect(chmod.exitCode, 0);
+        }
+        final symlinkDir = Directory(
+          '${home.path}/.monkeyssh/bin/monkeymux/0.1.310/linux-amd64',
+        );
+        await symlinkDir.create(recursive: true);
+        await Link('${symlinkDir.path}/monkeymux').create(
+          '${home.path}/.monkeyssh/bin/monkeymux/0.1.305/linux-amd64/monkeymux',
+        );
+
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              commands.add(command);
+              final result = await Process.run(
+                '/bin/sh',
+                ['-c', command],
+                environment: {'HOME': home.path},
+              );
+              return _buildOutputSession(
+                result.stdout as String,
+                exitCode: result.exitCode,
+              );
+            });
+
+        final updated = await MonkeyMuxService(installer: installer)
+            .setHostOrchestratorMcp(session, enabled: false);
+
+        expect(updated, isTrue);
+        expect(commands, hasLength(2));
+        expect(
+          commands.last,
+          "'${home.path}/.monkeyssh/bin/monkeymux/0.1.305/linux-amd64/monkeymux' "
+          'set-orchestrator-mcp off',
+        );
+      }, skip: Platform.isWindows);
+
+      test('returns false when bundled install requires confirmation and only '
+          'incompatible helpers exist', () async {
+        final home = await Directory.systemTemp.createTemp(
+          'monkeymux orch old ',
+        );
+        addTearDown(() => home.delete(recursive: true));
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 926);
+
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenThrow(const MonkeyMuxInstallConfirmationRequiredException());
+
+        final helper = File(
+          '${home.path}/.monkeyssh/bin/monkeymux/0.1.290/linux-amd64/monkeymux',
+        );
+        await helper.parent.create(recursive: true);
+        await helper.writeAsString('#!/bin/sh\nprintf "0.1.290\\n"\n');
+        expect((await Process.run('chmod', ['700', helper.path])).exitCode, 0);
+
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              commands.add(command);
+              final result = await Process.run(
+                '/bin/sh',
+                ['-c', command],
+                environment: {'HOME': home.path},
+              );
+              return _buildOutputSession(
+                result.stdout as String,
+                exitCode: result.exitCode,
+              );
+            });
+
+        final updated = await MonkeyMuxService(installer: installer)
+            .setHostOrchestratorMcp(session, enabled: false);
+
+        expect(updated, isFalse);
+        expect(commands, hasLength(1));
+        expect(commands.single, isNot(contains('set-orchestrator-mcp')));
+      }, skip: Platform.isWindows);
+
+      test('discovers compatible installed Windows helper when bundled install '
+          'requires confirmation', () async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 927);
+
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenThrow(const MonkeyMuxInstallConfirmationRequiredException());
+
+        const winOlder =
+            r'C:\Users\dev user\.monkeyssh\bin\monkeymux\0.1.290\windows-amd64\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\monkeymux.exe';
+        const winCompat =
+            r'C:\Users\dev user\.monkeyssh\bin\monkeymux\0.1.300\windows-amd64\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\monkeymux.exe';
+        const winNewer =
+            r'C:\Users\dev user\.monkeyssh\bin\monkeymux\0.1.304\windows-amd64\cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\monkeymux.exe';
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              commands.add(command);
+              if (commands.length == 1) {
+                return _buildOutputSession(
+                  '__monkeymux_orch_helper__:0.1.290\t$winOlder\n'
+                  '__monkeymux_orch_helper__:0.1.300\t$winCompat\n'
+                  '__monkeymux_orch_helper__:0.1.304\t$winNewer\n',
+                  exitCode: 0,
+                );
+              }
+              return _buildOutputSession('', exitCode: 0);
+            });
+
+        final updated = await MonkeyMuxService(installer: installer)
+            .setHostOrchestratorMcp(session, enabled: false);
+
+        expect(updated, isTrue);
+        expect(commands, hasLength(2));
+        expect(commands.first, startsWith('powershell '));
+        expect(commands.last, '"$winNewer" set-orchestrator-mcp off');
+      });
+    });
+
     group('MonkeyMuxService.installedHelperVersion', () {
       setUpAll(() => registerFallbackValue(Uint8List(0)));
 
@@ -3534,7 +3711,7 @@ SshSession _buildSession(SSHClient client, {int connectionId = 1}) =>
     );
 
 /// Builds an exec session that emits [output] on stdout and then closes.
-SSHSession _buildOutputSession(String output) {
+SSHSession _buildOutputSession(String output, {int? exitCode}) {
   final session = _MockExecSession();
   final stdinSink = _MockByteSink();
   when(stdinSink.close).thenAnswer((_) async {});
@@ -3544,6 +3721,7 @@ SSHSession _buildOutputSession(String output) {
   when(() => session.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());
   when(() => session.done).thenAnswer((_) async {});
   when(() => session.stdin).thenAnswer((_) => stdinSink);
+  when(() => session.exitCode).thenReturn(exitCode);
   when(session.close).thenAnswer((_) {});
   return session;
 }

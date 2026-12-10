@@ -720,8 +720,11 @@ func (s *muxServer) sendOrchestratorPushNotify(request controlMessage) controlRe
 			continue
 		}
 		job.admittedAt = now
-		if notifier.deliverWithRetries(job, nil) == pushResultSent {
+		switch notifier.deliverWithRetries(job, nil) {
+		case pushResultSent:
 			res.DeliveredDevices++
+		case pushResultRateLimited:
+			res.RateLimited++
 		}
 	}
 

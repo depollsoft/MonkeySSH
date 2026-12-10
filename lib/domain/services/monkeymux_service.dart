@@ -25,6 +25,7 @@ import 'remote_multiplexer_service.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'tmux_service.dart';
+import 'windows_remote_powershell.dart';
 
 part 'monkeymux_service_acp_stream.dart';
 part 'monkeymux_service_demo.dart';
@@ -75,21 +76,32 @@ const monkeyMuxOrchestratorMcpCapability = 'orchestrator-mcp-v1';
 /// and `set-orchestrator-mcp on|off`.
 const _monkeyMuxMinOrchestratorMcpVersion = (0, 1, 300);
 
-/// Whether a MonkeyMux helper reporting [version] supports the
-/// `--orchestrator-mcp` CLI flag and `set-orchestrator-mcp` subcommand.
-bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
+(int, int, int)? _parseMonkeyMuxSemver(String? version) {
   final trimmed = version?.trim();
-  if (trimmed == null || trimmed.isEmpty) return false;
+  if (trimmed == null || trimmed.isEmpty) return null;
+  if (!_monkeyMuxHelperVersionPattern.hasMatch(trimmed)) return null;
   final parts = trimmed.split('.');
-  if (parts.length < 3) return false;
+  if (parts.length < 3) return null;
   final major = int.tryParse(parts[0]);
   final minor = int.tryParse(parts[1]);
   final patch = int.tryParse(parts[2].split(RegExp('[^0-9]')).first);
-  if (major == null || minor == null || patch == null) return false;
-  final (minMajor, minMinor, minPatch) = _monkeyMuxMinOrchestratorMcpVersion;
-  if (major != minMajor) return major > minMajor;
-  if (minor != minMinor) return minor > minMinor;
-  return patch >= minPatch;
+  if (major == null || minor == null || patch == null) return null;
+  return (major, minor, patch);
+}
+
+int _compareMonkeyMuxSemver((int, int, int) a, (int, int, int) b) {
+  if (a.$1 != b.$1) return a.$1.compareTo(b.$1);
+  if (a.$2 != b.$2) return a.$2.compareTo(b.$2);
+  return a.$3.compareTo(b.$3);
+}
+
+/// Whether a MonkeyMux helper reporting [version] supports the
+/// `--orchestrator-mcp` CLI flag and `set-orchestrator-mcp` subcommand.
+bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
+  final parsed = _parseMonkeyMuxSemver(version);
+  if (parsed == null) return false;
+  return _compareMonkeyMuxSemver(parsed, _monkeyMuxMinOrchestratorMcpVersion) >=
+      0;
 }
 
 /// Capability advertised by MonkeyMux servers that support atomic in-place
@@ -2220,25 +2232,33 @@ class MonkeyMuxService
   /// workspace (for example after detaching to the login shell or opening a
   /// native ACP chat directly).
   ///
-  /// Only uses an already-installed MonkeyMux helper without triggering an
-  /// upload, and returns `false` when MonkeyMux is not installed or is older
-  /// than the minimum orchestrator-capable version.
+  /// Only uses an already-installed compatible MonkeyMux helper without
+  /// triggering an upload (including older compatible helpers when the bundled
+  /// payload has not been uploaded yet after an app update), and returns
+  /// `false` when no compatible MonkeyMux helper is installed.
   Future<bool> setHostOrchestratorMcp(
     SshSession session, {
     required bool enabled,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) return false;
-    final MonkeyMuxInstallation installation;
+    MonkeyMuxInstallation? installation;
     try {
-      installation = await _installer.ensureInstalled(
+      final ensured = await _installer.ensureInstalled(
         session,
         priority: priority,
       );
+      if (monkeyMuxVersionSupportsOrchestratorMcp(ensured.version)) {
+        installation = ensured;
+      }
     } on MonkeyMuxInstallException {
-      return false;
+      installation = null;
     }
-    if (!monkeyMuxVersionSupportsOrchestratorMcp(installation.version)) {
+    installation ??= await _findInstalledOrchestratorHelper(
+      session,
+      priority: priority,
+    );
+    if (installation == null) {
       return false;
     }
     final command =
@@ -2270,6 +2290,167 @@ class MonkeyMuxService
       );
     }
     return true;
+  }
+
+  /// Discovers and validates the newest already-installed MonkeyMux helper
+  /// binary that supports `set-orchestrator-mcp`, without requiring the
+  /// currently bundled payload to be installed.
+  Future<MonkeyMuxInstallation?> _findInstalledOrchestratorHelper(
+    SshSession session, {
+    required SshExecPriority priority,
+  }) async {
+    const helperMarker = '__monkeymux_orch_helper__:';
+    final isWindows = session.remoteIsWindows;
+    final command = isWindows
+        ? buildWindowsPowerShellCommand(
+            powerShellUtf8OutputScript(
+              r"$root=Join-Path $env:USERPROFILE '.monkeyssh\bin\monkeymux'; "
+              r'if(Test-Path -LiteralPath $root){ '
+              r'$ri=Get-Item -LiteralPath $root -Force; '
+              r'if(-not ($ri.Attributes -band [IO.FileAttributes]::ReparsePoint)){ '
+              r'$dirs=Get-ChildItem -LiteralPath $root -Directory -Force | '
+              r'Where-Object{-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}; '
+              r'foreach($v in $dirs){ '
+              r'$plats=Get-ChildItem -LiteralPath $v.FullName -Directory -Force | '
+              r'Where-Object{-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}; '
+              r'foreach($p in $plats){ '
+              r'$bins=@(); '
+              r"$d=Join-Path $p.FullName 'monkeymux.exe'; "
+              r'if(Test-Path -LiteralPath $d -PathType Leaf){$bins+=Get-Item -LiteralPath $d -Force} '
+              r'$shas=Get-ChildItem -LiteralPath $p.FullName -Directory -Force | '
+              r'Where-Object{-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}; '
+              r'foreach($s in $shas){ '
+              r"$n=Join-Path $s.FullName 'monkeymux.exe'; "
+              r'if(Test-Path -LiteralPath $n -PathType Leaf){$bins+=Get-Item -LiteralPath $n -Force} '
+              '} '
+              r'foreach($b in $bins){ '
+              r'if($b.Attributes -band [IO.FileAttributes]::ReparsePoint){continue} '
+              r'$ver=(& $b.FullName version 2>$null | Select-Object -First 1); '
+              r'if($ver){$vt=$ver.ToString().Trim(); '
+              r'if($vt){[void]$__flOut.Append("__monkeymux_orch_helper__:$vt`t$($b.FullName)`n")}} '
+              '} } } } }',
+            ),
+          )
+        : r'root="$HOME/.monkeyssh/bin/monkeymux"; '
+              r'[ -d "$root" ] && [ ! -L "$root" ] || exit 0; '
+              r'for helper in "$root"/*/*/monkeymux; do '
+              r'plat=${helper%/*}; verdir=${plat%/*}; '
+              r'[ -f "$helper" ] && [ -x "$helper" ] && [ ! -L "$helper" ] '
+              r'&& [ ! -L "$plat" ] && [ ! -L "$verdir" ] || continue; '
+              r'ver=$("$helper" version 2>/dev/null | head -n 1); '
+              r'[ -n "$ver" ] || continue; '
+              r'''printf '__monkeymux_orch_helper__:%s\t%s\n' "$ver" "$helper"; '''
+              'done';
+    try {
+      return await session.runQueuedExec(() {
+        ((int, int, int), MonkeyMuxInstallation)? best;
+        return _readHelperLines<MonkeyMuxInstallation>(
+          session,
+          command,
+          operation: 'orchestrator_helper_discovery',
+          onLine: (line) {
+            final parsed = _parseDiscoveredOrchestratorHelperLine(
+              line,
+              marker: helperMarker,
+              isWindows: isWindows,
+            );
+            if (parsed != null &&
+                (best == null ||
+                    _compareMonkeyMuxSemver(parsed.$1, best!.$1) > 0)) {
+              best = parsed;
+            }
+            return const (done: false, value: null);
+          },
+          onIncomplete: () => best?.$2,
+        );
+      }, priority: priority);
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'monkeymux.status',
+        'installed_orchestrator_helper_unavailable',
+        fields: {
+          'connectionId': session.connectionId,
+          'errorType': error.runtimeType,
+        },
+      );
+      return null;
+    }
+  }
+
+  static ((int, int, int), MonkeyMuxInstallation)?
+  _parseDiscoveredOrchestratorHelperLine(
+    String line, {
+    required String marker,
+    required bool isWindows,
+  }) {
+    if (!line.startsWith(marker)) return null;
+    final payload = line.substring(marker.length);
+    final tabIndex = payload.indexOf('\t');
+    if (tabIndex <= 0) return null;
+    final version = payload.substring(0, tabIndex).trim();
+    final semver = _parseMonkeyMuxSemver(version);
+    if (semver == null ||
+        _compareMonkeyMuxSemver(semver, _monkeyMuxMinOrchestratorMcpVersion) <
+            0) {
+      return null;
+    }
+    final executablePath = payload.substring(tabIndex + 1).replaceAll('\r', '');
+    if (executablePath.isEmpty ||
+        executablePath.contains('\x00') ||
+        executablePath.contains('\n')) {
+      return null;
+    }
+    if (!isWindows) {
+      if (!executablePath.startsWith('/')) return null;
+      final parts = executablePath.split('/');
+      if (parts.length < 6 ||
+          parts.contains('..') ||
+          parts.last != 'monkeymux' ||
+          parts[parts.length - 4] != 'monkeymux' ||
+          parts[parts.length - 5] != 'bin' ||
+          parts[parts.length - 6] != '.monkeyssh') {
+        return null;
+      }
+      final platform = parts[parts.length - 2];
+      if (platform.isEmpty || platform == '.') return null;
+      return (
+        semver,
+        MonkeyMuxInstallation(
+          executablePath: executablePath,
+          platform: platform,
+          version: version,
+        ),
+      );
+    }
+    if (!RegExp(r'^[A-Za-z]:\\').hasMatch(executablePath)) return null;
+    final parts = executablePath.split(r'\');
+    if (parts.length < 6 ||
+        parts.contains('..') ||
+        parts.last.toLowerCase() != 'monkeymux.exe') {
+      return null;
+    }
+    String? platform;
+    if (parts.length >= 7 &&
+        parts[parts.length - 5].toLowerCase() == 'monkeymux' &&
+        parts[parts.length - 6].toLowerCase() == 'bin' &&
+        parts[parts.length - 7].toLowerCase() == '.monkeyssh') {
+      platform = parts[parts.length - 3];
+    } else if (parts[parts.length - 4].toLowerCase() == 'monkeymux' &&
+        parts[parts.length - 5].toLowerCase() == 'bin' &&
+        parts[parts.length - 6].toLowerCase() == '.monkeyssh') {
+      platform = parts[parts.length - 2];
+    }
+    if (platform == null || !platform.toLowerCase().startsWith('windows-')) {
+      return null;
+    }
+    return (
+      semver,
+      MonkeyMuxInstallation(
+        executablePath: executablePath,
+        platform: platform,
+        version: version,
+      ),
+    );
   }
 
   /// Sends a push notification control operation (`push_register`,

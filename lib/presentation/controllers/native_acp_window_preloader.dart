@@ -238,6 +238,19 @@ class NativeAcpWindowPreloader {
     _awaitingSession.remove(identity);
   }
 
+  void _deferAwaitingSession((String, String, String?) identity) {
+    _awaitingSession.add(identity);
+    final attempt = _unidentifiedAttempts[identity] ?? 0;
+    if (attempt < _unidentifiedRetryDelays.length) {
+      _unidentifiedAttempts[identity] = attempt + 1;
+      _retryAfter[identity] = _clock().add(_unidentifiedRetryDelays[attempt]);
+    } else {
+      _retryAfter.remove(identity);
+      _unidentifiedAttempts.remove(identity);
+      _handled.add(identity);
+    }
+  }
+
   void _cancelRetryTimer() {
     _retryTimer?.cancel();
     _retryTimer = null;
@@ -396,6 +409,13 @@ class NativeAcpWindowPreloader {
         'preload_list_failed',
         fields: {'hostId': hostId, 'errorType': error.runtimeType},
       );
+      if (_isCurrent(generation)) {
+        for (final target in candidates) {
+          if (_retryAfter.containsKey(target.identity)) {
+            _deferAwaitingSession(target.identity);
+          }
+        }
+      }
       return false;
     }
     if (!_isCurrent(generation)) return false;
@@ -503,19 +523,8 @@ class NativeAcpWindowPreloader {
         // `initialize` and `session/new` finish. Defer with bounded backoff
         // instead of skipping it permanently; a subsequent window update with
         // a session id or title wakes it sooner.
-        _awaitingSession.add(identity);
-        final attempt = _unidentifiedAttempts[identity] ?? 0;
-        if (attempt < _unidentifiedRetryDelays.length) {
-          _unidentifiedAttempts[identity] = attempt + 1;
-          _retryAfter[identity] = _clock().add(
-            _unidentifiedRetryDelays[attempt],
-          );
-          _scheduleRetryTimer();
-        } else {
-          _retryAfter.remove(identity);
-          _unidentifiedAttempts.remove(identity);
-          _handled.add(identity);
-        }
+        _deferAwaitingSession(identity);
+        _scheduleRetryTimer();
       } else {
         _handled.add(identity);
       }

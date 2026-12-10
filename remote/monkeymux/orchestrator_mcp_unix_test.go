@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1689,6 +1690,81 @@ func TestOrchestratorNotifyUserRecentSessionsResizeAndIncrementalRead(t *testing
 	secondOut := client.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"since_cursor":%q}`, win.id, firstRead.Cursor)))
 	if secondOut.IsError || !strings.Contains(secondOut.Text, `"unchanged": true`) {
 		t.Fatalf("expected unchanged terminal read, got %s", secondOut.Text)
+	}
+}
+
+func TestOrchestratorNotifyUserCountsDeliveryRateLimit(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	server, socket := startOrchestratorTestServer(t, "orch-429")
+
+	endpoint := newPushTestEndpoint(t, http.StatusTooManyRequests)
+	notifier := newPushNotifier()
+	notifier.endpoint = endpoint.server.URL
+	notifier.sleep = func(time.Duration) {}
+	server.push = notifier
+	t.Cleanup(notifier.inflight.Wait)
+
+	device := newPushTestDevice(t, 1)
+	regResp := server.pushControlResponse(controlMessage{
+		ID:   "reg-429",
+		Type: "push_register",
+		Push: &pushControlRequest{
+			DeviceID:  device.record.DeviceID,
+			Ticket:    device.record.Ticket,
+			PublicKey: device.record.PublicKey,
+			HostRef:   device.record.HostRef,
+		},
+	})
+	if regResp.Status != "ok" || regResp.Type != "push_registered" {
+		t.Fatalf("push_register failed: %+v", regResp)
+	}
+
+	client := newOrchestratorClient(socket, "orch-429", "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Delivery-time HTTP 429 must be reported as rate_limited with rateLimited=1,
+	// not failed with rateLimited=0.
+	firstOut := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Rate limited delivery","kind":"finished"}`))
+	if firstOut.IsError {
+		t.Fatalf("notify_user failed: %s", firstOut.Text)
+	}
+	var parsed struct {
+		Status           string `json:"status"`
+		DeliveredDevices int    `json:"deliveredDevices"`
+		RateLimited      int    `json:"rateLimited"`
+	}
+	if err := json.Unmarshal([]byte(firstOut.Text), &parsed); err != nil {
+		t.Fatalf("unmarshal notify_user response: %v (%s)", err, firstOut.Text)
+	}
+	if parsed.Status != pushResultRateLimited || parsed.DeliveredDevices != 0 || parsed.RateLimited != 1 {
+		t.Fatalf("expected delivery-time rate_limited (delivered=0, rateLimited=1), got %+v (%s)", parsed, firstOut.Text)
+	}
+	if got := len(endpoint.received()); got != 1 {
+		t.Fatalf("expected 1 push delivery attempt, got %d", got)
+	}
+
+	// The HTTP 429 activated backoff, so an immediate follow-up is also rate-limited
+	// locally without sending another request to the endpoint.
+	secondOut := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Blocked by backoff","kind":"finished"}`))
+	if secondOut.IsError {
+		t.Fatalf("second notify_user failed: %s", secondOut.Text)
+	}
+	parsed = struct {
+		Status           string `json:"status"`
+		DeliveredDevices int    `json:"deliveredDevices"`
+		RateLimited      int    `json:"rateLimited"`
+	}{}
+	if err := json.Unmarshal([]byte(secondOut.Text), &parsed); err != nil {
+		t.Fatalf("unmarshal second notify_user response: %v (%s)", err, secondOut.Text)
+	}
+	if parsed.Status != pushResultRateLimited || parsed.DeliveredDevices != 0 || parsed.RateLimited != 1 {
+		t.Fatalf("expected backoff rate_limited, got %+v (%s)", parsed, secondOut.Text)
+	}
+	if got := len(endpoint.received()); got != 1 {
+		t.Fatalf("expected backoff to suppress second HTTP request, got %d requests", got)
 	}
 }
 
