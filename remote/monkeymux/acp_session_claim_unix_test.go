@@ -121,6 +121,18 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 		second.BridgeID != first.BridgeID || second.WindowID != first.WindowID {
 		t.Fatalf("second start = %#v, want the first one's bridge and window", second)
 	}
+	// That device has yet to attach. The first, giving the bridge up as one
+	// nobody uses, does not stop it meanwhile.
+	previousWait := acpStopUnattachedWait
+	acpStopUnattachedWait = 50 * time.Millisecond
+	stopped, err := stopAcpBridgeIfUnattached(first.BridgeID)
+	acpStopUnattachedWait = previousWait
+	if err != nil || stopped {
+		t.Fatalf("stop of a bridge a start was answered with = %v, %v, want it spared", stopped, err)
+	}
+	if info, err := acpBridgeStatus(first.BridgeID); err != nil || info.State != "running" {
+		t.Fatalf("status = %#v, %v, want the bridge running", info, err)
+	}
 	// Another session, and a new chat, get agents of their own.
 	other := start("other", "session-2")
 	fresh := start("fresh", "")

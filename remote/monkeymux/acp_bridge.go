@@ -324,13 +324,16 @@ type acpBridge struct {
 	// ackedReplayKeepBytes overrides acpAckedReplayKeepBytes when positive (used by tests).
 	ackedReplayKeepBytes int
 	clients              map[string]*acpBridgeClient
-	writerClientID       string
-	writerLastInput      time.Time
-	acceptedByClient     map[string]acpAcceptedInputs
-	acceptedOrder        []string
-	lastWriterLabel      string
-	lastWriterToken      string
-	leaseEverHeld        bool
+	// expectedClientUntil is when the bridge stops waiting for a client a
+	// start was answered with; see expectClient.
+	expectedClientUntil time.Time
+	writerClientID      string
+	writerLastInput     time.Time
+	acceptedByClient    map[string]acpAcceptedInputs
+	acceptedOrder       []string
+	lastWriterLabel     string
+	lastWriterToken     string
+	leaseEverHeld       bool
 	// Shared attach state; see acp_shared_attach.go. directed maps the keys
 	// of provider requests one device serves to that device, resourceOwners
 	// the terminals and MCP connections to the device that created them,
@@ -760,6 +763,44 @@ func requestAcpBridgeStop(id string) error {
 		Type:    "command",
 		Command: "stop",
 	})
+}
+
+// acpExpectClientCommand tells a bridge that a start was answered with it, so
+// a client is about to attach.
+const acpExpectClientCommand = "expect_client"
+
+// acpExpectedClientGrace is how long a bridge a start was answered with
+// counts as in use before the client has attached: the answer travels to the
+// app, which then opens the attach.
+var acpExpectedClientGrace = 30 * time.Second
+
+// requestAcpBridgeExpectClient tells the bridge a start is about to be
+// answered with it, and reports whether the bridge is still there to join.
+func requestAcpBridgeExpectClient(id string) bool {
+	conn, err := dialAcpBridge(id)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
+		return false
+	}
+	if err := writeAcpWireFrame(conn, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    "command",
+		Command: acpExpectClientCommand,
+	}); err != nil {
+		return false
+	}
+	answer, err := readAcpWireFrame(bufio.NewReader(conn))
+	return err == nil && acpBridgeExpectsClient(answer)
+}
+
+// acpBridgeExpectsClient reads a bridge's answer to acpExpectClientCommand.
+// Only a bridge that says it is stopping cannot be joined. One from before
+// the command existed answers with an error, and still runs the session.
+func acpBridgeExpectsClient(answer acpWireMessage) bool {
+	return answer.Type != "stopping"
 }
 
 // requestAcpBridgeStopUnattached asks the bridge to stop unless a client is
@@ -3290,6 +3331,16 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		b.handleOrchestratorWatchCommand(conn, message)
 	case acpOrchestratorSetPolicyCommand:
 		b.handleOrchestratorSetPolicyCommand(conn, message)
+	case acpExpectClientCommand:
+		answer := "stopping"
+		if b.expectClient() {
+			answer = "expecting"
+		}
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     answer,
+			BridgeID: b.id,
+		})
 	case "stop":
 		if message.Unattached && !b.claimUnattachedStop() {
 			_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -4254,16 +4305,31 @@ func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 		now.Sub(b.lastActivity) >= acpIdleTimeout
 }
 
-// claimUnattachedStop reports whether no client is attached, and if so marks
-// the bridge stopped at once: a client that attaches before stop has run
-// finds a bridge that is stopping, not an agent about to be taken from it.
+// claimUnattachedStop reports whether no client is attached or about to be,
+// and if so marks the bridge stopped at once: a client that attaches before
+// stop has run finds a bridge that is stopping, not an agent about to be
+// taken from it, and a start is no longer answered with this bridge.
 func (b *acpBridge) claimUnattachedStop() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.clients) > 0 {
+	if len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil) {
 		return false
 	}
 	b.state = "stopped"
+	return true
+}
+
+// expectClient notes that a start is being answered with this bridge, whose
+// client has yet to attach, and reports whether the bridge still runs. Until
+// that client could have attached, a stop that spares an attached client
+// spares the bridge too.
+func (b *acpBridge) expectClient() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state != "running" {
+		return false
+	}
+	b.expectedClientUntil = b.clock().Add(acpExpectedClientGrace)
 	return true
 }
 

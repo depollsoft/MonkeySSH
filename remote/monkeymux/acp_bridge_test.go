@@ -356,8 +356,30 @@ func TestStopAcpBridgeIfUnattachedSparesABridgeWithAClient(t *testing.T) {
 	// With no client, the bridge counts as stopped from the moment it is
 	// asked: a client that attaches before the stop has run does not find
 	// an agent that is about to be taken from it.
-	if idle := newTestAcpBridge(); !idle.claimUnattachedStop() || idle.snapshot().State != "stopped" {
+	idle := newTestAcpBridge()
+	clock := newTestLeaseClock(idle)
+	// A start was answered with it, and that device has yet to attach.
+	if !idle.expectClient() || idle.claimUnattachedStop() || idle.snapshot().State != "running" {
+		t.Fatalf("a bridge a start was answered with is %s, want it spared", idle.snapshot().State)
+	}
+	clock.Advance(acpExpectedClientGrace - time.Second)
+	if idle.claimUnattachedStop() {
+		t.Fatal("the bridge stopped before the expected client could attach")
+	}
+	// It never came.
+	clock.Advance(time.Second)
+	if !idle.claimUnattachedStop() || idle.snapshot().State != "stopped" {
 		t.Fatalf("an unattached bridge asked to stop is %s, want stopped", idle.snapshot().State)
+	}
+	// A start is not answered with a bridge that is stopping. One from
+	// before it could be asked still runs the session.
+	if idle.expectClient() {
+		t.Fatal("a stopping bridge took a client")
+	}
+	for answer, want := range map[string]bool{"expecting": true, "stopping": false, "error": true} {
+		if got := acpBridgeExpectsClient(acpWireMessage{Type: answer}); got != want {
+			t.Errorf("a bridge that answers %q can be joined = %v, want %v", answer, got, want)
+		}
 	}
 	// Nothing is left to stop, which is no failure.
 	if stopping, err := stopAcpBridgeIfUnattached(bridge.id); err != nil || !stopping {

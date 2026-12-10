@@ -147,7 +147,11 @@ func findAcpBridgeForSession(providerID string, sessionID string, except string)
 			found = &info
 		}
 	}
-	if found == nil {
+	// The start is answered with this bridge, and its client attaches after.
+	// The bridge is told, so the device that started it does not stop it
+	// meanwhile as one nobody uses. A bridge that has stopped since it gave
+	// its status is not one to join.
+	if found == nil || !requestAcpBridgeExpectClient(found.ID) {
 		return acpBridgeInfo{}, false
 	}
 	return *found, true

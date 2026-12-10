@@ -102,6 +102,12 @@ uses it for a bridge it started and then gave up, because a start by another
 device may have been answered with that bridge meanwhile. A bridge left
 running with no client stops by itself once idle.
 
+A start that is answered with a running bridge first tells that bridge
+(`expect_client`). The bridge then counts as in use for 30 seconds, which
+gives the client time to attach, so `stop --unattached` spares it. A bridge
+that is already stopping says so, and the start gets a new agent. A bridge
+from before 0.1.302 does not know the command and is joined as before.
+
 Each bridge holds an exclusive lock on `monkeymux-acp-ID.alive` beside its
 socket while it runs, and the OS drops that lock when the process ends. `stop`
 also succeeds for a bridge that already exited, and `gc` clears what it left,
