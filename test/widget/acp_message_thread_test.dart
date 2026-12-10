@@ -4089,6 +4089,7 @@ void main() {
     expect(find.text('needle inside second queued'), findsNothing);
 
     final match = searchAcpTranscript(entries, 'needle').matches.single;
+    expect(match.childKey, 'q2');
     await tester.pumpWidget(
       wrap(
         AcpMessageThread(
@@ -4105,6 +4106,284 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('needle inside second queued'), findsOneWidget);
   });
+
+  testWidgets('expanding a large pasted text block in a queued stack renders bounded '
+      'virtual chunks and collapses cleanly', (tester) async {
+    final hugePaste = List.generate(
+      105,
+      (index) =>
+          '2026-12-09T18:55:$index DEBUG queued.diagnostics payload_line_$index',
+    ).join('\n');
+    expect(hugePaste.length, greaterThan(kAcpTextVirtualChunkChars * 3));
+    final chunks = splitAcpTextForVirtualization(hugePaste);
+    expect(chunks.length, greaterThanOrEqualTo(3));
+
+    final entries = <AcpTimelineEntry>[
+      AcpUserPromptEntry(
+        id: 'q1',
+        localMessageId: 'local-1',
+        queued: true,
+        parts: [
+          const AcpTextPart('Check this diagnostics dump'),
+          AcpTextPart(hugePaste),
+        ],
+      ),
+      AcpUserPromptEntry(
+        id: 'q2',
+        localMessageId: 'local-2',
+        queued: true,
+        parts: const [AcpTextPart('Then run the migration')],
+      ),
+    ];
+
+    await tester.pumpWidget(
+      wrap(
+        SizedBox(
+          width: 360,
+          height: 460,
+          child: AcpMessageThread(
+            entries: entries,
+            onSteerQueuedPrompt: (_) {},
+            onEditQueuedPrompt: (_) {},
+            onCancelQueuedPrompt: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Expand the queued stack; the large paste stays collapsed by default.
+    await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('acp-user-text-toggle-q1-1')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('payload_line_104'), findsNothing);
+
+    // Expand the large paste: stack transitions to sliver-virtualized chunks
+    // so distant tail lines are not built until scrolled into view.
+    await tester.tap(find.byKey(const ValueKey('acp-user-text-toggle-q1-1')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(AcpQueuedPromptStackHeaderSegment), findsOneWidget);
+    expect(find.byKey(const ValueKey('q1-user-p1')), findsOneWidget);
+    expect(
+      find.byKey(ValueKey('q1-user-p1-${chunks.length - 1}')),
+      findsNothing,
+    );
+    expect(find.textContaining('payload_line_104'), findsNothing);
+
+    // Scroll down to the last chunk and collapse via the footer button.
+    final footerFinder = find.byKey(
+      const ValueKey('acp-user-text-collapse-footer-q1-1'),
+    );
+    await tester.scrollUntilVisible(
+      footerFinder,
+      300,
+      maxScrolls: 80,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump();
+    expect(find.textContaining('payload_line_104'), findsOneWidget);
+    expect(find.text('Then run the migration'), findsOneWidget);
+
+    await tester.tap(footerFinder);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('payload_line_104'), findsNothing);
+    expect(find.byType(AcpQueuedPromptStack), findsOneWidget);
+    expect(find.text('Check this diagnostics dump'), findsOneWidget);
+
+    // Re-expand the large paste, then collapse the whole stack via header.
+    await tester.tap(find.byKey(const ValueKey('acp-user-text-toggle-q1-1')));
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpQueuedPromptStackHeaderSegment), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpQueuedPromptStack), findsOneWidget);
+    expect(find.byType(AcpQueuedPromptStackHeaderSegment), findsNothing);
+    expect(find.text('Then run the migration'), findsNothing);
+  });
+
+  testWidgets(
+    'transcript search inside a large pasted queued prompt opens the stack '
+    'and expands only the matching text block',
+    (tester) async {
+      final hugePaste = List.generate(
+        180,
+        (index) =>
+            '2026-12-09T18:55:$index DEBUG queued.search filler_line_$index',
+      ).join('\n');
+      final secondPaste = [
+        for (var i = 0; i < 23; i++) 'queued tail $i',
+        'needle_in_queued_second_paste',
+      ].join('\n');
+      expect(hugePaste.length, greaterThan(kAcpTextVirtualChunkChars));
+      expect(secondPaste.length, lessThan(kAcpTextVirtualChunkChars));
+      expect(shouldCollapseAcpUserText(secondPaste), isTrue);
+
+      final entries = <AcpTimelineEntry>[
+        AcpUserPromptEntry(
+          id: 'q1',
+          localMessageId: 'local-1',
+          queued: true,
+          parts: const [AcpTextPart('First queued message')],
+        ),
+        AcpUserPromptEntry(
+          id: 'q2',
+          localMessageId: 'local-2',
+          queued: true,
+          parts: [
+            const AcpTextPart('Queued prompt intro'),
+            AcpTextPart(hugePaste),
+            AcpTextPart(secondPaste),
+          ],
+        ),
+      ];
+
+      final part2Match = searchAcpTranscript(
+        entries,
+        'needle_in_queued_second_paste',
+      ).matches.single;
+      final hugeMatch = searchAcpTranscript(
+        entries,
+        'filler_line_179',
+      ).matches.single;
+      expect(part2Match.childKey, 'q2-user-p2');
+      expect(hugeMatch.childKey, startsWith('q2-user-p1-'));
+
+      // Revealing the line-count-only paste opens the stack and expands part 2
+      // while leaving huge part 1 collapsed.
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            width: 360,
+            height: 360,
+            child: AcpMessageThread(
+              entries: entries,
+              searchFocus: AcpThreadSearchFocus(
+                entryIndex: part2Match.entryIndex,
+                childKey: part2Match.childKey,
+                entryId: part2Match.entryId,
+                serial: 1,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('needle_in_queued_second_paste'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('filler_line_179'), findsNothing);
+
+      // Revealing a match deep inside the oversized paste virtualizes and
+      // scrolls directly to the matching chunk.
+      await tester.pumpWidget(
+        wrap(
+          SizedBox(
+            width: 360,
+            height: 360,
+            child: AcpMessageThread(
+              entries: entries,
+              searchFocus: AcpThreadSearchFocus(
+                entryIndex: hugeMatch.entryIndex,
+                childKey: hugeMatch.childKey,
+                entryId: hugeMatch.entryId,
+                serial: 2,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey(hugeMatch.childKey)), findsOneWidget);
+      expect(find.textContaining('filler_line_179'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'queued compact resource chip retains Copy path action and 48px touch '
+    'targets',
+    (tester) async {
+      String? clipboardText;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            final args = call.arguments as Map<dynamic, dynamic>;
+            clipboardText = args['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      AcpResourceRef? opened;
+      AcpResourceRef? copied;
+      const resource = AcpResourceRef(
+        name: 'trace.log',
+        uri: 'file:///tmp/trace.log',
+        mimeType: 'text/plain',
+      );
+
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'q-res',
+                localMessageId: 'local-res',
+                queued: true,
+                parts: const [
+                  AcpTextPart('Inspect attached trace'),
+                  AcpResourcePart(resource),
+                ],
+              ),
+            ],
+            onOpenResource: (ref) => opened = ref,
+            onCopyResource: (ref) => copied = ref,
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
+      await tester.pumpAndSettle();
+
+      final openInkWell = find.ancestor(
+        of: find.text('trace.log'),
+        matching: find.byType(InkWell),
+      );
+      expect(openInkWell, findsOneWidget);
+      expect(tester.getSize(openInkWell).height, greaterThanOrEqualTo(48));
+      expect(tester.getSize(openInkWell).width, greaterThanOrEqualTo(48));
+
+      final copyTooltip = findTooltip('Copy path');
+      expect(copyTooltip, findsOneWidget);
+      final copyInkWell = find.descendant(
+        of: copyTooltip,
+        matching: find.byType(InkWell),
+      );
+      expect(copyInkWell, findsOneWidget);
+      expect(tester.getSize(copyInkWell).height, greaterThanOrEqualTo(48));
+      expect(tester.getSize(copyInkWell).width, greaterThanOrEqualTo(48));
+
+      await tester.tap(openInkWell);
+      await tester.pump();
+      expect(opened, resource);
+
+      await tester.tap(copyInkWell);
+      await tester.pump();
+      expect(clipboardText, 'file:///tmp/trace.log');
+      expect(copied, resource);
+    },
+  );
 
   testWidgets('dispatches each entry type', (tester) async {
     await tester.pumpWidget(

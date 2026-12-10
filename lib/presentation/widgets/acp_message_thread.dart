@@ -541,14 +541,35 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
   }
 
+  bool _anyQueuedEntryHasExpandedVirtualText() => widget.entries.any(
+    (entry) =>
+        entry is AcpUserPromptEntry &&
+        entry.queued &&
+        hasExpandedVirtualAcpUserText(entry, _expandedActivities),
+  );
+
+  void _setQueuedStackExpanded(bool expanded) {
+    if (_queuedStackExpanded == expanded) return;
+    setState(() {
+      _queuedStackExpanded = expanded;
+      if (_anyQueuedEntryHasExpandedVirtualText()) {
+        _refreshTranscriptDisclosure();
+      }
+    });
+    _scheduleStickyUpdate();
+    if (expanded && _followsContentEnd()) {
+      _scheduleTailAnchor(reset: true);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _settledBottomInset = widget.bottomOverlayInset;
-    _syncThreadChildren();
     if (_hasEditingQueuedPrompt()) {
       _queuedStackExpanded = true;
     }
+    _syncThreadChildren();
     _controller.addListener(_scheduleStickyUpdate);
     _scheduleStickyUpdate();
     _scheduleTailAnchor(reset: true);
@@ -561,10 +582,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   @override
   void didUpdateWidget(covariant AcpMessageThread oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _syncThreadChildren();
+    var openedStackForEdit = false;
     if (widget.editingQueuedMessageId != oldWidget.editingQueuedMessageId &&
-        _hasEditingQueuedPrompt()) {
+        _hasEditingQueuedPrompt() &&
+        !_queuedStackExpanded) {
       _queuedStackExpanded = true;
+      openedStackForEdit = true;
+    }
+    final synced = _syncThreadChildren();
+    if (!synced &&
+        openedStackForEdit &&
+        _anyQueuedEntryHasExpandedVirtualText()) {
+      _refreshTranscriptDisclosure();
     }
     if (oldWidget.bottomOverlayInset != widget.bottomOverlayInset) {
       _requestBottomInsetCorrection();
@@ -607,8 +636,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _refreshTranscriptDisclosure();
       _notifyExpandedActivitiesChanged();
     } else if (root is AcpUserPromptEntry) {
-      if (root.queued) {
+      var stackOpened = false;
+      if (root.queued && !_queuedStackExpanded) {
         _queuedStackExpanded = true;
+        stackOpened = true;
       }
       var expanded = false;
       for (final key in acpUserPromptExpansionKeysForChildKey(
@@ -617,8 +648,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       )) {
         if (_expandedActivities.add(key)) expanded = true;
       }
-      if (expanded) {
+      if (expanded ||
+          (stackOpened && _anyQueuedEntryHasExpandedVirtualText())) {
         _refreshTranscriptDisclosure();
+      }
+      if (expanded) {
         _notifyExpandedActivitiesChanged();
       }
     }
@@ -712,12 +746,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     super.dispose();
   }
 
-  void _syncThreadChildren() {
+  bool _syncThreadChildren() {
     final nextSplit = widget.unreadDivider?.entryIndex;
     final entriesChanged =
         !identical(_threadEntries, widget.entries) ||
         _splitBeforeEntryIndex != nextSplit;
-    if (!entriesChanged) return;
+    if (!entriesChanged) return false;
     final previousEntries = _threadEntries;
     final previousSplit = _splitBeforeEntryIndex;
     final previousAnchor = _scrollAnchor;
@@ -741,7 +775,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _rebuildForwardIndexes();
       _rebuildEarlierIndexes();
       _reportScrollAnchor();
-      return;
+      return true;
     }
 
     if (widget.shrinkWrap) {
@@ -752,6 +786,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         startEntryIndex: 0,
         splitBeforeEntryIndex: nextSplit,
         expandedActivities: _expandedActivities,
+        queuedStackExpanded: _queuedStackExpanded,
       );
       _earlierChildren.clear();
       _earlierNextEntryIndex = 0;
@@ -760,7 +795,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _rebuildForwardIndexes();
       _rebuildEarlierIndexes();
       _reportScrollAnchor();
-      return;
+      return true;
     }
 
     if (previousAnchor != null) {
@@ -778,6 +813,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           startEntryIndex: runStart,
           splitBeforeEntryIndex: nextSplit,
           expandedActivities: _expandedActivities,
+          queuedStackExpanded: _queuedStackExpanded,
         );
         final splitAt = _resolveAnchorSplit(
           tailChildren,
@@ -811,11 +847,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         }
         _rebuildForwardIndexes();
         _reportScrollAnchor();
-        return;
+        return true;
       }
     }
 
     _initializeAnchor(nextSplit);
+    return true;
   }
 
   void _initializeAnchor(int? nextSplit) {
@@ -838,6 +875,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           startEntryIndex: runStart,
           splitBeforeEntryIndex: nextSplit,
           expandedActivities: _expandedActivities,
+          queuedStackExpanded: _queuedStackExpanded,
         );
         final splitAt = _resolveAnchorSplit(
           tailChildren,
@@ -861,6 +899,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         widget.entries,
         splitBeforeEntryIndex: nextSplit,
         expandedActivities: _expandedActivities,
+        queuedStackExpanded: _queuedStackExpanded,
       );
       final splitAt = (tail.children.length - tail.initialVisibleChildren)
           .clamp(0, tail.children.length);
@@ -880,6 +919,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         startEntryIndex: 0,
         splitBeforeEntryIndex: nextSplit,
         expandedActivities: _expandedActivities,
+        queuedStackExpanded: _queuedStackExpanded,
       );
       _resetEarlierHistory(preAnchorFromRun: const [], nextEntryIndex: 0);
     }
@@ -922,7 +962,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       if (existing.keyValue != expected.keyValue ||
           !identical(existing.entry, expected.entry) ||
           existing.markdown != expected.markdown ||
-          existing.userPartCount != expected.userPartCount) {
+          existing.userPartCount != expected.userPartCount ||
+          existing.queuedStackSegment != expected.queuedStackSegment) {
         return false;
       }
     }
@@ -947,6 +988,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             endEntryIndex: nextEntryIndex,
             splitBeforeEntryIndex: _splitBeforeEntryIndex,
             expandedActivities: _expandedActivities,
+            queuedStackExpanded: _queuedStackExpanded,
           );
     _rebuildEarlierIndexes();
     if (materializeThroughEntryId != null && _earlierNextEntryIndex > 0) {
@@ -969,6 +1011,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       startEntryIndex: runStart,
       splitBeforeEntryIndex: _splitBeforeEntryIndex,
       expandedActivities: _expandedActivities,
+      queuedStackExpanded: _queuedStackExpanded,
     );
     final anchorEntryIndex = anchor == null
         ? runStart
@@ -1119,6 +1162,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             await _scrollEntryIntoView(
               entryIndex,
               childKey: partChildKey,
+              groupedEntryId: entry.queued ? entry.id : null,
               topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
             );
           }
@@ -1300,6 +1344,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       endEntryIndex: previousEnd,
       splitBeforeEntryIndex: _splitBeforeEntryIndex,
       expandedActivities: _expandedActivities,
+      queuedStackExpanded: _queuedStackExpanded,
     );
     final built = buildAcpThreadChildren(
       widget.entries,
@@ -1307,6 +1352,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       endEntryIndex: previousEnd,
       splitBeforeEntryIndex: _splitBeforeEntryIndex,
       expandedActivities: _expandedActivities,
+      queuedStackExpanded: _queuedStackExpanded,
     );
     _earlierNextEntryIndex = runStart;
     _estimatedUnmaterializedEarlierChildren = runStart == 0
@@ -2555,14 +2601,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       content = AcpQueuedPromptStack(
         entries: groupEntries,
         expanded: _queuedStackExpanded,
-        onExpandedChanged: (expanded) {
-          if (_queuedStackExpanded == expanded) return;
-          setState(() => _queuedStackExpanded = expanded);
-          _scheduleStickyUpdate();
-          if (expanded && _followsContentEnd()) {
-            _scheduleTailAnchor(reset: true);
-          }
-        },
+        onExpandedChanged: _setQueuedStackExpanded,
         revealEntryId: matchingEntryId,
         revealToken: matchingEntryId != null ? focus!.serial : null,
         onSteer: widget.onSteerQueuedPrompt,
@@ -2600,6 +2639,65 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         toggleFocusNodeForPart: (queuedEntry, partIndex) =>
             _userPromptToggleFocusNode(queuedEntry.id, partIndex),
       );
+    } else if (threadChild.queuedStackSegment case final segment?) {
+      if (segment.kind == AcpQueuedStackSegmentKind.header) {
+        content = AcpQueuedPromptStackHeaderSegment(
+          entries: segment.groupEntries,
+          steeringMessageId: widget.steeringMessageId,
+          editingMessageId: widget.editingQueuedMessageId,
+          onCollapse: () => _setQueuedStackExpanded(false),
+        );
+      } else {
+        final queuedEntry = entry as AcpUserPromptEntry;
+        content = AcpQueuedPromptStackItemSegment(
+          entry: queuedEntry,
+          index: segment.itemIndex,
+          totalCount: segment.groupEntries.length,
+          paintBottom: segment.paintBottom,
+          isFirstSegment: segment.isFirstSegmentOfItem,
+          isLastSegment: segment.isLastSegmentOfItem,
+          steering:
+              widget.steeringMessageId != null &&
+              widget.steeringMessageId == queuedEntry.localMessageId,
+          editing:
+              widget.editingQueuedMessageId != null &&
+              widget.editingQueuedMessageId == queuedEntry.localMessageId,
+          highlighted: focus != null && focus.childKey == threadChild.keyValue,
+          parts: threadChild.userParts,
+          partSourceIndex: threadChild.userPartSourceIndex,
+          textChunkIndex: threadChild.userTextChunkIndex,
+          textChunkCount: threadChild.userTextChunkCount,
+          segmentIndex: threadChild.userPartIndex,
+          segmentCount: threadChild.userPartCount,
+          continuesPreviousText: threadChild.userContinuesPreviousText,
+          continuesIntoNextText: threadChild.userContinuesIntoNextText,
+          onSteer: widget.onSteerQueuedPrompt,
+          steerEnabled: widget.canSteerQueuedPrompt,
+          onEdit: widget.onEditQueuedPrompt,
+          onCancel: widget.onCancelQueuedPrompt,
+          imageResolver: widget.imageResolver,
+          onTapImage: widget.onTapImage,
+          onOpenResource: widget.onOpenResource,
+          onCopyResource: widget.onCopyResource,
+          onCopyText: widget.entryActions?.onCopy,
+          onTapPath: acpPathTapHandler(widget.onTapLink),
+          expandedPartIndices: _expandedUserPromptPartIndices(queuedEntry),
+          onTogglePartExpanded:
+              (
+                partIndex, {
+                bool scrollToEntryOnCollapse = false,
+                bool restoreFocus = false,
+              }) => _toggleUserPromptPart(
+                queuedEntry,
+                threadChild.entryIndex,
+                partIndex,
+                scrollToEntryOnCollapse: scrollToEntryOnCollapse,
+                restoreFocus: restoreFocus,
+              ),
+          toggleFocusNodeForPart: (partIndex) =>
+              _userPromptToggleFocusNode(queuedEntry.id, partIndex),
+        );
+      }
     } else if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
         entry: entry,
@@ -2735,7 +2833,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final entryActions = widget.entryActions;
     if (entryActions == null ||
         row.entry is AcpSubagentTranscriptEntry ||
-        row.isQueuedGroup) {
+        row.isQueuedGroup ||
+        row.isQueuedStackSegment) {
       return null;
     }
     if (!row.isLastChildOfEntry(_expandedActivities)) return null;

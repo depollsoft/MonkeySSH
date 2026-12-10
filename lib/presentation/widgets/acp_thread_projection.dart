@@ -2,6 +2,8 @@
 
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show immutable, listEquals;
+
 import '../models/acp_timeline.dart';
 import 'acp_markdown_virtualization.dart';
 
@@ -253,6 +255,87 @@ int acpToolRunStart(
 bool isQueuedAcpPrompt(AcpTimelineEntry entry) =>
     entry is AcpUserPromptEntry && entry.queued;
 
+/// Whether [entry] has at least one expanded text part longer than
+/// [kAcpTextVirtualChunkChars] that requires sliver-level chunk virtualization.
+bool hasExpandedVirtualAcpUserText(
+  AcpUserPromptEntry entry,
+  Set<String>? expandedActivities,
+) {
+  for (var i = 0; i < entry.parts.length; i++) {
+    if (entry.parts[i] case AcpTextPart(:final text)
+        when text.length > kAcpTextVirtualChunkChars &&
+            isAcpUserPromptPartExpanded(entry, i, expandedActivities)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+enum AcpQueuedStackSegmentKind { header, item }
+
+@immutable
+final class AcpQueuedStackSegment {
+  const AcpQueuedStackSegment({
+    required this.kind,
+    required this.groupEntries,
+    required this.groupEntryIndices,
+    required this.itemIndex,
+    required this.paintTop,
+    required this.paintBottom,
+    this.isFirstSegmentOfItem = true,
+    this.isLastSegmentOfItem = true,
+  });
+
+  final AcpQueuedStackSegmentKind kind;
+  final List<AcpUserPromptEntry> groupEntries;
+  final List<int> groupEntryIndices;
+  final int itemIndex;
+  final bool paintTop;
+  final bool paintBottom;
+  final bool isFirstSegmentOfItem;
+  final bool isLastSegmentOfItem;
+
+  AcpQueuedStackSegment copyWith({
+    bool? paintBottom,
+    bool? isFirstSegmentOfItem,
+    bool? isLastSegmentOfItem,
+  }) => AcpQueuedStackSegment(
+    kind: kind,
+    groupEntries: groupEntries,
+    groupEntryIndices: groupEntryIndices,
+    itemIndex: itemIndex,
+    paintTop: paintTop,
+    paintBottom: paintBottom ?? this.paintBottom,
+    isFirstSegmentOfItem: isFirstSegmentOfItem ?? this.isFirstSegmentOfItem,
+    isLastSegmentOfItem: isLastSegmentOfItem ?? this.isLastSegmentOfItem,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpQueuedStackSegment &&
+          kind == other.kind &&
+          itemIndex == other.itemIndex &&
+          paintTop == other.paintTop &&
+          paintBottom == other.paintBottom &&
+          isFirstSegmentOfItem == other.isFirstSegmentOfItem &&
+          isLastSegmentOfItem == other.isLastSegmentOfItem &&
+          listEquals(groupEntries, other.groupEntries) &&
+          listEquals(groupEntryIndices, other.groupEntryIndices);
+
+  @override
+  int get hashCode => Object.hash(
+    kind,
+    itemIndex,
+    paintTop,
+    paintBottom,
+    isFirstSegmentOfItem,
+    isLastSegmentOfItem,
+    Object.hashAll(groupEntries),
+    Object.hashAll(groupEntryIndices),
+  );
+}
+
 /// Returns the index where the contiguous grouped run (either groupable tool
 /// calls or queued user prompts) containing [entryIndex] begins, stopping at
 /// [splitBeforeEntryIndex] when provided.
@@ -298,6 +381,7 @@ final class AcpThreadChild {
     this.toolGroupEntryIndices,
     this.queuedGroupEntries,
     this.queuedGroupEntryIndices,
+    this.queuedStackSegment,
   });
 
   /// The entry this child renders in the current conversation window.
@@ -321,6 +405,7 @@ final class AcpThreadChild {
   final List<int>? toolGroupEntryIndices;
   final List<AcpUserPromptEntry>? queuedGroupEntries;
   final List<int>? queuedGroupEntryIndices;
+  final AcpQueuedStackSegment? queuedStackSegment;
 
   AcpThreadChild withUserPartCount(int count) => AcpThreadChild(
     entry: entry,
@@ -340,10 +425,35 @@ final class AcpThreadChild {
     toolGroupEntryIndices: toolGroupEntryIndices,
     queuedGroupEntries: queuedGroupEntries,
     queuedGroupEntryIndices: queuedGroupEntryIndices,
+    queuedStackSegment: queuedStackSegment,
   );
 
+  AcpThreadChild withQueuedStackSegment(AcpQueuedStackSegment segment) =>
+      AcpThreadChild(
+        entry: entry,
+        entryIndex: entryIndex,
+        markdown: markdown,
+        markdownPartIndex: markdownPartIndex,
+        markdownPartCount: markdownPartCount,
+        userParts: userParts,
+        userPartIndex: userPartIndex,
+        userPartCount: userPartCount,
+        userPartSourceIndex: userPartSourceIndex,
+        userTextChunkIndex: userTextChunkIndex,
+        userTextChunkCount: userTextChunkCount,
+        userContinuesPreviousText: userContinuesPreviousText,
+        userContinuesIntoNextText: userContinuesIntoNextText,
+        toolGroupEntries: toolGroupEntries,
+        toolGroupEntryIndices: toolGroupEntryIndices,
+        queuedGroupEntries: queuedGroupEntries,
+        queuedGroupEntryIndices: queuedGroupEntryIndices,
+        queuedStackSegment: segment,
+      );
+
   bool get isEntryContinuation =>
-      (markdownPartIndex ?? 0) > 0 || (userPartIndex ?? 0) > 0;
+      (markdownPartIndex ?? 0) > 0 ||
+      (userPartIndex ?? 0) > 0 ||
+      (queuedStackSegment != null && !queuedStackSegment!.paintTop);
 
   /// Whether this child is the first row emitted for [entry].
   bool get isFirstChildOfEntry =>
@@ -370,6 +480,8 @@ final class AcpThreadChild {
   bool get isQueuedGroup =>
       queuedGroupEntries != null && queuedGroupEntries!.isNotEmpty;
 
+  bool get isQueuedStackSegment => queuedStackSegment != null;
+
   AcpTimelineEntry get lastEntry =>
       toolGroupEntries?.last ?? queuedGroupEntries?.last ?? entry;
 
@@ -384,6 +496,10 @@ final class AcpThreadChild {
     }
     if (queuedGroupEntries case final group? when group.isNotEmpty) {
       return 'queued-group-${group.first.id}';
+    }
+    if (queuedStackSegment case final segment?
+        when segment.kind == AcpQueuedStackSegmentKind.header) {
+      return 'queued-stack-header-${segment.groupEntries.first.id}';
     }
     final markdownPart = markdownPartIndex;
     if (entry is AcpStatusEntry && markdownPart != null) {
@@ -414,6 +530,7 @@ List<AcpThreadChild> buildAcpThreadChildren(
   int? endEntryIndex,
   int? splitBeforeEntryIndex,
   Set<String>? expandedActivities = const {},
+  bool queuedStackExpanded = false,
 }) {
   final children = <AcpThreadChild>[];
   final end = endEntryIndex ?? entries.length;
@@ -447,7 +564,12 @@ List<AcpThreadChild> buildAcpThreadChildren(
       );
       continue;
     }
-    if (entry is AcpUserPromptEntry && entry.queued) {
+    // Transcript search passes `expandedActivities == null` and needs
+    // part- and chunk-specific child keys for every queued prompt rather than
+    // a single collapsed group key.
+    if (entry is AcpUserPromptEntry &&
+        entry.queued &&
+        expandedActivities != null) {
       final run = <AcpUserPromptEntry>[entry];
       final runIndices = <int>[entryIndex];
       entryIndex += 1;
@@ -460,20 +582,77 @@ List<AcpThreadChild> buildAcpThreadChildren(
         runIndices.add(entryIndex);
         entryIndex += 1;
       }
-      children.add(
-        AcpThreadChild(
-          entry: entry,
-          entryIndex: runIndices.first,
-          queuedGroupEntries: List.unmodifiable(run),
-          queuedGroupEntryIndices: List.unmodifiable(runIndices),
-        ),
-      );
+      if (queuedStackExpanded &&
+          run.any(
+            (queuedEntry) =>
+                hasExpandedVirtualAcpUserText(queuedEntry, expandedActivities),
+          )) {
+        _addQueuedStackSegments(children, run, runIndices, expandedActivities);
+      } else {
+        children.add(
+          AcpThreadChild(
+            entry: entry,
+            entryIndex: runIndices.first,
+            queuedGroupEntries: List.unmodifiable(run),
+            queuedGroupEntryIndices: List.unmodifiable(runIndices),
+          ),
+        );
+      }
       continue;
     }
     _addEntryChildren(children, entry, entryIndex, expandedActivities);
     entryIndex += 1;
   }
   return children;
+}
+
+void _addQueuedStackSegments(
+  List<AcpThreadChild> children,
+  List<AcpUserPromptEntry> run,
+  List<int> runIndices,
+  Set<String> expandedActivities,
+) {
+  final groupEntries = List<AcpUserPromptEntry>.unmodifiable(run);
+  final groupEntryIndices = List<int>.unmodifiable(runIndices);
+  children.add(
+    AcpThreadChild(
+      entry: groupEntries.first,
+      entryIndex: groupEntryIndices.first,
+      queuedStackSegment: AcpQueuedStackSegment(
+        kind: AcpQueuedStackSegmentKind.header,
+        groupEntries: groupEntries,
+        groupEntryIndices: groupEntryIndices,
+        itemIndex: 0,
+        paintTop: true,
+        paintBottom: false,
+      ),
+    ),
+  );
+  for (var itemIndex = 0; itemIndex < groupEntries.length; itemIndex++) {
+    final item = groupEntries[itemIndex];
+    final itemEntryIndex = groupEntryIndices[itemIndex];
+    final isLastItem = itemIndex == groupEntries.length - 1;
+    final itemChildren = <AcpThreadChild>[];
+    _addEntryChildren(itemChildren, item, itemEntryIndex, expandedActivities);
+    for (var segIndex = 0; segIndex < itemChildren.length; segIndex++) {
+      final isFirst = segIndex == 0;
+      final isLast = segIndex == itemChildren.length - 1;
+      children.add(
+        itemChildren[segIndex].withQueuedStackSegment(
+          AcpQueuedStackSegment(
+            kind: AcpQueuedStackSegmentKind.item,
+            groupEntries: groupEntries,
+            groupEntryIndices: groupEntryIndices,
+            itemIndex: itemIndex,
+            paintTop: false,
+            paintBottom: isLastItem && isLast,
+            isFirstSegmentOfItem: isFirst,
+            isLastSegmentOfItem: isLast,
+          ),
+        ),
+      );
+    }
+  }
 }
 
 /// Estimates how many [AcpThreadChild] rows entries in
@@ -485,6 +664,7 @@ int estimateAcpThreadChildCount(
   int? endEntryIndex,
   int? splitBeforeEntryIndex,
   Set<String>? expandedActivities = const {},
+  bool queuedStackExpanded = false,
 }) {
   final end = endEntryIndex ?? entries.length;
   var count = 0;
@@ -505,16 +685,31 @@ int estimateAcpThreadChildCount(
       count += 1;
       continue;
     }
-    if (entry is AcpUserPromptEntry && entry.queued) {
+    if (entry is AcpUserPromptEntry &&
+        entry.queued &&
+        expandedActivities != null) {
+      final run = <AcpUserPromptEntry>[entry];
       entryIndex += 1;
       while (entryIndex < end &&
           (splitBeforeEntryIndex == null ||
               entryIndex != splitBeforeEntryIndex)) {
         final next = entries[entryIndex];
         if (next is! AcpUserPromptEntry || !next.queued) break;
+        run.add(next);
         entryIndex += 1;
       }
-      count += 1;
+      if (queuedStackExpanded &&
+          run.any(
+            (queuedEntry) =>
+                hasExpandedVirtualAcpUserText(queuedEntry, expandedActivities),
+          )) {
+        count += 1;
+        for (final queuedEntry in run) {
+          count += _estimateEntryChildCount(queuedEntry, expandedActivities);
+        }
+      } else {
+        count += 1;
+      }
       continue;
     }
     count += _estimateEntryChildCount(entry, expandedActivities);
@@ -647,6 +842,7 @@ projectAcpThreadWindow(
   List<AcpTimelineEntry> entries, {
   int? splitBeforeEntryIndex,
   Set<String>? expandedActivities = const {},
+  bool queuedStackExpanded = false,
 }) {
   var startEntryIndex = entries.length;
   var initialVisibleChildren = 0;
@@ -667,6 +863,7 @@ projectAcpThreadWindow(
       endEntryIndex: startEntryIndex,
       splitBeforeEntryIndex: splitBeforeEntryIndex,
       expandedActivities: expandedActivities,
+      queuedStackExpanded: queuedStackExpanded,
     );
     startEntryIndex = runStart;
     children.insertAll(0, entryChildren);

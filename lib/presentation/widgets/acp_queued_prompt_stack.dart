@@ -23,6 +23,737 @@ const double _kSteerStartPadding = 6;
 const double _kSteerGlyphInset = 5;
 const double _kNarrowCollapsedWidth = 260;
 
+final class _QueuedStackPalette {
+  const _QueuedStackPalette({
+    required this.cardFill,
+    required this.headerFill,
+    required this.canvas,
+    required this.borderColor,
+    required this.dividerColor,
+    required this.mutedOnCard,
+    required this.mutedOnHeader,
+    required this.primaryOnCard,
+    required this.editingRowFill,
+    required this.steeringRowFill,
+  });
+
+  factory _QueuedStackPalette.of(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final cardFill = isDark
+        ? Color.lerp(
+            scheme.surfaceContainerLow,
+            scheme.surfaceContainerHighest,
+            0.45,
+          )!
+        : scheme.surfaceContainerHighest;
+    final headerFill = scheme.surfaceContainerLow;
+    final canvas = theme.scaffoldBackgroundColor;
+    // Stay quieter than the floating composer dock
+    // (`resolveAcpFloatingBorderColor` blends 8% toward `onSurface` in dark
+    // mode and uses `scheme.outline` with a shadow in light mode) while
+    // keeping a crisp 1px hairline from the canvas.
+    final borderColor = isDark
+        ? Color.lerp(scheme.outline, scheme.onSurface, 0.03)!
+        : scheme.outline;
+    final dividerColor = isDark
+        ? scheme.outline.withValues(alpha: 0.85)
+        : scheme.outline;
+    return _QueuedStackPalette(
+      cardFill: cardFill,
+      headerFill: headerFill,
+      canvas: canvas,
+      borderColor: borderColor,
+      dividerColor: dividerColor,
+      mutedOnCard: legibleColor(scheme.onSurfaceVariant, background: cardFill),
+      mutedOnHeader: legibleColor(
+        scheme.onSurfaceVariant,
+        background: headerFill,
+      ),
+      primaryOnCard: legibleColor(scheme.primary, background: cardFill),
+      editingRowFill: Color.lerp(
+        cardFill,
+        scheme.primary,
+        isDark ? 0.09 : 0.055,
+      )!,
+      steeringRowFill: Color.lerp(
+        cardFill,
+        scheme.primary,
+        isDark ? 0.06 : 0.04,
+      )!,
+    );
+  }
+
+  final Color cardFill;
+  final Color headerFill;
+  final Color canvas;
+  final Color borderColor;
+  final Color dividerColor;
+  final Color mutedOnCard;
+  final Color mutedOnHeader;
+  final Color primaryOnCard;
+  final Color editingRowFill;
+  final Color steeringRowFill;
+
+  Color rowBackground(
+    ThemeData theme, {
+    required bool editing,
+    required bool steering,
+    required bool highlighted,
+  }) {
+    if (editing) return editingRowFill;
+    if (steering) return steeringRowFill;
+    if (highlighted) {
+      final isDark = theme.brightness == Brightness.dark;
+      return Color.lerp(
+        cardFill,
+        theme.colorScheme.primary,
+        isDark ? 0.14 : 0.08,
+      )!;
+    }
+    return cardFill;
+  }
+}
+
+AcpUserPromptEntry _resolveQueuedLeadEntry(
+  List<AcpUserPromptEntry> entries, {
+  String? steeringMessageId,
+  String? editingMessageId,
+}) {
+  if (steeringMessageId != null) {
+    for (final entry in entries) {
+      if (entry.localMessageId == steeringMessageId) return entry;
+    }
+  }
+  if (editingMessageId != null) {
+    for (final entry in entries) {
+      if (entry.localMessageId == editingMessageId) return entry;
+    }
+  }
+  return entries.first;
+}
+
+({IconData icon, int count})? _queuedAttachmentIndicator(
+  AcpUserPromptEntry entry,
+) {
+  var hasText = false;
+  var images = 0;
+  var audio = 0;
+  var files = 0;
+  for (final part in entry.parts) {
+    switch (part) {
+      case AcpTextPart(:final text):
+        if (text.trim().isNotEmpty) hasText = true;
+      case AcpImagePart():
+        images += 1;
+      case AcpAudioPart():
+        audio += 1;
+      case AcpResourcePart():
+        files += 1;
+    }
+  }
+  final total = images + audio + files;
+  if (!hasText || total == 0) return null;
+  if (images == total) {
+    return (icon: Icons.image_outlined, count: total);
+  }
+  if (audio == total) {
+    return (icon: Icons.graphic_eq_rounded, count: total);
+  }
+  return (icon: Icons.attach_file_rounded, count: total);
+}
+
+String _queuedStackHeaderSemanticsLabel({
+  required bool expanded,
+  required bool isMultiple,
+  required int count,
+  required bool anySteering,
+  required bool anyEditing,
+  required AcpUserPromptEntry leadEntry,
+}) {
+  if (isMultiple) {
+    final statusSuffix = anySteering
+        ? ', steering'
+        : anyEditing
+        ? ', editing'
+        : '';
+    return expanded
+        ? '$count queued messages$statusSuffix'
+        : '$count queued messages$statusSuffix. Next: '
+              '${acpUserPromptSummary(leadEntry)}';
+  }
+  final statusWord = anySteering
+      ? 'steering'
+      : anyEditing
+      ? 'editing'
+      : 'queued';
+  return expanded
+      ? 'Your message, $statusWord'
+      : 'Your message, $statusWord: ${acpUserPromptSummary(leadEntry)}';
+}
+
+Widget _buildQueuedStackHeader(
+  BuildContext context, {
+  required ThemeData theme,
+  required TextStyle mono,
+  required bool expanded,
+  required AcpUserPromptEntry leadEntry,
+  required int count,
+  required bool isMultiple,
+  required bool anySteering,
+  required bool anyEditing,
+  required Color headerSurface,
+  required Color mutedOnRow,
+  required Color onSurface,
+  required Duration animDuration,
+}) {
+  final scheme = theme.colorScheme;
+  final isDark = theme.brightness == Brightness.dark;
+  final textScale = MediaQuery.textScalerOf(context).scale(1);
+  final iconScale = textScale.clamp(1.0, 1.35);
+
+  // When expanded with multiple items, the active row carries its own
+  // inline editing/steering pill so the header stays calm and avoids
+  // repeating the active Signal Teal badge.
+  final showActiveInHeader =
+      (anySteering || anyEditing) && (!expanded || !isMultiple);
+  final badgeFill = showActiveInHeader
+      ? Color.alphaBlend(
+          scheme.primary.withValues(alpha: isDark ? 0.16 : 0.11),
+          headerSurface,
+        )
+      : !isDark && !expanded
+      ? scheme.surfaceContainerLow
+      : Color.alphaBlend(
+          onSurface.withValues(alpha: isDark ? 0.08 : 0.055),
+          headerSurface,
+        );
+  final badgeMuted = legibleColor(
+    scheme.onSurfaceVariant,
+    background: badgeFill,
+  );
+  final badgePrimary = legibleColor(scheme.primary, background: badgeFill);
+  final badgeIcon = showActiveInHeader
+      ? (anySteering ? Icons.turn_right_rounded : Icons.edit_outlined)
+      : Icons.schedule;
+  final badgeAccent = showActiveInHeader ? badgePrimary : badgeMuted;
+  final rowMuted = mutedOnRow;
+
+  final Widget badgeLabel;
+  if (showActiveInHeader) {
+    badgeLabel = Text(
+      anySteering ? 'steering…' : 'editing',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: mono.copyWith(
+        color: badgeAccent,
+        fontSize: 11.5,
+        fontWeight: FontWeight.w600,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+    );
+  } else if (isMultiple) {
+    badgeLabel = Text.rich(
+      TextSpan(
+        children: [
+          TextSpan(
+            text: '$count',
+            style: mono.copyWith(
+              color: onSurface,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          TextSpan(
+            text: ' queued',
+            style: mono.copyWith(
+              color: badgeMuted,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+  } else {
+    badgeLabel = Text(
+      'queued',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: mono.copyWith(
+        color: badgeMuted,
+        fontSize: 11.5,
+        fontWeight: FontWeight.w500,
+      ),
+    );
+  }
+
+  final badge = DecoratedBox(
+    decoration: BoxDecoration(
+      color: badgeFill,
+      borderRadius: BorderRadius.circular(6),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(badgeIcon, size: 13 * iconScale, color: badgeAccent),
+          const SizedBox(width: 4),
+          Flexible(child: badgeLabel),
+        ],
+      ),
+    ),
+  );
+
+  final extraCountPill = (!expanded && isMultiple && showActiveInHeader)
+      ? Padding(
+          padding: const EdgeInsetsDirectional.only(start: 6),
+          child: Text(
+            '+${count - 1}',
+            style: mono.copyWith(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              color: rowMuted,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        )
+      : null;
+
+  final attachment = !expanded ? _queuedAttachmentIndicator(leadEntry) : null;
+  final attachmentChip = attachment == null
+      ? null
+      : Padding(
+          padding: const EdgeInsetsDirectional.only(start: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(attachment.icon, size: 13 * iconScale, color: rowMuted),
+              const SizedBox(width: 2),
+              Text(
+                '${attachment.count}',
+                style: mono.copyWith(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  color: rowMuted,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        );
+
+  final chevronSize = AcpCardMetrics.disclosureSize * iconScale;
+  // Align the disclosure chevron's center on the exact vertical axis as the
+  // trailing Cancel icon button in expanded rows (`_kActionEndInset +
+  // _kTrailingIconWidth / 2`). At 1.0x scale this equals `_kCardInset` (14).
+  final headerEndInset = math.max<double>(
+    6,
+    (_kActionEndInset + _kTrailingIconWidth / 2) - chevronSize / 2,
+  );
+
+  final chevron = Padding(
+    padding: const EdgeInsetsDirectional.only(start: 6),
+    child: AnimatedRotation(
+      turns: expanded ? 0.5 : 0,
+      duration: animDuration,
+      curve: Curves.easeOut,
+      child: Icon(
+        Icons.expand_more_rounded,
+        size: chevronSize,
+        color: rowMuted,
+      ),
+    ),
+  );
+
+  final previewText = Text(
+    acpUserPromptSummary(leadEntry),
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: theme.textTheme.bodyMedium?.copyWith(
+      color: onSurface,
+      fontSize: 14,
+      height: 1.35,
+    ),
+  );
+
+  return ConstrainedBox(
+    constraints: const BoxConstraints(minHeight: AcpCardMetrics.minRowHeight),
+    child: Padding(
+      padding: EdgeInsetsDirectional.fromSTEB(
+        _kCardInset,
+        6,
+        headerEndInset,
+        6,
+      ),
+      child: expanded
+          ? Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(child: badge),
+                chevron,
+              ],
+            )
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final stackLines =
+                    textScale >= kAcpStackStatusTextScaleThreshold ||
+                    (constraints.maxWidth.isFinite &&
+                        constraints.maxWidth < _kNarrowCollapsedWidth);
+                if (stackLines) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(child: badge),
+                                ?extraCountPill,
+                              ],
+                            ),
+                          ),
+                          ?attachmentChip,
+                          chevron,
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      previewText,
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    badge,
+                    ?extraCountPill,
+                    const SizedBox(width: 10),
+                    Expanded(child: previewText),
+                    ?attachmentChip,
+                    chevron,
+                  ],
+                );
+              },
+            ),
+    ),
+  );
+}
+
+/// Renders the top header sliver row of a virtualized expanded queued stack.
+class AcpQueuedPromptStackHeaderSegment extends StatelessWidget {
+  /// Creates a virtualized queued stack header row.
+  const AcpQueuedPromptStackHeaderSegment({
+    required this.entries,
+    required this.onCollapse,
+    super.key,
+    this.steeringMessageId,
+    this.editingMessageId,
+  }) : assert(entries.length > 0, 'entries must not be empty');
+
+  /// Ordered queued prompts represented by this stack.
+  final List<AcpUserPromptEntry> entries;
+
+  /// Called when the user taps the header to collapse the stack.
+  final VoidCallback onCollapse;
+
+  /// Local message ID currently awaiting steer acknowledgement.
+  final String? steeringMessageId;
+
+  /// Local message ID currently open for editing in the composer.
+  final String? editingMessageId;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = _QueuedStackPalette.of(theme);
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final count = entries.length;
+    final isMultiple = count >= 2;
+    final anySteering =
+        steeringMessageId != null &&
+        entries.any((entry) => entry.localMessageId == steeringMessageId);
+    final anyEditing =
+        editingMessageId != null &&
+        entries.any((entry) => entry.localMessageId == editingMessageId);
+    final leadEntry = _resolveQueuedLeadEntry(
+      entries,
+      steeringMessageId: steeringMessageId,
+      editingMessageId: editingMessageId,
+    );
+    final shape = AcpUserPromptBubbleShape(
+      radius: const Radius.circular(FluttyTheme.radiusMd),
+      side: BorderSide(color: palette.borderColor),
+      paintTop: true,
+      paintBottom: false,
+    );
+    final label = _queuedStackHeaderSemanticsLabel(
+      expanded: true,
+      isMultiple: isMultiple,
+      count: count,
+      anySteering: anySteering,
+      anyEditing: anyEditing,
+      leadEntry: leadEntry,
+    );
+
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: ShapeDecoration(shape: shape),
+      child: ClipPath(
+        clipper: ShapeBorderClipper(shape: shape),
+        child: Material(
+          color: palette.headerFill,
+          child: Semantics(
+            container: true,
+            button: true,
+            expanded: true,
+            onTap: onCollapse,
+            label: label,
+            hint: isMultiple
+                ? 'Collapse queued messages'
+                : 'Collapse queued message',
+            child: ExcludeSemantics(
+              child: InkWell(
+                key: const ValueKey('acp-queued-stack-header'),
+                onTap: onCollapse,
+                child: _buildQueuedStackHeader(
+                  context,
+                  theme: theme,
+                  mono: mono,
+                  expanded: true,
+                  leadEntry: leadEntry,
+                  count: count,
+                  isMultiple: isMultiple,
+                  anySteering: anySteering,
+                  anyEditing: anyEditing,
+                  headerSurface: palette.headerFill,
+                  mutedOnRow: palette.mutedOnHeader,
+                  onSurface: theme.colorScheme.onSurface,
+                  animDuration: Duration.zero,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Renders one sliver segment of an expanded queued prompt inside a
+/// virtualized queued stack.
+class AcpQueuedPromptStackItemSegment extends StatelessWidget {
+  /// Creates a virtualized queued stack item segment.
+  const AcpQueuedPromptStackItemSegment({
+    required this.entry,
+    required this.index,
+    required this.totalCount,
+    required this.paintBottom,
+    required this.isFirstSegment,
+    required this.isLastSegment,
+    super.key,
+    this.steering = false,
+    this.editing = false,
+    this.highlighted = false,
+    this.parts,
+    this.partSourceIndex,
+    this.textChunkIndex,
+    this.textChunkCount,
+    this.segmentIndex,
+    this.segmentCount,
+    this.continuesPreviousText = false,
+    this.continuesIntoNextText = false,
+    this.onSteer,
+    this.steerEnabled = true,
+    this.onEdit,
+    this.onCancel,
+    this.imageResolver,
+    this.onTapImage,
+    this.onOpenResource,
+    this.onCopyResource,
+    this.onCopyText,
+    this.onTapPath,
+    this.expandedPartIndices = const <int>{},
+    this.onTogglePartExpanded,
+    this.toggleFocusNodeForPart,
+  });
+
+  /// The queued prompt entry this segment belongs to.
+  final AcpUserPromptEntry entry;
+
+  /// Zero-based index of [entry] in the queued stack.
+  final int index;
+
+  /// Total queued prompts in the stack.
+  final int totalCount;
+
+  /// Whether this segment closes the stack's bottom border and corners.
+  final bool paintBottom;
+
+  /// Whether this segment begins [entry] (renders the divider and index pill).
+  final bool isFirstSegment;
+
+  /// Whether this segment ends [entry] (renders the row action bar).
+  final bool isLastSegment;
+
+  /// Whether this prompt is currently awaiting steer acknowledgement.
+  final bool steering;
+
+  /// Whether this prompt is currently open for editing in the composer.
+  final bool editing;
+
+  /// Whether this segment matches the active transcript search focus.
+  final bool highlighted;
+
+  /// Subset of prompt parts rendered in this virtual segment.
+  final List<AcpPromptPart>? parts;
+
+  /// Index in [entry.parts] that [parts] came from, when split.
+  final int? partSourceIndex;
+
+  /// Zero-based chunk index within a split expanded text part.
+  final int? textChunkIndex;
+
+  /// Total chunk count within a split expanded text part.
+  final int? textChunkCount;
+
+  /// Zero-based virtual segment index within [entry].
+  final int? segmentIndex;
+
+  /// Total virtual segments emitted for [entry].
+  final int? segmentCount;
+
+  /// Whether this segment directly continues the preceding text chunk.
+  final bool continuesPreviousText;
+
+  /// Whether the following segment directly continues this text chunk.
+  final bool continuesIntoNextText;
+
+  /// Offers this queued prompt to the active turn.
+  final ValueChanged<String>? onSteer;
+
+  /// Whether Steer can be used right now.
+  final bool steerEnabled;
+
+  /// Opens this queued prompt in the composer to edit in-place.
+  final ValueChanged<String>? onEdit;
+
+  /// Cancels and removes this queued prompt before it is sent.
+  final ValueChanged<String>? onCancel;
+
+  /// Resolver for non-inline image parts.
+  final AcpImageResolver? imageResolver;
+
+  /// Called when an image part is tapped.
+  final ValueChanged<AcpImageContent>? onTapImage;
+
+  /// Called when a resource part is opened.
+  final ValueChanged<AcpResourceRef>? onOpenResource;
+
+  /// Called when a resource part is copied.
+  final ValueChanged<AcpResourceRef>? onCopyResource;
+
+  /// Copies full text from a collapsible block and announces label.
+  final void Function(String text, String label)? onCopyText;
+
+  /// Opens detected remote paths in literal prompt text.
+  final ValueChanged<String>? onTapPath;
+
+  /// Expanded collapsible-text part indices for [entry].
+  final Set<int> expandedPartIndices;
+
+  /// Toggles expansion of a collapsible text part at `partIndex`.
+  final void Function(
+    int partIndex, {
+    bool scrollToEntryOnCollapse,
+    bool restoreFocus,
+  })?
+  onTogglePartExpanded;
+
+  /// Returns a persistent [FocusNode] for a collapsible text part toggle.
+  final FocusNode? Function(int partIndex)? toggleFocusNodeForPart;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = _QueuedStackPalette.of(theme);
+    final rowBackground = palette.rowBackground(
+      theme,
+      editing: editing,
+      steering: steering,
+      highlighted: highlighted,
+    );
+    final shape = AcpUserPromptBubbleShape(
+      radius: const Radius.circular(FluttyTheme.radiusMd),
+      side: BorderSide(color: palette.borderColor),
+      paintTop: false,
+      paintBottom: paintBottom,
+    );
+
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: ShapeDecoration(shape: shape),
+      child: ClipPath(
+        clipper: ShapeBorderClipper(shape: shape),
+        child: Material(
+          color: rowBackground,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (isFirstSegment)
+                Divider(height: 1, thickness: 1, color: palette.dividerColor),
+              _QueuedPromptStackItem(
+                key: isFirstSegment
+                    ? ValueKey('queued-stack-item-${entry.id}')
+                    : null,
+                entry: entry,
+                index: index,
+                totalCount: totalCount,
+                steering: steering,
+                editing: editing,
+                highlighted: highlighted,
+                cardFill: palette.cardFill,
+                editingRowFill: palette.editingRowFill,
+                steeringRowFill: palette.steeringRowFill,
+                paintBackground: false,
+                parts: parts,
+                partSourceIndex: partSourceIndex,
+                textChunkIndex: textChunkIndex,
+                textChunkCount: textChunkCount,
+                segmentIndex: segmentIndex,
+                segmentCount: segmentCount,
+                continuesPreviousText: continuesPreviousText,
+                continuesIntoNextText: continuesIntoNextText,
+                isFirstSegment: isFirstSegment,
+                isLastSegment: isLastSegment,
+                onSteer: onSteer,
+                steerEnabled: steerEnabled,
+                onEdit: onEdit,
+                onCancel: onCancel,
+                imageResolver: imageResolver,
+                onTapImage: onTapImage,
+                onOpenResource: onOpenResource,
+                onCopyResource: onCopyResource,
+                onCopyText: onCopyText,
+                onTapPath: onTapPath,
+                expandedPartIndices: expandedPartIndices,
+                onTogglePartExpanded: onTogglePartExpanded,
+                toggleFocusNodeForPart: toggleFocusNodeForPart,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Renders one or more consecutive queued user prompts as a compact,
 /// expandable card or stack.
 ///
@@ -216,43 +947,11 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
       widget.editingMessageId != null &&
       widget.editingMessageId == entry.localMessageId;
 
-  AcpUserPromptEntry _leadEntry() {
-    for (final entry in widget.entries) {
-      if (_isSteering(entry)) return entry;
-    }
-    for (final entry in widget.entries) {
-      if (_isEditing(entry)) return entry;
-    }
-    return widget.entries.first;
-  }
-
-  ({IconData icon, int count})? _attachmentIndicator(AcpUserPromptEntry entry) {
-    var hasText = false;
-    var images = 0;
-    var audio = 0;
-    var files = 0;
-    for (final part in entry.parts) {
-      switch (part) {
-        case AcpTextPart(:final text):
-          if (text.trim().isNotEmpty) hasText = true;
-        case AcpImagePart():
-          images += 1;
-        case AcpAudioPart():
-          audio += 1;
-        case AcpResourcePart():
-          files += 1;
-      }
-    }
-    final total = images + audio + files;
-    if (!hasText || total == 0) return null;
-    if (images == total) {
-      return (icon: Icons.image_outlined, count: total);
-    }
-    if (audio == total) {
-      return (icon: Icons.graphic_eq_rounded, count: total);
-    }
-    return (icon: Icons.attach_file_rounded, count: total);
-  }
+  AcpUserPromptEntry _leadEntry() => _resolveQueuedLeadEntry(
+    widget.entries,
+    steeringMessageId: widget.steeringMessageId,
+    editingMessageId: widget.editingMessageId,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -270,70 +969,30 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
     final leadEntry = _leadEntry();
     final anyEditing = widget.entries.any(_isEditing);
     final anySteering = widget.entries.any(_isSteering);
-
-    final cardFill = isDark
-        ? Color.lerp(
-            scheme.surfaceContainerLow,
-            scheme.surfaceContainerHighest,
-            0.45,
-          )!
-        : scheme.surfaceContainerHighest;
-    final headerFill = scheme.surfaceContainerLow;
-    final canvas = theme.scaffoldBackgroundColor;
-    // Stay quieter than the floating composer dock (`resolveAcpFloatingBorderColor`
-    // blends 8% toward `onSurface` in dark mode and uses `scheme.outline` with a
-    // shadow in light mode) while keeping a crisp 1px hairline from the canvas.
-    final borderColor = isDark
-        ? Color.lerp(scheme.outline, scheme.onSurface, 0.03)!
-        : scheme.outline;
-    final dividerColor = isDark
-        ? scheme.outline.withValues(alpha: 0.85)
-        : scheme.outline;
-    final mutedOnCard = legibleColor(
-      scheme.onSurfaceVariant,
-      background: cardFill,
-    );
-    final mutedOnHeader = legibleColor(
-      scheme.onSurfaceVariant,
-      background: headerFill,
-    );
-    final primaryOnCard = legibleColor(scheme.primary, background: cardFill);
-    final editingRowFill = Color.lerp(
-      cardFill,
-      scheme.primary,
-      isDark ? 0.09 : 0.055,
-    )!;
-    final steeringRowFill = Color.lerp(
-      cardFill,
-      scheme.primary,
-      isDark ? 0.06 : 0.04,
-    )!;
+    final palette = _QueuedStackPalette.of(theme);
+    final cardFill = palette.cardFill;
+    final headerFill = palette.headerFill;
+    final canvas = palette.canvas;
+    final borderColor = palette.borderColor;
+    final dividerColor = palette.dividerColor;
+    final mutedOnCard = palette.mutedOnCard;
+    final mutedOnHeader = palette.mutedOnHeader;
+    final primaryOnCard = palette.primaryOnCard;
+    final editingRowFill = palette.editingRowFill;
+    final steeringRowFill = palette.steeringRowFill;
 
     final deckLayers = !expanded ? math.min(count - 1, 2) : 0;
     final deckPadding = deckLayers * _kDeckLipStep;
     const cardRadius = BorderRadius.all(Radius.circular(FluttyTheme.radiusMd));
 
-    final String headerSemanticsLabel;
-    if (isMultiple) {
-      final statusSuffix = anySteering
-          ? ', steering'
-          : anyEditing
-          ? ', editing'
-          : '';
-      headerSemanticsLabel = expanded
-          ? '$count queued messages$statusSuffix'
-          : '$count queued messages$statusSuffix. Next: '
-                '${acpUserPromptSummary(leadEntry)}';
-    } else {
-      final statusWord = anySteering
-          ? 'steering'
-          : anyEditing
-          ? 'editing'
-          : 'queued';
-      headerSemanticsLabel = expanded
-          ? 'Your message, $statusWord'
-          : 'Your message, $statusWord: ${acpUserPromptSummary(leadEntry)}';
-    }
+    final headerSemanticsLabel = _queuedStackHeaderSemanticsLabel(
+      expanded: expanded,
+      isMultiple: isMultiple,
+      count: count,
+      anySteering: anySteering,
+      anyEditing: anyEditing,
+      leadEntry: leadEntry,
+    );
 
     final visibleCount = math.min(count, _visibleLimit);
     final remainingCount = count - visibleCount;
@@ -375,7 +1034,7 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
                         duration: animDuration,
                         curve: Curves.easeOut,
                         color: expanded ? headerFill : cardFill,
-                        child: _buildHeader(
+                        child: _buildQueuedStackHeader(
                           context,
                           theme: theme,
                           mono: mono,
@@ -563,259 +1222,6 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
       ],
     );
   }
-
-  Widget _buildHeader(
-    BuildContext context, {
-    required ThemeData theme,
-    required TextStyle mono,
-    required bool expanded,
-    required AcpUserPromptEntry leadEntry,
-    required int count,
-    required bool isMultiple,
-    required bool anySteering,
-    required bool anyEditing,
-    required Color headerSurface,
-    required Color mutedOnRow,
-    required Color onSurface,
-    required Duration animDuration,
-  }) {
-    final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final textScale = MediaQuery.textScalerOf(context).scale(1);
-    final iconScale = textScale.clamp(1.0, 1.35);
-
-    // When expanded with multiple items, the active row carries its own
-    // inline editing/steering pill so the header stays calm and avoids
-    // repeating the active Signal Teal badge.
-    final showActiveInHeader =
-        (anySteering || anyEditing) && (!expanded || !isMultiple);
-    final badgeFill = showActiveInHeader
-        ? Color.alphaBlend(
-            scheme.primary.withValues(alpha: isDark ? 0.16 : 0.11),
-            headerSurface,
-          )
-        : !isDark && !expanded
-        ? scheme.surfaceContainerLow
-        : Color.alphaBlend(
-            onSurface.withValues(alpha: isDark ? 0.08 : 0.055),
-            headerSurface,
-          );
-    final badgeMuted = legibleColor(
-      scheme.onSurfaceVariant,
-      background: badgeFill,
-    );
-    final badgePrimary = legibleColor(scheme.primary, background: badgeFill);
-    final badgeIcon = showActiveInHeader
-        ? (anySteering ? Icons.turn_right_rounded : Icons.edit_outlined)
-        : Icons.schedule;
-    final badgeAccent = showActiveInHeader ? badgePrimary : badgeMuted;
-    final rowMuted = mutedOnRow;
-
-    final Widget badgeLabel;
-    if (showActiveInHeader) {
-      badgeLabel = Text(
-        anySteering ? 'steering…' : 'editing',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: mono.copyWith(
-          color: badgeAccent,
-          fontSize: 11.5,
-          fontWeight: FontWeight.w600,
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
-      );
-    } else if (isMultiple) {
-      badgeLabel = Text.rich(
-        TextSpan(
-          children: [
-            TextSpan(
-              text: '$count',
-              style: mono.copyWith(
-                color: onSurface,
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
-            TextSpan(
-              text: ' queued',
-              style: mono.copyWith(
-                color: badgeMuted,
-                fontSize: 11.5,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ],
-        ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      );
-    } else {
-      badgeLabel = Text(
-        'queued',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: mono.copyWith(
-          color: badgeMuted,
-          fontSize: 11.5,
-          fontWeight: FontWeight.w500,
-        ),
-      );
-    }
-
-    final badge = DecoratedBox(
-      decoration: BoxDecoration(
-        color: badgeFill,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(badgeIcon, size: 13 * iconScale, color: badgeAccent),
-            const SizedBox(width: 4),
-            Flexible(child: badgeLabel),
-          ],
-        ),
-      ),
-    );
-
-    final extraCountPill = (!expanded && isMultiple && showActiveInHeader)
-        ? Padding(
-            padding: const EdgeInsetsDirectional.only(start: 6),
-            child: Text(
-              '+${count - 1}',
-              style: mono.copyWith(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w500,
-                color: rowMuted,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
-          )
-        : null;
-
-    final attachment = !expanded ? _attachmentIndicator(leadEntry) : null;
-    final attachmentChip = attachment == null
-        ? null
-        : Padding(
-            padding: const EdgeInsetsDirectional.only(start: 8),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(attachment.icon, size: 13 * iconScale, color: rowMuted),
-                const SizedBox(width: 2),
-                Text(
-                  '${attachment.count}',
-                  style: mono.copyWith(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: rowMuted,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-          );
-
-    final chevronSize = AcpCardMetrics.disclosureSize * iconScale;
-    // Align the disclosure chevron's center on the exact vertical axis as the
-    // trailing Cancel icon button in expanded rows (`_kActionEndInset +
-    // _kTrailingIconWidth / 2`). At 1.0x scale this equals `_kCardInset` (14).
-    final headerEndInset = math.max<double>(
-      6,
-      (_kActionEndInset + _kTrailingIconWidth / 2) - chevronSize / 2,
-    );
-
-    final chevron = Padding(
-      padding: const EdgeInsetsDirectional.only(start: 6),
-      child: AnimatedRotation(
-        turns: expanded ? 0.5 : 0,
-        duration: animDuration,
-        curve: Curves.easeOut,
-        child: Icon(
-          Icons.expand_more_rounded,
-          size: chevronSize,
-          color: rowMuted,
-        ),
-      ),
-    );
-
-    final previewText = Text(
-      acpUserPromptSummary(leadEntry),
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: theme.textTheme.bodyMedium?.copyWith(
-        color: onSurface,
-        fontSize: 14,
-        height: 1.35,
-      ),
-    );
-
-    return ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: AcpCardMetrics.minRowHeight),
-      child: Padding(
-        padding: EdgeInsetsDirectional.fromSTEB(
-          _kCardInset,
-          6,
-          headerEndInset,
-          6,
-        ),
-        child: expanded
-            ? Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Flexible(child: badge),
-                  chevron,
-                ],
-              )
-            : LayoutBuilder(
-                builder: (context, constraints) {
-                  final stackLines =
-                      textScale >= kAcpStackStatusTextScaleThreshold ||
-                      (constraints.maxWidth.isFinite &&
-                          constraints.maxWidth < _kNarrowCollapsedWidth);
-                  if (stackLines) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Flexible(child: badge),
-                                  ?extraCountPill,
-                                ],
-                              ),
-                            ),
-                            ?attachmentChip,
-                            chevron,
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        previewText,
-                      ],
-                    );
-                  }
-                  return Row(
-                    children: [
-                      badge,
-                      ?extraCountPill,
-                      const SizedBox(width: 10),
-                      Expanded(child: previewText),
-                      ?attachmentChip,
-                      chevron,
-                    ],
-                  );
-                },
-              ),
-      ),
-    );
-  }
 }
 
 class _QueuedPromptStackItem extends StatelessWidget {
@@ -829,6 +1235,17 @@ class _QueuedPromptStackItem extends StatelessWidget {
     required this.cardFill,
     required this.editingRowFill,
     required this.steeringRowFill,
+    this.paintBackground = true,
+    this.parts,
+    this.partSourceIndex,
+    this.textChunkIndex,
+    this.textChunkCount,
+    this.segmentIndex,
+    this.segmentCount,
+    this.continuesPreviousText = false,
+    this.continuesIntoNextText = false,
+    this.isFirstSegment = true,
+    this.isLastSegment = true,
     this.onSteer,
     this.steerEnabled = true,
     this.onEdit,
@@ -854,6 +1271,17 @@ class _QueuedPromptStackItem extends StatelessWidget {
   final Color cardFill;
   final Color editingRowFill;
   final Color steeringRowFill;
+  final bool paintBackground;
+  final List<AcpPromptPart>? parts;
+  final int? partSourceIndex;
+  final int? textChunkIndex;
+  final int? textChunkCount;
+  final int? segmentIndex;
+  final int? segmentCount;
+  final bool continuesPreviousText;
+  final bool continuesIntoNextText;
+  final bool isFirstSegment;
+  final bool isLastSegment;
   final ValueChanged<String>? onSteer;
   final bool steerEnabled;
   final ValueChanged<String>? onEdit;
@@ -967,6 +1395,12 @@ class _QueuedPromptStackItem extends StatelessWidget {
 
     final partsWidget = AcpUserPromptParts(
       entry: entry,
+      parts: parts,
+      partSourceIndex: partSourceIndex,
+      textChunkIndex: textChunkIndex,
+      textChunkCount: textChunkCount,
+      continuesIntoNextText: continuesIntoNextText,
+      stretch: parts != null,
       compact: true,
       expandedPartIndices: expandedPartIndices,
       onTogglePartExpanded: onTogglePartExpanded,
@@ -980,8 +1414,10 @@ class _QueuedPromptStackItem extends StatelessWidget {
     );
 
     final showEditingInActionBar = isMultiple && editing && hasActionSlot;
-    final showEditingAboveContent = isMultiple && editing && !hasActionSlot;
-    final showSteeringAboveContent = isMultiple && steering && !hasActionSlot;
+    final showEditingAboveContent =
+        isFirstSegment && isMultiple && editing && !hasActionSlot;
+    final showSteeringAboveContent =
+        isFirstSegment && isMultiple && steering && !hasActionSlot;
 
     final contentColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1148,27 +1584,49 @@ class _QueuedPromptStackItem extends StatelessWidget {
         : editing
         ? 'editing'
         : 'queued';
+    final segIndex = segmentIndex;
+    final segCount = segmentCount;
+    final segmentSuffix = segIndex != null && segCount != null && segCount > 1
+        ? ', part ${segIndex + 1} of $segCount'
+        : '';
     final semanticsLabel = isMultiple
-        ? 'Your message ${index + 1} of $totalCount, $statusWord'
-        : 'Your message, $statusWord';
+        ? 'Your message ${index + 1} of $totalCount, $statusWord$segmentSuffix'
+        : 'Your message, $statusWord$segmentSuffix';
+
+    final topPad = isFirstSegment
+        ? 10.0
+        : continuesPreviousText
+        ? 0.0
+        : 6.0;
+    final bottomPad = isLastSegment ? (hasActionSlot ? 0.0 : 10.0) : 0.0;
+    final bodyPadding = isFirstSegment
+        ? EdgeInsetsDirectional.fromSTEB(
+            _kCardInset,
+            topPad,
+            _kCardInset,
+            bottomPad,
+          )
+        : EdgeInsetsDirectional.fromSTEB(
+            contentStartInset,
+            topPad,
+            _kCardInset,
+            bottomPad,
+          );
 
     return Semantics(
       container: true,
       label: semanticsLabel,
       child: ColoredBox(
-        color: rowBackground == cardFill ? Colors.transparent : rowBackground,
+        color: !paintBackground || rowBackground == cardFill
+            ? Colors.transparent
+            : rowBackground,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
             Padding(
-              padding: EdgeInsets.fromLTRB(
-                _kCardInset,
-                10,
-                _kCardInset,
-                hasActionSlot ? 0 : 10,
-              ),
-              child: isMultiple
+              padding: bodyPadding,
+              child: isMultiple && isFirstSegment
                   ? Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -1215,7 +1673,7 @@ class _QueuedPromptStackItem extends StatelessWidget {
                     )
                   : contentColumn,
             ),
-            if (hasActionSlot)
+            if (hasActionSlot && isLastSegment)
               Padding(
                 padding: EdgeInsetsDirectional.only(
                   start: actionStartInset,

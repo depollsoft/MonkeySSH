@@ -448,7 +448,11 @@ class AcpUserPromptParts extends StatelessWidget {
         return Align(
           alignment: Alignment.centerLeft,
           child: compact
-              ? _CompactResourceChip(resource: resource, onOpen: onOpenResource)
+              ? _CompactResourceChip(
+                  resource: resource,
+                  onOpen: onOpenResource,
+                  onCopy: onCopyResource,
+                )
               : AcpResourceChip(
                   resource: resource,
                   onOpen: onOpenResource,
@@ -482,10 +486,15 @@ class AcpUserPromptParts extends StatelessWidget {
 }
 
 class _CompactResourceChip extends StatelessWidget {
-  const _CompactResourceChip({required this.resource, this.onOpen});
+  const _CompactResourceChip({
+    required this.resource,
+    this.onOpen,
+    this.onCopy,
+  });
 
   final AcpResourceRef resource;
   final ValueChanged<AcpResourceRef>? onOpen;
+  final ValueChanged<AcpResourceRef>? onCopy;
 
   IconData get _icon {
     if (resource.text != null) return Icons.article_outlined;
@@ -504,58 +513,107 @@ class _CompactResourceChip extends StatelessWidget {
     return Icons.insert_drive_file_outlined;
   }
 
+  Future<void> _copy() async {
+    await Clipboard.setData(ClipboardData(text: resource.uri));
+    onCopy?.call(resource);
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final fill = scheme.surfaceContainerLow;
+    final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
     final mono = AcpChatTypography.monoStyleOf(context);
     final open = onOpen;
     final radius = BorderRadius.circular(FluttyTheme.radiusSm);
 
-    final content = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            _icon,
-            size: 14,
-            color: legibleColor(scheme.onSurfaceVariant, background: fill),
-          ),
-          const SizedBox(width: 6),
-          Flexible(
-            child: Text(
-              resource.displayName,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: mono.copyWith(
-                fontSize: 12,
-                height: 1.25,
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w500,
+    final labelBody = ConstrainedBox(
+      constraints: const BoxConstraints(
+        minWidth: kMinInteractiveDimension,
+        minHeight: kMinInteractiveDimension,
+      ),
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(10, 6, 8, 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(_icon, size: 15, color: muted),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                resource.displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: mono.copyWith(
+                  fontSize: 12,
+                  height: 1.25,
+                  color: scheme.onSurface,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
 
-    return Semantics(
+    final openTarget = Semantics(
+      container: true,
       label: 'File ${resource.displayName}',
       button: open != null,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: fill,
-          borderRadius: radius,
-          border: Border.all(color: scheme.outlineVariant),
+      child: open == null
+          ? labelBody
+          : InkWell(onTap: () => open(resource), child: labelBody),
+    );
+
+    final copyTarget = Tooltip(
+      message: 'Copy path',
+      child: InkWell(
+        onTap: _copy,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            minWidth: kMinInteractiveDimension,
+            minHeight: kMinInteractiveDimension,
+          ),
+          child: Center(
+            widthFactor: 1,
+            child: Icon(
+              Icons.copy_rounded,
+              size: 16,
+              color: muted,
+              semanticLabel: 'Copy path',
+            ),
+          ),
         ),
-        child: open == null
-            ? content
-            : InkWell(
-                onTap: () => open(resource),
-                borderRadius: radius,
-                child: content,
-              ),
+      ),
+    );
+
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: fill, borderRadius: radius),
+        child: ClipRRect(
+          borderRadius: radius,
+          child: Material(
+            type: MaterialType.transparency,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(child: openTarget),
+                SizedBox(
+                  width: 1,
+                  height: 20,
+                  child: ColoredBox(color: scheme.outlineVariant),
+                ),
+                copyTarget,
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
