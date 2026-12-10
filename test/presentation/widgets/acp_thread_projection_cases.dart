@@ -264,6 +264,192 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       expect(acpToolRunStart(entries, 5), 5);
     });
 
+    test('acpGroupedRunStart and buildAcpThreadChildren group queued prompts '
+        'and respect splits', () {
+      AcpUserPromptEntry queued(String id) => AcpUserPromptEntry(
+        id: id,
+        localMessageId: 'local-$id',
+        queued: true,
+        parts: [AcpTextPart('Queued $id')],
+      );
+
+      final entries = <AcpTimelineEntry>[
+        AcpUserPromptEntry(id: 'u0', parts: const [AcpTextPart('sent')]),
+        const AcpAssistantMessageEntry(id: 'a1', markdown: 'working'),
+        queued('q1'),
+        queued('q2'),
+        queued('q3'),
+      ];
+
+      expect(acpGroupedRunStart(entries, 0), 0);
+      expect(acpGroupedRunStart(entries, 4), 2);
+      expect(acpGroupedRunStart(entries, 4, splitBeforeEntryIndex: 3), 3);
+
+      final children = buildAcpThreadChildren(entries, startEntryIndex: 0);
+      expect(children, hasLength(3));
+      expect(children[0].isQueuedGroup, isFalse);
+      expect(children[2].isQueuedGroup, isTrue);
+      expect(children[2].keyValue, 'queued-group-q1');
+      expect(children[2].entryIndex, 2);
+      expect(children[2].lastEntry.id, 'q3');
+      expect(children[2].lastEntryIndex, 4);
+      expect(children[2].queuedGroupEntries?.map((e) => e.id), [
+        'q1',
+        'q2',
+        'q3',
+      ]);
+      expect(children[2].queuedGroupEntryIndices, [2, 3, 4]);
+      expect(
+        estimateAcpThreadChildCount(entries, startEntryIndex: 0),
+        children.length,
+      );
+
+      final splitChildren = buildAcpThreadChildren(
+        entries,
+        startEntryIndex: 0,
+        splitBeforeEntryIndex: 3,
+      );
+      expect(splitChildren, hasLength(4));
+      expect(splitChildren[2].queuedGroupEntries?.map((e) => e.id), ['q1']);
+      expect(splitChildren[3].queuedGroupEntries?.map((e) => e.id), [
+        'q2',
+        'q3',
+      ]);
+      expect(
+        estimateAcpThreadChildCount(
+          entries,
+          startEntryIndex: 0,
+          splitBeforeEntryIndex: 3,
+        ),
+        splitChildren.length,
+      );
+
+      final tail = projectAcpThreadWindow(entries);
+      expect(tail.children.last.isQueuedGroup, isTrue);
+      expect(tail.children.last.queuedGroupEntries, hasLength(3));
+    });
+
+    test('queued prompt projection preserves part keys for search and '
+        'virtualizes expanded oversized pastes when stack is expanded', () {
+      final hugePaste = List.generate(
+        180,
+        (i) => '2026-12-09T10:00:$i INFO diagnostics line_$i payload',
+      ).join('\n');
+      expect(hugePaste.length, greaterThan(kAcpTextVirtualChunkChars));
+
+      final q1 = AcpUserPromptEntry(
+        id: 'q1',
+        localMessageId: 'local-1',
+        queued: true,
+        parts: [const AcpTextPart('intro'), AcpTextPart(hugePaste)],
+      );
+      final q2 = AcpUserPromptEntry(
+        id: 'q2',
+        localMessageId: 'local-2',
+        queued: true,
+        parts: const [AcpTextPart('follow up')],
+      );
+      final entries = <AcpTimelineEntry>[q1, q2];
+
+      // Transcript search passes `expandedActivities: null` and must get
+      // part- and chunk-specific keys instead of `queued-group-*`.
+      final searchChildren = buildAcpThreadChildren(
+        [q1],
+        startEntryIndex: 0,
+        endEntryIndex: 1,
+        expandedActivities: null,
+      );
+      expect(searchChildren.length, greaterThan(2));
+      expect(searchChildren.first.isQueuedGroup, isFalse);
+      expect(searchChildren.first.keyValue, 'q1');
+      expect(searchChildren[1].keyValue, 'q1-user-p1');
+      expect(searchChildren.last.keyValue, startsWith('q1-user-p1-'));
+      expect(
+        acpUserPromptExpansionKeysForChildKey(q1, searchChildren.last.keyValue),
+        [acpUserPromptPartExpansionKey('q1', 1)],
+      );
+
+      // Collapsed stack stays a single grouped row even if part 1 is expanded.
+      final expandedSet = {acpUserPromptPartExpansionKey('q1', 1)};
+      final collapsedChildren = buildAcpThreadChildren(
+        entries,
+        startEntryIndex: 0,
+        expandedActivities: expandedSet,
+      );
+      expect(collapsedChildren, hasLength(1));
+      expect(collapsedChildren.single.isQueuedGroup, isTrue);
+      expect(
+        estimateAcpThreadChildCount(
+          entries,
+          startEntryIndex: 0,
+          expandedActivities: expandedSet,
+        ),
+        1,
+      );
+
+      // Expanded stack with expanded >kAcpTextVirtualChunkChars paste splits
+      // into header + bounded chunk segments + sibling items.
+      final virtualChildren = buildAcpThreadChildren(
+        entries,
+        startEntryIndex: 0,
+        expandedActivities: expandedSet,
+        queuedStackExpanded: true,
+      );
+      expect(virtualChildren.first.isQueuedStackSegment, isTrue);
+      expect(
+        virtualChildren.first.queuedStackSegment!.kind,
+        AcpQueuedStackSegmentKind.header,
+      );
+      expect(virtualChildren.first.queuedStackSegment!.paintTop, isTrue);
+      expect(virtualChildren.first.queuedStackSegment!.paintBottom, isFalse);
+      expect(virtualChildren.first.isFirstChildOfEntry, isTrue);
+      expect(virtualChildren.first.isEntryContinuation, isFalse);
+
+      final q1Segments = virtualChildren
+          .where(
+            (c) =>
+                c.queuedStackSegment?.kind == AcpQueuedStackSegmentKind.item &&
+                c.entry.id == 'q1',
+          )
+          .toList();
+      expect(q1Segments.length, greaterThan(2));
+      expect(q1Segments.first.keyValue, 'q1');
+      expect(q1Segments.first.queuedStackSegment!.isFirstSegmentOfItem, isTrue);
+      expect(q1Segments.first.queuedStackSegment!.isLastSegmentOfItem, isFalse);
+      expect(q1Segments.first.isEntryContinuation, isTrue);
+      expect(q1Segments.first.isFirstChildOfEntry, isFalse);
+      expect(q1Segments.last.queuedStackSegment!.isLastSegmentOfItem, isTrue);
+      expect(q1Segments.last.queuedStackSegment!.paintBottom, isFalse);
+      for (final seg in q1Segments.skip(1)) {
+        final textPart = seg.userParts!.single as AcpTextPart;
+        expect(
+          textPart.text.length,
+          lessThanOrEqualTo(kAcpTextVirtualChunkChars),
+        );
+      }
+
+      expect(virtualChildren.last.entry.id, 'q2');
+      expect(virtualChildren.last.keyValue, 'q2');
+      expect(virtualChildren.last.queuedStackSegment!.paintBottom, isTrue);
+      expect(
+        virtualChildren.last.queuedStackSegment!.isFirstSegmentOfItem,
+        isTrue,
+      );
+      expect(
+        virtualChildren.last.queuedStackSegment!.isLastSegmentOfItem,
+        isTrue,
+      );
+      expect(
+        estimateAcpThreadChildCount(
+          entries,
+          startEntryIndex: 0,
+          expandedActivities: expandedSet,
+          queuedStackExpanded: true,
+        ),
+        virtualChildren.length,
+      );
+    });
+
     test('buildAcpThreadChildren groups top-level tool runs and splits', () {
       final entries = <AcpTimelineEntry>[
         toolEntry('t0'),
