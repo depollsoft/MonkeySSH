@@ -1723,5 +1723,98 @@ void registerAcpSubagentPresentationTests() {
           result.synthesizedUpdates.single.update as AcpActivityUpdate;
       expect(update.fields['model'], 'claude-haiku-4.5');
     });
+
+    test(
+      'explicit model: null clears both childRuntimes and activity fields',
+      () {
+        final now = DateTime(2026);
+        // Case 1: Handoff subagent keeps agent metadata while clearing model.
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'handoff-12345678-t1',
+              'title': 'Codex · Review',
+              '_meta': {
+                'monkeyssh': {
+                  'agent': 'Codex',
+                  'providerId': AcpBuiltinProviderIds.codex,
+                  'model': 'GPT-5.4',
+                },
+              },
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'handoff-12345678-t1',
+              'model': null,
+            }),
+          )
+          // Case 2: Native subagent whose only runtime metadata was `model`.
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'native-clear',
+              'title': 'Scout',
+              'model': 'claude-haiku-4-5',
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'native-clear',
+              'model': null,
+            }),
+          );
+
+        final snapshot = builder.snapshot();
+        expect(snapshot.childRuntimes['handoff-12345678-t1']?.agent, 'Codex');
+        expect(snapshot.childRuntimes['handoff-12345678-t1']?.model, isNull);
+        expect(snapshot.childRuntimes['native-clear'], isNull);
+        final records = {
+          for (final entry in snapshot.entries.whereType<AcpActivityRecord>())
+            entry.id: entry,
+        };
+        expect(
+          records['handoff-12345678-t1']?.fields.containsKey('model'),
+          isFalse,
+        );
+        expect(records['native-clear']?.fields.containsKey('model'), isFalse);
+
+        final session = AcpSessionState(
+          key: AcpSessionKey.of(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            bridgeId: 'bridge',
+            acpSessionId: 'root',
+          ),
+          providerLabel: 'Claude Code',
+          cwd: '/repo',
+          status: AcpConnectionStatus.ready,
+          createdAt: now,
+          lastActivityAt: now,
+          modelState: const AcpModelState(
+            currentModelId: 'claude-opus-4-6',
+            availableModels: [
+              AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+              AcpModelInfo(id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5'),
+            ],
+          ),
+          timeline: snapshot,
+        );
+        final byId = {
+          for (final agent in acpSessionSubagents(
+            session,
+            mapAcpSessionTimeline(session),
+          ))
+            agent.sessionId!: agent,
+        };
+        expect(byId['handoff-12345678-t1']?.agentLabel, 'Codex');
+        expect(byId['handoff-12345678-t1']?.modelLabel, isNull);
+        // After clearing explicit model, native child falls back to parent.
+        expect(byId['native-clear']?.modelLabel, 'Claude Opus 4.6');
+      },
+    );
   });
 }

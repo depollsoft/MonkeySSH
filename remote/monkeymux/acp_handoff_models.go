@@ -775,6 +775,9 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 		if task.sessionOpts.hasLegacyModels {
 			task.sessionOpts.legacyModel = reported
 		}
+		if spec := task.sessionOpts.modelSpec(); spec.optionID != "" {
+			task.sessionOpts.setSelectCurrent(spec.optionID, reported)
+		}
 		after := task.currentModelLabelLocked()
 		changed := after != before && task.childSession != ""
 		wakeLocked()

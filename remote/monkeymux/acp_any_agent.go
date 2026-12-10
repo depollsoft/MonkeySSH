@@ -180,6 +180,11 @@ type anySession struct {
 	turn      *anyBackend
 	turnDone  *sync.Cond
 	cancelled int
+	// stampedSubagents tracks root-announced child session ids whose initial
+	// subagent_update has already been observed, so later status-only patches
+	// never overwrite an earlier explicit or previous-backend model.
+	stampedSubagents     map[string]struct{}
+	stampedSubagentOrder []string
 }
 
 type anyRoute struct {
@@ -2863,10 +2868,9 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	}
 	if params.SessionID != own {
 		// A subagent of the agent: part of the conversation as it is.
+		// Leave nested subagent_update frames unstamped so they inherit
+		// runtime metadata from their announcing parent subagent.
 		if replay != anyReplayDrop {
-			if params.Update.Kind == "subagent_update" {
-				shown = a.stampSubagentRuntime(shown, backend)
-			}
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
@@ -2952,7 +2956,7 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	default:
 		if replay != anyReplayDrop {
 			if params.Update.Kind == "subagent_update" {
-				shown = a.stampSubagentRuntime(shown, backend)
+				shown = a.stampSubagentRuntime(session, shown, backend)
 			}
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
@@ -2960,11 +2964,60 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 	}
 }
 
-// stampSubagentRuntime adds missing MonkeySSH agent and model metadata to a
-// subagent_update coming from backend so an any-agent chat preserves which
-// agent and model ran a subagent even after the chat switches to another agent.
-func (a *anyAgentRouter) stampSubagentRuntime(raw json.RawMessage, backend *anyBackend) json.RawMessage {
+const anyMaxTrackedStampedSubagents = 512
+
+func (s *anySession) markStampedSubagentLocked(childID string) bool {
+	if s == nil || childID == "" {
+		return false
+	}
+	if _, seen := s.stampedSubagents[childID]; seen {
+		return true
+	}
+	if s.stampedSubagents == nil {
+		s.stampedSubagents = make(map[string]struct{})
+	}
+	for len(s.stampedSubagentOrder) >= anyMaxTrackedStampedSubagents {
+		evicted := s.stampedSubagentOrder[0]
+		s.stampedSubagentOrder = s.stampedSubagentOrder[1:]
+		delete(s.stampedSubagents, evicted)
+	}
+	s.stampedSubagents[childID] = struct{}{}
+	s.stampedSubagentOrder = append(s.stampedSubagentOrder, childID)
+	return false
+}
+
+func anyHasExplicitSubagentModel(update map[string]json.RawMessage) bool {
+	for _, key := range []string{"model", "modelName", "modelId"} {
+		raw, ok := update[key]
+		if !ok {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// stampSubagentRuntime adds missing MonkeySSH agent and model metadata to the
+// initial root-level subagent_update coming from backend so an any-agent chat
+// preserves which agent and model ran a subagent even after the chat switches
+// to another agent or model. Later patches for the same child session are left
+// untouched so status-only updates never overwrite an earlier explicit model.
+func (a *anyAgentRouter) stampSubagentRuntime(session *anySession, raw json.RawMessage, backend *anyBackend) json.RawMessage {
+	var envelope, params, update map[string]json.RawMessage
+	if json.Unmarshal(raw, &envelope) != nil ||
+		json.Unmarshal(envelope["params"], &params) != nil ||
+		json.Unmarshal(params["update"], &update) != nil {
+		return raw
+	}
+	var childID string
+	_ = json.Unmarshal(update["sessionId"], &childID)
+	childID = strings.TrimSpace(childID)
+
 	a.mu.Lock()
+	alreadySeen := session.markStampedSubagentLocked(childID)
 	agentLabel := strings.TrimSpace(backend.agent.Label)
 	agentID := strings.TrimSpace(backend.agent.ID)
 	providerID := strings.TrimSpace(backend.agent.ProviderID)
@@ -2978,13 +3031,7 @@ func (a *anyAgentRouter) stampSubagentRuntime(raw json.RawMessage, backend *anyB
 		}
 	}
 	a.mu.Unlock()
-	if agentLabel == "" && agentID == "" && providerID == "" && modelLabel == "" {
-		return raw
-	}
-	var envelope, params, update map[string]json.RawMessage
-	if json.Unmarshal(raw, &envelope) != nil ||
-		json.Unmarshal(envelope["params"], &params) != nil ||
-		json.Unmarshal(params["update"], &update) != nil {
+	if alreadySeen || (agentLabel == "" && agentID == "" && providerID == "" && modelLabel == "") {
 		return raw
 	}
 	var meta map[string]json.RawMessage
@@ -3018,7 +3065,7 @@ func (a *anyAgentRouter) stampSubagentRuntime(raw json.RawMessage, backend *anyB
 		setIfMissing("agent", agentLabel)
 		setIfMissing("agentId", agentID)
 		setIfMissing("providerId", providerID)
-		if _, hasTopModel := update["model"]; !hasTopModel {
+		if !anyHasExplicitSubagentModel(update) {
 			setIfMissing("model", modelLabel)
 		}
 	}

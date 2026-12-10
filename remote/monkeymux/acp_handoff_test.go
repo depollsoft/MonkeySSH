@@ -1405,8 +1405,41 @@ func TestHandoffSubagentUpdateAnnouncesDiscoveredModelAndRetainsMeta(t *testing.
 	}
 }
 
+func TestHandoffMidTurnCurrentModelUpdateSyncsConfigOption(t *testing.T) {
+	state := &handoffBridgeState{}
+	task := &handoffTask{
+		childSession: "child-1",
+		sessionOpts: parseHandoffSessionOptions(json.RawMessage(`{
+			"configOptions": [{
+				"id": "model",
+				"category": "model",
+				"type": "select",
+				"currentValue": "gpt-5.4-mini",
+				"options": [
+					{"value": "gpt-5.4-mini", "name": "GPT-5.4 Mini"},
+					{"value": "gpt-5.4", "name": "GPT-5.4"}
+				]
+			}]
+		}`)),
+	}
+	if got := task.currentModelLabelLocked(); got != "GPT-5.4 Mini" {
+		t.Fatalf("initial model = %q, want GPT-5.4 Mini", got)
+	}
+	changed := state.observeHandoffSessionUpdate(task, json.RawMessage(`{
+		"sessionId": "child-1",
+		"update": {"sessionUpdate": "current_model_update", "currentModelId": "gpt-5.4"}
+	}`))
+	if !changed {
+		t.Fatal("observeHandoffSessionUpdate returned changed=false for config-option child")
+	}
+	if got := task.currentModelLabelLocked(); got != "GPT-5.4" {
+		t.Fatalf("updated model = %q, want GPT-5.4", got)
+	}
+}
+
 func TestAnyAgentStampSubagentRuntime(t *testing.T) {
 	router := &anyAgentRouter{}
+	session := &anySession{}
 	backend := &anyBackend{
 		agent: handoffAgent{
 			ID:         "claude",
@@ -1416,11 +1449,12 @@ func TestAnyAgentStampSubagentRuntime(t *testing.T) {
 		currentModel: "claude-opus-4-6",
 		models: []anyModel{
 			{ID: "claude-opus-4-6", Name: "Claude Opus 4.6"},
+			{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6"},
 		},
 	}
 
 	native := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child-1","title":"Scout"}}}`)
-	stamped := router.stampSubagentRuntime(native, backend)
+	stamped := router.stampSubagentRuntime(session, native, backend)
 	var decoded struct {
 		Params struct {
 			Update struct {
@@ -1438,10 +1472,34 @@ func TestAnyAgentStampSubagentRuntime(t *testing.T) {
 		t.Fatalf("stamped meta = %#v", got)
 	}
 
+	// A later status-only patch for child-1 must stay untouched even if the
+	// backend switched models in the meantime.
+	backend.currentModel = "claude-sonnet-4-6"
+	child1Idle := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child-1","state":{"state":"idle"}}}}`)
+	if gotIdle := router.stampSubagentRuntime(session, child1Idle, backend); string(gotIdle) != string(child1Idle) {
+		t.Fatalf("status-only patch modified:\ngot  %s\nwant %s", gotIdle, child1Idle)
+	}
+
+	// A child that announces an explicit top-level model gets agent stamped
+	// without model, and its later idle patch does not overwrite that model.
+	explicitModel := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child-haiku","title":"Fast","model":"Haiku"}}}`)
+	stampedHaiku := router.stampSubagentRuntime(session, explicitModel, backend)
+	decoded.Params.Update.Meta.MonkeySSH = acpChildMonkeySSHMeta{}
+	if err := json.Unmarshal(stampedHaiku, &decoded); err != nil {
+		t.Fatalf("unmarshal stampedHaiku: %v", err)
+	}
+	if got := decoded.Params.Update.Meta.MonkeySSH; got.Agent != "Claude Code" || got.Model != "" {
+		t.Fatalf("explicit-model child meta = %#v, want agent=Claude Code and empty meta model", got)
+	}
+	haikuIdle := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child-haiku","state":{"state":"idle"}}}}`)
+	if gotIdle := router.stampSubagentRuntime(session, haikuIdle, backend); string(gotIdle) != string(haikuIdle) {
+		t.Fatalf("explicit-model idle patch modified:\ngot  %s\nwant %s", gotIdle, haikuIdle)
+	}
+
 	// A handoff subagent that already names a different agent must not be
 	// overwritten with the backend's agent or model.
 	handoff := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"handoff-1","title":"Codex · Check","_meta":{"monkeyssh":{"agent":"Codex","agentId":"codex"}}}}}`)
-	kept := router.stampSubagentRuntime(handoff, backend)
+	kept := router.stampSubagentRuntime(session, handoff, backend)
 	if string(kept) != string(handoff) {
 		t.Fatalf("handoff frame modified:\ngot  %s\nwant %s", kept, handoff)
 	}

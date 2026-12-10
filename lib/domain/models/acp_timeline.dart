@@ -2866,7 +2866,13 @@ class AcpTimelineBuilder {
           if (runtime.providerId != null) {
             fields['providerId'] = runtime.providerId;
           }
-          if (runtime.model != null) fields['model'] = runtime.model;
+          if (runtime.model != null) {
+            fields['model'] = runtime.model;
+          } else {
+            fields.remove('model');
+          }
+        } else if (wire.containsKey('model') && wire['model'] == null) {
+          fields.remove('model');
         }
       }
       if (kind == 'child' && wire.containsKey('prompt')) {
