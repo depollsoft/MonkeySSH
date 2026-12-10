@@ -116,7 +116,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
                 padding: const EdgeInsets.only(top: 2),
                 child: Text(
                   disabledReason,
-                  maxLines: 2,
+                  maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: mutedColor,
@@ -140,7 +140,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
           key: const ValueKey('mux-window-menu-open-native-chat'),
           value: MuxWindowContextAction.openInNativeChat,
           enabled: canOpenInNativeChat,
-          height: canOpenInNativeChat ? itemHeight : itemHeight + 16,
+          height: canOpenInNativeChat ? itemHeight : itemHeight + 28,
           child: buildBridgeItemContent(
             icon: Icons.chat_bubble_outline_rounded,
             label: 'Open in Native Chat',
@@ -153,7 +153,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
           key: const ValueKey('mux-window-menu-drop-to-terminal'),
           value: MuxWindowContextAction.dropToTerminal,
           enabled: canDropToTerminal,
-          height: canDropToTerminal ? itemHeight : itemHeight + 16,
+          height: canDropToTerminal ? itemHeight : itemHeight + 28,
           child: buildBridgeItemContent(
             icon: Icons.terminal_rounded,
             label: 'Drop to Terminal',
