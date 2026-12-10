@@ -1990,6 +1990,7 @@ class AcpSessionManager {
             recheckBeforeSuspend: () => checkPreconditions()?.value,
             startFreshSession: startFreshSession,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            publishProvisional: true,
           );
         } else {
           try {
@@ -2034,6 +2035,7 @@ class AcpSessionManager {
             onSessionPublished: onSessionPublished,
             reservation: reservation,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            publishProvisional: true,
           );
         }
         if (restarted case AcpSessionLaunchStarted(key: final nextKey)) {
@@ -2235,6 +2237,7 @@ class AcpSessionManager {
             reservation: reservation,
             startFreshSession: startFreshSession,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            publishProvisional: true,
           );
         } else {
           try {
@@ -2277,6 +2280,7 @@ class AcpSessionManager {
             workspace: workspace,
             reservation: reservation,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            publishProvisional: true,
           );
         }
         if (restarted is AcpSessionLaunchStarted) {
@@ -3414,6 +3418,7 @@ class AcpSessionManager {
     AcpSessionLaunchResult? Function()? recheckBeforeSuspend,
     bool startFreshSession = false,
     bool fallbackToFreshSessionOnMissing = false,
+    bool publishProvisional = false,
   }) async {
     final Object connector = _connector;
     if (connector is! AcpInPlaceBridgeReplacementConnector) {
@@ -3574,6 +3579,7 @@ class AcpSessionManager {
           reservation: reservation,
           fallbackToFreshSessionOnMissing:
               sessionId != null && fallbackToFreshSessionOnMissing,
+          publishProvisional: publishProvisional,
         );
       } finally {
         reservation.release();
@@ -3726,6 +3732,7 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     _SlotReservation? reservation,
     bool fallbackToFreshSessionOnMissing = false,
+    bool publishProvisional = false,
   }) async {
     try {
       return await _startBridgeAndOpen(
@@ -3741,6 +3748,7 @@ class AcpSessionManager {
         onSessionPublished: onSessionPublished,
         reservation: reservation,
         fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+        publishProvisional: publishProvisional,
       );
     } finally {
       reservation?.release();
@@ -3760,6 +3768,7 @@ class AcpSessionManager {
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
     bool fallbackToFreshSessionOnMissing = false,
+    bool publishProvisional = false,
   }) async {
     final startedAt = _clock();
     final resumeResolver = acpBuiltinProviderForId(launch.providerId)
@@ -3821,6 +3830,7 @@ class AcpSessionManager {
       reservation: reservation,
       fallbackToFreshSessionOnMissing:
           sessionId != null && fallbackToFreshSessionOnMissing,
+      publishProvisional: publishProvisional,
     );
   }
 
@@ -3847,6 +3857,7 @@ class AcpSessionManager {
     ({String? value})? selectionBaseline,
     _BackgroundAttach? background,
     bool fallbackToFreshSessionOnMissing = false,
+    bool publishProvisional = false,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
@@ -3992,7 +4003,9 @@ class AcpSessionManager {
       liveBridge: liveBridge,
       chooseAuthentication: chooseAuthentication,
     );
-    if ((existingSessionId != null || onSessionPublished != null) &&
+    if ((existingSessionId != null ||
+            onSessionPublished != null ||
+            publishProvisional) &&
         replacing == null) {
       // Publish the connecting state before setup finishes so the real
       // conversation shell can replace the terminal immediately. A
@@ -6636,10 +6649,11 @@ class _SessionController {
       _permissionPolicy == AcpPermissionPolicy.yolo;
   bool _freshBridge;
   bool _unarchiveBeforeEstablish;
-  final bool _fallbackToFreshSessionOnMissing;
+  bool _fallbackToFreshSessionOnMissing;
   var _startedEmptyWithoutHistory = false;
   var _loadedHistoryCleanly = false;
   var _hadPromptSubmission = false;
+  var _hadCompletedTurn = false;
   var _fellBackToFreshSession = false;
 
   /// Whether this controller still needs `session/unarchive` before
@@ -6652,6 +6666,7 @@ class _SessionController {
   bool get isConfirmedEmptyForRestart =>
       _startedEmptyWithoutHistory &&
       !_hadPromptSubmission &&
+      !_hadCompletedTurn &&
       !_historyRestoreUnavailable &&
       _state.timeline.isEmpty &&
       !_state.timeline.overflowed &&
@@ -6673,6 +6688,7 @@ class _SessionController {
   /// restart whose `session/load` or `session/resume` reports a missing
   /// session may safely fall back to a fresh `session/new` session.
   bool get canFallbackToFreshSessionOnMissing =>
+      !_hadCompletedTurn &&
       !_state.timeline.overflowed &&
       _state.lastStopReason == null &&
       _state.lastTurnUsage == null &&
@@ -7519,6 +7535,7 @@ class _SessionController {
       }
       _setupStatus = null;
       _freshBridge = false;
+      _fallbackToFreshSessionOnMissing = false;
       if (_fellBackToFreshSession &&
           existingSessionId != null &&
           resolvedSessionId != existingSessionId) {
@@ -7638,7 +7655,7 @@ class _SessionController {
           _diagnostics.info('acp.session', 'auth_setup_retry');
           clearAuthenticationRequired(status: AcpConnectionStatus.initializing);
           return _establishSession(
-            _fellBackToFreshSession ? null : existingSessionId,
+            _freshBridge && _fellBackToFreshSession ? null : existingSessionId,
             init,
           );
         case AcpAuthenticationInTerminal(:final method):
@@ -8258,7 +8275,9 @@ class _SessionController {
         final result = await _loadExistingSession(existingSessionId, workspace);
         _needsInitialHistory = false;
         if (result != null) {
-          _loadedHistoryCleanly = true;
+          if (result.meta['sessionLoadReady'] != 'replay_idle') {
+            _loadedHistoryCleanly = true;
+          }
           _clearHistoryUnavailableWarning();
           _applySetupResult(result);
           _diagnostics.info(
@@ -8311,7 +8330,9 @@ class _SessionController {
       if (caps.loadSession) {
         final result = await _loadExistingSession(existingSessionId, workspace);
         if (result != null) {
-          _loadedHistoryCleanly = true;
+          if (result.meta['sessionLoadReady'] != 'replay_idle') {
+            _loadedHistoryCleanly = true;
+          }
           _clearHistoryUnavailableWarning();
           _applySetupResult(result);
         }
@@ -8336,7 +8357,8 @@ class _SessionController {
         _historyRestoreUnavailable = true;
         return existingSessionId;
       }
-      if (existingSessionId != null &&
+      if (_freshBridge &&
+          existingSessionId != null &&
           _fallbackToFreshSessionOnMissing &&
           _isAcpSessionNotFoundError(error)) {
         _diagnostics.info(
@@ -10168,6 +10190,9 @@ class _SessionController {
               usage == null &&
               (previousApplied == AcpSessionExecutionState.running ||
                   previousApplied == AcpSessionExecutionState.requiresAction);
+          if (distinctTurnCompletedWithoutUsage) {
+            _hadCompletedTurn = true;
+          }
           next = next.copyWith(
             lastTurnUsage: usage,
             clearLastTurnUsage: distinctTurnCompletedWithoutUsage,
@@ -13313,6 +13338,9 @@ class _SessionController {
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
     _state = transform(_state);
+    if (_state.lastStopReason != null) {
+      _hadCompletedTurn = true;
+    }
     final nextNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
