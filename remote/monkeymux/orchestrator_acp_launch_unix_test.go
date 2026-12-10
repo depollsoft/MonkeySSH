@@ -192,6 +192,93 @@ func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
 	}
 }
 
+// The restore cd runs after startup files are sourced. A profile-defined cd
+// wrapper or zsh chpwd hook that writes to stdout or stderr must be silenced so
+// non-JSON output never reaches the ACP provider stream.
+func TestOrchestratorAcpPosixLaunchSilencesDirectoryChangeHooks(t *testing.T) {
+	cases := []struct {
+		name        string
+		shell       string
+		startupFile string
+		startup     string
+	}{
+		{
+			name:        "sh cd wrapper",
+			shell:       "/bin/sh",
+			startupFile: ".profile",
+			startup: "cd() {\n" +
+				"  command cd \"$@\" || return\n" +
+				"  printf 'noisy-cd-stdout\\n'\n" +
+				"  printf 'noisy-cd-stderr\\n' >&2\n" +
+				"}\n" +
+				"cd \"$HOME\"\n",
+		},
+		{
+			name:        "bash cd wrapper",
+			shell:       "/bin/bash",
+			startupFile: ".bashrc",
+			startup: "cd() {\n" +
+				"  builtin cd \"$@\" || return\n" +
+				"  printf 'noisy-cd-stdout\\n'\n" +
+				"  printf 'noisy-cd-stderr\\n' >&2\n" +
+				"}\n" +
+				"cd \"$HOME\"\n",
+		},
+		{
+			name:        "zsh chpwd hook and cd wrapper",
+			shell:       "/bin/zsh",
+			startupFile: ".zshrc",
+			startup: "chpwd() {\n" +
+				"  printf 'noisy-chpwd-stdout\\n'\n" +
+				"  printf 'noisy-chpwd-stderr\\n' >&2\n" +
+				"}\n" +
+				"cd() {\n" +
+				"  builtin cd \"$@\" || return\n" +
+				"  printf 'noisy-cd-stdout\\n'\n" +
+				"  printf 'noisy-cd-stderr\\n' >&2\n" +
+				"}\n" +
+				"cd \"$HOME\"\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := os.Stat(tc.shell); err != nil {
+				t.Skipf("%s not installed", tc.shell)
+			}
+			home := t.TempDir()
+			project := filepath.Join(t.TempDir(), "hook project")
+			if err := os.MkdirAll(project, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte(tc.startup), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			command, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/pwd", "-P"}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(tc.shell, "-c", command) // nosemgrep
+			cmd.Dir = project
+			cmd.Env = []string{
+				"HOME=" + home,
+				"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+				"SHELL=" + tc.shell,
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("launch failed: %v\n%s", err, out)
+			}
+			want, err := filepath.EvalSymlinks(project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(string(out)); got != want {
+				t.Fatalf("provider output = %q, want clean %q", got, want)
+			}
+		})
+	}
+}
+
 // Startup files run after the bridge prepends its browser shim to PATH, and
 // macOS path_helper (via /etc/zprofile) moves system directories ahead of it.
 // The launch must put the shim first again so sign-in URLs reach the device.

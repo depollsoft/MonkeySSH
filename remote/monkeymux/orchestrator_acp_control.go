@@ -1518,7 +1518,7 @@ func buildOrchestratorAcpShellCommandForOS(goos string, argv []string, env map[s
 // it was asked for at the same point.
 const (
 	orchestratorPosixSaveDirectory    = `__monkeymux_acp_cwd=$PWD; `
-	orchestratorPosixRestoreDirectory = `cd -- "$__monkeymux_acp_cwd" || exit 1; unset __monkeymux_acp_cwd; `
+	orchestratorPosixRestoreDirectory = `cd -- "$__monkeymux_acp_cwd" >/dev/null 2>&1 || exit 1; unset __monkeymux_acp_cwd; `
 )
 
 // orchestratorPosixFastPathEntries are the agent install directories
