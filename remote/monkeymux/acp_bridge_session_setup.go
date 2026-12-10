@@ -839,6 +839,21 @@ func (b *acpBridge) observeSessionSetupUpdateLocked(sessionID, kind string, para
 	return acpWireMessage{}, false
 }
 
+func handoffSelectSpecAllowsValue(spec handoffSelectSpec, value string, isMode bool) bool {
+	if spec.optionID == "" || value == "" {
+		return false
+	}
+	if len(spec.options) > 0 {
+		for _, opt := range spec.options {
+			if strings.TrimSpace(opt.id) == value {
+				return true
+			}
+		}
+		return false
+	}
+	return !isMode || !acpIsPermissionLikeModeID(spec.optionID)
+}
+
 // applySessionOptionResponseLocked updates both the orchestrator options view
 // and the retained client setup snapshot after a session/set_config_option,
 // session/set_model, or session/set_mode call succeeds.
@@ -932,7 +947,7 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 			cur := b.sessionOptions[req.sessionID]
 			cur.hasLegacyModels = true
 			cur.legacyModel = reported
-			if spec := cur.modelSpec(); spec.optionID != "" {
+			if spec := cur.modelSpec(); handoffSelectSpecAllowsValue(spec, reported, false) {
 				cur.setSelectCurrent(spec.optionID, reported)
 			}
 			b.sessionOptions[req.sessionID] = cur
@@ -964,7 +979,7 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 			cur := b.sessionOptions[req.sessionID]
 			cur.hasLegacyModes = true
 			cur.legacyMode = reported
-			if spec := cur.modeSpec(); spec.optionID != "" {
+			if spec := cur.modeSpec(); handoffSelectSpecAllowsValue(spec, reported, true) {
 				cur.setSelectCurrent(spec.optionID, reported)
 			}
 			b.sessionOptions[req.sessionID] = cur

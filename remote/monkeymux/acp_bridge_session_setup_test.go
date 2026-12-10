@@ -500,6 +500,15 @@ func TestAcpBridgeSessionSetupDoesNotConflateUnrelatedModeControls(t *testing.T)
 	if !strings.Contains(setupData, `"currentValue":"ask"`) || strings.Contains(setupData, `"currentValue":"plan"`) {
 		t.Fatalf("approval_mode configOption was corrupted: %s", setupData)
 	}
+	bridge.mu.Lock()
+	opts := bridge.sessionOptions["sess-mode-1"]
+	bridge.mu.Unlock()
+	if opt, _ := opts.findConfigOption("approval_mode"); opt == nil || opt.currentStr != "ask" {
+		t.Fatalf("sessionOptions approval_mode = %+v, want ask", opt)
+	}
+	if opts.legacyMode != "plan" {
+		t.Fatalf("sessionOptions legacyMode = %q, want plan", opts.legacyMode)
+	}
 }
 
 func TestAcpBridgeSessionSetupPersistsProviderMetaModesAndEmptyConfigClear(t *testing.T) {
