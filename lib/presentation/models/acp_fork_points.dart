@@ -155,6 +155,7 @@ d.AcpTimelineEntry? _nextRootEntry(
       d.AcpMessageEntry(:final parentToolCallId) ||
       d.AcpToolCallEntry(:final parentToolCallId) => parentToolCallId != null,
       d.AcpActivityRecord(:final scope) => scope != null,
+      d.AcpModelChangeEntry() => true,
     };
     if (!nested) return next;
   }

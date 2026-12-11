@@ -8,9 +8,11 @@ import 'dart:typed_data';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_activity.dart';
@@ -4118,6 +4120,673 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(deferred(), isEmpty);
         server.completeNextPrompt();
         await back;
+      });
+
+      test('activeModel stays locked to the in-use turn model and logs '
+          'transitions when the next turn starts', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'claude-opus-4-6', 'name': 'Claude Opus 4.6'},
+              {'value': 'claude-sonnet-4-6', 'name': 'Claude Sonnet 4.6'},
+              {'value': 'claude-haiku-4-5', 'name': 'Claude Haiku 4.5'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..holdPrompts = true
+          ..configOptionsAnswer = options('claude-opus-4-6');
+        AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+
+        // Initial session setup with no turns yet.
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('claude-opus-4-6'),
+        });
+        await _pump();
+        expect(current().activeModel, isNull);
+
+        // Changing the model before the first turn logs no transition.
+        server.configOptionsAnswer = options('claude-sonnet-4-6');
+        await manager.setConfigOption(
+          key,
+          configId: 'model',
+          value: 'claude-sonnet-4-6',
+        );
+        expect(current().activeModel, isNull);
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        // Turn 1 starts on Sonnet.
+        final turn1 = manager.prompt(key, const [AcpTextContent('Turn one')]);
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(
+            id: 'claude-sonnet-4-6',
+            label: 'Claude Sonnet 4.6',
+          ),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        // Mid-turn deferred selection (agent answers old model) does not
+        // change activeModel or emit a log line.
+        server.configOptionsAnswer = options('claude-sonnet-4-6');
+        await manager.setConfigOption(
+          key,
+          configId: 'model',
+          value: 'claude-opus-4-6',
+        );
+        expect(current().deferredConfigOptionIds, {'model'});
+        expect(
+          current().activeModel,
+          const AcpActiveModel(
+            id: 'claude-sonnet-4-6',
+            label: 'Claude Sonnet 4.6',
+          ),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        // Mid-turn non-deferred selection (agent immediately reports the new
+        // model) also keeps activeModel on the in-progress turn's model.
+        server.configOptionsAnswer = options('claude-haiku-4-5');
+        await manager.setConfigOption(
+          key,
+          configId: 'model',
+          value: 'claude-haiku-4-5',
+        );
+        expect(current().deferredConfigOptionIds, isEmpty);
+        expect(
+          current().activeModel,
+          const AcpActiveModel(
+            id: 'claude-sonnet-4-6',
+            label: 'Claude Sonnet 4.6',
+          ),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        // Completing Turn 1 keeps activeModel on Sonnet until Turn 2 runs.
+        server.completeNextPrompt();
+        await turn1;
+        expect(
+          current().activeModel,
+          const AcpActiveModel(
+            id: 'claude-sonnet-4-6',
+            label: 'Claude Sonnet 4.6',
+          ),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        // Switching again while idle still does not change activeModel or log.
+        server.configOptionsAnswer = options('claude-opus-4-6');
+        await manager.setConfigOption(
+          key,
+          configId: 'model',
+          value: 'claude-opus-4-6',
+        );
+        expect(
+          current().activeModel,
+          const AcpActiveModel(
+            id: 'claude-sonnet-4-6',
+            label: 'Claude Sonnet 4.6',
+          ),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        // Turn 2 starts on Opus: logs a single Sonnet -> Opus entry right
+        // before Turn 2's user prompt, and switches activeModel to Opus.
+        final turn2 = manager.prompt(key, const [AcpTextContent('Turn two')]);
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'claude-opus-4-6', label: 'Claude Opus 4.6'),
+        );
+        final entriesAfterTurn2 = current().timeline.entries;
+        final changeIndex = entriesAfterTurn2.indexWhere(
+          (entry) => entry is AcpModelChangeEntry,
+        );
+        final turn2PromptIndex = entriesAfterTurn2.indexWhere(
+          (entry) =>
+              entry is AcpMessageEntry &&
+              entry.role == AcpMessageRole.user &&
+              (entry.content.single as AcpTextContent).text == 'Turn two',
+        );
+        expect(changeIndex, greaterThan(0));
+        expect(turn2PromptIndex, changeIndex + 1);
+        final change = entriesAfterTurn2[changeIndex] as AcpModelChangeEntry;
+        expect(change.previousModelLabel, 'Claude Sonnet 4.6');
+        expect(change.modelLabel, 'Claude Opus 4.6');
+
+        server.completeNextPrompt();
+        await turn2;
+
+        // Switching away and back while idle before Turn 3 logs nothing new.
+        server.configOptionsAnswer = options('claude-haiku-4-5');
+        await manager.setConfigOption(
+          key,
+          configId: 'model',
+          value: 'claude-haiku-4-5',
+        );
+        server.configOptionsAnswer = options('claude-opus-4-6');
+        await manager.setConfigOption(
+          key,
+          configId: 'model',
+          value: 'claude-opus-4-6',
+        );
+        final turn3 = manager.prompt(key, const [AcpTextContent('Turn three')]);
+        await _pump();
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          hasLength(1),
+        );
+        server.completeNextPrompt();
+        await turn3;
+      });
+
+      test(
+        'queued prompt logs mid-turn model change when it dispatches',
+        () async {
+          List<Map<String, Object?>> options(String model) => [
+            {
+              'type': 'select',
+              'id': 'model',
+              'name': 'Model',
+              'category': 'model',
+              'currentValue': model,
+              'options': [
+                {'value': 'haiku', 'name': 'Haiku'},
+                {'value': 'sonnet', 'name': 'Sonnet'},
+              ],
+            },
+          ];
+          final key = await startCopilot();
+          final server = connector.servers[key.bridgeId]!
+            ..holdPrompts = true
+            ..configOptionsAnswer = options('haiku');
+          AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+
+          server.pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': options('haiku'),
+          });
+          await _pump();
+
+          final turn1 = manager.prompt(key, const [AcpTextContent('First')]);
+          await _pump();
+          expect(
+            current().activeModel,
+            const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+          );
+
+          // Select Sonnet and queue Second while First is still running.
+          await manager.setConfigOption(
+            key,
+            configId: 'model',
+            value: 'sonnet',
+          );
+          final turn2 = manager.prompt(key, const [AcpTextContent('Second')]);
+          await _pump();
+          expect(
+            current().activeModel,
+            const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+          );
+          expect(
+            current().timeline.entries.whereType<AcpModelChangeEntry>(),
+            isEmpty,
+          );
+
+          // Once First completes, Second dispatches with Sonnet and logs the
+          // Haiku -> Sonnet transition right before Second.
+          server.completeNextPrompt();
+          await turn1;
+          await _pump();
+
+          expect(
+            current().activeModel,
+            const AcpActiveModel(id: 'sonnet', label: 'Sonnet'),
+          );
+          final entries = current().timeline.entries;
+          final changeIdx = entries.indexWhere((e) => e is AcpModelChangeEntry);
+          final secondIdx = entries.indexWhere(
+            (e) =>
+                e is AcpMessageEntry &&
+                e.role == AcpMessageRole.user &&
+                (e.content.single as AcpTextContent).text == 'Second',
+          );
+          expect(changeIdx, greaterThan(0));
+          expect(secondIdx, changeIdx + 1);
+          final change = entries[changeIdx] as AcpModelChangeEntry;
+          expect(change.previousModelLabel, 'Haiku');
+          expect(change.modelLabel, 'Sonnet');
+
+          server.completeNextPrompt();
+          await turn2;
+        },
+      );
+
+      test('pre-admission prompt failure rolls back model change entry and '
+          'activeModel', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..configOptionsAnswer = options('haiku');
+        AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+
+        await manager.prompt(key, const [AcpTextContent('First')]);
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+
+        server
+          ..configOptionsAnswer = options('sonnet')
+          ..promptErrorMessage = 'Rate limited';
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        await expectLater(
+          manager.prompt(key, const [AcpTextContent('Rejected')]),
+          throwsA(isA<AcpRemoteException>()),
+        );
+
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+      });
+
+      test('first-prompt pre-admission rejection on Copilot v1 leaves '
+          'activeModel unset so switching models logs no transition', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..configOptionsAnswer = options('haiku')
+          ..promptErrorMessage = 'Rate limited';
+        AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        expect(current().activeModel, isNull);
+
+        await expectLater(
+          manager.prompt(key, const [AcpTextContent('Rejected first')]),
+          throwsA(isA<AcpRemoteException>()),
+        );
+        expect(current().activeModel, isNull);
+        expect(current().promptStatus, AcpPromptStatus.idle);
+
+        // Selecting another model for the first successful prompt must not
+        // log a transition from the rejected model.
+        server
+          ..configOptionsAnswer = options('sonnet')
+          ..promptErrorMessage = null;
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+        await manager.prompt(key, const [AcpTextContent('First accepted')]);
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'sonnet', label: 'Sonnet'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+      });
+
+      test('withdrawn peer prompt and refused queued bridge turn roll back '
+          'model change entry and activeModel', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..configOptionsAnswer = options('haiku');
+        AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        await manager.prompt(key, const [AcpTextContent('Turn one')]);
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+
+        server.configOptionsAnswer = options('sonnet');
+        await manager.setConfigOption(key, configId: 'model', value: 'sonnet');
+
+        // 1. Peer prompt arrives, then is withdrawn before running.
+        server.pushNotification(kAcpPeerPromptMethod, {
+          'sessionId': key.acpSessionId,
+          'requestId': 'peer-withdraw-1',
+          'prompt': [
+            {'type': 'text', 'text': 'Peer prompt'},
+          ],
+        });
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'sonnet', label: 'Sonnet'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          hasLength(1),
+        );
+
+        server.pushNotification(kAcpPeerPromptWithdrawnMethod, {
+          'sessionId': key.acpSessionId,
+          'requestId': 'peer-withdraw-1',
+        });
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        // 2. Bridge-dispatched queued turn arrives, then fails pre-admission.
+        server.pushNotification(kAcpPeerPromptMethod, {
+          'sessionId': key.acpSessionId,
+          'requestId': 'bridge-refuse-1',
+          'queueId': 'shared-q-1',
+          'prompt': [
+            {'type': 'text', 'text': 'Bridge queued prompt'},
+          ],
+        });
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'sonnet', label: 'Sonnet'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          hasLength(1),
+        );
+
+        server.pushNotification(kAcpQueueDoneMethod, {
+          'sessionId': key.acpSessionId,
+          'id': 'shared-q-1',
+          'requestId': 'bridge-refuse-1',
+          'error': {'code': -32000, 'message': 'Refused'},
+        });
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+      });
+
+      test('crossed remote prompt that outlasts local turn inserts model '
+          'change entry before the crossed prompt', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+            ],
+          },
+        ];
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!
+          ..holdPrompts = true
+          ..configOptionsAnswer = options('haiku');
+        AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+
+        final turn1 = manager.prompt(key, const [AcpTextContent('Local turn')]);
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+
+        // Another device switches to Sonnet and sends a prompt that crosses
+        // our active turn and outlasts it.
+        server
+          ..configOptionsAnswer = options('sonnet')
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': options('sonnet'),
+          })
+          ..pushNotification(kAcpPeerPromptMethod, {
+            'sessionId': key.acpSessionId,
+            'requestId': 'crossed-1',
+            'prompt': [
+              {'type': 'text', 'text': 'Crossed remote prompt'},
+            ],
+          });
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        connector.bridgeStatusInFlightTurnCount = 1;
+        server.completeNextPrompt();
+        await turn1;
+        await _pump();
+
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'sonnet', label: 'Sonnet'),
+        );
+        final entries = current().timeline.entries;
+        final changeIdx = entries.indexWhere((e) => e is AcpModelChangeEntry);
+        final crossedIdx = entries.indexWhere(
+          (e) =>
+              e is AcpMessageEntry &&
+              e.role == AcpMessageRole.user &&
+              (e.content.single as AcpTextContent).text ==
+                  'Crossed remote prompt',
+        );
+        expect(changeIdx, greaterThan(0));
+        expect(crossedIdx, changeIdx + 1);
+        final change = entries[changeIdx] as AcpModelChangeEntry;
+        expect(change.previousModelLabel, 'Haiku');
+        expect(change.modelLabel, 'Sonnet');
+
+        connector.bridgeStatusInFlightTurnCount = 0;
+      });
+
+      test('reconnecting after detach re-establishes activeModel baseline from '
+          'remote history without treating picker picks as changes', () async {
+        List<Map<String, Object?>> options(String model) => [
+          {
+            'type': 'select',
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'currentValue': model,
+            'options': [
+              {'value': 'haiku', 'name': 'Haiku'},
+              {'value': 'sonnet', 'name': 'Sonnet'},
+              {'value': 'opus', 'name': 'Opus'},
+            ],
+          },
+        ];
+        var nextServer = 0;
+        final reconnectConnector = _FakeConnector(
+          serverFactory: (_, _) {
+            final index = nextServer++;
+            if (index == 0) {
+              return _FakeAcpServer(supportsResume: false);
+            }
+            return _FakeAcpServer(
+              supportsResume: false,
+              replayUpdatesOnLoad: [
+                {
+                  'sessionUpdate': 'user_message_chunk',
+                  'content': {'type': 'text', 'text': 'Turn one'},
+                },
+                {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'Reply on sonnet'},
+                },
+                {
+                  'sessionUpdate': 'config_option_update',
+                  'configOptions': options('sonnet'),
+                },
+              ],
+            )..configOptionsAnswer = options('sonnet');
+          },
+        );
+        final localManager = buildManagerWith(reconnectConnector);
+        final started = await localManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        final firstServer = reconnectConnector.servers[key.bridgeId]!
+          ..configOptionsAnswer = options('haiku');
+        AcpSessionState current() => localManager.state.byKeyValue(key.value)!;
+
+        firstServer.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': options('haiku'),
+        });
+        await _pump();
+        await localManager.prompt(key, const [AcpTextContent('Turn one')]);
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'haiku', label: 'Haiku'),
+        );
+
+        // Detach, then reconnect after another device completed work on Sonnet.
+        await localManager.detachSession(key);
+        reconnectConnector.availableBridges.add(key.bridgeId);
+        await localManager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+        await _pump();
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'sonnet', label: 'Sonnet'),
+        );
+
+        // An ordinary local picker selection after reconnect still waits for
+        // the next turn, then transitions from Sonnet (not stale Haiku) to Opus.
+        final reconnectedServer = reconnectConnector.servers[key.bridgeId]!
+          ..configOptionsAnswer = options('opus');
+        await localManager.setConfigOption(
+          key,
+          configId: 'model',
+          value: 'opus',
+        );
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'sonnet', label: 'Sonnet'),
+        );
+        expect(
+          current().timeline.entries.whereType<AcpModelChangeEntry>(),
+          isEmpty,
+        );
+
+        await localManager.prompt(key, const [AcpTextContent('Turn on opus')]);
+        expect(
+          current().activeModel,
+          const AcpActiveModel(id: 'opus', label: 'Opus'),
+        );
+        final change = current().timeline.entries
+            .whereType<AcpModelChangeEntry>()
+            .single;
+        expect(change.previousModelLabel, 'Sonnet');
+        expect(change.modelLabel, 'Opus');
+        expect(reconnectedServer, isNotNull);
       });
 
       test('prompt returns a stop reason and clears streaming', () async {

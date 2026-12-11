@@ -16,6 +16,7 @@ import 'acp_markdown.dart';
 import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_card.dart';
+import 'acp_model_change_entry.dart';
 import 'acp_plan.dart';
 import 'acp_queued_prompt_stack.dart';
 import 'acp_resource_chip.dart';
@@ -2654,6 +2655,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             onTap: () => _toggleActivity(entry.id),
           ),
         );
+      case AcpModelChangeEntry():
+        return AcpModelChangeView(entry: entry);
       case AcpInlineTerminalEntry():
         return AcpInlineTerminalCard(entry: entry);
     }

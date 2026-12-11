@@ -1,6 +1,7 @@
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
+import 'acp_active_model.dart';
 import 'acp_background_work.dart';
 import 'acp_elicitation.dart';
 import 'acp_permission_policy.dart';
@@ -403,6 +404,7 @@ final class AcpSessionState {
     this.authStatus,
     this.modeState,
     this.modelState,
+    this.activeModel,
     List<AcpSessionConfigOption> configOptions =
         const <AcpSessionConfigOption>[],
     Set<String> deferredConfigOptionIds = const <String>{},
@@ -531,6 +533,10 @@ final class AcpSessionState {
 
   /// Latest legacy model state, if reported.
   final AcpModelState? modelState;
+
+  /// Model currently in use by the running turn, or by the most recent turn
+  /// when idle. Null before a turn has started or history has been loaded.
+  final AcpActiveModel? activeModel;
 
   /// Latest generic session configuration options.
   final List<AcpSessionConfigOption> configOptions;
@@ -745,6 +751,8 @@ final class AcpSessionState {
     AcpAuthStatus? authStatus,
     AcpSessionModeState? modeState,
     AcpModelState? modelState,
+    AcpActiveModel? activeModel,
+    bool clearActiveModel = false,
     List<AcpSessionConfigOption>? configOptions,
     Set<String>? deferredConfigOptionIds,
     AcpPermissionPolicy? permissionPolicy,
@@ -803,6 +811,7 @@ final class AcpSessionState {
     authStatus: authStatus ?? this.authStatus,
     modeState: modeState ?? this.modeState,
     modelState: modelState ?? this.modelState,
+    activeModel: clearActiveModel ? null : (activeModel ?? this.activeModel),
     configOptions: configOptions ?? this.configOptions,
     deferredConfigOptionIds:
         deferredConfigOptionIds ?? this.deferredConfigOptionIds,
@@ -873,6 +882,7 @@ final class AcpSessionState {
           authStatus == other.authStatus &&
           modeState == other.modeState &&
           modelState == other.modelState &&
+          activeModel == other.activeModel &&
           permissionPolicy == other.permissionPolicy &&
           const ListEquality<AcpNoticeUpdate>().equals(
             notices,
@@ -967,6 +977,7 @@ final class AcpSessionState {
       steeringMessageId,
       editingQueuedMessageId,
       sessionUpdatedAt,
+      activeModel,
     ),
     usage,
     lastTurnUsage,

@@ -812,6 +812,60 @@ final class AcpActivityRecord extends AcpTimelineEntry {
   final AcpMessageEntry body;
 }
 
+/// Records a transition from one in-use model to another in conversation
+/// order.
+@immutable
+final class AcpModelChangeEntry extends AcpTimelineEntry {
+  /// Creates a model-change entry.
+  const AcpModelChangeEntry({
+    required this.order,
+    required this.previousModelLabel,
+    required this.modelLabel,
+    this.previousModelId,
+    this.modelId,
+    this.changedAt,
+  });
+
+  @override
+  final int order;
+
+  /// Display label of the model used before the switch.
+  final String previousModelLabel;
+
+  /// Display label of the model used after the switch.
+  final String modelLabel;
+
+  /// Canonical identifier of the previous model, if known.
+  final String? previousModelId;
+
+  /// Canonical identifier of the new model, if known.
+  final String? modelId;
+
+  /// When the transition occurred live.
+  final DateTime? changedAt;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpModelChangeEntry &&
+          order == other.order &&
+          previousModelLabel == other.previousModelLabel &&
+          modelLabel == other.modelLabel &&
+          previousModelId == other.previousModelId &&
+          modelId == other.modelId &&
+          changedAt == other.changedAt;
+
+  @override
+  int get hashCode => Object.hash(
+    order,
+    previousModelLabel,
+    modelLabel,
+    previousModelId,
+    modelId,
+    changedAt,
+  );
+}
+
 const _childPrefix = 'child\u0000';
 
 /// Internal grouping key for a standard child session.
@@ -1364,6 +1418,12 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
         _approximateJsonBytes(entry.fields) +
         entry.id.length +
         (entry.scope?.length ?? 0),
+  AcpModelChangeEntry() =>
+    _utf8ByteLength(entry.previousModelLabel) +
+        _utf8ByteLength(entry.modelLabel) +
+        _utf8ByteLength(entry.previousModelId ?? '') +
+        _utf8ByteLength(entry.modelId ?? '') +
+        32,
   AcpMessageEntry() => _approximateMessageBytes(entry),
   AcpToolCallEntry() => _approximateToolCallBytes(entry),
 };
@@ -1688,6 +1748,60 @@ class AcpTimelineBuilder {
     _rememberPromptEcho(messageId, content);
     _enforceLimits();
     return messageId;
+  }
+
+  /// Appends a model-change marker at the current conversation tail, or
+  /// inserts it immediately before the user message identified by
+  /// [beforeMessageId] when present.
+  ///
+  /// Returns the entry's [AcpModelChangeEntry.order] so callers can roll it
+  /// back if a prompt fails before admission.
+  int appendModelChange({
+    required String previousModelLabel,
+    required String modelLabel,
+    String? previousModelId,
+    String? modelId,
+    String? beforeMessageId,
+  }) {
+    final order = _nextOrder++;
+    final entry = AcpModelChangeEntry(
+      order: order,
+      previousModelLabel: previousModelLabel,
+      modelLabel: modelLabel,
+      previousModelId: previousModelId,
+      modelId: modelId,
+      changedAt: _clock(),
+    );
+    _totalBytes += approximateTimelineEntryBytes(entry);
+    final insertIndex = beforeMessageId == null
+        ? -1
+        : _entries.indexWhere(
+            (candidate) =>
+                candidate is AcpMessageEntry &&
+                candidate.role == AcpMessageRole.user &&
+                candidate.messageId == beforeMessageId,
+          );
+    if (insertIndex >= 0) {
+      _entries.insert(insertIndex, entry);
+      _rebuildIndexes();
+    } else {
+      _entries.add(entry);
+      _openMessages.remove(null);
+    }
+    _enforceLimits();
+    return order;
+  }
+
+  /// Removes a model-change marker by [order] when its prompt rolls back
+  /// before admission.
+  void removeModelChange(int order) {
+    final index = _entries.indexWhere(
+      (entry) => entry is AcpModelChangeEntry && entry.order == order,
+    );
+    if (index >= 0) {
+      _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(index));
+      _rebuildIndexes();
+    }
   }
 
   /// Shows a prompt that waits in a queue this client does not keep, such as
@@ -3540,6 +3654,7 @@ class AcpTimelineBuilder {
     final bounded = switch (updated) {
       AcpToolCallEntry() => _boundedToolCall(updated),
       AcpActivityRecord() => updated,
+      AcpModelChangeEntry() => updated,
       AcpMessageEntry() => _boundedMessageEntry(updated),
     };
     _totalBytes += approximateTimelineEntryBytes(bounded);

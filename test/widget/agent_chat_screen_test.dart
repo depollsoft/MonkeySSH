@@ -15,6 +15,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
@@ -4680,6 +4681,148 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('Claude Sonnet 4.6'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('Claude Opus 4.6'),
+        ),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'usage indicator reflects in-use model during active turn and chat log shows model change line',
+    (tester) async {
+      const modelOptionsSonnet = [
+        AcpSelectConfigOption(
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          currentValue: 'claude-sonnet-4-6',
+          options: [
+            AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+            AcpConfigValue(
+              value: 'claude-sonnet-4-6',
+              name: 'Claude Sonnet 4.6',
+            ),
+          ],
+        ),
+      ];
+      final turn1 =
+          fakeAcpSession(
+            configOptions: modelOptionsSonnet,
+            promptStatus: AcpPromptStatus.streaming,
+            timeline: AcpTimeline(
+              entries: [
+                AcpMessageEntry(
+                  order: 0,
+                  role: AcpMessageRole.user,
+                  content: const [AcpTextContent('Audit the auth flow')],
+                ),
+                AcpMessageEntry(
+                  order: 1,
+                  role: AcpMessageRole.agent,
+                  content: const [
+                    AcpTextContent('Inspecting auth handlers...'),
+                  ],
+                ),
+              ],
+            ),
+          ).copyWith(
+            activeModel: const AcpActiveModel(
+              id: 'claude-opus-4-6',
+              label: 'Claude Opus 4.6',
+            ),
+            deferredConfigOptionIds: const {'model'},
+            usage: const AcpUsageUpdate(used: 120000, size: 1000000),
+          );
+      final manager = FakeAcpSessionManager(sessions: [turn1]);
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pump();
+
+      // Bottom usage indicator shows the in-progress turn's model (Opus),
+      // while the quick selector shows what the user selected next (Sonnet).
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('Claude Opus 4.6'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('Claude Sonnet 4.6'),
+        ),
+        findsNothing,
+      );
+      expect(find.text('Claude Sonnet 4.6'), findsOneWidget);
+
+      // Once Turn 2 runs on Sonnet, the chat log renders the subtle italic
+      // transition line and the bottom usage badge switches to Sonnet.
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            turn1.copyWith(
+              promptStatus: AcpPromptStatus.idle,
+              deferredConfigOptionIds: const {},
+              configOptions: modelOptionsSonnet,
+              activeModel: const AcpActiveModel(
+                id: 'claude-sonnet-4-6',
+                label: 'Claude Sonnet 4.6',
+              ),
+              usage: const AcpUsageUpdate(used: 145000, size: 200000),
+              timeline: AcpTimeline(
+                entries: [
+                  AcpMessageEntry(
+                    order: 0,
+                    role: AcpMessageRole.user,
+                    content: const [AcpTextContent('Audit the auth flow')],
+                  ),
+                  AcpMessageEntry(
+                    order: 1,
+                    role: AcpMessageRole.agent,
+                    content: const [AcpTextContent('Auth flow looks solid.')],
+                  ),
+                  const AcpModelChangeEntry(
+                    order: 2,
+                    previousModelLabel: 'Claude Opus 4.6',
+                    modelLabel: 'Claude Sonnet 4.6',
+                    previousModelId: 'claude-opus-4-6',
+                    modelId: 'claude-sonnet-4-6',
+                  ),
+                  AcpMessageEntry(
+                    order: 3,
+                    role: AcpMessageRole.user,
+                    content: const [AcpTextContent('Add regression tests')],
+                  ),
+                  AcpMessageEntry(
+                    order: 4,
+                    role: AcpMessageRole.agent,
+                    content: const [AcpTextContent('Added unit tests.')],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final changeFinder = find.text('Claude Opus 4.6 → Claude Sonnet 4.6');
+      expect(changeFinder, findsOneWidget);
+      expect(
+        tester.widget<Text>(changeFinder).style?.fontStyle,
+        FontStyle.italic,
+      );
       expect(
         find.descendant(
           of: find.byType(AcpUsageView),
