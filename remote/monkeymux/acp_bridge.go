@@ -2329,7 +2329,11 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
 	b.noteConfigOptionRequestLocked(id, clientID, envelope)
 	if isAcpSessionSetupMethod(envelope.method) {
-		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
+		targetSessionID := acpSessionID(envelope.Params)
+		b.sessionSetupRequests[id] = targetSessionID
+		if b.state == "stopped" {
+			b.recordStoppingSessionLocked(targetSessionID)
+		}
 	}
 	if isAcpSessionOptionMethod(envelope.method) {
 		if req, ok := parseAcpSessionOptionRequest(envelope.method, envelope.Params); ok && len(b.sessionOptionRequests) < acpSessionOptionRequestsMax {
@@ -4526,6 +4530,12 @@ func (b *acpBridge) beginStop() {
 		b.clients = map[string]*acpBridgeClient{}
 		b.mu.Unlock()
 		b.closeProviderInput()
+		// Re-snapshot after closing provider input so any already-admitted
+		// request that registered a session setup target before stdin closed
+		// is present in stopping status before shutdown is acknowledged.
+		b.mu.Lock()
+		b.snapshotStoppingSessionsLocked()
+		b.mu.Unlock()
 		b.stopOrchestratorWatches()
 		for _, client := range clients {
 			client.cancel()

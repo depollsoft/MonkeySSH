@@ -646,3 +646,73 @@ func TestStoppingBridgePreservesPendingSetupTargetBeforeResponse(t *testing.T) {
 		t.Fatalf("old bridge lifetime = %v, want absent", got)
 	}
 }
+
+func TestStoppingBridgeCapturesSetupRegisteredAfterStopStartedBeforeInputClose(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	dir := t.TempDir()
+
+	bridge, err := startAcpBridgeInProcess(
+		context.Background(),
+		"test:agent",
+		"Slow Agent",
+		"trap '' TERM; sleep 30",
+		dir,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an interleaving where state transitioned to "stopped" (e.g.
+	// claimUnattachedStop or the first phase of beginStop) and an
+	// already-admitted session/load registered before stdin closed.
+	if !bridge.claimUnattachedStop() {
+		t.Fatal("claimUnattachedStop = false, want true")
+	}
+	loadReq := json.RawMessage(`{"jsonrpc":"2.0","id":"raced-load-1","method":"session/load","params":{"sessionId":"session-raced-load","cwd":"/tmp"}}`)
+	if err := bridge.forwardInputFromClient("", loadReq, parseAcpEnvelope(loadReq)); err != nil {
+		t.Fatalf("forwardInputFromClient(session/load) = %v, want nil while stdin is still open", err)
+	}
+
+	server := newMuxServer("raced-load-close")
+	t.Cleanup(server.close)
+	server.trackInProcessAcpBridge(bridge)
+	server.windows = []*muxWindow{
+		{
+			id:                  "@1",
+			index:               0,
+			nativeAcpBridgeID:   bridge.id,
+			nativeAcpProviderID: "test:agent",
+			lastActivity:        time.Now(),
+		},
+	}
+	server.activeID = "@1"
+
+	if _, err := server.closeWindow("@1"); err != nil {
+		t.Fatalf("closeWindow = %v, want nil", err)
+	}
+
+	info, err := acpBridgeStatus(bridge.id)
+	if err != nil {
+		t.Fatalf("acpBridgeStatus during teardown = %v, want stopping status", err)
+	}
+	if !acpBridgeMatchesSession(info, "test:agent", "session-raced-load") {
+		t.Fatalf("stopping bridge missed raced session/load target: %#v", info)
+	}
+
+	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", "session-raced-load", "")
+	if err != nil || existing != nil {
+		t.Fatalf("claimAcpSessionStart(session-raced-load) = %#v, %v", existing, err)
+	}
+	unlock()
+	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("old bridge socket still exists after reopening raced session/load target: %v", statErr)
+	}
+	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
+		t.Fatalf("old bridge lifetime = %v, want absent", got)
+	}
+}
