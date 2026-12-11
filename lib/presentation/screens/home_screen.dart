@@ -3807,6 +3807,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                                 backend: _badge.muxBackend,
                                 windows: _badge.windows ?? const <TmuxWindow>[],
                                 allowedToolNames: allowedToolNames,
+                                workingDirectory: scopeWorkingDirectory,
                               ),
                             ),
                         itemBuilder: (context, provider) =>
@@ -4080,6 +4081,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getSession(widget.connectionId);
     if (session == null) return;
 
+    final scopeWorkingDirectory = _resolveRecentSessionScopeWorkingDirectory(
+      session,
+    );
     final selected = await showAiSessionPickerDialog(
       context: context,
       toolName: provider.toolName,
@@ -4089,9 +4093,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           .read(agentSessionDiscoveryServiceProvider)
           .discoverSessionsStream(
             session,
-            workingDirectory: _resolveRecentSessionScopeWorkingDirectory(
-              session,
-            ),
+            workingDirectory: scopeWorkingDirectory,
             maxPerTool: maxSessions,
             toolName: provider.toolName,
           )
@@ -4101,6 +4103,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               backend: _badge.muxBackend,
               windows: _badge.windows ?? const <TmuxWindow>[],
               toolName: provider.toolName,
+              workingDirectory: scopeWorkingDirectory,
             ),
           ),
     );

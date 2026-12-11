@@ -998,7 +998,6 @@ List<String> buildRelatedWorkingDirectories(
 /// scope filter must use this predicate: discovery scopes per provider, the
 /// aggregate scopes again, and the incremental preview scopes a third time, so
 /// a filter that only looks at the recorded directory silently drops the row.
-@visibleForTesting
 bool discoveredSessionMatchesScope(
   ToolSessionInfo info,
   String workingDirectory, {

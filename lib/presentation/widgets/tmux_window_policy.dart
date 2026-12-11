@@ -137,12 +137,17 @@ List<AgentLaunchTool> liveMonkeyMuxResumableAgentTools(
 
 /// Merges live high-confidence MonkeyMux sessions into [result], filtering both
 /// discovered and live entries to [toolName] and [allowedToolNames] when set.
+///
+/// When [workingDirectory] is non-empty, live sessions whose recorded directory
+/// does not match [workingDirectory] are excluded so directory-scoped pickers
+/// do not surface live windows from unrelated projects.
 DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
   DiscoveredSessionsResult result, {
   required RemoteMuxBackend backend,
   required Iterable<TmuxWindow> windows,
   String? toolName,
   Set<String>? allowedToolNames,
+  String? workingDirectory,
 }) {
   bool isAllowed(String candidate) {
     if (toolName != null && candidate != toolName) return false;
@@ -160,12 +165,19 @@ DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
           ),
           failedTools: result.failedTools.where(isAllowed),
           attemptedTools: result.attemptedTools.where(isAllowed),
+          incompleteTools: result.incompleteTools.where(isAllowed),
         );
-  final liveSessions = liveMonkeyMuxAgentSessions(
-    backend,
-    windows,
-    toolName: toolName,
-  ).where((session) => isAllowed(session.toolName)).toList(growable: false);
+  final trimmedScope = workingDirectory?.trim();
+  final liveSessions =
+      liveMonkeyMuxAgentSessions(backend, windows, toolName: toolName)
+          .where((session) {
+            if (!isAllowed(session.toolName)) return false;
+            if (trimmedScope == null || trimmedScope.isEmpty) return true;
+            final sessionDir = session.workingDirectory?.trim();
+            if (sessionDir == null || sessionDir.isEmpty) return true;
+            return discoveredSessionMatchesScope(session, trimmedScope);
+          })
+          .toList(growable: false);
   if (liveSessions.isEmpty) return filteredResult;
 
   final sessionsByIdentity = <String, ToolSessionInfo>{
@@ -187,6 +199,7 @@ DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
       (tool) => !liveTools.contains(tool),
     ),
     attemptedTools: <String>{...filteredResult.attemptedTools, ...liveTools},
+    incompleteTools: filteredResult.incompleteTools,
   );
 }
 
