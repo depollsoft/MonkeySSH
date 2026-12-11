@@ -6662,6 +6662,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		s.mu.Unlock()
 		return
 	}
+	expectedWindow := window
 	before := window.broadcastIdentityLocked()
 	window.programStatusSteps = window.programStatusSteps[:0]
 	window.programStatusStepping = true
@@ -6940,7 +6941,8 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	}
 
 	if shouldWrite {
-		s.writeAttachOutputIfActive(
+		s.writeAttachOutputIfActiveForWindow(
+			expectedWindow,
 			windowID,
 			attach,
 			forwarded,
@@ -6956,7 +6958,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	}
 	s.mu.Lock()
 	window = s.windowByIDLocked(windowID)
-	if window != nil && !window.closed {
+	if window == expectedWindow && window != nil && !window.closed {
 		window.terminalOutputForwarding = false
 		refreshPendingFocus =
 			s.pendingFocusRefreshConn != nil &&
@@ -13344,6 +13346,32 @@ func (s *muxServer) writeAttachOutputIfActive(
 	maxAttachSequence uint64,
 	outputGeneration uint64,
 ) {
+	s.writeAttachOutputIfActiveForWindow(
+		nil,
+		windowID,
+		primary,
+		primaryData,
+		failoverPrimaryData,
+		secondaryData,
+		queryData,
+		clipboard,
+		maxAttachSequence,
+		outputGeneration,
+	)
+}
+
+func (s *muxServer) writeAttachOutputIfActiveForWindow(
+	expected *muxWindow,
+	windowID string,
+	primary net.Conn,
+	primaryData []byte,
+	failoverPrimaryData []byte,
+	secondaryData []byte,
+	queryData []byte,
+	clipboard kittyClipboardDelivery,
+	maxAttachSequence uint64,
+	outputGeneration uint64,
+) {
 	if len(primaryData) == 0 {
 		s.settleKittyClipboardDelivery(windowID, clipboard.tags, nil)
 		return
@@ -13351,7 +13379,7 @@ func (s *muxServer) writeAttachOutputIfActive(
 	s.attachMu.Lock()
 
 	s.mu.Lock()
-	if s.activeID != windowID {
+	if s.activeID != windowID || (expected != nil && (expected.closed || s.windowByIDLocked(windowID) != expected)) {
 		s.mu.Unlock()
 		s.attachMu.Unlock()
 		s.settleKittyClipboardDelivery(windowID, clipboard.tags, nil)

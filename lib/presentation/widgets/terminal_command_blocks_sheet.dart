@@ -48,6 +48,7 @@ Future<TerminalCommandBlockAction?> showTerminalCommandBlockActionSheet(
   BuildContext context, {
   required TerminalCommandBlock block,
   required bool canRerun,
+  String? rerunDisabledReason,
   VoidCallback? onJumpToBlock,
 }) => showModalBottomSheet<TerminalCommandBlockAction>(
   context: context,
@@ -56,6 +57,7 @@ Future<TerminalCommandBlockAction?> showTerminalCommandBlockActionSheet(
   builder: (sheetContext) => _TerminalCommandBlockActionSheet(
     block: block,
     canRerun: canRerun,
+    rerunDisabledReason: rerunDisabledReason,
     onJumpToBlock: onJumpToBlock,
   ),
 );
@@ -92,11 +94,13 @@ class _TerminalCommandBlockActionSheet extends StatelessWidget {
   const _TerminalCommandBlockActionSheet({
     required this.block,
     required this.canRerun,
+    this.rerunDisabledReason,
     this.onJumpToBlock,
   });
 
   final TerminalCommandBlock block;
   final bool canRerun;
+  final String? rerunDisabledReason;
   final VoidCallback? onJumpToBlock;
 
   @override
@@ -242,7 +246,8 @@ class _TerminalCommandBlockActionSheet extends StatelessWidget {
               ),
               ListTile(
                 key: const ValueKey('command-block-action-rerun'),
-                enabled: block.hasCommand && canRerun,
+                enabled:
+                    block.hasCommand && !block.isCommandTruncated && canRerun,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(10),
                 ),
@@ -250,10 +255,17 @@ class _TerminalCommandBlockActionSheet extends StatelessWidget {
                 title: const Text('Rerun'),
                 subtitle: !block.hasCommand
                     ? const Text('Command text was not captured by the shell')
+                    : block.isCommandTruncated
+                    ? const Text(
+                        'Command was truncated and cannot be rerun safely',
+                      )
                     : !canRerun
-                    ? const Text('Reconnect the terminal to rerun commands')
+                    ? Text(
+                        rerunDisabledReason ??
+                            'Reconnect the terminal to rerun commands',
+                      )
                     : null,
-                onTap: block.hasCommand && canRerun
+                onTap: block.hasCommand && !block.isCommandTruncated && canRerun
                     ? () => Navigator.pop(
                         context,
                         TerminalCommandBlockAction.rerun,

@@ -572,11 +572,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (pending == null || pending.isEmpty) return;
     _consumingPendingComposerContext = true;
     try {
+      final limits = _composer.limits;
+      if (_composer.attachments.length + pending.attachments.length >
+          limits.maxCount) {
+        return;
+      }
+      for (final attachment in pending.attachments) {
+        final size = attachment.sizeBytes;
+        if (size != null && size > limits.maxFileBytes) {
+          return;
+        }
+      }
       var appliedAny = false;
       for (final attachment in pending.attachments) {
-        if (_composer.addAttachment(attachment)) {
-          appliedAny = true;
+        if (!_composer.addAttachment(attachment)) {
+          return;
         }
+        appliedAny = true;
       }
       final prompt = pending.promptText.trim();
       if (prompt.isNotEmpty) {

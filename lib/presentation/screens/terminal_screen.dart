@@ -12108,7 +12108,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sessionName.trim(),
         windowId: windowId,
         agentTool: eligibility.wireToolId,
-        agentSessionId: eligibility.sessionId,
+        agentSessionId: eligibility.acpSessionId ?? eligibility.sessionId,
         startInYoloMode: _startClisInYoloMode,
       );
     } on Object catch (error) {
@@ -16303,52 +16303,103 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return session.terminalCommandMarkTracker.isAtIdlePrompt;
   }
 
+  TerminalCommandBlock _resolveFreshCommandBlock(TerminalCommandBlock block) {
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null) return block;
+    return session.terminalCommandMarkTracker.blockById(
+          block.id,
+          fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+        ) ??
+        block;
+  }
+
   Future<void> _openCommandBlockActions(TerminalCommandBlock block) async {
-    final canRerun = _isReadyForShellRerun();
+    final freshBlock = _resolveFreshCommandBlock(block);
+    final session = _sessionController.observedSession ?? _activeSession();
+    final hasMultilineDraft =
+        session?.terminalCommandMarkTracker.hasMultilinePendingPromptInput ??
+        false;
+    final shellReady = _isReadyForShellRerun();
+    final canRerun =
+        shellReady && !freshBlock.isCommandTruncated && !hasMultilineDraft;
+    final rerunDisabledReason = !shellReady
+        ? 'Wait for the shell prompt before rerunning'
+        : hasMultilineDraft
+        ? 'Clear or cancel the multiline input at the prompt first'
+        : null;
     final action = await showTerminalCommandBlockActionSheet(
       context,
-      block: block,
+      block: freshBlock,
       canRerun: canRerun,
-      onJumpToBlock: () => unawaited(_scrollToCommandBlock(block)),
+      rerunDisabledReason: rerunDisabledReason,
+      onJumpToBlock: () => unawaited(
+        _scrollToCommandBlock(_resolveFreshCommandBlock(freshBlock)),
+      ),
     );
     if (!mounted || action == null) return;
+    final latestBlock = _resolveFreshCommandBlock(freshBlock);
     switch (action) {
       case TerminalCommandBlockAction.copyOutput:
-        final payload = block.hasOutput ? block.output : block.command;
+        final payload = latestBlock.hasOutput
+            ? latestBlock.output
+            : latestBlock.command;
         if (payload.isEmpty) return;
         await Clipboard.setData(ClipboardData(text: payload));
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              block.hasOutput
+              latestBlock.hasOutput
                   ? 'Copied command output'
                   : 'Copied command to clipboard',
             ),
           ),
         );
       case TerminalCommandBlockAction.rerun:
-        await _rerunCommandBlock(block);
+        await _rerunCommandBlock(latestBlock);
       case TerminalCommandBlockAction.saveAsSnippet:
-        if (!block.hasCommand) return;
+        if (!latestBlock.hasCommand) return;
         await context.pushNamed<void>(
           Routes.snippetAdd,
-          extra: buildSnippetPrefillFromTerminalSelection(block.command),
+          extra: buildSnippetPrefillFromTerminalSelection(latestBlock.command),
         );
       case TerminalCommandBlockAction.escalateToAgent:
-        await _escalateCommandBlockToAgent(block);
+        await _escalateCommandBlockToAgent(latestBlock);
     }
   }
 
   Future<void> _rerunCommandBlock(TerminalCommandBlock block) async {
     final command = block.command.trim();
     if (command.isEmpty) return;
+    if (block.isCommandTruncated) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Command was truncated and cannot be rerun safely.'),
+          ),
+        );
+      }
+      return;
+    }
     final session = _sessionController.observedSession ?? _activeSession();
     if (session == null || !_isReadyForShellRerun()) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Wait for the shell prompt before rerunning.'),
+          ),
+        );
+      }
+      return;
+    }
+    if (session.terminalCommandMarkTracker.hasMultilinePendingPromptInput) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Clear or cancel the multiline input at the shell prompt before '
+              'rerunning.',
+            ),
           ),
         );
       }
@@ -16377,7 +16428,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ],
         ),
       );
-      if (!mounted || replace != true || !_isReadyForShellRerun()) {
+      if (!mounted ||
+          replace != true ||
+          !_isReadyForShellRerun() ||
+          session.terminalCommandMarkTracker.hasMultilinePendingPromptInput) {
         return;
       }
     }

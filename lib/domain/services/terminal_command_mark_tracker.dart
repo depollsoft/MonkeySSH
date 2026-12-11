@@ -24,6 +24,7 @@ final class TerminalCommandBlock {
     this.workingDirectory,
     this.isRunning = false,
     this.isExplicitSetMark = false,
+    this.isCommandTruncated = false,
   });
 
   /// Monotonic tracker-local identifier for this block.
@@ -64,6 +65,10 @@ final class TerminalCommandBlock {
   /// Whether this mark originated from iTerm2 `1337;SetMark` rather than
   /// OSC 133/633 shell integration.
   final bool isExplicitSetMark;
+
+  /// Whether the captured command text was truncated (for example an OSC 633;E
+  /// payload longer than the retained limit) and cannot be rerun verbatim.
+  final bool isCommandTruncated;
 
   /// Earliest absolute row belonging to this block (for gutter alignment and
   /// jump scrolling).
@@ -112,6 +117,7 @@ final class _TrackedCommandBlock {
     this.promptAnchor,
     this.commandAnchor,
     this.explicitCommand,
+    this.isExplicitCommandTruncated = false,
     this.workingDirectory,
   });
 
@@ -122,6 +128,7 @@ final class _TrackedCommandBlock {
   final CellAnchor outputAnchor;
   CellAnchor? endAnchor;
   String? explicitCommand;
+  bool isExplicitCommandTruncated;
   int? exitCode;
   String? workingDirectory;
   bool isRunning;
@@ -197,6 +204,8 @@ class TerminalCommandMarkTracker {
   CellAnchor? _pendingPromptAnchor;
   CellAnchor? _pendingCommandAnchor;
   String? _pendingExplicitCommand;
+  bool _pendingExplicitCommandTruncated = false;
+  bool _pendingHasContinuationPrompt = false;
   String? _lastWorkingDirectory;
 
   Iterable<_TrackedCommandBlock> get _activeBlocks =>
@@ -231,29 +240,96 @@ class TerminalCommandMarkTracker {
 
   /// Whether the user has already typed non-whitespace input at the active
   /// idle shell prompt.
-  bool get hasPendingPromptInput {
-    if (!isAtIdlePrompt) return false;
+  bool get hasPendingPromptInput => _inspectPendingPromptInput().hasInput;
+
+  /// Whether the active idle shell prompt has a multiline pending draft
+  /// (either a continuation prompt such as Bash `PS2` or input spanning
+  /// multiple non-wrapped logical lines).
+  bool get hasMultilinePendingPromptInput =>
+      _inspectPendingPromptInput().isMultiline;
+
+  ({bool hasInput, bool isMultiline}) _inspectPendingPromptInput() {
+    if (!isAtIdlePrompt) return (hasInput: false, isMultiline: false);
     final terminal = _terminal;
     final cmdAnchor = _pendingCommandAnchor;
     if (terminal == null || cmdAnchor == null || !cmdAnchor.attached) {
-      return false;
+      return (hasInput: false, isMultiline: false);
     }
     final buffer = terminal.buffer;
     final lineCount = buffer.lines.length;
-    if (cmdAnchor.y < 0 || cmdAnchor.y >= lineCount) return false;
+    if (cmdAnchor.y < 0 || cmdAnchor.y >= lineCount) {
+      return (hasInput: false, isMultiline: false);
+    }
+    final promptRow = _attachedRow(_pendingPromptAnchor, lineCount);
+    final scanStart = promptRow != null
+        ? math.min(promptRow, cmdAnchor.y)
+        : cmdAnchor.y;
     final endRow = math.min(
       math.max(cmdAnchor.y, buffer.absoluteCursorY),
       lineCount - 1,
     );
-    for (var row = cmdAnchor.y; row <= endRow; row++) {
+
+    // Prefer semantic cell tags (`SemanticContent.input`) whenever the terminal
+    // has semantic prompt/input metadata on these rows so right-prompt cells
+    // (`OSC 633;H` .. `633;I`, tagged `SemanticContent.prompt`) are excluded.
+    var hasSemanticTags = false;
+    for (var row = scanStart; row <= endRow && !hasSemanticTags; row++) {
       final line = buffer.lines[row];
-      final startCol = row == cmdAnchor.y ? math.max(0, cmdAnchor.x) : 0;
-      if (startCol >= line.length) continue;
-      if (line.getText(startCol, line.length).trim().isNotEmpty) {
-        return true;
+      for (var col = 0; col < line.length; col++) {
+        final content = line.getSemanticContent(col);
+        if (content == SemanticContent.prompt ||
+            content == SemanticContent.input) {
+          hasSemanticTags = true;
+          break;
+        }
       }
     }
-    return false;
+
+    var hasInput = false;
+    var logicalLinesWithInput = 0;
+    var currentLogicalHasInput = false;
+    var sawLogicalBreak = false;
+
+    for (var row = cmdAnchor.y; row <= endRow; row++) {
+      final line = buffer.lines[row];
+      if (row > cmdAnchor.y && !line.isWrapped) {
+        sawLogicalBreak = true;
+        if (currentLogicalHasInput) {
+          logicalLinesWithInput++;
+          currentLogicalHasInput = false;
+        }
+      }
+      if (hasSemanticTags) {
+        final startCol = row == cmdAnchor.y ? math.max(0, cmdAnchor.x) : 0;
+        for (var col = startCol; col < line.length; col++) {
+          if (line.getSemanticContent(col) != SemanticContent.input) continue;
+          final width = line.getWidth(col);
+          if (width == 0) continue;
+          final glyphEnd = math.min(col + width, line.length);
+          if (line.getText(col, glyphEnd).trim().isNotEmpty) {
+            hasInput = true;
+            currentLogicalHasInput = true;
+            break;
+          }
+        }
+      } else {
+        final startCol = row == cmdAnchor.y ? math.max(0, cmdAnchor.x) : 0;
+        if (startCol < line.length &&
+            line.getText(startCol, line.length).trim().isNotEmpty) {
+          hasInput = true;
+          currentLogicalHasInput = true;
+        }
+      }
+    }
+    if (currentLogicalHasInput) {
+      logicalLinesWithInput++;
+    }
+    final isMultiline =
+        hasInput &&
+        (_pendingHasContinuationPrompt ||
+            logicalLinesWithInput > 1 ||
+            sawLogicalBreak);
+    return (hasInput: hasInput, isMultiline: isMultiline);
   }
 
   /// Attaches this tracker to a persistent terminal.
@@ -322,6 +398,9 @@ class TerminalCommandMarkTracker {
           return normalized == 'k=c' || normalized == 'k=s';
         });
         if (isContinuationOrSecondary) {
+          if (identical(_pendingBuffer, buffer)) {
+            _pendingHasContinuationPrompt = true;
+          }
           return false;
         }
         final finalized = _finalizeRunningBlock(buffer, exitCode: null);
@@ -331,8 +410,26 @@ class TerminalCommandMarkTracker {
           CellOffset(buffer.cursorX, buffer.absoluteCursorY),
         );
         return finalized;
+      case 'F':
+        // OSC 633;F starts a continuation prompt (for example PS2).
+        if (code == '633' && identical(_pendingBuffer, buffer)) {
+          _pendingHasContinuationPrompt = true;
+        }
+        return false;
+      case 'G':
+        // OSC 633;G ends a continuation prompt and resumes command input.
+        if (code == '633') {
+          if (!identical(_pendingBuffer, buffer)) {
+            _clearPending();
+            _pendingBuffer = buffer;
+          }
+          _pendingHasContinuationPrompt = true;
+          _pendingCommandAnchor ??= buffer.createAnchorFromOffset(
+            CellOffset(buffer.cursorX, buffer.absoluteCursorY),
+          );
+        }
+        return false;
       case 'B':
-      case 'I':
         if (!identical(_pendingBuffer, buffer)) {
           _clearPending();
           _pendingBuffer = buffer;
@@ -342,6 +439,25 @@ class TerminalCommandMarkTracker {
           CellOffset(buffer.cursorX, buffer.absoluteCursorY),
         );
         return false;
+      case 'I':
+        // OSC 633;I ends a right prompt (`633;H` .. `633;I`): keep the
+        // original primary command anchor intact so draft detection still
+        // starts where the user edits input. OSC 133;I starts input (often on
+        // continuation prompts), so only seed the anchor when none is set yet.
+        if (code == '633') {
+          return false;
+        }
+        if (!identical(_pendingBuffer, buffer)) {
+          _clearPending();
+          _pendingBuffer = buffer;
+        }
+        if (_pendingCommandAnchor == null || !_pendingCommandAnchor!.attached) {
+          _pendingCommandAnchor?.dispose();
+          _pendingCommandAnchor = buffer.createAnchorFromOffset(
+            CellOffset(buffer.cursorX, buffer.absoluteCursorY),
+          );
+        }
+        return false;
       case 'E':
         if (code == '633' && args.length >= 2) {
           if (!identical(_pendingBuffer, buffer)) {
@@ -350,7 +466,9 @@ class TerminalCommandMarkTracker {
           }
           final decoded = decodeOsc633CommandLine(args[1]).trim();
           if (decoded.isNotEmpty) {
-            _pendingExplicitCommand = decoded.length > _maxExplicitCommandChars
+            final truncated = decoded.length > _maxExplicitCommandChars;
+            _pendingExplicitCommandTruncated = truncated;
+            _pendingExplicitCommand = truncated
                 ? decoded.substring(0, _maxExplicitCommandChars)
                 : decoded;
           }
@@ -366,7 +484,9 @@ class TerminalCommandMarkTracker {
             previous.outputAnchor.y == buffer.absoluteCursorY) {
           if (identical(_pendingBuffer, buffer) &&
               _pendingExplicitCommand != null) {
-            previous.explicitCommand = _pendingExplicitCommand;
+            previous
+              ..explicitCommand = _pendingExplicitCommand
+              ..isExplicitCommandTruncated = _pendingExplicitCommandTruncated;
           }
           _clearPending();
           return false;
@@ -398,7 +518,9 @@ class TerminalCommandMarkTracker {
       // row (for example after a MonkeyMux semantic replay), while still
       // refreshing any explicit command or running flag.
       if (!isExplicitSetMark && _pendingExplicitCommand != null) {
-        previous.explicitCommand = _pendingExplicitCommand;
+        previous
+          ..explicitCommand = _pendingExplicitCommand
+          ..isExplicitCommandTruncated = _pendingExplicitCommandTruncated;
       }
       _clearPending();
       return false;
@@ -407,11 +529,14 @@ class TerminalCommandMarkTracker {
     final promptAnchor = usePending ? _pendingPromptAnchor : null;
     final commandAnchor = usePending ? _pendingCommandAnchor : null;
     final explicitCommand = usePending ? _pendingExplicitCommand : null;
+    final explicitTruncated = usePending && _pendingExplicitCommandTruncated;
     if (usePending) {
       // Ownership of pending anchors transfers to the new block.
       _pendingPromptAnchor = null;
       _pendingCommandAnchor = null;
       _pendingExplicitCommand = null;
+      _pendingExplicitCommandTruncated = false;
+      _pendingHasContinuationPrompt = false;
       _pendingBuffer = null;
     } else {
       _clearPending();
@@ -425,6 +550,7 @@ class TerminalCommandMarkTracker {
         commandAnchor: commandAnchor,
         outputAnchor: buffer.createAnchorFromOffset(offset),
         explicitCommand: explicitCommand,
+        isExplicitCommandTruncated: explicitTruncated,
         workingDirectory: _lastWorkingDirectory,
         isRunning: isRunning,
         isExplicitSetMark: isExplicitSetMark,
@@ -515,6 +641,26 @@ class TerminalCommandMarkTracker {
     );
   }
 
+  /// Resolves the live attached command block with [id] in the active terminal
+  /// buffer, or `null` when it has scrolled off or been cleared.
+  TerminalCommandBlock? blockById(int id, {String? fallbackWorkingDirectory}) {
+    final terminal = _terminal;
+    if (terminal == null) return null;
+    _pruneDetached();
+    final active = _activeBlocks.toList(growable: false);
+    for (var i = 0; i < active.length; i++) {
+      if (active[i].id != id) continue;
+      final nextBlock = i + 1 < active.length ? active[i + 1] : null;
+      return _resolveBlock(
+        terminal.buffer,
+        active[i],
+        nextBlock: nextBlock,
+        fallbackWorkingDirectory: fallbackWorkingDirectory,
+      );
+    }
+    return null;
+  }
+
   /// Finds the attached command block covering [absoluteRow], if any.
   TerminalCommandBlock? blockAtRow(
     int absoluteRow, {
@@ -584,6 +730,9 @@ class TerminalCommandMarkTracker {
       workingDirectory: cwd,
       isRunning: tracked.isRunning,
       isExplicitSetMark: tracked.isExplicitSetMark,
+      isCommandTruncated:
+          tracked.isExplicitCommandTruncated &&
+          (tracked.explicitCommand?.trim().isNotEmpty ?? false),
     );
   }
 
@@ -790,6 +939,8 @@ class TerminalCommandMarkTracker {
     _pendingPromptAnchor = null;
     _pendingCommandAnchor = null;
     _pendingExplicitCommand = null;
+    _pendingExplicitCommandTruncated = false;
+    _pendingHasContinuationPrompt = false;
     _pendingBuffer = null;
   }
 

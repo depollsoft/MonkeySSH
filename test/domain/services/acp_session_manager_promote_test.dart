@@ -100,6 +100,7 @@ class _FakePromoteConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    String? resumeSessionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async => MonkeyMuxAcpBridgeStartResult(bridgeId: _allocBridgeId());
 

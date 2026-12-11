@@ -109,6 +109,7 @@ final class TerminalDemoteEligibility {
     this.tool,
     this.wireToolId,
     this.sessionId,
+    this.acpSessionId,
   });
 
   /// Creates an ineligible result that should stay hidden.
@@ -118,7 +119,8 @@ final class TerminalDemoteEligibility {
       disabledReason = null,
       tool = null,
       wireToolId = null,
-      sessionId = null;
+      sessionId = null,
+      acpSessionId = null;
 
   /// Creates a disabled result with an honest explanation.
   const TerminalDemoteEligibility.disabled({
@@ -127,16 +129,19 @@ final class TerminalDemoteEligibility {
     this.wireToolId,
     this.showAction = true,
   }) : canDemote = false,
-       sessionId = null;
+       sessionId = null,
+       acpSessionId = null;
 
   /// Creates an eligible result ready for demotion.
   const TerminalDemoteEligibility.eligible({
     required AgentLaunchTool this.tool,
     required String this.wireToolId,
     required String this.sessionId,
+    String? acpSessionId,
   }) : canDemote = true,
        showAction = true,
-       disabledReason = null;
+       disabledReason = null,
+       acpSessionId = acpSessionId ?? sessionId;
 
   /// Whether demotion can run right now.
   final bool canDemote;
@@ -156,6 +161,11 @@ final class TerminalDemoteEligibility {
 
   /// Exact CLI session ID to resume, when known.
   final String? sessionId;
+
+  /// Original ACP session ID owned by the native bridge (for example
+  /// `cursor~<uuid>` for adopted `any-agent` chats) to pass to MonkeyMux so
+  /// the server validates and resolves the backend session.
+  final String? acpSessionId;
 }
 
 /// Resolves an [AgentLaunchTool] from a MonkeyMux wire ID or handoff ID.
@@ -352,6 +362,7 @@ TerminalDemoteEligibility evaluateTerminalDemoteEligibility({
     tool: tool,
     wireToolId: wireToolId,
     sessionId: sessionId,
+    acpSessionId: rawSessionId,
   );
 }
 

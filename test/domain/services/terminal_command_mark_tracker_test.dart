@@ -194,7 +194,67 @@ void main() {
         terminal.write('echo draft');
         expect(tracker.isAtIdlePrompt, isTrue);
         expect(tracker.hasPendingPromptInput, isTrue);
+        expect(tracker.hasMultilinePendingPromptInput, isFalse);
       },
     );
+
+    test(
+      'OSC 633;I right prompt does not hide draft input or trigger false draft',
+      () {
+        final tracker = TerminalCommandMarkTracker();
+        final terminal = createWiredTerminal(tracker)
+          ..write(
+            '\x1b]633;A\x07\$ \x1b]633;B\x07'
+            '${'\x1b[1;70H\x1b]633;H\x07main\x1b]633;I\x07'}'
+            '${'\x1b[1;3H'}',
+          );
+        expect(tracker.isAtIdlePrompt, isTrue);
+        expect(tracker.hasPendingPromptInput, isFalse);
+
+        terminal.write('git status');
+        expect(tracker.hasPendingPromptInput, isTrue);
+      },
+    );
+
+    test('detects multiline continuation prompt drafts', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07echo \\\r\n'
+        '\x1b]133;P;k=c\x07> \x1b]133;I\x07world',
+      );
+      expect(tracker.isAtIdlePrompt, isTrue);
+      expect(tracker.hasPendingPromptInput, isTrue);
+      expect(tracker.hasMultilinePendingPromptInput, isTrue);
+    });
+
+    test('flags truncated OSC 633;E commands so rerun stays disabled', () {
+      final tracker = TerminalCommandMarkTracker();
+      final longArg = 'a' * 9000;
+      createWiredTerminal(tracker).write(
+        '\x1b]633;A\x07\$ \x1b]633;B\x07'
+        '${'\x1b]633;E;echo $longArg\x07'}'
+        '${'\x1b]633;C\x07out\r\n'}'
+        '${'\x1b]633;D;0\x07'}',
+      );
+      final block = tracker.commandBlocks().single;
+      expect(block.isCommandTruncated, isTrue);
+      expect(block.command.length, 8192);
+    });
+
+    test('blockById resolves fresh output for an active running block', () {
+      final tracker = TerminalCommandMarkTracker();
+      final terminal = createWiredTerminal(tracker)
+        ..write(
+          '\x1b]133;A\x07\$ \x1b]133;B\x07tail -f log\r\n'
+          '\x1b]133;C\x07line 1\r\n',
+        );
+      final initial = tracker.commandBlocks().single;
+      expect(initial.output, 'line 1');
+
+      terminal.write('line 2\r\n');
+      final refreshed = tracker.blockById(initial.id);
+      expect(refreshed, isNotNull);
+      expect(refreshed!.output, 'line 1\nline 2');
+    });
   });
 }

@@ -128,6 +128,16 @@ func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
 	}
 	delete(b.pendingRequests, "req-1")
 
+	// Queued shared messages reject idle stop.
+	b.queues = map[string]*acpSessionQueue{
+		"session-parent": {prompts: []*acpQueuedPrompt{{id: "q-1"}}},
+	}
+	reply = callStopIfIdle("session-parent")
+	if reply.Type != "error" || !strings.Contains(reply.Error, "queued") {
+		t.Fatalf("queued prompts reply = %+v", reply)
+	}
+	b.queues = nil
+
 	// Idle stop succeeds for a known fork session and blocks further provider input.
 	reply = callStopIfIdle("session-fork")
 	if reply.Type != "stopping" {
@@ -152,4 +162,44 @@ func TestAttachClientClearOutputReplayForWindow(t *testing.T) {
 	if client.suppressesReplayedOutput("@2", 1) {
 		t.Fatalf("clearing @2 should allow generation 1 on replacement @2")
 	}
+}
+
+func TestWriteAttachOutputIfActiveForWindowSkipsReplacedInstance(t *testing.T) {
+	server := newMuxServer("stale-output-guard")
+	oldWin := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
+	newWin := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
+	server.windows = []*muxWindow{newWin}
+	server.activeID = "@1"
+
+	attach := &recordingConn{}
+	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
+
+	// Stale output from oldWin must NOT be forwarded onto the replacement @1.
+	server.writeAttachOutputIfActiveForWindow(
+		oldWin,
+		"@1",
+		attach,
+		[]byte("STALE"),
+		[]byte("STALE"),
+		[]byte("STALE"),
+		nil,
+		kittyClipboardDelivery{},
+		^uint64(0),
+		1,
+	)
+	// Output from the current newWin MUST be forwarded.
+	server.writeAttachOutputIfActiveForWindow(
+		newWin,
+		"@1",
+		attach,
+		[]byte("FRESH"),
+		[]byte("FRESH"),
+		[]byte("FRESH"),
+		nil,
+		kittyClipboardDelivery{},
+		^uint64(0),
+		1,
+	)
+
+	waitForRecordedOutput(t, attach, "FRESH")
 }

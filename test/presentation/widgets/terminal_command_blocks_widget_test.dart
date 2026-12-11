@@ -281,4 +281,47 @@ void main() {
       );
     });
   });
+
+  group('showTerminalCommandBlockActionSheet rerun guards', () {
+    testWidgets('disables rerun when command text was truncated', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () {
+                  showTerminalCommandBlockActionSheet(
+                    context,
+                    block: const TerminalCommandBlock(
+                      id: 9,
+                      outputRow: 1,
+                      command: 'echo very-long',
+                      output: 'ok',
+                      exitCode: 0,
+                      isCommandTruncated: true,
+                    ),
+                    canRerun: true,
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      final tile = tester.widget<ListTile>(
+        find.byKey(const ValueKey('command-block-action-rerun')),
+      );
+      expect(tile.enabled, isFalse);
+      expect(
+        find.text('Command was truncated and cannot be rerun safely'),
+        findsOneWidget,
+      );
+    });
+  });
 }
