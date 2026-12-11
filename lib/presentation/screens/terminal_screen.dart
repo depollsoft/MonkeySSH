@@ -16446,8 +16446,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int? originGeneration,
     required int originMuxWindowGeneration,
   }) async {
-    final command = block.command.trim();
-    if (command.isEmpty) return;
+    final command = block.command.trimRight();
+    if (command.trim().isEmpty) return;
     if (block.isCommandTruncated) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

@@ -369,5 +369,22 @@ void main() {
       expect(block.isRunning, isFalse);
       expect(block.exitCode, 1);
     });
+
+    test(
+      'preserves leading whitespace for HISTCONTROL=ignorespace commands',
+      () {
+        final tracker = TerminalCommandMarkTracker();
+        createWiredTerminal(tracker)
+          ..write('\x1b]633;A\x07\$ \x1b]633;B\x07 export TOKEN=secret\r\n')
+          ..write('\x1b]633;E; export TOKEN=secret\x07')
+          ..write('\x1b]633;C\x07\x1b]633;D;0\x07')
+          ..write('\x1b]133;A\x07\$ \x1b]133;B\x07  echo hidden\r\n')
+          ..write('\x1b]133;C\x07hidden\r\n\x1b]133;D;0\x07');
+        final blocks = tracker.commandBlocks();
+        expect(blocks, hasLength(2));
+        expect(blocks[0].command, ' export TOKEN=secret');
+        expect(blocks[1].command, '  echo hidden');
+      },
+    );
   });
 }

@@ -547,8 +547,8 @@ class TerminalCommandMarkTracker {
             _clearPending();
             _pendingBuffer = buffer;
           }
-          final decoded = decodeOsc633CommandLine(args[1]).trim();
-          if (decoded.isNotEmpty) {
+          final decoded = decodeOsc633CommandLine(args[1]).trimRight();
+          if (decoded.trim().isNotEmpty) {
             final truncated = decoded.length > _maxExplicitCommandChars;
             _pendingExplicitCommandTruncated = truncated;
             _pendingExplicitCommand = truncated
@@ -867,8 +867,8 @@ class TerminalCommandMarkTracker {
     required int? commandRow,
     required int outputRow,
   }) {
-    final explicit = tracked.explicitCommand?.trim();
-    if (explicit != null && explicit.isNotEmpty) {
+    final explicit = tracked.explicitCommand?.trimRight();
+    if (explicit != null && explicit.trim().isNotEmpty) {
       return explicit;
     }
     if (tracked.isExplicitSetMark) return '';
@@ -920,8 +920,8 @@ class TerminalCommandMarkTracker {
         semanticLines.add(rowText);
       }
     }
-    final semanticCommand = semanticLines.join('\n').trim();
-    if (semanticCommand.isNotEmpty) {
+    final semanticCommand = semanticLines.join('\n').trimRight();
+    if (semanticCommand.trim().isNotEmpty) {
       return semanticCommand;
     }
 
@@ -935,8 +935,8 @@ class TerminalCommandMarkTracker {
         final line = buffer.lines[commandRow];
         final slice = line
             .getText(startCol, math.min(outCol, line.length))
-            .trim();
-        if (slice.isNotEmpty) return slice;
+            .trimRight();
+        if (slice.trim().isNotEmpty) return slice;
       } else if (commandRow < outputRow) {
         final parts = <String>[];
         for (var row = commandRow; row < outputRow; row++) {
@@ -950,8 +950,11 @@ class TerminalCommandMarkTracker {
             parts.add(text);
           }
         }
-        final joined = parts.map((line) => line.trimRight()).join('\n').trim();
-        if (joined.isNotEmpty) return joined;
+        final joined = parts
+            .map((line) => line.trimRight())
+            .join('\n')
+            .trimRight();
+        if (joined.trim().isNotEmpty) return joined;
       }
     }
     return '';

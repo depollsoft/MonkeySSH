@@ -3597,6 +3597,8 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
   }
   return request['type'] == 'start_acp_bridge' ||
           request['type'] == 'restart_window' ||
+          request['type'] == 'promote_window_to_acp' ||
+          request['type'] == 'demote_acp_window_to_terminal' ||
           request['type'] == 'push_test'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
@@ -4214,7 +4216,9 @@ class _MonkeyMuxWindowChangeObserver {
     final isAsyncServerCommand =
         requestType == 'run_command' ||
         requestType == 'start_acp_bridge' ||
-        requestType == 'restart_window';
+        requestType == 'restart_window' ||
+        requestType == 'promote_window_to_acp' ||
+        requestType == 'demote_acp_window_to_terminal';
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
