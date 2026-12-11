@@ -1734,6 +1734,7 @@ class AcpUsage extends Equatable {
     this.thoughtTokens,
     this.cachedReadTokens,
     this.cachedWriteTokens,
+    this.modelLabel,
   });
 
   /// The model context window size in tokens, if reported.
@@ -1765,6 +1766,9 @@ class AcpUsage extends Equatable {
 
   /// Prompt-cache write tokens for the latest turn, if reported.
   final int? cachedWriteTokens;
+
+  /// Active model label for the session, if known.
+  final String? modelLabel;
 
   /// Fraction of the context window in use (`0.0`–`1.0`), when derivable.
   double? get contextFraction {
@@ -1803,5 +1807,6 @@ class AcpUsage extends Equatable {
     thoughtTokens,
     cachedReadTokens,
     cachedWriteTokens,
+    modelLabel,
   ];
 }

@@ -163,6 +163,100 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'renders active model label alongside context metrics and semantics',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        await tester.pumpWidget(
+          _wrap(
+            const AcpUsageView(
+              usage: AcpUsage(
+                contextWindow: 872000,
+                contextUsedTokens: 667000,
+                modelLabel: 'Claude Opus 4.6',
+              ),
+              trailing: Text('LIVE'),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('667k / 872k context'), findsOneWidget);
+        expect(find.text('76%'), findsOneWidget);
+        expect(find.text('Claude Opus 4.6'), findsOneWidget);
+        expect(find.text('LIVE'), findsOneWidget);
+
+        final modelRect = tester.getRect(find.text('Claude Opus 4.6'));
+        final trailingRect = tester.getRect(find.text('LIVE'));
+        expect(trailingRect.left, greaterThan(modelRect.right));
+        expect(
+          (trailingRect.center.dy - modelRect.center.dy).abs(),
+          lessThanOrEqualTo(2),
+        );
+
+        final label = tester.getSemantics(find.byType(AcpUsageView)).label;
+        expect(label, contains('model Claude Opus 4.6'));
+        expect(label, contains('context 76 percent'));
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'renders model on primary row for turn-only usage and stays safe when narrow',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrap(
+            const SizedBox(
+              width: 220,
+              child: AcpUsageView(
+                usage: AcpUsage(
+                  modelLabel: 'Claude Sonnet 4.6 (1M context window)',
+                  turnTotalTokens: 47000,
+                  inputTokens: 35000,
+                  outputTokens: 12000,
+                ),
+                trailing: Text('LIVE'),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text('Claude Sonnet 4.6 (1M context window)'),
+          findsOneWidget,
+        );
+        expect(find.text('Last turn: 35k in · 12k out'), findsOneWidget);
+        expect(find.text('LIVE'), findsOneWidget);
+        final iconRect = tester.getRect(find.byIcon(Icons.data_usage_rounded));
+        final modelRect = tester.getRect(
+          find.text('Claude Sonnet 4.6 (1M context window)'),
+        );
+        final turnRect = tester.getRect(
+          find.text('Last turn: 35k in · 12k out'),
+        );
+        expect(iconRect.right, lessThanOrEqualTo(modelRect.left));
+        expect(turnRect.top, greaterThan(modelRect.bottom));
+        expect(
+          tester.getRect(find.text('LIVE')).right,
+          lessThanOrEqualTo(220.1),
+        );
+      },
+    );
+
+    testWidgets('renders nothing when only modelLabel is provided', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _wrap(const AcpUsageView(usage: AcpUsage(modelLabel: 'GPT-5.4'))),
+      );
+      await tester.pump();
+
+      expect(find.text('GPT-5.4'), findsNothing);
+      expect(find.byIcon(Icons.data_usage_rounded), findsNothing);
+    });
   });
 
   group('AcpPlanView priority indicators', () {
