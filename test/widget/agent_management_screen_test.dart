@@ -181,6 +181,10 @@ void main() {
       output = invocation.namedArguments[#onOutput] as void Function(String);
       return secondResult.future;
     });
+    final refreshedAfterDismiss = [first, installedFrom(second), runtimes[2]];
+    when(() => service.checkForUpdates(session, forceRefresh: true))
+        .thenAnswer((_) async => refreshedAfterDismiss);
+    final published = <List<AgentRuntimeInfo>>[];
     final navigator = GlobalKey<NavigatorState>();
     await tester.pumpWidget(
       ProviderScope(
@@ -198,11 +202,15 @@ void main() {
     unawaited(
       navigator.currentState!.push<void>(
         MaterialPageRoute(
-          builder: (_) => AgentManagementScreen(session: session),
+          builder: (_) => AgentManagementScreen(
+            session: session,
+            onRuntimesRefreshed: published.add,
+          ),
         ),
       ),
     );
     await tester.pumpAndSettle();
+    published.clear();
     await tester.tap(find.byKey(const ValueKey('agent-update-all')));
     await pumpFrames(tester);
     verify(() => updateRuntime(first)).called(1);
@@ -225,6 +233,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.byType(AlertDialog), findsNothing);
+    verify(() => service.checkForUpdates(session, forceRefresh: true))
+        .called(1);
+    expect(published, [refreshedAfterDismiss]);
     verify(
       () =>
           service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),

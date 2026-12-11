@@ -343,14 +343,24 @@ class AgentManagementViewModel extends ChangeNotifier {
           }
         },
       );
-      if (!mounted || generation != _refreshGeneration) return;
-      // A check that failed outright says nothing about the agents. Keep the
-      // rows already on screen and report the failure above them.
-      final failure =
+      if (generation != _refreshGeneration) return;
+      final allFailed =
           runtimes.isNotEmpty &&
           runtimes.every(
             (runtime) => runtime.status == AgentRuntimeStatus.failed,
-          ) &&
+          );
+      if (!mounted) {
+        if (afterAction && runtimes.isNotEmpty && !allFailed) {
+          this.runtimes = runtimes;
+          onRuntimesRefreshed(runtimes);
+          onProvidersRefreshed();
+        }
+        return;
+      }
+      // A check that failed outright says nothing about the agents. Keep the
+      // rows already on screen and report the failure above them.
+      final failure =
+          allFailed &&
           this.runtimes.any(
             (runtime) =>
                 runtime.status != AgentRuntimeStatus.failed &&
@@ -468,6 +478,8 @@ class AgentManagementViewModel extends ChangeNotifier {
     });
     final failures = <String>[];
     var allVerified = true;
+    var anyUpdatedInPlace = false;
+    var anyUnverifiedSuccess = false;
     try {
       for (final runtime in updates) {
         if (!await canManageAgents()) {
@@ -482,8 +494,13 @@ class AgentManagementViewModel extends ChangeNotifier {
         );
         if (!result.succeeded) failures.add(runtime.definition.label);
         final verified = result.verifiedRuntime;
-        if (verified == null || verified.status == AgentRuntimeStatus.failed) {
+        final updatedInPlace =
+            verified != null && verified.status != AgentRuntimeStatus.failed;
+        if (updatedInPlace) {
+          anyUpdatedInPlace = true;
+        } else {
           allVerified = false;
+          if (result.succeeded) anyUnverifiedSuccess = true;
         }
         if (mounted) _change(() => completedUpdates++);
       }
@@ -510,10 +527,50 @@ class AgentManagementViewModel extends ChangeNotifier {
         if (!refreshedAfterAction) {
           _resumePendingDiscoveryIfNeeded();
         }
+      } else if (anyUpdatedInPlace || anyUnverifiedSuccess) {
+        await _publishDismissedActionState(
+          actionService: actionService,
+          actionSession: actionSession,
+          anyUpdatedInPlace: anyUpdatedInPlace,
+          needsProbe: anyUnverifiedSuccess || _hasCheckingRuntimes(runtimes),
+        );
       }
     }
     if (!mounted || failures.isEmpty) return;
     await showBulkFailures(failures);
+  }
+
+  Future<void> _publishDismissedActionState({
+    required AgentManagementService actionService,
+    required SshSession actionSession,
+    required bool anyUpdatedInPlace,
+    required bool needsProbe,
+  }) async {
+    if (needsProbe && await canManageAgents()) {
+      try {
+        final refreshed = await actionService.checkForUpdates(
+          actionSession,
+          forceRefresh: true,
+        );
+        if (refreshed.isNotEmpty &&
+            !refreshed.every(
+              (runtime) => runtime.status == AgentRuntimeStatus.failed,
+            )) {
+          runtimes = refreshed;
+          onRuntimesRefreshed(runtimes);
+          onProvidersRefreshed();
+          return;
+        }
+      } on Object {
+        // Fall back to any verified rows updated in place below.
+      }
+    }
+    if (anyUpdatedInPlace && !_hasCheckingRuntimes(runtimes)) {
+      onRuntimesRefreshed(runtimes);
+      onProvidersRefreshed();
+    } else if (needsProbe) {
+      onProvidersRefreshed();
+    }
   }
 
   Future<void> runAction(AgentRuntimeInfo runtime) async {
@@ -568,18 +625,21 @@ class AgentManagementViewModel extends ChangeNotifier {
         output: 'The remote command could not be completed. $error',
       );
     } finally {
-      if (mounted) {
-        final verified = result.verifiedRuntime;
-        final updatedInPlace =
-            verified != null && verified.status != AgentRuntimeStatus.failed;
-        if (updatedInPlace) {
-          _change(() {
-            runtimes = [
-              for (final entry in runtimes)
-                if (entry.definition.id == id) verified else entry,
-            ];
-          });
+      final verified = result.verifiedRuntime;
+      final updatedInPlace =
+          verified != null && verified.status != AgentRuntimeStatus.failed;
+      if (updatedInPlace) {
+        final nextRuntimes = [
+          for (final entry in runtimes)
+            if (entry.definition.id == id) verified else entry,
+        ];
+        if (mounted) {
+          _change(() => runtimes = nextRuntimes);
+        } else {
+          runtimes = nextRuntimes;
         }
+      }
+      if (mounted) {
         var refreshedAfterAction = false;
         if (refreshAfterAction) {
           if (updatedInPlace) {
@@ -600,6 +660,13 @@ class AgentManagementViewModel extends ChangeNotifier {
             _resumePendingDiscoveryIfNeeded();
           }
         }
+      } else if (refreshAfterAction && (updatedInPlace || result.succeeded)) {
+        await _publishDismissedActionState(
+          actionService: actionService,
+          actionSession: actionSession,
+          anyUpdatedInPlace: updatedInPlace,
+          needsProbe: !updatedInPlace || _hasCheckingRuntimes(runtimes),
+        );
       }
     }
     return result;
@@ -608,10 +675,13 @@ class AgentManagementViewModel extends ChangeNotifier {
   Future<void> recheck(AgentRuntimeInfo runtime) async {
     if (!await canManageAgents() || !mounted || busy || refreshing) return;
     final id = runtime.definition.id;
+    final actionService = service();
+    final actionSession = session();
     // An explicit re-check shows the installation as it is now, even while
     // an update may still be finishing in the background.
-    service().releaseBackgroundUpdate(session(), runtime.definition);
-    service().invalidateResolvedPath(session());
+    actionService
+      ..releaseBackgroundUpdate(actionSession, runtime.definition)
+      ..invalidateResolvedPath(actionSession);
     _refreshGeneration++;
     _change(() {
       backgroundRefreshing = false;
@@ -620,9 +690,12 @@ class AgentManagementViewModel extends ChangeNotifier {
       actionOutput.remove(id);
     });
     try {
-      final updated = await service().inspect(session(), runtime.definition);
-      if (!mounted) return;
+      final updated = await actionService.inspect(
+        actionSession,
+        runtime.definition,
+      );
       if (updated.status == AgentRuntimeStatus.failed) {
+        if (!mounted) return;
         await showActionResult(
           runtime,
           AgentRuntimeActionResult(
@@ -634,15 +707,24 @@ class AgentManagementViewModel extends ChangeNotifier {
         return;
       }
       // The list may alias the service's cache; never write into it in place.
-      _change(() {
-        runtimes = [
-          for (final entry in runtimes)
-            if (entry.definition.id == id) updated else entry,
-        ];
-      });
-      onRuntimesRefreshed(runtimes);
-      onProvidersRefreshed();
-      unawaited(_refreshUsage());
+      final nextRuntimes = [
+        for (final entry in runtimes)
+          if (entry.definition.id == id) updated else entry,
+      ];
+      if (mounted) {
+        _change(() => runtimes = nextRuntimes);
+        onRuntimesRefreshed(runtimes);
+        onProvidersRefreshed();
+        unawaited(_refreshUsage());
+      } else {
+        runtimes = nextRuntimes;
+        await _publishDismissedActionState(
+          actionService: actionService,
+          actionSession: actionSession,
+          anyUpdatedInPlace: true,
+          needsProbe: _hasCheckingRuntimes(runtimes),
+        );
+      }
     } on Object catch (error) {
       if (!mounted) return;
       await showActionResult(
