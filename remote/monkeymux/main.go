@@ -7241,6 +7241,12 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	if windowPty != nil {
 		_ = window.closePty(windowPty)
 	}
+	if nativeAcpBridgeID != "" {
+		// Mark the bridge stopped before broadcasting window_removed so a
+		// client that reopens the session on that event cannot be handed this
+		// retiring bridge while its provider is still running.
+		_, _, _ = beginStopNativeAcpBridgeForWindow(nativeAcpBridgeID)
+	}
 
 	s.broadcast(controlResponse{
 		Type:          "window_removed",

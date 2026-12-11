@@ -473,3 +473,106 @@ func TestStoppingBridgePreservesPrimarySessionAcrossLateSetupResponse(t *testing
 		t.Fatalf("old bridge lifetime = %v, want absent", got)
 	}
 }
+
+func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	dir := t.TempDir()
+
+	bridge, err := startAcpBridgeInProcess(
+		context.Background(),
+		"test:agent",
+		"Slow Agent",
+		"trap '' TERM; sleep 30",
+		dir,
+		acpBridgeForChat("session-wait-exit"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := newMuxServer("wait-exit")
+	t.Cleanup(server.close)
+	server.trackInProcessAcpBridge(bridge)
+	server.windows = []*muxWindow{
+		{
+			id:                  "@1",
+			index:               0,
+			nativeAcpBridgeID:   bridge.id,
+			nativeAcpProviderID: "test:agent",
+			lastActivity:        time.Now(),
+		},
+		{
+			id:           "@2",
+			index:        1,
+			lastActivity: time.Now(),
+		},
+	}
+	server.activeID = "@1"
+
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go server.handleControl(serverConn, bufio.NewReader(serverConn))
+
+	removed := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(clientConn)
+		for scanner.Scan() {
+			var response controlResponse
+			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
+				response.Type == "window_removed" &&
+				response.Window != nil &&
+				response.Window.ID == "@1" {
+				close(removed)
+				return
+			}
+		}
+	}()
+
+	// Wait until handleControl registers the control client (initial hello +
+	// window_list are sent under s.mu before handleControl reads).
+	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return len(server.controls) == 1
+	}, func() {
+		t.Fatal("control client did not register")
+	})
+
+	markDone := make(chan struct{})
+	started := time.Now()
+	go func() {
+		defer close(markDone)
+		server.markWindowClosed("@1")
+	}()
+
+	select {
+	case <-removed:
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("window_removed was not broadcast before the 2s provider SIGTERM grace")
+	}
+	if elapsed := time.Since(started); elapsed >= 750*time.Millisecond {
+		t.Fatalf("window_removed took %v, expected immediate broadcast after begin-stop", elapsed)
+	}
+
+	// Reopening the session right after window_removed must never receive the
+	// retiring bridge; it must wait for the provider to finish exiting.
+	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", "session-wait-exit", "")
+	if err != nil || existing != nil {
+		t.Fatalf("claimAcpSessionStart after window_removed = %#v, %v, want nil existing bridge", existing, err)
+	}
+	unlock()
+	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("retiring bridge socket still exists after reopening session: %v", statErr)
+	}
+	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
+		t.Fatalf("retiring bridge lifetime = %v, want absent", got)
+	}
+	<-markDone
+}
