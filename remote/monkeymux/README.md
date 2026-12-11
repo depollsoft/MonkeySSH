@@ -531,6 +531,12 @@ launch coding agents, watch their live progress, read their output or
 transcripts, send prompts or keystrokes, switch windows, and close windows when
 done.
 
+Unless the user specifies otherwise, agents should delegate to their own
+subagents first. Next, they should use MonkeySSH Agent Handoff in the current
+chat with an agent that matches the model provider, such as Antigravity
+(`agy`) for Gemini, Claude Code for Claude, or Codex for GPT. Opening a separate
+MonkeyMux window or session is the last resort.
+
 MonkeyMux injects this MCP server automatically into both native ACP chats and
 wrapped terminal agent launches:
 

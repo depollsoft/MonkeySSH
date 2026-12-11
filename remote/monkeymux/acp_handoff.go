@@ -655,10 +655,14 @@ type handoffMcpTool struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-const handoffMcpInstructions = "MonkeySSH can hand work to the other coding agents installed on this " +
-	"machine (for example Claude Code, Codex, Copilot CLI, Antigravity or OpenCode). Use these tools when " +
-	"the user asks for another agent or model by name, or wants a second opinion or an independent " +
-	"review from a different agent. For ordinary subtasks use your own subagent tools. Call " +
+const agentDelegationGuidance = "Unless the user specifies otherwise, prefer your own subagents for delegated work. " +
+	"Next, try MonkeySSH Agent Handoff (`monkeyssh`) in this chat if available. Match the agent to the model " +
+	"provider, for example Antigravity (`agy`) for Gemini, Claude Code for Claude, or Codex for GPT."
+
+const handoffMcpInstructions = "MonkeySSH can hand work to other coding agents installed on this machine. " +
+	agentDelegationGuidance + " " +
+	"Use these tools when the user asks for another agent or model by name, or wants a second opinion " +
+	"or an independent review from a different agent. Call " +
 	"list_agents before the first delegate_task. The user sees a handed-off agent working inside " +
 	"this conversation, like one of your subagents, and can stop it there. The other agent has the " +
 	"same permissions as this conversation, and only the user can approve what it asks for."
@@ -748,9 +752,9 @@ var handoffMcpTools = []handoffMcpTool{
 	{
 		Name:  "delegate_task",
 		Title: "Hand off a task",
-		Description: "Hand a task to another coding agent on this machine. It works in this " +
-			"conversation's working directory (or `cwd` if given) and starts with only `task`: none " +
-			"of this conversation's history, so include what it needs (the goal, the files that " +
+		Description: "Hand a task to another coding agent on this machine. " + agentDelegationGuidance + " " +
+			"The agent works in this conversation's working directory (or `cwd` if given). It receives " +
+			"only `task` and has no conversation history, so include what it needs (the goal, the files that " +
 			"matter, constraints, what to report back). Returns a task id at once. When the agent " +
 			"finishes, its final message arrives in this conversation as a new message, so do not " +
 			"poll: carry on with other work, or end your turn if nothing is left.",
