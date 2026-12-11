@@ -73,9 +73,13 @@ func TestDefaultResolveAnyAgentDemoteTarget(t *testing.T) {
 
 func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
 	now := time.Unix(1700000000, 0)
+	providerIn, providerPeer := net.Pipe()
+	defer providerPeer.Close()
+	defer providerIn.Close()
 	b := &acpBridge{
 		id:                   "bridge-idle-test",
 		state:                "running",
+		stdin:                providerIn,
 		sessionID:            "session-parent",
 		done:                 make(chan struct{}),
 		clients:              map[string]*acpBridgeClient{},

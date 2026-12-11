@@ -4492,7 +4492,7 @@ func (b *acpBridge) writeProvider(data json.RawMessage) error {
 func (b *acpBridge) queueProviderInput(data json.RawMessage, done chan<- error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.state != "running" || b.stdin == nil {
+	if b.stdin == nil {
 		return errAcpProviderInputClosed
 	}
 	if len(b.providerInput) >= acpProviderInputMaxFrames ||
@@ -4668,12 +4668,18 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 		})
 		return
 	}
-	// Mark stopped before releasing b.mu so no concurrent client or orchestrator
-	// prompt can queue new provider input between the idle check and shutdown.
+	// Mark stopped and detach stdin before releasing b.mu so no concurrent
+	// client or orchestrator prompt can queue new provider input between the
+	// idle check and shutdown.
 	b.snapshotStoppingSessionsLocked()
 	b.state = "stopped"
 	b.lastActivity = time.Now()
+	stdin := b.stdin
+	b.stdin = nil
 	b.mu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
 	_ = writeAcpWireFrame(conn, acpWireMessage{
 		Version:  acpBridgeProtocolVersion,
 		Type:     "stopping",
