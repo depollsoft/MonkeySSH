@@ -3053,6 +3053,13 @@ func (b *acpBridge) publishRouted(
 					effectiveSessionID = requestedSessionID
 				}
 				if effectiveSessionID != "" {
+					if b.state == "stopped" {
+						// Preserve both the previous primary session and the
+						// late session across teardown so reopening either
+						// still waits for this provider to exit.
+						b.recordStoppingSessionLocked(b.sessionID)
+						b.recordStoppingSessionLocked(effectiveSessionID)
+					}
 					if effectiveSessionID != b.sessionID {
 						onSessionChange = b.onSessionChange
 						changedSessionID = effectiveSessionID
@@ -4476,6 +4483,7 @@ func (b *acpBridge) claimUnattachedStop() bool {
 	if len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil) {
 		return false
 	}
+	b.snapshotStoppingSessionsLocked()
 	b.state = "stopped"
 	return true
 }
@@ -4500,7 +4508,7 @@ func (b *acpBridge) expectClient() bool {
 func (b *acpBridge) beginStop() {
 	b.beginStopOnce.Do(func() {
 		b.mu.Lock()
-		b.stoppingOpenSessionIDs = b.openSessionIDsLocked()
+		b.snapshotStoppingSessionsLocked()
 		b.state = "stopped"
 		b.lastActivity = time.Now()
 		clients := make([]*acpBridgeClient, 0, len(b.clients))

@@ -249,13 +249,57 @@ func claimAcpSessionStart(
 	return nil, unlock, nil
 }
 
+func (b *acpBridge) recordStoppingSessionLocked(sessionID string) {
+	if !validAcpSessionID(sessionID) {
+		return
+	}
+	ref := acpOpenSessionRef(sessionID)
+	if slices.Contains(b.stoppingOpenSessionIDs, ref) {
+		return
+	}
+	b.stoppingOpenSessionIDs = append(b.stoppingOpenSessionIDs, ref)
+}
+
+// snapshotStoppingSessionsLocked captures the bridge's primary session and
+// every other open session before shutdown clears clients or a late setup
+// response overwrites b.sessionID.
+func (b *acpBridge) snapshotStoppingSessionsLocked() {
+	// Keep the primary session first so bounded status lists never drop it.
+	b.recordStoppingSessionLocked(b.sessionID)
+	for _, ref := range b.liveOpenSessionIDsLocked() {
+		if !slices.Contains(b.stoppingOpenSessionIDs, ref) {
+			b.stoppingOpenSessionIDs = append(b.stoppingOpenSessionIDs, ref)
+		}
+	}
+}
+
 // openSessionIDsLocked lists the sessions this bridge's agent has open beside
 // sessionID, as far as the bridge knows: the one it was started to load, and
-// those its clients show.
+// those its clients show. While stopping, it returns the snapshotted sessions
+// (minus the current sessionID, which is already reported in info.SessionID)
+// so a late setup response cannot drop the original session from status.
 func (b *acpBridge) openSessionIDsLocked() []string {
 	if b.state == "stopped" && len(b.stoppingOpenSessionIDs) > 0 {
-		return slices.Clone(b.stoppingOpenSessionIDs)
+		currentRef := ""
+		if validAcpSessionID(b.sessionID) {
+			currentRef = acpOpenSessionRef(b.sessionID)
+		}
+		ids := make([]string, 0, min(len(b.stoppingOpenSessionIDs), acpOpenSessionIDsMax))
+		for _, ref := range b.stoppingOpenSessionIDs {
+			if ref == currentRef {
+				continue
+			}
+			ids = append(ids, ref)
+			if len(ids) >= acpOpenSessionIDsMax {
+				break
+			}
+		}
+		return ids
 	}
+	return b.liveOpenSessionIDsLocked()
+}
+
+func (b *acpBridge) liveOpenSessionIDsLocked() []string {
 	listed := func(id string) bool {
 		return id != b.sessionID && validAcpSessionID(id)
 	}
