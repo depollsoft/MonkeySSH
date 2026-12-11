@@ -1519,6 +1519,114 @@ void registerTmuxWindowNavigatorTests() {
             expect(action, isNull);
           },
         );
+
+        testWidgets(
+          'keeps archived terminal sessions out of a reopened Active picker '
+          'and preserves the listing profile on terminal resume inBar=$inBar',
+          (tester) async {
+            final hermesKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.hermes,
+              bridgeId: 'bridge-hermes-work',
+              acpSessionId: 'ses-hermes-backing',
+            );
+            final hermesSession = fakeAcpSession(
+              key: hermesKey,
+              providerLabel: 'Hermes · work',
+              cwd: '/explicit',
+              title: 'Backing Hermes work chat',
+              capabilities: const AcpAgentCapabilities(
+                session: AcpSessionCapabilities(
+                  list: true,
+                  archive: true,
+                  status: true,
+                ),
+              ),
+              lastActivityAt: DateTime.utc(2026, 12, 11, 12),
+            );
+            final acpManager = FakeAcpSessionManager(sessions: [hermesSession])
+              // Agent's Active list omits the still-open archived terminal row.
+              ..storedSessions = const [
+                AcpSessionInfo(
+                  sessionId: 'ses-hermes-active',
+                  cwd: '/explicit',
+                  title: 'Active Hermes work task',
+                  archived: false,
+                ),
+              ];
+            addTearDown(acpManager.dispose);
+
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+            const activeHermesInfo = ToolSessionInfo(
+              toolName: 'Hermes',
+              sessionId: 'ses-hermes-active',
+              workingDirectory: '/explicit',
+              summary: 'Active Hermes work task',
+            );
+            when(
+              () => discovery.buildResumeCommand(
+                activeHermesInfo,
+                startInYoloMode: any(named: 'startInYoloMode'),
+                launchProfile: 'work',
+                windows: any(named: 'windows'),
+                executable: any(named: 'executable'),
+              ),
+            ).thenReturn(
+              "hermes --profile 'work' --resume 'ses-hermes-active'",
+            );
+
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [
+                  TmuxWindow(
+                    index: 0,
+                    name: 'hermes',
+                    isActive: true,
+                    currentPath: '/explicit',
+                    agentTool: AgentLaunchTool.hermes,
+                    activeAgentSessionId: 'ses-archived-still-open',
+                    activeAgentSessionConfidence: AgentSessionConfidence.high,
+                    agentSessionTitle: 'Archived still-open terminal',
+                  ),
+                ],
+                tool: AgentLaunchTool.hermes,
+                acpSessionManager: acpManager,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Hermes'));
+            await tester.pumpAndSettle();
+
+            // Still-open terminal window is NOT re-injected into an
+            // authoritative archive-filtered Active listing on reopen.
+            expect(find.text('Archived still-open terminal'), findsNothing);
+            expect(find.text('Active Hermes work task'), findsOneWidget);
+
+            await tester.tap(find.text('Active Hermes work task'));
+            await tester.pumpAndSettle();
+
+            expect(action, isA<TmuxResumeSessionAction>());
+            expect(
+              (action! as TmuxResumeSessionAction).resumeCommand,
+              "hermes --profile 'work' --resume 'ses-hermes-active'",
+            );
+          },
+        );
       }
     });
 

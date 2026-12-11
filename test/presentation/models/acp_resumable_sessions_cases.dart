@@ -2,6 +2,7 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -249,6 +250,7 @@ void registerAcpResumableSessionsTests() {
         ..sessionStatuses = {'ses-1': AcpSessionStatus.open};
 
       final archivedOnlyFlags = <bool>[];
+      final authoritativeArchiveFlags = <bool>[];
       final seenBridgeIds = <String?>[];
       final seenArchivedIds = <Set<String>>[];
       final config = AcpResumableSessionPickerConfig.resolve(
@@ -261,10 +263,12 @@ void registerAcpResumableSessionsTests() {
             (
               result, {
               required archivedOnly,
+              required authoritativeArchiveFilter,
               required archivedSessionIds,
               required acpBridgeId,
             }) {
               archivedOnlyFlags.add(archivedOnly);
+              authoritativeArchiveFlags.add(authoritativeArchiveFilter);
               seenBridgeIds.add(acpBridgeId);
               seenArchivedIds.add(archivedSessionIds);
               return result;
@@ -303,6 +307,7 @@ void registerAcpResumableSessionsTests() {
           .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.only)
           .single;
       expect(archivedOnlyFlags, [false, true]);
+      expect(authoritativeArchiveFlags, [true, false]);
       expect(seenBridgeIds, [key.bridgeId, key.bridgeId]);
 
       expect(await config.querySessionStatus!('ses-1'), AcpSessionStatus.open);
@@ -319,6 +324,7 @@ void registerAcpResumableSessionsTests() {
           .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.exclude)
           .single;
       expect(fallbackResult.sessions.single.sessionId, 'from-files');
+      expect(authoritativeArchiveFlags.last, isFalse);
       expect(seenArchivedIds.last, contains('ses-1'));
 
       final emptyArchived = await config
@@ -331,6 +337,195 @@ void registerAcpResumableSessionsTests() {
         isNull,
       );
       expect(manager.unarchivedRemote, [(key.value, 'ses-1')]);
+    });
+
+    test('pins archive and status callbacks to the originating bridge when it '
+        'disconnects', () async {
+      final primaryKey = fakeAcpKey(
+        providerId: AcpBuiltinProviderIds.hermes,
+        bridgeId: 'bridge-work',
+        acpSessionId: 'ses-backing',
+      );
+      final sameBridgeSiblingKey = fakeAcpKey(
+        providerId: AcpBuiltinProviderIds.hermes,
+        bridgeId: 'bridge-work',
+        acpSessionId: 'ses-sibling',
+      );
+      final otherBridgeKey = fakeAcpKey(
+        providerId: AcpBuiltinProviderIds.hermes,
+        bridgeId: 'bridge-default',
+        acpSessionId: 'ses-other',
+      );
+      const fullCaps = AcpAgentCapabilities(
+        session: AcpSessionCapabilities(
+          list: true,
+          archive: true,
+          status: true,
+        ),
+      );
+      final primary = fakeAcpSession(
+        key: primaryKey,
+        providerLabel: 'Hermes · work',
+        capabilities: fullCaps,
+      );
+      final sibling = fakeAcpSession(
+        key: sameBridgeSiblingKey,
+        providerLabel: 'Hermes · work',
+        capabilities: fullCaps,
+      );
+      final otherBridge = fakeAcpSession(
+        key: otherBridgeKey,
+        providerLabel: 'Hermes',
+        capabilities: fullCaps,
+      );
+      final manager = FakeAcpSessionManager(sessions: [primary, otherBridge])
+        ..storedSessions = const [
+          AcpSessionInfo(
+            sessionId: 'ses-target',
+            cwd: '/repo',
+            title: 'Work session',
+            archived: false,
+          ),
+        ]
+        ..sessionStatuses = {'ses-target': AcpSessionStatus.open};
+      addTearDown(manager.dispose);
+
+      final config = AcpResumableSessionPickerConfig.resolve(
+        toolName: 'Hermes',
+        manager: manager,
+        acpSession: primary,
+        discoverFallback: (_) => Stream.value(fromFiles()),
+      );
+
+      final listed = await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.exclude)
+          .single;
+      // Null scope does not narrow to backing.cwd.
+      expect(manager.storedSessionLists.single, (max: 12, cwd: null));
+      final target = listed.sessions.single;
+      expect(config.launchProfileForSession?.call(target), 'work');
+      expect(
+        config.launchProfileForSession?.call(
+          const ToolSessionInfo(toolName: 'Hermes', sessionId: 'from-files'),
+        ),
+        isNull,
+      );
+
+      // Sibling on the same bridge can take over when the initial session detaches.
+      manager.emit(AcpSessionManagerState(sessions: [sibling, otherBridge]));
+      expect(config.canArchiveSession!(target), isTrue);
+      expect(
+        await config.querySessionStatus!(target.sessionId),
+        AcpSessionStatus.open,
+      );
+
+      // Once the originating bridge disconnects completely, mutations must NOT
+      // route to another bridge on the same host and provider.
+      manager.emit(AcpSessionManagerState(sessions: [otherBridge]));
+      expect(config.canArchiveSession!(target), isFalse);
+      expect(await config.querySessionStatus!(target.sessionId), isNull);
+      final archiveErr = await config.onArchiveSession!(target);
+      expect(archiveErr?.kind, AcpSessionErrorKind.transport);
+      final unarchiveErr = await config.onUnarchiveSession!(target);
+      expect(unarchiveErr?.kind, AcpSessionErrorKind.transport);
+      expect(manager.archivedRemote, isEmpty);
+      expect(manager.unarchivedRemote, isEmpty);
+    });
+
+    test('infers archived state for Archived-only rows and lets fresh ACP '
+        'Active responses clear stale cached archive exclusions', () async {
+      final session = fakeAcpSession(
+        key: key,
+        cwd: '/repo',
+        capabilities: const AcpAgentCapabilities(
+          session: AcpSessionCapabilities(list: true, archive: true),
+        ),
+      );
+      final manager = FakeAcpSessionManager(sessions: [session])
+        // Omitted `archived` flag on an Archived-only response.
+        ..storedSessions = const [
+          AcpSessionInfo(
+            sessionId: 'ses-restored',
+            cwd: '/repo',
+            title: 'Was archived',
+          ),
+        ];
+      addTearDown(manager.dispose);
+
+      final config = AcpResumableSessionPickerConfig.resolve(
+        toolName: 'Codex',
+        manager: manager,
+        acpSession: session,
+        workingDirectory: '/repo',
+        discoverFallback: (_) => Stream.value(
+          DiscoveredSessionsResult(
+            sessions: const [
+              ToolSessionInfo(toolName: 'Codex', sessionId: 'ses-restored'),
+              ToolSessionInfo(toolName: 'Codex', sessionId: 'ses-disk'),
+            ],
+            attemptedTools: const ['Codex'],
+          ),
+        ),
+      );
+
+      final archivedOnly = await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.only)
+          .single;
+      expect(archivedOnly.sessions.single.sessionId, 'ses-restored');
+      expect(archivedOnly.sessions.single.archived, isTrue);
+
+      // SSH fallback rows do not clear the cached archived exclusion.
+      manager.storedSessions = const [];
+      final fallback = await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.exclude)
+          .single;
+      expect([for (final s in fallback.sessions) s.sessionId], ['ses-disk']);
+
+      // Another client restores ses-restored; a fresh ACP Active listing must
+      // surface it and clear the stale cached exclusion.
+      manager.storedSessions = const [
+        AcpSessionInfo(
+          sessionId: 'ses-restored',
+          cwd: '/repo',
+          title: 'Restored elsewhere',
+          archived: false,
+        ),
+      ];
+      final restoredActive = await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.exclude)
+          .single;
+      expect(
+        [for (final s in restoredActive.sessions) s.sessionId],
+        ['ses-restored'],
+      );
+      expect(restoredActive.sessions.single.archived, isFalse);
+    });
+
+    test('mergeLiveAcpSessionsIntoDiscoveredResult surfaces live ACP tools '
+        'and clears prior discovery failure for that tool', () {
+      final liveSession = fakeAcpSession(
+        key: fakeAcpKey(
+          hostId: 7,
+          providerId: AcpBuiltinProviderIds.codex,
+          bridgeId: 'b-1',
+          acpSessionId: 'ses-live',
+        ),
+        cwd: '/repo',
+        title: 'Live Codex work',
+      );
+      final merged = mergeLiveAcpSessionsIntoDiscoveredResult(
+        DiscoveredSessionsResult(
+          sessions: const <ToolSessionInfo>[],
+          failedTools: const <String>['Codex'],
+          attemptedTools: const <String>['Codex'],
+        ),
+        AcpSessionManagerState(sessions: [liveSession]),
+        hostId: 7,
+      );
+      expect(merged.sessions.single.sessionId, 'ses-live');
+      expect(merged.sessions.single.toolName, 'Codex');
+      expect(merged.failedTools, isEmpty);
+      expect(merged.attemptedTools, contains('Codex'));
     });
   });
 }

@@ -3325,8 +3325,19 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   String? _resolveRecentSessionScopeWorkingDirectory(SshSession session) {
     final activeWindow = _badge.windows?.where((w) => w.isActive).firstOrNull;
-    return resolveAgentSessionScopeWorkingDirectory(
-      activeWorkingDirectory: activeWindow?.currentPath,
+    final activeNativeKey = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? session.activeNativeAcpSessionKey
+        : null;
+    final activeNativeCwd = activeNativeKey == null
+        ? null
+        : ref
+              .read(acpSessionManagerProvider)
+              .state
+              .byKeyValue(activeNativeKey.value)
+              ?.cwd;
+    return resolveTmuxAiSessionScopeWorkingDirectory(
+      activeNativeWorkingDirectory: activeNativeCwd,
+      liveTerminalWorkingDirectory: activeWindow?.currentPath,
       sessionWorkingDirectory: session.workingDirectory,
     );
   }
@@ -3614,6 +3625,17 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                               session,
                               workingDirectory: scopeWorkingDirectory,
                               maxPerTool: maxSessions,
+                            )
+                            .map(
+                              (result) =>
+                                  _badge.muxBackend ==
+                                      RemoteMuxBackend.monkeyMux
+                                  ? mergeLiveAcpSessionsIntoDiscoveredResult(
+                                      result,
+                                      ref.read(acpSessionManagerProvider).state,
+                                      hostId: session.hostId,
+                                    )
+                                  : result,
                             ),
                         itemBuilder: (context, provider) =>
                             _buildSessionProviderRow(theme, provider),
@@ -3813,6 +3835,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   Future<void> _resumeSession(
     ToolSessionInfo info, {
+    String? launchProfile,
     Future<AcpSessionError?> Function(ToolSessionInfo session)?
     unarchiveSession,
   }) async {
@@ -3859,6 +3882,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final command = discovery.buildResumeCommand(
       info,
       startInYoloMode: cliLaunchPreferences.startInYoloMode,
+      launchProfile: launchProfile,
       windows: session.remoteIsWindows,
       executable: executable,
     );
@@ -3895,13 +3919,25 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final acpManager = _badge.muxBackend == RemoteMuxBackend.monkeyMux
         ? ref.read(acpSessionManagerProvider)
         : null;
+    final activeNativeKey = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? session.activeNativeAcpSessionKey
+        : null;
     final acpSession = acpManager != null && providerId != null
         ? findLiveAcpSessionForProvider(
             acpManager.state,
             hostId: session.hostId,
             providerId: providerId,
+            preferredKey: activeNativeKey,
             workingDirectory: scopeWorkingDirectory,
           )
+        : null;
+    final currentSessionId =
+        activeNativeKey != null &&
+            providerId != null &&
+            activeNativeKey.hostId == session.hostId &&
+            activeNativeKey.providerId == providerId &&
+            activeNativeKey.acpSessionId.isNotEmpty
+        ? activeNativeKey.acpSessionId
         : null;
     final pickerConfig = AcpResumableSessionPickerConfig.resolve(
       toolName: provider.toolName,
@@ -3922,6 +3958,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       context: context,
       toolName: provider.toolName,
       tool: tool,
+      currentSessionId: currentSessionId,
       initialMaxSessions: _initialSessionFetchLimit,
       supportsArchive: pickerConfig.supportsArchive,
       querySessionStatus: pickerConfig.querySessionStatus,
@@ -3935,6 +3972,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     _runTmuxPreviewAction(
       _resumeSession(
         selected,
+        launchProfile: pickerConfig.launchProfileForSession?.call(selected),
         unarchiveSession: pickerConfig.onUnarchiveSession,
       ),
     );

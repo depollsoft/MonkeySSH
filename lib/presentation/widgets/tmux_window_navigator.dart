@@ -3332,6 +3332,7 @@ class _MuxRecentSessionsSectionState
   List<ToolSessionInfo> _liveMonkeyMuxAgentSessions({
     String? toolName,
     String? acpBridgeId,
+    bool includeTerminalWindows = true,
     Set<String> excludedSessionIds = const <String>{},
   }) {
     if (widget.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
@@ -3339,70 +3340,50 @@ class _MuxRecentSessionsSectionState
     }
 
     final sessions = <ToolSessionInfo>[];
-    for (final window in widget.liveWindows) {
-      final tool = window.foregroundAgentTool;
-      final discoveredToolName = tool?.discoveredSessionToolName;
-      final sessionId = window.activeAgentSessionId?.trim();
-      if (tool == null ||
-          discoveredToolName == null ||
-          window.activeAgentSessionConfidence != AgentSessionConfidence.high ||
-          sessionId == null ||
-          sessionId.isEmpty ||
-          excludedSessionIds.contains(sessionId) ||
-          (toolName != null && discoveredToolName != toolName)) {
-        continue;
-      }
-      final lastActivityEpochSeconds = window.lastActivityEpochSeconds;
-      sessions.add(
-        ToolSessionInfo(
-          toolName: discoveredToolName,
-          sessionId: sessionId,
-          workingDirectory: window.currentPath,
-          lastActive: lastActivityEpochSeconds == null
-              ? null
-              : DateTime.fromMillisecondsSinceEpoch(
-                  lastActivityEpochSeconds * 1000,
-                ),
-          summary:
-              window.agentSessionDisplayTitle ?? 'Active ${tool.label} session',
-        ),
-      );
-    }
-    final acpManager = widget.acpSessionManager;
-    if (acpManager != null) {
-      for (final acpSession in acpManager.state.sessions) {
-        if (!acpSession.isLive ||
-            acpSession.key.hostId != widget.session.hostId ||
-            (acpBridgeId != null && acpSession.key.bridgeId != acpBridgeId)) {
-          continue;
-        }
-        final sessionId = acpSession.key.acpSessionId.trim();
-        if (sessionId.isEmpty || excludedSessionIds.contains(sessionId)) {
-          continue;
-        }
-        final tool = agentToolForBuiltinAcpProviderId(
-          acpSession.key.providerId,
-        );
+    if (includeTerminalWindows) {
+      for (final window in widget.liveWindows) {
+        final tool = window.foregroundAgentTool;
         final discoveredToolName = tool?.discoveredSessionToolName;
+        final sessionId = window.activeAgentSessionId?.trim();
         if (tool == null ||
             discoveredToolName == null ||
+            window.activeAgentSessionConfidence !=
+                AgentSessionConfidence.high ||
+            sessionId == null ||
+            sessionId.isEmpty ||
+            excludedSessionIds.contains(sessionId) ||
             (toolName != null && discoveredToolName != toolName)) {
           continue;
         }
-        final title = acpSession.title?.trim();
-        final cwd = acpSession.cwd.trim();
+        final lastActivityEpochSeconds = window.lastActivityEpochSeconds;
         sessions.add(
           ToolSessionInfo(
             toolName: discoveredToolName,
             sessionId: sessionId,
-            workingDirectory: cwd.isEmpty ? null : cwd,
-            lastActive: acpSession.lastActivityAt,
-            summary: title != null && title.isNotEmpty
-                ? title
-                : 'Active ${tool.label} session',
+            workingDirectory: window.currentPath,
+            lastActive: lastActivityEpochSeconds == null
+                ? null
+                : DateTime.fromMillisecondsSinceEpoch(
+                    lastActivityEpochSeconds * 1000,
+                  ),
+            summary:
+                window.agentSessionDisplayTitle ??
+                'Active ${tool.label} session',
           ),
         );
       }
+    }
+    final acpManager = widget.acpSessionManager;
+    if (acpManager != null) {
+      sessions.addAll(
+        liveAcpToolSessionsForHost(
+          acpManager.state,
+          hostId: widget.session.hostId,
+          toolName: toolName,
+          acpBridgeId: acpBridgeId,
+          excludedSessionIds: excludedSessionIds,
+        ),
+      );
     }
     return sessions;
   }
@@ -3411,6 +3392,7 @@ class _MuxRecentSessionsSectionState
     DiscoveredSessionsResult result, {
     String? toolName,
     String? acpBridgeId,
+    bool includeTerminalWindows = true,
     Set<String> excludedSessionIds = const <String>{},
   }) {
     final filteredResult = toolName == null
@@ -3430,6 +3412,7 @@ class _MuxRecentSessionsSectionState
     final liveSessions = _liveMonkeyMuxAgentSessions(
       toolName: toolName,
       acpBridgeId: acpBridgeId,
+      includeTerminalWindows: includeTerminalWindows,
       excludedSessionIds: excludedSessionIds,
     );
     if (liveSessions.isEmpty) return filteredResult;
@@ -3462,6 +3445,7 @@ class _MuxRecentSessionsSectionState
   Future<void> _resumeSession(
     ToolSessionInfo info, {
     bool forceModePicker = false,
+    String? launchProfile,
     Future<AcpSessionError?> Function(ToolSessionInfo session)?
     unarchiveSession,
   }) async {
@@ -3523,6 +3507,7 @@ class _MuxRecentSessionsSectionState
     final command = _discovery.buildResumeCommand(
       info,
       startInYoloMode: widget.startClisInYoloMode,
+      launchProfile: launchProfile,
       windows: widget.session.remoteIsWindows,
       executable: executable,
     );
@@ -3593,6 +3578,7 @@ class _MuxRecentSessionsSectionState
           (
             result, {
             required archivedOnly,
+            required authoritativeArchiveFilter,
             required archivedSessionIds,
             required acpBridgeId,
           }) => archivedOnly
@@ -3601,6 +3587,7 @@ class _MuxRecentSessionsSectionState
               result,
               toolName: provider.toolName,
               acpBridgeId: acpBridgeId,
+              includeTerminalWindows: !authoritativeArchiveFilter,
               excludedSessionIds: archivedSessionIds,
             ),
     );
@@ -3628,6 +3615,7 @@ class _MuxRecentSessionsSectionState
     await _resumeSession(
       session,
       forceModePicker: heldSession != null,
+      launchProfile: pickerConfig.launchProfileForSession?.call(session),
       unarchiveSession: pickerConfig.onUnarchiveSession,
     );
   }

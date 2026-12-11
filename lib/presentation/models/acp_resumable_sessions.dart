@@ -1,6 +1,7 @@
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
@@ -98,6 +99,90 @@ int _compareLiveAcpSessionCandidates(
   return a.lastActivityAt.compareTo(b.lastActivityAt);
 }
 
+/// Returns live ACP sessions on [hostId] formatted as [ToolSessionInfo] rows.
+///
+/// When [toolName] or [acpBridgeId] is supplied, only matching live sessions
+/// are returned. Any session id in [excludedSessionIds] is omitted.
+List<ToolSessionInfo> liveAcpToolSessionsForHost(
+  AcpSessionManagerState state, {
+  required int hostId,
+  String? toolName,
+  String? acpBridgeId,
+  Set<String> excludedSessionIds = const <String>{},
+}) {
+  final sessions = <ToolSessionInfo>[];
+  for (final acpSession in state.sessions) {
+    if (!acpSession.isLive ||
+        acpSession.key.hostId != hostId ||
+        (acpBridgeId != null && acpSession.key.bridgeId != acpBridgeId)) {
+      continue;
+    }
+    final sessionId = acpSession.key.acpSessionId.trim();
+    if (sessionId.isEmpty || excludedSessionIds.contains(sessionId)) {
+      continue;
+    }
+    final tool = agentToolForBuiltinAcpProviderId(acpSession.key.providerId);
+    final discoveredToolName = tool?.discoveredSessionToolName;
+    if (tool == null ||
+        discoveredToolName == null ||
+        (toolName != null && discoveredToolName != toolName)) {
+      continue;
+    }
+    final title = acpSession.title?.trim();
+    final cwd = acpSession.cwd.trim();
+    sessions.add(
+      ToolSessionInfo(
+        toolName: discoveredToolName,
+        sessionId: sessionId,
+        workingDirectory: cwd.isEmpty ? null : cwd,
+        lastActive: acpSession.lastActivityAt,
+        summary: title != null && title.isNotEmpty
+            ? title
+            : 'Active ${tool.label} session',
+      ),
+    );
+  }
+  return sessions;
+}
+
+/// Folds live ACP sessions on [hostId] into a discovered-sessions snapshot so
+/// provider lists reflect live native chats even when SSH discovery is empty
+/// or failed for that tool.
+DiscoveredSessionsResult mergeLiveAcpSessionsIntoDiscoveredResult(
+  DiscoveredSessionsResult result,
+  AcpSessionManagerState acpState, {
+  required int hostId,
+  String? toolName,
+  String? acpBridgeId,
+  Set<String> excludedSessionIds = const <String>{},
+}) {
+  final liveSessions = liveAcpToolSessionsForHost(
+    acpState,
+    hostId: hostId,
+    toolName: toolName,
+    acpBridgeId: acpBridgeId,
+    excludedSessionIds: excludedSessionIds,
+  );
+  if (liveSessions.isEmpty) return result;
+  final sessionsByIdentity = <String, ToolSessionInfo>{
+    for (final session in result.sessions)
+      '${session.toolName}\u001f${session.sessionId}': session,
+  };
+  for (final session in liveSessions) {
+    sessionsByIdentity.putIfAbsent(
+      '${session.toolName}\u001f${session.sessionId}',
+      () => session,
+    );
+  }
+  final liveTools = liveSessions.map((session) => session.toolName).toSet();
+  return DiscoveredSessionsResult(
+    sessions: sessionsByIdentity.values.toList(growable: false),
+    failedTools: result.failedTools.where((tool) => !liveTools.contains(tool)),
+    attemptedTools: <String>{...result.attemptedTools, ...liveTools},
+    incompleteTools: result.incompleteTools,
+  );
+}
+
 /// Resolved data loaders and ACP actions for the recent-session picker sheet.
 ///
 /// Shared by native chat `/resume`, the MonkeyMux bar and navigator recent
@@ -115,6 +200,7 @@ final class AcpResumableSessionPickerConfig {
     required this.onArchiveSession,
     required this.onUnarchiveSession,
     required this.canArchiveSession,
+    this.launchProfileForSession,
   });
 
   /// Resolves picker callbacks using [acpSession] when available, or
@@ -122,8 +208,9 @@ final class AcpResumableSessionPickerConfig {
   ///
   /// When [enrichResult] is provided, it runs on every emission so callers can
   /// fold live MonkeyMux window identities into non-archived listings while
-  /// excluding sessions known to be archived and scoping live ACP rows to the
-  /// backing bridge.
+  /// excluding sessions known to be archived, scoping live ACP rows to the
+  /// backing bridge, and skipping unverified terminal windows when ACP
+  /// authoritatively filtered archived rows.
   factory AcpResumableSessionPickerConfig.resolve({
     required String toolName,
     Stream<DiscoveredSessionsResult> Function(int maxSessions)?
@@ -134,39 +221,59 @@ final class AcpResumableSessionPickerConfig {
     DiscoveredSessionsResult Function(
       DiscoveredSessionsResult result, {
       required bool archivedOnly,
+      required bool authoritativeArchiveFilter,
       required Set<String> archivedSessionIds,
       required String? acpBridgeId,
     })?
     enrichResult,
   }) {
     final archivedSessionIds = <String>{};
+    final acpListedSessionIds = <String>{};
 
     Stream<DiscoveredSessionsResult> processStream(
-      Stream<DiscoveredSessionsResult> stream, {
+      Stream<({DiscoveredSessionsResult result, bool fromAcp})> stream, {
       required bool archivedOnly,
       required bool excludeArchived,
       required String? acpBridgeId,
-    }) => stream.map((result) {
-      for (final session in result.sessions) {
-        if (session.archived) {
-          archivedSessionIds.add(session.sessionId);
+    }) => stream.map((entry) {
+      final result = entry.result;
+      final fromAcp = entry.fromAcp;
+      if (fromAcp) {
+        for (final session in result.sessions) {
+          acpListedSessionIds.add(session.sessionId);
+          if (session.archived) {
+            archivedSessionIds.add(session.sessionId);
+          } else {
+            archivedSessionIds.remove(session.sessionId);
+          }
         }
       }
       var processed = result;
-      if (excludeArchived && archivedSessionIds.isNotEmpty) {
-        processed = DiscoveredSessionsResult(
-          sessions: processed.sessions.where(
-            (session) => !archivedSessionIds.contains(session.sessionId),
-          ),
-          failedTools: processed.failedTools,
-          attemptedTools: processed.attemptedTools,
-          incompleteTools: processed.incompleteTools,
-        );
+      if (excludeArchived) {
+        // Authoritative ACP listings carry their own archive flag (already
+        // reconciled into archivedSessionIds); fallback rows lack archive
+        // state, so exclude sessions known to be archived in this sheet.
+        final shouldFilter = fromAcp
+            ? processed.sessions.any((session) => session.archived)
+            : archivedSessionIds.isNotEmpty;
+        if (shouldFilter) {
+          processed = DiscoveredSessionsResult(
+            sessions: processed.sessions.where(
+              (session) => fromAcp
+                  ? !session.archived
+                  : !archivedSessionIds.contains(session.sessionId),
+            ),
+            failedTools: processed.failedTools,
+            attemptedTools: processed.attemptedTools,
+            incompleteTools: processed.incompleteTools,
+          );
+        }
       }
       if (enrichResult == null) return processed;
       return enrichResult(
         processed,
         archivedOnly: archivedOnly,
+        authoritativeArchiveFilter: fromAcp && excludeArchived,
         archivedSessionIds: Set<String>.unmodifiable(archivedSessionIds),
         acpBridgeId: acpBridgeId,
       );
@@ -178,14 +285,15 @@ final class AcpResumableSessionPickerConfig {
         supportsArchive: false,
         querySessionStatus: null,
         loadSessions: (maxSessions) => processStream(
-          discoverFallback == null
-              ? Stream<DiscoveredSessionsResult>.value(
-                  DiscoveredSessionsResult(
-                    sessions: const <ToolSessionInfo>[],
-                    attemptedTools: <String>[toolName],
-                  ),
-                )
-              : discoverFallback(maxSessions),
+          (discoverFallback == null
+                  ? Stream<DiscoveredSessionsResult>.value(
+                      DiscoveredSessionsResult(
+                        sessions: const <ToolSessionInfo>[],
+                        attemptedTools: <String>[toolName],
+                      ),
+                    )
+                  : discoverFallback(maxSessions))
+              .map((result) => (result: result, fromAcp: false)),
           archivedOnly: false,
           excludeArchived: false,
           acpBridgeId: null,
@@ -199,15 +307,22 @@ final class AcpResumableSessionPickerConfig {
 
     final initialKey = acpSession.key;
     final supportsArchive = acpSession.capabilities.session.archive;
+    final resolvedLaunchProfile = manager.launchProfileForSession(initialKey);
     final trimmedScope = workingDirectory?.trim();
+    final effectiveCwd = (trimmedScope != null && trimmedScope.isNotEmpty)
+        ? trimmedScope
+        : null;
 
+    // Pin replacement controllers to the exact originating bridge so a
+    // disconnect can never send archive/status calls for displayed rows to a
+    // different profile's bridge store that may reuse session IDs.
     AcpSessionState? resolveBackingSession({
       bool requireArchive = false,
       bool requireStatus = false,
     }) {
       bool eligible(AcpSessionState session) =>
           session.isLive &&
-          session.key.hostId == initialKey.hostId &&
+          session.key.bridge == initialKey.bridge &&
           session.key.providerId == initialKey.providerId &&
           (!requireArchive || session.capabilities.session.archive) &&
           (!requireStatus || session.capabilities.session.status);
@@ -230,11 +345,6 @@ final class AcpResumableSessionPickerConfig {
       );
     }
 
-    String effectiveCwdFor(AcpSessionState backing) =>
-        (trimmedScope != null && trimmedScope.isNotEmpty)
-        ? trimmedScope
-        : backing.cwd;
-
     Stream<DiscoveredSessionsResult> loadWithFilter(
       int maxSessions,
       AcpSessionArchiveFilter? archiveFilter,
@@ -248,7 +358,8 @@ final class AcpResumableSessionPickerConfig {
       if (backing == null) {
         if (!requireArchive && discoverFallback != null) {
           return processStream(
-            discoverFallback(maxSessions),
+            discoverFallback(maxSessions)
+                .map((result) => (result: result, fromAcp: false)),
             archivedOnly: false,
             excludeArchived: excludeArchived,
             acpBridgeId: null,
@@ -259,12 +370,12 @@ final class AcpResumableSessionPickerConfig {
         );
       }
       return processStream(
-        loadResumableAcpSessions(
+        _loadResumableAcpSessionsWithSource(
           manager: manager,
           key: backing.key,
           toolName: toolName,
           max: maxSessions,
-          cwd: effectiveCwdFor(backing),
+          cwd: effectiveCwd,
           archived: archiveFilter,
           fallback: discoverFallback == null
               ? null
@@ -348,6 +459,11 @@ final class AcpResumableSessionPickerConfig {
               return error;
             }
           : null,
+      launchProfileForSession: resolvedLaunchProfile == null
+          ? null
+          : (target) => acpListedSessionIds.contains(target.sessionId)
+                ? resolvedLaunchProfile
+                : null,
     );
   }
 
@@ -381,16 +497,14 @@ final class AcpResumableSessionPickerConfig {
 
   /// Whether an unarchived row can be archived through this picker.
   final bool Function(ToolSessionInfo session)? canArchiveSession;
+
+  /// Returns the explicit launch profile argument for resuming [session] in a
+  /// terminal when the row originated from a profiled ACP bridge.
+  final String? Function(ToolSessionInfo session)? launchProfileForSession;
 }
 
-/// Loads the stored sessions a native chat can resume in place.
-///
-/// The running agent is asked first (`session/list`): it answers over the
-/// connection that is already open, and every id it returns is one it can
-/// load. When it does not list sessions, fails, or knows none, [fallback]
-/// reads the agent's session files on the host instead. Without a [fallback]
-/// the agent's own failure is reported.
-Stream<DiscoveredSessionsResult> loadResumableAcpSessions({
+Stream<({DiscoveredSessionsResult result, bool fromAcp})>
+_loadResumableAcpSessionsWithSource({
   required AcpSessionManager manager,
   required AcpSessionKey key,
   required String toolName,
@@ -416,22 +530,58 @@ Stream<DiscoveredSessionsResult> loadResumableAcpSessions({
     if (!allowFallback) rethrow;
   }
   if (listed != null && (listed.isNotEmpty || !allowFallback)) {
-    yield DiscoveredSessionsResult(
-      sessions: resumableSessionsFromAcp(listed, toolName: toolName),
-      attemptedTools: [toolName],
+    yield (
+      result: DiscoveredSessionsResult(
+        sessions: resumableSessionsFromAcp(
+          listed,
+          toolName: toolName,
+          defaultArchived: archived == AcpSessionArchiveFilter.only,
+        ),
+        attemptedTools: [toolName],
+      ),
+      fromAcp: true,
     );
     return;
   }
-  yield* fallback!();
+  await for (final item in fallback!()) {
+    yield (result: item, fromAcp: false);
+  }
 }
+
+/// Loads the stored sessions a native chat can resume in place.
+///
+/// The running agent is asked first (`session/list`): it answers over the
+/// connection that is already open, and every id it returns is one it can
+/// load. When it does not list sessions, fails, or knows none, [fallback]
+/// reads the agent's session files on the host instead. Without a [fallback]
+/// the agent's own failure is reported.
+Stream<DiscoveredSessionsResult> loadResumableAcpSessions({
+  required AcpSessionManager manager,
+  required AcpSessionKey key,
+  required String toolName,
+  required int max,
+  String? cwd,
+  AcpSessionArchiveFilter? archived,
+  Stream<DiscoveredSessionsResult> Function()? fallback,
+}) => _loadResumableAcpSessionsWithSource(
+  manager: manager,
+  key: key,
+  toolName: toolName,
+  max: max,
+  cwd: cwd,
+  archived: archived,
+  fallback: fallback,
+).map((entry) => entry.result);
 
 /// Converts an agent's session list into picker rows, newest first.
 ///
 /// Sessions without a parseable update time keep the agent's order after the
-/// dated ones.
+/// dated ones. When [defaultArchived] is true, rows whose per-session
+/// [AcpSessionInfo.archived] flag is omitted are treated as archived.
 List<ToolSessionInfo> resumableSessionsFromAcp(
   List<AcpSessionInfo> sessions, {
   required String toolName,
+  bool defaultArchived = false,
 }) {
   final rows =
       [
@@ -448,7 +598,7 @@ List<ToolSessionInfo> resumableSessionsFromAcp(
                 _ => null,
               },
               additionalDirectories: session.additionalDirectories,
-              archived: session.archived ?? false,
+              archived: session.archived ?? defaultArchived,
             ),
           ),
       ]..sort((a, b) {

@@ -653,9 +653,10 @@ String? resolveTmuxAiSessionScopeWorkingDirectory({
   String? tmuxWorkingDirectory,
   Uri? sessionWorkingDirectory,
 }) {
-  final nativeScope = resolveAgentSessionScopeWorkingDirectory(
-    activeWorkingDirectory: activeNativeWorkingDirectory,
-  );
+  // Focused native chats report their explicit workspace directory rather than
+  // a transient shell pane path, so trust non-empty paths directly (including
+  // workspaces under /tmp).
+  final nativeScope = _trimWorkingDirectory(activeNativeWorkingDirectory);
   if (nativeScope != null) return nativeScope;
 
   final liveScope = resolveAgentSessionScopeWorkingDirectory(
@@ -1716,6 +1717,7 @@ class AgentSessionDiscoveryService {
   String buildResumeCommand(
     ToolSessionInfo info, {
     bool startInYoloMode = false,
+    String? launchProfile,
     bool windows = false,
     String? executable,
   }) {
@@ -1726,6 +1728,7 @@ class AgentSessionDiscoveryService {
             tool,
             info.sessionId,
             startInYoloMode: startInYoloMode,
+            launchProfile: launchProfile,
             windows: windows,
             executable: executable,
           );
