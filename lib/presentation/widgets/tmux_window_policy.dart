@@ -1,5 +1,7 @@
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
+import '../../domain/models/remote_multiplexer.dart';
+import '../../domain/models/tmux_state.dart';
 
 /// Moves an available preferred tool first, preserving the remaining order.
 List<AgentLaunchTool> orderedAgentLaunchTools(
@@ -63,6 +65,32 @@ List<AgentLaunchTool> resolveResumableInstalledAgentTools(
     AgentLaunchTool.uiDisplayOrder.where(eligible.contains),
     preferredTool: preferredTool,
   );
+}
+
+/// Returns resumable agent tools actively running in high-confidence MonkeyMux
+/// windows.
+List<AgentLaunchTool> liveMonkeyMuxResumableAgentTools(
+  RemoteMuxBackend backend,
+  Iterable<TmuxWindow> windows,
+) {
+  if (backend != RemoteMuxBackend.monkeyMux) {
+    return const <AgentLaunchTool>[];
+  }
+
+  final tools = <AgentLaunchTool>[];
+  for (final window in windows) {
+    final tool = window.foregroundAgentTool;
+    final sessionId = window.activeAgentSessionId?.trim();
+    if (tool == null ||
+        tool.discoveredSessionToolName == null ||
+        window.activeAgentSessionConfidence != AgentSessionConfidence.high ||
+        sessionId == null ||
+        sessionId.isEmpty) {
+      continue;
+    }
+    tools.add(tool);
+  }
+  return tools;
 }
 
 /// Presentation mode for a supported coding-agent mux window.

@@ -3364,26 +3364,11 @@ class _MuxRecentSessionsSectionState
     }());
   }
 
-  List<AgentLaunchTool> _liveMonkeyMuxAgentTools() {
-    if (widget.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
-      return const <AgentLaunchTool>[];
-    }
-
-    final tools = <AgentLaunchTool>[];
-    for (final window in widget.liveWindows) {
-      final tool = window.foregroundAgentTool;
-      final sessionId = window.activeAgentSessionId?.trim();
-      if (tool == null ||
-          tool.discoveredSessionToolName == null ||
-          window.activeAgentSessionConfidence != AgentSessionConfidence.high ||
-          sessionId == null ||
-          sessionId.isEmpty) {
-        continue;
-      }
-      tools.add(tool);
-    }
-    return tools;
-  }
+  List<AgentLaunchTool> _liveMonkeyMuxAgentTools() =>
+      liveMonkeyMuxResumableAgentTools(
+        widget.remoteMuxBackend,
+        widget.liveWindows,
+      );
 
   List<AgentLaunchTool> _resolvedSessionTools() =>
       resolveResumableInstalledAgentTools(

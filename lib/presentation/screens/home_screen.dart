@@ -79,6 +79,8 @@ import '../widgets/reorder_helpers.dart';
 import '../widgets/snippet_folder_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/tmux_window_navigator.dart' show confirmMuxWindowClose;
+import '../widgets/tmux_window_policy.dart'
+    show liveMonkeyMuxResumableAgentTools, resolveResumableInstalledAgentTools;
 import 'snippet_edit_screen.dart';
 import 'transfer_screen.dart';
 
@@ -3162,6 +3164,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   bool _showSessions = false;
   bool _hasInitializedSessionProviders = false;
   bool _restoredUiState = false;
+  Set<AgentLaunchTool>? _installedTools;
+  bool _detectingInstalledTools = false;
+  bool _installedToolsFailed = false;
+  int _installedToolsGeneration = 0;
   RemoteMuxBackend? _preferredAgentMuxBackend;
   String? _preferredAgentSessionName;
   bool _tmuxQueryScheduled = false;
@@ -3183,11 +3189,20 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         tmuxExtraFlagsChanged) {
       _badge.invalidateQuery();
       setState(() {
+        if (connectionChanged || tmuxExtraFlagsChanged) {
+          _installedTools = null;
+          _detectingInstalledTools = false;
+          _installedToolsFailed = false;
+          _installedToolsGeneration++;
+        }
         if (tmuxExtraFlagsChanged) {
           _showSessions = false;
           _hasInitializedSessionProviders = false;
         }
       });
+      if (connectionChanged && _showSessions) {
+        _loadInstalledTools();
+      }
       _syncConnectionSessionTitle(null);
       _needsTmuxQuery = true;
     }
@@ -3218,6 +3233,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   @override
   void dispose() {
+    _installedToolsGeneration++;
     _badge.removeListener(_badgeChanged);
     _badge.dispose();
     _attention.dispose();
@@ -3242,8 +3258,76 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
     if (_showSessions) {
       _hasInitializedSessionProviders = true;
+      _loadInstalledTools(notify: false);
     }
   }
+
+  void _loadInstalledTools({bool notify = true}) {
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    if (session == null) return;
+
+    final generation = ++_installedToolsGeneration;
+    final shouldShowLoading = _installedTools == null;
+    if (shouldShowLoading != _detectingInstalledTools ||
+        _installedToolsFailed) {
+      if (notify) {
+        setState(() {
+          _detectingInstalledTools = shouldShowLoading;
+          _installedToolsFailed = false;
+        });
+      } else {
+        _detectingInstalledTools = shouldShowLoading;
+        _installedToolsFailed = false;
+      }
+    }
+    unawaited(() async {
+      try {
+        final detected = await ref
+            .read(tmuxServiceProvider)
+            .detectInstalledAgentTools(session);
+        if (!mounted || generation != _installedToolsGeneration) return;
+        final next = Set<AgentLaunchTool>.unmodifiable(detected);
+        final changed =
+            _installedTools == null ||
+            _installedTools!.length != next.length ||
+            !_installedTools!.containsAll(next);
+        if (changed || _detectingInstalledTools || _installedToolsFailed) {
+          setState(() {
+            _installedTools = next;
+            _detectingInstalledTools = false;
+            _installedToolsFailed = false;
+          });
+        }
+        if (_showSessions) {
+          unawaited(_prefetchPreferredSessionProvider());
+        }
+      } on Object {
+        if (!mounted || generation != _installedToolsGeneration) return;
+        if (!_detectingInstalledTools &&
+            (_installedTools != null || _installedToolsFailed)) {
+          return;
+        }
+        setState(() {
+          _detectingInstalledTools = false;
+          if (_installedTools == null) {
+            _installedToolsFailed = true;
+          }
+        });
+      }
+    }());
+  }
+
+  List<AgentLaunchTool> _resolvedSessionTools() =>
+      resolveResumableInstalledAgentTools(
+        _installedTools ?? const <AgentLaunchTool>{},
+        liveTools: liveMonkeyMuxResumableAgentTools(
+          _badge.muxBackend,
+          _badge.windows ?? const <TmuxWindow>[],
+        ),
+        preferredTool: agentDescriptorForLabel(_preferredSessionToolName)?.tool,
+      );
 
   String get _pageStorageIdentifier =>
       'tmux-badge-state-${widget.connectionId}-${widget.configuredMuxBackend.storageValue}';
@@ -3347,6 +3431,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     if (!_hasAgentSessionAccess) return;
     final toolName = _preferredSessionToolName;
     if (toolName == null || toolName.isEmpty) return;
+    if (_installedTools == null) return;
+    final eligibleNames = {
+      for (final tool in _resolvedSessionTools())
+        ?tool.discoveredSessionToolName,
+    };
+    if (!eligibleNames.contains(toolName)) return;
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
@@ -3547,7 +3637,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                   });
                   _persistUiState();
                   if (showSessions) {
-                    unawaited(_prefetchPreferredSessionProvider());
+                    _loadInstalledTools();
                   }
                 },
                 child: Padding(
@@ -3591,6 +3681,90 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         return const SizedBox.shrink();
                       }
 
+                      if (_installedTools == null &&
+                          !_detectingInstalledTools &&
+                          !_installedToolsFailed) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (mounted &&
+                              _showSessions &&
+                              _installedTools == null &&
+                              !_detectingInstalledTools &&
+                              !_installedToolsFailed) {
+                            _loadInstalledTools();
+                          }
+                        });
+                      }
+                      if (_detectingInstalledTools && _installedTools == null) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                            vertical: 6,
+                            horizontal: 6,
+                          ),
+                          child: Row(
+                            children: [
+                              const SizedBox(
+                                width: 12,
+                                height: 12,
+                                child: CircularProgressIndicator.adaptive(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Detecting installed CLIs…',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }
+
+                      final orderedTools = _resolvedSessionTools();
+                      if (orderedTools.isEmpty) {
+                        if (_installedToolsFailed) {
+                          return InkWell(
+                            onTap: _loadInstalledTools,
+                            borderRadius: BorderRadius.circular(6),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 6,
+                                horizontal: 6,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      'Could not detect installed CLIs. Tap to retry.',
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(
+                                            color: theme.colorScheme.error,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                            vertical: 6,
+                            horizontal: 6,
+                          ),
+                          child: Text(
+                            'No installed agents with resumable sessions.',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        );
+                      }
+
                       final scopeWorkingDirectory =
                           _resolveRecentSessionScopeWorkingDirectory(session);
                       return AiSessionProviderList(
@@ -3601,17 +3775,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                             scopeWorkingDirectory,
                           ]),
                         ),
-                        orderedTools: orderedDiscoveredSessionTools(
-                          const <String, List<ToolSessionInfo>>{},
-                          const <String>{},
-                          preferredToolName: _preferredSessionToolName,
-                        ),
+                        tools: orderedTools,
                         loadSessions: (maxSessions) => ref
                             .read(agentSessionDiscoveryServiceProvider)
                             .discoverSessionsStream(
                               session,
                               workingDirectory: scopeWorkingDirectory,
                               maxPerTool: maxSessions,
+                              tools: orderedTools,
                             ),
                         itemBuilder: (context, provider) =>
                             _buildSessionProviderRow(theme, provider),
