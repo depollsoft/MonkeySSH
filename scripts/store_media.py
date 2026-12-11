@@ -1,5 +1,7 @@
 """Shared OCR and duration probes for store media."""
 
+from __future__ import annotations
+
 import re
 import shutil
 import subprocess
