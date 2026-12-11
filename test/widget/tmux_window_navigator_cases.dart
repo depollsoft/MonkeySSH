@@ -757,10 +757,18 @@ void registerTmuxWindowNavigatorTests() {
 
     group('shared recent sessions', () {
       late _MockAgentSessionDiscoveryService discovery;
+      late _MockTmuxService defaultTmux;
       late SshSession session;
       setUp(() {
         discovery = _MockAgentSessionDiscoveryService();
+        defaultTmux = _MockTmuxService();
         session = _navigatorSession();
+        when(() => defaultTmux.detectInstalledAgentTools(session)).thenAnswer(
+          (_) async => const <AgentLaunchTool>{
+            AgentLaunchTool.claudeCode,
+            AgentLaunchTool.codex,
+          },
+        );
       });
       Widget recentHost({
         required bool inBar,
@@ -774,8 +782,7 @@ void registerTmuxWindowNavigatorTests() {
       }) => ProviderScope(
         overrides: [
           agentSessionDiscoveryServiceProvider.overrideWithValue(discovery),
-          if (tmuxService != null)
-            tmuxServiceProvider.overrideWithValue(tmuxService),
+          tmuxServiceProvider.overrideWithValue(tmuxService ?? defaultTmux),
         ],
         child: MaterialApp(
           home: Scaffold(
@@ -831,6 +838,7 @@ void registerTmuxWindowNavigatorTests() {
                   workingDirectory: '/explicit',
                   maxPerTool: any(named: 'maxPerTool'),
                   toolName: any(named: 'toolName'),
+                  tools: any(named: 'tools'),
                 ),
               ).thenAnswer(
                 (_) =>
@@ -857,6 +865,7 @@ void registerTmuxWindowNavigatorTests() {
                   workingDirectory: '/explicit',
                   maxPerTool: any(named: 'maxPerTool'),
                   toolName: any(named: 'toolName'),
+                  tools: any(named: 'tools'),
                 ),
               );
               await tester.tap(find.text('History'));
@@ -911,6 +920,10 @@ void registerTmuxWindowNavigatorTests() {
                 username: 'demo',
               ),
             );
+            when(() => defaultTmux.detectInstalledAgentTools(session))
+                .thenAnswer(
+                  (_) async => const <AgentLaunchTool>{AgentLaunchTool.codex},
+                );
             const liveWindow = TmuxWindow(
               index: 1,
               name: 'codex',
@@ -933,6 +946,7 @@ void registerTmuxWindowNavigatorTests() {
                 workingDirectory: '/explicit',
                 maxPerTool: any(named: 'maxPerTool'),
                 toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
               ),
             ).thenAnswer(
               (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
@@ -997,6 +1011,9 @@ void registerTmuxWindowNavigatorTests() {
               ),
             );
             final tmux = _MockTmuxService();
+            when(() => tmux.detectInstalledAgentTools(session)).thenAnswer(
+              (_) async => const <AgentLaunchTool>{AgentLaunchTool.openCode},
+            );
             when(
               () => tmux.resolveAgentToolExecutable(
                 session,
@@ -1016,6 +1033,7 @@ void registerTmuxWindowNavigatorTests() {
                 workingDirectory: '/explicit',
                 maxPerTool: any(named: 'maxPerTool'),
                 toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
               ),
             ).thenAnswer(
               (invocation) => Stream.value(
@@ -1082,6 +1100,7 @@ void registerTmuxWindowNavigatorTests() {
                 session,
                 workingDirectory: '/explicit',
                 maxPerTool: any(named: 'maxPerTool'),
+                tools: any(named: 'tools'),
               ),
             ).thenAnswer((_) {
               loads++;
@@ -1120,6 +1139,227 @@ void registerTmuxWindowNavigatorTests() {
             await tester.tap(find.text('History'));
             await tester.pumpAndSettle();
             expect(loads, 1);
+          },
+        );
+
+        testWidgets(
+          'shows only installed resumable agents and probes only them inBar=$inBar',
+          (tester) async {
+            final tmux = _MockTmuxService();
+            when(() => tmux.detectInstalledAgentTools(session)).thenAnswer(
+              (_) async => const <AgentLaunchTool>{
+                AgentLaunchTool.claudeCode,
+                AgentLaunchTool.openclaw,
+              },
+            );
+            Iterable<AgentLaunchTool>? probedTools;
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer((invocation) {
+              probedTools =
+                  invocation.namedArguments[#tools]
+                      as Iterable<AgentLaunchTool>?;
+              return Stream.value(
+                DiscoveredSessionsResult(
+                  sessions: const <ToolSessionInfo>[
+                    ToolSessionInfo(
+                      toolName: 'Claude Code',
+                      sessionId: 'claude-1',
+                      summary: 'Installed Claude work',
+                    ),
+                    ToolSessionInfo(
+                      toolName: 'Codex',
+                      sessionId: 'codex-uninstalled',
+                      summary: 'Stale uninstalled session',
+                    ),
+                  ],
+                  attemptedTools: const <String>['Claude Code', 'Codex'],
+                ),
+              );
+            });
+
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const <TmuxWindow>[],
+                tmuxService: tmux,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            verifyNever(() => tmux.detectInstalledAgentTools(session));
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+
+            expect(probedTools, [AgentLaunchTool.claudeCode]);
+            expect(find.text('Claude Code'), findsOneWidget);
+            expect(find.text('Codex'), findsNothing);
+            expect(find.text('Copilot CLI'), findsNothing);
+            expect(find.text('Cursor Agent'), findsNothing);
+            expect(find.text('OpenClaw'), findsNothing);
+          },
+        );
+
+        testWidgets(
+          'waits for installed-tool detection and shows empty state when none are resumable inBar=$inBar',
+          (tester) async {
+            final completer = Completer<Set<AgentLaunchTool>>();
+            final tmux = _MockTmuxService();
+            when(() => tmux.detectInstalledAgentTools(session))
+                .thenAnswer((_) => completer.future);
+
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const <TmuxWindow>[],
+                tmuxService: tmux,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pump();
+
+            expect(find.text('Detecting installed CLIs…'), findsOneWidget);
+            verifyNever(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: any(named: 'workingDirectory'),
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
+              ),
+            );
+
+            completer.complete(const <AgentLaunchTool>{
+              AgentLaunchTool.openclaw,
+            });
+            await tester.pumpAndSettle();
+
+            expect(
+              find.text('No installed agents with resumable sessions.'),
+              findsOneWidget,
+            );
+            verifyNever(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: any(named: 'workingDirectory'),
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
+              ),
+            );
+          },
+        );
+
+        testWidgets(
+          'retries installed-tool detection after failure and picks up newly installed tools on re-expand inBar=$inBar',
+          (tester) async {
+            var attempt = 0;
+            final tmux = _MockTmuxService();
+            when(() => tmux.detectInstalledAgentTools(session))
+                .thenAnswer((_) async {
+                  attempt++;
+                  if (attempt == 1) {
+                    throw StateError('probe failed');
+                  }
+                  if (attempt == 2) {
+                    return const <AgentLaunchTool>{AgentLaunchTool.claudeCode};
+                  }
+                  return const <AgentLaunchTool>{
+                    AgentLaunchTool.claudeCode,
+                    AgentLaunchTool.pi,
+                  };
+                });
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const <TmuxWindow>[],
+                tmuxService: tmux,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            expect(
+              find.text('Could not detect installed CLIs'),
+              findsOneWidget,
+            );
+            expect(find.text('Tap to retry'), findsOneWidget);
+
+            await tester.tap(find.text('Could not detect installed CLIs'));
+            await tester.pumpAndSettle();
+            expect(find.text('Claude Code'), findsOneWidget);
+            expect(find.text('Pi'), findsNothing);
+
+            // Collapse and re-expand after Pi is installed.
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            expect(find.text('Claude Code'), findsOneWidget);
+            expect(find.text('Pi'), findsOneWidget);
+          },
+        );
+
+        testWidgets(
+          'retains live MonkeyMux resumable window when tool detection fails inBar=$inBar',
+          (tester) async {
+            final tmux = _MockTmuxService();
+            when(() => tmux.detectInstalledAgentTools(session))
+                .thenAnswer((_) async => throw StateError('probe failed'));
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+            const liveWindow = TmuxWindow(
+              index: 1,
+              name: 'pi',
+              isActive: true,
+              currentPath: '/explicit',
+              agentTool: AgentLaunchTool.pi,
+              activeAgentSessionId: 'pi-live-1',
+              activeAgentSessionConfidence: AgentSessionConfidence.high,
+              agentSessionTitle: 'Live Pi work',
+            );
+
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [liveWindow],
+                tmuxService: tmux,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+
+            expect(find.text('Pi'), findsOneWidget);
+            expect(find.text('Could not detect installed CLIs'), findsNothing);
           },
         );
       }
@@ -2802,8 +3042,9 @@ void registerTmuxWindowNavigatorTests() {
         (tester) async {
           const tmuxSessionName = 'main';
 
-          when(() => tmuxService.detectInstalledAgentTools(session))
-              .thenAnswer((_) async => const <AgentLaunchTool>{});
+          when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
+            (_) async => const <AgentLaunchTool>{AgentLaunchTool.claudeCode},
+          );
 
           when(() => tmuxService.listWindows(session, tmuxSessionName))
               .thenAnswer((_) async => windows);
@@ -2813,6 +3054,7 @@ void registerTmuxWindowNavigatorTests() {
               workingDirectory: any(named: 'workingDirectory'),
               maxPerTool: any(named: 'maxPerTool'),
               toolName: any(named: 'toolName'),
+              tools: any(named: 'tools'),
             ),
           ).thenAnswer(
             (_) => Stream<DiscoveredSessionsResult>.value(
@@ -2874,6 +3116,7 @@ void registerTmuxWindowNavigatorTests() {
               workingDirectory: any(named: 'workingDirectory'),
               maxPerTool: any(named: 'maxPerTool'),
               toolName: any(named: 'toolName'),
+              tools: any(named: 'tools'),
             ),
           );
           verifyNever(() => tmuxService.detectInstalledAgentTools(session));
@@ -2888,12 +3131,15 @@ void registerTmuxWindowNavigatorTests() {
           await tester.pumpAndSettle();
 
           expect(find.byIcon(Icons.expand_less), findsOneWidget);
+          verify(() => tmuxService.detectInstalledAgentTools(session))
+              .called(1);
           verify(
             () => discoveryService.discoverSessionsStream(
               session,
               workingDirectory: any(named: 'workingDirectory'),
               maxPerTool: any(named: 'maxPerTool'),
               toolName: any(named: 'toolName'),
+              tools: [AgentLaunchTool.claudeCode],
             ),
           ).called(1);
         },
@@ -2929,6 +3175,7 @@ void registerTmuxWindowNavigatorTests() {
               workingDirectory: any(named: 'workingDirectory'),
               maxPerTool: any(named: 'maxPerTool'),
               toolName: any(named: 'toolName'),
+              tools: any(named: 'tools'),
             ),
           ).thenAnswer(
             (invocation) => Stream<DiscoveredSessionsResult>.value(
@@ -2983,8 +3230,9 @@ void registerTmuxWindowNavigatorTests() {
         );
         TmuxNavigatorAction? selectedAction;
 
-        when(() => tmuxService.detectInstalledAgentTools(session))
-            .thenAnswer((_) async => const <AgentLaunchTool>{});
+        when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
+          (_) async => const <AgentLaunchTool>{AgentLaunchTool.codex},
+        );
 
         when(() => tmuxService.listWindows(session, tmuxSessionName))
             .thenAnswer((_) async => windows);
@@ -2994,6 +3242,7 @@ void registerTmuxWindowNavigatorTests() {
             workingDirectory: any(named: 'workingDirectory'),
             maxPerTool: any(named: 'maxPerTool'),
             toolName: any(named: 'toolName'),
+            tools: any(named: 'tools'),
           ),
         ).thenAnswer((invocation) {
           final toolName = invocation.namedArguments[#toolName] as String?;

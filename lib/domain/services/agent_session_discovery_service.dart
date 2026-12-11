@@ -1249,18 +1249,29 @@ class AgentSessionDiscoveryService {
   /// the slowest tool before showing anything. Repeated loads for the same
   /// connection and scope reuse a short-lived cached result, while concurrent
   /// loads share the same in-flight discovery work.
+  ///
+  /// When [tools] is provided and [toolName] is `null`, only registered
+  /// discovery adapters in [tools] are probed.
   Stream<DiscoveredSessionsResult> discoverSessionsStream(
     SshSession session, {
     String? workingDirectory,
     int maxPerTool = 12,
     String? toolName,
+    Iterable<AgentLaunchTool>? tools,
   }) async* {
     _pruneExpiredCacheEntries();
+    final normalizedTools = _normalizeRequestedTools(tools, toolName: toolName);
+    if (normalizedTools != null && normalizedTools.isEmpty) {
+      yield DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]);
+      return;
+    }
+    final toolsKey = normalizedTools?.map((tool) => tool.name).join(',');
     final key = _AgentSessionDiscoveryKey.fromSession(
       session,
       workingDirectory: workingDirectory,
       maxPerTool: maxPerTool,
       toolName: toolName,
+      toolsKey: toolsKey,
     );
 
     final freshCachedResult = _lookupCachedDiscoveryResult(key);
@@ -1289,7 +1300,24 @@ class AgentSessionDiscoveryService {
           workingDirectory: workingDirectory,
           maxPerTool: maxPerTool,
           toolName: toolName,
+          tools: normalizedTools,
         );
+  }
+
+  List<AgentLaunchTool>? _normalizeRequestedTools(
+    Iterable<AgentLaunchTool>? tools, {
+    required String? toolName,
+  }) {
+    if (toolName != null || tools == null) return null;
+    final requested = tools.toSet();
+    final filtered = <AgentLaunchTool>[
+      for (final adapter in _adapters)
+        if (requested.contains(adapter.tool)) adapter.tool,
+    ];
+    if (filtered.length == _adapters.length) {
+      return null;
+    }
+    return filtered;
   }
 
   Stream<DiscoveredSessionsResult> _startSharedDiscovery(
@@ -1298,6 +1326,7 @@ class AgentSessionDiscoveryService {
     required String? workingDirectory,
     required int maxPerTool,
     required String? toolName,
+    List<AgentLaunchTool>? tools,
   }) {
     final controller = StreamController<DiscoveredSessionsResult>.broadcast();
     final stream = controller.stream;
@@ -1318,6 +1347,7 @@ class AgentSessionDiscoveryService {
           relatedWorkingDirectories: relatedWorkingDirectories,
           maxPerTool: maxPerTool,
           toolName: toolName,
+          tools: tools,
           previewOnly: toolName == null,
         );
         final pendingResults = <int, Future<_IndexedToolDiscoveryResult>>{
@@ -1523,10 +1553,12 @@ class AgentSessionDiscoveryService {
     required int maxPerTool,
     required String? toolName,
     required bool previewOnly,
+    List<AgentLaunchTool>? tools,
   }) {
-    final tools = toolName == null
-        ? [for (final adapter in _adapters) adapter.tool]
-        : [_agentLaunchToolForSessionToolName(toolName)];
+    final selectedTools = toolName != null
+        ? <AgentLaunchTool?>[_agentLaunchToolForSessionToolName(toolName)]
+        : tools ??
+              <AgentLaunchTool?>[for (final adapter in _adapters) adapter.tool];
     final request = _AgentSessionDiscoveryRequest(
       workingDirectory: workingDirectory,
       relatedWorkingDirectories: relatedWorkingDirectories,
@@ -1535,7 +1567,7 @@ class AgentSessionDiscoveryService {
       allowAcpDiscovery: toolName != null,
     );
     return [
-      for (final tool in tools)
+      for (final tool in selectedTools)
         if (_adapterByTool[tool] case final adapter?)
           _reportingToolDiscovery(
             () => adapter.discover(this, session, request),
@@ -2569,11 +2601,13 @@ class _AgentSessionDiscoveryKey {
     required String? workingDirectory,
     required int maxPerTool,
     String? toolName,
+    String? toolsKey,
   }) => _AgentSessionDiscoveryKey(
     scopeKey: _AgentSessionDiscoveryScopeKey.fromSession(
       session,
       workingDirectory: workingDirectory,
       toolName: toolName,
+      toolsKey: toolsKey,
     ),
     maxPerTool: maxPerTool,
   );
@@ -2601,12 +2635,14 @@ class _AgentSessionDiscoveryScopeKey {
     required this.username,
     required this.workingDirectory,
     required this.toolName,
+    this.toolsKey,
   });
 
   factory _AgentSessionDiscoveryScopeKey.fromSession(
     SshSession session, {
     required String? workingDirectory,
     String? toolName,
+    String? toolsKey,
   }) => _AgentSessionDiscoveryScopeKey(
     hostId: session.hostId,
     hostname: session.config.hostname,
@@ -2614,6 +2650,7 @@ class _AgentSessionDiscoveryScopeKey {
     username: session.config.username,
     workingDirectory: _trimWorkingDirectory(workingDirectory),
     toolName: toolName,
+    toolsKey: toolsKey,
   );
 
   final int hostId;
@@ -2622,6 +2659,7 @@ class _AgentSessionDiscoveryScopeKey {
   final String username;
   final String? workingDirectory;
   final String? toolName;
+  final String? toolsKey;
 
   @override
   bool operator ==(Object other) =>
@@ -2632,11 +2670,19 @@ class _AgentSessionDiscoveryScopeKey {
           port == other.port &&
           username == other.username &&
           workingDirectory == other.workingDirectory &&
-          toolName == other.toolName;
+          toolName == other.toolName &&
+          toolsKey == other.toolsKey;
 
   @override
-  int get hashCode =>
-      Object.hash(hostId, hostname, port, username, workingDirectory, toolName);
+  int get hashCode => Object.hash(
+    hostId,
+    hostname,
+    port,
+    username,
+    workingDirectory,
+    toolName,
+    toolsKey,
+  );
 }
 
 class _CachedDiscoveryResult {

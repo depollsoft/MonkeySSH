@@ -45,6 +45,26 @@ Future<List<AgentLaunchTool>> resolveTmuxNewWindowTools(
   return orderedAgentLaunchTools(availableTools, preferredTool: preferredTool);
 }
 
+/// Filters [installedTools] (plus any [liveTools] currently running resumable
+/// sessions) to agents that support resumable session discovery, in
+/// [AgentLaunchTool.uiDisplayOrder] with [preferredTool] moved first.
+List<AgentLaunchTool> resolveResumableInstalledAgentTools(
+  Iterable<AgentLaunchTool> installedTools, {
+  Iterable<AgentLaunchTool> liveTools = const <AgentLaunchTool>[],
+  AgentLaunchTool? preferredTool,
+}) {
+  final eligible = <AgentLaunchTool>{
+    for (final tool in installedTools)
+      if (tool.discoveredSessionToolName != null) tool,
+    for (final tool in liveTools)
+      if (tool.discoveredSessionToolName != null) tool,
+  };
+  return orderedAgentLaunchTools(
+    AgentLaunchTool.uiDisplayOrder.where(eligible.contains),
+    preferredTool: preferredTool,
+  );
+}
+
 /// Presentation mode for a supported coding-agent mux window.
 enum AgentWindowMode {
   /// Run the agent's complete terminal CLI.

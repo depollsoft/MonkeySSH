@@ -386,6 +386,23 @@ void registerTmuxToolPickerSheetTests() {
           lessThan(tools.indexOf(AgentLaunchTool.claudeCode)),
         );
       });
+
+      test('resolveResumableInstalledAgentTools keeps only resumable installed or live tools', () {
+        final tools = resolveResumableInstalledAgentTools(
+          const [
+            AgentLaunchTool.openclaw,
+            AgentLaunchTool.claudeCode,
+            AgentLaunchTool.codex,
+          ],
+          liveTools: const [AgentLaunchTool.pi, AgentLaunchTool.openclaw],
+          preferredTool: AgentLaunchTool.codex,
+        );
+        expect(tools, const [
+          AgentLaunchTool.codex,
+          AgentLaunchTool.claudeCode,
+          AgentLaunchTool.pi,
+        ]);
+      });
     });
   });
 }
