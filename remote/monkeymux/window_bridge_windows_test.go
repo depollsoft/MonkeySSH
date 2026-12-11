@@ -132,6 +132,7 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 			provider:   provider,
 			cwd:        cwd,
 			state:      "running",
+			servedDone: make(chan struct{}),
 		}
 		if configure != nil {
 			configure(bridge)
@@ -209,6 +210,12 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 	if startedProviderID != "builtin:claude-agent-acp" || startedCwd != workDir {
 		t.Fatalf("bridge started with (%q, %q), want (builtin:claude-agent-acp, %q)",
 			startedProviderID, startedCwd, workDir)
+	}
+	server.mu.Lock()
+	_, trackedInProcess := server.inProcessBridges[promotedBridgeID]
+	server.mu.Unlock()
+	if !trackedInProcess {
+		t.Fatalf("promoted bridge %q was not registered in server.inProcessBridges", promotedBridgeID)
 	}
 
 	// Give the old process exit goroutine time to run and confirm it does NOT

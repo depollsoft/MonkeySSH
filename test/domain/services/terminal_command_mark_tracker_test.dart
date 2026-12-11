@@ -255,6 +255,58 @@ void main() {
       final refreshed = tracker.blockById(initial.id);
       expect(refreshed, isNotNull);
       expect(refreshed!.output, 'line 1\nline 2');
+
+      final lightweight = tracker.commandBlocks(
+        includeCommand: false,
+        includeOutput: false,
+      );
+      expect(lightweight.single.output, isEmpty);
+      expect(lightweight.single.command, isEmpty);
+    });
+
+    test('OSC 133;A;k=c retains primary input anchor even when continuation line is empty', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07echo \\\r\n'
+        '\x1b]133;A;k=c\x07> \x1b]133;B\x07',
+      );
+      expect(tracker.isAtIdlePrompt, isTrue);
+      expect(tracker.hasPendingPromptInput, isTrue);
+      expect(tracker.hasMultilinePendingPromptInput, isTrue);
+    });
+
+    test('preserves trailing spaces on hard lines inside semantic multiline commands', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        "\x1b]133;A\x07\$ \x1b]133;B\x07printf '%s' 'left  \r\n"
+        "\x1b]133;A;k=c\x07> \x1b]133;B\x07right'\r\n"
+        '\x1b]133;C\x07left  \r\nright\r\n'
+        '\x1b]133;D;0\x07',
+      );
+      final block = tracker.commandBlocks().single;
+      expect(block.command, "printf '%s' 'left  \nright'");
+    });
+
+    test('interleaved iTerm2 SetMark does not prevent D from finalizing running command', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07build\r\n'
+        '\x1b]133;C\x07step 1\r\n'
+        '\x1b]1337;SetMark\x07step 2\r\n'
+        '\x1b]133;D;2\x07',
+      );
+      final blocks = tracker.commandBlocks();
+      expect(blocks, hasLength(2));
+      expect(blocks.first.isRunning, isFalse);
+      expect(blocks.first.exitCode, 2);
+    });
+
+    test('increments generation on reset for pane-switch invalidation', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker);
+      final before = tracker.generation;
+      tracker.reset();
+      expect(tracker.generation, greaterThan(before));
     });
   });
 }

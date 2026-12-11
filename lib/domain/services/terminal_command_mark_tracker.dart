@@ -118,6 +118,7 @@ final class _TrackedCommandBlock {
     this.commandAnchor,
     this.explicitCommand,
     this.isExplicitCommandTruncated = false,
+    this.hadStartAnchor = false,
     this.workingDirectory,
   });
 
@@ -129,6 +130,7 @@ final class _TrackedCommandBlock {
   CellAnchor? endAnchor;
   String? explicitCommand;
   bool isExplicitCommandTruncated;
+  final bool hadStartAnchor;
   int? exitCode;
   String? workingDirectory;
   bool isRunning;
@@ -198,7 +200,12 @@ class TerminalCommandMarkTracker {
   final int maxRetainedMarks;
   Terminal? _terminal;
   int _nextId = 1;
+  int _generation = 0;
   final _blocks = <_TrackedCommandBlock>[];
+
+  /// Monotonic generation incremented whenever [reset] clears tracked state
+  /// (for example on MonkeyMux window switches or reconnects).
+  int get generation => _generation;
 
   Buffer? _pendingBuffer;
   CellAnchor? _pendingPromptAnchor;
@@ -370,6 +377,19 @@ class TerminalCommandMarkTracker {
     final buffer = terminal.buffer;
     switch (action) {
       case 'A':
+        if (code == '133' && _isContinuationOrSecondaryPrompt(args)) {
+          if (identical(_pendingBuffer, buffer)) {
+            _pendingHasContinuationPrompt = true;
+          }
+          return false;
+        }
+        final finalized = _finalizeRunningBlock(buffer, exitCode: null);
+        _clearPending();
+        _pendingBuffer = buffer;
+        _pendingPromptAnchor = buffer.createAnchorFromOffset(
+          CellOffset(buffer.cursorX, buffer.absoluteCursorY),
+        );
+        return finalized;
       case 'N':
         final finalized = _finalizeRunningBlock(buffer, exitCode: null);
         _clearPending();
@@ -393,11 +413,7 @@ class TerminalCommandMarkTracker {
         // OSC 133;P marks a prompt; k=c (continuation) and k=s (secondary)
         // belong to the current prompt, whereas primary prompts (omitted k or
         // k=i, including MonkeyMux replays) end any still-running block.
-        final isContinuationOrSecondary = args.skip(1).any((param) {
-          final normalized = param.trim().toLowerCase();
-          return normalized == 'k=c' || normalized == 'k=s';
-        });
-        if (isContinuationOrSecondary) {
+        if (_isContinuationOrSecondaryPrompt(args)) {
           if (identical(_pendingBuffer, buffer)) {
             _pendingHasContinuationPrompt = true;
           }
@@ -433,6 +449,11 @@ class TerminalCommandMarkTracker {
         if (!identical(_pendingBuffer, buffer)) {
           _clearPending();
           _pendingBuffer = buffer;
+        }
+        if (_pendingHasContinuationPrompt &&
+            _pendingCommandAnchor != null &&
+            _pendingCommandAnchor!.attached) {
+          return false;
         }
         _pendingCommandAnchor?.dispose();
         _pendingCommandAnchor = buffer.createAnchorFromOffset(
@@ -551,6 +572,7 @@ class TerminalCommandMarkTracker {
         outputAnchor: buffer.createAnchorFromOffset(offset),
         explicitCommand: explicitCommand,
         isExplicitCommandTruncated: explicitTruncated,
+        hadStartAnchor: promptAnchor != null || commandAnchor != null,
         workingDirectory: _lastWorkingDirectory,
         isRunning: isRunning,
         isExplicitSetMark: isExplicitSetMark,
@@ -564,8 +586,14 @@ class TerminalCommandMarkTracker {
 
   bool _finalizeRunningBlock(Buffer buffer, {required int? exitCode}) {
     _pruneDetached();
-    final latest = _activeBlocks.lastOrNull;
-    if (latest == null || latest.isExplicitSetMark) return false;
+    _TrackedCommandBlock? latest;
+    for (final block in _blocks.reversed) {
+      if (!identical(block.buffer, _terminal?.buffer)) continue;
+      if (block.isExplicitSetMark) continue;
+      latest = block;
+      break;
+    }
+    if (latest == null) return false;
     if (!latest.isRunning &&
         (exitCode == null || latest.exitCode == exitCode)) {
       return false;
@@ -586,6 +614,12 @@ class TerminalCommandMarkTracker {
     return changed;
   }
 
+  static bool _isContinuationOrSecondaryPrompt(List<String> args) =>
+      args.skip(1).any((param) {
+        final normalized = param.trim().toLowerCase();
+        return normalized == 'k=c' || normalized == 'k=s';
+      });
+
   /// Returns the closest mark before [absoluteRow], wrapping to the newest.
   /// Only marks in the active terminal buffer participate in navigation.
   int? previousMarkRow(int absoluteRow) {
@@ -602,7 +636,15 @@ class TerminalCommandMarkTracker {
 
   /// Resolves all attached command blocks in the active terminal buffer,
   /// ordered oldest to newest.
-  List<TerminalCommandBlock> commandBlocks({String? fallbackWorkingDirectory}) {
+  ///
+  /// Pass [includeCommand] or [includeOutput] as `false` for lightweight UI
+  /// overlays (such as the scrollback gutter) to avoid scanning scrollback
+  /// cells on every frame.
+  List<TerminalCommandBlock> commandBlocks({
+    String? fallbackWorkingDirectory,
+    bool includeCommand = true,
+    bool includeOutput = true,
+  }) {
     final terminal = _terminal;
     if (terminal == null) return const <TerminalCommandBlock>[];
     _pruneDetached();
@@ -619,6 +661,8 @@ class TerminalCommandMarkTracker {
           block,
           nextBlock: nextBlock,
           fallbackWorkingDirectory: fallbackWorkingDirectory,
+          includeCommand: includeCommand,
+          includeOutput: includeOutput,
         ),
       );
     }
@@ -627,7 +671,11 @@ class TerminalCommandMarkTracker {
 
   /// Returns the newest attached command block in the active terminal buffer,
   /// or `null` when none exist.
-  TerminalCommandBlock? latestCommandBlock({String? fallbackWorkingDirectory}) {
+  TerminalCommandBlock? latestCommandBlock({
+    String? fallbackWorkingDirectory,
+    bool includeCommand = true,
+    bool includeOutput = true,
+  }) {
     final terminal = _terminal;
     if (terminal == null) return null;
     _pruneDetached();
@@ -638,12 +686,19 @@ class TerminalCommandMarkTracker {
       active.last,
       nextBlock: null,
       fallbackWorkingDirectory: fallbackWorkingDirectory,
+      includeCommand: includeCommand,
+      includeOutput: includeOutput,
     );
   }
 
   /// Resolves the live attached command block with [id] in the active terminal
   /// buffer, or `null` when it has scrolled off or been cleared.
-  TerminalCommandBlock? blockById(int id, {String? fallbackWorkingDirectory}) {
+  TerminalCommandBlock? blockById(
+    int id, {
+    String? fallbackWorkingDirectory,
+    bool includeCommand = true,
+    bool includeOutput = true,
+  }) {
     final terminal = _terminal;
     if (terminal == null) return null;
     _pruneDetached();
@@ -656,6 +711,8 @@ class TerminalCommandMarkTracker {
         active[i],
         nextBlock: nextBlock,
         fallbackWorkingDirectory: fallbackWorkingDirectory,
+        includeCommand: includeCommand,
+        includeOutput: includeOutput,
       );
     }
     return null;
@@ -682,6 +739,8 @@ class TerminalCommandMarkTracker {
     _TrackedCommandBlock tracked, {
     required _TrackedCommandBlock? nextBlock,
     required String? fallbackWorkingDirectory,
+    bool includeCommand = true,
+    bool includeOutput = true,
   }) {
     final lineCount = buffer.lines.length;
     final maxRow = math.max(0, lineCount - 1);
@@ -690,13 +749,17 @@ class TerminalCommandMarkTracker {
     final commandRow = _attachedRow(tracked.commandAnchor, lineCount);
     final rawEndRow = _attachedRow(tracked.endAnchor, lineCount);
 
-    final command = _extractCommandText(
-      buffer,
-      tracked,
-      promptRow: promptRow,
-      commandRow: commandRow,
-      outputRow: outputRow,
-    );
+    final explicit = tracked.explicitCommand?.trim();
+    final hasExplicit = explicit != null && explicit.isNotEmpty;
+    final command = includeCommand
+        ? _extractCommandText(
+            buffer,
+            tracked,
+            promptRow: promptRow,
+            commandRow: commandRow,
+            outputRow: outputRow,
+          )
+        : (hasExplicit ? explicit : '');
     final outputBounds = _resolveOutputBounds(
       buffer,
       tracked,
@@ -705,18 +768,26 @@ class TerminalCommandMarkTracker {
       nextBlock: nextBlock,
       lineCount: lineCount,
     );
-    final output = _extractOutputText(
-      buffer,
-      startRow: outputBounds.startRow,
-      startCol: outputBounds.startCol,
-      endRowInclusive: outputBounds.endRowInclusive,
-      endColExclusive: outputBounds.endColExclusive,
-    );
+    final output = includeOutput
+        ? _extractOutputText(
+            buffer,
+            startRow: outputBounds.startRow,
+            startCol: outputBounds.startCol,
+            endRowInclusive: outputBounds.endRowInclusive,
+            endColExclusive: outputBounds.endColExclusive,
+          )
+        : '';
 
     final cwd = _firstNonEmpty(
       tracked.workingDirectory,
       fallbackWorkingDirectory,
     );
+    final bufferCaptureIncomplete =
+        !hasExplicit &&
+        !tracked.isExplicitSetMark &&
+        promptRow == null &&
+        commandRow == null &&
+        (tracked.hadStartAnchor || command.isNotEmpty);
 
     return TerminalCommandBlock(
       id: tracked.id,
@@ -731,8 +802,8 @@ class TerminalCommandMarkTracker {
       isRunning: tracked.isRunning,
       isExplicitSetMark: tracked.isExplicitSetMark,
       isCommandTruncated:
-          tracked.isExplicitCommandTruncated &&
-          (tracked.explicitCommand?.trim().isNotEmpty ?? false),
+          (tracked.isExplicitCommandTruncated && hasExplicit) ||
+          bufferCaptureIncomplete,
     );
   }
 
@@ -788,10 +859,7 @@ class TerminalCommandMarkTracker {
         semanticLines.add(rowText);
       }
     }
-    final semanticCommand = semanticLines
-        .map((line) => line.trimRight())
-        .join('\n')
-        .trim();
+    final semanticCommand = semanticLines.join('\n').trim();
     if (semanticCommand.isNotEmpty) {
       return semanticCommand;
     }
@@ -930,6 +998,7 @@ class TerminalCommandMarkTracker {
     _blocks.clear();
     _clearPending();
     _lastWorkingDirectory = null;
+    _generation++;
     if (!keepTerminalReference) _terminal = null;
   }
 

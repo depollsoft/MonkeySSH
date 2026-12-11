@@ -13705,6 +13705,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final latestBlock = !_isUsingAltBuffer && commandSession != null
         ? commandSession.terminalCommandMarkTracker.latestCommandBlock(
             fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+            includeOutput: false,
           )
         : null;
     if (latestBlock != null) {
@@ -15880,6 +15881,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !_isUsingAltBuffer && commandBlockSession != null
         ? commandBlockSession.terminalCommandMarkTracker.commandBlocks(
             fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+            includeCommand: false,
+            includeOutput: false,
           )
         : const <TerminalCommandBlock>[];
     if (visibleCommandBlocks.isNotEmpty) {
@@ -16303,21 +16306,53 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return session.terminalCommandMarkTracker.isAtIdlePrompt;
   }
 
-  TerminalCommandBlock _resolveFreshCommandBlock(TerminalCommandBlock block) {
+  bool _matchesCommandBlockOrigin({
+    required int? originConnectionId,
+    required int? originGeneration,
+  }) {
+    if (originConnectionId == null || originGeneration == null) return false;
+    final current = _sessionController.observedSession ?? _activeSession();
+    return current != null &&
+        current.connectionId == originConnectionId &&
+        current.terminalCommandMarkTracker.generation == originGeneration;
+  }
+
+  TerminalCommandBlock? _resolveFreshCommandBlock(
+    TerminalCommandBlock block, {
+    required int? originConnectionId,
+    required int? originGeneration,
+  }) {
+    if (!_matchesCommandBlockOrigin(
+      originConnectionId: originConnectionId,
+      originGeneration: originGeneration,
+    )) {
+      return null;
+    }
     final session = _sessionController.observedSession ?? _activeSession();
-    if (session == null) return block;
+    if (session == null) return null;
     return session.terminalCommandMarkTracker.blockById(
-          block.id,
-          fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
-        ) ??
-        block;
+      block.id,
+      fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+    );
   }
 
   Future<void> _openCommandBlockActions(TerminalCommandBlock block) async {
-    final freshBlock = _resolveFreshCommandBlock(block);
-    final session = _sessionController.observedSession ?? _activeSession();
+    final originSession =
+        _sessionController.observedSession ?? _activeSession();
+    final originConnectionId = originSession?.connectionId;
+    final originGeneration =
+        originSession?.terminalCommandMarkTracker.generation;
+    final freshBlock =
+        _resolveFreshCommandBlock(
+          block,
+          originConnectionId: originConnectionId,
+          originGeneration: originGeneration,
+        ) ??
+        block;
     final hasMultilineDraft =
-        session?.terminalCommandMarkTracker.hasMultilinePendingPromptInput ??
+        originSession
+            ?.terminalCommandMarkTracker
+            .hasMultilinePendingPromptInput ??
         false;
     final shellReady = _isReadyForShellRerun();
     final canRerun =
@@ -16332,12 +16367,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       block: freshBlock,
       canRerun: canRerun,
       rerunDisabledReason: rerunDisabledReason,
-      onJumpToBlock: () => unawaited(
-        _scrollToCommandBlock(_resolveFreshCommandBlock(freshBlock)),
-      ),
+      onJumpToBlock: () {
+        final target = _resolveFreshCommandBlock(
+          freshBlock,
+          originConnectionId: originConnectionId,
+          originGeneration: originGeneration,
+        );
+        if (target != null) {
+          unawaited(_scrollToCommandBlock(target));
+        }
+      },
     );
     if (!mounted || action == null) return;
-    final latestBlock = _resolveFreshCommandBlock(freshBlock);
+    final resolvedBlock = _resolveFreshCommandBlock(
+      freshBlock,
+      originConnectionId: originConnectionId,
+      originGeneration: originGeneration,
+    );
+    final latestBlock = resolvedBlock ?? freshBlock;
     switch (action) {
       case TerminalCommandBlockAction.copyOutput:
         final payload = latestBlock.hasOutput
@@ -16356,7 +16403,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ),
         );
       case TerminalCommandBlockAction.rerun:
-        await _rerunCommandBlock(latestBlock);
+        if (resolvedBlock == null) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'The active terminal pane changed before rerunning.',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+        await _rerunCommandBlock(
+          resolvedBlock,
+          originConnectionId: originConnectionId,
+          originGeneration: originGeneration,
+        );
       case TerminalCommandBlockAction.saveAsSnippet:
         if (!latestBlock.hasCommand) return;
         await context.pushNamed<void>(
@@ -16368,7 +16431,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  Future<void> _rerunCommandBlock(TerminalCommandBlock block) async {
+  Future<void> _rerunCommandBlock(
+    TerminalCommandBlock block, {
+    required int? originConnectionId,
+    required int? originGeneration,
+  }) async {
     final command = block.command.trim();
     if (command.isEmpty) return;
     if (block.isCommandTruncated) {
@@ -16376,6 +16443,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Command was truncated and cannot be rerun safely.'),
+          ),
+        );
+      }
+      return;
+    }
+    if (!_matchesCommandBlockOrigin(
+      originConnectionId: originConnectionId,
+      originGeneration: originGeneration,
+    )) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('The active terminal pane changed before rerunning.'),
           ),
         );
       }
@@ -16430,6 +16510,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       if (!mounted ||
           replace != true ||
+          !_matchesCommandBlockOrigin(
+            originConnectionId: originConnectionId,
+            originGeneration: originGeneration,
+          ) ||
           !_isReadyForShellRerun() ||
           session.terminalCommandMarkTracker.hasMultilinePendingPromptInput) {
         return;

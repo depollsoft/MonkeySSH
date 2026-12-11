@@ -153,6 +153,7 @@ func (s *muxServer) promoteWindowToAcp(
 		return nil, "", "", "", err
 	}
 	bridgeID := bridge.id
+	s.trackInProcessAcpBridge(bridge)
 	windowArgs, err := nativeAcpWindowArguments(bridgeID)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)
