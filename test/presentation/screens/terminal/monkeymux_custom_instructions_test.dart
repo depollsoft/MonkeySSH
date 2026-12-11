@@ -352,5 +352,68 @@ void main() {
 
       await _tearDown(tester);
     });
+
+    testWidgets(
+      'saves an existing root-level file and pops back with the saved message',
+      (tester) async {
+        const remotePath = '/monkeymux.md';
+        final harness = await _pumpPushedSftpEditor(
+          tester,
+          initialPath: remotePath,
+          files: {remotePath: '# Root rule\n'},
+        );
+
+        expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+        final editorField = find.descendant(
+          of: find.byType(RemoteTextEditorScreen),
+          matching: find.byType(TextField),
+        );
+        await tester.enterText(editorField, '# Updated root rule\n');
+        await tester.pump();
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+
+        expect(
+          utf8.decode(harness.server.files[remotePath]!),
+          '# Updated root rule\n',
+        );
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+        expect(find.byType(SftpScreen), findsNothing);
+        expect(harness.poppedResult(), 'Saved "monkeymux.md"');
+
+        await _tearDown(tester);
+      },
+    );
+
+    testWidgets(
+      'creates a missing root-level file and pops back with the created message',
+      (tester) async {
+        const remotePath = '/monkeymux.md';
+        final harness = await _pumpPushedSftpEditor(
+          tester,
+          initialPath: remotePath,
+        );
+
+        expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+        final editorField = find.descendant(
+          of: find.byType(RemoteTextEditorScreen),
+          matching: find.byType(TextField),
+        );
+        await tester.enterText(editorField, '# New root rule\n');
+        await tester.pump();
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+
+        expect(
+          utf8.decode(harness.server.files[remotePath]!),
+          '# New root rule\n',
+        );
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+        expect(find.byType(SftpScreen), findsNothing);
+        expect(harness.poppedResult(), 'Created "monkeymux.md"');
+
+        await _tearDown(tester);
+      },
+    );
   });
 }

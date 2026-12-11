@@ -124,13 +124,14 @@ type anyBackend struct {
 	replay anyReplay
 	// discard marks an agent stopped because the conversation started
 	// afresh: its own session is not gone back to.
-	discard                   bool
-	started                   bool
-	stopped                   bool
-	turns                     int
-	used                      bool
-	lastUsed                  time.Time
-	customInstructionsPending string
+	discard                        bool
+	started                        bool
+	stopped                        bool
+	turns                          int
+	used                           bool
+	lastUsed                       time.Time
+	customInstructionsPending      string
+	replayCustomInstructionsFilter *acpCustomInstructionsOutputFilter
 }
 
 // anyReplay is what happens to the conversation an agent replays while it
@@ -1109,12 +1110,25 @@ func (a *anyAgentRouter) openStored(
 ) (json.RawMessage, *anyRPCError) {
 	params := maps.Clone(setup)
 	params["sessionId"], _ = json.Marshal(native)
+	var replayFilter *acpCustomInstructionsOutputFilter
+	if replay == anyReplayShow {
+		replayFilter = newAcpCustomInstructionsOutputFilter()
+	}
 	a.mu.Lock()
-	backend.sessionID, backend.replay = native, replay
+	backend.sessionID, backend.replay, backend.replayCustomInstructionsFilter = native, replay, replayFilter
 	a.mu.Unlock()
 	// What the agent sends after its answer is new, not a replay.
-	return backend.conn.callFirst(ctx, method, params, func(result json.RawMessage) {
+	res, err := backend.conn.callFirst(ctx, method, params, func(result json.RawMessage) {
 		session.emit.Lock()
+		a.mu.Lock()
+		filter := backend.replayCustomInstructionsFilter
+		backend.replayCustomInstructionsFilter = nil
+		a.mu.Unlock()
+		if filter != nil {
+			if flushed := filter.flushAll(); len(flushed) > 0 {
+				a.publishBatchLocked(session, rawMessagesToBytes(flushed), backend, true)
+			}
+		}
 		a.mu.Lock()
 		backend.replay = anyReplayNone
 		if a.backendActiveLocked(session, backend) {
@@ -1123,6 +1137,12 @@ func (a *anyAgentRouter) openStored(
 		a.mu.Unlock()
 		session.emit.Unlock()
 	})
+	if err != nil {
+		a.mu.Lock()
+		backend.replayCustomInstructionsFilter = nil
+		a.mu.Unlock()
+	}
+	return res, err
 }
 
 // anySupports reports whether a capability is advertised: present and
@@ -2847,7 +2867,7 @@ func (a *anyAgentRouter) backendRequest(session *anySession, backend *anyBackend
 
 func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend, frame anyFrame, raw []byte) {
 	a.mu.Lock()
-	own, replay := backend.sessionID, backend.replay
+	own, replay, replayFilter := backend.sessionID, backend.replay, backend.replayCustomInstructionsFilter
 	a.mu.Unlock()
 	if frame.Method == "$/cancel_request" {
 		var params struct {
@@ -2895,10 +2915,20 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		// Leave nested subagent_update frames unstamped so they inherit
 		// runtime metadata from their announcing parent subagent.
 		if replay != anyReplayDrop {
+			if replay == anyReplayShow && replayFilter != nil {
+				if flushed := replayFilter.flushAll(); len(flushed) > 0 {
+					a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
+				}
+			}
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 		return
+	}
+	if replay == anyReplayShow && replayFilter != nil && params.Update.Kind != "user_message_chunk" {
+		if flushed := replayFilter.flushAll(); len(flushed) > 0 {
+			a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
+		}
 	}
 	switch params.Update.Kind {
 	case "config_option_update":
@@ -2976,9 +3006,14 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		// takes over, it is what the user said.
 		if replay == anyReplayShow {
 			env, _ := parseAcpProviderOutput(shown)
-			if rewritten, drop := filterCustomInstructionsProviderOutput(env, shown); drop {
+			flushed, rewritten, drop := replayFilter.filter(env, shown)
+			if len(flushed) > 0 {
+				a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
+			}
+			if drop {
 				return
-			} else if rewritten != nil {
+			}
+			if rewritten != nil {
 				shown = rewritten
 			}
 			a.publish(session, shown, backend, true)

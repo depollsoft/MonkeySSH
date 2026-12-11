@@ -726,7 +726,7 @@ func prepareWindowsAgentLaunch(
 				mcpPath = p
 			}
 		}
-		instArgs := claudeCustomInstructionsArgs(bundle, args)
+		instArgs := claudeCustomInstructionsArgsForOS(bundle, args, "windows")
 		if mcpPath == "" && len(instArgs) == 0 {
 			return args, env, false
 		}
@@ -784,7 +784,7 @@ func prepareWindowsAgentLaunch(
 				prefix = append(prefix, mcpArgs...)
 			}
 		}
-		if instArgs := codexCustomInstructionsArgs(bundle, args, env, ctx.effectiveCwd()); len(instArgs) > 0 {
+		if instArgs := codexCustomInstructionsArgsForOS(bundle, args, env, ctx.effectiveCwd(), "windows"); len(instArgs) > 0 {
 			prefix = append(prefix, instArgs...)
 		}
 		if len(prefix) == 0 {
@@ -801,9 +801,11 @@ func prepareWindowsAgentLaunch(
 			}
 		}
 		if bundle.HasInstructions() {
-			if merged, err := withOpenCodeCustomInstructionsEnv(nextEnv, bundle); err == nil {
-				nextEnv = merged
-				changed = true
+			if directory, err := ctx.runtimeDir(); err == nil {
+				if merged, err := withOpenCodeCustomInstructionsEnv(nextEnv, directory, bundle); err == nil {
+					nextEnv = merged
+					changed = true
+				}
 			}
 		}
 		if !changed {

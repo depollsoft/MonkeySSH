@@ -612,12 +612,14 @@ or other repository files:
   total). Set `MONKEYMUX_CUSTOM_INSTRUCTIONS=0` to disable loading for a run.
 - **Terminal agent launches.** `monkeymux agent-launch` and `monkeymux pi-agent`
   inject the combined instructions using each CLI's own mechanism on both POSIX
-  and Windows: Claude Code (`--append-system-prompt`), Codex
-  (`-c developer_instructions=...`, appending to any existing `config.toml`
-  value), Copilot CLI (`COPILOT_CUSTOM_INSTRUCTIONS_DIRS` with a staged
+  and Windows: Claude Code (`--append-system-prompt`, bounded for OS CLI arg
+  limits), Codex (`-c developer_instructions=...`, appending to any existing
+  user or trusted-project `config.toml` value and bounded for OS CLI arg
+  limits), Copilot CLI (`COPILOT_CUSTOM_INSTRUCTIONS_DIRS` with a staged
   `.claude/rules/monkeymux.md`), OpenCode (`OPENCODE_CONFIG_CONTENT`
-  `instructions`), Cursor Agent (`rules/monkeymux.mdc` with `alwaysApply: true`
-  inside `--plugin-dir`), and Pi (`--append-system-prompt`).
+  `instructions` pointing to a staged, size-capped file), Cursor Agent
+  (`rules/monkeymux.mdc` with `alwaysApply: true` inside `--plugin-dir`), and
+  Pi (`--append-system-prompt`).
 - **Native ACP windows.** ACP bridges deliver instructions in three tiers:
   native ACP `systemPrompt` (mode `append`) for providers that advertise
   `systemPrompt` capability (including `claude-agent-acp`, `codex-acp`, and

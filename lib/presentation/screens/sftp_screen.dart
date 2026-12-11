@@ -1243,6 +1243,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           editSession: editSession,
           isNewFile: false,
           showSavedMessage: false,
+          refreshDirectoryAfterSave: false,
         );
       } on Object catch (e) {
         if (e is! Exception && !isExpectedSshOperationError(e)) {
@@ -1272,6 +1273,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         isNewFile: true,
         ensureParentDirectoryBeforeSave: true,
         showSavedMessage: false,
+        refreshDirectoryAfterSave: false,
       );
     }
 
@@ -3303,6 +3305,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required bool isNewFile,
     bool ensureParentDirectoryBeforeSave = false,
     bool showSavedMessage = true,
+    bool refreshDirectoryAfterSave = true,
   }) async {
     try {
       final detectedLanguage = detectLanguageFromFilename(fileName);
@@ -3431,18 +3434,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         return null;
       }
 
-      if (directory == _currentPath) {
-        await _loadDirectory(_currentPath);
-      }
-      if (mounted && directory == _currentPath) {
-        if (result is RemoteEditorSavedCopy) {
-          // Highlighting keeps the copy in view even when the filter or the
-          // hidden-file setting would leave it out.
-          _highlightFile(directory, result.fileName);
-        } else if (isNewFile) {
-          // Highlighting keeps a newly created file in view even when a
-          // filter or hidden-file setting would otherwise hide it.
-          _highlightFile(directory, fileName);
+      if (refreshDirectoryAfterSave) {
+        if (directory == _currentPath) {
+          await _loadDirectory(_currentPath);
+        }
+        if (mounted && directory == _currentPath) {
+          if (result is RemoteEditorSavedCopy) {
+            // Highlighting keeps the copy in view even when the filter or the
+            // hidden-file setting would leave it out.
+            _highlightFile(directory, result.fileName);
+          } else if (isNewFile) {
+            // Highlighting keeps a newly created file in view even when a
+            // filter or hidden-file setting would otherwise hide it.
+            _highlightFile(directory, fileName);
+          }
         }
       }
       final savedMessage = result is RemoteEditorSavedCopy

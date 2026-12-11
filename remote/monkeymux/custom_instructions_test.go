@@ -7,7 +7,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func writeCustomInstructionsFixture(t *testing.T, path, content string) {
@@ -234,7 +236,7 @@ func TestPrepareAgentLaunchInjectsCustomInstructionsAllTools(t *testing.T) {
 		t.Fatalf("unexpected staged copilot content: %q", string(stagedBytes))
 	}
 
-	// OpenCode: merges global and custom instructions into OPENCODE_CONFIG_CONTENT.
+	// OpenCode: stages a combined file and merges it with global instructions in OPENCODE_CONFIG_CONTENT.
 	opencodeLaunch, err := prepareAgentLaunchInDir("opencode", nil, baseEnv, "/usr/local/bin/monkeymux", project)
 	if err != nil {
 		t.Fatalf("opencode prepare: %v", err)
@@ -249,13 +251,15 @@ func TestPrepareAgentLaunchInjectsCustomInstructionsAllTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(ocConfigRaw), &ocConfig); err != nil {
 		t.Fatalf("unmarshal OPENCODE_CONFIG_CONTENT: %v", err)
 	}
-	wantOc := []string{
-		"/global/existing.md",
-		filepath.Join(home, ".agents", "monkeymux.md"),
-		filepath.Join(project, ".agents", "monkeymux.md"),
+	if len(ocConfig.Instructions) != 2 || ocConfig.Instructions[0] != "/global/existing.md" {
+		t.Fatalf("unexpected opencode instructions list: %q", ocConfig.Instructions)
 	}
-	if !slices.Equal(ocConfig.Instructions, wantOc) {
-		t.Fatalf("opencode instructions = %q, want %q", ocConfig.Instructions, wantOc)
+	ocStagedBytes, err := os.ReadFile(ocConfig.Instructions[1])
+	if err != nil {
+		t.Fatalf("read staged opencode instructions %q: %v", ocConfig.Instructions[1], err)
+	}
+	if !strings.Contains(string(ocStagedBytes), "User instruction.") || !strings.Contains(string(ocStagedBytes), "Project instruction.") {
+		t.Fatalf("unexpected staged opencode content:\n%s", string(ocStagedBytes))
 	}
 
 	// Cursor Agent: writes rules/monkeymux.mdc into plugin dir.
@@ -559,8 +563,19 @@ func TestAcpBridgeCustomInstructionsEnvTier2AvoidsDoubleInject(t *testing.T) {
 	if !ok {
 		t.Fatal("expected opencode ACP env injection")
 	}
-	if raw, found := envLookupValueForOS(ocEnv, "OPENCODE_CONFIG_CONTENT", runtime.GOOS); !found || !strings.Contains(raw, "monkeymux.md") {
-		t.Fatalf("unexpected OPENCODE_CONFIG_CONTENT on opencode ACP env: %q", raw)
+	ocRaw, found := envLookupValueForOS(ocEnv, "OPENCODE_CONFIG_CONTENT", runtime.GOOS)
+	if !found {
+		t.Fatal("missing OPENCODE_CONFIG_CONTENT on opencode ACP env")
+	}
+	var ocParsed struct {
+		Instructions []string `json:"instructions"`
+	}
+	if err := json.Unmarshal([]byte(ocRaw), &ocParsed); err != nil || len(ocParsed.Instructions) != 1 {
+		t.Fatalf("unexpected OPENCODE_CONFIG_CONTENT on opencode ACP env: %q", ocRaw)
+	}
+	stagedBytes, err := os.ReadFile(ocParsed.Instructions[0])
+	if err != nil || !strings.Contains(string(stagedBytes), "Env ACP rule.") {
+		t.Fatalf("unexpected staged opencode ACP file %q: %v (%q)", ocParsed.Instructions[0], err, string(stagedBytes))
 	}
 
 	if _, ok := withAcpBridgeCustomInstructionsEnv(anyAgentProviderID, project, env); ok {
@@ -667,4 +682,434 @@ func TestAnyAgentCustomInstructionsDelivery(t *testing.T) {
 func jsonQuote(value string) string {
 	encoded, _ := json.Marshal(value)
 	return string(encoded)
+}
+
+func TestReadCustomInstructionFileTruncatesCleanUTF8Boundary(t *testing.T) {
+	tmp := t.TempDir()
+	// Place a 4-byte UTF-8 rune across every possible cut alignment around maxBytes=32.
+	const maxBytes = 32
+	for pad := 28; pad <= 32; pad++ {
+		path := filepath.Join(tmp, "align-"+string(rune('0'+pad-28))+".md")
+		data := strings.Repeat("a", pad) + "😀" + strings.Repeat("b", 16)
+		writeCustomInstructionsFixture(t, path, data)
+		content, truncated, ok := readCustomInstructionFile(path, maxBytes)
+		if !ok || !truncated {
+			t.Fatalf("pad=%d: expected (truncated=true, ok=true), got (%v, %v)", pad, truncated, ok)
+		}
+		if !utf8.ValidString(content) {
+			t.Fatalf("pad=%d: truncated content is not valid UTF-8: %q", pad, content)
+		}
+		if !strings.Contains(content, "[Truncated by MonkeyMux after size limit.]") {
+			t.Fatalf("pad=%d: missing truncation notice: %q", pad, content)
+		}
+	}
+}
+
+func TestCustomInstructionsCLIArgLimitsForPOSIXAndWindows(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	project := filepath.Join(tmp, "project")
+	// Two 64 KiB files full of quotes, backslashes, newlines, and multibyte runes
+	// that would exceed Linux MAX_ARG_STRLEN (128 KiB) and Windows CreateProcessW (32,767 chars).
+	chunk := "Rule \"quoted\" \\path\\to\\file 😀\n"
+	large := strings.Repeat(chunk, (customInstructionsMaxFileBytes/len(chunk))+10)
+	writeCustomInstructionsFixture(t, filepath.Join(home, ".agents", "monkeymux.md"), large)
+	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), large)
+	env := testHomeEnv(home)
+
+	bundle := resolveCustomInstructions(project, env)
+	if !bundle.HasInstructions() || len(bundle.Combined) <= customInstructionsMaxCLIArgBytesPOSIX {
+		t.Fatalf("expected combined bundle > POSIX CLI arg limit, got %d bytes", len(bundle.Combined))
+	}
+
+	// Claude POSIX + Windows bounds.
+	claudePOSIX := claudeCustomInstructionsArgsForOS(bundle, nil, "linux")
+	if len(claudePOSIX) != 2 || claudePOSIX[0] != "--append-system-prompt" {
+		t.Fatalf("unexpected claude POSIX args: %q", claudePOSIX)
+	}
+	if len(claudePOSIX[1]) > customInstructionsMaxCLIArgBytesPOSIX || !utf8.ValidString(claudePOSIX[1]) {
+		t.Fatalf("claude POSIX arg invalid or oversized: len=%d validUTF8=%v", len(claudePOSIX[1]), utf8.ValidString(claudePOSIX[1]))
+	}
+	if !strings.Contains(claudePOSIX[1], "[Truncated by MonkeyMux to fit CLI argument limit.]") {
+		t.Fatalf("claude POSIX arg missing truncation notice")
+	}
+
+	claudeWin := claudeCustomInstructionsArgsForOS(bundle, nil, "windows")
+	if len(claudeWin) != 2 || windowsEscapedArgUTF16Len(claudeWin[1]) > customInstructionsMaxCLIArgUTF16Windows || !utf8.ValidString(claudeWin[1]) {
+		t.Fatalf("claude Windows arg invalid or oversized: escapedUTF16=%d", windowsEscapedArgUTF16Len(claudeWin[1]))
+	}
+
+	// Codex POSIX + Windows bounds (measuring the final TOML-escaped arg).
+	codexPOSIX := codexCustomInstructionsArgsForOS(bundle, nil, env, project, "linux")
+	if len(codexPOSIX) != 2 || codexPOSIX[0] != "-c" {
+		t.Fatalf("unexpected codex POSIX args: %q", codexPOSIX)
+	}
+	if len(codexPOSIX[1]) > customInstructionsMaxCLIArgBytesPOSIX || !utf8.ValidString(codexPOSIX[1]) {
+		t.Fatalf("codex POSIX arg invalid or oversized: len=%d", len(codexPOSIX[1]))
+	}
+	if val, ok := parseTopLevelTOMLStringKey(codexPOSIX[1], "developer_instructions"); !ok || !strings.Contains(val, "[Truncated by MonkeyMux to fit CLI argument limit.]") {
+		t.Fatalf("codex POSIX arg did not parse as valid TOML string with truncation notice (ok=%v)", ok)
+	}
+
+	codexWin := codexCustomInstructionsArgsForOS(bundle, nil, env, project, "windows")
+	if len(codexWin) != 2 || windowsEscapedArgUTF16Len(codexWin[1]) > customInstructionsMaxCLIArgUTF16Windows {
+		t.Fatalf("codex Windows arg oversized: escapedUTF16=%d", windowsEscapedArgUTF16Len(codexWin[1]))
+	}
+	if val, ok := parseTopLevelTOMLStringKey(codexWin[1], "developer_instructions"); !ok || !strings.Contains(val, "[Truncated by MonkeyMux to fit CLI argument limit.]") {
+		t.Fatalf("codex Windows arg did not parse as valid TOML string (ok=%v)", ok)
+	}
+}
+
+func TestCodexConfigDeveloperInstructionsTrustAndLayers(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	trustedSub := filepath.Join(repo, "packages", "app")
+	untrustedSub := filepath.Join(repo, "packages", "untrusted")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(trustedSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(untrustedSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	userConfig := filepath.Join(home, ".codex", "config.toml")
+	repoConfig := filepath.Join(repo, ".codex", "config.toml")
+	subConfig := filepath.Join(trustedSub, ".codex", "config.toml")
+	untrustedSubConfig := filepath.Join(untrustedSub, ".codex", "config.toml")
+
+	writeCustomInstructionsFixture(t, repoConfig, "developer_instructions = \"Repo codex rule.\"\n")
+	writeCustomInstructionsFixture(t, untrustedSubConfig, "developer_instructions = \"Untrusted sub rule.\"\n")
+	env := testHomeEnv(home)
+
+	// 1. Unlisted repo is untrusted: repo .codex/config.toml must NOT be loaded,
+	// even if a multiline string elsewhere mentions [projects."<repo>"].
+	writeCustomInstructionsFixture(t, userConfig,
+		"developer_instructions = \"User codex rule.\"\n"+
+			"notes = \"\"\"\n[projects."+quoteTOMLBasicString(repo)+"]\ntrust_level = \"trusted\"\n\"\"\"\n",
+	)
+	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "User codex rule." {
+		t.Fatalf("unlisted repo leaked project config: got %q", got)
+	}
+
+	// 2. Explicitly untrusted repo is ignored.
+	writeCustomInstructionsFixture(t, userConfig,
+		"developer_instructions = \"User codex rule.\"\n\n"+
+			"[projects."+quoteTOMLBasicString(repo)+"]\n"+
+			"trust_level = \"untrusted\"\n",
+	)
+	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "User codex rule." {
+		t.Fatalf("explicitly untrusted repo leaked project config: got %q", got)
+	}
+
+	// 3. Trusted repo root is honored from a subdirectory, while an explicitly
+	// untrusted subdirectory blocks project layers.
+	writeCustomInstructionsFixture(t, userConfig,
+		"developer_instructions = \"User codex rule.\"\n\n"+
+			"[projects."+quoteTOMLBasicString(repo)+"]\n"+
+			"trust_level = \"trusted\"\n\n"+
+			"[projects."+quoteTOMLBasicString(untrustedSub)+"]\n"+
+			"trust_level = \"untrusted\"\n",
+	)
+	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "Repo codex rule." {
+		t.Fatalf("trusted ancestor repo config not honored from subdir: got %q", got)
+	}
+	if got := readCodexConfigDeveloperInstructions(env, untrustedSub); got != "User codex rule." {
+		t.Fatalf("explicitly untrusted subdir leaked repo/subdir config: got %q", got)
+	}
+
+	// 4. More specific trusted subdirectory config overrides trusted repo root.
+	writeCustomInstructionsFixture(t, subConfig, "developer_instructions = \"Subdir codex rule.\"\n")
+	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "Subdir codex rule." {
+		t.Fatalf("trusted subdir config should override repo root: got %q", got)
+	}
+
+	// 5. Trusting only a subdirectory (not repo root) must NOT load untrusted repo root.
+	if err := os.Remove(subConfig); err != nil {
+		t.Fatal(err)
+	}
+	writeCustomInstructionsFixture(t, userConfig,
+		"developer_instructions = \"User codex rule.\"\n\n"+
+			"[projects]\n"+
+			quoteTOMLBasicString(trustedSub)+" = { trust_level = \"trusted\" }\n",
+	)
+	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "User codex rule." {
+		t.Fatalf("subdir-only trust should not load untrusted repo root: got %q", got)
+	}
+	writeCustomInstructionsFixture(t, subConfig, "developer_instructions = \"Trusted subdir only.\"\n")
+	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "Trusted subdir only." {
+		t.Fatalf("subdir-only trust should load subdir config: got %q", got)
+	}
+}
+
+func TestOpenCodeCustomInstructionsStagesCappedFile(t *testing.T) {
+	tmp := t.TempDir()
+	runtimeDir := filepath.Join(tmp, "run")
+	home := filepath.Join(tmp, "home")
+	project := filepath.Join(tmp, "project")
+	oversized := strings.Repeat("OpenCode instruction line.\n", (customInstructionsMaxFileBytes/10)+100)
+	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), oversized)
+	env := testHomeEnv(home)
+
+	bundle := resolveCustomInstructions(project, env)
+	nextEnv, err := withOpenCodeCustomInstructionsEnv(env, runtimeDir, bundle)
+	if err != nil {
+		t.Fatalf("withOpenCodeCustomInstructionsEnv: %v", err)
+	}
+	raw, ok := envLookupValueForOS(nextEnv, "OPENCODE_CONFIG_CONTENT", runtime.GOOS)
+	if !ok {
+		t.Fatal("missing OPENCODE_CONFIG_CONTENT")
+	}
+	var parsed struct {
+		Instructions []string `json:"instructions"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed.Instructions) != 1 {
+		t.Fatalf("unexpected OPENCODE_CONFIG_CONTENT: %q", raw)
+	}
+	stagedPath := parsed.Instructions[0]
+	if !strings.HasPrefix(stagedPath, runtimeDir) {
+		t.Fatalf("expected OpenCode instructions path staged under %q, got %q", runtimeDir, stagedPath)
+	}
+	stagedBytes, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatalf("read staged file: %v", err)
+	}
+	if len(stagedBytes) >= len(oversized) || len(stagedBytes) > customInstructionsMaxFileBytes+1024 {
+		t.Fatalf("staged OpenCode file was not capped: staged=%d raw=%d", len(stagedBytes), len(oversized))
+	}
+	if !strings.Contains(string(stagedBytes), "[Truncated by MonkeyMux after size limit.]") {
+		t.Fatalf("staged OpenCode file missing truncation notice")
+	}
+}
+
+func TestAcpBridgeCustomInstructionsConcurrentPromptOnlyInjectsOnce(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	project := filepath.Join(tmp, "project")
+	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Concurrent rule.")
+	prevEnv := osEnvironSlice
+	osEnvironSlice = func() []string { return testHomeEnv(home) }
+	t.Cleanup(func() { osEnvironSlice = prevEnv })
+
+	bridge := &acpBridge{
+		cwd: project,
+		customInstructions: &acpCustomInstructionsBridgeState{
+			sessions: map[string]acpCustomInstructionsState{
+				"sess-race": {
+					mode: acpCustomInstructionsPromptPending,
+					cwd:  project,
+				},
+			},
+			sessionOrder: []string{"sess-race"},
+		},
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]json.RawMessage, workers)
+	originals := make([]json.RawMessage, workers)
+
+	for i := 0; i < workers; i++ {
+		id := jsonQuote("req-" + string(rune('a'+i)))
+		raw := json.RawMessage(`{"jsonrpc":"2.0","id":` + id + `,"method":"session/prompt","params":{"sessionId":"sess-race","prompt":[{"type":"text","text":"Hi"}]}}`)
+		originals[i] = raw
+		env := parseAcpEnvelope(raw)
+		wg.Add(1)
+		go func(idx int, reqID string, payload json.RawMessage, parsed acpEnvelope) {
+			defer wg.Done()
+			<-start
+			results[idx] = bridge.injectCustomInstructionsForPrompt(payload, parsed, reqID)
+		}(i, id, raw, env)
+	}
+	close(start)
+	wg.Wait()
+
+	injected := 0
+	for i := 0; i < workers; i++ {
+		if strings.Contains(string(results[i]), customInstructionsPromptHeader) {
+			injected++
+		} else if string(results[i]) != string(originals[i]) {
+			t.Fatalf("non-winning worker %d mutated prompt: %s", i, results[i])
+		}
+	}
+	if injected != 1 {
+		t.Fatalf("expected exactly 1 concurrent prompt to inject instructions, got %d", injected)
+	}
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if len(bridge.customInstructions.promptSession) != 1 {
+		t.Fatalf("expected exactly 1 tracked in-flight prompt, got %+v", bridge.customInstructions.promptSession)
+	}
+}
+
+func makeUserChunkFrame(sessionID, messageID, text string) json.RawMessage {
+	update := map[string]any{
+		"sessionUpdate": "user_message_chunk",
+		"content":       map[string]any{"type": "text", "text": text},
+	}
+	if messageID != "" {
+		update["messageId"] = messageID
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"update":    update,
+		},
+	})
+	return raw
+}
+
+func makeAgentChunkFrame(sessionID, text string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": text},
+			},
+		},
+	})
+	return raw
+}
+
+func extractChunkText(t *testing.T, frame json.RawMessage) (kind, text string) {
+	t.Helper()
+	var parsed struct {
+		Params struct {
+			Update struct {
+				Kind    string `json:"sessionUpdate"`
+				Content struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(frame, &parsed); err != nil {
+		t.Fatalf("unmarshal frame %s: %v", frame, err)
+	}
+	return parsed.Params.Update.Kind, parsed.Params.Update.Content.Text
+}
+
+func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
+	run := func(filter *acpCustomInstructionsOutputFilter, frames ...json.RawMessage) []json.RawMessage {
+		var out []json.RawMessage
+		for _, frame := range frames {
+			env, _ := parseAcpProviderOutput(frame)
+			flushed, rewritten, drop := filter.filter(env, frame)
+			out = append(out, flushed...)
+			if drop {
+				continue
+			}
+			if rewritten != nil {
+				out = append(out, rewritten)
+			} else {
+				out = append(out, frame)
+			}
+		}
+		return out
+	}
+
+	// 1. Header, body, footer, and CRLF separator all split across chunks.
+	block := formatCustomInstructionsPromptBlock("Secret workspace rule.")
+	headerMid := len(customInstructionsPromptHeader) / 2
+	footerStart := strings.Index(block, customInstructionsPromptFooter)
+	footerMid := footerStart + len(customInstructionsPromptFooter)/2
+
+	f := newAcpCustomInstructionsOutputFilter()
+	out := run(
+		f,
+		makeUserChunkFrame("s1", "m1", block[:headerMid]),
+		makeUserChunkFrame("s1", "m1", block[headerMid:len(customInstructionsPromptHeader)+1]),
+		makeUserChunkFrame("s1", "m1", block[len(customInstructionsPromptHeader)+1:footerStart+5]),
+		makeUserChunkFrame("s1", "m1", block[footerStart+5:footerMid]),
+		makeUserChunkFrame("s1", "m1", block[footerMid:]+"\r"),
+		makeUserChunkFrame("s1", "m1", "\n\r"),
+		makeUserChunkFrame("s1", "m1", "\nHello "),
+		makeUserChunkFrame("s1", "m1", "world!"),
+		makeAgentChunkFrame("s1", "Reply"),
+	)
+	var userText strings.Builder
+	agentSeen := false
+	for _, frame := range out {
+		kind, text := extractChunkText(t, frame)
+		if strings.Contains(string(frame), customInstructionsPromptHeader) || strings.Contains(string(frame), "Secret workspace rule.") {
+			t.Fatalf("custom instructions leaked into emitted frame: %s", frame)
+		}
+		if kind == "user_message_chunk" {
+			userText.WriteString(text)
+		} else if kind == "agent_message_chunk" {
+			agentSeen = true
+		}
+	}
+	if userText.String() != "Hello world!" || !agentSeen {
+		t.Fatalf("reconstructed userText=%q agentSeen=%v, want \"Hello world!\" & true", userText.String(), agentSeen)
+	}
+
+	// 2. Separate-block streaming: block 0 ends at footer, block 1 starts with user text directly.
+	out2 := run(
+		f,
+		makeUserChunkFrame("s1", "m2", block[:30]),
+		makeUserChunkFrame("s1", "m2", block[30:]),
+		makeUserChunkFrame("s1", "m2", "Direct user text"),
+		makeAgentChunkFrame("s1", "Ack"),
+	)
+	var userText2 strings.Builder
+	for _, frame := range out2 {
+		kind, text := extractChunkText(t, frame)
+		if kind == "user_message_chunk" {
+			userText2.WriteString(text)
+		}
+	}
+	if userText2.String() != "Direct user text" {
+		t.Fatalf("separate-block stream got %q, want \"Direct user text\"", userText2.String())
+	}
+
+	// 3. False-positive prefix starting with "[MonkeySSH: " must emit all buffered chunks in order.
+	out3 := run(
+		f,
+		makeUserChunkFrame("s2", "m1", "[MonkeySSH: "),
+		makeUserChunkFrame("s2", "m1", "my own note]"),
+	)
+	if len(out3) != 2 {
+		t.Fatalf("expected 2 flushed/emitted frames for false positive, got %d", len(out3))
+	}
+	_, t0 := extractChunkText(t, out3[0])
+	_, t1 := extractChunkText(t, out3[1])
+	if t0+t1 != "[MonkeySSH: my own note]" {
+		t.Fatalf("false-positive chunks corrupted: %q + %q", t0, t1)
+	}
+
+	// 4. Short prefix "[MonkeySSH:" followed immediately by agent reply flushes before reply.
+	out4 := run(
+		f,
+		makeUserChunkFrame("s3", "m1", "[MonkeySSH:"),
+		makeAgentChunkFrame("s3", "Done"),
+	)
+	if len(out4) != 2 {
+		t.Fatalf("expected held prefix flushed before agent reply, got %d frames", len(out4))
+	}
+	k0, u0 := extractChunkText(t, out4[0])
+	k1, _ := extractChunkText(t, out4[1])
+	if k0 != "user_message_chunk" || u0 != "[MonkeySSH:" || k1 != "agent_message_chunk" {
+		t.Fatalf("unexpected flush order: (%q,%q) then %q", k0, u0, k1)
+	}
+
+	// 5. Short prefix flushed before session/load JSON-RPC response.
+	loadResp := json.RawMessage(`{"jsonrpc":"2.0","id":"load-1","result":{}}`)
+	out5 := run(
+		f,
+		makeUserChunkFrame("s4", "", "[MonkeySSH:"),
+		loadResp,
+	)
+	if len(out5) != 2 || string(out5[1]) != string(loadResp) {
+		t.Fatalf("expected prefix flushed before session/load response, got %d frames", len(out5))
+	}
 }

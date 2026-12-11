@@ -2923,6 +2923,30 @@ func (b *acpBridge) publish(
 	state string,
 	exitCode *int,
 ) bool {
+	if eventType == "output" {
+		envelope, _ := parseAcpProviderOutput(data)
+		flushed, rewritten, drop := b.filterCustomInstructionsOutput(envelope, data)
+		for _, pending := range flushed {
+			if !b.publishRouted("output", pending, "", nil, acpEventRoute{}, false) {
+				b.flushSettled()
+				return false
+			}
+		}
+		if drop {
+			b.flushSettled()
+			return true
+		}
+		if rewritten != nil {
+			data = rewritten
+		}
+	} else {
+		for _, pending := range b.flushCustomInstructionsOutput() {
+			if !b.publishRouted("output", pending, "", nil, acpEventRoute{}, false) {
+				b.flushSettled()
+				return false
+			}
+		}
+	}
 	published := b.publishRouted(eventType, data, state, exitCode, acpEventRoute{}, false)
 	b.flushSettled()
 	return published
@@ -2947,12 +2971,6 @@ func (b *acpBridge) publishRouted(
 	var envelope acpEnvelope
 	if eventType == "output" && !notice {
 		envelope, cancelledID = parseAcpProviderOutput(data)
-		if filtered, drop := filterCustomInstructionsProviderOutput(envelope, data); drop {
-			return true
-		} else if filtered != nil {
-			data = filtered
-			envelope, cancelledID = parseAcpProviderOutput(data)
-		}
 		if len(envelope.ID) > 0 {
 			if len(envelope.Method) > 0 {
 				pendingID = acpRequestKey(envelope.ID)

@@ -5,9 +5,14 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 )
 
-const acpCustomInstructionsMaxSessions = 128
+const (
+	acpCustomInstructionsMaxSessions      = 128
+	acpCustomInstructionsFilterMaxStreams = 128
+	acpCustomInstructionsFilterMaxBlock   = customInstructionsMaxTotalBytes + 16*1024
+)
 
 type acpCustomInstructionsMode int
 
@@ -32,6 +37,7 @@ type acpCustomInstructionsBridgeState struct {
 	sessions        map[string]acpCustomInstructionsState
 	sessionOrder    []string
 	promptSession   map[string]string // prompt requestID -> sessionID
+	outputFilter    *acpCustomInstructionsOutputFilter
 }
 
 // acpInitializeSupportsSystemPrompt reports whether an ACP initialize result
@@ -247,7 +253,11 @@ func withAcpBridgeCustomInstructionsEnv(
 		}
 		return merged, true
 	case "opencode":
-		merged, err := withOpenCodeCustomInstructionsEnv(env, bundle)
+		dir, err := runtimeDirectory()
+		if err != nil {
+			return env, false
+		}
+		merged, err := withOpenCodeCustomInstructionsEnv(env, dir, bundle)
 		if err != nil {
 			return env, false
 		}
@@ -564,6 +574,7 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 		return raw
 	}
 
+	claimed := false
 	b.mu.Lock()
 	if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptPending {
 		cur.mode = acpCustomInstructionsPromptInFlight
@@ -576,8 +587,12 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 			}
 			b.customInstructions.promptSession[requestID] = sessionID
 		}
+		claimed = true
 	}
 	b.mu.Unlock()
+	if !claimed {
+		return raw
+	}
 	return encoded
 }
 
@@ -625,32 +640,498 @@ func (b *acpBridge) completeCustomInstructionsPromptLocked(requestID string, env
 	b.customInstructions.sessions[sessionID] = cur
 }
 
-// filterCustomInstructionsProviderOutput drops or strips MonkeyMux custom
-// instructions prompt blocks if a provider echoes them back or replays them
-// during `session/load`, keeping the user's chat transcript clean.
-func filterCustomInstructionsProviderOutput(envelope acpEnvelope, data json.RawMessage) (rewritten json.RawMessage, drop bool) {
-	if envelope.method != "session/update" || len(envelope.ID) > 0 || !bytes.Contains(data, []byte(customInstructionsPromptHeader)) {
-		return nil, false
+type acpCustomInstructionsStreamState int
+
+const (
+	ciStreamPendingHeader acpCustomInstructionsStreamState = iota
+	ciStreamInBlock
+	ciStreamTrimSeparator
+	ciStreamPassthrough
+)
+
+type acpCustomInstructionsStream struct {
+	state          acpCustomInstructionsStreamState
+	messageID      string
+	headerBuf      string
+	bufferedFrames []json.RawMessage
+	footerTail     string
+	inBlockBytes   int
+	sepNewlines    int
+	sepPendingCR   bool
+}
+
+func (s *acpCustomInstructionsStream) consumeText(text string) (outText string, emit bool, stillPending bool, mismatch bool) {
+	switch s.state {
+	case ciStreamPassthrough:
+		return text, true, false, false
+	case ciStreamPendingHeader:
+		s.headerBuf += text
+		header := customInstructionsPromptHeader
+		if len(s.headerBuf) <= len(header) {
+			if strings.HasPrefix(header, s.headerBuf) {
+				return "", false, true, false
+			}
+			s.state = ciStreamPassthrough
+			return "", false, false, true
+		}
+		if !strings.HasPrefix(s.headerBuf, header) {
+			s.state = ciStreamPassthrough
+			return "", false, false, true
+		}
+		afterHeader := s.headerBuf[len(header):]
+		if afterHeader == "\r" {
+			return "", false, true, false
+		}
+		if !strings.HasPrefix(afterHeader, "\n") && !strings.HasPrefix(afterHeader, "\r\n") {
+			s.state = ciStreamPassthrough
+			return "", false, false, true
+		}
+		s.bufferedFrames = nil
+		s.headerBuf = ""
+		s.state = ciStreamInBlock
+		return s.consumeInBlock(afterHeader)
+	case ciStreamInBlock:
+		return s.consumeInBlock(text)
+	case ciStreamTrimSeparator:
+		return s.consumeTrimSeparator(text)
+	default:
+		return text, true, false, false
 	}
+}
+
+func (s *acpCustomInstructionsStream) consumeInBlock(text string) (outText string, emit bool, stillPending bool, mismatch bool) {
+	footer := customInstructionsPromptFooter
+	combined := s.footerTail + text
+	if idx := strings.Index(combined, footer); idx >= 0 {
+		afterFooter := combined[idx+len(footer):]
+		s.footerTail = ""
+		s.state = ciStreamTrimSeparator
+		s.sepNewlines = 0
+		s.sepPendingCR = false
+		return s.consumeTrimSeparator(afterFooter)
+	}
+	tailMax := len(footer) - 1
+	if len(combined) > tailMax {
+		s.footerTail = combined[len(combined)-tailMax:]
+	} else {
+		s.footerTail = combined
+	}
+	s.inBlockBytes += len(text)
+	if s.inBlockBytes > acpCustomInstructionsFilterMaxBlock {
+		s.footerTail = ""
+		s.state = ciStreamPassthrough
+	}
+	return "", false, false, false
+}
+
+func (s *acpCustomInstructionsStream) consumeTrimSeparator(text string) (outText string, emit bool, stillPending bool, mismatch bool) {
+	pos := 0
+	for pos < len(text) && s.sepNewlines < 2 {
+		if s.sepPendingCR {
+			if text[pos] == '\n' {
+				s.sepPendingCR = false
+				s.sepNewlines++
+				pos++
+				continue
+			}
+			s.sepPendingCR = false
+			s.state = ciStreamPassthrough
+			return "\r" + text[pos:], true, false, false
+		}
+		if text[pos] == '\n' {
+			s.sepNewlines++
+			pos++
+			continue
+		}
+		if text[pos] == '\r' {
+			s.sepPendingCR = true
+			pos++
+			continue
+		}
+		s.state = ciStreamPassthrough
+		return text[pos:], true, false, false
+	}
+	if s.sepNewlines >= 2 {
+		s.state = ciStreamPassthrough
+		if pos >= len(text) {
+			return "", false, false, false
+		}
+		return text[pos:], true, false, false
+	}
+	return "", false, false, false
+}
+
+// acpCustomInstructionsOutputFilter strips MonkeyMux custom instructions
+// prompt blocks from provider `user_message` and streamed `user_message_chunk`
+// updates, even when the provider splits the header, body, footer, or trailing
+// separator across multiple chunks.
+type acpCustomInstructionsOutputFilter struct {
+	mu      sync.Mutex
+	streams map[string]*acpCustomInstructionsStream
+	order   []string
+}
+
+func newAcpCustomInstructionsOutputFilter() *acpCustomInstructionsOutputFilter {
+	return &acpCustomInstructionsOutputFilter{}
+}
+
+func (f *acpCustomInstructionsOutputFilter) flushAll() []json.RawMessage {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.flushAllLocked()
+}
+
+func (f *acpCustomInstructionsOutputFilter) flushAllLocked() []json.RawMessage {
+	if len(f.streams) == 0 {
+		return nil
+	}
+	var flushed []json.RawMessage
+	for _, sessionID := range f.order {
+		if stream := f.streams[sessionID]; stream != nil && len(stream.bufferedFrames) > 0 {
+			flushed = append(flushed, stream.bufferedFrames...)
+		}
+	}
+	f.streams = nil
+	f.order = nil
+	return flushed
+}
+
+func (f *acpCustomInstructionsOutputFilter) flushSessionLocked(sessionID string) []json.RawMessage {
+	if len(f.streams) == 0 {
+		return nil
+	}
+	stream, ok := f.streams[sessionID]
+	if !ok {
+		return nil
+	}
+	delete(f.streams, sessionID)
+	if idx := slices.Index(f.order, sessionID); idx >= 0 {
+		f.order = slices.Delete(f.order, idx, idx+1)
+	}
+	if stream == nil || len(stream.bufferedFrames) == 0 {
+		return nil
+	}
+	return stream.bufferedFrames
+}
+
+func (f *acpCustomInstructionsOutputFilter) getOrCreateStreamLocked(sessionID, messageID string) (*acpCustomInstructionsStream, []json.RawMessage) {
+	var flushed []json.RawMessage
+	if existing, ok := f.streams[sessionID]; ok {
+		if existing.messageID == messageID || (existing.messageID == "" && messageID == "") {
+			return existing, nil
+		}
+		flushed = append(flushed, f.flushSessionLocked(sessionID)...)
+	}
+	if f.streams == nil {
+		f.streams = make(map[string]*acpCustomInstructionsStream)
+	}
+	for len(f.order) >= acpCustomInstructionsFilterMaxStreams {
+		oldest := f.order[0]
+		flushed = append(flushed, f.flushSessionLocked(oldest)...)
+	}
+	stream := &acpCustomInstructionsStream{
+		state:     ciStreamPendingHeader,
+		messageID: messageID,
+	}
+	f.streams[sessionID] = stream
+	f.order = append(f.order, sessionID)
+	return stream, flushed
+}
+
+// filter processes one provider output frame. It returns any previously held
+// frames that must be emitted before this frame, an optional rewritten copy of
+// data, and whether the current frame should be dropped.
+func (f *acpCustomInstructionsOutputFilter) filter(
+	envelope acpEnvelope,
+	data json.RawMessage,
+) (flushed []json.RawMessage, rewritten json.RawMessage, drop bool) {
+	if f == nil {
+		rewritten, drop = filterCustomInstructionsProviderOutput(envelope, data)
+		return nil, rewritten, drop
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if len(f.streams) == 0 {
+		if envelope.method != "session/update" || len(envelope.ID) > 0 {
+			return nil, nil, false
+		}
+		if !bytes.Contains(data, []byte(`"user_message_chunk"`)) && !bytes.Contains(data, []byte(`"user_message"`)) {
+			return nil, nil, false
+		}
+	} else {
+		if len(envelope.ID) > 0 && len(envelope.Method) == 0 {
+			return f.flushAllLocked(), nil, false
+		}
+		if envelope.method != "session/update" || len(envelope.ID) > 0 {
+			return nil, nil, false
+		}
+	}
+
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(data, &msg) != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	var params map[string]json.RawMessage
 	if json.Unmarshal(msg["params"], &params) != nil || params == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	var update map[string]json.RawMessage
 	if json.Unmarshal(params["update"], &update) != nil || update == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	var kind string
 	if json.Unmarshal(update["sessionUpdate"], &kind) != nil {
+		return nil, nil, false
+	}
+	sessionID := acpSessionID(msg["params"])
+	if kind != "user_message_chunk" {
+		flushed = f.flushSessionLocked(sessionID)
+		if kind == "user_message" && bytes.Contains(data, []byte(customInstructionsPromptHeader)) {
+			rewritten, drop = filterSingleCustomInstructionsUserMessage(msg, params, update)
+			return flushed, rewritten, drop
+		}
+		return flushed, nil, false
+	}
+
+	var messageID string
+	if rawMsgID, ok := update["messageId"]; ok && acpHasNonEmptyJSON(rawMsgID) {
+		_ = json.Unmarshal(rawMsgID, &messageID)
+	}
+	stream, priorFlushed := f.getOrCreateStreamLocked(sessionID, messageID)
+	flushed = append(flushed, priorFlushed...)
+	if stream.state == ciStreamPassthrough {
+		return flushed, nil, false
+	}
+
+	rawContent := bytes.TrimSpace(update["content"])
+	if len(rawContent) == 0 {
+		return flushed, nil, false
+	}
+
+	if rawContent[0] == '{' {
+		var block map[string]json.RawMessage
+		if json.Unmarshal(rawContent, &block) != nil || block == nil {
+			return flushed, nil, false
+		}
+		var blockType string
+		if json.Unmarshal(block["type"], &blockType) != nil || blockType != "text" {
+			if stream.state == ciStreamPendingHeader {
+				flushed = append(flushed, stream.bufferedFrames...)
+				stream.bufferedFrames = nil
+				stream.headerBuf = ""
+			}
+			stream.state = ciStreamPassthrough
+			return flushed, nil, false
+		}
+		var text string
+		if json.Unmarshal(block["text"], &text) != nil {
+			return flushed, nil, false
+		}
+		outText, emit, stillPending, mismatch := stream.consumeText(text)
+		if stillPending {
+			stream.bufferedFrames = append(stream.bufferedFrames, slices.Clone(data))
+			return flushed, nil, true
+		}
+		if mismatch {
+			flushed = append(flushed, stream.bufferedFrames...)
+			stream.bufferedFrames = nil
+			stream.headerBuf = ""
+			return flushed, nil, false
+		}
+		if !emit {
+			return flushed, nil, true
+		}
+		if outText == text {
+			return flushed, nil, false
+		}
+		encodedText, err := json.Marshal(outText)
+		if err != nil {
+			return flushed, nil, false
+		}
+		block["text"] = encodedText
+		encodedBlock, err := json.Marshal(block)
+		if err != nil {
+			return flushed, nil, false
+		}
+		update["content"] = encodedBlock
+		encoded, ok := marshalUpdatedSessionUpdate(msg, params, update)
+		if !ok {
+			return flushed, nil, false
+		}
+		return flushed, encoded, false
+	}
+
+	if rawContent[0] == '[' {
+		var blocks []json.RawMessage
+		if json.Unmarshal(rawContent, &blocks) != nil {
+			return flushed, nil, false
+		}
+		changed := false
+		mismatchedFromPending := false
+		kept := make([]json.RawMessage, 0, len(blocks))
+		for _, rawBlock := range blocks {
+			if stream.state == ciStreamPassthrough {
+				kept = append(kept, rawBlock)
+				continue
+			}
+			var block map[string]json.RawMessage
+			if json.Unmarshal(rawBlock, &block) != nil || block == nil {
+				if stream.state == ciStreamPendingHeader {
+					mismatchedFromPending = true
+					stream.state = ciStreamPassthrough
+					break
+				}
+				stream.state = ciStreamPassthrough
+				kept = append(kept, rawBlock)
+				continue
+			}
+			var blockType string
+			if json.Unmarshal(block["type"], &blockType) != nil || blockType != "text" {
+				if stream.state == ciStreamPendingHeader {
+					mismatchedFromPending = true
+					stream.state = ciStreamPassthrough
+					break
+				}
+				stream.state = ciStreamPassthrough
+				kept = append(kept, rawBlock)
+				continue
+			}
+			var text string
+			if json.Unmarshal(block["text"], &text) != nil {
+				if stream.state == ciStreamPendingHeader {
+					mismatchedFromPending = true
+					stream.state = ciStreamPassthrough
+					break
+				}
+				stream.state = ciStreamPassthrough
+				kept = append(kept, rawBlock)
+				continue
+			}
+			outText, emit, stillPending, mismatch := stream.consumeText(text)
+			if mismatch {
+				mismatchedFromPending = true
+				break
+			}
+			if stillPending {
+				changed = true
+				continue
+			}
+			if !emit {
+				changed = true
+				continue
+			}
+			if outText == text {
+				kept = append(kept, rawBlock)
+				continue
+			}
+			encodedText, err := json.Marshal(outText)
+			if err != nil {
+				kept = append(kept, rawBlock)
+				continue
+			}
+			block["text"] = encodedText
+			encodedBlock, err := json.Marshal(block)
+			if err != nil {
+				kept = append(kept, rawBlock)
+				continue
+			}
+			changed = true
+			kept = append(kept, encodedBlock)
+		}
+		if mismatchedFromPending {
+			flushed = append(flushed, stream.bufferedFrames...)
+			stream.bufferedFrames = nil
+			stream.headerBuf = ""
+			return flushed, nil, false
+		}
+		if stream.state == ciStreamPendingHeader {
+			stream.bufferedFrames = append(stream.bufferedFrames, slices.Clone(data))
+			return flushed, nil, true
+		}
+		if !changed {
+			return flushed, nil, false
+		}
+		if len(kept) == 0 {
+			return flushed, nil, true
+		}
+		encodedBlocks, err := json.Marshal(kept)
+		if err != nil {
+			return flushed, nil, false
+		}
+		update["content"] = encodedBlocks
+		encoded, ok := marshalUpdatedSessionUpdate(msg, params, update)
+		if !ok {
+			return flushed, nil, false
+		}
+		return flushed, encoded, false
+	}
+
+	return flushed, nil, false
+}
+
+func (b *acpBridge) filterCustomInstructionsOutput(
+	envelope acpEnvelope,
+	data json.RawMessage,
+) ([]json.RawMessage, json.RawMessage, bool) {
+	b.mu.Lock()
+	ci := b.ensureCustomInstructionsLocked()
+	if ci.outputFilter == nil {
+		ci.outputFilter = newAcpCustomInstructionsOutputFilter()
+	}
+	filter := ci.outputFilter
+	b.mu.Unlock()
+	return filter.filter(envelope, data)
+}
+
+func (b *acpBridge) flushCustomInstructionsOutput() []json.RawMessage {
+	b.mu.Lock()
+	var filter *acpCustomInstructionsOutputFilter
+	if b.customInstructions != nil {
+		filter = b.customInstructions.outputFilter
+	}
+	b.mu.Unlock()
+	return filter.flushAll()
+}
+
+func rawMessagesToBytes(frames []json.RawMessage) [][]byte {
+	out := make([][]byte, 0, len(frames))
+	for _, frame := range frames {
+		out = append(out, []byte(frame))
+	}
+	return out
+}
+
+func marshalUpdatedSessionUpdate(
+	msg map[string]json.RawMessage,
+	params map[string]json.RawMessage,
+	update map[string]json.RawMessage,
+) (json.RawMessage, bool) {
+	encodedUpdate, err := json.Marshal(update)
+	if err != nil {
 		return nil, false
 	}
-	if kind != "user_message_chunk" && kind != "user_message" {
+	params["update"] = encodedUpdate
+	encodedParams, err := json.Marshal(params)
+	if err != nil {
 		return nil, false
 	}
+	msg["params"] = encodedParams
+	encoded, err := json.Marshal(msg)
+	if err != nil {
+		return nil, false
+	}
+	return slices.Clone(encoded), true
+}
+
+func filterSingleCustomInstructionsUserMessage(
+	msg map[string]json.RawMessage,
+	params map[string]json.RawMessage,
+	update map[string]json.RawMessage,
+) (rewritten json.RawMessage, drop bool) {
 	rawContent := bytes.TrimSpace(update["content"])
 	if len(rawContent) == 0 {
 		return nil, false
@@ -698,21 +1179,40 @@ func filterCustomInstructionsProviderOutput(envelope acpEnvelope, data json.RawM
 	} else {
 		return nil, false
 	}
-	encodedUpdate, err := json.Marshal(update)
-	if err != nil {
+	encoded, ok := marshalUpdatedSessionUpdate(msg, params, update)
+	if !ok {
 		return nil, false
 	}
-	params["update"] = encodedUpdate
-	encodedParams, err := json.Marshal(params)
-	if err != nil {
+	return encoded, false
+}
+
+// filterCustomInstructionsProviderOutput drops or strips MonkeyMux custom
+// instructions prompt blocks if a provider echoes them back or replays them
+// in a single frame.
+func filterCustomInstructionsProviderOutput(envelope acpEnvelope, data json.RawMessage) (rewritten json.RawMessage, drop bool) {
+	if envelope.method != "session/update" || len(envelope.ID) > 0 || !bytes.Contains(data, []byte(customInstructionsPromptHeader)) {
 		return nil, false
 	}
-	msg["params"] = encodedParams
-	encoded, err := json.Marshal(msg)
-	if err != nil {
+	var msg map[string]json.RawMessage
+	if json.Unmarshal(data, &msg) != nil {
 		return nil, false
 	}
-	return slices.Clone(encoded), false
+	var params map[string]json.RawMessage
+	if json.Unmarshal(msg["params"], &params) != nil || params == nil {
+		return nil, false
+	}
+	var update map[string]json.RawMessage
+	if json.Unmarshal(params["update"], &update) != nil || update == nil {
+		return nil, false
+	}
+	var kind string
+	if json.Unmarshal(update["sessionUpdate"], &kind) != nil {
+		return nil, false
+	}
+	if kind != "user_message_chunk" && kind != "user_message" {
+		return nil, false
+	}
+	return filterSingleCustomInstructionsUserMessage(msg, params, update)
 }
 
 func stripCustomInstructionsFromContentBlock(raw json.RawMessage) (rewritten json.RawMessage, changed bool, drop bool) {

@@ -16,11 +16,14 @@ import (
 )
 
 const (
-	customInstructionsDirName       = ".agents"
-	customInstructionsFileName      = "monkeymux.md"
-	customInstructionsEnableEnvVar  = "MONKEYMUX_CUSTOM_INSTRUCTIONS"
-	customInstructionsMaxFileBytes  = 64 * 1024
-	customInstructionsMaxTotalBytes = 128 * 1024
+	customInstructionsDirName               = ".agents"
+	customInstructionsFileName              = "monkeymux.md"
+	customInstructionsEnableEnvVar          = "MONKEYMUX_CUSTOM_INSTRUCTIONS"
+	customInstructionsMaxFileBytes          = 64 * 1024
+	customInstructionsMaxTotalBytes         = 128 * 1024
+	customInstructionsMaxCLIArgBytesPOSIX   = 96 * 1024
+	customInstructionsMaxCLIArgUTF16Windows = 16 * 1024
+	customInstructionsCLITruncationNotice   = "\n\n[Truncated by MonkeyMux to fit CLI argument limit.]"
 
 	customInstructionsPromptHeader = "[MonkeySSH: MonkeyMux custom instructions for this workspace, not typed by the user.]"
 	customInstructionsPromptFooter = "[End MonkeyMux Custom Instructions]"
@@ -40,16 +43,6 @@ type customInstructionsBundle struct {
 
 func (b customInstructionsBundle) HasInstructions() bool {
 	return len(b.Sources) > 0 && strings.TrimSpace(b.Combined) != ""
-}
-
-func (b customInstructionsBundle) FilePaths() []string {
-	paths := make([]string, 0, len(b.Sources))
-	for _, source := range b.Sources {
-		if source.Path != "" {
-			paths = append(paths, source.Path)
-		}
-	}
-	return paths
 }
 
 // customInstructionsEnabled reports whether automatic loading of
@@ -156,13 +149,10 @@ func readCustomInstructionFile(path string, maxBytes int) (content string, trunc
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return "", false, false
 	}
-	if len(raw) > maxBytes {
-		raw = raw[:maxBytes]
-		truncated = true
-	}
 	text := string(raw)
-	if truncated {
-		text = trimUTF8Prefix(text, len(text))
+	if len(raw) > maxBytes {
+		text = trimUTF8Prefix(text, maxBytes)
+		truncated = true
 	}
 	text = strings.TrimPrefix(text, "\uFEFF")
 	text = strings.ReplaceAll(text, "\r\n", "\n")
@@ -429,13 +419,103 @@ func isAgentNonInteractiveSubcommand(tool string, args []string) bool {
 	return false
 }
 
+// windowsEscapedArgUTF16Len returns the UTF-16 code-unit length of s after
+// Windows CreateProcessW argument escaping (matching syscall.EscapeArg).
+func windowsEscapedArgUTF16Len(s string) int {
+	if len(s) == 0 {
+		return 2
+	}
+	needsQuote := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '"' {
+			needsQuote = true
+			break
+		}
+	}
+	units := 0
+	if needsQuote {
+		units += 2 // surrounding quotes
+	}
+	slashes := 0
+	for _, r := range s {
+		switch r {
+		case '\\':
+			slashes++
+			units++
+		case '"':
+			// Each preceding backslash doubles plus one backslash before the quote.
+			units += slashes + 2
+			slashes = 0
+		default:
+			slashes = 0
+			if r > 0xFFFF {
+				units += 2
+			} else {
+				units++
+			}
+		}
+	}
+	if needsQuote {
+		// Trailing backslashes double before the closing quote.
+		units += slashes
+	}
+	return units
+}
+
+func customInstructionsCLIArgFits(arg, goos string) bool {
+	if goos == "windows" {
+		return windowsEscapedArgUTF16Len(arg) <= customInstructionsMaxCLIArgUTF16Windows
+	}
+	return len(arg) <= customInstructionsMaxCLIArgBytesPOSIX
+}
+
+// boundCustomInstructionsCLIArg encodes raw with encode and, if the encoded
+// CLI argument exceeds the platform limit (Linux MAX_ARG_STRLEN or Windows
+// CreateProcessW), truncates raw on a UTF-8 boundary and appends a truncation
+// note so the final encoded argument stays within bounds.
+func boundCustomInstructionsCLIArg(raw, goos string, encode func(string) string) string {
+	if encoded := encode(raw); customInstructionsCLIArgFits(encoded, goos) {
+		return encoded
+	}
+	lo, hi := 0, len(raw)
+	best := encode(strings.TrimSpace(customInstructionsCLITruncationNotice))
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		prefix := trimUTF8Prefix(raw, mid)
+		candidate := prefix + customInstructionsCLITruncationNotice
+		if prefix == "" {
+			candidate = strings.TrimSpace(customInstructionsCLITruncationNotice)
+		}
+		encoded := encode(candidate)
+		if customInstructionsCLIArgFits(encoded, goos) {
+			best = encoded
+			if trimmed := strings.TrimRight(prefix, " \t\r\n"); trimmed != "" {
+				if trimmedEncoded := encode(trimmed + customInstructionsCLITruncationNotice); customInstructionsCLIArgFits(trimmedEncoded, goos) {
+					best = trimmedEncoded
+				}
+			}
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
 // claudeCustomInstructionsArgs returns CLI flags appending MonkeyMux custom
 // instructions to Claude Code's default system prompt.
 func claudeCustomInstructionsArgs(bundle customInstructionsBundle, args []string) []string {
+	return claudeCustomInstructionsArgsForOS(bundle, args, runtime.GOOS)
+}
+
+func claudeCustomInstructionsArgsForOS(bundle customInstructionsBundle, args []string, goos string) []string {
 	if !bundle.HasInstructions() || isAgentNonInteractiveSubcommand("claude", args) {
 		return nil
 	}
-	return []string{"--append-system-prompt", bundle.Combined}
+	bounded := boundCustomInstructionsCLIArg(bundle.Combined, goos, func(v string) string {
+		return v
+	})
+	return []string{"--append-system-prompt", bounded}
 }
 
 // codexArgsOverrideDeveloperInstructions reports whether args already specify
@@ -467,37 +547,345 @@ func codexArgsOverrideDeveloperInstructions(args []string) bool {
 	return false
 }
 
+func canonicalCodexProjectPath(rawPath, homeDir, goos string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	if goos == "windows" {
+		trimmed = strings.TrimPrefix(trimmed, `\\?\`)
+	}
+	if expanded, err := expandHomePathWithEnv(trimmed, homeDir); err == nil && expanded != "" {
+		trimmed = expanded
+	}
+	cleaned := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = filepath.Clean(resolved)
+	}
+	if goos == "windows" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
 // readCodexConfigDeveloperInstructions reads an existing top-level
 // `developer_instructions` string from Codex's config.toml layers so injecting
-// MonkeyMux instructions appends to it rather than overwriting it.
+// MonkeyMux instructions appends to it rather than overwriting it. Project
+// `.codex/config.toml` layers are only read when `$CODEX_HOME/config.toml`
+// explicitly trusts the directory (or an ancestor inside the same Git repo).
 func readCodexConfigDeveloperInstructions(env []string, cwd string) string {
+	return readCodexConfigDeveloperInstructionsForOS(env, cwd, runtime.GOOS)
+}
+
+func readCodexConfigDeveloperInstructionsForOS(env []string, cwd, goos string) string {
 	homeDir := resolveCustomInstructionsHomeDir(env)
 	codexHome := ""
-	if configured, ok := envLookupValue(env, "CODEX_HOME"); ok && strings.TrimSpace(configured) != "" {
+	if configured, ok := envLookupValueForOS(env, "CODEX_HOME", goos); ok && strings.TrimSpace(configured) != "" {
 		codexHome = strings.TrimSpace(configured)
+		if expanded, err := expandHomePathWithEnv(codexHome, homeDir); err == nil && expanded != "" {
+			codexHome = expanded
+		}
 	} else if homeDir != "" {
 		codexHome = filepath.Join(homeDir, ".codex")
 	}
-	candidates := make([]string, 0, 2)
+
+	effective := ""
+	userConfigPath := ""
+	projectTrust := map[string]string{}
 	if codexHome != "" {
-		candidates = append(candidates, filepath.Join(codexHome, "config.toml"))
-	}
-	if trimmed := strings.TrimSpace(cwd); trimmed != "" {
-		projectConfig := filepath.Join(trimmed, ".codex", "config.toml")
-		if len(candidates) == 0 || filepath.Clean(projectConfig) != filepath.Clean(candidates[0]) {
-			candidates = append(candidates, projectConfig)
+		userConfigPath = filepath.Join(codexHome, "config.toml")
+		if data, err := os.ReadFile(userConfigPath); err == nil {
+			devInst, hasDevInst, trustMap := parseCodexConfigTOML(string(data))
+			if hasDevInst {
+				effective = devInst
+			}
+			for rawPath, level := range trustMap {
+				canon := canonicalCodexProjectPath(rawPath, homeDir, goos)
+				if canon != "" {
+					projectTrust[canon] = strings.ToLower(strings.TrimSpace(level))
+				}
+			}
 		}
 	}
-	// Later layers (project .codex/config.toml) override earlier ones in Codex.
-	effective := ""
-	for _, path := range candidates {
-		if data, err := os.ReadFile(path); err == nil {
+
+	effectiveCwd := strings.TrimSpace(cwd)
+	if effectiveCwd != "" {
+		if expanded, err := expandHomePathWithEnv(effectiveCwd, homeDir); err == nil && expanded != "" {
+			effectiveCwd = expanded
+		}
+	}
+	projectDirs := customInstructionProjectDirs(effectiveCwd)
+	if len(projectDirs) == 0 || len(projectTrust) == 0 {
+		return strings.TrimSpace(effective)
+	}
+
+	// Resolve trust from most specific (cwd) up to the repo root; only read
+	// project `.codex/config.toml` layers at and below the matched trusted
+	// directory so untrusted repos or parents are never promoted into `-c`.
+	trustedStartIdx := -1
+	for i := len(projectDirs) - 1; i >= 0; i-- {
+		canonDir := canonicalCodexProjectPath(projectDirs[i], homeDir, goos)
+		if level, ok := projectTrust[canonDir]; ok {
+			if level == "trusted" {
+				trustedStartIdx = i
+			}
+			break
+		}
+	}
+	if trustedStartIdx < 0 {
+		return strings.TrimSpace(effective)
+	}
+
+	userConfigCanon := ""
+	if userConfigPath != "" {
+		userConfigCanon = canonicalCodexProjectPath(userConfigPath, homeDir, goos)
+	}
+	for _, dir := range projectDirs[trustedStartIdx:] {
+		projectConfig := filepath.Join(dir, ".codex", "config.toml")
+		if userConfigCanon != "" && canonicalCodexProjectPath(projectConfig, homeDir, goos) == userConfigCanon {
+			continue
+		}
+		if data, err := os.ReadFile(projectConfig); err == nil {
 			if value, ok := parseTopLevelTOMLStringKey(string(data), "developer_instructions"); ok {
 				effective = value
 			}
 		}
 	}
 	return strings.TrimSpace(effective)
+}
+
+// parseCodexConfigTOML extracts the top-level `developer_instructions` string
+// and `[projects."..."]` `trust_level` entries from a Codex config.toml file,
+// skipping multiline strings so brackets inside string literals never switch
+// sections.
+func parseCodexConfigTOML(source string) (developerInstructions string, hasDeveloperInstructions bool, projectTrust map[string]string) {
+	projectTrust = map[string]string{}
+	text := strings.ReplaceAll(source, "\r\n", "\n")
+	const (
+		sectionTop = iota
+		sectionProjects
+		sectionProjectEntry
+		sectionOther
+	)
+	section := sectionTop
+	currentProject := ""
+
+	i := 0
+	for i < len(text) {
+		lineStart := i
+		nl := strings.IndexByte(text[i:], '\n')
+		lineEnd := len(text)
+		if nl >= 0 {
+			lineEnd = i + nl
+			i = lineEnd + 1
+		} else {
+			i = len(text)
+		}
+		trimmed := strings.TrimSpace(text[lineStart:lineEnd])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if strings.HasPrefix(trimmed, "[[") {
+				section = sectionOther
+				currentProject = ""
+				continue
+			}
+			segs, ok := parseTOMLTableHeader(trimmed)
+			if !ok || len(segs) == 0 {
+				section = sectionOther
+				currentProject = ""
+				continue
+			}
+			switch {
+			case len(segs) == 1 && segs[0] == "projects":
+				section = sectionProjects
+				currentProject = ""
+			case len(segs) == 2 && segs[0] == "projects":
+				section = sectionProjectEntry
+				currentProject = segs[1]
+			default:
+				section = sectionOther
+				currentProject = ""
+			}
+			continue
+		}
+
+		keySegs, eqRel, ok := parseTOMLKeyPrefix(text[lineStart:lineEnd])
+		if !ok || len(keySegs) == 0 {
+			continue
+		}
+		valPos := lineStart + eqRel + 1
+		for valPos < len(text) && (text[valPos] == ' ' || text[valPos] == '\t') {
+			valPos++
+		}
+		if valPos >= len(text) {
+			continue
+		}
+
+		// Always parse string values (including multiline strings) so closing
+		// delimiters advance the cursor past any embedded `[...]` lines.
+		if text[valPos] == '"' || text[valPos] == '\'' {
+			value, endPos, strOK := parseTOMLStringValue(text, valPos)
+			if !strOK {
+				continue
+			}
+			if endPos > i {
+				if nextNL := strings.IndexByte(text[endPos:], '\n'); nextNL >= 0 {
+					i = endPos + nextNL + 1
+				} else {
+					i = len(text)
+				}
+			}
+			switch section {
+			case sectionTop:
+				if len(keySegs) == 1 && keySegs[0] == "developer_instructions" {
+					developerInstructions = value
+					hasDeveloperInstructions = true
+				} else if len(keySegs) == 3 && keySegs[0] == "projects" && keySegs[2] == "trust_level" {
+					projectTrust[keySegs[1]] = value
+				}
+			case sectionProjectEntry:
+				if len(keySegs) == 1 && keySegs[0] == "trust_level" && currentProject != "" {
+					projectTrust[currentProject] = value
+				}
+			case sectionProjects:
+				if len(keySegs) == 2 && keySegs[1] == "trust_level" {
+					projectTrust[keySegs[0]] = value
+				}
+			}
+			continue
+		}
+
+		// Handle inline tables under `[projects]` such as:
+		// "/path/to/repo" = { trust_level = "trusted" }
+		if section == sectionProjects && len(keySegs) == 1 && text[valPos] == '{' {
+			if level, ok := parseTOMLInlineTableStringKey(text[valPos:lineEnd], "trust_level"); ok {
+				projectTrust[keySegs[0]] = level
+			}
+		}
+	}
+	return developerInstructions, hasDeveloperInstructions, projectTrust
+}
+
+// parseTOMLTableHeader parses a standard `[a."b".c]` TOML table header,
+// ignoring trailing `# comments`.
+func parseTOMLTableHeader(trimmed string) ([]string, bool) {
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, false
+	}
+	segs, pos, ok := parseTOMLDottedKey(trimmed, 1, ']')
+	if !ok || pos >= len(trimmed) || trimmed[pos] != ']' {
+		return nil, false
+	}
+	rest := strings.TrimSpace(trimmed[pos+1:])
+	if rest != "" && !strings.HasPrefix(rest, "#") {
+		return nil, false
+	}
+	return segs, true
+}
+
+// parseTOMLKeyPrefix parses the dotted key before `=` on a TOML key-value line
+// and returns the key segments along with the byte offset of `=` in line.
+func parseTOMLKeyPrefix(line string) ([]string, int, bool) {
+	pos := 0
+	for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t') {
+		pos++
+	}
+	segs, endPos, ok := parseTOMLDottedKey(line, pos, '=')
+	if !ok || endPos >= len(line) || line[endPos] != '=' {
+		return nil, 0, false
+	}
+	return segs, endPos, true
+}
+
+func parseTOMLDottedKey(s string, pos int, stop byte) ([]string, int, bool) {
+	var segs []string
+	for {
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos >= len(s) {
+			return nil, pos, false
+		}
+		var seg string
+		switch s[pos] {
+		case '"', '\'':
+			val, nextPos, ok := parseTOMLStringValue(s, pos)
+			if !ok {
+				return nil, pos, false
+			}
+			seg = val
+			pos = nextPos
+		default:
+			start := pos
+			for pos < len(s) {
+				c := s[pos]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+					pos++
+					continue
+				}
+				break
+			}
+			if pos == start {
+				return nil, pos, false
+			}
+			seg = s[start:pos]
+		}
+		segs = append(segs, seg)
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos < len(s) && s[pos] == '.' {
+			pos++
+			continue
+		}
+		if pos < len(s) && s[pos] == stop {
+			return segs, pos, true
+		}
+		return nil, pos, false
+	}
+}
+
+func parseTOMLInlineTableStringKey(raw, key string) (string, bool) {
+	if !strings.HasPrefix(raw, "{") {
+		return "", false
+	}
+	pos := 1
+	for pos < len(raw) {
+		for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == ',') {
+			pos++
+		}
+		if pos >= len(raw) || raw[pos] == '}' {
+			break
+		}
+		segs, eqPos, ok := parseTOMLDottedKey(raw, pos, '=')
+		if !ok {
+			return "", false
+		}
+		pos = eqPos + 1
+		for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
+			pos++
+		}
+		if pos >= len(raw) {
+			return "", false
+		}
+		if raw[pos] == '"' || raw[pos] == '\'' {
+			val, endPos, ok := parseTOMLStringValue(raw, pos)
+			if !ok {
+				return "", false
+			}
+			if len(segs) == 1 && segs[0] == key {
+				return val, true
+			}
+			pos = endPos
+		} else {
+			for pos < len(raw) && raw[pos] != ',' && raw[pos] != '}' {
+				pos++
+			}
+		}
+	}
+	return "", false
 }
 
 // parseTopLevelTOMLStringKey extracts a top-level string value (basic,
@@ -523,12 +911,10 @@ func parseTopLevelTOMLStringKey(source, key string) (string, bool) {
 		if strings.HasPrefix(line, "[") {
 			break
 		}
-		eq := strings.IndexByte(line, '=')
-		if eq < 0 {
+		keySegs, rawEqOffset, ok := parseTOMLKeyPrefix(text[lineStart:lineEnd])
+		if !ok {
 			continue
 		}
-		k := strings.TrimSpace(line[:eq])
-		rawEqOffset := strings.IndexByte(text[lineStart:lineEnd], '=')
 		valPos := lineStart + rawEqOffset + 1
 		for valPos < len(text) && (text[valPos] == ' ' || text[valPos] == '\t') {
 			valPos++
@@ -543,7 +929,7 @@ func parseTopLevelTOMLStringKey(source, key string) (string, bool) {
 					i = len(text)
 				}
 			}
-			if k == key {
+			if len(keySegs) == 1 && keySegs[0] == key {
 				return value, true
 			}
 		}
@@ -672,16 +1058,23 @@ func unescapeTOMLBasicString(raw string) (string, bool) {
 }
 
 func codexCustomInstructionsArgs(bundle customInstructionsBundle, args, env []string, cwd string) []string {
+	return codexCustomInstructionsArgsForOS(bundle, args, env, cwd, runtime.GOOS)
+}
+
+func codexCustomInstructionsArgsForOS(bundle customInstructionsBundle, args, env []string, cwd, goos string) []string {
 	if !bundle.HasInstructions() ||
 		isAgentNonInteractiveSubcommand("codex", args) ||
 		codexArgsOverrideDeveloperInstructions(args) {
 		return nil
 	}
 	combined := bundle.Combined
-	if existing := readCodexConfigDeveloperInstructions(env, cwd); existing != "" {
+	if existing := readCodexConfigDeveloperInstructionsForOS(env, cwd, goos); existing != "" {
 		combined = existing + "\n\n" + combined
 	}
-	return []string{"-c", "developer_instructions=" + quoteTOMLBasicString(combined)}
+	encoded := boundCustomInstructionsCLIArg(combined, goos, func(v string) string {
+		return "developer_instructions=" + quoteTOMLBasicString(v)
+	})
+	return []string{"-c", encoded}
 }
 
 // withCopilotCustomInstructionsEnv stages a hashed directory containing
@@ -761,12 +1154,20 @@ func openCodeGlobalInstructions(env []string) ([]string, error) {
 	return nil, nil
 }
 
-// withOpenCodeCustomInstructionsEnv merges MonkeyMux custom instruction file
-// paths into OPENCODE_CONFIG_CONTENT's `instructions` array while preserving
-// any existing instructions from OPENCODE_CONFIG_CONTENT or global config.
-func withOpenCodeCustomInstructionsEnv(env []string, bundle customInstructionsBundle) ([]string, error) {
+// withOpenCodeCustomInstructionsEnv stages the combined, size-capped
+// MonkeyMux instructions under runtimeDir and merges the staged path into
+// OPENCODE_CONFIG_CONTENT's `instructions` array while preserving any existing
+// instructions from OPENCODE_CONFIG_CONTENT or global config.
+func withOpenCodeCustomInstructionsEnv(env []string, runtimeDir string, bundle customInstructionsBundle) ([]string, error) {
 	if !bundle.HasInstructions() {
 		return env, nil
+	}
+	content := bundle.Combined + "\n"
+	digest := sha256.Sum256([]byte(content))
+	name := fmt.Sprintf("monkeymux-opencode-instructions-%x.md", digest[:8])
+	stagedPath, err := writeAgentLaunchFile(runtimeDir, name, content)
+	if err != nil {
+		return nil, err
 	}
 	config := map[string]json.RawMessage{}
 	if existing, ok := envLookupValueForOS(env, "OPENCODE_CONFIG_CONTENT", runtime.GOOS); ok && strings.TrimSpace(existing) != "" {
@@ -784,10 +1185,8 @@ func withOpenCodeCustomInstructionsEnv(env []string, bundle customInstructionsBu
 			instructions = append(instructions, globalInstructions...)
 		}
 	}
-	for _, path := range bundle.FilePaths() {
-		if !slices.Contains(instructions, path) {
-			instructions = append(instructions, path)
-		}
+	if !slices.Contains(instructions, stagedPath) {
+		instructions = append(instructions, stagedPath)
 	}
 	encodedInstructions, err := json.Marshal(instructions)
 	if err != nil {
