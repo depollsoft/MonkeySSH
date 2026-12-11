@@ -131,6 +131,7 @@ type anyBackend struct {
 	used                           bool
 	lastUsed                       time.Time
 	customInstructionsPending      string
+	customInstructionsFallback     string
 	replayCustomInstructionsFilter *acpCustomInstructionsOutputFilter
 }
 
@@ -953,6 +954,7 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		return
 	}
 	backend.customInstructionsPending = pendingCustomInstructions
+	backend.customInstructionsFallback = pendingCustomInstructions
 	adopt := session.adopt
 	if adopt != nil && adopt.agent == backend.agent.ID {
 		session.adopt = nil
@@ -2809,6 +2811,9 @@ func (a *anyAgentRouter) startAfresh(session *anySession, keep *anyBackend) {
 			stale = append(stale, backend)
 		}
 	}
+	if keep != nil && keep.customInstructionsFallback != "" {
+		keep.customInstructionsPending = keep.customInstructionsFallback
+	}
 	clear(session.resume)
 	a.mu.Unlock()
 	a.publish(session, anyNoticeFrame(session.id, anyNoticeFresh), keep, true)
@@ -2925,7 +2930,9 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		}
 		return
 	}
-	if replay == anyReplayShow && replayFilter != nil && params.Update.Kind != "user_message_chunk" {
+	if replay == anyReplayShow && replayFilter != nil &&
+		params.Update.Kind != "user_message_chunk" &&
+		params.Update.Kind != "user_message" {
 		if flushed := replayFilter.flushAll(); len(flushed) > 0 {
 			a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
 		}
@@ -3000,7 +3007,7 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		if save {
 			go a.saveMeta(session)
 		}
-	case "user_message_chunk":
+	case "user_message_chunk", "user_message":
 		// An agent's echo of a prompt. The client shows what it sent, and
 		// the echo may carry the router's note. In a conversation the chat
 		// takes over, it is what the user said.

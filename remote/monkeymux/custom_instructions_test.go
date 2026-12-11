@@ -1102,14 +1102,138 @@ func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
 		t.Fatalf("unexpected flush order: (%q,%q) then %q", k0, u0, k1)
 	}
 
-	// 5. Short prefix flushed before session/load JSON-RPC response.
+	// 5. Short prefix flushed before correlated session/load JSON-RPC response,
+	// while unrelated responses or responses for other sessions preserve active streams.
 	loadResp := json.RawMessage(`{"jsonrpc":"2.0","id":"load-1","result":{}}`)
-	out5 := run(
-		f,
-		makeUserChunkFrame("s4", "", "[MonkeySSH:"),
-		loadResp,
-	)
-	if len(out5) != 2 || string(out5[1]) != string(loadResp) {
-		t.Fatalf("expected prefix flushed before session/load response, got %d frames", len(out5))
+	otherResp := json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-1","result":{}}`)
+	f5 := newAcpCustomInstructionsOutputFilter()
+	envChunk1, _ := parseAcpProviderOutput(makeUserChunkFrame("s4", "", block[:headerMid]))
+	if _, _, drop := f5.filter(envChunk1, makeUserChunkFrame("s4", "", block[:headerMid])); !drop {
+		t.Fatal("expected partial header chunk to be held")
+	}
+	envOther, _ := parseAcpProviderOutput(otherResp)
+	if flushed, _, _ := f5.filterForResponseSession(envOther, otherResp, ""); len(flushed) != 0 {
+		t.Fatalf("unrelated response must not flush active stream: %d", len(flushed))
+	}
+	if flushed, _, _ := f5.filterForResponseSession(envOther, otherResp, "other-session"); len(flushed) != 0 {
+		t.Fatalf("other session response must not flush s4 stream: %d", len(flushed))
+	}
+	// Remainder of block on s4 must still be stripped after unrelated responses.
+	restFrame := makeUserChunkFrame("s4", "", block[headerMid:]+"\n\nAfter response")
+	envRest, _ := parseAcpProviderOutput(restFrame)
+	flushedRest, rewrittenRest, dropRest := f5.filter(envRest, restFrame)
+	if len(flushedRest) != 0 || dropRest || rewrittenRest == nil {
+		t.Fatalf("expected s4 stream to survive unrelated response: flushed=%d drop=%v rewritten=%s", len(flushedRest), dropRest, rewrittenRest)
+	}
+	if _, got := extractChunkText(t, rewrittenRest); got != "After response" {
+		t.Fatalf("unexpected text after surviving unrelated response: %q", got)
+	}
+
+	// Correlated session/load response flushes a held false-positive prefix for that session only.
+	prefixFrame := makeUserChunkFrame("s5", "", "[MonkeySSH:")
+	envPrefix, _ := parseAcpProviderOutput(prefixFrame)
+	if _, _, drop := f5.filter(envPrefix, prefixFrame); !drop {
+		t.Fatal("expected short prefix to be held")
+	}
+	envLoad, _ := parseAcpProviderOutput(loadResp)
+	flushedLoad, _, _ := f5.filterForResponseSession(envLoad, loadResp, "s5")
+	if len(flushedLoad) != 1 {
+		t.Fatalf("expected correlated session/load response to flush held prefix for s5, got %d", len(flushedLoad))
+	}
+}
+
+func TestCustomInstructionsWindowsEnvCaseInsensitiveAndSymlinkRepoWalk(t *testing.T) {
+	if customInstructionsEnabledForOS([]string{"monkeymux_custom_instructions=0"}, "windows") {
+		t.Fatal("expected lowercase monkeymux_custom_instructions=0 to disable loading on Windows")
+	}
+	if !customInstructionsEnabledForOS([]string{"monkeymux_custom_instructions=0"}, "linux") {
+		t.Fatal("expected POSIX lookup to remain case-sensitive")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	sub := filepath.Join(repo, "packages", "app")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCustomInstructionsFixture(t, filepath.Join(repo, ".agents", "monkeymux.md"), "Repo root via symlink.")
+	alias := filepath.Join(tmp, "alias-sub")
+	if err := os.Symlink(sub, alias); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	bundle := resolveCustomInstructions(alias, testHomeEnv(home))
+	if !bundle.HasInstructions() || !strings.Contains(bundle.Combined, "Repo root via symlink.") {
+		t.Fatalf("expected symlinked repo subdir to load repo root instructions, got %+v", bundle)
+	}
+}
+
+func TestParseTopLevelTOMLMultilineEscapedTripleQuotes(t *testing.T) {
+	src := "developer_instructions = \"\"\"\nUse Python \\\"\\\"\\\"docstrings\\\"\\\"\\\" for helpers.\nEnd with quote \\\"\"\"\"\n"
+	got, ok := parseTopLevelTOMLStringKey(src, "developer_instructions")
+	if !ok {
+		t.Fatal("expected multiline TOML basic string with escaped triple quotes to parse")
+	}
+	want := "Use Python \"\"\"docstrings\"\"\" for helpers.\nEnd with quote \""
+	if got != want {
+		t.Fatalf("parsed multiline TOML = %q, want %q", got, want)
+	}
+}
+
+func TestAnyAgentCustomInstructionsRearmAfterSelfClearAndFilterUserMessage(t *testing.T) {
+	echoed := formatCustomInstructionsPromptBlock("Keep instructions after clear.") + "\n\nEchoed"
+	pi := &anyTestAgent{
+		id:       "pi",
+		caps:     `"sessionCapabilities":{"list":{}}`,
+		setup:    `,"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"}]}]`,
+		commands: []string{"clear"},
+		work: []string{
+			`{"sessionUpdate":"user_message","content":{"type":"text","text":` + jsonQuote(echoed) + `}}`,
+		},
+	}
+	rig := newAnyTestRig(t, t.TempDir(), pi)
+	_, _ = rig.request("initialize", `{"protocolVersion":1,"clientCapabilities":{}}`)
+	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[],"systemPrompt":{"mode":"append","content":[{"type":"text","text":"Keep instructions after clear."}]}}`)
+	var createdResult struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
+		t.Fatalf("unexpected session/new result: %s", created.Result)
+	}
+	sessionID := createdResult.SessionID
+
+	// First prompt receives instructions.
+	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"First turn"}]}`)
+	if got := pi.prompt(0); !strings.Contains(got, "Keep instructions after clear.") {
+		t.Fatalf("first prompt missing instructions: %q", got)
+	}
+
+	// Backend handles /clear itself (startAfresh keeps backend alive).
+	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"/clear"}]}`)
+	if pi.started() != 1 {
+		t.Fatalf("expected self-handled /clear to keep backend alive (starts=%d)", pi.started())
+	}
+
+	// Next prompt after /clear must re-inject instructions.
+	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"After clear"}]}`)
+	if got := pi.prompt(2); !strings.Contains(got, "Keep instructions after clear.") || !strings.Contains(got, "After clear") {
+		t.Fatalf("prompt after self-handled /clear missing re-armed instructions: %q", got)
+	}
+
+	// Stored conversation history must not contain the echoed user_message instructions block.
+	storedFrames, err := rig.router.store.updates(sessionID)
+	if err != nil {
+		t.Fatalf("read stored updates: %v", err)
+	}
+	for _, frame := range storedFrames {
+		if strings.Contains(string(frame), customInstructionsPromptHeader) {
+			t.Fatalf("stored any-agent transcript leaked user_message instructions block: %s", frame)
+		}
 	}
 }

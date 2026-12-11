@@ -848,6 +848,18 @@ func (f *acpCustomInstructionsOutputFilter) filter(
 	envelope acpEnvelope,
 	data json.RawMessage,
 ) (flushed []json.RawMessage, rewritten json.RawMessage, drop bool) {
+	return f.filterForResponseSession(envelope, data, "")
+}
+
+// filterForResponseSession behaves like filter, and when data is a JSON-RPC
+// response correlated with responseSessionID (such as a `session/load` or
+// `session/prompt` reply), flushes only that session's active stream while
+// preserving streams belonging to other sessions or unrelated requests.
+func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
+	envelope acpEnvelope,
+	data json.RawMessage,
+	responseSessionID string,
+) (flushed []json.RawMessage, rewritten json.RawMessage, drop bool) {
 	if f == nil {
 		rewritten, drop = filterCustomInstructionsProviderOutput(envelope, data)
 		return nil, rewritten, drop
@@ -864,7 +876,10 @@ func (f *acpCustomInstructionsOutputFilter) filter(
 		}
 	} else {
 		if len(envelope.ID) > 0 && len(envelope.Method) == 0 {
-			return f.flushAllLocked(), nil, false
+			if responseSessionID != "" {
+				return f.flushSessionLocked(responseSessionID), nil, false
+			}
+			return nil, nil, false
 		}
 		if envelope.method != "session/update" || len(envelope.ID) > 0 {
 			return nil, nil, false
@@ -1077,14 +1092,25 @@ func (b *acpBridge) filterCustomInstructionsOutput(
 	envelope acpEnvelope,
 	data json.RawMessage,
 ) ([]json.RawMessage, json.RawMessage, bool) {
+	responseSessionID := ""
 	b.mu.Lock()
 	ci := b.ensureCustomInstructionsLocked()
 	if ci.outputFilter == nil {
 		ci.outputFilter = newAcpCustomInstructionsOutputFilter()
 	}
 	filter := ci.outputFilter
+	if len(envelope.ID) > 0 && len(envelope.Method) == 0 {
+		respID := acpRequestKey(envelope.ID)
+		if sid, ok := b.loadingSessions[respID]; ok && sid != "" {
+			responseSessionID = sid
+		} else if sid, ok := b.inFlightPromptSessions[respID]; ok && sid != "" {
+			responseSessionID = sid
+		} else if sid, ok := ci.promptSession[respID]; ok && sid != "" {
+			responseSessionID = sid
+		}
+	}
 	b.mu.Unlock()
-	return filter.filter(envelope, data)
+	return filter.filterForResponseSession(envelope, data, responseSessionID)
 }
 
 func (b *acpBridge) flushCustomInstructionsOutput() []json.RawMessage {

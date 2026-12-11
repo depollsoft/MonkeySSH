@@ -378,6 +378,7 @@ type acpBridge struct {
 	cancelledOrder         []string
 	inFlightTurns          map[string]struct{}
 	inFlightSessions       map[string]string // request ID to the session it names
+	inFlightPromptSessions map[string]string // session/prompt request ID to session ID
 	inFlightAuthRequests   map[string]struct{}
 	privateResponseClients map[string]string
 	subagents              map[string]acpSubagentActivity
@@ -1646,6 +1647,7 @@ func (b *acpBridge) waitForProvider() {
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
 	b.inFlightSessions = nil
+	b.inFlightPromptSessions = nil
 	b.announcedSteers = nil
 	b.inFlightAuthRequests = map[string]struct{}{}
 	b.privateResponseClients = map[string]string{}
@@ -2418,6 +2420,12 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 			b.inFlightSessions = make(map[string]string)
 		}
 		b.inFlightSessions[id] = session
+		if envelope.method == acpPromptMethod {
+			if b.inFlightPromptSessions == nil {
+				b.inFlightPromptSessions = make(map[string]string)
+			}
+			b.inFlightPromptSessions[id] = session
+		}
 	}
 	if isAcpAuthMethod(envelope.method) {
 		if b.inFlightAuthRequests == nil {
@@ -2501,6 +2509,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
 	delete(b.inFlightSessions, id)
+	delete(b.inFlightPromptSessions, id)
 	delete(b.announcedSteers, id)
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
@@ -3149,6 +3158,7 @@ func (b *acpBridge) publishRouted(
 		}
 		delete(b.inFlightTurns, providerResponseID)
 		delete(b.inFlightSessions, providerResponseID)
+		delete(b.inFlightPromptSessions, providerResponseID)
 		b.settleAnnouncedSteerLocked(providerResponseID, envelope)
 		b.settleConfigOptionRequestLocked(providerResponseID, envelope)
 		delete(b.inFlightAuthRequests, providerResponseID)

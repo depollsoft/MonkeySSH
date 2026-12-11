@@ -49,7 +49,11 @@ func (b customInstructionsBundle) HasInstructions() bool {
 // `.agents/monkeymux.md` is enabled. Setting MONKEYMUX_CUSTOM_INSTRUCTIONS=0
 // (or false/off/no) disables loading for a run.
 func customInstructionsEnabled(env []string) bool {
-	value, ok := envLookupValue(env, customInstructionsEnableEnvVar)
+	return customInstructionsEnabledForOS(env, runtime.GOOS)
+}
+
+func customInstructionsEnabledForOS(env []string, goos string) bool {
+	value, ok := envLookupValueForOS(env, customInstructionsEnableEnvVar, goos)
 	if !ok {
 		return true
 	}
@@ -103,6 +107,9 @@ func customInstructionProjectDirs(cwd string) []string {
 	abs, err := filepath.Abs(trimmed)
 	if err != nil {
 		abs = filepath.Clean(trimmed)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = filepath.Clean(resolved)
 	}
 	var chain []string
 	current := abs
@@ -945,16 +952,20 @@ func parseTOMLStringValue(text string, pos int) (value string, end int, ok bool)
 	switch {
 	case strings.HasPrefix(rest, `"""`):
 		body := rest[3:]
-		body = strings.TrimPrefix(body, "\n")
-		closeIdx := strings.Index(body, `"""`)
-		if closeIdx < 0 {
+		trimmedLF := 0
+		if strings.HasPrefix(body, "\n") {
+			body = body[1:]
+			trimmedLF = 1
+		}
+		closeIdx, ok := findTOMLMultilineBasicStringEnd(body)
+		if !ok {
 			return "", pos, false
 		}
 		unescaped, ok := unescapeTOMLBasicString(body[:closeIdx])
 		if !ok {
 			return "", pos, false
 		}
-		consumed := 3 + (len(rest[3:]) - len(body)) + closeIdx + 3
+		consumed := 3 + trimmedLF + closeIdx + 3
 		return unescaped, pos + consumed, true
 	case strings.HasPrefix(rest, `'''`):
 		body := rest[3:]
@@ -996,6 +1007,39 @@ func parseTOMLStringValue(text string, pos int) (value string, end int, ok bool)
 	default:
 		return "", pos, false
 	}
+}
+
+// findTOMLMultilineBasicStringEnd returns the index in body where the content
+// ends before the closing `"""` delimiter, skipping backslash-escaped
+// characters and honoring TOML's allowance of 1 or 2 quotes immediately before
+// the closing delimiter.
+func findTOMLMultilineBasicStringEnd(body string) (int, bool) {
+	for j := 0; j < len(body); {
+		if body[j] == '\\' {
+			if j+1 >= len(body) {
+				return 0, false
+			}
+			j += 2
+			continue
+		}
+		if body[j] == '"' {
+			q := j
+			for q < len(body) && body[q] == '"' {
+				q++
+			}
+			count := q - j
+			if count < 3 {
+				j = q
+				continue
+			}
+			if count > 5 {
+				return 0, false
+			}
+			return q - 3, true
+		}
+		j++
+	}
+	return 0, false
 }
 
 func unescapeTOMLBasicString(raw string) (string, bool) {

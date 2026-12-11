@@ -2842,7 +2842,10 @@ void registerTerminalScreenTests({required int partIndex}) {
       String label,
     ) async {
       await openTerminalOverflowMenu(tester);
-      await tester.tap(terminalSubmenuButton(label));
+      final submenu = terminalSubmenuButton(label);
+      await tester.ensureVisible(submenu);
+      await tester.pump();
+      await tester.tap(submenu);
       // A submenu measures itself for one frame before it shows.
       await tester.pump();
       await tester.pump();
@@ -5444,7 +5447,10 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         await openTerminalOverflowMenu(tester);
-        await tester.tap(find.text('Disconnect'));
+        final disconnect = find.text('Disconnect');
+        await tester.ensureVisible(disconnect);
+        await tester.pump();
+        await tester.tap(disconnect);
         await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 
