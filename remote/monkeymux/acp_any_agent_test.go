@@ -80,13 +80,14 @@ type anyTestAgent struct {
 
 	mu sync.Mutex
 	// refuse makes the agent refuse that many prompts.
-	refuse   int
-	starts   int
-	cancels  int
-	prompts  []string
-	steers   []string
-	steerRaw []string
-	initRaw  []string
+	refuse        int
+	starts        int
+	cancels       int
+	prompts       []string
+	steers        []string
+	steerRaw      []string
+	initRaw       []string
+	newSessionRaw []string
 	// opened lists the sessions the agent was asked for: the method and,
 	// for a stored one, its id.
 	opened []string
@@ -201,6 +202,7 @@ func (a *anyTestAgent) launch() *anyBackendProcess {
 			case "session/new":
 				a.mu.Lock()
 				a.opened = append(a.opened, "new")
+				a.newSessionRaw = append(a.newSessionRaw, string(line))
 				a.mu.Unlock()
 				if a.signedOut {
 					write(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}`, message.ID)

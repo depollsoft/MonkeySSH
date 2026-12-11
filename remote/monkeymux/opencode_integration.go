@@ -179,6 +179,9 @@ func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) 
 			env = mergedEnv
 		}
 	}
+	if mergedEnv, err := withOpenCodeCustomInstructionsEnv(env, ctx.customInstructions()); err == nil {
+		env = mergedEnv
+	}
 	return nil, env, nil
 }
 

@@ -470,6 +470,7 @@ type acpBridge struct {
 	optionsSeq                  uint64
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
+	customInstructions          *acpCustomInstructionsBridgeState
 	onSessionChange             func(sessionID string)
 	beginStopOnce               sync.Once
 	stoppingOpenSessionIDs      []string
@@ -1432,6 +1433,7 @@ func newAcpBridge(
 	}
 	cmd.Dir = expandedCwd
 	cmdEnv := withForwardedAgentSocket(slices.Clone(os.Environ()))
+	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)
 	var browserToken, browserShimDir string
 	if socketPath, sockErr := acpSocketPath(id); sockErr == nil {
 		if token, tokErr := newAcpBrowserToken(); tokErr == nil {
@@ -1497,6 +1499,7 @@ func newAcpBridge(
 		state:                  "running",
 		startedAt:              now,
 		lastActivity:           now,
+		customInstructions:     &acpCustomInstructionsBridgeState{deliveredViaEnv: customInstructionsViaEnv},
 		clients:                map[string]*acpBridgeClient{},
 		pendingRequests:        map[string]struct{}{},
 		inFlightTurns:          map[string]struct{}{},
@@ -2944,6 +2947,12 @@ func (b *acpBridge) publishRouted(
 	var envelope acpEnvelope
 	if eventType == "output" && !notice {
 		envelope, cancelledID = parseAcpProviderOutput(data)
+		if filtered, drop := filterCustomInstructionsProviderOutput(envelope, data); drop {
+			return true
+		} else if filtered != nil {
+			data = filtered
+			envelope, cancelledID = parseAcpProviderOutput(data)
+		}
 		if len(envelope.ID) > 0 {
 			if len(envelope.Method) > 0 {
 				pendingID = acpRequestKey(envelope.ID)
@@ -3130,6 +3139,7 @@ func (b *acpBridge) publishRouted(
 			delete(b.privateResponseClients, providerResponseID)
 		}
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
+		b.completeCustomInstructionsPromptLocked(providerResponseID, envelope)
 		b.finishLoadingSessionLocked(providerResponseID)
 		if b.isAcpV2Locked() && !acpResultHasStopReason(envelope.Result) {
 			b.push.observeAsyncPromptAckLocked(
@@ -3190,6 +3200,7 @@ func (b *acpBridge) publishRouted(
 			}
 			b.completeHandoffSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
 			b.completeOrchestratorSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
+			b.completeCustomInstructionsSetupLocked(providerResponseID, resultSessionID, requestedSessionID, succeeded)
 			failedMcpUiEntries = b.completeMcpUiSessionSetupLocked(
 				providerResponseID,
 				resultSessionID,
@@ -4053,6 +4064,9 @@ func (b *acpBridge) forwardInputFromClient(
 			envelope.method,
 			requestID,
 		)
+		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+	} else if envelope.method == acpPromptMethod {
+		providerData = b.injectCustomInstructionsForPrompt(data, envelope, requestID)
 	}
 	if err := b.writeProvider(providerData); err != nil {
 		if rollbackMcpServers != nil {
@@ -4063,6 +4077,7 @@ func (b *acpBridge) forwardInputFromClient(
 		}
 		b.forgetHandoffSetup(requestID)
 		b.forgetOrchestratorSetup(requestID)
+		b.forgetCustomInstructionsRequest(requestID)
 		b.unclaimClientResponse(envelope)
 		return err
 	}

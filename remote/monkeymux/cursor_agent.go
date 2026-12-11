@@ -86,7 +86,8 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	plugin, mcpPayload, hasMcp, err := ctx.cursorOrchestratorMcpPayload()
+	ruleContent := cursorCustomInstructionsRuleContent(ctx.customInstructions())
+	plugin, mcpPayload, hasMcp, err := ctx.cursorLaunchPluginPayload(ruleContent)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -101,6 +102,11 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	}
 	if hasMcp {
 		if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, ".mcp.json"), string(mcpPayload)+"\n"); err != nil {
+			return nil, nil, err
+		}
+	}
+	if ruleContent != "" {
+		if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, "rules", "monkeymux.mdc"), ruleContent); err != nil {
 			return nil, nil, err
 		}
 	}

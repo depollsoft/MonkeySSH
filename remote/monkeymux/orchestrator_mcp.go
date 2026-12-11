@@ -651,47 +651,93 @@ func (ctx *agentLaunchContext) codexOrchestratorMcpArgs() ([]string, bool) {
 }
 
 func (ctx *agentLaunchContext) cursorOrchestratorMcpPayload() (plugin string, payload []byte, hasMcp bool, err error) {
-	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
-	if !ok {
-		return "monkeymux-cursor-plugin", nil, false, nil
-	}
-	payload, err = json.Marshal(map[string]any{
-		"mcpServers": map[string]any{
-			orchestratorMcpServerName: map[string]any{
-				"command": mcpCmd,
-				"args":    mcpArgs,
-			},
-		},
-	})
-	if err != nil {
-		return "", nil, false, err
-	}
-	digest := sha256.Sum256(payload)
-	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, true, nil
+	return ctx.cursorLaunchPluginPayload("")
 }
 
-// prepareWindowsOrchestratorMcpLaunch injects only the portable orchestrator
-// MCP configuration for wrapped agent launches on Windows (where Unix identity
-// hook scripts are not used), sharing the per-tool config builders with Unix.
+func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (plugin string, payload []byte, hasMcp bool, err error) {
+	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
+	if ok {
+		payload, err = json.Marshal(map[string]any{
+			"mcpServers": map[string]any{
+				orchestratorMcpServerName: map[string]any{
+					"command": mcpCmd,
+					"args":    mcpArgs,
+				},
+			},
+		})
+		if err != nil {
+			return "", nil, false, err
+		}
+		hasMcp = true
+	}
+	if !hasMcp && ruleContent == "" {
+		return "monkeymux-cursor-plugin", nil, false, nil
+	}
+	h := sha256.New()
+	if hasMcp {
+		_, _ = h.Write(payload)
+	}
+	if ruleContent != "" {
+		_, _ = h.Write([]byte("\x00rules\x00"))
+		_, _ = h.Write([]byte(ruleContent))
+	}
+	digest := h.Sum(nil)
+	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, hasMcp, nil
+}
+
+// prepareWindowsOrchestratorMcpLaunch injects portable launch options on
+// Windows (where Unix identity hook scripts are not used).
 func prepareWindowsOrchestratorMcpLaunch(
 	tool string,
 	args []string,
 	env []string,
 	executable string,
 ) ([]string, []string, bool) {
+	return prepareWindowsAgentLaunch(tool, args, env, executable, "")
+}
+
+// prepareWindowsAgentLaunch injects portable orchestrator MCP and MonkeyMux
+// custom instructions for wrapped agent launches on Windows, sharing the
+// per-tool config builders with Unix.
+func prepareWindowsAgentLaunch(
+	tool string,
+	args []string,
+	env []string,
+	executable string,
+	cwd string,
+) ([]string, []string, bool) {
 	ctx := &agentLaunchContext{
 		tool:       tool,
 		executable: executable,
+		args:       args,
+		cwd:        cwd,
 		env:        env,
 	}
-	if _, _, ok := ctx.orchestratorMcpCommand(); !ok {
+	bundle := ctx.customInstructions()
+	_, _, hasMcp := ctx.orchestratorMcpCommand()
+	if !hasMcp && !bundle.HasInstructions() {
 		return args, env, false
 	}
 	switch tool {
 	case "claude":
-		mcpPath, ok, err := ctx.claudeOrchestratorMcpConfigPath()
-		if err != nil || !ok {
+		var mcpPath string
+		if hasMcp {
+			if p, ok, err := ctx.claudeOrchestratorMcpConfigPath(); err == nil && ok {
+				mcpPath = p
+			}
+		}
+		instArgs := claudeCustomInstructionsArgs(bundle, args)
+		if mcpPath == "" && len(instArgs) == 0 {
 			return args, env, false
+		}
+		if mcpPath != "" && len(instArgs) > 0 {
+			// Placing --append-system-prompt after --mcp-config terminates
+			// Commander's variadic --mcp-config before any trailing prompt.
+			prefix := append([]string{"--mcp-config", mcpPath}, instArgs...)
+			return append(prefix, args...), env, true
+		}
+		if len(instArgs) > 0 {
+			return append(instArgs, args...), env, true
 		}
 		// Commander's --mcp-config option is variadic: terminate it before a
 		// leading positional prompt without injecting unrelated --settings.
@@ -711,41 +757,81 @@ func prepareWindowsOrchestratorMcpLaunch(
 		}
 		return append(append([]string(nil), args...), "--mcp-config", mcpPath), env, true
 	case "copilot":
-		prefix, ok, err := ctx.copilotOrchestratorMcpArgs()
-		if err != nil || !ok {
+		var prefix []string
+		if hasMcp {
+			if mcpArgs, ok, err := ctx.copilotOrchestratorMcpArgs(); err == nil && ok {
+				prefix = append(prefix, mcpArgs...)
+			}
+		}
+		nextEnv := env
+		envChanged := false
+		if bundle.HasInstructions() {
+			if directory, err := ctx.runtimeDir(); err == nil {
+				if merged, err := withCopilotCustomInstructionsEnv(nextEnv, directory, bundle); err == nil {
+					nextEnv = merged
+					envChanged = true
+				}
+			}
+		}
+		if len(prefix) == 0 && !envChanged {
 			return args, env, false
 		}
-		return append(prefix, args...), env, true
+		return append(prefix, args...), nextEnv, true
 	case "codex":
-		prefix, ok := ctx.codexOrchestratorMcpArgs()
-		if !ok {
+		var prefix []string
+		if hasMcp {
+			if mcpArgs, ok := ctx.codexOrchestratorMcpArgs(); ok {
+				prefix = append(prefix, mcpArgs...)
+			}
+		}
+		if instArgs := codexCustomInstructionsArgs(bundle, args, env, ctx.effectiveCwd()); len(instArgs) > 0 {
+			prefix = append(prefix, instArgs...)
+		}
+		if len(prefix) == 0 {
 			return args, env, false
 		}
 		return append(prefix, args...), env, true
 	case "opencode":
-		mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
-		if !ok {
+		nextEnv := env
+		changed := false
+		if mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand(); ok {
+			if merged, err := withOpenCodeOrchestratorMcpEnv(nextEnv, mcpCmd, mcpArgs); err == nil {
+				nextEnv = merged
+				changed = true
+			}
+		}
+		if bundle.HasInstructions() {
+			if merged, err := withOpenCodeCustomInstructionsEnv(nextEnv, bundle); err == nil {
+				nextEnv = merged
+				changed = true
+			}
+		}
+		if !changed {
 			return args, env, false
 		}
-		merged, err := withOpenCodeOrchestratorMcpEnv(env, mcpCmd, mcpArgs)
-		if err != nil {
-			return args, env, false
-		}
-		return args, merged, true
+		return args, nextEnv, true
 	case "cursor-agent":
 		directory, err := ctx.runtimeDir()
 		if err != nil {
 			return args, env, false
 		}
-		plugin, mcpPayload, hasMcp, err := ctx.cursorOrchestratorMcpPayload()
-		if err != nil || !hasMcp {
+		ruleContent := cursorCustomInstructionsRuleContent(bundle)
+		plugin, mcpPayload, hasMcpPayload, err := ctx.cursorLaunchPluginPayload(ruleContent)
+		if err != nil || (!hasMcpPayload && ruleContent == "") {
 			return args, env, false
 		}
 		if _, err := ctx.writeJSON(filepath.Join(plugin, ".cursor-plugin", "plugin.json"), map[string]string{"name": "monkeymux-identity", "version": "1.0.0"}); err != nil {
 			return args, env, false
 		}
-		if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, ".mcp.json"), string(mcpPayload)+"\n"); err != nil {
-			return args, env, false
+		if hasMcpPayload {
+			if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, ".mcp.json"), string(mcpPayload)+"\n"); err != nil {
+				return args, env, false
+			}
+		}
+		if ruleContent != "" {
+			if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, "rules", "monkeymux.mdc"), ruleContent); err != nil {
+				return args, env, false
+			}
 		}
 		return append([]string{"--plugin-dir", filepath.Join(directory, plugin)}, args...), env, true
 	default:

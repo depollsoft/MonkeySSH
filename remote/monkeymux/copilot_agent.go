@@ -48,7 +48,11 @@ func copilotPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	} else if ok {
 		prefix = append(prefix, mcpArgs...)
 	}
-	return prefix, ctx.env, nil
+	env := ctx.env
+	if mergedEnv, err := withCopilotCustomInstructionsEnv(env, directory, ctx.customInstructions()); err == nil {
+		env = mergedEnv
+	}
+	return prefix, env, nil
 }
 
 func copilotSessionExistsInStore(home, id string) bool {

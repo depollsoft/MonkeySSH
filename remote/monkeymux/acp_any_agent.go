@@ -124,12 +124,13 @@ type anyBackend struct {
 	replay anyReplay
 	// discard marks an agent stopped because the conversation started
 	// afresh: its own session is not gone back to.
-	discard  bool
-	started  bool
-	stopped  bool
-	turns    int
-	used     bool
-	lastUsed time.Time
+	discard                   bool
+	started                   bool
+	stopped                   bool
+	turns                     int
+	used                      bool
+	lastUsed                  time.Time
+	customInstructionsPending string
 }
 
 // anyReplay is what happens to the conversation an agent replays while it
@@ -365,6 +366,9 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 					"image": true, "audio": false, "embeddedContext": true,
 				},
 				"mcpCapabilities": map[string]any{"http": true, "sse": true},
+				"sessionCapabilities": map[string]any{
+					"systemPrompt": map[string]any{},
+				},
 			},
 			"agentInfo": map[string]any{
 				"name": "monkeymux-any-agent", "title": "Any agent", "version": monkeyMuxVersion,
@@ -927,6 +931,17 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		setup[key] = value
 	}
 	setup["mcpServers"] = anyUsableMcpServers(setup["mcpServers"], backend.mcpHTTP, backend.mcpSSE)
+	pendingCustomInstructions := ""
+	if customText := acpSystemPromptText(setup["systemPrompt"]); customText != "" {
+		if !acpInitializeSupportsSystemPrompt(result) {
+			delete(setup, "systemPrompt")
+			if acpInitializeSupportsAntigravitySystemPrompt(result) {
+				setup["_meta"] = injectAntigravitySystemPromptMeta(setup["_meta"], customText)
+			} else {
+				pendingCustomInstructions = customText
+			}
+		}
+	}
 	canLoad := initialized.Capabilities.LoadSession
 	canResume := anySupports(initialized.Capabilities.Session["resume"])
 
@@ -936,6 +951,7 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		fail(retiredError())
 		return
 	}
+	backend.customInstructionsPending = pendingCustomInstructions
 	adopt := session.adopt
 	if adopt != nil && adopt.agent == backend.agent.ID {
 		session.adopt = nil
@@ -2690,6 +2706,11 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	if note != "" {
 		sent = append([]json.RawMessage{anyTextBlock(note)}, sent...)
 	}
+	pendingInstructions := ""
+	if !command && backend.customInstructionsPending != "" {
+		pendingInstructions = backend.customInstructionsPending
+		sent = append([]json.RawMessage{anyTextBlock(formatCustomInstructionsPromptBlock(pendingInstructions))}, sent...)
+	}
 	a.mu.Unlock()
 	params["prompt"], _ = json.Marshal(sent)
 	params["sessionId"], _ = json.Marshal(backend.sessionID)
@@ -2717,6 +2738,9 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	a.mu.Lock()
 	if failure == nil || session.items.wroteSince(backend, sentAt) {
 		backend.joined = true
+		if pendingInstructions != "" {
+			backend.customInstructionsPending = ""
+		}
 		if !command && !undeliveredContext {
 			// Advance only through delivered handoff context and this agent's
 			// own items so a late steer from another agent is never skipped.
@@ -2951,6 +2975,12 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		// the echo may carry the router's note. In a conversation the chat
 		// takes over, it is what the user said.
 		if replay == anyReplayShow {
+			env, _ := parseAcpProviderOutput(shown)
+			if rewritten, drop := filterCustomInstructionsProviderOutput(env, shown); drop {
+				return
+			} else if rewritten != nil {
+				shown = rewritten
+			}
 			a.publish(session, shown, backend, true)
 		}
 	default:
