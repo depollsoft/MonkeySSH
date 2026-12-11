@@ -233,16 +233,48 @@ class TerminalCommandMarkTracker {
   }
 
   /// Whether shell integration indicates the terminal is currently idle at a
-  /// shell prompt (not on the alternate buffer and no command is running).
+  /// shell prompt (not on the alternate buffer and no command is running) with
+  /// a recoverable input boundary.
   bool get isAtIdlePrompt {
     final terminal = _terminal;
     if (terminal == null || terminal.isUsingAltBuffer) return false;
     _pruneDetached();
     final latest = _activeBlocks.lastOrNull;
     if (latest != null && latest.isRunning) return false;
-    return identical(_pendingBuffer, terminal.buffer) &&
-        ((_pendingPromptAnchor?.attached ?? false) ||
-            (_pendingCommandAnchor?.attached ?? false));
+    if (!identical(_pendingBuffer, terminal.buffer)) return false;
+    if (_pendingCommandAnchor?.attached ?? false) return true;
+    final promptAnchor = _pendingPromptAnchor;
+    if (promptAnchor == null || !promptAnchor.attached) return false;
+    // If CSI K erased and detached the command anchor while the prompt anchor
+    // survived, only allow idle-prompt detection when semantic prompt/input
+    // tags are present so draft detection can recover the input boundary.
+    return _hasSemanticPromptMetadataOnActivePrompt(
+      terminal.buffer,
+      promptAnchor,
+    );
+  }
+
+  bool _hasSemanticPromptMetadataOnActivePrompt(
+    Buffer buffer,
+    CellAnchor promptAnchor,
+  ) {
+    final lineCount = buffer.lines.length;
+    if (promptAnchor.y < 0 || promptAnchor.y >= lineCount) return false;
+    final endRow = math.min(
+      math.max(promptAnchor.y, buffer.absoluteCursorY),
+      lineCount - 1,
+    );
+    for (var row = promptAnchor.y; row <= endRow; row++) {
+      final line = buffer.lines[row];
+      for (var col = 0; col < line.length; col++) {
+        final content = line.getSemanticContent(col);
+        if (content == SemanticContent.prompt ||
+            content == SemanticContent.input) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /// Whether the user has already typed non-whitespace input at the active
@@ -258,27 +290,31 @@ class TerminalCommandMarkTracker {
   ({bool hasInput, bool isMultiline}) _inspectPendingPromptInput() {
     if (!isAtIdlePrompt) return (hasInput: false, isMultiline: false);
     final terminal = _terminal;
-    final cmdAnchor = _pendingCommandAnchor;
-    if (terminal == null || cmdAnchor == null || !cmdAnchor.attached) {
-      return (hasInput: false, isMultiline: false);
-    }
+    if (terminal == null) return (hasInput: false, isMultiline: false);
     final buffer = terminal.buffer;
     final lineCount = buffer.lines.length;
-    if (cmdAnchor.y < 0 || cmdAnchor.y >= lineCount) {
-      return (hasInput: false, isMultiline: false);
-    }
+    if (lineCount <= 0) return (hasInput: false, isMultiline: false);
+    final cmdAnchor =
+        (_pendingCommandAnchor != null && _pendingCommandAnchor!.attached)
+        ? _pendingCommandAnchor
+        : null;
     final promptRow = _attachedRow(_pendingPromptAnchor, lineCount);
+    final anchorRow = cmdAnchor != null
+        ? cmdAnchor.y.clamp(0, lineCount - 1)
+        : promptRow;
+    if (anchorRow == null) return (hasInput: false, isMultiline: false);
     final scanStart = promptRow != null
-        ? math.min(promptRow, cmdAnchor.y)
-        : cmdAnchor.y;
+        ? math.min(promptRow, anchorRow)
+        : anchorRow;
     final endRow = math.min(
-      math.max(cmdAnchor.y, buffer.absoluteCursorY),
+      math.max(anchorRow, buffer.absoluteCursorY),
       lineCount - 1,
     );
 
     // Prefer semantic cell tags (`SemanticContent.input`) whenever the terminal
     // has semantic prompt/input metadata on these rows so right-prompt cells
-    // (`OSC 633;H` .. `633;I`, tagged `SemanticContent.prompt`) are excluded.
+    // (`OSC 633;H` .. `633;I`, tagged `SemanticContent.prompt`) are excluded
+    // and CSI K anchor detachment still recovers typed input.
     var hasSemanticTags = false;
     for (var row = scanStart; row <= endRow && !hasSemanticTags; row++) {
       final line = buffer.lines[row];
@@ -297,9 +333,9 @@ class TerminalCommandMarkTracker {
     var currentLogicalHasInput = false;
     var sawLogicalBreak = false;
 
-    for (var row = cmdAnchor.y; row <= endRow; row++) {
+    for (var row = anchorRow; row <= endRow; row++) {
       final line = buffer.lines[row];
-      if (row > cmdAnchor.y && !line.isWrapped) {
+      if (row > anchorRow && !line.isWrapped) {
         sawLogicalBreak = true;
         if (currentLogicalHasInput) {
           logicalLinesWithInput++;
@@ -307,7 +343,9 @@ class TerminalCommandMarkTracker {
         }
       }
       if (hasSemanticTags) {
-        final startCol = row == cmdAnchor.y ? math.max(0, cmdAnchor.x) : 0;
+        final startCol = (cmdAnchor != null && row == anchorRow)
+            ? math.max(0, cmdAnchor.x)
+            : 0;
         for (var col = startCol; col < line.length; col++) {
           if (line.getSemanticContent(col) != SemanticContent.input) continue;
           final width = line.getWidth(col);
@@ -319,8 +357,8 @@ class TerminalCommandMarkTracker {
             break;
           }
         }
-      } else {
-        final startCol = row == cmdAnchor.y ? math.max(0, cmdAnchor.x) : 0;
+      } else if (cmdAnchor != null) {
+        final startCol = row == anchorRow ? math.max(0, cmdAnchor.x) : 0;
         if (startCol < line.length &&
             line.getText(startCol, line.length).trim().isNotEmpty) {
           hasInput = true;

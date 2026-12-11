@@ -16309,8 +16309,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _matchesCommandBlockOrigin({
     required int? originConnectionId,
     required int? originGeneration,
+    required int originMuxWindowGeneration,
   }) {
     if (originConnectionId == null || originGeneration == null) return false;
+    if (_muxWindowChangeGeneration != originMuxWindowGeneration) return false;
     final current = _sessionController.observedSession ?? _activeSession();
     return current != null &&
         current.connectionId == originConnectionId &&
@@ -16321,10 +16323,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     TerminalCommandBlock block, {
     required int? originConnectionId,
     required int? originGeneration,
+    required int originMuxWindowGeneration,
   }) {
     if (!_matchesCommandBlockOrigin(
       originConnectionId: originConnectionId,
       originGeneration: originGeneration,
+      originMuxWindowGeneration: originMuxWindowGeneration,
     )) {
       return null;
     }
@@ -16342,11 +16346,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final originConnectionId = originSession?.connectionId;
     final originGeneration =
         originSession?.terminalCommandMarkTracker.generation;
+    final originMuxWindowGeneration = _muxWindowChangeGeneration;
     final freshBlock =
         _resolveFreshCommandBlock(
           block,
           originConnectionId: originConnectionId,
           originGeneration: originGeneration,
+          originMuxWindowGeneration: originMuxWindowGeneration,
         ) ??
         block;
     final hasMultilineDraft =
@@ -16372,6 +16378,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           freshBlock,
           originConnectionId: originConnectionId,
           originGeneration: originGeneration,
+          originMuxWindowGeneration: originMuxWindowGeneration,
         );
         if (target != null) {
           unawaited(_scrollToCommandBlock(target));
@@ -16383,6 +16390,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       freshBlock,
       originConnectionId: originConnectionId,
       originGeneration: originGeneration,
+      originMuxWindowGeneration: originMuxWindowGeneration,
     );
     final latestBlock = resolvedBlock ?? freshBlock;
     switch (action) {
@@ -16419,6 +16427,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           resolvedBlock,
           originConnectionId: originConnectionId,
           originGeneration: originGeneration,
+          originMuxWindowGeneration: originMuxWindowGeneration,
         );
       case TerminalCommandBlockAction.saveAsSnippet:
         if (!latestBlock.hasCommand) return;
@@ -16435,6 +16444,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     TerminalCommandBlock block, {
     required int? originConnectionId,
     required int? originGeneration,
+    required int originMuxWindowGeneration,
   }) async {
     final command = block.command.trim();
     if (command.isEmpty) return;
@@ -16451,6 +16461,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!_matchesCommandBlockOrigin(
       originConnectionId: originConnectionId,
       originGeneration: originGeneration,
+      originMuxWindowGeneration: originMuxWindowGeneration,
     )) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -16513,6 +16524,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           !_matchesCommandBlockOrigin(
             originConnectionId: originConnectionId,
             originGeneration: originGeneration,
+            originMuxWindowGeneration: originMuxWindowGeneration,
           ) ||
           !_isReadyForShellRerun() ||
           session.terminalCommandMarkTracker.hasMultilinePendingPromptInput) {

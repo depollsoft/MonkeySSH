@@ -116,6 +116,7 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 
 	const promotedBridgeID = "abcdef0123456789abcdef0123456789"
 	var startedProviderID, startedCwd string
+	var startedBridge *acpBridge
 	startAcpBridgeForPromote = func(
 		_ context.Context,
 		providerID string,
@@ -137,6 +138,7 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 		if configure != nil {
 			configure(bridge)
 		}
+		startedBridge = bridge
 		return bridge, nil
 	}
 	nativeAcpWindowArguments = func(string) ([]string, error) {
@@ -217,6 +219,9 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 	if !trackedInProcess {
 		t.Fatalf("promoted bridge %q was not registered in server.inProcessBridges", promotedBridgeID)
 	}
+	if startedBridge == nil || startedBridge.resumeSessionID != sessionUUID {
+		t.Fatalf("promoted bridge resumeSessionID = %q, want %q", startedBridge.resumeSessionID, sessionUUID)
+	}
 
 	// Give the old process exit goroutine time to run and confirm it does NOT
 	// close the replacement window sharing the same @N ID.
@@ -235,6 +240,9 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 	}
 	if snaps[1].NativeAcpBridgeID != promotedBridgeID || snaps[1].NativeAcpProviderID != "builtin:claude-agent-acp" {
 		t.Fatalf("promoted ACP fields = (%q, %q)", snaps[1].NativeAcpBridgeID, snaps[1].NativeAcpProviderID)
+	}
+	if snaps[1].NativeAcpSessionID != sessionUUID {
+		t.Fatalf("promoted NativeAcpSessionID = %q, want %q", snaps[1].NativeAcpSessionID, sessionUUID)
 	}
 	if normalizedMetadataPath(snaps[1].CurrentPath) != normalizedMetadataPath(workDir) {
 		t.Fatalf("promoted cwd = %q, want %q", snaps[1].CurrentPath, workDir)
@@ -305,6 +313,30 @@ func TestPromoteWindowToAcpRejectsUnverifiedAndMismatchedProviderWindows(t *test
 		t.Fatalf("expected mismatched provider error, got %v", err)
 	}
 
+	origClaim := claimAcpSessionStartForPromote
+	t.Cleanup(func() { claimAcpSessionStartForPromote = origClaim })
+	claimAcpSessionStartForPromote = func(_ context.Context, _ string, _ string, _ string) (*acpBridgeInfo, func(), error) {
+		return &acpBridgeInfo{ID: "existing-bridge"}, func() {}, nil
+	}
+	if _, _, _, _, err := server.promoteWindowToAcp(context.Background(), controlMessage{
+		ID:         "req-already-open-win",
+		Type:       "promote_window_to_acp",
+		WindowID:   unverified.id,
+		ProviderID: "builtin:claude-agent-acp",
+		Provider:   "Claude Code",
+		Command:    "claude-agent-acp",
+		Cwd:        home,
+	}); err == nil || !strings.Contains(err.Error(), "already open") {
+		t.Fatalf("expected already-open session error, got %v", err)
+	}
+
+	server.mu.Lock()
+	stillRestarting := unverified.restarting
+	stillClosing := unverified.closing
+	server.mu.Unlock()
+	if stillRestarting || stillClosing {
+		t.Fatalf("window flags not rolled back after claim conflict: restarting=%v closing=%v", stillRestarting, stillClosing)
+	}
 	if snaps := server.snapshots(); len(snaps) != 1 || snaps[0].ID != unverified.id || snaps[0].NativeAcpBridgeID != "" {
 		t.Fatalf("window should remain intact terminal after rejected promote: %+v", snaps)
 	}

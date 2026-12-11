@@ -16,6 +16,19 @@ func TestWindowPromoteDemoteCapabilityAdvertised(t *testing.T) {
 	}
 }
 
+func TestPromoteTargetAcpSessionID(t *testing.T) {
+	const uuid = "11111111-1111-4111-8111-111111111111"
+	if got := promoteTargetAcpSessionID("builtin:claude-agent-acp", "claude", uuid); got != uuid {
+		t.Fatalf("native provider target = %q, want %q", got, uuid)
+	}
+	if got := promoteTargetAcpSessionID(anyAgentProviderID, "claude", uuid); got != "claude~"+uuid {
+		t.Fatalf("any-agent claude target = %q, want %q", got, "claude~"+uuid)
+	}
+	if got := promoteTargetAcpSessionID(anyAgentProviderID, "cursor-agent", uuid); got != "cursor~"+uuid {
+		t.Fatalf("any-agent cursor-agent target = %q, want %q", got, "cursor~"+uuid)
+	}
+}
+
 func TestNormalizeAgentToolForDemote(t *testing.T) {
 	cases := map[string]string{
 		"claude":       "claude",

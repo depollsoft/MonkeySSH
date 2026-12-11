@@ -11,10 +11,22 @@ import (
 
 var (
 	startAcpBridgeForPromote           = startAcpBridgeInProcess
+	claimAcpSessionStartForPromote     = claimAcpSessionStart
 	resolveAnyAgentDemoteTarget        = defaultResolveAnyAgentDemoteTarget
 	waitForCodexSessionOnPromote       = waitForCodexSession
 	stopNativeAcpBridgeIfIdleForDemote = requestAcpBridgeStopIfIdleAndWait
 )
+
+func promoteTargetAcpSessionID(providerID string, tool string, sessionID string) string {
+	if providerID != anyAgentProviderID {
+		return sessionID
+	}
+	handoffAgentID := tool
+	if tool == "cursor-agent" {
+		handoffAgentID = "cursor"
+	}
+	return handoffAgentID + "~" + sessionID
+}
 
 // promoteWindowToAcp gracefully shuts down a live CLI agent running in a
 // terminal window with a verified exact session identity, starts a persistent
@@ -98,6 +110,43 @@ func (s *muxServer) promoteWindowToAcp(
 	}
 	defer releaseReservation()
 
+	rollbackTerminalWindow := func() {
+		exited := false
+		s.mu.Lock()
+		if current := s.windowByIDLocked(oldWindowID); current == window && !current.closed {
+			current.restarting = false
+			current.closing = false
+			exited = current.exitedDuringRestart
+			current.exitedDuringRestart = false
+		}
+		s.mu.Unlock()
+		if exited {
+			s.markWindowClosedForWindow(window, oldWindowID)
+		}
+	}
+
+	// Claim the target ACP session before retiring the live terminal window so
+	// another client cannot race to start a duplicate provider for the same
+	// conversation while promotion is in flight.
+	targetAcpSessionID := promoteTargetAcpSessionID(request.ProviderID, tool, sessionID)
+	existingBridge, finishSessionClaim, claimErr := claimAcpSessionStartForPromote(
+		ctx,
+		request.ProviderID,
+		targetAcpSessionID,
+		"",
+	)
+	if claimErr != nil {
+		rollbackTerminalWindow()
+		return nil, "", "", "", claimErr
+	}
+	if finishSessionClaim != nil {
+		defer finishSessionClaim()
+	}
+	if existingBridge != nil {
+		rollbackTerminalWindow()
+		return nil, "", "", "", errors.New("this session is already open in a native ACP chat")
+	}
+
 	s.attachMu.Lock()
 	s.mu.Lock()
 	if s.closed || s.windowByIDLocked(oldWindowID) != window || window.closed {
@@ -141,7 +190,7 @@ func (s *muxServer) promoteWindowToAcp(
 		request.Command,
 		oldCwd,
 		func(bridge *acpBridge) {
-			offerAgentHandoff(bridge)
+			acpBridgeForChat(targetAcpSessionID)(bridge)
 			bridge.setOrchestratorContext(muxSession, muxSocket, "")
 			if disableChildOrchestrator {
 				bridge.setDisableChildOrchestratorMcp(true)
@@ -186,6 +235,11 @@ func (s *muxServer) promoteWindowToAcp(
 		s.updateNativeAcpSessionID(newWindow.id, bridgeID, nextSessionID)
 	}); initialSessionID != "" {
 		s.seedNativeAcpSessionID(newWindow.id, bridgeID, initialSessionID)
+	} else if validAcpSessionID(targetAcpSessionID) {
+		// Publish the pending target session immediately so a client that
+		// disconnects before receiving the promote response can still recover
+		// the intended session on reconnect.
+		s.seedNativeAcpSessionID(newWindow.id, bridgeID, targetAcpSessionID)
 	}
 	return newWindow, bridgeID, tool, sessionID, nil
 }

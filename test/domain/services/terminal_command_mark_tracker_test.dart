@@ -308,5 +308,24 @@ void main() {
       tracker.reset();
       expect(tracker.generation, greaterThan(before));
     });
+
+    test('detects typed draft via semantic input tags when CSI K detaches command anchor', () {
+      final tracker = TerminalCommandMarkTracker();
+      final terminal = createWiredTerminal(tracker)
+        ..write('\x1b]133;A\x07\$ \x1b]133;B\x07old draft');
+      expect(tracker.isAtIdlePrompt, isTrue);
+      expect(tracker.hasPendingPromptInput, isTrue);
+
+      // Move back to the command anchor column and erase to end of line.
+      // CSI K detaches the command anchor while the prompt anchor survives.
+      terminal.write('\r\x1b[2C\x1b[K');
+      expect(tracker.isAtIdlePrompt, isTrue);
+      expect(tracker.hasPendingPromptInput, isFalse);
+
+      // Typing a new draft after CSI K still writes SemanticContent.input.
+      terminal.write('new draft');
+      expect(tracker.isAtIdlePrompt, isTrue);
+      expect(tracker.hasPendingPromptInput, isTrue);
+    });
   });
 }
