@@ -177,7 +177,6 @@ TerminalPromoteEligibility evaluateTerminalPromoteEligibility({
   required TmuxWindow window,
   required bool isMonkeyMux,
   required bool serverSupportsPromoteDemote,
-  required bool isWindowsHost,
 }) {
   if (!isMonkeyMux || window.isNativeAcp) {
     return const TerminalPromoteEligibility.hidden();
@@ -201,14 +200,6 @@ TerminalPromoteEligibility evaluateTerminalPromoteEligibility({
   }
 
   final builtinProviderId = acpBuiltinProviderIdForTool(liveTool);
-
-  if (isWindowsHost) {
-    return TerminalPromoteEligibility.disabled(
-      tool: liveTool,
-      builtinProviderId: builtinProviderId,
-      disabledReason: 'Opening a live terminal agent in Native Chat is not yet supported on Windows hosts.',
-    );
-  }
 
   if (!serverSupportsPromoteDemote) {
     return TerminalPromoteEligibility.disabled(

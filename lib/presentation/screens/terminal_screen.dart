@@ -1933,7 +1933,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       window: window,
       isMonkeyMux: _activeMuxBackend == RemoteMuxBackend.monkeyMux,
       serverSupportsPromoteDemote: _serverSupportsWindowPromoteDemote,
-      isWindowsHost: session.remoteIsWindows,
     );
   }
 
@@ -11856,7 +11855,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       isMonkeyMux: true,
       serverSupportsPromoteDemote: _monkeyMuxService
           .supportsWindowPromoteDemote(session, sessionName.trim()),
-      isWindowsHost: session.remoteIsWindows,
     );
     if (!eligibility.canPromote || eligibility.builtinProviderId == null) {
       if (mounted && eligibility.disabledReason != null) {

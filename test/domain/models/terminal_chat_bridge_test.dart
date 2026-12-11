@@ -46,22 +46,18 @@ void main() {
       activeAgentSessionConfidence: AgentSessionConfidence.high,
     );
 
-    test(
-      'allows live agent with verified exact session on POSIX MonkeyMux',
-      () {
-        final result = evaluateTerminalPromoteEligibility(
-          window: exactClaudeWindow,
-          isMonkeyMux: true,
-          serverSupportsPromoteDemote: true,
-          isWindowsHost: false,
-        );
-        expect(result.canPromote, isTrue);
-        expect(result.showAction, isTrue);
-        expect(result.tool, AgentLaunchTool.claudeCode);
-        expect(result.sessionId, '11111111-1111-4111-8111-111111111111');
-        expect(result.builtinProviderId, AcpBuiltinProviderIds.claudeAgent);
-      },
-    );
+    test('allows live agent with verified exact session on MonkeyMux', () {
+      final result = evaluateTerminalPromoteEligibility(
+        window: exactClaudeWindow,
+        isMonkeyMux: true,
+        serverSupportsPromoteDemote: true,
+      );
+      expect(result.canPromote, isTrue);
+      expect(result.showAction, isTrue);
+      expect(result.tool, AgentLaunchTool.claudeCode);
+      expect(result.sessionId, '11111111-1111-4111-8111-111111111111');
+      expect(result.builtinProviderId, AcpBuiltinProviderIds.claudeAgent);
+    });
 
     test('hides action for non-MonkeyMux or native ACP windows', () {
       expect(
@@ -69,7 +65,6 @@ void main() {
           window: exactClaudeWindow,
           isMonkeyMux: false,
           serverSupportsPromoteDemote: true,
-          isWindowsHost: false,
         ).showAction,
         isFalse,
       );
@@ -86,22 +81,33 @@ void main() {
           window: nativeWindow,
           isMonkeyMux: true,
           serverSupportsPromoteDemote: true,
-          isWindowsHost: false,
         ).showAction,
         isFalse,
       );
     });
 
-    test('disables with honest message on Windows hosts', () {
+    test('allows live Windows agent window with verified exact session', () {
+      const windowsClaudeWindow = TmuxWindow(
+        index: 0,
+        id: '@1',
+        name: 'claude',
+        isActive: true,
+        currentCommand: 'claude.exe',
+        currentPath: r'C:\Users\dev\repo',
+        agentTool: AgentLaunchTool.claudeCode,
+        activeAgentSessionId: '11111111-1111-4111-8111-111111111111',
+        activeAgentSessionConfidence: AgentSessionConfidence.high,
+      );
       final result = evaluateTerminalPromoteEligibility(
-        window: exactClaudeWindow,
+        window: windowsClaudeWindow,
         isMonkeyMux: true,
         serverSupportsPromoteDemote: true,
-        isWindowsHost: true,
       );
-      expect(result.canPromote, isFalse);
+      expect(result.canPromote, isTrue);
       expect(result.showAction, isTrue);
-      expect(result.disabledReason, contains('Windows'));
+      expect(result.tool, AgentLaunchTool.claudeCode);
+      expect(result.sessionId, '11111111-1111-4111-8111-111111111111');
+      expect(result.builtinProviderId, AcpBuiltinProviderIds.claudeAgent);
     });
 
     test('disables with honest message when helper lacks capability', () {
@@ -109,7 +115,6 @@ void main() {
         window: exactClaudeWindow,
         isMonkeyMux: true,
         serverSupportsPromoteDemote: false,
-        isWindowsHost: false,
       );
       expect(result.canPromote, isFalse);
       expect(result.showAction, isTrue);
@@ -131,7 +136,6 @@ void main() {
         window: unverifiedWindow,
         isMonkeyMux: true,
         serverSupportsPromoteDemote: true,
-        isWindowsHost: false,
       );
       expect(result.canPromote, isFalse);
       expect(result.showAction, isTrue);
@@ -150,7 +154,6 @@ void main() {
         window: shellWindow,
         isMonkeyMux: true,
         serverSupportsPromoteDemote: true,
-        isWindowsHost: false,
       );
       expect(result.showAction, isFalse);
     });

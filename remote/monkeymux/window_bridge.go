@@ -24,9 +24,6 @@ func (s *muxServer) promoteWindowToAcp(
 	ctx context.Context,
 	request controlMessage,
 ) (*muxWindow, string, string, string, error) {
-	if !promoteWindowToAcpSupportedOnOS {
-		return nil, "", "", "", errors.New("promoting terminal agents to native chat is not supported on Windows hosts")
-	}
 	if err := validateAcpLaunch(request.Provider, request.Command, request.Cwd); err != nil {
 		return nil, "", "", "", err
 	}

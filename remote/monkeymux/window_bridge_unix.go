@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-const promoteWindowToAcpSupportedOnOS = true
-
 const (
 	promoteShutdownTermGrace   = 500 * time.Millisecond
 	promoteShutdownHangupGrace = 150 * time.Millisecond

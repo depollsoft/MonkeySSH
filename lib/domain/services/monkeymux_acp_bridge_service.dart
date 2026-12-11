@@ -1194,15 +1194,22 @@ final class MonkeyMuxAcpBridgeService {
       priority: SshExecPriority.normal,
       confirmInstall: confirmInstall,
     );
-    if (installation.isWindows) {
+    if (installation.isWindows &&
+        isAcpCustomProviderId(providerId) &&
+        acpWindowsCustomLaunchProblem(
+              label: providerLabel,
+              argv: launchArgv,
+              providerId: providerId,
+            ) !=
+            null) {
       throw const MonkeyMuxAcpBridgeException(
-        MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
-        'Opening a live terminal agent in Native Chat is not yet supported on Windows hosts.',
+        MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
+        'These agent arguments cannot be passed exactly on Windows.',
       );
     }
     final providerCommand = buildMonkeyMuxAcpProviderCommand(
       launchArgv,
-      isWindows: false,
+      isWindows: installation.isWindows,
       providerId: providerId,
     );
     final startedAt = DateTime.now();

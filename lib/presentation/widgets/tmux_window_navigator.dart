@@ -1997,7 +1997,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       window: window,
       isMonkeyMux: isMonkeyMux,
       serverSupportsPromoteDemote: serverSupportsPromoteDemote,
-      isWindowsHost: widget.session.remoteIsWindows,
     );
     final demoteEligibility = evaluateTerminalDemoteEligibility(
       window: window,

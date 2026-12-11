@@ -2,10 +2,8 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"net"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -153,26 +151,5 @@ func TestAttachClientClearOutputReplayForWindow(t *testing.T) {
 	client.clearOutputReplayForWindow("@2")
 	if client.suppressesReplayedOutput("@2", 1) {
 		t.Fatalf("clearing @2 should allow generation 1 on replacement @2")
-	}
-}
-
-func TestPromoteWindowToAcpRejectedOnWindows(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("windows-only host rejection check")
-	}
-	server := newMuxServer("promote-win-reject")
-	t.Cleanup(server.close)
-
-	_, _, _, _, err := server.promoteWindowToAcp(context.Background(), controlMessage{
-		ID:         "req-win",
-		Type:       "promote_window_to_acp",
-		WindowID:   "@1",
-		ProviderID: "builtin:claude-agent-acp",
-		Provider:   "Claude Code",
-		Command:    "claude-agent-acp",
-		Cwd:        t.TempDir(),
-	})
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "windows") {
-		t.Fatalf("expected clear Windows unsupported error, got %v", err)
 	}
 }

@@ -3160,7 +3160,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       window: window,
       isMonkeyMux: isMonkeyMux,
       serverSupportsPromoteDemote: serverSupportsPromoteDemote,
-      isWindowsHost: widget.session.remoteIsWindows,
     );
     final demoteEligibility = evaluateTerminalDemoteEligibility(
       window: window,
