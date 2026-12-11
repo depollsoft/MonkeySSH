@@ -457,6 +457,11 @@ final class AcpLimitExceededException extends AcpClientCapabilityException {
   const AcpLimitExceededException(super.message);
 }
 
+/// A session's roots were replaced while a path was checked against them.
+final class _WorkspaceChangedException extends AcpClientCapabilityException {
+  const _WorkspaceChangedException() : super('Workspace changed');
+}
+
 /// A state registry for user decisions that survives a transport detach.
 ///
 /// Bounded so a misbehaving or malicious agent that floods requests cannot
@@ -768,7 +773,7 @@ final class AcpClientCapabilityService {
     );
     final roots = List<String>.unmodifiable(resolved.nonNulls);
     if (!identical(requested, _allowedRootsForSession(sessionId))) {
-      throw const AcpClientCapabilityException('Workspace changed');
+      throw const _WorkspaceChangedException();
     }
     if (roots.length == resolved.length) _canonicalRoots[sessionId] = roots;
     return roots;
@@ -1981,7 +1986,36 @@ final class AcpClientCapabilityService {
     }
   }
 
+  /// How many times a path is checked again after its session's roots were
+  /// replaced during the check.
+  static const _maxWorkspaceRechecks = 2;
+
+  /// Resolves [candidate] and checks it against the roots of [sessionId].
+  ///
+  /// The roots can be replaced while the path resolves. A chat registers its
+  /// workspace just after its bridge replays a request the agent is still
+  /// waiting on, for one. The path is then checked again against the roots
+  /// now in force, so the request is neither failed nor allowed by roots that
+  /// no longer apply.
   Future<String> _validatedPath(
+    String candidate, {
+    required String sessionId,
+    required bool forWrite,
+  }) async {
+    for (var rechecks = 0; ; rechecks++) {
+      try {
+        return await _validatedPathOnce(
+          candidate,
+          sessionId: sessionId,
+          forWrite: forWrite,
+        );
+      } on _WorkspaceChangedException {
+        if (rechecks >= _maxWorkspaceRechecks) rethrow;
+      }
+    }
+  }
+
+  Future<String> _validatedPathOnce(
     String candidate, {
     required String sessionId,
     required bool forWrite,
@@ -2025,7 +2059,7 @@ final class AcpClientCapabilityService {
           policies.entries.any(
             (p) => !identical(p.value, _allowedRootsForSession(p.key)),
           )) {
-        throw const AcpClientCapabilityException('Workspace changed');
+        throw const _WorkspaceChangedException();
       }
       return resolved;
     } on AcpClientCapabilityException {

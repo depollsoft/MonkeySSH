@@ -72,6 +72,13 @@ final class AcpClient {
   final _peerPrompts = StreamController<AcpPeerPrompt>.broadcast(sync: true);
   final _peerPromptWithdrawals =
       StreamController<AcpPeerPromptWithdrawn>.broadcast(sync: true);
+  final _sharedQueues = StreamController<AcpSharedQueue>.broadcast(sync: true);
+  final _queueReplies = StreamController<AcpQueueReply>.broadcast(sync: true);
+  final _queueDone = StreamController<AcpQueueDone>.broadcast(sync: true);
+  // What the bridge last said waits for each session this client has open,
+  // with the content of the prompts it was sent.
+  final _latestSharedQueues = <String, AcpSharedQueue>{};
+  static const _maxLatestSharedQueues = 64;
   final _backgroundWorkSnapshots =
       StreamController<AcpBackgroundWorkSnapshot>.broadcast(sync: true);
   AcpBackgroundWorkSnapshot? _latestBackgroundWorkSnapshot;
@@ -185,6 +192,26 @@ final class AcpClient {
   /// announced earlier on [peerPrompts].
   Stream<AcpPeerPromptWithdrawn> get peerPromptWithdrawals =>
       _peerPromptWithdrawals.stream;
+
+  /// The prompts waiting in a session's queue on the bridge, each time the
+  /// bridge says (`monkeyssh/queue`). The bridge sends a prompt's content
+  /// once, so each queue here carries the content this client has been sent,
+  /// and none for a prompt whose content only its sender has.
+  Stream<AcpSharedQueue> get sharedQueues => _sharedQueues.stream;
+
+  /// What the bridge last said waits for [sessionId], or `null` when it has
+  /// not said. A chat that starts listening to [sharedQueues] after the
+  /// bridge said so reads it here.
+  AcpSharedQueue? sharedQueueFor(String sessionId) =>
+      _latestSharedQueues[sessionId];
+
+  /// The bridge's answers to this client's changes to a queue
+  /// (`monkeyssh/queue/reply`).
+  Stream<AcpQueueReply> get queueReplies => _queueReplies.stream;
+
+  /// How the turns of the prompts the bridge sent from a queue ended
+  /// (`monkeyssh/queue/done`).
+  Stream<AcpQueueDone> get queueDone => _queueDone.stream;
 
   /// Live background-work snapshots primed by a running MonkeyMux bridge on
   /// attach (`monkeyssh/background_work/snapshot`).
@@ -1126,6 +1153,9 @@ final class AcpClient {
     await _hostPrompts.close();
     await _peerPrompts.close();
     await _peerPromptWithdrawals.close();
+    await _sharedQueues.close();
+    await _queueReplies.close();
+    await _queueDone.close();
     await _backgroundWorkSnapshots.close();
     await _sessionSetups.close();
     await _authStatusUpdates.close();
@@ -1204,6 +1234,47 @@ final class AcpClient {
             ? null
             : AcpPeerPromptWithdrawn.tryFromJson(params);
         if (withdrawn != null) _peerPromptWithdrawals.add(withdrawn);
+        return;
+      case kAcpQueueMethod:
+        final params = AcpJson.object(notification.params);
+        final told = params == null ? null : AcpSharedQueue.tryFromJson(params);
+        if (told == null) return;
+        // A prompt comes with its content once. Later it is named alone.
+        final known = {
+          for (final prompt
+              in _latestSharedQueues[told.sessionId]?.prompts ??
+                  const <AcpSharedQueuedPrompt>[])
+            if (prompt.content != null) (prompt.id, prompt.revision): prompt,
+        };
+        final queue = AcpSharedQueue(
+          sessionId: told.sessionId,
+          prompts: [
+            for (final prompt in told.prompts)
+              if (prompt.content == null &&
+                  known[(prompt.id, prompt.revision)]?.content != null)
+                prompt.withContent(
+                  known[(prompt.id, prompt.revision)]!.content!,
+                )
+              else
+                prompt,
+          ],
+        );
+        _latestSharedQueues.remove(queue.sessionId);
+        while (_latestSharedQueues.length >= _maxLatestSharedQueues) {
+          _latestSharedQueues.remove(_latestSharedQueues.keys.first);
+        }
+        _latestSharedQueues[queue.sessionId] = queue;
+        _sharedQueues.add(queue);
+        return;
+      case kAcpQueueReplyMethod:
+        final params = AcpJson.object(notification.params);
+        final reply = params == null ? null : AcpQueueReply.tryFromJson(params);
+        if (reply != null) _queueReplies.add(reply);
+        return;
+      case kAcpQueueDoneMethod:
+        final params = AcpJson.object(notification.params);
+        final done = params == null ? null : AcpQueueDone.tryFromJson(params);
+        if (done != null) _queueDone.add(done);
         return;
       case kAcpPeerRequestResolvedMethod:
         final requestId = AcpJson.object(notification.params)?['requestId'];

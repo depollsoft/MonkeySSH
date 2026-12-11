@@ -31,6 +31,7 @@ import '../../domain/services/remote_file_service.dart'
 import '../screens/sftp_browser_logic.dart'
     show isPreviewableImageFileName, isSvgFileName;
 import '../widgets/syntax_highlight_language.dart';
+import 'acp_provider_chat_adapter.dart' show copilotFusionModelId;
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
 import 'acp_tool_presentation_mapper.dart';
@@ -338,7 +339,13 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
     );
   }
 
-  final usage = _mapUsage(state.usage, lastTurnUsage: state.lastTurnUsage);
+  final usage = _mapUsage(
+    state.usage,
+    lastTurnUsage: state.lastTurnUsage,
+    modelLabel: state.usage != null || state.lastTurnUsage != null
+        ? runtimeResolver.rootUsageModelLabel
+        : null,
+  );
   if (usage != null) {
     entries.add(AcpUsageEntry(id: 'usage', usage: usage));
   }
@@ -1123,6 +1130,29 @@ final class _SubagentRuntimeResolver {
   final Map<String, _ResolvedSubagentRuntime> _resolvedByChildId =
       <String, _ResolvedSubagentRuntime>{};
 
+  String? get rootUsageModelLabel {
+    final root = _ensureRootInfo().root;
+    if (_state.key.providerId == kAgentAnyProviderId) {
+      return acpSubagentRuntimeText(
+        agentLabel: root.agentLabel,
+        modelLabel: root.modelLabel,
+      );
+    }
+    return root.modelLabel;
+  }
+
+  static String? _normalizeProviderModelLabel(
+    String? providerId,
+    String rawId,
+    String? resolved,
+  ) {
+    if (providerId == AcpBuiltinProviderIds.copilotCli &&
+        rawId.trim() == copilotFusionModelId) {
+      return 'Copilot Fusion';
+    }
+    return resolved;
+  }
+
   ({
     _ResolvedSubagentRuntime root,
     Map<String, String> modelNamesById,
@@ -1183,6 +1213,11 @@ final class _SubagentRuntimeResolver {
         if (activeModelLabel == null && rawModelPart.isNotEmpty) {
           activeModelLabel = rawModelPart;
         }
+        activeModelLabel = _normalizeProviderModelLabel(
+          activeProviderId,
+          rawModelPart,
+          activeModelLabel,
+        );
         break;
       }
       return _rootInfo = (
@@ -1197,25 +1232,35 @@ final class _SubagentRuntimeResolver {
     }
 
     String? currentModelLabel;
+    d.AcpSelectConfigOption? modelOption;
     for (final option in _state.configOptions) {
       if (option is! d.AcpSelectConfigOption) continue;
       final category = (option.category ?? '').trim().toLowerCase();
-      final id = option.id.trim().toLowerCase();
-      if (category != 'model' && id != 'model') continue;
-      for (final item in option.options) {
+      if (category == 'model') {
+        modelOption = option;
+        break;
+      }
+      if (modelOption == null && option.id.trim().toLowerCase() == 'model') {
+        modelOption = option;
+      }
+    }
+    if (modelOption != null) {
+      for (final item in modelOption.options) {
         recordModel(item.value, item.name);
       }
-      for (final group in option.groups) {
+      for (final group in modelOption.groups) {
         for (final item in group.options) {
           recordModel(item.value, item.name);
         }
       }
-      final current = option.currentValue.trim();
+      final current = modelOption.currentValue.trim();
       if (current.isNotEmpty) {
-        currentModelLabel =
-            byId[current] ?? byLowerId[current.toLowerCase()] ?? current;
+        currentModelLabel = _normalizeProviderModelLabel(
+          _state.key.providerId,
+          current,
+          byId[current] ?? byLowerId[current.toLowerCase()] ?? current,
+        );
       }
-      break;
     }
 
     final legacyModels = _state.modelState;
@@ -1226,8 +1271,11 @@ final class _SubagentRuntimeResolver {
       if (currentModelLabel == null) {
         final current = legacyModels.currentModelId.trim();
         if (current.isNotEmpty) {
-          currentModelLabel =
-              byId[current] ?? byLowerId[current.toLowerCase()] ?? current;
+          currentModelLabel = _normalizeProviderModelLabel(
+            _state.key.providerId,
+            current,
+            byId[current] ?? byLowerId[current.toLowerCase()] ?? current,
+          );
         }
       }
     }
@@ -3635,7 +3683,11 @@ AcpPlanPriority? _mapPlanPriority(d.AcpPlanPriority priority) =>
       _ => null,
     };
 
-AcpUsage? _mapUsage(d.AcpUsageUpdate? usage, {d.AcpTokenUsage? lastTurnUsage}) {
+AcpUsage? _mapUsage(
+  d.AcpUsageUpdate? usage, {
+  d.AcpTokenUsage? lastTurnUsage,
+  String? modelLabel,
+}) {
   final window = usage != null && usage.size >= 0 ? usage.size : null;
   final used = usage != null && usage.used >= 0 ? usage.used : null;
   final cost = usage?.extensions['cost'];
@@ -3670,6 +3722,7 @@ AcpUsage? _mapUsage(d.AcpUsageUpdate? usage, {d.AcpTokenUsage? lastTurnUsage}) {
           lastTurnUsage!.cachedWriteTokens! >= 0
       ? lastTurnUsage.cachedWriteTokens
       : null;
+  final trimmedModel = modelLabel?.trim();
   final mapped = AcpUsage(
     contextWindow: window,
     contextUsedTokens: used,
@@ -3681,6 +3734,9 @@ AcpUsage? _mapUsage(d.AcpUsageUpdate? usage, {d.AcpTokenUsage? lastTurnUsage}) {
     thoughtTokens: thought,
     cachedReadTokens: cachedRead,
     cachedWriteTokens: cachedWrite,
+    modelLabel: trimmedModel != null && trimmedModel.isNotEmpty
+        ? trimmedModel
+        : null,
   );
   return mapped.hasData ? mapped : null;
 }

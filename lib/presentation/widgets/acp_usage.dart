@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 
@@ -87,6 +88,42 @@ class AcpUsageView extends StatelessWidget {
     return 'Last turn: ${parts.join(' · ')}';
   }
 
+  Widget _buildModelBadge(
+    ThemeData theme,
+    ColorScheme scheme,
+    TextStyle labelStyle,
+    String model,
+  ) {
+    final fill = theme.brightness == Brightness.dark
+        ? scheme.surfaceContainerHighest
+        : scheme.surfaceContainerHigh;
+    final foreground = legibleColor(scheme.onSurfaceVariant, background: fill);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: fill,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(
+            alpha: theme.brightness == Brightness.dark ? 0.5 : 0.75,
+          ),
+          width: 0.5,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+        child: Text(
+          model,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: labelStyle.copyWith(
+            color: foreground,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!usage.hasData) {
@@ -107,7 +144,10 @@ class AcpUsageView extends StatelessWidget {
     final cost = _formatCost(context);
     final fraction = usage.contextFraction;
     final turnSummary = _formatTurnSummary();
-    final hasPrimaryRow = usage.hasContextData || cost != null;
+    final rawModel = usage.modelLabel?.trim();
+    final model = rawModel != null && rawModel.isNotEmpty ? rawModel : null;
+    final hasLeadingMetrics = stats.isNotEmpty || fraction != null;
+    final hasPrimaryRow = usage.hasContextData || cost != null || model != null;
 
     if (!hasPrimaryRow && turnSummary == null) {
       return const SizedBox.shrink();
@@ -128,6 +168,7 @@ class AcpUsageView extends StatelessWidget {
 
     final semanticParts = <String>[
       'Usage',
+      if (model != null) 'model $model',
       if (cost != null) 'session cost $cost',
       if (fraction != null) 'context ${(fraction * 100).round()} percent',
       ?turnSummary,
@@ -135,44 +176,70 @@ class AcpUsageView extends StatelessWidget {
 
     Widget? primaryRow;
     if (hasPrimaryRow) {
-      final contextDetails = <Widget>[
-        Icon(
-          Icons.data_usage_rounded,
-          size: 13,
-          color: scheme.onSurfaceVariant,
-        ),
-        if (stats.isNotEmpty) Text(stats, style: labelStyle),
-        if (fraction != null) ...[
-          SizedBox(
-            width: 48,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                value: fraction,
-                minHeight: 4,
-                backgroundColor: scheme.outlineVariant,
-                valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+      final icon = Icon(
+        Icons.data_usage_rounded,
+        size: 13,
+        color: scheme.onSurfaceVariant,
+      );
+      final trailingItems = <Widget>[
+        if (cost != null) Text(cost, style: labelStyle),
+        if (model != null) _buildModelBadge(theme, scheme, labelStyle, model),
+      ];
+      final Widget leadingCluster;
+      if (hasLeadingMetrics) {
+        final contextDetails = <Widget>[
+          icon,
+          if (stats.isNotEmpty) Text(stats, style: labelStyle),
+          if (fraction != null) ...[
+            SizedBox(
+              width: 48,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: LinearProgressIndicator(
+                  value: fraction,
+                  minHeight: 4,
+                  backgroundColor: scheme.outlineVariant,
+                  valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
+                ),
               ),
             ),
-          ),
-          Text('${(fraction * 100).round()}%', style: labelStyle),
-        ],
-      ];
-      if (cost == null && trailing != null) {
-        contextDetails.last = withTrailing(contextDetails.last);
+            Text('${(fraction * 100).round()}%', style: labelStyle),
+          ],
+        ];
+        if (trailingItems.isEmpty && trailing != null) {
+          contextDetails.last = withTrailing(contextDetails.last);
+        }
+        leadingCluster = Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: FluttyTheme.spacingXs,
+          children: contextDetails,
+        );
+      } else if (trailingItems.isNotEmpty) {
+        final first = trailingItems.removeAt(0);
+        final leadingDetail = trailingItems.isEmpty && trailing != null
+            ? withTrailing(first)
+            : first;
+        leadingCluster = Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: FluttyTheme.spacingXs,
+          children: [
+            icon,
+            Flexible(child: leadingDetail),
+          ],
+        );
+      } else {
+        leadingCluster = trailing != null ? withTrailing(icon) : icon;
       }
+
+      if (trailingItems.isNotEmpty && trailing != null) {
+        trailingItems.last = withTrailing(trailingItems.last);
+      }
+
       primaryRow = Wrap(
         crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: FluttyTheme.spacingMd,
+        spacing: FluttyTheme.spacingSm,
         runSpacing: FluttyTheme.spacingXs,
-        children: [
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: FluttyTheme.spacingXs,
-            children: contextDetails,
-          ),
-          if (cost != null) withTrailing(Text(cost, style: labelStyle)),
-        ],
+        children: [leadingCluster, ...trailingItems],
       );
     }
 
@@ -181,7 +248,7 @@ class AcpUsageView extends StatelessWidget {
       content = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
-        spacing: 2,
+        spacing: FluttyTheme.spacingXs,
         children: [
           primaryRow,
           Text(turnSummary, style: labelStyle),

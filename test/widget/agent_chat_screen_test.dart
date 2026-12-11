@@ -4599,6 +4599,104 @@ void main() {
     expect(cursor, findsNothing);
   });
 
+  testWidgets(
+    'usage indicator shows active model and updates on model change',
+    (tester) async {
+      final session = fakeAcpSession(
+        configOptions: const [
+          AcpSelectConfigOption(
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            currentValue: 'claude-opus-4-6',
+            options: [
+              AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+              AcpConfigValue(
+                value: 'claude-sonnet-4-6',
+                name: 'Claude Sonnet 4.6',
+              ),
+            ],
+          ),
+        ],
+        timeline: AcpTimeline(
+          entries: [
+            AcpMessageEntry(
+              order: 0,
+              role: AcpMessageRole.user,
+              content: const [AcpTextContent('Check status')],
+            ),
+            AcpMessageEntry(
+              order: 1,
+              role: AcpMessageRole.agent,
+              content: const [AcpTextContent('All green.')],
+            ),
+          ],
+        ),
+      ).copyWith(usage: const AcpUsageUpdate(used: 667000, size: 872000));
+      final manager = FakeAcpSessionManager(sessions: [session]);
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('667k / 872k context'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('Claude Opus 4.6'),
+        ),
+        findsOneWidget,
+      );
+
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(
+              configOptions: const [
+                AcpSelectConfigOption(
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  currentValue: 'claude-sonnet-4-6',
+                  options: [
+                    AcpConfigValue(
+                      value: 'claude-opus-4-6',
+                      name: 'Claude Opus 4.6',
+                    ),
+                    AcpConfigValue(
+                      value: 'claude-sonnet-4-6',
+                      name: 'Claude Sonnet 4.6',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('Claude Sonnet 4.6'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AcpUsageView),
+          matching: find.text('Claude Opus 4.6'),
+        ),
+        findsNothing,
+      );
+    },
+  );
+
   testWidgets('sticky prompt tap escapes live auto-scroll', (tester) async {
     final entries = <AcpTimelineEntry>[
       AcpMessageEntry(

@@ -85,6 +85,24 @@ void registerAcpTimelineTests() {
 
       test('empty usage has no data', () {
         expect(const AcpUsage().hasData, isFalse);
+        expect(const AcpUsage(modelLabel: 'Claude Opus 4.6').hasData, isFalse);
+      });
+
+      test('includes modelLabel in value equality', () {
+        expect(
+          const AcpUsage(
+            contextWindow: 1000,
+            contextUsedTokens: 250,
+            modelLabel: 'Claude Opus 4.6',
+          ),
+          isNot(
+            const AcpUsage(
+              contextWindow: 1000,
+              contextUsedTokens: 250,
+              modelLabel: 'GPT-5.4',
+            ),
+          ),
+        );
       });
     });
 

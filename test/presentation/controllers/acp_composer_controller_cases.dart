@@ -9,6 +9,7 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
@@ -118,6 +119,26 @@ class _HeldPromptsAcpSessionManager extends RecordingAcpSessionManager {
     final turn = Completer<AcpPromptResult>();
     turns.add(turn);
     return turn.future;
+  }
+}
+
+/// A session that sends an edited prompt as soon as the edit is saved, and
+/// says so before the save returns.
+class _SendsOnReplaceManager extends QueuedAcpSessionManager {
+  void Function()? onReplaced;
+
+  @override
+  bool replaceQueuedPrompt(
+    AcpSessionKey key,
+    String localMessageId,
+    List<AcpContentBlock> content,
+  ) {
+    final replaced = super.replaceQueuedPrompt(key, localMessageId, content);
+    if (replaced) {
+      queued.remove(localMessageId);
+      onReplaced?.call();
+    }
+    return replaced;
   }
 }
 
@@ -1684,6 +1705,24 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(controller.text, 'B\n\nC');
       });
 
+      test('a prompt left in the host\'s queue when its chat closed does '
+          'not come back', () async {
+        final manager = RecordingAcpSessionManager();
+        final gate = Completer<void>();
+        manager
+          ..promptGate = gate
+          ..throwOnPrompt = const AcpPromptStaysQueuedException();
+        final controller = _controller(manager)..setText('B');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        gate.complete();
+        await Future<void>.delayed(Duration.zero);
+        // The host still sends it: restoring it would send it twice.
+        expect(controller.text, isEmpty);
+        expect(controller.error, isNull);
+        expect(controller.turnRecovery, isNull);
+      });
+
       test('a prompt refused at once still comes back after an earlier one '
           'refused later', () async {
         final manager = RecordingAcpSessionManager();
@@ -2292,6 +2331,240 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(controller.text, 'edited after reopen\n\nstashed draft');
         expect(controller.error?.message, contains('Another device'));
         expect(controller.canRetryFailedPrompt, isFalse);
+      });
+
+      // The session as it is once the host has sent the queued prompt
+      // [messageId]: in the conversation, no longer waiting.
+      AcpSessionState sent(String messageId, String text) =>
+          _session(promptStatus: AcpPromptStatus.streaming).copyWith(
+            timeline: AcpTimeline(
+              entries: [
+                AcpMessageEntry(
+                  role: AcpMessageRole.user,
+                  order: 0,
+                  messageId: messageId,
+                  content: [AcpTextContent(text)],
+                ),
+              ],
+            ),
+          );
+
+      test('a queued prompt the host sent while it was open here leaves '
+          'edit mode, and what the user changed stays in the draft', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        controller.setText('my draft');
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        // Nothing has been sent yet: the prompt still waits.
+        controller
+          ..setText('queued one, changed')
+          ..updateSession(
+            _session(promptStatus: AcpPromptStatus.streaming).copyWith(
+              editingQueuedMessageId: queuedId,
+              timeline: AcpTimeline(
+                // The turn it waits behind.
+                entries: [
+                  AcpMessageEntry(
+                    role: AcpMessageRole.user,
+                    order: 0,
+                    messageId: 'monkeyssh-user-earlier',
+                    content: const [AcpTextContent('earlier')],
+                  ),
+                ],
+                queuedPrompts: [
+                  AcpMessageEntry(
+                    role: AcpMessageRole.user,
+                    order: 0,
+                    messageId: queuedId,
+                    queued: true,
+                    content: const [AcpTextContent('queued one')],
+                  ),
+                ],
+              ),
+            ),
+          );
+        expect(controller.isEditingQueuedPrompt, isTrue);
+        expect(controller.text, 'queued one, changed');
+
+        manager
+          ..queued.remove(queuedId)
+          ..editingId = null;
+        controller.updateSession(sent(queuedId, 'queued one'));
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'queued one, changed\n\nmy draft');
+        expect(controller.error?.message, contains('could no longer'));
+
+        // The edit is a draft like any other: sending it queues a new
+        // prompt, and replaces nothing.
+        expect(await controller.send(), isTrue);
+        expect(manager.replacements, isEmpty);
+        expect(
+          (manager.prompts.last.single as AcpTextContent).text,
+          'queued one, changed\n\nmy draft',
+        );
+      });
+
+      test('a queued prompt the host sent while it was open here, and that '
+          'the user had not changed, is not kept as a draft', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        controller.setText('my draft');
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        manager
+          ..queued.remove(queuedId)
+          ..editingId = null;
+        controller.updateSession(sent(queuedId, 'queued one'));
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'my draft');
+        expect(controller.error, isNull);
+      });
+
+      test('a prompt queued on another device, sent by the host while it '
+          'was open here, leaves what the user changed in the draft', () async {
+        final manager = QueuedAcpSessionManager();
+        const externalId = 'monkeyssh-user-q-elsewhere';
+        manager.queued[externalId] = (
+          content: const [AcpTextContent('from the other device')],
+          completer: Completer<AcpPromptResult>(),
+        );
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('my draft');
+        addTearDown(controller.dispose);
+
+        expect(controller.beginEditingQueuedPrompt(externalId), isTrue);
+        controller.setText('from the other device, changed');
+        manager
+          ..queued.remove(externalId)
+          ..editingId = null;
+        controller.updateSession(sent(externalId, 'from the other device'));
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'from the other device, changed\n\nmy draft');
+        expect(controller.error?.message, contains('could no longer'));
+      });
+
+      test('saving an edit to a prompt that was sent meanwhile keeps the '
+          'edit as a draft', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        controller.setText('my draft');
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller.setText('queued one, changed');
+        // Sent, and the session has yet to say so.
+        manager.queued.remove(queuedId);
+
+        expect(await controller.send(), isFalse);
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'queued one, changed\n\nmy draft');
+        expect(controller.error?.message, contains('could no longer'));
+        expect(manager.replacements, isEmpty);
+      });
+
+      test('an edit the session sends as it is saved is not taken for a '
+          'prompt sent before the edit', () async {
+        final manager = _SendsOnReplaceManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        controller.setText('my draft');
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller.setText('queued one, changed');
+        manager.onReplaced = () =>
+            controller.updateSession(sent(queuedId, 'queued one, changed'));
+
+        expect(await controller.send(), isTrue);
+        expect(manager.replacements, hasLength(1));
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'my draft');
+        expect(controller.error, isNull);
+
+        // The same of a prompt this composer did not queue.
+        const externalId = 'monkeyssh-user-q-elsewhere';
+        manager.queued[externalId] = (
+          content: const [AcpTextContent('from the other device')],
+          completer: Completer<AcpPromptResult>(),
+        );
+        expect(controller.beginEditingQueuedPrompt(externalId), isTrue);
+        controller.setText('from the other device, changed');
+        manager.onReplaced = () => controller.updateSession(
+          sent(externalId, 'from the other device, changed'),
+        );
+        expect(await controller.send(), isTrue);
+        expect(manager.replacements, hasLength(2));
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'my draft');
+        expect(controller.error, isNull);
+
+        // A save that is over no longer stands in the way: the host sends
+        // the next prompt while it is open.
+        manager.onReplaced = null;
+        controller.setText('queued three');
+        expect(await controller.send(), isTrue);
+        final thirdId = manager.queued.keys.single;
+        expect(controller.beginEditingQueuedPrompt(thirdId), isTrue);
+        controller.setText('queued three, changed');
+        manager.queued.remove(thirdId);
+        controller.updateSession(sent(thirdId, 'queued three'));
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'queued three, changed');
+      });
+
+      test('a file added to a queued prompt the host then sent stays in the '
+          'draft with it', () async {
+        final manager = QueuedAcpSessionManager();
+        final controller = _controller(
+          manager,
+          session: _session(promptStatus: AcpPromptStatus.streaming),
+        )..setText('queued one');
+        addTearDown(controller.dispose);
+        expect(await controller.send(), isTrue);
+        final queuedId = manager.queued.keys.single;
+
+        expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
+        controller.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'report.bin',
+            bytes: Uint8List.fromList([1, 2, 3, 4]),
+            mimeType: 'application/octet-stream',
+          ),
+        );
+        manager.queued.remove(queuedId);
+        controller.updateSession(sent(queuedId, 'queued one'));
+
+        expect(controller.isEditingQueuedPrompt, isFalse);
+        expect(controller.text, 'queued one');
+        expect(controller.attachments.map((a) => a.name), ['report.bin']);
+        expect(controller.error?.message, contains('could no longer'));
       });
     });
   });

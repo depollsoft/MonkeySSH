@@ -283,6 +283,110 @@ func TestRequestAcpBridgeStopFailsWhenLifetimeCannotBeChecked(t *testing.T) {
 	}
 }
 
+// A client that started a bridge for a session and then gave it up stops it.
+// Another device may have been answered with that bridge meanwhile, and its
+// agent is not the first client's to stop.
+func TestStopAcpBridgeIfUnattachedSparesABridgeWithAClient(t *testing.T) {
+	bridge, cleanup := startTestAcpBridge(t, "cat")
+	defer cleanup()
+	previousWait, previousRetry := acpStopUnattachedWait, acpStopUnattachedRetry
+	acpStopUnattachedWait, acpStopUnattachedRetry = 300*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { acpStopUnattachedWait, acpStopUnattachedRetry = previousWait, previousRetry })
+	attach := func() net.Conn {
+		t.Helper()
+		conn, err := dialAcpBridge(bridge.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAcpWireFrame(conn, acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     "hello",
+			BridgeID: bridge.id,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if hello := readTestAcpFrame(t, bufio.NewReader(conn), conn); hello.Type != "hello" {
+			t.Fatalf("attach hello = %#v", hello)
+		}
+		return conn
+	}
+
+	other := attach()
+	defer other.Close()
+	started := time.Now()
+	stopping, err := stopAcpBridgeIfUnattached(bridge.id)
+	if err != nil || stopping {
+		t.Fatalf("stop with a client attached = %v, %v, want the bridge spared", stopping, err)
+	}
+	if waited := time.Since(started); waited < acpStopUnattachedWait {
+		t.Fatalf("gave up after %v, want the client waited for", waited)
+	}
+	if info := bridge.snapshot(); info.State != "running" || info.ClientCount != 1 {
+		t.Fatalf("bridge = %s with %d clients, want it running for its client", info.State, info.ClientCount)
+	}
+
+	// The command the app runs says so.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cli := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAcpStopCommandReportsExitedBridgesStopping$")
+	cli.Env = append(os.Environ(), "MONKEYMUX_ACP_STOP_CLI_BRIDGE="+bridge.id,
+		"MONKEYMUX_ACP_STOP_CLI_FLAG=--unattached")
+	if stdout, err := cli.Output(); err != nil || !strings.Contains(string(stdout), `"type":"in_use"`) ||
+		!strings.Contains(string(stdout), bridge.id) {
+		t.Fatalf("acp stop --unattached = %v, stdout %q; want in_use", err, stdout)
+	}
+	if info := bridge.snapshot(); info.State != "running" || info.ClientCount != 1 {
+		t.Fatalf("bridge = %s with %d clients after the command, want it running", info.State, info.ClientCount)
+	}
+
+	// The asking client's own connection closes while the stop waits.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = other.Close()
+	}()
+	stopping, err = stopAcpBridgeIfUnattached(bridge.id)
+	if err != nil || !stopping {
+		t.Fatalf("stop once the client left = %v, %v, want the bridge stopped", stopping, err)
+	}
+	select {
+	case <-bridge.done:
+	case <-time.After(time.Second):
+		t.Fatal("the bridge did not stop")
+	}
+	// With no client, the bridge counts as stopped from the moment it is
+	// asked: a client that attaches before the stop has run does not find
+	// an agent that is about to be taken from it.
+	idle := newTestAcpBridge()
+	clock := newTestLeaseClock(idle)
+	// A start was answered with it, and that device has yet to attach.
+	if !idle.expectClient() || idle.claimUnattachedStop() || idle.snapshot().State != "running" {
+		t.Fatalf("a bridge a start was answered with is %s, want it spared", idle.snapshot().State)
+	}
+	clock.Advance(acpExpectedClientGrace - time.Second)
+	if idle.claimUnattachedStop() {
+		t.Fatal("the bridge stopped before the expected client could attach")
+	}
+	// It never came.
+	clock.Advance(time.Second)
+	if !idle.claimUnattachedStop() || idle.snapshot().State != "stopped" {
+		t.Fatalf("an unattached bridge asked to stop is %s, want stopped", idle.snapshot().State)
+	}
+	// A start is not answered with a bridge that is stopping. One from
+	// before it could be asked still runs the session.
+	if idle.expectClient() {
+		t.Fatal("a stopping bridge took a client")
+	}
+	for answer, want := range map[string]bool{"expecting": true, "stopping": false, "error": true} {
+		if got := acpBridgeExpectsClient(acpWireMessage{Type: answer}); got != want {
+			t.Errorf("a bridge that answers %q can be joined = %v, want %v", answer, got, want)
+		}
+	}
+	// Nothing is left to stop, which is no failure.
+	if stopping, err := stopAcpBridgeIfUnattached(bridge.id); err != nil || !stopping {
+		t.Fatalf("stop of a stopped bridge = %v, %v, want it reported stopping", stopping, err)
+	}
+}
+
 func TestServeAcpBridgeHoldsItsLifetimeUntilStopped(t *testing.T) {
 	bridge, cleanup := startTestAcpBridge(t, "cat")
 	socket, err := acpSocketPath(bridge.id)
@@ -342,7 +446,11 @@ func TestGCJudgesRefusingBridgeSocketsByLifetime(t *testing.T) {
 // session can never be closed.
 func TestAcpStopCommandReportsExitedBridgesStopping(t *testing.T) {
 	if id, ok := os.LookupEnv("MONKEYMUX_ACP_STOP_CLI_BRIDGE"); ok {
-		acpCommand([]string{"stop", id})
+		args := []string{"stop", id}
+		if flag := os.Getenv("MONKEYMUX_ACP_STOP_CLI_FLAG"); flag != "" {
+			args = []string{"stop", flag, id}
+		}
+		acpCommand(args)
 		os.Exit(0)
 	}
 	runtimeRoot := shortUnixSocketDir(t)
@@ -367,15 +475,23 @@ func TestAcpStopCommandReportsExitedBridgesStopping(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	run := func(runtimeDir, id string) (string, error) {
+	runWith := func(runtimeDir, id string, flag string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAcpStopCommandReportsExitedBridgesStopping$")
-		cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir, "MONKEYMUX_ACP_STOP_CLI_BRIDGE="+id)
+		cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir, "MONKEYMUX_ACP_STOP_CLI_BRIDGE="+id,
+			"MONKEYMUX_ACP_STOP_CLI_FLAG="+flag)
 		var stdout bytes.Buffer
 		cmd.Stdout = &stdout
 		err := cmd.Run()
 		return stdout.String(), err
+	}
+	run := func(runtimeDir, id string) (string, error) { return runWith(runtimeDir, id, "") }
+
+	// A stop that spares an attached client finds nothing to spare either.
+	if stdout, err := runWith(runtimeRoot, missingID, "--unattached"); err != nil ||
+		!strings.Contains(stdout, `"type":"stopping"`) || !strings.Contains(stdout, missingID) {
+		t.Fatalf("acp stop --unattached = %v, stdout %q; want stopping", err, stdout)
 	}
 
 	for _, id := range []string{missingID, abandonedID} {
@@ -667,6 +783,148 @@ func TestRequestAcpBridgeStopAndWaitPreservesStatusFailures(t *testing.T) {
 				t.Fatalf("retry after bridge disappeared: %v", err)
 			}
 		})
+	}
+}
+
+func TestCloseNativeWindowPreservesRetryableWindowOnStopReplyFailures(t *testing.T) {
+	previousTimeout := acpRequestTimeout
+	acpRequestTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { acpRequestTimeout = previousTimeout })
+
+	for _, response := range []string{
+		"",
+		"invalid\n",
+		`{"version":1,"type":"error","error":"refused"}` + "\n",
+		`{"version":1,"type":"status"}` + "\n",
+		`{"version":2,"type":"stopping"}` + "\n",
+		`{"version":1,"type":"stopping","bridgeId":"00000000000000000000000000000000"}` + "\n",
+	} {
+		t.Run(response, func(t *testing.T) {
+			t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+			bridge := newTestAcpBridge()
+			socket, err := acpSocketPath(bridge.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, err := net.Listen("unix", socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
+					message, err := readAcpWireFrame(bufio.NewReader(conn))
+					if err == nil && message.Command == "stop" {
+						if response == "" {
+							_, _ = io.Copy(io.Discard, conn)
+						} else {
+							_, _ = io.WriteString(conn, response)
+						}
+					}
+					_ = conn.Close()
+				}
+			}()
+			server := newMuxServer("test")
+			server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
+			server.activeID = "@1"
+
+			started := time.Now()
+			shutdown, err := server.closeWindow("@1")
+			if err == nil {
+				t.Fatal("bad stop reply was treated as successful shutdown")
+			}
+			if shutdown || server.windows[0].closed || server.windows[0].closing {
+				t.Fatal("bad stop reply did not preserve a retryable window")
+			}
+			if response == "" {
+				var timeout net.Error
+				if !errors.As(err, &timeout) || !timeout.Timeout() {
+					t.Fatalf("stop error = %v, want preserved timeout", err)
+				}
+			}
+			if response == "invalid\n" {
+				var syntax *json.SyntaxError
+				if !errors.As(err, &syntax) {
+					t.Fatalf("stop error = %v, want preserved JSON error", err)
+				}
+			}
+			if time.Since(started) > acpRequestTimeout+time.Second {
+				t.Error("stop request exceeded its deadline")
+			}
+
+			_ = listener.Close()
+			<-done
+			if _, err := server.closeWindow("@1"); err != nil {
+				t.Fatalf("retry after bridge disappeared: %v", err)
+			}
+		})
+	}
+}
+
+func TestCloseNativeWindowWaitsForLegacyBridgeWithoutAsyncStopCapability(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	previousWait := acpStopWaitTimeout
+	acpStopWaitTimeout = 2 * time.Second
+	t.Cleanup(func() { acpStopWaitTimeout = previousWait })
+
+	bridge := newTestAcpBridge()
+	socket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := holdAcpBridgeLifetime(socket)
+	var released atomic.Bool
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			release()
+			return
+		}
+		message, readErr := readAcpWireFrame(bufio.NewReader(conn))
+		if readErr == nil && message.Command == "stop" {
+			// Simulate a 0.1.303 bridge: acknowledges "stopping" without
+			// advertising async_stop, then finishes shutdown later.
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version:  acpBridgeProtocolVersion,
+				Type:     "stopping",
+				BridgeID: bridge.id,
+			})
+		}
+		_ = conn.Close()
+		_ = listener.Close()
+		_ = os.Remove(socket)
+		time.Sleep(150 * time.Millisecond)
+		released.Store(true)
+		release()
+	}()
+
+	server := newMuxServer("legacy-upgrade")
+	server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
+	server.activeID = "@1"
+
+	if _, err := server.closeWindow("@1"); err != nil {
+		t.Fatalf("closeWindow on legacy bridge = %v, want nil after exit", err)
+	}
+	if !released.Load() {
+		t.Fatal("closeWindow retired a legacy bridge before its lifetime lock released")
 	}
 }
 

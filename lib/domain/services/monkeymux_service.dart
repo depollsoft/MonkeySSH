@@ -653,6 +653,21 @@ class MonkeyMuxService
     return _startWindowListRequest(session, sessionName, key);
   }
 
+  /// Returns the latest server-confirmed window list and its monotonic update
+  /// version for [sessionName], or `null` before any confirmed list arrives.
+  ({int version, List<TmuxWindow> windows})? confirmedWindowSnapshot(
+    SshSession session,
+    String sessionName,
+  ) {
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final state = _states[key];
+    final confirmed = state?.layoutController.confirmedWindows;
+    if (state == null || confirmed == null) {
+      return null;
+    }
+    return (version: state.confirmedWindowListVersion, windows: confirmed);
+  }
+
   /// Fetches a new window snapshot without reusing an older in-flight request.
   ///
   /// If another list request is running, this waits for it to finish and then
@@ -2282,6 +2297,9 @@ class MonkeyMuxService
   /// When [replaceBridgeId] is provided, verifies that the active workspace
   /// control channel is attached and advertises `window-restart-v1` before
   /// requesting in-place replacement.
+  ///
+  /// [resumeSessionId] names the session the agent is started to load, so
+  /// the server can answer with the bridge that already runs it.
   Future<TerminalClientCommandResult> startAcpBridge(
     SshSession session,
     String sessionName, {
@@ -2291,6 +2309,7 @@ class MonkeyMuxService
     required String cwd,
     bool? orchestratorMcp,
     String? replaceBridgeId,
+    String? resumeSessionId,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -2340,15 +2359,21 @@ class MonkeyMuxService
           'replacement.',
         );
       }
-      final response = await observer.runCommand({
-        'type': 'start_acp_bridge',
-        'providerId': providerId,
-        'provider': provider,
-        'command': command,
-        'cwd': cwd,
-        'orchestratorMcp': ?orchestratorMcp,
-        'replaceBridgeId': normalizedReplaceBridgeId,
-      }, priority: priority);
+      final _MonkeyMuxControlResponse response;
+      try {
+        response = await observer.runCommand({
+          'type': 'start_acp_bridge',
+          'providerId': providerId,
+          'provider': provider,
+          'command': command,
+          'cwd': cwd,
+          'orchestratorMcp': ?orchestratorMcp,
+          'replaceBridgeId': normalizedReplaceBridgeId,
+          'resumeSessionId': ?resumeSessionId,
+        }, priority: priority);
+      } on _MonkeyMuxControlCommandException catch (error) {
+        throw monkeyMuxAcpStartRefused(error.message);
+      }
       return TerminalClientCommandResult(
         output: response.data ?? '',
         // The server omits a zero exit code (`omitempty`), so a reply without
@@ -2356,20 +2381,28 @@ class MonkeyMuxService
         exitCode: response.exitCode ?? 0,
       );
     }
-    final response = await _runControlCommand(
-      session,
-      sessionName,
-      {
-        'type': 'start_acp_bridge',
-        'providerId': providerId,
-        'provider': provider,
-        'command': command,
-        'cwd': cwd,
-        'orchestratorMcp': ?orchestratorMcp,
-      },
-      priority: priority,
-      useWorkspaceChannel: true,
-    );
+    final _MonkeyMuxControlResponse response;
+    try {
+      response = await _runControlCommand(
+        session,
+        sessionName,
+        {
+          'type': 'start_acp_bridge',
+          'providerId': providerId,
+          'provider': provider,
+          'command': command,
+          'cwd': cwd,
+          'orchestratorMcp': ?orchestratorMcp,
+          'resumeSessionId': ?resumeSessionId,
+        },
+        priority: priority,
+        useWorkspaceChannel: true,
+      );
+    } on _MonkeyMuxControlCommandException catch (error) {
+      // The server answered, and said why not. Anything else here is the
+      // helper or the connection failing.
+      throw monkeyMuxAcpStartRefused(error.message);
+    }
     return TerminalClientCommandResult(
       output: response.data ?? '',
       // The server omits a zero exit code (`omitempty`), so a reply without
@@ -3203,7 +3236,11 @@ class MonkeyMuxService
       stateRevision: stateRevision,
       appliedRequestId: appliedRequestId,
     );
-    if (!result.accepted || hostId == null) {
+    if (!result.accepted) {
+      return result;
+    }
+    state.confirmedWindowListVersion++;
+    if (hostId == null) {
       return result;
     }
     final confirmedWindows = state.layoutController.confirmedWindows ?? windows;
@@ -3280,7 +3317,9 @@ class MonkeyMuxService
     _MonkeyMuxWatchKey key,
     List<TmuxWindow> windows,
   ) {
-    _stateFor(key).layoutController.replaceUnversioned(windows);
+    final state = _stateFor(key);
+    state.layoutController.replaceUnversioned(windows);
+    state.confirmedWindowListVersion++;
   }
 }
 
@@ -3317,6 +3356,7 @@ class _MonkeyMuxSessionState {
   }
 
   final layoutController = MonkeyMuxWindowLayoutController();
+  int confirmedWindowListVersion = 0;
   final windowLayoutSupported = ValueNotifier<bool>(false);
   final layoutMutationQueue = Queue<_QueuedMonkeyMuxLayoutMutation>();
   bool drainingLayoutMutations = false;

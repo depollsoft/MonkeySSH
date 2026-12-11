@@ -3771,6 +3771,7 @@ class AcpSessionManager {
           launchArgv: launch.argv,
           cwd: cwd,
           refreshExecutable: refreshBridgeExecutable,
+          resumeSessionId: sessionId,
         );
       } on Object catch (error) {
         _diagnostics.error(
@@ -3802,9 +3803,12 @@ class AcpSessionManager {
         );
       }
 
+      // A bridge another device's restart began is not this one's to stop.
+      final joined = startResult.existing ? sessionId : null;
+      final startedBridge = joined == null;
       if (_disposed) {
         await _maybeStopOrphanBridge(
-          startedBridge: true,
+          startedBridge: startedBridge,
           hostId: key.hostId,
           bridgeId: startResult.bridgeId,
         );
@@ -3825,13 +3829,28 @@ class AcpSessionManager {
       );
       if (_disposed) {
         await _maybeStopOrphanBridge(
-          startedBridge: true,
+          startedBridge: startedBridge,
           hostId: key.hostId,
           bridgeId: startResult.bridgeId,
         );
         return AcpSessionLaunchFailed(
           null,
           _mapBridgeError(const AcpConnectionClosedException()),
+        );
+      }
+      if (joined != null) {
+        reservation.release();
+        return await _joinRunningSession(
+          hostId: key.hostId,
+          launch: launch,
+          bridgeId: startResult.bridgeId,
+          sessionId: joined,
+          cwd: cwd,
+          permissionPolicy: permissionPolicy,
+          workspace: workspace,
+          confirmInstall: null,
+          chooseAuthentication: chooseAuthentication,
+          onSessionPublished: onSessionPublished,
         );
       }
 
@@ -4071,6 +4090,7 @@ class AcpSessionManager {
         launchArgv: launch.argv,
         cwd: cwd,
         confirmInstall: confirmInstall,
+        resumeSessionId: sessionId,
       );
     } on Object catch (error) {
       _diagnostics.error(
@@ -4080,15 +4100,32 @@ class AcpSessionManager {
       );
       return AcpSessionLaunchFailed(null, _mapBridgeError(error));
     }
+    // A bridge that was already running the session is another device's.
+    final joined = startResult.existing ? sessionId : null;
     if (_disposed) {
       await _maybeStopOrphanBridge(
-        startedBridge: true,
+        startedBridge: joined == null,
         hostId: hostId,
         bridgeId: startResult.bridgeId,
       );
       return AcpSessionLaunchFailed(
         null,
         _mapBridgeError(const AcpConnectionClosedException()),
+      );
+    }
+    if (joined != null) {
+      reservation?.release();
+      return _joinRunningSession(
+        hostId: hostId,
+        launch: launch,
+        bridgeId: startResult.bridgeId,
+        sessionId: joined,
+        cwd: cwd,
+        permissionPolicy: permissionPolicy,
+        workspace: workspace,
+        confirmInstall: confirmInstall,
+        chooseAuthentication: chooseAuthentication,
+        onSessionPublished: onSessionPublished,
       );
     }
     return _attachAndOpen(
@@ -4110,6 +4147,50 @@ class AcpSessionManager {
           sessionId != null && fallbackToFreshSessionOnMissing,
       hadConfirmedHistory: sessionId != null && hadConfirmedHistory,
       publishProvisional: publishProvisional,
+    );
+  }
+
+  /// Opens [sessionId] on [bridgeId], which was running it when this device
+  /// asked the host to start an agent for it: another device's agent, or one
+  /// its restart began. One process runs a session, so this device joins
+  /// that one as a reconnect to any running bridge does. The caller has let
+  /// go of the slot it held for the start.
+  Future<AcpSessionLaunchResult> _joinRunningSession({
+    required int hostId,
+    required _ResolvedLaunch launch,
+    required String bridgeId,
+    required String sessionId,
+    required String cwd,
+    required AcpPermissionPolicy permissionPolicy,
+    required _ResolvedWorkspace workspace,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) {
+    _diagnostics.info(
+      'acp.manager',
+      'session_joined_running_bridge',
+      fields: {'hostId': hostId, 'bridgeId': bridgeId},
+    );
+    return _reconnectSession(
+      hostId: hostId,
+      providerId: launch.providerId,
+      bridgeId: bridgeId,
+      acpSessionId: sessionId,
+      cwd: cwd,
+      confirmInstall: confirmInstall,
+      chooseAuthentication: chooseAuthentication,
+      launchCommandOverride: null,
+      providerLabelOverride: launch.label,
+      permissionPolicy: permissionPolicy,
+      selectOnSuccess: true,
+      knownRemoteBridge: null,
+      replace: const <AcpSessionKey>[],
+      workspace: workspace.options,
+      takeOver: false,
+      onSessionPublished: onSessionPublished,
+      background: null,
+      stillWanted: null,
     );
   }
 
@@ -4584,10 +4665,19 @@ class AcpSessionManager {
     );
     if (stillUsed) return;
     try {
-      await _connector.stopBridge(hostId, bridgeId);
+      // A start by another device may have been answered with this bridge
+      // since this one started it. Its agent is then that device's to keep,
+      // which only the host can tell.
+      final bool stopping;
+      if (_connector case final AcpUnattachedBridgeStopConnector connector) {
+        stopping = await connector.stopBridgeIfUnattached(hostId, bridgeId);
+      } else {
+        await _connector.stopBridge(hostId, bridgeId);
+        stopping = true;
+      }
       _diagnostics.info(
         'acp.manager',
-        'orphan_bridge_stopped',
+        stopping ? 'orphan_bridge_stopped' : 'orphan_bridge_in_use',
         fields: {'hostId': hostId, 'bridgeId': bridgeId},
       );
     } on Object catch (stopError) {
@@ -5327,16 +5417,38 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.providerUnavailable =>
             AcpSessionErrorKind.providerExited,
           MonkeyMuxAcpBridgeErrorKind.invalidBridgeId ||
-          MonkeyMuxAcpBridgeErrorKind.invalidLaunch =>
+          MonkeyMuxAcpBridgeErrorKind.invalidLaunch ||
+          MonkeyMuxAcpBridgeErrorKind.startRefused =>
             AcpSessionErrorKind.bridgeUnavailable,
         },
         retryable: switch (error.kind) {
           MonkeyMuxAcpBridgeErrorKind.stopTimeout ||
           MonkeyMuxAcpBridgeErrorKind.sshChannel ||
           MonkeyMuxAcpBridgeErrorKind.closed => true,
+          MonkeyMuxAcpBridgeErrorKind.startRefused =>
+            error.startRefusal == MonkeyMuxAcpStartRefusal.sessionBusy ||
+                error.startRefusal == MonkeyMuxAcpStartRefusal.providerStart,
           _ => false,
         },
         message: switch (error.kind) {
+          // The host is reachable and MonkeyMux runs: say what it refused.
+          MonkeyMuxAcpBridgeErrorKind.startRefused =>
+            switch (error.startRefusal) {
+              MonkeyMuxAcpStartRefusal.workingDirectory =>
+                'The folder this agent would start in is not on the host. '
+                    'It may have been moved or deleted.',
+              MonkeyMuxAcpStartRefusal.launchRejected =>
+                'The host rejected the command that starts this agent.',
+              MonkeyMuxAcpStartRefusal.providerStart =>
+                'The agent did not start on the host. Try again.',
+              MonkeyMuxAcpStartRefusal.windowCreate =>
+                'The host could not open a window for the agent.',
+              MonkeyMuxAcpStartRefusal.sessionBusy =>
+                'This chat is still starting on another device. '
+                    'Try again in a moment.',
+              MonkeyMuxAcpStartRefusal.other ||
+              null => 'MonkeyMux on this host refused to start the agent.',
+            },
           MonkeyMuxAcpBridgeErrorKind.invalidMetadata ||
           MonkeyMuxAcpBridgeErrorKind.unsupportedVersion => 'MonkeyMux needs to be updated on this host. Reconnect and try again.',
           MonkeyMuxAcpBridgeErrorKind.invalidLaunch =>
@@ -5709,6 +5821,14 @@ class _BridgeAttachment {
     _session.setOpenSessions(_openSessions.values.toSet());
   }
 
+  /// Whether the bridge keeps each session's queue of prompts and sends from
+  /// it, so every device sharing a chat shows and can change the same queue.
+  bool get sharesQueue => _session.sharesQueue;
+
+  /// Sends the bridge one change to a session's queue, and returns whether
+  /// it was written.
+  bool sendQueueOp(AcpJsonMap op) => _session.sendQueueOp(op);
+
   /// Releases one lease, [holder]'s when given. Returns `true` only when this
   /// call dropped the last lease and closed the transport. Never decrements
   /// below zero and never closes the transport more than once.
@@ -5848,6 +5968,17 @@ class AcpQueuedPromptCancelledException implements Exception {
   String toString() => 'The queued prompt was cancelled.';
 }
 
+/// Raised when a chat closes while one of its prompts waits in the bridge's
+/// queue. The bridge still sends the prompt, so it must not be restored as a
+/// send failure.
+class AcpPromptStaysQueuedException implements Exception {
+  /// Creates a stays-queued outcome.
+  const AcpPromptStaysQueuedException();
+
+  @override
+  String toString() => 'The prompt stays queued on the host.';
+}
+
 /// A session shown before its setup named it, and the key it continues
 /// under now that it has an id.
 typedef AcpSessionRekey = ({AcpSessionKey from, AcpSessionKey to});
@@ -5919,12 +6050,30 @@ bool _supportsConcurrentV1PromptSteer({
     isAcpCopilotProvider(providerId: providerId, agentInfo: agentInfo) ||
     _isAcpAntigravityProvider(providerId: providerId, agentInfo: agentInfo);
 
+/// Where a prompt a chat shows as queued waits.
+enum _QueueHome {
+  /// On this device, which sends it itself or has yet to queue it in the
+  /// bridge.
+  local,
+
+  /// On its way to the bridge's queue, which has yet to say it has it.
+  adding,
+
+  /// In the bridge's queue. The bridge sends it.
+  bridge,
+
+  /// Taken back out of the bridge's queue, to steer the running turn with.
+  taken,
+}
+
 class _QueuedAcpPrompt {
   _QueuedAcpPrompt({
     required this.content,
     required this.localMessageId,
     required this.idempotencyKey,
     required this.encodedBytes,
+    this.sharedId,
+    this.home = _QueueHome.local,
   });
 
   List<AcpContentBlock> content;
@@ -5932,6 +6081,58 @@ class _QueuedAcpPrompt {
   String idempotencyKey;
   int encodedBytes;
   final Completer<AcpPromptResult> completer = Completer<AcpPromptResult>();
+
+  /// Names the prompt in the bridge's queue, once it has been sent there.
+  /// It keeps the name in another bridge's queue, so two devices that each
+  /// queue it again after the agent restarts queue it once.
+  String? sharedId;
+  _QueueHome home;
+
+  /// Whether another device's user is editing it.
+  bool heldElsewhere = false;
+
+  /// Whether this client's edit is on its way to the bridge.
+  bool replacing = false;
+
+  /// Whether the bridge refused to hold it for this client's edit.
+  bool holdRefused = false;
+
+  bool get inBridgeQueue =>
+      home == _QueueHome.adding || home == _QueueHome.bridge;
+}
+
+/// A change to the bridge's queue that the bridge has yet to answer.
+class _PendingQueueOp {
+  _PendingQueueOp(this.message, this.queued, {this.taken});
+
+  final AcpJsonMap message;
+  final _QueuedAcpPrompt queued;
+
+  /// Completes with whether the bridge gave up the prompt, for a `take`.
+  final Completer<bool>? taken;
+
+  String get op => message['op']! as String;
+}
+
+/// A prompt the bridge sent from its queue, until its turn is reported.
+class _BridgeTurn {
+  _BridgeTurn({
+    required this.sharedId,
+    required this.messageId,
+    required this.outputAtDispatch,
+    required this.turnToken,
+    this.queued,
+  });
+
+  final String sharedId;
+
+  /// The prompt in the conversation, or `null` when it showed nothing.
+  final String? messageId;
+  final int outputAtDispatch;
+  final int turnToken;
+
+  /// The prompt as this chat had it queued, when it did.
+  final _QueuedAcpPrompt? queued;
 }
 
 final class _ConcurrentV1Turn {
@@ -7082,6 +7283,11 @@ class _SessionController {
   AcpConnectionStatus? _setupStatus;
   var _managerNotificationPending = false;
   final Queue<_QueuedAcpPrompt> _promptQueue = Queue<_QueuedAcpPrompt>();
+
+  /// Select options the user changed while a turn ran, by option ID, with
+  /// the value chosen: the agent accepted it and has not reported it yet.
+  final Map<String, ({String value, String replaces})> _deferredConfigValues =
+      <String, ({String value, String replaces})>{};
   var _queuedPromptBytes = 0;
   var _promptActive = false;
   Completer<void>? _promptDrainDone;
@@ -7105,6 +7311,29 @@ class _SessionController {
   StreamSubscription<AcpHostPrompt>? _hostPromptsSub;
   StreamSubscription<AcpPeerPrompt>? _peerPromptsSub;
   StreamSubscription<AcpPeerPromptWithdrawn>? _peerPromptWithdrawalsSub;
+  StreamSubscription<AcpSharedQueue>? _sharedQueuesSub;
+  StreamSubscription<AcpQueueReply>? _queueRepliesSub;
+  StreamSubscription<AcpQueueDone>? _queueDoneSub;
+  // The changes to the bridge's queue it has yet to answer, by reference.
+  final _queueOps = <String, _PendingQueueOp>{};
+  var _nextQueueOpRef = 0;
+  // Prompts cancelled here that the bridge may still list.
+  final _sharedRemoved = <String>{};
+  // The bridge whose queue this chat's queued prompts wait in.
+  String? _sharedQueueBridge;
+  // Prompts the bridge sent from its queue whose turn is yet to be
+  // reported, by the request that carried each.
+  final _bridgeTurns = <Object, _BridgeTurn>{};
+  static const _maxBridgeTurns = 32;
+  // Set while the bridge is asked for a prompt to steer with.
+  var _takingForSteer = false;
+
+  /// Whether a prompt this device sends itself has yet to be written. The
+  /// bridge is told of the prompts behind it only after, or it could send
+  /// one of them first.
+  var _writingOwnPrompt = false;
+  // Whether the transport was connected when its state was last reported.
+  var _queueTransportConnected = false;
   // A prompt from outside this client arrived while its own turn ran. Queued
   // prompts wait until its turn is known to have ended.
   var _remotePromptCrossedOwnTurn = false;
@@ -7421,6 +7650,467 @@ class _SessionController {
     }
   }
 
+  /// Whether a prompt that has to wait is queued in the bridge, which sends
+  /// it, and not here. Every device sharing the chat then shows the same
+  /// queue, and the prompt is sent whether or not a device is attached.
+  bool get _usesSharedQueue => _holdsAttachment && attachment.sharesQueue;
+
+  /// Sends the bridge a change to [queued]'s place in its queue. The change
+  /// is kept until the bridge answers it, and sent again on a connection
+  /// that replaces this one.
+  void _queueOp(
+    String op,
+    _QueuedAcpPrompt queued, {
+    AcpJsonMap extra = const <String, Object?>{},
+    Completer<bool>? taken,
+  }) {
+    final ref =
+        '${identityHashCode(this).toRadixString(36)}-${_nextQueueOpRef++}';
+    final message = <String, Object?>{
+      'op': op,
+      'ref': ref,
+      'sessionId': _key.acpSessionId,
+      'id': queued.sharedId,
+      ...extra,
+    };
+    _queueOps[ref] = _PendingQueueOp(message, queued, taken: taken);
+    if (_holdsAttachment) attachment.sendQueueOp(message);
+  }
+
+  /// Queues [queued] in the bridge, first in line for one it gave up to
+  /// steer with.
+  void _addToSharedQueue(_QueuedAcpPrompt queued, {bool first = false}) {
+    queued
+      ..sharedId ??= 'monkeyssh-user-q-${_manager._idempotencyKeyFactory()}'
+      ..home = _QueueHome.adding
+      ..heldElsewhere = false;
+    _queueOp(
+      'add',
+      queued,
+      extra: {
+        'prompt': [for (final block in queued.content) block.toJson()],
+        if (first) 'first': true,
+      },
+    );
+    // The bridge must not send what is open in the composer.
+    if (queued.localMessageId == _state.editingQueuedMessageId) {
+      _queueOp('hold', queued);
+    }
+  }
+
+  /// Hands the prompts waiting here to the bridge's queue, when it keeps
+  /// one. A prompt that can go to the agent at once is left for this device
+  /// to send, which shows its user how the turn went as it happens.
+  void _shareWaitingPrompts() {
+    if (!_usesSharedQueue ||
+        _disposed ||
+        _writingOwnPrompt ||
+        _key.acpSessionId.isEmpty ||
+        _dispatchHolds > 0 ||
+        _historyReplayPublicationHeld ||
+        _isActivelyLoadingSession ||
+        _state.steeringMessageId != null ||
+        !_state.attached ||
+        _state.status != AcpConnectionStatus.ready) {
+      return;
+    }
+    // A prompt that was in a bridge's queue goes back in one under its
+    // name, whichever device gets there first: after a restart every device
+    // that showed it has it here.
+    for (final queued in _promptQueue.toList()) {
+      if (queued.home == _QueueHome.local && queued.sharedId != null) {
+        _addToSharedQueue(queued);
+      }
+    }
+    final busy =
+        _promptActive ||
+        _detachedTurnInFlight ||
+        _remotePromptCrossedOwnTurn ||
+        _crossedRemotePromptChecks > 0;
+    if (!busy && !_promptQueue.any((queued) => queued.inBridgeQueue)) return;
+    for (final queued in _promptQueue.toList()) {
+      if (queued.home == _QueueHome.taken) {
+        _addToSharedQueue(queued, first: true);
+      } else if (queued.home == _QueueHome.local) {
+        _addToSharedQueue(queued);
+      }
+    }
+  }
+
+  /// The bridge answered a change this chat made to its queue.
+  void _onQueueReply(AcpQueueReply reply) {
+    final pending = _queueOps.remove(reply.ref);
+    if (pending == null || _disposed) return;
+    final queued = pending.queued;
+    switch (pending.op) {
+      case 'add':
+        // One the bridge has sent since is in the conversation, and is
+        // answered when its turn ends.
+        if (queued.home != _QueueHome.adding ||
+            !_promptQueue.contains(queued)) {
+          return;
+        }
+        if (reply.ok) {
+          queued.home = _QueueHome.bridge;
+        } else if (reply.reason == 'gone') {
+          // It was queued before, and has been sent or cancelled since.
+          _sharedPromptLeft(queued, sent: true);
+          _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
+        } else {
+          // The bridge has no room for it. It goes back to whoever queued
+          // it, as a prompt this device had no room for does: sent from
+          // here it could cross one the bridge sends.
+          if (_promptQueue.remove(queued)) {
+            _queuedPromptBytes -= queued.encodedBytes;
+          }
+          final timeline = _timelineBuilder.removeLocalUserPrompt(
+            queued.localMessageId,
+          );
+          _update(
+            (s) => s.copyWith(
+              timeline: timeline,
+              clearEditingQueuedMessageId:
+                  s.editingQueuedMessageId == queued.localMessageId,
+            ),
+          );
+          if (!queued.completer.isCompleted) {
+            queued.completer.completeError(const AcpPromptQueueFullException());
+          }
+        }
+      case 'remove':
+        _sharedRemoved.remove(queued.sharedId);
+      case 'replace':
+        queued.replacing = false;
+      case 'hold':
+        if (!reply.ok &&
+            _state.editingQueuedMessageId == queued.localMessageId) {
+          // Another device is editing it, or it has been sent.
+          queued.holdRefused = true;
+          _update((s) => s.copyWith(clearEditingQueuedMessageId: true));
+        }
+      case 'take':
+        if (reply.ok) queued.home = _QueueHome.taken;
+        if (pending.taken case final taken? when !taken.isCompleted) {
+          taken.complete(reply.ok);
+        }
+    }
+  }
+
+  /// The bridge said what waits in this session's queue.
+  void _onSharedQueue(AcpSharedQueue queue) {
+    if (_disposed ||
+        queue.sessionId != _key.acpSessionId ||
+        !_usesSharedQueue) {
+      return;
+    }
+    final known = {for (final queued in _promptQueue) ?queued.sharedId: queued};
+    final listed = <_QueuedAcpPrompt>[];
+    var changed = false;
+    for (final prompt in queue.prompts) {
+      if (_sharedRemoved.contains(prompt.id)) continue;
+      var queued = known[prompt.id];
+      if (queued == null) {
+        // Without its content there is nothing to show.
+        final content = prompt.content;
+        if (content == null) continue;
+        final encodedBytes = content.fold<int>(
+          0,
+          (total, block) => total + approximateContentBlockBytes(block),
+        );
+        queued = _QueuedAcpPrompt(
+          content: content,
+          localMessageId: prompt.id,
+          idempotencyKey: _manager._idempotencyKeyFactory(),
+          encodedBytes: encodedBytes,
+          sharedId: prompt.id,
+          home: _QueueHome.bridge,
+        );
+        // Nobody here asked for its result.
+        queued.completer.future.ignore();
+        _timelineBuilder.adoptQueuedUserPrompt(prompt.id, content);
+        _queuedPromptBytes += encodedBytes;
+        _promptQueue.addLast(queued);
+        changed = true;
+      } else {
+        if (prompt.content case final content?
+            when !queued.replacing &&
+                !const ListEquality<AcpContentBlock>().equals(
+                  content,
+                  queued.content,
+                )) {
+          // Another device edited it.
+          final encodedBytes = content.fold<int>(
+            0,
+            (total, block) => total + approximateContentBlockBytes(block),
+          );
+          _queuedPromptBytes += encodedBytes - queued.encodedBytes;
+          queued
+            ..content = content
+            ..encodedBytes = encodedBytes
+            ..idempotencyKey = _manager._idempotencyKeyFactory();
+          _timelineBuilder.replaceQueuedUserPrompt(
+            queued.localMessageId,
+            content,
+          );
+          changed = true;
+        }
+        queued.home = _QueueHome.bridge;
+      }
+      queued.heldElsewhere = prompt.heldElsewhere;
+      listed.add(queued);
+    }
+    // What the bridge no longer lists was cancelled or taken on another
+    // device. One it sent left this queue when the bridge said so.
+    final listedSet = listed.toSet();
+    var editingLeft = false;
+    for (final queued in _promptQueue.toList()) {
+      if (queued.home != _QueueHome.bridge || listedSet.contains(queued)) {
+        continue;
+      }
+      editingLeft =
+          editingLeft || queued.localMessageId == _state.editingQueuedMessageId;
+      _sharedPromptLeft(queued);
+      changed = true;
+    }
+    // What waits here goes first, then the bridge's queue in its order,
+    // then what the bridge has yet to say it has.
+    final order = [
+      ..._promptQueue.where((queued) => !queued.inBridgeQueue),
+      ...listed,
+      ..._promptQueue.where(
+        (queued) =>
+            queued.home == _QueueHome.adding && !listedSet.contains(queued),
+      ),
+    ];
+    if (!const ListEquality<_QueuedAcpPrompt>(IdentityEquality())
+        .equals(order, _promptQueue.toList())) {
+      _promptQueue
+        ..clear()
+        ..addAll(order);
+      _timelineBuilder.reorderQueuedUserPrompts([
+        for (final queued in order) queued.localMessageId,
+      ]);
+      changed = true;
+    }
+    if (!changed) return;
+    _update(
+      (s) => s.copyWith(
+        timeline: _timelineBuilder.snapshot(),
+        clearEditingQueuedMessageId: editingLeft,
+      ),
+    );
+  }
+
+  /// Takes out of this chat's queue a prompt that left the bridge's without
+  /// the bridge sending it here: another device cancelled it, or took it to
+  /// steer with. With [sent] it was sent, and its turn ran unseen. The
+  /// caller publishes the timeline.
+  void _sharedPromptLeft(_QueuedAcpPrompt queued, {bool sent = false}) {
+    if (_promptQueue.remove(queued)) {
+      _queuedPromptBytes -= queued.encodedBytes;
+    }
+    _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
+    if (queued.completer.isCompleted) return;
+    if (sent) {
+      queued.completer.complete(
+        const AcpPromptResult(stopReason: AcpStopReason('unknown')),
+      );
+    } else {
+      queued.completer.completeError(const AcpQueuedPromptCancelledException());
+    }
+  }
+
+  /// The bridge said how the turn of a prompt it sent from its queue ended.
+  /// No response for that prompt arrives here, so this is what ends the turn
+  /// in this chat, and what answers the device that queued the prompt.
+  void _onQueueDone(AcpQueueDone done) {
+    if (_disposed || done.sessionId != _key.acpSessionId) return;
+    final turn = _bridgeTurns.remove(done.requestId);
+    if (turn == null) return;
+    AcpPromptResult? result;
+    AcpRemoteException? failure;
+    if (done.error case final error?) {
+      final code = error['code'];
+      final message = error['message'];
+      final text = message is String && message.isNotEmpty
+          ? message
+          : 'The agent reported an error.';
+      if (code == acpRequestCancelledErrorCode) {
+        // The turn was cancelled: it ends like a `cancelled` stop.
+        result = const AcpPromptResult(stopReason: AcpStopReason.cancelled);
+      } else {
+        failure = AcpRemoteException(
+          code: code is int ? code : -32603,
+          message: text,
+          data: error['data'],
+        );
+      }
+    } else {
+      result = AcpPromptResult.fromJson(done.result!);
+    }
+    final current = !_promptActive && _activeTurnToken == turn.turnToken;
+    // The chat shows the turn as running until here, unless a steer the
+    // bridge counts is still in flight, or the bridge's status said first
+    // that nothing is.
+    final running = current && _detachedTurnInFlight && !done.busy;
+    final justEnded =
+        current &&
+        !_detachedTurnInFlight &&
+        _state.promptStatus == AcpPromptStatus.idle;
+    _applyReceivedSessionUpdates();
+    final queued = turn.queued;
+    if (result != null) {
+      if (running) {
+        _stopDetachedTurnMonitor();
+        final timeline = _endPromptTurn();
+        _update(
+          (s) => s.copyWith(
+            backgroundWork: _effectiveBackgroundWork(),
+            timeline: timeline,
+            promptStatus: AcpPromptStatus.idle,
+            lastStopReason: result!.stopReason,
+            lastTurnUsage: result.usage,
+            clearLastTurnUsage: result.usage == null,
+            lastActivityAt: _clock(),
+          ),
+        );
+      } else if (justEnded) {
+        _update(
+          (s) => s.copyWith(
+            lastStopReason: result!.stopReason,
+            lastTurnUsage: result.usage,
+            clearLastTurnUsage: result.usage == null,
+          ),
+        );
+      }
+      if (queued != null && !queued.completer.isCompleted) {
+        queued.completer.complete(result);
+      }
+    } else {
+      // Once the agent may have acted on the prompt it stays in the
+      // conversation above that output. One it refused outright comes out.
+      final refused = _rootOutputRevision == turn.outputAtDispatch;
+      final messageId = turn.messageId;
+      final timeline = refused && messageId != null
+          ? _timelineBuilder.removeLocalUserPrompt(messageId)
+          : _timelineBuilder.snapshot();
+      final mapped = _mapClientError(failure!);
+      if (running || justEnded) {
+        if (running) _stopDetachedTurnMonitor();
+        _backgroundWork.endAgentTurn();
+        _update(
+          (s) => s.copyWith(
+            backgroundWork: _effectiveBackgroundWork(),
+            status: mapped.kind.requiresAuthentication
+                ? AcpConnectionStatus.authenticationRequired
+                : s.status,
+            pendingAuthentication: mapped.kind.requiresAuthentication,
+            promptStatus: AcpPromptStatus.idle,
+            error: mapped,
+            timeline: timeline,
+          ),
+        );
+      } else if (refused) {
+        _update((s) => s.copyWith(timeline: timeline));
+      }
+      if (queued != null && !queued.completer.isCompleted) {
+        queued.completer.completeError(
+          refused ? failure : AcpPromptFailedMidTurnException(failure),
+        );
+      }
+    }
+    if (running) {
+      _scheduleRecentPersistence();
+      unawaited(_drainPromptQueue());
+    }
+  }
+
+  /// Answers the prompts whose turns the bridge will not report here: the
+  /// connection that would carry the report is gone.
+  void _settleBridgeTurns() {
+    final turns = _bridgeTurns.values.toList();
+    _bridgeTurns.clear();
+    for (final turn in turns) {
+      final queued = turn.queued;
+      if (queued != null && !queued.completer.isCompleted) {
+        queued.completer.complete(
+          const AcpPromptResult(stopReason: AcpStopReason('unknown')),
+        );
+      }
+    }
+  }
+
+  /// Sends again, on a connection that replaced the one they were written
+  /// to, the changes the bridge has not answered. It takes each twice
+  /// without harm, except a `take`: the prompt may be gone from the queue
+  /// with nobody steering, so it is queued again, first in line, unless the
+  /// bridge sent it meanwhile.
+  void _resendQueueOps() {
+    if (!_usesSharedQueue) return;
+    for (final MapEntry(key: ref, value: pending)
+        in _queueOps.entries.toList()) {
+      if (pending.op != 'take') {
+        attachment.sendQueueOp(pending.message);
+        continue;
+      }
+      _queueOps.remove(ref);
+      if (pending.taken case final taken? when !taken.isCompleted) {
+        taken.complete(false);
+      }
+      if (_promptQueue.contains(pending.queued)) {
+        _addToSharedQueue(pending.queued, first: true);
+      }
+    }
+    // The bridge drops the hold of a device that was away too long, and
+    // does not say so: the prompt open in the composer is held again.
+    final editing = _state.editingQueuedMessageId;
+    final edited = editing == null
+        ? null
+        : _promptQueue.firstWhereOrNull((p) => p.localMessageId == editing);
+    if (edited != null &&
+        edited.home == _QueueHome.bridge &&
+        !_queueOps.values.any(
+          (pending) => pending.op == 'hold' && pending.queued == edited,
+        )) {
+      _queueOp('hold', edited);
+    }
+  }
+
+  /// Takes up the queue of the bridge this chat is now attached to.
+  void _adoptSharedQueue() {
+    final bridge = attachment.bridgeKey.value;
+    if (_sharedQueueBridge == bridge) {
+      // What this bridge said before the chat was listening, then what it
+      // has yet to hear from here.
+      if (attachment.client.sharedQueueFor(_key.acpSessionId)
+          case final queue?) {
+        _onSharedQueue(queue);
+      }
+      _resendQueueOps();
+      return;
+    }
+    // Another bridge has none of this chat's queued prompts, and answers
+    // nothing asked of the last.
+    _sharedQueueBridge = bridge;
+    for (final pending in _queueOps.values) {
+      if (pending.taken case final taken? when !taken.isCompleted) {
+        taken.complete(false);
+      }
+    }
+    _queueOps.clear();
+    _sharedRemoved.clear();
+    _settleBridgeTurns();
+    for (final queued in _promptQueue) {
+      // Queued in this bridge once the session is ready: see
+      // [_shareWaitingPrompts].
+      if (queued.inBridgeQueue) queued.home = _QueueHome.local;
+      queued
+        ..heldElsewhere = false
+        ..replacing = false
+        ..holdRefused = false;
+    }
+  }
+
   /// The agent declined a steer another device sent, or never got its prompt
   /// or steer. That device keeps it to send again, which is announced when
   /// it is sent.
@@ -7435,9 +8125,22 @@ class _SessionController {
       return;
     }
     final messageId = _peerPromptMessageIds.remove(withdrawn.requestId);
+    final queued = _bridgeTurns.remove(withdrawn.requestId)?.queued;
     if (messageId == null) return;
     _applyReceivedSessionUpdates();
-    final timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+    var timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+    if (queued != null && !_promptQueue.contains(queued)) {
+      // The bridge could not send it, so it is first in its queue again.
+      queued.home = _QueueHome.bridge;
+      _promptQueue.addFirst(queued);
+      _queuedPromptBytes += queued.encodedBytes;
+      _timelineBuilder
+        ..adoptQueuedUserPrompt(queued.localMessageId, queued.content)
+        ..reorderQueuedUserPrompts([
+          for (final item in _promptQueue) item.localMessageId,
+        ]);
+      timeline = _timelineBuilder.snapshot();
+    }
     // A conversation still loading is published when it has loaded.
     if (_historyReplayPublicationHeld) return;
     _update((s) => s.copyWith(timeline: timeline));
@@ -7524,24 +8227,56 @@ class _SessionController {
     _startedEmptyWithoutHistory = false;
     _loadedHistoryCleanly = false;
     _applyReceivedSessionUpdates();
+    // A prompt the bridge sent from its queue leaves this chat's queue for
+    // the conversation, as this chat has it: the notice leaves out a block
+    // too large for it.
+    final queueId = peer?.queueId;
+    final queued = queueId == null
+        ? null
+        : _promptQueue.firstWhereOrNull((item) => item.sharedId == queueId);
+    String? messageId;
+    if (queued != null) {
+      _promptQueue.remove(queued);
+      _queuedPromptBytes -= queued.encodedBytes;
+      if (_timelineBuilder.markPeerUserPromptSent(
+        queued.localMessageId,
+        queued.content,
+      )) {
+        messageId = queued.localMessageId;
+      }
+    }
     // A prompt whose blocks were all too large to announce has nothing to
     // show, and its turn runs all the same.
-    if (content.isNotEmpty) {
+    if (messageId == null && content.isNotEmpty) {
       if (peer == null) {
         _timelineBuilder.appendLocalUserPrompt(content);
       } else {
         // The agent may not have echoed this client's own prompt yet.
-        final messageId = _timelineBuilder.appendPeerUserPrompt(content);
-        if (peer.requestId case final requestId?) {
-          while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
-            _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
-          }
-          _peerPromptMessageIds[requestId] = messageId;
-        }
+        messageId = _timelineBuilder.appendPeerUserPrompt(content);
       }
+    }
+    final requestId = peer?.requestId;
+    if (messageId != null && requestId != null) {
+      while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
+        _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
+      }
+      _peerPromptMessageIds[requestId] = messageId;
     }
     final ownTurnRunning = _promptActive;
     if (!ownTurnRunning) _activeTurnToken++;
+    if (queueId != null && requestId != null) {
+      // The bridge says how its turn ended: see [_onQueueDone].
+      while (_bridgeTurns.length >= _maxBridgeTurns) {
+        _bridgeTurns.remove(_bridgeTurns.keys.first);
+      }
+      _bridgeTurns[requestId] = _BridgeTurn(
+        sharedId: queueId,
+        messageId: messageId,
+        outputAtDispatch: _rootOutputRevision,
+        turnToken: _activeTurnToken,
+        queued: queued,
+      );
+    }
     _update(
       (s) => s.copyWith(
         promptStatus: AcpPromptStatus.streaming,
@@ -7550,6 +8285,9 @@ class _SessionController {
         lastActivityAt: _clock(),
         timeline: _timelineBuilder.snapshot(),
         promptSuggestions: const <AcpPromptSuggestion>[],
+        // It can no longer be changed.
+        clearEditingQueuedMessageId:
+            queued != null && s.editingQueuedMessageId == queued.localMessageId,
       ),
     );
     // This client's own turn ends with its response. The prompt may have
@@ -9085,14 +9823,23 @@ class _SessionController {
   }
 
   void _applySetupResult(AcpSessionSetupResult result) {
+    // The bridge passes on what the agent answered a change with, to every
+    // device. For a choice the agent applies when the turn ends that is the
+    // old value, and it does not undo the choice shown as waiting.
+    final configOptions =
+        result.hasConfigOptions || result.configOptions.isNotEmpty
+        ? _withDeferredConfigValues(
+            _bounded(result.configOptions, _maxSessionListEntries),
+          )
+        : null;
     _update(
       (s) => s.copyWith(
         modeState: result.modes,
         modelState: result.models,
-        configOptions:
-            !(result.hasConfigOptions || result.configOptions.isNotEmpty)
-            ? s.configOptions
-            : _bounded(result.configOptions, _maxSessionListEntries),
+        configOptions: configOptions ?? s.configOptions,
+        deferredConfigOptionIds: configOptions == null
+            ? null
+            : _deferredConfigValues.keys.toSet(),
         availableCommands: result.availableCommands == null
             ? s.availableCommands
             : _bounded(result.availableCommands!, _maxSessionListEntries),
@@ -9163,6 +9910,13 @@ class _SessionController {
     _peerPromptWithdrawalsSub = attachment.client.peerPromptWithdrawals.listen(
       _onPeerPromptWithdrawn,
     );
+    _sharedQueuesSub?.cancel();
+    _sharedQueuesSub = attachment.client.sharedQueues.listen(_onSharedQueue);
+    _queueRepliesSub?.cancel();
+    _queueRepliesSub = attachment.client.queueReplies.listen(_onQueueReply);
+    _queueDoneSub?.cancel();
+    _queueDoneSub = attachment.client.queueDone.listen(_onQueueDone);
+    _adoptSharedQueue();
     _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = attachment.backgroundWorkChanges.listen(
       (_) => _syncBackgroundWork(),
@@ -10452,8 +11206,22 @@ class _SessionController {
           if (!_isActivelyLoadingSession && !notification.isReplay) {
             _sessionSetupChangeCount++;
           }
+          final reported = _bounded(options, _maxSessionListEntries);
+          // The bridge passes on the agent's answer to a change another
+          // device asked for, and names the change. That choice is now the
+          // one waiting for the turn to end, in place of one made here.
+          if (update.requestedConfig case (:final configId, :final value)?
+              when !_isActivelyLoadingSession && !notification.isReplay) {
+            _noteConfigChoice(
+              configId,
+              value,
+              reported,
+              duringTurn: next.promptStatus != AcpPromptStatus.idle,
+            );
+          }
           next = next.copyWith(
-            configOptions: _bounded(options, _maxSessionListEntries),
+            configOptions: _withDeferredConfigValues(reported),
+            deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
           );
         case AcpUsageUpdate():
           next = next.copyWith(usage: update);
@@ -10923,6 +11691,11 @@ class _SessionController {
     if (queued == null) return false;
     _promptQueue.remove(queued);
     _queuedPromptBytes -= queued.encodedBytes;
+    if (queued.inBridgeQueue) {
+      // Until the bridge has heard, its queue still lists the prompt.
+      _sharedRemoved.add(queued.sharedId!);
+      _queueOp('remove', queued);
+    }
     final timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
     _update(
       (s) => s.copyWith(
@@ -10944,9 +11717,14 @@ class _SessionController {
     final queued = _promptQueue.firstWhereOrNull(
       (p) => p.localMessageId == messageId,
     );
-    if (queued == null) return null;
+    // Another device's user has it open.
+    if (queued == null || queued.heldElsewhere) return null;
     final previous = _state.editingQueuedMessageId;
     if (previous != messageId) {
+      if (previous != null) _releaseSharedHold(previous);
+      queued.holdRefused = false;
+      // The bridge does not send a prompt while it is open in a composer.
+      if (queued.inBridgeQueue) _queueOp('hold', queued);
       _update((s) => s.copyWith(editingQueuedMessageId: messageId));
       if (previous != null) {
         unawaited(_drainPromptQueue());
@@ -10955,10 +11733,20 @@ class _SessionController {
     return queued.content;
   }
 
+  /// Lets the bridge send the prompt under [messageId] again, when it was
+  /// holding it for an edit here.
+  void _releaseSharedHold(String messageId) {
+    final queued = _promptQueue.firstWhereOrNull(
+      (p) => p.localMessageId == messageId,
+    );
+    if (queued != null && queued.inBridgeQueue) _queueOp('release', queued);
+  }
+
   void endEditingQueuedPrompt(String messageId) {
     if (_disposed || _state.editingQueuedMessageId != messageId) {
       return;
     }
+    _releaseSharedHold(messageId);
     _update((s) => s.copyWith(clearEditingQueuedMessageId: true));
     unawaited(_drainPromptQueue());
   }
@@ -10970,7 +11758,11 @@ class _SessionController {
     final existing = _promptQueue.firstWhereOrNull(
       (p) => p.localMessageId == messageId,
     );
-    if (existing == null) return false;
+    // Another device was editing it first, and this edit would undo that
+    // one.
+    if (existing == null || existing.holdRefused || existing.heldElsewhere) {
+      return false;
+    }
 
     final snapshot = List<AcpContentBlock>.unmodifiable(content);
     final encodedBytes = snapshot.fold<int>(
@@ -10988,6 +11780,17 @@ class _SessionController {
       ..idempotencyKey = _manager._idempotencyKeyFactory()
       ..encodedBytes = encodedBytes;
     _queuedPromptBytes = nextQueuedBytes;
+    if (existing.inBridgeQueue) {
+      // This also ends the bridge's hold on it.
+      existing.replacing = true;
+      _queueOp(
+        'replace',
+        existing,
+        extra: {
+          'prompt': [for (final block in snapshot) block.toJson()],
+        },
+      );
+    }
 
     final timeline = _timelineBuilder.replaceQueuedUserPrompt(
       messageId,
@@ -11022,9 +11825,51 @@ class _SessionController {
       (p) => p.localMessageId == messageId,
     );
     if (queued == null) return null; // A stale tap after normal dispatch.
+    // Another device's user has it open, or the bridge is being asked for
+    // another prompt to steer with.
+    if (queued.heldElsewhere || _takingForSteer) return null;
     final steerAttachment = attachment;
     final sessionId = _key.acpSessionId;
-    if (steerAttachment.initialization?.supportsSteering ?? false) {
+    final viaExtension =
+        steerAttachment.initialization?.supportsSteering ?? false;
+    final viaV2 = !viaExtension && steerAttachment.client.isV2;
+    final viaConcurrentV1 =
+        !viaExtension &&
+        !viaV2 &&
+        _supportsConcurrentV1PromptSteer(
+          providerId: _key.providerId,
+          agentInfo: steerAttachment.initialization?.agentInfo,
+        );
+    if (queued.inBridgeQueue && (viaExtension || viaV2 || viaConcurrentV1)) {
+      // The bridge would send it as well once the turn ended, so it comes
+      // out of the bridge's queue first. An interruption needs no such care:
+      // the bridge sends the prompt, moved to the front, when the turn it
+      // interrupts has ended.
+      final taken = Completer<bool>();
+      _takingForSteer = true;
+      try {
+        _queueOp('take', queued, taken: taken);
+        if (!await taken.future) return null;
+      } finally {
+        _takingForSteer = false;
+      }
+      if (_disposed ||
+          !_state.canSteerQueuedPrompt ||
+          (expectedTurnToken != null &&
+              _state.activeTurnToken != expectedTurnToken) ||
+          _state.editingQueuedMessageId == messageId ||
+          !_holdsAttachment ||
+          !identical(attachment, steerAttachment) ||
+          _historyReplayPublicationHeld ||
+          _replacementSessionId != null ||
+          !_promptQueue.contains(queued)) {
+        // The turn moved on while the bridge answered: the prompt waits
+        // again.
+        unawaited(_drainPromptQueue());
+        return null;
+      }
+    }
+    if (viaExtension) {
       return _steerViaExtension(
         queued,
         steerAttachment: steerAttachment,
@@ -11032,17 +11877,14 @@ class _SessionController {
         expectedTurnToken: expectedTurnToken,
       );
     }
-    if (steerAttachment.client.isV2) {
+    if (viaV2) {
       return _steerViaV2Prompt(
         queued,
         steerAttachment: steerAttachment,
         sessionId: sessionId,
       );
     }
-    if (_supportsConcurrentV1PromptSteer(
-      providerId: _key.providerId,
-      agentInfo: steerAttachment.initialization?.agentInfo,
-    )) {
+    if (viaConcurrentV1) {
       return _steerViaConcurrentV1Prompt(
         queued,
         steerAttachment: steerAttachment,
@@ -12141,6 +12983,15 @@ class _SessionController {
     );
     var cancelled = false;
     try {
+      if (_usesSharedQueue) {
+        // The bridge sends it next. It hears so before it hears the turn
+        // was cancelled, so it sends nothing else first.
+        if (queued.inBridgeQueue) {
+          _queueOp('promote', queued);
+        } else if (queued.home == _QueueHome.taken) {
+          _addToSharedQueue(queued, first: true);
+        }
+      }
       await steerAttachment.client.cancel(sessionId);
       cancelled = true;
       return AcpSteeringOutcome.interrupted;
@@ -12193,7 +13044,13 @@ class _SessionController {
     return _timelineBuilder.closeOpenMessage();
   }
 
+  /// Whether this device sends the first queued prompt itself. With a bridge
+  /// that keeps the queue that is only a prompt the bridge does not have.
+  bool get _firstQueuedPromptIsOwn =>
+      !_usesSharedQueue || !_promptQueue.first.inBridgeQueue;
+
   Future<void> _drainPromptQueue() async {
+    _shareWaitingPrompts();
     // A new session takes prompts only once session/new has named it and any
     // active session/load RPC has settled.
     if (_key.acpSessionId.isEmpty ||
@@ -12214,6 +13071,7 @@ class _SessionController {
     _promptDrainDone = drainDone;
     try {
       while (_promptQueue.isNotEmpty &&
+          _firstQueuedPromptIsOwn &&
           _dispatchHolds == 0 &&
           _state.steeringMessageId == null &&
           _promptQueue.first.localMessageId != _state.editingQueuedMessageId &&
@@ -12227,6 +13085,7 @@ class _SessionController {
           _state.attached) {
         final queued = _promptQueue.removeFirst();
         _activePrompt = queued;
+        _writingOwnPrompt = true;
         final turnToken = ++_activeTurnToken;
         _queuedPromptBytes -= queued.encodedBytes;
         _applyReceivedSessionUpdates();
@@ -12295,6 +13154,10 @@ class _SessionController {
               sent = true;
               _hadPromptSubmission = true;
               v2Turn?.sent = true;
+              // The bridge has this prompt before it hears of the ones
+              // that wait behind it, so it sends none of them first.
+              _writingOwnPrompt = false;
+              _shareWaitingPrompts();
             },
             onResponseReceived: (result) {
               if (v2Turn != null) {
@@ -12397,6 +13260,7 @@ class _SessionController {
             }
           }
         } on Object catch (error, stackTrace) {
+          _writingOwnPrompt = false;
           if (identical(_pendingV2Turn, v2Turn)) {
             _pendingV2Turn = null;
           }
@@ -12420,6 +13284,7 @@ class _SessionController {
     } finally {
       _concurrentV1Turn = null;
       _activePrompt = null;
+      _writingOwnPrompt = false;
       _promptActive = false;
       if (identical(_promptDrainDone, drainDone)) {
         _promptDrainDone = null;
@@ -12575,9 +13440,79 @@ class _SessionController {
       configId: configId,
       value: value,
     );
-    if (options.isNotEmpty) {
-      _update((s) => s.copyWith(configOptions: options));
+    if (options.isEmpty) return;
+    _noteConfigChoice(
+      configId,
+      value,
+      options,
+      duringTurn: _state.promptStatus != AcpPromptStatus.idle,
+    );
+    _update(
+      (s) => s.copyWith(
+        configOptions: _withDeferredConfigValues(options),
+        deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+      ),
+    );
+  }
+
+  /// Records that [value] was chosen for [configId], and that the agent
+  /// answered the choice with [options].
+  ///
+  /// An agent can accept a change while a turn runs and apply it when the
+  /// turn ends: its answer still lists the old value, and it reports the
+  /// new one then. The choice shows meanwhile, marked as not yet in force.
+  /// It replaces an earlier choice that was waiting, whichever device made
+  /// either.
+  void _noteConfigChoice(
+    String configId,
+    Object value,
+    List<AcpSessionConfigOption> options, {
+    required bool duringTurn,
+  }) {
+    _deferredConfigValues.remove(configId);
+    if (value is! String || !duringTurn) return;
+    final answered = options
+        .whereType<AcpSelectConfigOption>()
+        .where((option) => option.id == configId)
+        .firstOrNull;
+    if (answered != null &&
+        answered.currentValue != value &&
+        answered.offers(value)) {
+      _deferredConfigValues[configId] = (
+        value: value,
+        replaces: answered.currentValue,
+      );
     }
+  }
+
+  /// [options] as the agent reports them, with each choice it has accepted
+  /// and not applied yet ([_deferredConfigValues]) shown as selected. A
+  /// choice the agent now reports is no longer deferred. Nor is one whose
+  /// setting the agent reports with a third value, neither the choice nor
+  /// what the choice replaced: something else changed the setting since,
+  /// and the report is what is in force.
+  List<AcpSessionConfigOption> _withDeferredConfigValues(
+    List<AcpSessionConfigOption> options,
+  ) {
+    if (_deferredConfigValues.isEmpty) return options;
+    return [
+      for (final option in options)
+        if (option is AcpSelectConfigOption)
+          switch (_deferredConfigValues[option.id]) {
+            null => option,
+            (:final value, :final replaces)
+                when option.currentValue == replaces && option.offers(value) =>
+              option.withCurrentValue(value),
+            _ => _settledConfigOption(option),
+          }
+        else
+          option,
+    ];
+  }
+
+  AcpSessionConfigOption _settledConfigOption(AcpSelectConfigOption option) {
+    _deferredConfigValues.remove(option.id);
+    return option;
   }
 
   Future<void> setMode(String modeId) async {
@@ -13417,6 +14352,19 @@ class _SessionController {
   }
 
   void _onTransportState(MonkeyMuxAcpTransportState transportState) {
+    final connected =
+        transportState.status == MonkeyMuxAcpTransportStatus.connected;
+    final reconnected = connected && !_queueTransportConnected;
+    _queueTransportConnected = connected;
+    if (reconnected) {
+      // The bridge may not have read what was last written to the
+      // connection this one replaces.
+      scheduleMicrotask(() {
+        if (_disposed || !_queueTransportConnected) return;
+        _resendQueueOps();
+        unawaited(_drainPromptQueue());
+      });
+    }
     _update((s) {
       var next = s.copyWith(transportState: transportState);
       switch (transportState.status) {
@@ -13545,13 +14493,26 @@ class _SessionController {
   /// the device no longer holds the input.
   void _returnQueuedPromptsHeldElsewhere() {
     if (_promptQueue.isEmpty) return;
+    // What waits in the bridge's queue stays there, and the bridge sends
+    // it.
+    final stays = _promptQueue
+        .where((p) => p.inBridgeQueue)
+        .toList(growable: false);
     final returned = _promptQueue
-        .where((p) => p.localMessageId != _state.steeringMessageId)
+        .where(
+          (p) =>
+              !p.inBridgeQueue && p.localMessageId != _state.steeringMessageId,
+        )
         .toList(growable: false);
     _promptQueue.clear();
     _queuedPromptBytes = 0;
-    for (final queued in returned) {
+    for (final queued in [...returned, ...stays]) {
       _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
+    }
+    for (final queued in stays) {
+      if (!queued.completer.isCompleted) {
+        queued.completer.completeError(const AcpPromptStaysQueuedException());
+      }
     }
     _update(
       (s) => s.copyWith(
@@ -13621,8 +14582,10 @@ class _SessionController {
   /// senders are answered by the caller.
   List<_QueuedAcpPrompt> _takeQueuedPrompts() {
     final taken = <_QueuedAcpPrompt>[];
-    while (_promptQueue.isNotEmpty) {
-      final queued = _promptQueue.removeFirst();
+    for (final queued in _promptQueue.toList()) {
+      // What waits in the bridge's queue is still the bridge's to send.
+      if (queued.inBridgeQueue) continue;
+      _promptQueue.remove(queued);
       _queuedPromptBytes -= queued.encodedBytes;
       taken.add(queued);
     }
@@ -13648,10 +14611,23 @@ class _SessionController {
       final queued = _promptQueue.removeFirst();
       if (queued.localMessageId == _state.steeringMessageId) continue;
       if (!queued.completer.isCompleted) {
-        queued.completer.completeError(const AcpPromptNotSentException());
+        queued.completer.completeError(
+          // The bridge still sends what waits in its queue, unless the
+          // agent is being stopped and the bridge with it.
+          queued.inBridgeQueue && !permanent
+              ? const AcpPromptStaysQueuedException()
+              : const AcpPromptNotSentException(),
+        );
       }
     }
     _queuedPromptBytes = 0;
+    for (final pending in _queueOps.values) {
+      if (pending.taken case final taken? when !taken.isCompleted) {
+        taken.complete(false);
+      }
+    }
+    _queueOps.clear();
+    _settleBridgeTurns();
     await _cancelSubscriptions();
     // Release the local lease exactly once (a no-op if already detached).
     // Explicit stop/delete uses permanent cleanup and answers pending requests;
@@ -13689,6 +14665,12 @@ class _SessionController {
     _peerPromptsSub = null;
     await _peerPromptWithdrawalsSub?.cancel();
     _peerPromptWithdrawalsSub = null;
+    await _sharedQueuesSub?.cancel();
+    _sharedQueuesSub = null;
+    await _queueRepliesSub?.cancel();
+    _queueRepliesSub = null;
+    await _queueDoneSub?.cancel();
+    _queueDoneSub = null;
     await _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = null;
     await _sessionSetupsSub?.cancel();
@@ -13723,6 +14705,13 @@ class _SessionController {
     _state = transform(_state);
     if (_state.lastStopReason != null) {
       _hadCompletedTurn = true;
+    }
+    // The turn a choice waited for has ended, so it is in force. An agent
+    // that did otherwise says so in its next report.
+    if (_state.promptStatus == AcpPromptStatus.idle &&
+        _state.deferredConfigOptionIds.isNotEmpty) {
+      _deferredConfigValues.clear();
+      _state = _state.copyWith(deferredConfigOptionIds: const <String>{});
     }
     final nextNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||

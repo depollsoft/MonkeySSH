@@ -33,6 +33,7 @@ import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/recording_diagnostics_logger.dart';
 import '../../support/acp_timeline_description.dart';
 
 const _bridgeId = '0123456789abcdef0123456789abcdef';
@@ -1492,6 +1493,175 @@ void main() {
       await control.remoteClose();
     },
   );
+
+  test('a start names the session it is for, and says when a bridge was '
+      'already running it', () async {
+    final installer = _FakeInstaller(
+      const MonkeyMuxInstallation(
+        executablePath: '/bin/monkeymux',
+        platform: 'darwin-arm64',
+        version: 'test',
+      ),
+    );
+
+    // Through the workspace's server.
+    final client = MockSshClient();
+    final session = _sshSession(client, connectionId: 1706)
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = 'work';
+    final mux = MonkeyMuxService(installer: installer);
+    final requests = <Map<String, Object?>>[];
+    late final _TestChannel control;
+    control = _TestChannel(
+      onWrite: (line) {
+        final request = jsonDecode(line) as Map<String, Object?>;
+        if (request['type'] != 'start_acp_bridge') return;
+        requests.add(request);
+        control.addText(
+          _frame({
+            'id': request['id'],
+            'type': 'command_output',
+            'status': 'ok',
+            'data': _frame({
+              'version': 1,
+              'type': 'started',
+              'bridgeId': _bridgeId,
+              'existing': true,
+            }),
+          }),
+        );
+      },
+    );
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async => control.session);
+    addTearDown(() => mux.clearCache(session.connectionId));
+    Future<MonkeyMuxAcpBridgeStartResult> start(
+      MonkeyMuxAcpBridgeService service,
+      SshSession session,
+      String? resumeSessionId,
+    ) => service.start(
+      session: session,
+      providerId: 'builtin:opencode',
+      providerLabel: 'OpenCode',
+      launchArgv: const ['/bin/opencode', 'acp'],
+      cwd: '/home/demo/project',
+      resumeSessionId: resumeSessionId,
+    );
+    final viaServer = MonkeyMuxAcpBridgeService(
+      installer: installer,
+      monkeyMuxService: mux,
+    );
+
+    expect((await start(viaServer, session, 'session-1')).existing, isTrue);
+    expect(requests.last['resumeSessionId'], 'session-1');
+    // A start that named no session started what it is answered with.
+    expect((await start(viaServer, session, null)).existing, isFalse);
+    expect(requests.last, isNot(contains('resumeSessionId')));
+    await control.remoteClose();
+
+    // With no workspace, through the helper's command line.
+    final bareClient = MockSshClient();
+    final commands = <String>[];
+    when(() => bareClient.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((invocation) async {
+          commands.add(invocation.positionalArguments.single as String);
+          final channel = _TestChannel();
+          scheduleMicrotask(() async {
+            channel.addText(
+              _frame({
+                'version': 1,
+                'type': 'started',
+                'bridgeId': _bridgeId,
+                'existing': true,
+              }),
+            );
+            await channel.remoteClose();
+          });
+          return channel.session;
+        });
+    final bare = MonkeyMuxAcpBridgeService(installer: installer);
+    final bareSession = _sshSession(bareClient);
+
+    expect((await start(bare, bareSession, 'session-1')).existing, isTrue);
+    expect(commands.last, contains("'--resume-session' 'session-1'"));
+    expect((await start(bare, bareSession, null)).existing, isFalse);
+    expect(commands.last, isNot(contains('--resume-session')));
+  });
+
+  test('a start the server refuses says what it refused', () async {
+    final installer = _FakeInstaller(
+      const MonkeyMuxInstallation(
+        executablePath: '/bin/monkeymux',
+        platform: 'darwin-arm64',
+        version: 'test',
+      ),
+    );
+    final client = MockSshClient();
+    final session = _sshSession(client, connectionId: 1707)
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = 'work';
+    final mux = MonkeyMuxService(installer: installer);
+    var refusal = '';
+    late final _TestChannel control;
+    control = _TestChannel(
+      onWrite: (line) {
+        final request = jsonDecode(line) as Map<String, Object?>;
+        if (request['type'] != 'start_acp_bridge') return;
+        control.addText(
+          _frame({
+            'id': request['id'],
+            'type': 'error',
+            'status': 'error',
+            'error': refusal,
+          }),
+        );
+      },
+    );
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async => control.session);
+    addTearDown(() => mux.clearCache(session.connectionId));
+    final diagnostics = RecordingDiagnosticsLogger();
+    RecordedDiagnosticsEvent lastFailure() =>
+        diagnostics.events.lastWhere((e) => e.message == 'start_failed');
+    final service = MonkeyMuxAcpBridgeService(
+      installer: installer,
+      monkeyMuxService: mux,
+      diagnostics: diagnostics,
+    );
+    Future<MonkeyMuxAcpBridgeException> refused(String message) async {
+      refusal = message;
+      try {
+        await service.start(
+          session: session,
+          providerId: 'builtin:opencode',
+          providerLabel: 'OpenCode',
+          launchArgv: const ['/bin/opencode', 'acp'],
+          cwd: '/home/demo/gone',
+        );
+      } on MonkeyMuxAcpBridgeException catch (error) {
+        return error;
+      }
+      fail('The start was not refused.');
+    }
+
+    final missing = await refused('working directory is unavailable');
+    expect(missing.kind, MonkeyMuxAcpBridgeErrorKind.startRefused);
+    expect(missing.startRefusal, MonkeyMuxAcpStartRefusal.workingDirectory);
+    expect(lastFailure().fields['refusal'], 'workingDirectory');
+
+    // What the server said is not kept: it can name a path.
+    final unknown = await refused('listen unix /home/demo/.run/x.sock: bind');
+    expect(unknown.startRefusal, MonkeyMuxAcpStartRefusal.other);
+    expect(unknown.message, isNot(contains('/home/demo')));
+    expect(lastFailure().fields['refusal'], 'other');
+    expect(lastFailure().searchableText, isNot(contains('/home/demo')));
+
+    expect(
+      (await refused(monkeyMuxCursorKeychainLockedMessage)).kind,
+      MonkeyMuxAcpBridgeErrorKind.keychainLocked,
+    );
+    await control.remoteClose();
+  });
 
   test('maps Cursor keychain lock from active MonkeyMux server', () async {
     final client = MockSshClient();
@@ -5728,6 +5898,115 @@ touch "$HOME/installed"
   });
 
   group('stop with waitForExit', () {
+    test('a host with no bridge running lists none', () async {
+      Future<List<MonkeyMuxAcpBridgeMetadata>> list(
+        Map<String, Object?> frame,
+      ) {
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = _TestChannel();
+              when(() => channel.session.exitCode).thenReturn(0);
+              scheduleMicrotask(() async {
+                channel.addText(_frame(frame));
+                await channel.remoteClose();
+              });
+              return channel.session;
+            });
+        return _bridgeService().list(_sshSession(client));
+      }
+
+      // The helper leaves `bridges` out when there is none, as it does any
+      // empty field. A session whose agent died with its bridge is started
+      // again only if that reads as an empty list.
+      expect(await list({'version': 1, 'type': 'list'}), isEmpty);
+      expect(
+        await list({'version': 1, 'type': 'list', 'bridges': <Object?>[]}),
+        isEmpty,
+      );
+      expect(
+        await list({
+          'version': 1,
+          'type': 'list',
+          'bridges': [_metadata()],
+        }),
+        hasLength(1),
+      );
+      // Anything but a list is still no answer.
+      await expectLater(
+        list({'version': 1, 'type': 'list', 'bridges': 'none'}),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (error) => error.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.invalidMetadata,
+          ),
+        ),
+      );
+    });
+
+    test('stops a bridge only if no client is attached to it, and says '
+        'which it was', () async {
+      for (final (answer, stopping) in [
+        ('stopping', true),
+        ('in_use', false),
+      ]) {
+        final commands = <String>[];
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              commands.add(invocation.positionalArguments.first as String);
+              final channel = _TestChannel();
+              when(() => channel.session.exitCode).thenReturn(0);
+              scheduleMicrotask(() async {
+                channel.addText(
+                  _frame({'version': 1, 'type': answer, 'bridgeId': _bridgeId}),
+                );
+                await channel.remoteClose();
+              });
+              return channel.session;
+            });
+
+        expect(
+          await _bridgeService().stopIfUnattached(
+            _sshSession(client),
+            _bridgeId,
+          ),
+          stopping,
+        );
+        expect(decodeMonkeyMuxLoginShellSafeCommand(commands.single), [
+          '/helper',
+          'acp',
+          'stop',
+          '--unattached',
+          _bridgeId,
+        ]);
+      }
+
+      // An answer about another bridge, or one that is neither, is no
+      // answer.
+      for (final frame in [
+        {'version': 1, 'type': 'in_use', 'bridgeId': 'f' * 32},
+        {'version': 1, 'type': 'stopped', 'bridgeId': _bridgeId},
+      ]) {
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final channel = _TestChannel();
+              when(() => channel.session.exitCode).thenReturn(0);
+              scheduleMicrotask(() async {
+                channel.addText(_frame(frame));
+                await channel.remoteClose();
+              });
+              return channel.session;
+            });
+        await expectLater(
+          _bridgeService().stopIfUnattached(_sshSession(client), _bridgeId),
+          throwsA(isA<MonkeyMuxAcpBridgeException>()),
+        );
+      }
+    });
+
     test('runs acp stop --wait and verifies stopped response', () async {
       final commands = <String>[];
       final client = MockSshClient();
@@ -6382,6 +6661,7 @@ touch "$HOME/installed"
             launchArgv: const ['/bin/opencode', 'acp'],
             cwd: '/home/demo/project',
             replaceBridgeId: _bridgeId,
+            resumeSessionId: 'session-1',
           ),
           requests,
         );
@@ -6444,6 +6724,7 @@ touch "$HOME/installed"
             (r) => r['type'] == 'start_acp_bridge',
           );
           expect(startRequest['replaceBridgeId'], _bridgeId);
+          expect(startRequest['resumeSessionId'], 'session-1');
         },
       );
     });
