@@ -1,15 +1,19 @@
 What's new
 
-- Kitty inline images now work inside tmux sessions, using tmux 3.8+ native graphics or passthrough on tmux 3.3 and newer.
-- Redesigned SFTP filtering and view options: toggle the filter bar from the search button, highlight matching text in filenames, tap the sort pill to change sort order or hidden files live, and long-press it to flip sort direction.
-- Swipe left, right, or down to dismiss in-app banners and foreground push notifications.
-- Faster SSH connections and lower data use: OpenSSH compression cuts terminal and agent traffic, keystroke echo no longer waits on a flush timer, and terminal rendering uses fewer draw calls.
+- Updated native chat layout with a floating composer, active model and context usage indicator, compact live tool cards, thinking summaries, agent question sheets, task lists, background monitors, and continuous history scrolling.
+- Queue, edit, cancel, or steer follow-up messages mid-turn while an agent is working, and run interactive ! shell commands inside native chat.
+- Attach to the same native chat from multiple devices at once, and switch a session between terminal and native chat with OSC 133 command blocks.
+- Native subagent windows with nested subtasks, Antigravity swarm and workflow tracking, and experimental cross-agent handoff.
+- Interactive MCP Apps inside native chat, ACP v2 support, and a MonkeyMux orchestrator MCP server for cross-window agent control.
+- Pin and reorder MonkeyMux windows, and resume running terminal programs across MonkeyMux upgrades.
+- Grok Build 2.0 support, with Cursor Agent deprecated in favor of Grok Build, faster streaming Agent Management, and restarts for outdated idle agents or via /restart.
+- Reorganized Settings hub with categories, search, and live preview, plus a cleaner terminal overflow menu.
+- Preview Markdown files and create new text files in the SFTP browser.
+- Faster SSH encryption, native chat streaming, history loading, and app startup.
 
 What's fixed
 
-- Restored Copilot CLI inline image display inside MonkeyMux windows.
-- Restored Antigravity account usage in Agent Management on current agy builds.
-- Tapping terminal links and file paths now opens them even when your finger rests longer than 100 ms, and explicit terminal file links open the exact path in SFTP.
-- Touch scrolling in Copilot CLI now moves one row per step instead of jumping ahead, and Hermes touch scrolling no longer accelerates past your finger.
-- Native agent windows whose remote bridge already exited can now be closed instead of staying stuck open.
-- Agent request errors now show the agent's underlying reason when it returns a generic internal error.
+- Fixed native chat scroll flicker, stuck reconnects, broken image previews, large paste rendering, and window selection after closing a chat.
+- Push notifications now open the matching native chat directly and clear when a MonkeyMux window closes.
+- Agent sign-in now opens auth URLs on device and runs CLI login with normal terminal input.
+- Reused MonkeyMux for Windows agent checks and cleared stale agent update badges after updates finish.

@@ -2,14 +2,14 @@ Test the latest MonkeySSH agent workflows on your phone or tablet. MonkeySSH bet
 
 Choose the right view for each task:
 
-- Chat with supported agents in native windows with streaming replies, tool progress, plans, diffs, permission prompts, images, audio, attachments, slash commands, and session history. Sign in, answer agent forms, view tool output, and choose MCP servers and extra working directories when supported. Model and mode controls depend on the agent. Search and export chats, catch up with a summary of what changed while you were away, keep unsent drafts after the app closes, and take over a chat from another device in one tap. Add your own ACP agents.
+- Chat with supported agents in native windows with streaming replies, tool cards, plans, diffs, subagents, permission prompts, interactive MCP apps, images, audio, attachments, slash commands, and session history. Queue or steer follow-ups mid-turn, run ! commands inline, switch between terminal and native chat, and attach from several devices at once. Sign in, answer forms, and pick MCP servers or extra directories when supported; model and mode controls depend on the agent. Search or export chats, catch up on missed changes, and add your own ACP agents.
 - Get notified when an agent finishes a turn or needs you, even while the app is closed. Choose notifications per host. Connections shows what is waiting on you first.
 - Switch to the full terminal whenever you need direct CLI control, xterm-256color, inline images, gestures, modifier keys, function keys, macros, or IME-friendly typing. Swipe up on toolbar keys for shortcuts and symbols. Find text in the scrollback and export it.
-- Keep agent and shell work running in persistent MonkeyMux windows. Reconnect, switch windows, and share the same session with your desktop.
+- Keep agent and shell work running in persistent MonkeyMux windows. Pin and reorder windows, reconnect anytime, and share the same session with your desktop.
 - Launch Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, Hermes, OpenClaw, Grok Build, and Muse Code, find recent project-scoped sessions, and save launch presets per host. A preset can start the agent in a new git worktree with an initial prompt.
 - Review a host's working tree changes and diffs, and ask the agent about any hunk.
 - Manage agent CLIs and ACP adapters on a host with Agent Management. Check versions, install or repair supported packages, and update supported installations together. See account usage, remaining allowances, and reset times when available. A dot on the terminal menu flags available updates.
-- Browse, sort, filter, upload, download, create, and edit remote files over SFTP, act on many files at once, and extract zip and tar archives on the host.
+- Browse, sort, filter, preview Markdown, upload, download, create, and edit remote files over SFTP, act on many files at once, and extract zip and tar archives on the host.
 - Generate or import Ed25519 and RSA keys, install a key on a host and confirm key-only login, and share a public key as a QR code. Import hosts from an ssh_config, verify host keys, use jump hosts, forward your SSH agent, and cancel slow connection attempts.
 - Forward remote ports and SOCKS proxies, manage live tunnels, and browse through them in the in-app browser.
 - Debug an attached Android device by connecting the remote host's ADB client through the current SSH session.
