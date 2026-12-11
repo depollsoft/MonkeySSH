@@ -210,6 +210,8 @@ class SftpScreen extends ConsumerStatefulWidget {
     this.connectionStartDirectory,
     this.tmuxPaneDirectory,
     this.selectionConstraints,
+    this.openInEditor = false,
+    this.createIfMissing = false,
     this.showCloseButton = false,
     super.key,
   });
@@ -236,6 +238,15 @@ class SftpScreen extends ConsumerStatefulWidget {
   ///
   /// When null, file taps keep their normal preview, video, and editor actions.
   final RemoteFilePickerConstraints? selectionConstraints;
+
+  /// Whether [initialPath] should open straight in the remote text editor and
+  /// return to the caller when the editor closes.
+  final bool openInEditor;
+
+  /// Whether [openInEditor] should open a brand-new file in the editor (and
+  /// create missing parent directories on save) when [initialPath] does not
+  /// exist yet.
+  final bool createIfMissing;
 
   /// Whether to show an explicit close affordance in the app bar.
   final bool showCloseButton;
@@ -337,7 +348,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     if (oldWidget.initialPath == widget.initialPath &&
-        oldWidget.initialWorkingDirectory == widget.initialWorkingDirectory) {
+        oldWidget.initialWorkingDirectory == widget.initialWorkingDirectory &&
+        oldWidget.openInEditor == widget.openInEditor &&
+        oldWidget.createIfMissing == widget.createIfMissing) {
       return;
     }
 
@@ -920,6 +933,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return false;
     }
 
+    if (widget.openInEditor && !_isSelectionMode) {
+      return _openRequestedPathInEditor(normalizedPath, request);
+    }
+
     if (normalizedPath == '/') {
       if (await _loadDirectory(
         normalizedPath,
@@ -1016,6 +1033,270 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
     _closeRequestedPathWithError('Could not open "$normalizedPath" in SFTP');
     return false;
+  }
+
+  static final RegExp _windowsSftpDriveRootPattern = RegExp(r'^/[A-Za-z]:$');
+
+  bool _isRemoteRootDirectory(String directoryPath) =>
+      directoryPath == '/' ||
+      _windowsSftpDriveRootPattern.hasMatch(directoryPath);
+
+  Future<String?> _validateParentDirectoryForCreation(
+    SftpClient sftp,
+    String parentDir,
+  ) async {
+    var candidate = parentDir;
+    while (true) {
+      if (_isRemoteRootDirectory(candidate)) {
+        return null;
+      }
+      try {
+        final attrs = await sftp
+            .stat(candidate)
+            .timeout(_requestedPathLookupTimeout);
+        if (attrs.isDirectory) {
+          return null;
+        }
+        return '"$candidate" is not a directory';
+      } on SftpStatusError catch (error) {
+        if (error.code != SftpStatusCode.noSuchFile) {
+          return 'could not inspect "$candidate"';
+        }
+        final next = path.posix.dirname(candidate);
+        if (next == candidate) {
+          return null;
+        }
+        candidate = next;
+      }
+    }
+  }
+
+  Future<void> _ensureRemoteDirectoryExists(
+    SftpClient sftp,
+    String targetDir,
+  ) async {
+    final normalized = normalizeSftpAbsolutePath(targetDir);
+    if (normalized == null || _isRemoteRootDirectory(normalized)) {
+      return;
+    }
+    try {
+      final attrs = await sftp
+          .stat(normalized)
+          .timeout(_requestedPathLookupTimeout);
+      if (attrs.isDirectory) {
+        return;
+      }
+      throw Exception('"$normalized" is not a directory');
+    } on SftpStatusError catch (error) {
+      if (error.code != SftpStatusCode.noSuchFile) {
+        rethrow;
+      }
+    }
+    final parent = path.posix.dirname(normalized);
+    if (parent != normalized) {
+      await _ensureRemoteDirectoryExists(sftp, parent);
+    }
+    try {
+      await withSftpOperationTimeout(sftp.mkdir(normalized));
+    } on SftpStatusError {
+      try {
+        final attrs = await sftp
+            .stat(normalized)
+            .timeout(_requestedPathLookupTimeout);
+        if (attrs.isDirectory) {
+          return;
+        }
+      } on Object {
+        // Fall through to rethrow the original mkdir failure.
+      }
+      rethrow;
+    }
+  }
+
+  Future<bool> _openRequestedPathInEditor(
+    String normalizedPath,
+    int request,
+  ) async {
+    final sftp = _sftp;
+    if (sftp == null) {
+      _closeRequestedPathWithError('Could not open "$normalizedPath" in SFTP');
+      return false;
+    }
+    if (_isRemoteRootDirectory(normalizedPath)) {
+      _closeRequestedPathWithError(
+        'Could not open "$normalizedPath" in SFTP editor: path is a directory',
+      );
+      return false;
+    }
+    final parentDir = path.posix.dirname(normalizedPath);
+    final fileName = path.posix.basename(normalizedPath);
+    if (fileName.isEmpty || fileName == '.' || fileName == '..') {
+      _closeRequestedPathWithError(
+        'Could not open "$normalizedPath" in SFTP editor',
+      );
+      return false;
+    }
+
+    SftpFileAttrs? existingStat;
+    try {
+      existingStat = await sftp
+          .stat(normalizedPath)
+          .timeout(_requestedPathLookupTimeout);
+    } on TimeoutException {
+      if (!mounted || request != _directoryRequest) {
+        return false;
+      }
+      _closeRequestedPathWithError(
+        'Timed out opening "$normalizedPath" in SFTP',
+      );
+      return false;
+    } on SftpStatusError catch (error) {
+      if (!mounted || request != _directoryRequest) {
+        return false;
+      }
+      if (error.code != SftpStatusCode.noSuchFile) {
+        _closeRequestedPathWithError(
+          'Could not open "$normalizedPath" in SFTP',
+        );
+        return false;
+      }
+      if (!widget.createIfMissing) {
+        _closeRequestedPathWithError(
+          'Could not open "$normalizedPath" in SFTP: path does not exist',
+        );
+        return false;
+      }
+      try {
+        final parentError = await _validateParentDirectoryForCreation(
+          sftp,
+          parentDir,
+        );
+        if (!mounted || request != _directoryRequest) {
+          return false;
+        }
+        if (parentError != null) {
+          _closeRequestedPathWithError(
+            'Could not create "$normalizedPath": $parentError',
+          );
+          return false;
+        }
+      } on TimeoutException {
+        if (!mounted || request != _directoryRequest) {
+          return false;
+        }
+        _closeRequestedPathWithError(
+          'Timed out opening "$normalizedPath" in SFTP',
+        );
+        return false;
+      }
+    }
+
+    if (!mounted || request != _directoryRequest) {
+      return false;
+    }
+
+    String? savedMessage;
+    var openedEditor = false;
+    if (existingStat != null) {
+      if (existingStat.isDirectory) {
+        _closeRequestedPathWithError(
+          'Could not open "$normalizedPath" in SFTP editor: path is a directory',
+        );
+        return false;
+      }
+      final preflightMessage = resolveSftpTextEditBlockMessage(
+        byteCount: existingStat.size ?? 0,
+      );
+      if (preflightMessage != null) {
+        _closeRequestedPathWithError(preflightMessage);
+        return false;
+      }
+      final editSession = RemoteFileEditSession(
+        remotePath: normalizedPath,
+        service: ref.read(remoteFileServiceProvider),
+      );
+      try {
+        final snapshot = await editSession.read(
+          sftp,
+          maxBytes: maxSftpEditableBytes + 1,
+        );
+        if (!mounted || request != _directoryRequest) {
+          return false;
+        }
+        final bytes = snapshot.bytes;
+        final loadedMessage = resolveSftpTextEditBlockMessage(
+          byteCount: bytes.length,
+          loadedBytes: bytes,
+        );
+        if (loadedMessage != null) {
+          _closeRequestedPathWithError(loadedMessage);
+          return false;
+        }
+        editSession.accept(snapshot);
+        openedEditor = true;
+        savedMessage = await _openRemoteTextEditorWithMessage(
+          fileName: fileName,
+          directory: parentDir,
+          remotePath: normalizedPath,
+          initialText: utf8.decode(bytes),
+          initialByteLength: bytes.length,
+          editSession: editSession,
+          isNewFile: false,
+          showSavedMessage: false,
+        );
+      } on Object catch (e) {
+        if (e is! Exception && !isExpectedSshOperationError(e)) {
+          rethrow;
+        }
+        if (!mounted || request != _directoryRequest) {
+          return false;
+        }
+        _closeRequestedPathWithError(
+          'Could not open "$fileName" in SFTP editor. Check permissions and try again.',
+        );
+        return false;
+      }
+    } else {
+      final editSession = RemoteFileEditSession(
+        remotePath: normalizedPath,
+        service: ref.read(remoteFileServiceProvider),
+      )..acceptNewFile();
+      openedEditor = true;
+      savedMessage = await _openRemoteTextEditorWithMessage(
+        fileName: fileName,
+        directory: parentDir,
+        remotePath: normalizedPath,
+        initialText: '',
+        initialByteLength: 0,
+        editSession: editSession,
+        isNewFile: true,
+        ensureParentDirectoryBeforeSave: true,
+        showSavedMessage: false,
+      );
+    }
+
+    if (!mounted || request != _directoryRequest) {
+      return openedEditor;
+    }
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) {
+      navigator.pop(savedMessage);
+      return true;
+    }
+    if (savedMessage != null) {
+      _showMessage(savedMessage);
+    }
+    if (!await _loadDirectory(
+      parentDir,
+      requestGeneration: request,
+      nextHistory: [parentDir],
+      showError: false,
+    )) {
+      if (mounted && request == _directoryRequest) {
+        await _openFallbackDirectory(preferredPath: _fallbackDirectoryPath);
+      }
+    }
+    return true;
   }
 
   Future<void> _openFileFromRequestedPath(SftpName file) async {
@@ -3000,6 +3281,28 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required int initialByteLength,
     required RemoteFileEditSession editSession,
     required bool isNewFile,
+  }) async =>
+      (await _openRemoteTextEditorWithMessage(
+        fileName: fileName,
+        directory: directory,
+        remotePath: remotePath,
+        initialText: initialText,
+        initialByteLength: initialByteLength,
+        editSession: editSession,
+        isNewFile: isNewFile,
+      )) !=
+      null;
+
+  Future<String?> _openRemoteTextEditorWithMessage({
+    required String fileName,
+    required String directory,
+    required String remotePath,
+    required String initialText,
+    required int initialByteLength,
+    required RemoteFileEditSession editSession,
+    required bool isNewFile,
+    bool ensureParentDirectoryBeforeSave = false,
+    bool showSavedMessage = true,
   }) async {
     try {
       final detectedLanguage = detectLanguageFromFilename(fileName);
@@ -3008,7 +3311,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           initialByteLength <= syntaxHighlightSizeLimit;
 
       if (!mounted) {
-        return false;
+        return null;
       }
       final brightness = Theme.of(context).brightness;
       final navigator = Navigator.of(context);
@@ -3062,8 +3365,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
       if (!mounted) {
         controller.dispose();
-        return false;
+        return null;
       }
+      Future<void> prepareParentDir(SftpClient sftp) async {
+        if (ensureParentDirectoryBeforeSave) {
+          await _ensureRemoteDirectoryExists(sftp, directory);
+        }
+      }
+
       // Folder links in the editor's preview check this: leaving the editor
       // to open a folder would skip its unsaved-changes guard.
       _openEditorCount++;
@@ -3079,22 +3388,32 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             filePath: remotePath,
             isNewFile: isNewFile,
             controller: controller,
-            onSave: (text) =>
-                editSession.save(_requireSftp(), utf8.encode(text)),
+            onSave: (text) async {
+              final sftp = _requireSftp();
+              await prepareParentDir(sftp);
+              await editSession.save(sftp, utf8.encode(text));
+            },
             conflictHandler: RemoteEditorConflictHandler(
               checkForChanges: () =>
                   editSession.checkForChanges(_requireSftp()),
-              overwrite: (text) => editSession.save(
-                _requireSftp(),
-                utf8.encode(text),
-                force: true,
-              ),
-              recreate: (text) =>
-                  editSession.recreate(_requireSftp(), utf8.encode(text)),
+              overwrite: (text) async {
+                final sftp = _requireSftp();
+                await prepareParentDir(sftp);
+                await editSession.save(sftp, utf8.encode(text), force: true);
+              },
+              recreate: (text) async {
+                final sftp = _requireSftp();
+                await prepareParentDir(sftp);
+                await editSession.recreate(sftp, utf8.encode(text));
+              },
               reload: () => _reloadEditedFile(editSession),
-              saveCopy: (text) async => path.posix.basename(
-                await editSession.saveCopy(_requireSftp(), utf8.encode(text)),
-              ),
+              saveCopy: (text) async {
+                final sftp = _requireSftp();
+                await prepareParentDir(sftp);
+                return path.posix.basename(
+                  await editSession.saveCopy(sftp, utf8.encode(text)),
+                );
+              },
             ),
             terminalTheme: editorTheme,
             fontFamily: fontFamily,
@@ -3109,7 +3428,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       controller.dispose();
       if (result != true && result is! RemoteEditorSavedCopy) {
-        return false;
+        return null;
       }
 
       if (directory == _currentPath) {
@@ -3126,14 +3445,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           _highlightFile(directory, fileName);
         }
       }
-      _showMessage(
-        result is RemoteEditorSavedCopy
-            ? 'Saved your edits as "${result.fileName}"'
-            : isNewFile
-            ? sftpCreatedFileSnackBarMessage(fileName)
-            : 'Saved "$fileName"',
-      );
-      return true;
+      final savedMessage = result is RemoteEditorSavedCopy
+          ? 'Saved your edits as "${result.fileName}"'
+          : isNewFile
+          ? sftpCreatedFileSnackBarMessage(fileName)
+          : 'Saved "$fileName"';
+      if (showSavedMessage) {
+        _showMessage(savedMessage);
+      }
+      return savedMessage;
     } on Object catch (e) {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;
@@ -3143,7 +3463,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         eventName: 'edit_failed',
         error: e,
       );
-      return false;
+      return null;
     }
   }
 
