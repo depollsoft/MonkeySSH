@@ -343,5 +343,31 @@ void main() {
       expect(tracker.isAtIdlePrompt, isTrue);
       expect(tracker.hasPendingPromptInput, isTrue);
     });
+
+    test('detects multiline draft rows below cursor when cursor moves back to empty first line', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker)
+        ..write(
+          '\x1b]133;A\x07\$ \x1b]133;B\x07\r\n'
+          '\x1b]133;A;k=c\x07> \x1b]133;B\x07echo below',
+        )
+        // Move cursor up to the empty first prompt line.
+        ..write('\x1b[1A');
+      expect(tracker.isAtIdlePrompt, isTrue);
+      expect(tracker.hasPendingPromptInput, isTrue);
+      expect(tracker.hasMultilinePendingPromptInput, isTrue);
+    });
+
+    test('ignores stray OSC 133;D markers once the latest block is already completed', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07false\r\n'
+        '\x1b]133;C\x07\x1b]133;D;1\x07'
+        '\x1b]133;A\x07\$ \x1b]133;B\x07\x1b]133;D;0\x07',
+      );
+      final block = tracker.commandBlocks().single;
+      expect(block.isRunning, isFalse);
+      expect(block.exitCode, 1);
+    });
   });
 }

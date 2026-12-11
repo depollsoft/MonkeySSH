@@ -246,6 +246,41 @@ void main() {
       expect(result.wireToolId, 'codex');
     });
 
+    test('prefers current any-agent model option over adopted prefix after handoff', () {
+      const anyAgentWindow = TmuxWindow(
+        index: 0,
+        id: '@3',
+        name: 'Any Agent',
+        isActive: true,
+        nativeAcpBridgeId: '0123456789abcdef0123456789abcdef',
+        nativeAcpProviderId: kAcpAnyAgentProviderId,
+        nativeAcpSessionId: 'hermes~11111111-1111-4111-8111-111111111111',
+      );
+      final result = evaluateTerminalDemoteEligibility(
+        window: anyAgentWindow,
+        session: _makeSession(
+          providerId: kAcpAnyAgentProviderId,
+          acpSessionId: 'hermes~11111111-1111-4111-8111-111111111111',
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: kAcpAnyAgentModelOptionId,
+              name: 'Model',
+              currentValue: 'codex/o3',
+            ),
+          ],
+        ),
+        isMonkeyMux: true,
+        serverSupportsPromoteDemote: true,
+      );
+      expect(result.canDemote, isTrue);
+      expect(result.tool, AgentLaunchTool.codex);
+      expect(result.wireToolId, 'codex');
+      expect(
+        result.acpSessionId,
+        'hermes~11111111-1111-4111-8111-111111111111',
+      );
+    });
+
     test('disables while a response turn is streaming', () {
       final result = evaluateTerminalDemoteEligibility(
         window: claudeNativeWindow,

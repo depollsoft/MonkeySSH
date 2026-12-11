@@ -306,10 +306,34 @@ class TerminalCommandMarkTracker {
     final scanStart = promptRow != null
         ? math.min(promptRow, anchorRow)
         : anchorRow;
-    final endRow = math.min(
+    var endRow = math.min(
       math.max(anchorRow, buffer.absoluteCursorY),
       lineCount - 1,
     );
+    // Include any active semantic prompt/input continuation rows below the
+    // cursor (for example when the user moves the cursor up to an empty first
+    // line of a multiline draft).
+    for (var row = endRow + 1; row < lineCount; row++) {
+      final line = buffer.lines[row];
+      var hasPromptOrInput = false;
+      var hasOutput = false;
+      for (var col = 0; col < line.length; col++) {
+        final content = line.getSemanticContent(col);
+        if (content == SemanticContent.prompt ||
+            content == SemanticContent.input) {
+          hasPromptOrInput = true;
+          break;
+        }
+        if (content == SemanticContent.output) {
+          hasOutput = true;
+          break;
+        }
+      }
+      if (hasOutput) break;
+      if (hasPromptOrInput || line.isWrapped) {
+        endRow = row;
+      }
+    }
 
     // Prefer semantic cell tags (`SemanticContent.input`) whenever the terminal
     // has semantic prompt/input metadata on these rows so right-prompt cells
@@ -631,25 +655,16 @@ class TerminalCommandMarkTracker {
       latest = block;
       break;
     }
-    if (latest == null) return false;
-    if (!latest.isRunning &&
-        (exitCode == null || latest.exitCode == exitCode)) {
-      return false;
-    }
-    var changed = false;
-    if (latest.isRunning) {
-      latest.isRunning = false;
-      latest.endAnchor?.dispose();
-      latest.endAnchor = buffer.createAnchorFromOffset(
-        CellOffset(buffer.cursorX, buffer.absoluteCursorY),
-      );
-      changed = true;
-    }
-    if (exitCode != null && latest.exitCode != exitCode) {
+    if (latest == null || !latest.isRunning) return false;
+    latest.isRunning = false;
+    latest.endAnchor?.dispose();
+    latest.endAnchor = buffer.createAnchorFromOffset(
+      CellOffset(buffer.cursorX, buffer.absoluteCursorY),
+    );
+    if (exitCode != null) {
       latest.exitCode = exitCode;
-      changed = true;
     }
-    return changed;
+    return true;
   }
 
   static bool _isContinuationOrSecondaryPrompt(List<String> args) =>

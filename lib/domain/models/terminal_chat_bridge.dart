@@ -300,10 +300,7 @@ TerminalDemoteEligibility evaluateTerminalDemoteEligibility({
 
   if (providerId == kAcpAnyAgentProviderId) {
     final adopted = _parseAdoptedSessionId(rawSessionId);
-    if (adopted != null) {
-      tool = agentLaunchToolForWireOrHandoffId(adopted.agentId);
-      sessionId = adopted.sessionId;
-    } else if (session != null) {
+    if (session != null) {
       final modelOption = session.configOptions
           .whereType<AcpSelectConfigOption>()
           .where((option) => option.id == kAcpAnyAgentModelOptionId)
@@ -313,6 +310,11 @@ TerminalDemoteEligibility evaluateTerminalDemoteEligibility({
         final agentId = currentValue.split('/').first.trim();
         tool = agentLaunchToolForWireOrHandoffId(agentId);
       }
+    }
+    if (adopted != null) {
+      tool ??= agentLaunchToolForWireOrHandoffId(adopted.agentId);
+      sessionId = adopted.sessionId;
+    } else {
       sessionId = rawSessionId;
     }
     if (tool == null) {
