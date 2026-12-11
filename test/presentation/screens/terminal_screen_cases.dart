@@ -4365,6 +4365,131 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
       }
 
+      for (final verifiedInPlace in [true, false]) {
+        testWidgets(
+          'agent update dot clears after going back before manager updates finish, verifiedInPlace=$verifiedInPlace',
+          (tester) async {
+            tester.view.physicalSize = const Size(390, 844);
+            tester.view.devicePixelRatio = 1;
+            addTearDown(tester.view.resetPhysicalSize);
+            addTearDown(tester.view.resetDevicePixelRatio);
+            session = SshSession(
+              connectionId: session.connectionId,
+              hostId: session.hostId,
+              client: sshClient,
+              config: session.config,
+            );
+            final management = _MockAgentManagementService();
+            final tmuxService = _MockTmuxService();
+            when(() => tmuxService.invalidateInstalledAgentTools(any()))
+                .thenReturn(null);
+            when(() => tmuxService.prefetchInstalledAgentTools(any()))
+                .thenAnswer((_) async {});
+            var runtimes = [
+              for (final definition
+                  in (verifiedInPlace
+                          ? agentCliRuntimeDefinitions
+                          : agentStandaloneAcpRuntimeDefinitions)
+                      .take(2))
+                AgentRuntimeInfo(
+                  definition: definition,
+                  status: AgentRuntimeStatus.updateAvailable,
+                  installedVersion: '1.0.0',
+                  latestVersion: '1.1.0',
+                  managedByPackageManager: true,
+                ),
+            ];
+            when(() => management.checkForUpdates(session))
+                .thenAnswer((_) async => runtimes);
+            when(() => management.checkForUpdates(session, forceRefresh: true))
+                .thenAnswer((_) async => runtimes);
+            when(
+              () => management.refreshAll(
+                session,
+                onDiscovered: any(named: 'onDiscovered'),
+              ),
+            ).thenAnswer((_) async => runtimes);
+            final firstStarted = Completer<void>();
+            final firstDone = Completer<void>();
+            for (final runtime in runtimes) {
+              when(
+                () => management.installOrUpdate(
+                  session,
+                  runtime.definition,
+                  update: true,
+                  current: runtime,
+                  onOutput: any(named: 'onOutput'),
+                ),
+              ).thenAnswer((_) async {
+                if (runtime == runtimes.first) {
+                  firstStarted.complete();
+                  await firstDone.future;
+                }
+                final updated = AgentRuntimeInfo(
+                  definition: runtime.definition,
+                  status: AgentRuntimeStatus.installed,
+                  installedVersion: '1.1.0',
+                  latestVersion: '1.1.0',
+                  managedByPackageManager: true,
+                );
+                runtimes = [
+                  for (final item in runtimes)
+                    if (item.definition.id == runtime.definition.id)
+                      updated
+                    else
+                      item,
+                ];
+                return AgentRuntimeActionResult(
+                  succeeded: true,
+                  output: '',
+                  verifiedRuntime: verifiedInPlace ? updated : null,
+                );
+              });
+            }
+            const dotKey = ValueKey('terminal-agent-updates-dot');
+            bool dotVisible() =>
+                tester.widget<Badge>(find.byKey(dotKey)).isLabelVisible;
+            await pumpScreen(
+              tester,
+              agentManagementService: management,
+              tmuxService: tmuxService,
+            );
+            await tester.pump(const Duration(seconds: 10));
+            await _settle(tester);
+            expect(dotVisible(), isTrue);
+
+            await openTerminalOverflowMenu(tester);
+            await tester.tap(terminalMenuItemButton('Agent management'));
+            await _settle(tester);
+            await tester.tap(find.byKey(const ValueKey('agent-update-all')));
+            await tester.pump();
+            await firstStarted.future;
+
+            await tester.pageBack();
+            await _settle(tester);
+            expect(
+              find.byKey(const ValueKey('agent-update-all')),
+              findsNothing,
+            );
+            expect(dotVisible(), isTrue);
+
+            firstDone.complete();
+            await _settle(tester);
+            expect(dotVisible(), isFalse);
+            await openTerminalOverflowMenu(tester);
+            expect(
+              tester
+                  .widget<Badge>(
+                    find.byKey(const ValueKey('agent_management-updates-dot')),
+                  )
+                  .isLabelVisible,
+              isFalse,
+            );
+            expect(tester.takeException(), isNull);
+          },
+        );
+      }
+
       testWidgets(
         'resuming a live terminal does not start another update check',
         (tester) async {

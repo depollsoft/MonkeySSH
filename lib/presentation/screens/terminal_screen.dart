@@ -16851,7 +16851,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   ) {
     // Session-owned state survives reopening a live terminal without rechecking.
     _agentUpdateRuntimes[session] = List.unmodifiable(runtimes);
-    if (_hasCurrentTerminalOutdatedSnapshot(session)) {
+    if (mounted && _hasCurrentTerminalOutdatedSnapshot(session)) {
       _applyAgentUpdateRuntimesToInstalledVersions(runtimes);
       _syncTerminalBaselines();
       _evaluateAndProbeActiveTerminalWindow(session, _activeTerminalMuxWindow);
