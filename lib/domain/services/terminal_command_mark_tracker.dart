@@ -889,7 +889,15 @@ class TerminalCommandMarkTracker {
         final text = line.getText(col, glyphEnd);
         buf.write(text.isEmpty ? ' ' : text);
       }
-      if (!sawInput) continue;
+      if (!sawInput) {
+        // Preserve empty logical input lines inside multiline commands (e.g.
+        // `printf '%s' 'left\n\nright'`) once command input has started, while
+        // ignoring leading multi-line prompt rows and the output row itself.
+        if (semanticLines.isNotEmpty && row < outputRow && !line.isWrapped) {
+          semanticLines.add('');
+        }
+        continue;
+      }
       final rowText = buf.toString();
       if (line.isWrapped && semanticLines.isNotEmpty) {
         semanticLines[semanticLines.length - 1] += rowText;

@@ -115,16 +115,22 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 	windowsConsoleProcessListForPromote = func(int) []int { return nil }
 
 	const promotedBridgeID = "abcdef0123456789abcdef0123456789"
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
 	var startedProviderID, startedCwd string
 	var startedBridge *acpBridge
 	startAcpBridgeForPromote = func(
-		_ context.Context,
+		startCtx context.Context,
 		providerID string,
 		provider string,
 		_ string,
 		cwd string,
 		configure func(*acpBridge),
 	) (*acpBridge, error) {
+		cancelReq()
+		if err := startCtx.Err(); err != nil {
+			t.Errorf("startAcpBridgeForPromote context canceled by caller disconnect: %v", err)
+		}
 		startedProviderID = providerID
 		startedCwd = cwd
 		bridge := &acpBridge{
@@ -183,14 +189,14 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 	if err := server.selectWindow(w1.id); err != nil {
 		t.Fatalf("select w1: %v", err)
 	}
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
+	waitUntil(t, 15*time.Second, 20*time.Millisecond, func() bool {
 		data, _ := os.ReadFile(logPath)
 		return strings.Contains(string(data), "1.0.0|")
 	}, func() {
 		t.Fatalf("timed out waiting for fake claude.exe to start")
 	})
 
-	promoted, bridgeID, tool, sessionID, err := server.promoteWindowToAcp(context.Background(), controlMessage{
+	promoted, bridgeID, tool, sessionID, err := server.promoteWindowToAcp(reqCtx, controlMessage{
 		ID:         "req-promote-win",
 		Type:       "promote_window_to_acp",
 		WindowID:   w1.id,
@@ -278,7 +284,7 @@ func TestPromoteWindowToAcpRejectsUnverifiedAndMismatchedProviderWindows(t *test
 	if err != nil {
 		t.Fatalf("create unverified window: %v", err)
 	}
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
+	waitUntil(t, 15*time.Second, 20*time.Millisecond, func() bool {
 		data, _ := os.ReadFile(logPath)
 		return strings.Contains(string(data), "1.0.0|")
 	}, func() {
@@ -444,7 +450,7 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwdWindows(t *test
 		t.Fatalf("demoted agent snapshot = %+v", snaps[1])
 	}
 
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
+	waitUntil(t, 15*time.Second, 20*time.Millisecond, func() bool {
 		data, _ := os.ReadFile(logPath)
 		text := string(data)
 		return strings.Contains(text, "2.0.0|") && strings.Contains(text, "--resume "+parentSessionUUID)

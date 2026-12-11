@@ -287,6 +287,22 @@ void main() {
       expect(block.command, "printf '%s' 'left  \nright'");
     });
 
+    test(
+      'preserves empty logical lines inside semantic multiline commands',
+      () {
+        final tracker = TerminalCommandMarkTracker();
+        createWiredTerminal(tracker).write(
+          "\x1b]133;A\x07\$ \x1b]133;B\x07printf '%s' 'left\r\n"
+          '\x1b]133;A;k=c\x07> \x1b]133;B\x07\r\n'
+          "\x1b]133;A;k=c\x07> \x1b]133;B\x07right'\r\n"
+          '\x1b]133;C\x07left\r\n\r\nright\r\n'
+          '\x1b]133;D;0\x07',
+        );
+        final block = tracker.commandBlocks().single;
+        expect(block.command, "printf '%s' 'left\n\nright'");
+      },
+    );
+
     test('interleaved iTerm2 SetMark does not prevent D from finalizing running command', () {
       final tracker = TerminalCommandMarkTracker();
       createWiredTerminal(tracker).write(

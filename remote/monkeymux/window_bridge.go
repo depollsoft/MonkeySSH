@@ -178,10 +178,21 @@ func (s *muxServer) promoteWindowToAcp(
 	shutdownDeadline := time.Now().Add(windowWatcherShutdownTimeout)
 	gracefulShutdownWindowForPromote(window, tool, sessionID, oldProc, oldPty, foregroundGroups, gracefulShutdown, shutdownDeadline)
 
+	s.mu.Lock()
+	serverClosed := s.closed
+	s.mu.Unlock()
+	if serverClosed {
+		return nil, "", "", "", errServerClosed
+	}
+
 	disableChildOrchestrator := oldOrchestratorMcpDisable ||
 		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
 
-	startCtx, startCancel := context.WithTimeout(ctx, socketTimeout)
+	// Once the live terminal window has been retired and stopped, complete the
+	// replacement with a bounded context independent of the requesting control
+	// client so a dropped SSH connection cannot abort bridge startup and
+	// permanently remove the user's window.
+	startCtx, startCancel := context.WithTimeout(context.Background(), socketTimeout)
 	defer startCancel()
 	bridge, err := startAcpBridgeForPromote(
 		startCtx,

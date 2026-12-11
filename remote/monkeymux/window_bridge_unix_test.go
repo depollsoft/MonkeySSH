@@ -39,16 +39,22 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwd(t *testing.T) {
 		stopNativeAcpBridgeForWindow = origStop
 	})
 	const promotedBridgeID = "abcdef0123456789abcdef0123456789"
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
 	var startedProviderID, startedCwd string
 	var startedBridge *acpBridge
 	startAcpBridgeForPromote = func(
-		_ context.Context,
+		startCtx context.Context,
 		providerID string,
 		provider string,
 		_ string,
 		cwd string,
 		configure func(*acpBridge),
 	) (*acpBridge, error) {
+		cancelReq()
+		if err := startCtx.Err(); err != nil {
+			t.Errorf("startAcpBridgeForPromote context canceled by caller disconnect: %v", err)
+		}
 		startedProviderID = providerID
 		startedCwd = cwd
 		bridge := &acpBridge{
@@ -105,7 +111,7 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwd(t *testing.T) {
 		t.Fatalf("timed out waiting for fake claude to start")
 	})
 
-	promoted, bridgeID, tool, sessionID, err := server.promoteWindowToAcp(context.Background(), controlMessage{
+	promoted, bridgeID, tool, sessionID, err := server.promoteWindowToAcp(reqCtx, controlMessage{
 		ID:         "req-promote",
 		Type:       "promote_window_to_acp",
 		WindowID:   w1.id,
