@@ -642,6 +642,21 @@ class MonkeyMuxService
     return _startWindowListRequest(session, sessionName, key);
   }
 
+  /// Returns the latest server-confirmed window list and its monotonic update
+  /// version for [sessionName], or `null` before any confirmed list arrives.
+  ({int version, List<TmuxWindow> windows})? confirmedWindowSnapshot(
+    SshSession session,
+    String sessionName,
+  ) {
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final state = _states[key];
+    final confirmed = state?.layoutController.confirmedWindows;
+    if (state == null || confirmed == null) {
+      return null;
+    }
+    return (version: state.confirmedWindowListVersion, windows: confirmed);
+  }
+
   /// Fetches a new window snapshot without reusing an older in-flight request.
   ///
   /// If another list request is running, this waits for it to finish and then
@@ -3042,7 +3057,11 @@ class MonkeyMuxService
       stateRevision: stateRevision,
       appliedRequestId: appliedRequestId,
     );
-    if (!result.accepted || hostId == null) {
+    if (!result.accepted) {
+      return result;
+    }
+    state.confirmedWindowListVersion++;
+    if (hostId == null) {
       return result;
     }
     final confirmedWindows = state.layoutController.confirmedWindows ?? windows;
@@ -3119,7 +3138,9 @@ class MonkeyMuxService
     _MonkeyMuxWatchKey key,
     List<TmuxWindow> windows,
   ) {
-    _stateFor(key).layoutController.replaceUnversioned(windows);
+    final state = _stateFor(key);
+    state.layoutController.replaceUnversioned(windows);
+    state.confirmedWindowListVersion++;
   }
 }
 
@@ -3156,6 +3177,7 @@ class _MonkeyMuxSessionState {
   }
 
   final layoutController = MonkeyMuxWindowLayoutController();
+  int confirmedWindowListVersion = 0;
   final windowLayoutSupported = ValueNotifier<bool>(false);
   final layoutMutationQueue = Queue<_QueuedMonkeyMuxLayoutMutation>();
   bool drainingLayoutMutations = false;
