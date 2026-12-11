@@ -82,8 +82,15 @@ int _compareLiveAcpSessionCandidates(
   if (diff != 0) return diff;
 
   if (workingDirectory != null && workingDirectory.isNotEmpty) {
-    final aMatchesCwd = a.cwd.trim() == workingDirectory;
-    final bMatchesCwd = b.cwd.trim() == workingDirectory;
+    final normalizedScope = normalizeWorkingDirectoryForComparison(
+      workingDirectory,
+    );
+    final aMatchesCwd =
+        a.cwd.trim().isNotEmpty &&
+        normalizeWorkingDirectoryForComparison(a.cwd) == normalizedScope;
+    final bMatchesCwd =
+        b.cwd.trim().isNotEmpty &&
+        normalizeWorkingDirectoryForComparison(b.cwd) == normalizedScope;
     diff = boolRank(aMatchesCwd) - boolRank(bMatchesCwd);
     if (diff != 0) return diff;
   }
@@ -107,13 +114,16 @@ final class AcpResumableSessionPickerConfig {
     required this.loadSessionsWithArchiveFilter,
     required this.onArchiveSession,
     required this.onUnarchiveSession,
+    required this.canArchiveSession,
   });
 
   /// Resolves picker callbacks using [acpSession] when available, or
   /// [discoverFallback] otherwise.
   ///
   /// When [enrichResult] is provided, it runs on every emission so callers can
-  /// fold live MonkeyMux window identities into non-archived listings.
+  /// fold live MonkeyMux window identities into non-archived listings while
+  /// excluding sessions known to be archived and scoping live ACP rows to the
+  /// backing bridge.
   factory AcpResumableSessionPickerConfig.resolve({
     required String toolName,
     Stream<DiscoveredSessionsResult> Function(int maxSessions)?
@@ -124,24 +134,50 @@ final class AcpResumableSessionPickerConfig {
     DiscoveredSessionsResult Function(
       DiscoveredSessionsResult result, {
       required bool archivedOnly,
+      required Set<String> archivedSessionIds,
+      required String? acpBridgeId,
     })?
     enrichResult,
   }) {
-    Stream<DiscoveredSessionsResult> applyEnrichment(
+    final archivedSessionIds = <String>{};
+
+    Stream<DiscoveredSessionsResult> processStream(
       Stream<DiscoveredSessionsResult> stream, {
       required bool archivedOnly,
-    }) => enrichResult == null
-        ? stream
-        : stream.map(
-            (result) => enrichResult(result, archivedOnly: archivedOnly),
-          );
+      required bool excludeArchived,
+      required String? acpBridgeId,
+    }) => stream.map((result) {
+      for (final session in result.sessions) {
+        if (session.archived) {
+          archivedSessionIds.add(session.sessionId);
+        }
+      }
+      var processed = result;
+      if (excludeArchived && archivedSessionIds.isNotEmpty) {
+        processed = DiscoveredSessionsResult(
+          sessions: processed.sessions.where(
+            (session) => !archivedSessionIds.contains(session.sessionId),
+          ),
+          failedTools: processed.failedTools,
+          attemptedTools: processed.attemptedTools,
+          incompleteTools: processed.incompleteTools,
+        );
+      }
+      if (enrichResult == null) return processed;
+      return enrichResult(
+        processed,
+        archivedOnly: archivedOnly,
+        archivedSessionIds: Set<String>.unmodifiable(archivedSessionIds),
+        acpBridgeId: acpBridgeId,
+      );
+    });
 
     if (manager == null || acpSession == null) {
       return AcpResumableSessionPickerConfig(
         acpSession: null,
         supportsArchive: false,
         querySessionStatus: null,
-        loadSessions: (maxSessions) => applyEnrichment(
+        loadSessions: (maxSessions) => processStream(
           discoverFallback == null
               ? Stream<DiscoveredSessionsResult>.value(
                   DiscoveredSessionsResult(
@@ -151,62 +187,166 @@ final class AcpResumableSessionPickerConfig {
                 )
               : discoverFallback(maxSessions),
           archivedOnly: false,
+          excludeArchived: false,
+          acpBridgeId: null,
         ),
         loadSessionsWithArchiveFilter: null,
         onArchiveSession: null,
         onUnarchiveSession: null,
+        canArchiveSession: null,
       );
     }
 
-    final key = acpSession.key;
+    final initialKey = acpSession.key;
     final supportsArchive = acpSession.capabilities.session.archive;
     final trimmedScope = workingDirectory?.trim();
-    final effectiveCwd = (trimmedScope != null && trimmedScope.isNotEmpty)
+
+    AcpSessionState? resolveBackingSession({
+      bool requireArchive = false,
+      bool requireStatus = false,
+    }) {
+      bool eligible(AcpSessionState session) =>
+          session.isLive &&
+          session.key.hostId == initialKey.hostId &&
+          session.key.providerId == initialKey.providerId &&
+          (!requireArchive || session.capabilities.session.archive) &&
+          (!requireStatus || session.capabilities.session.status);
+
+      final direct = manager.state.byKeyValue(initialKey.value);
+      if (direct != null && eligible(direct)) return direct;
+
+      final filtered = AcpSessionManagerState(
+        sessions: [
+          for (final candidate in manager.state.sessions)
+            if (eligible(candidate)) candidate,
+        ],
+      );
+      return findLiveAcpSessionForProvider(
+        filtered,
+        hostId: initialKey.hostId,
+        providerId: initialKey.providerId,
+        preferredKey: initialKey,
+        workingDirectory: workingDirectory,
+      );
+    }
+
+    String effectiveCwdFor(AcpSessionState backing) =>
+        (trimmedScope != null && trimmedScope.isNotEmpty)
         ? trimmedScope
-        : acpSession.cwd;
+        : backing.cwd;
+
+    Stream<DiscoveredSessionsResult> loadWithFilter(
+      int maxSessions,
+      AcpSessionArchiveFilter? archiveFilter,
+    ) {
+      final archivedOnly = archiveFilter == AcpSessionArchiveFilter.only;
+      final excludeArchived = archiveFilter == AcpSessionArchiveFilter.exclude;
+      final requireArchive =
+          archiveFilter == AcpSessionArchiveFilter.include ||
+          archiveFilter == AcpSessionArchiveFilter.only;
+      final backing = resolveBackingSession(requireArchive: requireArchive);
+      if (backing == null) {
+        if (!requireArchive && discoverFallback != null) {
+          return processStream(
+            discoverFallback(maxSessions),
+            archivedOnly: false,
+            excludeArchived: excludeArchived,
+            acpBridgeId: null,
+          );
+        }
+        return Stream<DiscoveredSessionsResult>.error(
+          StateError('Session is not attached.'),
+        );
+      }
+      return processStream(
+        loadResumableAcpSessions(
+          manager: manager,
+          key: backing.key,
+          toolName: toolName,
+          max: maxSessions,
+          cwd: effectiveCwdFor(backing),
+          archived: archiveFilter,
+          fallback: discoverFallback == null
+              ? null
+              : () => discoverFallback(maxSessions),
+        ),
+        archivedOnly: archivedOnly,
+        excludeArchived: excludeArchived,
+        acpBridgeId: backing.key.bridgeId,
+      );
+    }
 
     return AcpResumableSessionPickerConfig(
       acpSession: acpSession,
       supportsArchive: supportsArchive,
       querySessionStatus: acpSession.capabilities.session.status
-          ? (id) => manager.sessionStatus(
-              hostId: key.hostId,
-              bridgeId: key.bridgeId,
-              acpSessionId: id,
-            )
+          ? (id) async {
+              final backing = resolveBackingSession(requireStatus: true);
+              if (backing == null) return null;
+              return manager.sessionStatus(
+                hostId: backing.key.hostId,
+                bridgeId: backing.key.bridgeId,
+                acpSessionId: id,
+              );
+            }
           : null,
-      loadSessions: (maxSessions) => applyEnrichment(
-        loadResumableAcpSessions(
-          manager: manager,
-          key: key,
-          toolName: toolName,
-          max: maxSessions,
-          cwd: effectiveCwd,
-          archived: supportsArchive ? AcpSessionArchiveFilter.exclude : null,
-          fallback: discoverFallback == null
-              ? null
-              : () => discoverFallback(maxSessions),
-        ),
-        archivedOnly: false,
+      loadSessions: (maxSessions) => loadWithFilter(
+        maxSessions,
+        supportsArchive ? AcpSessionArchiveFilter.exclude : null,
       ),
-      loadSessionsWithArchiveFilter: supportsArchive
-          ? (maxSessions, archiveFilter) => applyEnrichment(
-              loadResumableAcpSessions(
-                manager: manager,
-                key: key,
-                toolName: toolName,
-                max: maxSessions,
-                cwd: effectiveCwd,
-                archived: archiveFilter,
-              ),
-              archivedOnly: archiveFilter == AcpSessionArchiveFilter.only,
-            )
+      loadSessionsWithArchiveFilter: supportsArchive ? loadWithFilter : null,
+      canArchiveSession: supportsArchive
+          ? (target) {
+              final backing = resolveBackingSession(requireArchive: true);
+              if (backing == null) return false;
+              return target.sessionId != backing.key.acpSessionId;
+            }
           : null,
       onArchiveSession: supportsArchive
-          ? (target) => manager.archiveRemoteSession(key, target.sessionId)
+          ? (target) async {
+              final backing = resolveBackingSession(requireArchive: true);
+              if (backing == null) {
+                return const AcpSessionError(
+                  kind: AcpSessionErrorKind.transport,
+                  message: 'The agent connection closed.',
+                  retryable: true,
+                );
+              }
+              if (target.sessionId == backing.key.acpSessionId) {
+                return const AcpSessionError(
+                  kind: AcpSessionErrorKind.protocol,
+                  message: 'Close or switch away from this active session before archiving it.',
+                );
+              }
+              final error = await manager.archiveRemoteSession(
+                backing.key,
+                target.sessionId,
+              );
+              if (error == null) {
+                archivedSessionIds.add(target.sessionId);
+              }
+              return error;
+            }
           : null,
       onUnarchiveSession: supportsArchive
-          ? (target) => manager.unarchiveRemoteSession(key, target.sessionId)
+          ? (target) async {
+              final backing = resolveBackingSession(requireArchive: true);
+              if (backing == null) {
+                return const AcpSessionError(
+                  kind: AcpSessionErrorKind.transport,
+                  message: 'The agent connection closed.',
+                  retryable: true,
+                );
+              }
+              final error = await manager.unarchiveRemoteSession(
+                backing.key,
+                target.sessionId,
+              );
+              if (error == null) {
+                archivedSessionIds.remove(target.sessionId);
+              }
+              return error;
+            }
           : null,
     );
   }
@@ -238,6 +378,9 @@ final class AcpResumableSessionPickerConfig {
   /// Unarchives a session through the backing ACP agent.
   final Future<AcpSessionError?> Function(ToolSessionInfo session)?
   onUnarchiveSession;
+
+  /// Whether an unarchived row can be archived through this picker.
+  final bool Function(ToolSessionInfo session)? canArchiveSession;
 }
 
 /// Loads the stored sessions a native chat can resume in place.

@@ -3813,7 +3813,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   Future<void> _resumeSession(
     ToolSessionInfo info, {
-    AcpSessionState? acpSession,
+    Future<AcpSessionError?> Function(ToolSessionInfo session)?
+    unarchiveSession,
   }) async {
     if (!_hasAgentSessionAccess) {
       await _handleLockedAiSessionsTap();
@@ -3824,11 +3825,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getSession(widget.connectionId);
     if (session == null || _badge.sessionName == null) return;
 
-    if (info.archived && acpSession != null) {
-      await ref
-          .read(acpSessionManagerProvider)
-          .unarchiveRemoteSession(acpSession.key, info.sessionId);
+    if (info.archived && unarchiveSession != null) {
+      final error = await unarchiveSession(info);
       if (!mounted) return;
+      if (error != null) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(error.message)));
+        return;
+      }
     }
 
     final cliLaunchPreferences = await ref
@@ -3925,10 +3929,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
       onArchiveSession: pickerConfig.onArchiveSession,
       onUnarchiveSession: pickerConfig.onUnarchiveSession,
+      canArchiveSession: pickerConfig.canArchiveSession,
     );
     if (!mounted || selected == null) return;
     _runTmuxPreviewAction(
-      _resumeSession(selected, acpSession: pickerConfig.acpSession),
+      _resumeSession(
+        selected,
+        unarchiveSession: pickerConfig.onUnarchiveSession,
+      ),
     );
   }
 

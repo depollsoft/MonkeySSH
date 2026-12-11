@@ -1337,6 +1337,15 @@ void registerTmuxWindowNavigatorTests() {
             await tester.pumpAndSettle();
             expect(action, isNull);
 
+            await tester.tap(
+              find.descendant(
+                of: find.byKey(
+                  const ValueKey<String>('ai-session-picker-archive-filter'),
+                ),
+                matching: find.text('Archived'),
+              ),
+            );
+            await tester.pumpAndSettle();
             await tester.tap(find.text('Old archived work'));
             await tester.pumpAndSettle();
 
@@ -1348,6 +1357,166 @@ void registerTmuxWindowNavigatorTests() {
               (action! as TmuxResumeSessionAction).resumeCommand,
               'codex resume ses-old-archived',
             );
+          },
+        );
+
+        testWidgets(
+          'protects backing session from archiving, keeps archived terminal '
+          'sessions out of Active, scopes live ACP rows to the backing bridge, '
+          'and aborts terminal resume on unarchive error inBar=$inBar',
+          (tester) async {
+            final backingKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.codex,
+              bridgeId: 'bridge-primary',
+              acpSessionId: 'ses-backing',
+            );
+            final otherBridgeKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.codex,
+              bridgeId: 'bridge-other',
+              acpSessionId: 'ses-other-profile',
+            );
+            final backingSession = fakeAcpSession(
+              key: backingKey,
+              cwd: '/explicit',
+              title: 'Backing Codex chat',
+              capabilities: const AcpAgentCapabilities(
+                session: AcpSessionCapabilities(
+                  list: true,
+                  archive: true,
+                  status: true,
+                ),
+              ),
+              lastActivityAt: DateTime.utc(2026, 12, 11, 12),
+            );
+            final otherBridgeSession = fakeAcpSession(
+              key: otherBridgeKey,
+              cwd: '/explicit',
+              title: 'Other profile chat',
+              lastActivityAt: DateTime.utc(2026, 12, 11, 10),
+            );
+            final acpManager =
+                FakeAcpSessionManager(
+                    sessions: [backingSession, otherBridgeSession],
+                  )
+                  ..storedSessions = const [
+                    AcpSessionInfo(
+                      sessionId: 'ses-backing',
+                      cwd: '/explicit',
+                      title: 'Backing Codex chat',
+                      archived: false,
+                    ),
+                    AcpSessionInfo(
+                      sessionId: 'ses-term-live',
+                      cwd: '/explicit',
+                      title: 'Terminal Codex work',
+                      archived: false,
+                    ),
+                    AcpSessionInfo(
+                      sessionId: 'ses-archived-fail',
+                      cwd: '/explicit',
+                      title: 'Broken archived work',
+                      archived: true,
+                    ),
+                  ]
+                  ..unarchiveRemoteError = const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message: 'Could not unarchive session.',
+                  );
+            addTearDown(acpManager.dispose);
+
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [
+                  TmuxWindow(
+                    index: 0,
+                    name: 'codex',
+                    isActive: true,
+                    currentPath: '/explicit',
+                    agentTool: AgentLaunchTool.codex,
+                    activeAgentSessionId: 'ses-term-live',
+                    activeAgentSessionConfidence: AgentSessionConfidence.high,
+                    agentSessionTitle: 'Terminal Codex work',
+                  ),
+                ],
+                tool: AgentLaunchTool.codex,
+                acpSessionManager: acpManager,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Codex'));
+            await tester.pumpAndSettle();
+
+            // Backing session hides its archive button, and the unrelated
+            // bridge's session is not merged into this bridge's picker.
+            expect(
+              find.byKey(
+                const ValueKey<String>('ai-session-archive-action-ses-backing'),
+              ),
+              findsNothing,
+            );
+            expect(find.text('Other profile chat'), findsNothing);
+
+            // Archiving a session whose terminal window stays open removes it
+            // from the Active list and keeps it out after refresh.
+            acpManager.storedSessions = const [
+              AcpSessionInfo(
+                sessionId: 'ses-backing',
+                cwd: '/explicit',
+                title: 'Backing Codex chat',
+                archived: false,
+              ),
+              AcpSessionInfo(
+                sessionId: 'ses-archived-fail',
+                cwd: '/explicit',
+                title: 'Broken archived work',
+                archived: true,
+              ),
+            ];
+            await tester.tap(
+              find.byKey(
+                const ValueKey<String>(
+                  'ai-session-archive-action-ses-term-live',
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(find.text('Terminal Codex work'), findsNothing);
+
+            // Picking an archived session when unarchive fails shows the error
+            // and aborts terminal resume.
+            await tester.tap(
+              find.descendant(
+                of: find.byKey(
+                  const ValueKey<String>('ai-session-picker-archive-filter'),
+                ),
+                matching: find.text('Archived'),
+              ),
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Broken archived work'));
+            await tester.pumpAndSettle();
+
+            expect(find.text('Could not unarchive session.'), findsOneWidget);
+            expect(action, isNull);
           },
         );
       }

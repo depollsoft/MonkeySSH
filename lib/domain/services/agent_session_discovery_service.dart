@@ -892,7 +892,6 @@ String _normalizeWindowsWorkingDirectory(String value) {
 /// sessions from sibling checkouts can still match the active project scope.
 /// Windows paths are canonicalized (forward slashes, lower-cased, `/C:/`→`C:/`)
 /// so backslash/drive-case/URI variants of the same directory still match.
-@visibleForTesting
 String normalizeWorkingDirectoryForComparison(String value) {
   final windowsNormalized = _normalizeWindowsWorkingDirectory(value);
   final trimmed = _trimWorkingDirectory(windowsNormalized);

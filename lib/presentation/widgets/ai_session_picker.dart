@@ -524,6 +524,7 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
   Future<AcpSessionError?> Function(ToolSessionInfo session)? onArchiveSession,
   Future<AcpSessionError?> Function(ToolSessionInfo session)?
   onUnarchiveSession,
+  bool Function(ToolSessionInfo session)? canArchiveSession,
 }) => showModalBottomSheet<ToolSessionInfo>(
   context: context,
   isScrollControlled: true,
@@ -545,6 +546,7 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
     loadSessionsWithArchiveFilter: loadSessionsWithArchiveFilter,
     onArchiveSession: onArchiveSession,
     onUnarchiveSession: onUnarchiveSession,
+    canArchiveSession: canArchiveSession,
   ),
 );
 
@@ -684,6 +686,7 @@ class AiSessionPickerSheet extends StatefulWidget {
     this.loadSessionsWithArchiveFilter,
     this.onArchiveSession,
     this.onUnarchiveSession,
+    this.canArchiveSession,
     super.key,
   });
 
@@ -735,6 +738,10 @@ class AiSessionPickerSheet extends StatefulWidget {
   /// Unarchives a listed session when [supportsArchive] is `true`.
   final Future<AcpSessionError?> Function(ToolSessionInfo session)?
   onUnarchiveSession;
+
+  /// Optional predicate restricting which unarchived rows expose an archive
+  /// button (for example, hiding archive on the session backing this sheet).
+  final bool Function(ToolSessionInfo session)? canArchiveSession;
 
   @override
   State<AiSessionPickerSheet> createState() => _AiSessionPickerSheetState();
@@ -1355,7 +1362,8 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
               !isCurrent &&
               (session.archived
                   ? widget.onUnarchiveSession != null
-                  : widget.onArchiveSession != null);
+                  : widget.onArchiveSession != null &&
+                        (widget.canArchiveSession?.call(session) ?? true));
           final archiveBusy = _isArchiveMutationBusy(session.sessionId);
           Widget row({required bool open, Key? key}) => _AiSessionRow(
             key: key,

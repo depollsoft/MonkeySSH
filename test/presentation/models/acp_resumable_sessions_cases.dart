@@ -194,10 +194,38 @@ void registerAcpResumableSessionsTests() {
         )?.key,
         basicReady.key,
       );
+
+      final repoA = fakeAcpSession(
+        key: fakeAcpKey(
+          providerId: 'codex',
+          bridgeId: 'b-a',
+          acpSessionId: 'ses-a',
+        ),
+        cwd: '/repo-a/',
+        lastActivityAt: DateTime.utc(2026, 12, 10, 10),
+      );
+      final repoB = fakeAcpSession(
+        key: fakeAcpKey(
+          providerId: 'codex',
+          bridgeId: 'b-b',
+          acpSessionId: 'ses-b',
+        ),
+        cwd: '/repo-b',
+        lastActivityAt: DateTime.utc(2026, 12, 10, 12),
+      );
+      expect(
+        findLiveAcpSessionForProvider(
+          AcpSessionManagerState(sessions: [repoA, repoB]),
+          hostId: 1,
+          providerId: 'codex',
+          workingDirectory: '/repo-a',
+        )?.key,
+        repoA.key,
+      );
     });
 
     test('AcpResumableSessionPickerConfig wires ACP listing, archive, status, '
-        'and non-archived enrichment', () async {
+        'backing-session protection, fallback, and enrichment', () async {
       final session = fakeAcpSession(
         key: key,
         cwd: '/repo',
@@ -221,16 +249,26 @@ void registerAcpResumableSessionsTests() {
         ..sessionStatuses = {'ses-1': AcpSessionStatus.open};
 
       final archivedOnlyFlags = <bool>[];
+      final seenBridgeIds = <String?>[];
+      final seenArchivedIds = <Set<String>>[];
       final config = AcpResumableSessionPickerConfig.resolve(
         toolName: 'Codex',
         manager: manager,
         acpSession: session,
         workingDirectory: '/override',
         discoverFallback: (_) => Stream.value(fromFiles()),
-        enrichResult: (result, {required archivedOnly}) {
-          archivedOnlyFlags.add(archivedOnly);
-          return result;
-        },
+        enrichResult:
+            (
+              result, {
+              required archivedOnly,
+              required archivedSessionIds,
+              required acpBridgeId,
+            }) {
+              archivedOnlyFlags.add(archivedOnly);
+              seenBridgeIds.add(acpBridgeId);
+              seenArchivedIds.add(archivedSessionIds);
+              return result;
+            },
       );
 
       expect(config.supportsArchive, isTrue);
@@ -238,11 +276,23 @@ void registerAcpResumableSessionsTests() {
       expect(config.loadSessionsWithArchiveFilter, isNotNull);
       expect(config.onArchiveSession, isNotNull);
       expect(config.onUnarchiveSession, isNotNull);
+      expect(config.canArchiveSession, isNotNull);
+
+      // Backing session cannot be archived through itself.
+      final backingRow = ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: key.acpSessionId,
+      );
+      expect(config.canArchiveSession!(backingRow), isFalse);
+      final refused = await config.onArchiveSession!(backingRow);
+      expect(refused, isNotNull);
+      expect(manager.archivedRemote, isEmpty);
 
       final activeResult = await config
           .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.exclude)
           .single;
       expect(activeResult.sessions.single.sessionId, 'ses-1');
+      expect(config.canArchiveSession!(activeResult.sessions.single), isTrue);
       expect(manager.storedSessionLists.single, (max: 12, cwd: '/override'));
       expect(
         manager.storedSessionArchiveFilters.single,
@@ -253,11 +303,33 @@ void registerAcpResumableSessionsTests() {
           .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.only)
           .single;
       expect(archivedOnlyFlags, [false, true]);
+      expect(seenBridgeIds, [key.bridgeId, key.bridgeId]);
 
       expect(await config.querySessionStatus!('ses-1'), AcpSessionStatus.open);
-      await config.onArchiveSession!(activeResult.sessions.single);
+      expect(
+        await config.onArchiveSession!(activeResult.sessions.single),
+        isNull,
+      );
       expect(manager.archivedRemote, [(key.value, 'ses-1')]);
-      await config.onUnarchiveSession!(activeResult.sessions.single);
+
+      // Empty Active listing falls back to SSH discovery while excluding
+      // sessions archived in this sheet; Archived filter does not fall back.
+      manager.storedSessions = const [];
+      final fallbackResult = await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.exclude)
+          .single;
+      expect(fallbackResult.sessions.single.sessionId, 'from-files');
+      expect(seenArchivedIds.last, contains('ses-1'));
+
+      final emptyArchived = await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.only)
+          .single;
+      expect(emptyArchived.sessions, isEmpty);
+
+      expect(
+        await config.onUnarchiveSession!(activeResult.sessions.single),
+        isNull,
+      );
       expect(manager.unarchivedRemote, [(key.value, 'ses-1')]);
     });
   });

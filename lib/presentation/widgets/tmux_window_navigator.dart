@@ -3329,7 +3329,11 @@ class _MuxRecentSessionsSectionState
     }
   }
 
-  List<ToolSessionInfo> _liveMonkeyMuxAgentSessions({String? toolName}) {
+  List<ToolSessionInfo> _liveMonkeyMuxAgentSessions({
+    String? toolName,
+    String? acpBridgeId,
+    Set<String> excludedSessionIds = const <String>{},
+  }) {
     if (widget.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
       return const <ToolSessionInfo>[];
     }
@@ -3344,6 +3348,7 @@ class _MuxRecentSessionsSectionState
           window.activeAgentSessionConfidence != AgentSessionConfidence.high ||
           sessionId == null ||
           sessionId.isEmpty ||
+          excludedSessionIds.contains(sessionId) ||
           (toolName != null && discoveredToolName != toolName)) {
         continue;
       }
@@ -3367,11 +3372,14 @@ class _MuxRecentSessionsSectionState
     if (acpManager != null) {
       for (final acpSession in acpManager.state.sessions) {
         if (!acpSession.isLive ||
-            acpSession.key.hostId != widget.session.hostId) {
+            acpSession.key.hostId != widget.session.hostId ||
+            (acpBridgeId != null && acpSession.key.bridgeId != acpBridgeId)) {
           continue;
         }
         final sessionId = acpSession.key.acpSessionId.trim();
-        if (sessionId.isEmpty) continue;
+        if (sessionId.isEmpty || excludedSessionIds.contains(sessionId)) {
+          continue;
+        }
         final tool = agentToolForBuiltinAcpProviderId(
           acpSession.key.providerId,
         );
@@ -3402,6 +3410,8 @@ class _MuxRecentSessionsSectionState
   DiscoveredSessionsResult _includeLiveMonkeyMuxAgentSessions(
     DiscoveredSessionsResult result, {
     String? toolName,
+    String? acpBridgeId,
+    Set<String> excludedSessionIds = const <String>{},
   }) {
     final filteredResult = toolName == null
         ? result
@@ -3413,8 +3423,15 @@ class _MuxRecentSessionsSectionState
             attemptedTools: result.attemptedTools.where(
               (tool) => tool == toolName,
             ),
+            incompleteTools: result.incompleteTools.where(
+              (tool) => tool == toolName,
+            ),
           );
-    final liveSessions = _liveMonkeyMuxAgentSessions(toolName: toolName);
+    final liveSessions = _liveMonkeyMuxAgentSessions(
+      toolName: toolName,
+      acpBridgeId: acpBridgeId,
+      excludedSessionIds: excludedSessionIds,
+    );
     if (liveSessions.isEmpty) return filteredResult;
 
     // Prefer agent-listed or file-discovered metadata and ordering when it
@@ -3438,13 +3455,15 @@ class _MuxRecentSessionsSectionState
         (tool) => !liveTools.contains(tool),
       ),
       attemptedTools: <String>{...filteredResult.attemptedTools, ...liveTools},
+      incompleteTools: filteredResult.incompleteTools,
     );
   }
 
   Future<void> _resumeSession(
     ToolSessionInfo info, {
     bool forceModePicker = false,
-    AcpSessionState? acpSession,
+    Future<AcpSessionError?> Function(ToolSessionInfo session)?
+    unarchiveSession,
   }) async {
     final tool = info.tool ?? agentDescriptorForLabel(info.toolName)?.tool;
     final providerId = tool == null
@@ -3478,14 +3497,14 @@ class _MuxRecentSessionsSectionState
         return;
       }
     }
-    if (info.archived &&
-        acpSession != null &&
-        widget.acpSessionManager != null) {
-      await widget.acpSessionManager!.unarchiveRemoteSession(
-        acpSession.key,
-        info.sessionId,
-      );
+    if (info.archived && unarchiveSession != null) {
+      final error = await unarchiveSession(info);
       if (!mounted) return;
+      if (error != null) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(error.message)));
+        return;
+      }
     }
     String? executable;
     if (tool != null && tool.needsExecutableProbe) {
@@ -3570,11 +3589,19 @@ class _MuxRecentSessionsSectionState
         maxPerTool: maxSessions,
         toolName: provider.toolName,
       ),
-      enrichResult: (result, {required archivedOnly}) => archivedOnly
+      enrichResult:
+          (
+            result, {
+            required archivedOnly,
+            required archivedSessionIds,
+            required acpBridgeId,
+          }) => archivedOnly
           ? result
           : _includeLiveMonkeyMuxAgentSessions(
               result,
               toolName: provider.toolName,
+              acpBridgeId: acpBridgeId,
+              excludedSessionIds: archivedSessionIds,
             ),
     );
     final selected = await showAiSessionPickerDialog(
@@ -3593,6 +3620,7 @@ class _MuxRecentSessionsSectionState
       loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
       onArchiveSession: pickerConfig.onArchiveSession,
       onUnarchiveSession: pickerConfig.onUnarchiveSession,
+      canArchiveSession: pickerConfig.canArchiveSession,
       onSessionLongPress: (session) => heldSession = session,
     );
     final session = heldSession ?? selected;
@@ -3600,7 +3628,7 @@ class _MuxRecentSessionsSectionState
     await _resumeSession(
       session,
       forceModePicker: heldSession != null,
-      acpSession: pickerConfig.acpSession,
+      unarchiveSession: pickerConfig.onUnarchiveSession,
     );
   }
 

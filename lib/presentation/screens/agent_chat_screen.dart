@@ -5336,6 +5336,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
       onArchiveSession: pickerConfig.onArchiveSession,
       onUnarchiveSession: pickerConfig.onUnarchiveSession,
+      canArchiveSession: pickerConfig.canArchiveSession,
     );
     if (!mounted || selected == null) return;
     await _loadStoredSession(selected);
