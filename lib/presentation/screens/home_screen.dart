@@ -4038,6 +4038,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           ),
         );
       case MuxWindowContextAction.arrange:
+      case MuxWindowContextAction.openInNativeChat:
+      case MuxWindowContextAction.dropToTerminal:
         break;
       case MuxWindowContextAction.close:
         await _closeWindow(window);

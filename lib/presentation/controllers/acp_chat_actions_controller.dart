@@ -82,6 +82,7 @@ class AcpChatActionsController {
   VoidCallback? _forkSession;
   VoidCallback? _refreshAuth;
   VoidCallback? _signOut;
+  VoidCallback? _dropToTerminal;
   final ValueNotifier<AcpChatActivityChip?> _activityChip =
       ValueNotifier<AcpChatActivityChip?>(null);
   bool _disposed = false;
@@ -160,6 +161,9 @@ class AcpChatActionsController {
   /// Signs out of the session's provider on this host.
   void signOut() => _signOut?.call();
 
+  /// Drops the active native ACP chat window back to a resumed terminal CLI.
+  void dropToTerminal() => _dropToTerminal?.call();
+
   /// Routes actions to [owner] until it detaches.
   void attach(
     Object owner, {
@@ -175,6 +179,7 @@ class AcpChatActionsController {
     VoidCallback? forkSession,
     VoidCallback? refreshAuth,
     VoidCallback? signOut,
+    VoidCallback? dropToTerminal,
   }) {
     final ownerChanged = !identical(_owner, owner);
     _owner = owner;
@@ -190,6 +195,7 @@ class AcpChatActionsController {
     _forkSession = forkSession;
     _refreshAuth = refreshAuth;
     _signOut = signOut;
+    _dropToTerminal = dropToTerminal;
     if (ownerChanged) {
       _clearActivityChipSafely();
     }
@@ -211,6 +217,7 @@ class AcpChatActionsController {
     _forkSession = null;
     _refreshAuth = null;
     _signOut = null;
+    _dropToTerminal = null;
     _clearActivityChipSafely();
   }
 

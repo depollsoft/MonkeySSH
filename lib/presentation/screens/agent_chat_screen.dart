@@ -53,6 +53,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
+import '../../domain/services/acp_pending_draft_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
@@ -528,6 +529,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     // Messages handed back by a failed setup go into the composer as soon
     // as it can take them: now, after a send it is preparing, or later.
     _composer.addListener(_takeReturnedPrompts);
+    _composer.addListener(_consumePendingComposerContext);
     WidgetsBinding.instance.addPostFrameCallback((_) => _takeReturnedPrompts());
     if (_key.acpSessionId.isEmpty) {
       final named = _sessionIn(manager.state);
@@ -553,6 +555,56 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       ..begin(_key);
     if (widget.connectOnMount) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _ensureConnected());
+    }
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _consumePendingComposerContext(),
+    );
+  }
+
+  bool _consumingPendingComposerContext = false;
+
+  void _consumePendingComposerContext() {
+    if (!mounted || _consumingPendingComposerContext || !_composer.isEditable) {
+      return;
+    }
+    final notifier = ref.read(acpPendingComposerContextProvider.notifier);
+    final pending = notifier.peek(_key);
+    if (pending == null || pending.isEmpty) return;
+    _consumingPendingComposerContext = true;
+    try {
+      final limits = _composer.limits;
+      if (_composer.attachments.length + pending.attachments.length >
+          limits.maxCount) {
+        return;
+      }
+      for (final attachment in pending.attachments) {
+        final size = attachment.sizeBytes;
+        if (size != null && size > limits.maxFileBytes) {
+          return;
+        }
+      }
+      var appliedAny = false;
+      for (final attachment in pending.attachments) {
+        if (!_composer.addAttachment(attachment)) {
+          return;
+        }
+        appliedAny = true;
+      }
+      final prompt = pending.promptText.trim();
+      if (prompt.isNotEmpty) {
+        final existing = _composer.text.trim();
+        final merged = existing.isEmpty ? prompt : '$existing\n\n$prompt';
+        _composer.setText(merged);
+        if (_composer.text.trim().isNotEmpty) {
+          appliedAny = true;
+        }
+      }
+      if (!appliedAny) return;
+      notifier.consume(_key);
+      (widget.composerFocusController ?? _ownComposerFocusController)
+          .requestFocus();
+    } finally {
+      _consumingPendingComposerContext = false;
     }
   }
 
@@ -662,6 +714,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     // Messages handed back under the old key, and not yet in the composer,
     // come along.
     ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
+    ref.read(acpPendingComposerContextProvider.notifier).rekey(_key, next);
     _inlineTerminals.rekey(_key, next);
     _openChats
       ..remove(_key, _isOnScreen)
@@ -981,6 +1034,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
     _composer.removeListener(_takeReturnedPrompts);
+    _composer.removeListener(_consumePendingComposerContext);
     final activitySheetRoute = _ongoingActivitySheetRoute;
     _ongoingActivitySheetRoute = null;
     // A server-driven window switch can remove this chat underneath its routes.
@@ -2062,6 +2116,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<Map<AcpSessionKey, AcpPendingComposerContext>>(
+      acpPendingComposerContextProvider,
+      (_, next) {
+        if (next.containsKey(_key) ||
+            (_key.bridgeId.isNotEmpty &&
+                next.keys.any(
+                  (k) =>
+                      k.hostId == _key.hostId &&
+                      k.providerId == _key.providerId &&
+                      k.bridgeId == _key.bridgeId &&
+                      (k.acpSessionId.isEmpty || _key.acpSessionId.isEmpty),
+                ))) {
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _consumePendingComposerContext(),
+          );
+        }
+      },
+    );
     final screen = _buildScreen(context);
     // Embedded chats use the terminal screen's shortcuts.
     if (widget.embedded) {

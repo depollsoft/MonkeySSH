@@ -32,9 +32,11 @@ import '../models/acp_tool_meta.dart';
 import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
 import '../models/acp_writer_lease.dart';
+import '../models/agent_catalog.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/terminal_chat_bridge.dart';
 import 'acp_auth_browser_service.dart';
 import 'acp_auth_status_tracker.dart';
 import 'acp_background_work_tracker.dart';
@@ -497,6 +499,252 @@ class AcpSessionManager {
     unarchiveFirst: unarchiveFirst,
     onSessionPublished: onSessionPublished,
   );
+
+  /// Promotes a live MonkeyMux terminal window [windowId] into an in-place
+  /// native ACP chat session, enforcing [MonetizationFeature.concurrentAcpSessions]
+  /// before stopping the terminal agent.
+  ///
+  /// When [providerId] is [kAcpAnyAgentProviderId], the verified CLI session is
+  /// adopted via `AGENT_ID~SESSION_ID`.
+  Future<AcpSessionLaunchResult> promoteTerminalWindowToSession({
+    required int hostId,
+    required String windowId,
+    required String providerId,
+    required String cwd,
+    int? connectionId,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    if (_disposed) throw const AcpConnectionClosedException();
+    final promoteConnector = switch (_connector) {
+      final AcpTerminalWindowPromoteConnector connector => connector,
+      _ => null,
+    };
+    if (promoteConnector == null) {
+      return const AcpSessionLaunchFailed(
+        null,
+        AcpSessionError(
+          kind: AcpSessionErrorKind.bridgeUnavailable,
+          message: 'In-place promotion to Native Chat is not available on this connection.',
+        ),
+      );
+    }
+    _telemetry.featureOpened();
+    final launch = await _resolveLaunch(
+      providerId,
+      launchCommandOverride: launchCommandOverride,
+    );
+    if (launch is _LaunchError) {
+      return AcpSessionLaunchFailed(null, launch.error);
+    }
+    final resolved = _withProviderLabel(
+      launch as _ResolvedLaunch,
+      providerLabelOverride,
+    );
+    final workingDirectory = await _resolveWorkingDirectory(hostId, cwd);
+    if (workingDirectory.error case final error?) {
+      return AcpSessionLaunchFailed(null, error);
+    }
+    final resolvedWorkspace = await _resolveWorkspace(
+      hostId,
+      cwd: workingDirectory.value!,
+      options: workspace,
+    );
+    if (resolvedWorkspace.error case final error?) {
+      return AcpSessionLaunchFailed(null, error);
+    }
+    final resolvedPolicy =
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : AcpPermissionPolicy.ask);
+
+    return _promoteResolved(
+      hostId: hostId,
+      connectionId: connectionId,
+      windowId: windowId,
+      promoteConnector: promoteConnector,
+      launch: resolved,
+      cwd: workingDirectory.value!,
+      workspace: resolvedWorkspace.value!,
+      permissionPolicy: resolvedPolicy,
+      confirmInstall: confirmInstall,
+      chooseAuthentication: chooseAuthentication,
+      replace: replace,
+      onSessionPublished: onSessionPublished,
+    );
+  }
+
+  Future<AcpSessionLaunchResult> _promoteResolved({
+    required int hostId,
+    required int? connectionId,
+    required String windowId,
+    required AcpTerminalWindowPromoteConnector promoteConnector,
+    required _ResolvedLaunch launch,
+    required String cwd,
+    required _ResolvedWorkspace workspace,
+    required AcpPermissionPolicy permissionPolicy,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required List<AcpSessionKey> replace,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    try {
+      await _stopSessions(replace);
+    } on Object catch (error) {
+      return AcpSessionLaunchFailed(null, _mapBridgeError(error));
+    }
+
+    return _runOnBridges<AcpSessionLaunchResult>(
+      const <AcpBridgeKey>[],
+      () async {
+        final decision = _evaluate('\u0000promote');
+        if (_blockedByStartingLaunch(decision)) {
+          return _Continue(
+            _reservationsChanged().then(
+              (_) => _promoteResolved(
+                hostId: hostId,
+                connectionId: connectionId,
+                windowId: windowId,
+                promoteConnector: promoteConnector,
+                launch: launch,
+                cwd: cwd,
+                workspace: workspace,
+                permissionPolicy: permissionPolicy,
+                confirmInstall: confirmInstall,
+                chooseAuthentication: chooseAuthentication,
+                replace: const <AcpSessionKey>[],
+                onSessionPublished: onSessionPublished,
+              ),
+            ),
+          );
+        }
+        if (decision is AcpConcurrencyRequiresChoice) {
+          return _Done(AcpSessionLaunchBlocked(decision));
+        }
+
+        final reservation = _reserveSlot();
+        return _Continue(
+          _promoteBridgeAndAttach(
+            hostId: hostId,
+            connectionId: connectionId,
+            windowId: windowId,
+            promoteConnector: promoteConnector,
+            launch: launch,
+            cwd: cwd,
+            workspace: workspace,
+            permissionPolicy: permissionPolicy,
+            confirmInstall: confirmInstall,
+            chooseAuthentication: chooseAuthentication,
+            onSessionPublished: onSessionPublished,
+            reservation: reservation,
+          ),
+        );
+      },
+    );
+  }
+
+  Future<AcpSessionLaunchResult> _promoteBridgeAndAttach({
+    required int hostId,
+    required int? connectionId,
+    required String windowId,
+    required AcpTerminalWindowPromoteConnector promoteConnector,
+    required _ResolvedLaunch launch,
+    required String cwd,
+    required _ResolvedWorkspace workspace,
+    required AcpPermissionPolicy permissionPolicy,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+    required _SlotReservation reservation,
+  }) async {
+    final startedAt = _clock();
+    try {
+      if (_disposed) throw const AcpConnectionClosedException();
+      final promoted = await promoteConnector.promoteTerminalWindow(
+        hostId: hostId,
+        connectionId: connectionId,
+        windowId: windowId,
+        providerId: launch.providerId,
+        providerLabel: launch.label,
+        launchArgv: launch.argv,
+        cwd: cwd,
+        confirmInstall: confirmInstall,
+      );
+      if (_disposed) {
+        await _maybeStopOrphanBridge(
+          startedBridge: true,
+          hostId: hostId,
+          bridgeId: promoted.bridgeId,
+        );
+        return AcpSessionLaunchFailed(
+          null,
+          _mapBridgeError(const AcpConnectionClosedException()),
+        );
+      }
+
+      var targetSessionId = promoted.agentSessionId;
+      if (launch.providerId == kAcpAnyAgentProviderId) {
+        final handoffTool = agentLaunchToolForWireOrHandoffId(
+          promoted.agentTool,
+        );
+        final handoffId =
+            handoffTool?.descriptor.identity.handoffId ?? promoted.agentTool;
+        targetSessionId = acpAnyAgentAdoptedSessionId(
+          agentId: handoffId,
+          sessionId: promoted.agentSessionId,
+        );
+      } else {
+        final resumeResolver = acpBuiltinProviderForId(launch.providerId)
+            ?.resolveLegacyResumeSessionId;
+        if (resumeResolver != null) {
+          targetSessionId =
+              await _resolveLegacyResumeSessionId(
+                hostId,
+                targetSessionId,
+                resumeResolver,
+              ).timeout(
+                const AcpClientCapabilityLimits().fileTimeout,
+                onTimeout: () => targetSessionId,
+              ) ??
+              targetSessionId;
+        }
+      }
+
+      return await _attachAndOpen(
+        hostId: hostId,
+        launch: launch,
+        bridgeId: promoted.bridgeId,
+        cwd: cwd,
+        existingSessionId: targetSessionId,
+        confirmInstall: confirmInstall,
+        chooseAuthentication: chooseAuthentication,
+        startedBridge: true,
+        bridgeStartedAt: startedAt,
+        permissionPolicy: permissionPolicy,
+        workspace: workspace,
+        onSessionPublished: onSessionPublished,
+        reservation: reservation,
+        hadConfirmedHistory: true,
+      );
+    } on Object catch (error) {
+      _diagnostics.error(
+        'terminal_chat_bridge',
+        'promote_session_failed',
+        fields: {'hostId': hostId, 'errorType': error.runtimeType},
+      );
+      return AcpSessionLaunchFailed(null, _mapBridgeError(error));
+    } finally {
+      reservation.release();
+    }
+  }
 
   Future<AcpSessionLaunchResult> _launchProviderSession({
     required int hostId,
@@ -14781,6 +15029,16 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
       final session = sshService.getSessionsForHost(hostId).firstOrNull;
       if (session == null) {
         throw StateError('No active SSH session for host $hostId.');
+      }
+      return session;
+    },
+    connectionSessionResolver: (connectionId) async {
+      final session = sshService.getSession(connectionId);
+      if (session == null) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'The originating MonkeyMux workspace connection is no longer active.',
+        );
       }
       return session;
     },

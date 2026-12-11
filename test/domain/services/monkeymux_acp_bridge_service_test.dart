@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
+import 'package:monkeyssh/domain/models/terminal_chat_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
@@ -6727,5 +6728,72 @@ touch "$HOME/installed"
         },
       );
     });
+
+    test(
+      'promoteWindow builds Windows provider command on Windows hosts',
+      () async {
+        final client = MockSshClient();
+        final session = _sshSession(client, connectionId: 1714, windows: true)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'main';
+        final monkeyMux = _MockMonkeyMuxService();
+        String? capturedCommand;
+        String? capturedCwd;
+        when(
+          () => monkeyMux.promoteWindowToAcp(
+            session,
+            'main',
+            windowId: '@3',
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            provider: 'Claude Code',
+            command: any(named: 'command'),
+            cwd: any(named: 'cwd'),
+            orchestratorMcp: any(named: 'orchestratorMcp'),
+          ),
+        ).thenAnswer((invocation) async {
+          capturedCommand = invocation.namedArguments[#command] as String;
+          capturedCwd = invocation.namedArguments[#cwd] as String?;
+          return const MonkeyMuxWindowPromoteResult(
+            bridgeId: _otherBridgeId,
+            windowId: '@3',
+            agentTool: 'claude',
+            agentSessionId: '11111111-1111-4111-8111-111111111111',
+          );
+        });
+        final service = MonkeyMuxAcpBridgeService(
+          installer: _FakeInstaller(
+            const MonkeyMuxInstallation(
+              executablePath: r'C:\Users\demo\.monkeymux\bin\monkeymux.exe',
+              platform: 'windows-amd64',
+              version: 'test',
+            ),
+          ),
+          monkeyMuxService: monkeyMux,
+        );
+
+        final result = await service.promoteWindow(
+          session: session,
+          windowId: '@3',
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          providerLabel: 'Claude Code',
+          launchArgv: const ['claude-agent-acp'],
+          cwd: r'C:\Users\demo\repo',
+        );
+
+        expect(result.bridgeId, _otherBridgeId);
+        expect(result.windowId, '@3');
+        expect(capturedCwd, r'C:\Users\demo\repo');
+        expect(
+          capturedCommand,
+          buildMonkeyMuxAcpProviderCommand(
+            const ['claude-agent-acp'],
+            isWindows: true,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+          ),
+        );
+        expect(capturedCommand, startsWith('powershell '));
+        expect(capturedCommand, contains('-EncodedCommand '));
+      },
+    );
   });
 }

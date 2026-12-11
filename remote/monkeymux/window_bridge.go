@@ -1,0 +1,584 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var (
+	startAcpBridgeForPromote           = startAcpBridgeInProcess
+	claimAcpSessionStartForPromote     = claimAcpSessionStart
+	resolveAnyAgentDemoteTarget        = defaultResolveAnyAgentDemoteTarget
+	waitForCodexSessionOnPromote       = waitForCodexSession
+	stopNativeAcpBridgeIfIdleForDemote = requestAcpBridgeStopIfIdleAndWait
+)
+
+func promoteTargetAcpSessionID(providerID string, tool string, sessionID string) string {
+	if providerID != anyAgentProviderID {
+		return sessionID
+	}
+	handoffAgentID := tool
+	if tool == "cursor-agent" {
+		handoffAgentID = "cursor"
+	}
+	return handoffAgentID + "~" + sessionID
+}
+
+// promoteWindowToAcp gracefully shuts down a live CLI agent running in a
+// terminal window with a verified exact session identity, starts a persistent
+// native ACP bridge, and replaces the window in-place preserving its @N ID,
+// order/index, pin state, and working directory.
+func (s *muxServer) promoteWindowToAcp(
+	ctx context.Context,
+	request controlMessage,
+) (*muxWindow, string, string, string, error) {
+	if err := validateAcpLaunch(request.Provider, request.Command, request.Cwd); err != nil {
+		return nil, "", "", "", err
+	}
+	if err := validateAcpProviderID(request.ProviderID); err != nil {
+		return nil, "", "", "", err
+	}
+	windowID := strings.TrimSpace(request.WindowID)
+	if windowID == "" && request.WindowIndex != nil {
+		windowID = s.windowIDForIndex(*request.WindowIndex)
+	}
+	if windowID == "" {
+		return nil, "", "", "", errors.New("missing target window")
+	}
+
+	// Refresh live process metadata and exact session binding before gating.
+	s.refreshProcessMetadataForce(windowID)
+	s.refreshAgentSessionBinding(windowID)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, "", "", "", errServerClosed
+	}
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed || window.closing || window.restarting {
+		s.mu.Unlock()
+		return nil, "", "", "", fmt.Errorf("window %q not found", windowID)
+	}
+	if window.nativeAcpBridgeID != "" {
+		s.mu.Unlock()
+		return nil, "", "", "", errors.New("window is already a native ACP chat")
+	}
+	tool := window.liveAgentToolForRestartLocked()
+	if tool == "" {
+		s.mu.Unlock()
+		return nil, "", "", "", errors.New("no live supported coding agent detected in this window")
+	}
+	descriptor := agentRegistry[tool]
+	if len(descriptor.identity.acpProviderIDs) == 0 {
+		s.mu.Unlock()
+		return nil, "", "", "", fmt.Errorf("agent %q does not support native ACP chat", tool)
+	}
+	if request.ProviderID != anyAgentProviderID && nativeAgentToolForProvider(request.ProviderID) != tool {
+		s.mu.Unlock()
+		return nil, "", "", "", fmt.Errorf("ACP provider %q does not match live agent %q", request.ProviderID, tool)
+	}
+	sessionID := strings.TrimSpace(window.agentSessionID)
+	if !window.agentSessionIdentityExact || sessionID == "" {
+		s.mu.Unlock()
+		return nil, "", "", "", errors.New("window does not have a verified exact agent session identity")
+	}
+
+	window.restarting = true
+	window.closing = true
+	s.pendingWindowStarts.Add(1)
+	s.pendingWindowStartCount++
+	oldWindowID := window.id
+	oldName := window.name
+	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
+	oldPinned := window.pinned
+	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
+	muxSession := s.session
+	muxSocket := s.socketPath
+	s.mu.Unlock()
+
+	reservationReleased := false
+	releaseReservation := func() {
+		if !reservationReleased {
+			reservationReleased = true
+			s.releasePendingStartReservation()
+		}
+	}
+	defer releaseReservation()
+
+	rollbackTerminalWindow := func() {
+		exited := false
+		s.mu.Lock()
+		if current := s.windowByIDLocked(oldWindowID); current == window && !current.closed {
+			current.restarting = false
+			current.closing = false
+			exited = current.exitedDuringRestart
+			current.exitedDuringRestart = false
+		}
+		s.mu.Unlock()
+		if exited {
+			s.markWindowClosedForWindow(window, oldWindowID)
+		}
+	}
+
+	// Claim the target ACP session before retiring the live terminal window so
+	// another client cannot race to start a duplicate provider for the same
+	// conversation while promotion is in flight.
+	targetAcpSessionID := promoteTargetAcpSessionID(request.ProviderID, tool, sessionID)
+	existingBridge, finishSessionClaim, claimErr := claimAcpSessionStartForPromote(
+		ctx,
+		request.ProviderID,
+		targetAcpSessionID,
+		"",
+	)
+	if claimErr != nil {
+		rollbackTerminalWindow()
+		return nil, "", "", "", claimErr
+	}
+	if finishSessionClaim != nil {
+		defer finishSessionClaim()
+	}
+	if existingBridge != nil {
+		rollbackTerminalWindow()
+		return nil, "", "", "", errors.New("this session is already open in a native ACP chat")
+	}
+
+	s.attachMu.Lock()
+	s.mu.Lock()
+	if s.closed || s.windowByIDLocked(oldWindowID) != window || window.closed {
+		s.mu.Unlock()
+		s.attachMu.Unlock()
+		return nil, "", "", "", fmt.Errorf("window %q not found", oldWindowID)
+	}
+	oldOrder := s.windowOrderLocked(window)
+	wasActive := s.activeID == window.id
+	foregroundGroups := shutdownForegroundGroups([]*muxWindow{window})
+	var gracefulShutdown func(time.Time)
+	if lifecycle := agentRegistry[tool].lifecycle; lifecycle != nil && lifecycle.gracefulShutdown != nil {
+		gracefulShutdown = lifecycle.gracefulShutdown(window)
+	}
+	oldProc := window.proc
+	oldPty := window.pty
+	s.retireWindowLocked(window)
+	if s.lastActiveID == oldWindowID {
+		s.lastActiveID = ""
+	}
+	if wasActive {
+		s.activeID = ""
+	}
+	s.mu.Unlock()
+	s.attachMu.Unlock()
+
+	// Gracefully stop the CLI TUI so session files and writer locks release
+	// cleanly before the native ACP bridge opens the session.
+	shutdownDeadline := time.Now().Add(windowWatcherShutdownTimeout)
+	gracefulShutdownWindowForPromote(window, tool, sessionID, oldProc, oldPty, foregroundGroups, gracefulShutdown, shutdownDeadline)
+
+	s.mu.Lock()
+	serverClosed := s.closed
+	s.mu.Unlock()
+	if serverClosed {
+		return nil, "", "", "", errServerClosed
+	}
+
+	disableChildOrchestrator := oldOrchestratorMcpDisable ||
+		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
+
+	// Once the live terminal window has been retired and stopped, complete the
+	// replacement with a bounded context independent of the requesting control
+	// client so a dropped SSH connection cannot abort bridge startup and
+	// permanently remove the user's window.
+	startCtx, startCancel := context.WithTimeout(context.Background(), socketTimeout)
+	defer startCancel()
+	bridge, err := startAcpBridgeForPromote(
+		startCtx,
+		request.ProviderID,
+		request.Provider,
+		request.Command,
+		oldCwd,
+		func(bridge *acpBridge) {
+			acpBridgeForChat(targetAcpSessionID)(bridge)
+			bridge.setOrchestratorContext(muxSession, muxSocket, "")
+			if disableChildOrchestrator {
+				bridge.setDisableChildOrchestratorMcp(true)
+			}
+		},
+	)
+	if err != nil {
+		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		return nil, "", "", "", err
+	}
+	bridgeID := bridge.id
+	s.trackInProcessAcpBridge(bridge)
+	windowArgs, err := nativeAcpWindowArguments(bridgeID)
+	if err != nil {
+		_ = stopNativeAcpBridgeForWindow(bridgeID)
+		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		return nil, "", "", "", errors.New("unable to create native agent window")
+	}
+	options := createWindowOptions{
+		windowID:               oldWindowID,
+		name:                   firstNonEmptyString(oldName, request.Provider),
+		pinned:                 oldPinned,
+		cwd:                    oldCwd,
+		args:                   windowArgs,
+		nativeAcpBridgeID:      bridgeID,
+		nativeAcpProviderID:    request.ProviderID,
+		replaceOrder:           oldOrder,
+		activateOnlyIfNoActive: true,
+	}
+	if disableChildOrchestrator {
+		disabled := false
+		options.orchestratorMcp = &disabled
+	}
+	newWindow, err := s.createWindow(options)
+	if err != nil {
+		_ = stopNativeAcpBridgeForWindow(bridgeID)
+		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		return nil, "", "", "", errors.New("unable to create native agent window")
+	}
+	bridge.setOrchestratorContext(muxSession, muxSocket, newWindow.id)
+	if initialSessionID := bridge.setOnSessionChange(func(nextSessionID string) {
+		s.updateNativeAcpSessionID(newWindow.id, bridgeID, nextSessionID)
+	}); initialSessionID != "" {
+		s.seedNativeAcpSessionID(newWindow.id, bridgeID, initialSessionID)
+	} else if validAcpSessionID(targetAcpSessionID) {
+		// Publish the pending target session immediately so a client that
+		// disconnects before receiving the promote response can still recover
+		// the intended session on reconnect.
+		s.seedNativeAcpSessionID(newWindow.id, bridgeID, targetAcpSessionID)
+	}
+	return newWindow, bridgeID, tool, sessionID, nil
+}
+
+func (c *controlClient) promoteWindowToAcpAsync(s *muxServer, request controlMessage) {
+	if !request.Orchestrator && request.OrchestratorMcp != nil {
+		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+			c.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
+			return
+		}
+	}
+	s.focusAttachClientByID(request.ClientID, 0, 0, false)
+	commandKey := fmt.Sprintf("%s/promote/%d", request.ID, time.Now().UnixNano())
+	ctx, cancel := context.WithCancel(context.Background())
+	if !c.trackCommand(commandKey, cancel) {
+		cancel()
+		c.sendError(request, errRunCommandClientClosed)
+		return
+	}
+	go func() {
+		defer c.untrackCommand(commandKey)
+		defer cancel()
+		window, bridgeID, tool, sessionID, err := s.promoteWindowToAcp(ctx, request)
+		if err != nil {
+			c.sendError(request, err)
+			return
+		}
+		frame, err := json.Marshal(acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     "started",
+			BridgeID: bridgeID,
+			WindowID: window.id,
+		})
+		if err != nil {
+			c.sendError(request, errors.New("unable to encode ACP bridge response"))
+			return
+		}
+		c.send(controlResponse{
+			ID:             request.ID,
+			Type:           "window_promoted_to_acp",
+			Status:         "ok",
+			Session:        s.session,
+			Window:         ptrWindowSnapshot(s.snapshot(window)),
+			Data:           string(frame),
+			AgentTool:      tool,
+			AgentSessionID: sessionID,
+		})
+	}()
+}
+
+// normalizeAgentToolForDemote maps a canonical wireId or handoffId (such as
+// "cursor" from any-agent) to the agentRegistry key.
+func normalizeAgentToolForDemote(raw string) string {
+	trimmed := strings.TrimSpace(strings.ToLower(raw))
+	if trimmed == "" {
+		return ""
+	}
+	if _, ok := agentRegistry[trimmed]; ok {
+		return trimmed
+	}
+	if trimmed == "cursor" {
+		return "cursor-agent"
+	}
+	return agentToolFromCommandName(trimmed)
+}
+
+func defaultResolveAnyAgentDemoteTarget(
+	nativeSessionID string,
+	requestedTool string,
+	requestedSessionID string,
+) (string, string) {
+	routerSessionID := firstNonEmptyString(strings.TrimSpace(requestedSessionID), strings.TrimSpace(nativeSessionID))
+	if routerSessionID != "" {
+		if dir, err := defaultAnyStoreDir(); err == nil {
+			if store, err := newAnyStore(dir); err == nil {
+				meta, ok := store.loadMeta(routerSessionID)
+				store.close()
+				if ok && meta.Agent != "" {
+					if backend, hasBackend := meta.Backends[meta.Agent]; hasBackend && strings.TrimSpace(backend.SessionID) != "" {
+						tool := normalizeAgentToolForDemote(meta.Agent)
+						if tool != "" {
+							return tool, strings.TrimSpace(backend.SessionID)
+						}
+					}
+				}
+			}
+		}
+		if agent, native, adopted := anyAdoptedSession(routerSessionID); adopted {
+			if tool := normalizeAgentToolForDemote(agent); tool != "" && strings.TrimSpace(native) != "" {
+				return tool, strings.TrimSpace(native)
+			}
+		}
+		// Never fall back to trusting an unresolved any-agent router UUID as a
+		// backend CLI session ID.
+		return "", ""
+	}
+	return "", ""
+}
+
+// demoteAcpWindowToTerminal stops an active native ACP bridge window and
+// launches its matching CLI agent resumed to the exact session ID in-place,
+// preserving the @N window ID, order/index, pin state, and working directory.
+func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindow, error) {
+	windowID := strings.TrimSpace(request.WindowID)
+	if windowID == "" && request.WindowIndex != nil {
+		windowID = s.windowIDForIndex(*request.WindowIndex)
+	}
+	if windowID == "" {
+		return nil, errors.New("missing target window")
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errServerClosed
+	}
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed || window.closing || window.restarting {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("window %q not found", windowID)
+	}
+	bridgeID := strings.TrimSpace(window.nativeAcpBridgeID)
+	if bridgeID == "" {
+		s.mu.Unlock()
+		return nil, errors.New("window is not a native ACP chat")
+	}
+	if _, active := s.replacingBridges[bridgeID]; active {
+		s.mu.Unlock()
+		return nil, errors.New("bridge is already restarting")
+	}
+	if s.replacingBridges == nil {
+		s.replacingBridges = map[string]struct{}{}
+	}
+	s.replacingBridges[bridgeID] = struct{}{}
+	window.closing = true
+	window.restarting = true
+	s.pendingWindowStarts.Add(1)
+	s.pendingWindowStartCount++
+
+	oldWindowID := window.id
+	oldName := window.name
+	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
+	oldPinned := window.pinned
+	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
+	providerID := strings.TrimSpace(window.nativeAcpProviderID)
+	windowNativeSessionID := strings.TrimSpace(window.nativeAcpSessionID)
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.replacingBridges, bridgeID)
+		s.mu.Unlock()
+	}()
+	reservationReleased := false
+	releaseReservation := func() {
+		if !reservationReleased {
+			reservationReleased = true
+			s.releasePendingStartReservation()
+		}
+	}
+	defer releaseReservation()
+
+	rollbackWindow := func() {
+		exited := false
+		s.mu.Lock()
+		if current := s.windowByIDLocked(oldWindowID); current == window && !current.closed {
+			current.restarting = false
+			current.closing = false
+			exited = current.exitedDuringRestart
+			current.exitedDuringRestart = false
+		}
+		s.mu.Unlock()
+		if exited {
+			s.markWindowClosedForWindow(window, oldWindowID)
+		}
+	}
+
+	// Resolve target CLI tool and exact session ID before stopping the bridge
+	// so invalid/non-resumable windows remain intact. Prefer the caller's
+	// selected ACP session ID over the window's latest session ID so returning
+	// to a parent chat on a forked bridge resumes that exact session.
+	selectedAcpSessionID := strings.TrimSpace(request.AgentSessionID)
+	nativeSessionID := windowNativeSessionID
+	if nativeSessionID == "" {
+		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
+			nativeSessionID = strings.TrimSpace(info.SessionID)
+		}
+	}
+	var tool string
+	var sessionID string
+	var validatedBridgeSessionID string
+	if providerID == anyAgentProviderID {
+		validatedBridgeSessionID = firstNonEmptyString(selectedAcpSessionID, nativeSessionID)
+		tool, sessionID = resolveAnyAgentDemoteTarget(
+			nativeSessionID,
+			request.AgentTool,
+			selectedAcpSessionID,
+		)
+	} else {
+		tool = nativeAgentToolForProvider(providerID)
+		if tool == "" && request.AgentTool != "" {
+			tool = normalizeAgentToolForDemote(request.AgentTool)
+		}
+		validatedBridgeSessionID = selectedAcpSessionID
+		sessionID = firstNonEmptyString(selectedAcpSessionID, nativeSessionID)
+	}
+	if tool == "" {
+		rollbackWindow()
+		return nil, errors.New("native ACP provider does not map to a resumable CLI agent")
+	}
+	if !agentToolResumable(tool) {
+		rollbackWindow()
+		return nil, fmt.Errorf("agent %q does not support resuming in a terminal", tool)
+	}
+	if sessionID == "" {
+		rollbackWindow()
+		return nil, errors.New("native ACP session does not have a resumable session ID yet")
+	}
+	if spec := agentRegistry[tool].sessions; spec != nil && spec.sessionIDPattern != nil && !spec.sessionIDPattern.MatchString(sessionID) {
+		rollbackWindow()
+		return nil, fmt.Errorf("session ID is not valid for agent %q", tool)
+	}
+
+	// Atomically verify the bridge is idle across all clients/forks/subagents
+	// and that the selected session belongs to it, then confirm shutdown before
+	// retiring the window or launching the CLI.
+	if err := stopNativeAcpBridgeIfIdleForDemote(bridgeID, validatedBridgeSessionID); err != nil {
+		rollbackWindow()
+		return nil, fmt.Errorf("stop native ACP bridge: %w", err)
+	}
+	if tool == "codex" {
+		waitForCodexSessionOnPromote(sessionID)
+	}
+
+	s.attachMu.Lock()
+	s.mu.Lock()
+	if s.closed || s.windowByIDLocked(oldWindowID) != window || window.closed {
+		s.mu.Unlock()
+		s.attachMu.Unlock()
+		return nil, fmt.Errorf("window %q not found", oldWindowID)
+	}
+	oldOrder := s.windowOrderLocked(window)
+	wasActive := s.activeID == window.id
+	oldProc := window.proc
+	oldPty := window.pty
+	s.retireWindowLocked(window)
+	if s.lastActiveID == oldWindowID {
+		s.lastActiveID = ""
+	}
+	if wasActive {
+		s.activeID = ""
+	}
+	s.mu.Unlock()
+	s.attachMu.Unlock()
+
+	if oldProc != nil {
+		oldProc.Hangup()
+	}
+	if oldPty != nil {
+		_ = window.closePty(oldPty)
+	}
+
+	state := restoreWindowState{
+		ID:                        oldWindowID,
+		Name:                      firstNonEmptyString(oldName, tool),
+		Pinned:                    oldPinned,
+		Cwd:                       oldCwd,
+		AgentTool:                 tool,
+		AgentToolConfirmed:        true,
+		AgentSessionID:            sessionID,
+		AgentSessionIdentityExact: true,
+		OrchestratorMcpDisabled:   oldOrchestratorMcpDisable,
+	}
+	options := createWindowOptionsForRestore(state, request.StartInYoloMode)
+	options.windowID = oldWindowID
+	options.replaceOrder = oldOrder
+	options.pinned = oldPinned
+	options.activateOnlyIfNoActive = true
+
+	newWindow, err := s.createWindow(options)
+	if err != nil {
+		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		return nil, err
+	}
+	if lifecycle := agentRegistry[tool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
+		lifecycle.postRestoreWatch(s, newWindow, options)
+	}
+	s.mu.Lock()
+	newWindowActive := s.activeID == newWindow.id
+	s.mu.Unlock()
+	if newWindowActive && s.windowUsesForegroundRedraw(newWindow.id) {
+		s.markRestoreRedrawPending([]string{newWindow.id})
+		s.scheduleRestoreRedrawFollowUps(newWindow.id)
+	}
+	return newWindow, nil
+}
+
+func (c *controlClient) demoteAcpWindowToTerminalAsync(s *muxServer, request controlMessage) {
+	s.focusAttachClientByID(request.ClientID, 0, 0, false)
+	id := request.WindowID
+	if id == "" && request.WindowIndex != nil {
+		id = s.windowIDForIndex(*request.WindowIndex)
+	}
+	if id == "" {
+		c.sendError(request, errors.New("missing target window"))
+		return
+	}
+	commandKey := fmt.Sprintf("%s/demote/%d", request.ID, time.Now().UnixNano())
+	_, cancel := context.WithCancel(context.Background())
+	if !c.trackCommand(commandKey, cancel) {
+		cancel()
+		c.sendError(request, errRunCommandClientClosed)
+		return
+	}
+	go func() {
+		defer c.untrackCommand(commandKey)
+		defer cancel()
+		window, err := s.demoteAcpWindowToTerminal(request)
+		if err != nil {
+			c.sendError(request, err)
+			return
+		}
+		c.send(controlResponse{
+			ID:      request.ID,
+			Type:    "window_demoted_to_terminal",
+			Status:  "ok",
+			Session: s.session,
+			Window:  ptrWindowSnapshot(s.snapshot(window)),
+		})
+	}()
+}

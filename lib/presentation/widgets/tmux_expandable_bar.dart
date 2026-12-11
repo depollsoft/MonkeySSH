@@ -3144,6 +3144,29 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         : window.isActive && activeNativeKey == null;
     final hasWindowId = window.id != null && window.id!.trim().isNotEmpty;
     final canEdit = _canEditLayout && hasWindowId;
+    final nativeSession = _sessionForNativeWindow(window);
+    final isMonkeyMux = widget.activeMuxBackend == RemoteMuxBackend.monkeyMux;
+    final muxService = widget.remoteMultiplexerService is MonkeyMuxService
+        ? widget.remoteMultiplexerService as MonkeyMuxService
+        : null;
+    final serverSupportsPromoteDemote =
+        isMonkeyMux &&
+        muxService != null &&
+        muxService.supportsWindowPromoteDemote(
+          widget.session,
+          widget.tmuxSessionName,
+        );
+    final promoteEligibility = evaluateTerminalPromoteEligibility(
+      window: window,
+      isMonkeyMux: isMonkeyMux,
+      serverSupportsPromoteDemote: serverSupportsPromoteDemote,
+    );
+    final demoteEligibility = evaluateTerminalDemoteEligibility(
+      window: window,
+      session: nativeSession,
+      isMonkeyMux: isMonkeyMux,
+      serverSupportsPromoteDemote: serverSupportsPromoteDemote,
+    );
     return MuxWindowRow(
       key: muxWindowRowKey(window),
       inBar: true,
@@ -3169,9 +3192,38 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                   : _handleBottomBarArrangeTap(),
             )
           : null,
+      promoteEligibility: promoteEligibility,
+      onPromoteToNativeChat: promoteEligibility.canPromote
+          ? () {
+              final wasExpanded = _expanded;
+              if (wasExpanded) {
+                setState(() => _expanded = false);
+                widget.onExpandedChanged(false);
+              }
+              unawaited(widget.onAction(TmuxPromoteWindowToAcpAction(window)));
+            }
+          : null,
+      demoteEligibility: demoteEligibility,
+      onDropToTerminal: demoteEligibility.canDemote
+          ? () {
+              final wasExpanded = _expanded;
+              if (wasExpanded) {
+                setState(() => _expanded = false);
+                widget.onExpandedChanged(false);
+              }
+              unawaited(
+                widget.onAction(
+                  TmuxDemoteAcpWindowToTerminalAction(
+                    window,
+                    session: nativeSession,
+                  ),
+                ),
+              );
+            }
+          : null,
       presentation: MuxWindowPresentation.window(
         window,
-        session: _sessionForNativeWindow(window),
+        session: nativeSession,
         isActive: isActive,
         showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
         displayTitle: _redactStoreScreenshotIdentities

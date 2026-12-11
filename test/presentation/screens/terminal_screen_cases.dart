@@ -595,6 +595,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   bool hasLiveControlChannelValue = false;
   bool supportsBracketedPasteControlInputValue = false;
   bool supportsWindowRestartValue = false;
+  bool supportsWindowPromoteDemoteValue = false;
   bool focusClientChangedValue = true;
   MonkeyMuxImageReplayResult imageReplayResult = MonkeyMuxImageReplayResult(
     served: const <int>{},
@@ -630,6 +631,10 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   @override
   bool supportsWindowRestart(SshSession session, String sessionName) =>
       supportsWindowRestartValue;
+
+  @override
+  bool supportsWindowPromoteDemote(SshSession session, String sessionName) =>
+      supportsWindowPromoteDemoteValue;
 
   @override
   Future<MonkeyMuxServerStatus?> runningServerStatus(

@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.304"
+	monkeyMuxVersion                  = "0.1.305"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -100,6 +100,7 @@ const (
 	runCommandStreamCapability        = "run-command-stream-v1"
 	runCommandWindowsRawCmdCapability = "run-command-windows-raw-cmd-v1"
 	windowRestartCapability           = "window-restart"
+	windowPromoteDemoteCapability     = "window-promote-demote-v1"
 	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
 	attachTransitionTimeout           = 3 * time.Second
@@ -395,6 +396,7 @@ var capabilities = []string{
 	orchestratorMcpCapability,
 	windowRestartCapability,
 	windowLayoutCapability,
+	windowPromoteDemoteCapability,
 }
 
 var (
@@ -756,6 +758,12 @@ type controlMessage struct {
 	// (window-layout-v1).
 	Pinned         *bool            `json:"pinned,omitempty"`
 	BeforeWindowID nullableWindowID `json:"beforeWindowId,omitzero"`
+
+	// AgentTool and AgentSessionID optionally override or clarify the target
+	// CLI agent and session ID on demote_acp_window_to_terminal
+	// (window-promote-demote-v1).
+	AgentTool      string `json:"agentTool,omitempty"`
+	AgentSessionID string `json:"agentSessionId,omitempty"`
 }
 
 type controlResponse struct {
@@ -792,6 +800,11 @@ type controlResponse struct {
 	// Stream and Bytes tag acp_stream_data frames (acp_control_stream.go).
 	Stream string `json:"stream,omitempty"`
 	Bytes  int    `json:"bytes,omitempty"`
+
+	// AgentTool and AgentSessionID carry the freshly verified CLI agent identity
+	// handed off by promote_window_to_acp (window-promote-demote-v1).
+	AgentTool      string `json:"agentTool,omitempty"`
+	AgentSessionID string `json:"agentSessionId,omitempty"`
 }
 
 type windowSnapshot struct {
@@ -6102,7 +6115,7 @@ func (s *muxServer) createWindowWithStarter(
 		// Output the child wrote before exiting may still be buffered in the
 		// terminal. Keep the window registered until its reader has drained it.
 		drainExitedWindowOutput(window, readerDone)
-		s.markWindowClosed(window.id)
+		s.markWindowClosedForWindow(window, window.id)
 	}()
 	s.broadcast(controlResponse{
 		Type:          "window_added",
@@ -6503,7 +6516,7 @@ func (s *muxServer) handleWindowOutputContinuing(window *muxWindow, chunk []byte
 		window.cursorQueryBarrier = true
 		s.mu.Unlock()
 	}
-	s.handleWindowOutput(window.id, chunk)
+	s.handleWindowOutputForWindow(window, window.id, chunk)
 }
 
 // incompleteEscapeSuffixLength returns the length of a CSI sequence, or a
@@ -6607,6 +6620,10 @@ func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
 }
 
 func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
+	s.handleWindowOutputForWindow(nil, windowID, chunk)
+}
+
+func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID string, chunk []byte) {
 	var attach net.Conn
 	var forwarded []byte
 	var failoverForwarded []byte
@@ -6629,6 +6646,7 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 		waitForAttachTransition :=
 			s.attachViewportTransitionWindowID == windowID &&
 				window != nil &&
+				(target == nil || window == target) &&
 				!window.closed &&
 				terminalViewportTransitionSafe(window)
 		s.mu.Unlock()
@@ -6640,10 +6658,11 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 
 	s.mu.Lock()
 	window := s.windowByIDLocked(windowID)
-	if window == nil || window.closed {
+	if window == nil || (target != nil && window != target) || window.closed {
 		s.mu.Unlock()
 		return
 	}
+	expectedWindow := window
 	before := window.broadcastIdentityLocked()
 	window.programStatusSteps = window.programStatusSteps[:0]
 	window.programStatusStepping = true
@@ -6922,7 +6941,8 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	}
 
 	if shouldWrite {
-		s.writeAttachOutputIfActive(
+		s.writeAttachOutputIfActiveForWindow(
+			expectedWindow,
 			windowID,
 			attach,
 			forwarded,
@@ -6938,7 +6958,7 @@ func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
 	}
 	s.mu.Lock()
 	window = s.windowByIDLocked(windowID)
-	if window != nil && !window.closed {
+	if window == expectedWindow && window != nil && !window.closed {
 		window.terminalOutputForwarding = false
 		refreshPendingFocus =
 			s.pendingFocusRefreshConn != nil &&
@@ -7129,6 +7149,11 @@ func (s *muxServer) retireWindowLocked(window *muxWindow) {
 	window.secondaryQueryCarry = nil
 	window.secondaryQueryPrimary = nil
 	window.lastForwardedTerminalQueries = nil
+	for _, client := range s.attachClients {
+		if client != nil {
+			client.clearOutputReplayForWindow(window.id)
+		}
+	}
 	for i, candidate := range s.windows {
 		if candidate == window {
 			copy(s.windows[i:], s.windows[i+1:])
@@ -7140,6 +7165,10 @@ func (s *muxServer) retireWindowLocked(window *muxWindow) {
 }
 
 func (s *muxServer) markWindowClosed(windowID string) {
+	s.markWindowClosedForWindow(nil, windowID)
+}
+
+func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string) {
 	var replay []byte
 	var imageFollowUp []byte
 	var activeChanged bool
@@ -7155,7 +7184,7 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	s.attachMu.Lock()
 	s.mu.Lock()
 	window := s.windowByIDLocked(windowID)
-	if window == nil || window.closed {
+	if window == nil || (target != nil && window != target) || window.closed {
 		s.mu.Unlock()
 		s.attachMu.Unlock()
 		return
@@ -7767,6 +7796,18 @@ func (c *attachClient) clearOutputReplay() {
 	c.replayMu.Lock()
 	c.replayedWindowID = ""
 	c.replayedOutputGeneration = 0
+	c.replayMu.Unlock()
+}
+
+func (c *attachClient) clearOutputReplayForWindow(windowID string) {
+	if windowID == "" {
+		return
+	}
+	c.replayMu.Lock()
+	if c.replayedWindowID == windowID {
+		c.replayedWindowID = ""
+		c.replayedOutputGeneration = 0
+	}
 	c.replayMu.Unlock()
 }
 
@@ -9776,6 +9817,10 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		}
 	case "restart_window":
 		client.restartWindowAsync(s, request)
+	case "promote_window_to_acp":
+		client.promoteWindowToAcpAsync(s, request)
+	case "demote_acp_window_to_terminal":
+		client.demoteAcpWindowToTerminalAsync(s, request)
 	case attachDeliveredRequest:
 		// A client reports after every write to its terminal, so this is not
 		// answered: the reply would only be read and dropped. Mark it
@@ -13301,6 +13346,32 @@ func (s *muxServer) writeAttachOutputIfActive(
 	maxAttachSequence uint64,
 	outputGeneration uint64,
 ) {
+	s.writeAttachOutputIfActiveForWindow(
+		nil,
+		windowID,
+		primary,
+		primaryData,
+		failoverPrimaryData,
+		secondaryData,
+		queryData,
+		clipboard,
+		maxAttachSequence,
+		outputGeneration,
+	)
+}
+
+func (s *muxServer) writeAttachOutputIfActiveForWindow(
+	expected *muxWindow,
+	windowID string,
+	primary net.Conn,
+	primaryData []byte,
+	failoverPrimaryData []byte,
+	secondaryData []byte,
+	queryData []byte,
+	clipboard kittyClipboardDelivery,
+	maxAttachSequence uint64,
+	outputGeneration uint64,
+) {
 	if len(primaryData) == 0 {
 		s.settleKittyClipboardDelivery(windowID, clipboard.tags, nil)
 		return
@@ -13308,7 +13379,7 @@ func (s *muxServer) writeAttachOutputIfActive(
 	s.attachMu.Lock()
 
 	s.mu.Lock()
-	if s.activeID != windowID {
+	if s.activeID != windowID || (expected != nil && (expected.closed || s.windowByIDLocked(windowID) != expected)) {
 		s.mu.Unlock()
 		s.attachMu.Unlock()
 		s.settleKittyClipboardDelivery(windowID, clipboard.tags, nil)

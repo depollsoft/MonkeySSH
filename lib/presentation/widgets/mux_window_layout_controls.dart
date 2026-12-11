@@ -18,6 +18,12 @@ enum MuxWindowContextAction {
   /// Enter inline Arrange mode (or open the navigator in Arrange mode).
   arrange,
 
+  /// Promote a live terminal agent window in place to Native Chat.
+  openInNativeChat,
+
+  /// Demote a native ACP chat window in place to a resumed terminal CLI.
+  dropToTerminal,
+
   /// Close the window (with standard close confirmation).
   close,
 }
@@ -38,8 +44,15 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   required BuildContext context,
   required bool isPinned,
   Offset? globalPosition,
+  bool showPin = true,
   bool showArrange = true,
   bool pinMovesToTop = true,
+  bool showOpenInNativeChat = false,
+  bool canOpenInNativeChat = false,
+  String? openInNativeChatDisabledReason,
+  bool showDropToTerminal = false,
+  bool canDropToTerminal = false,
+  String? dropToTerminalDisabledReason,
 }) {
   final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
   final box = context.findRenderObject() as RenderBox?;
@@ -55,6 +68,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   final theme = Theme.of(context);
   final colorScheme = theme.colorScheme;
   final mutedColor = colorScheme.onSurfaceVariant;
+  final disabledColor = colorScheme.onSurface.withAlpha(110);
   final itemHeight = switch (theme.platform) {
     TargetPlatform.iOS || TargetPlatform.macOS => 44.0,
     _ => kMinInteractiveDimension,
@@ -62,28 +76,109 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   final pinLabel = isPinned
       ? 'Unpin'
       : (pinMovesToTop ? 'Pin to top' : 'Pin window');
+  final hasBridgeAction = showOpenInNativeChat || showDropToTerminal;
+  final hasLayoutAction = showPin || showArrange;
+
+  Widget buildBridgeItemContent({
+    required IconData icon,
+    required String label,
+    required bool enabled,
+    String? disabledReason,
+  }) => Row(
+    crossAxisAlignment: disabledReason != null && !enabled
+        ? CrossAxisAlignment.start
+        : CrossAxisAlignment.center,
+    children: [
+      Padding(
+        padding: EdgeInsets.only(
+          top: disabledReason != null && !enabled ? 2 : 0,
+        ),
+        child: Icon(
+          icon,
+          size: 16,
+          color: enabled ? colorScheme.primary : disabledColor,
+        ),
+      ),
+      const SizedBox(width: 10),
+      Expanded(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label,
+              style: enabled ? null : TextStyle(color: disabledColor),
+            ),
+            if (!enabled &&
+                disabledReason != null &&
+                disabledReason.trim().isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  disabledReason,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: mutedColor,
+                    fontSize: 11,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ],
+  );
 
   return showMenu<MuxWindowContextAction>(
     context: context,
     position: position,
     requestFocus: terminalOverlayRouteRequestFocus(context),
     items: [
-      PopupMenuItem<MuxWindowContextAction>(
-        key: const ValueKey('mux-window-menu-pin'),
-        value: MuxWindowContextAction.togglePin,
-        height: itemHeight,
-        child: Row(
-          children: [
-            Icon(
-              isPinned ? Icons.push_pin : Icons.push_pin_outlined,
-              size: 16,
-              color: mutedColor,
-            ),
-            const SizedBox(width: 10),
-            Text(pinLabel),
-          ],
+      if (showOpenInNativeChat)
+        PopupMenuItem<MuxWindowContextAction>(
+          key: const ValueKey('mux-window-menu-open-native-chat'),
+          value: MuxWindowContextAction.openInNativeChat,
+          enabled: canOpenInNativeChat,
+          height: canOpenInNativeChat ? itemHeight : itemHeight + 28,
+          child: buildBridgeItemContent(
+            icon: Icons.chat_bubble_outline_rounded,
+            label: 'Open in Native Chat',
+            enabled: canOpenInNativeChat,
+            disabledReason: openInNativeChatDisabledReason,
+          ),
         ),
-      ),
+      if (showDropToTerminal)
+        PopupMenuItem<MuxWindowContextAction>(
+          key: const ValueKey('mux-window-menu-drop-to-terminal'),
+          value: MuxWindowContextAction.dropToTerminal,
+          enabled: canDropToTerminal,
+          height: canDropToTerminal ? itemHeight : itemHeight + 28,
+          child: buildBridgeItemContent(
+            icon: Icons.terminal_rounded,
+            label: 'Drop to Terminal',
+            enabled: canDropToTerminal,
+            disabledReason: dropToTerminalDisabledReason,
+          ),
+        ),
+      if (hasBridgeAction && hasLayoutAction) const PopupMenuDivider(height: 8),
+      if (showPin)
+        PopupMenuItem<MuxWindowContextAction>(
+          key: const ValueKey('mux-window-menu-pin'),
+          value: MuxWindowContextAction.togglePin,
+          height: itemHeight,
+          child: Row(
+            children: [
+              Icon(
+                isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                size: 16,
+                color: mutedColor,
+              ),
+              const SizedBox(width: 10),
+              Text(pinLabel),
+            ],
+          ),
+        ),
       if (showArrange)
         PopupMenuItem<MuxWindowContextAction>(
           key: const ValueKey('mux-window-menu-arrange'),
@@ -97,7 +192,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
             ],
           ),
         ),
-      const PopupMenuDivider(height: 8),
+      if (hasBridgeAction || hasLayoutAction) const PopupMenuDivider(height: 8),
       PopupMenuItem<MuxWindowContextAction>(
         key: const ValueKey('mux-window-menu-close'),
         value: MuxWindowContextAction.close,

@@ -13,6 +13,7 @@ import '../models/agent_launch_preset.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import '../models/remote_multiplexer.dart';
 import '../models/terminal_backend.dart';
+import '../models/terminal_chat_bridge.dart';
 import '../models/terminal_program_status.dart';
 import '../models/terminal_progress.dart';
 import '../models/terminal_theme.dart';
@@ -108,6 +109,11 @@ bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
 /// terminal window restarts (`restart_window`) and in-place ACP bridge
 /// replacement (`replaceBridgeId` on `start_acp_bridge`).
 const monkeyMuxWindowRestartCapability = 'window-restart';
+
+/// Capability advertised by MonkeyMux servers that support atomic in-place
+/// terminal-to-native-chat promotion (`promote_window_to_acp`) and native-chat
+/// demotion (`demote_acp_window_to_terminal`) preserving the `@N` window ID.
+const monkeyMuxWindowPromoteDemoteCapability = 'window-promote-demote-v1';
 
 /// Maximum per-command timeout accepted by MonkeyMux `run_command`.
 const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
@@ -298,6 +304,11 @@ class MonkeyMuxServerStatus {
   /// bridge replacements.
   bool get supportsWindowRestart =>
       capabilities.contains(monkeyMuxWindowRestartCapability);
+
+  /// Whether the server supports atomic in-place terminal <-> native ACP
+  /// promote and demote.
+  bool get supportsWindowPromoteDemote =>
+      capabilities.contains(monkeyMuxWindowPromoteDemoteCapability);
 
   /// Whether the server supports `pin_window`, `move_window`, and structural
   /// `orderRevision` tracking.
@@ -2078,6 +2089,174 @@ class MonkeyMuxService
           ?.supportsWindowRestart ??
       false;
 
+  /// Whether the running MonkeyMux server for [sessionName] advertises atomic
+  /// in-place terminal <-> native ACP promote and demote.
+  bool supportsWindowPromoteDemote(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.serverStatus
+          ?.supportsWindowPromoteDemote ??
+      false;
+
+  /// Gracefully stops a live CLI agent running in [windowId] and adopts its
+  /// verified exact session identity into a persistent native ACP bridge in
+  /// place, preserving `@N`, order, pin state, and `cwd`.
+  Future<MonkeyMuxWindowPromoteResult> promoteWindowToAcp(
+    SshSession session,
+    String sessionName, {
+    required String windowId,
+    required String providerId,
+    required String provider,
+    required String command,
+    String? cwd,
+    bool? orchestratorMcp,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+        'Open in Native Chat is not available in demo mode.',
+      );
+    }
+    final normalizedWindowId = windowId.trim();
+    if (normalizedWindowId.isEmpty) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
+        'Missing target window identifier.',
+      );
+    }
+    if (workspaceName(session) != sessionName) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'Promoting a terminal window requires an active MonkeyMux workspace.',
+      );
+    }
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final observer = _resolveObserver(session, sessionName, key);
+    final status = await observer.ensureConnectionStatus();
+    if (observer.isDisposed ||
+        !observer.isControlChannelReady ||
+        !identical(_states[key]?.observer, observer) ||
+        workspaceName(session) != sessionName) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'Promoting a terminal window requires an active MonkeyMux workspace.',
+      );
+    }
+    if (!(status?.supportsWindowPromoteDemote ?? false)) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+        'Update the MonkeyMux helper on this host to switch sessions in place.',
+      );
+    }
+    final trimmedCwd = cwd?.trim();
+    final response = await observer.runCommand({
+      'type': 'promote_window_to_acp',
+      'windowId': normalizedWindowId,
+      'providerId': providerId,
+      'provider': provider,
+      'command': command,
+      if (trimmedCwd != null && trimmedCwd.isNotEmpty) 'cwd': trimmedCwd,
+      'orchestratorMcp': ?orchestratorMcp,
+    }, priority: priority);
+    final rawData = response.data?.trim();
+    String? bridgeId;
+    String? promotedWindowId;
+    if (rawData != null && rawData.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawData);
+        if (decoded is Map<String, Object?>) {
+          bridgeId = (decoded['bridgeId'] as String?)?.trim();
+          promotedWindowId = (decoded['windowId'] as String?)?.trim();
+        }
+      } on FormatException {
+        bridgeId = null;
+      }
+    }
+    bridgeId ??= response.window?.nativeAcpBridgeId?.trim();
+    promotedWindowId ??= response.window?.id?.trim() ?? normalizedWindowId;
+    final agentTool = response.agentTool?.trim() ?? '';
+    final agentSessionId = response.agentSessionId?.trim() ?? '';
+    if (bridgeId == null ||
+        !isValidMonkeyMuxAcpBridgeId(bridgeId) ||
+        agentTool.isEmpty ||
+        agentSessionId.isEmpty) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperProcess,
+        'MonkeyMux did not return a valid promoted ACP bridge.',
+      );
+    }
+    return MonkeyMuxWindowPromoteResult(
+      bridgeId: bridgeId,
+      windowId: promotedWindowId,
+      agentTool: agentTool,
+      agentSessionId: agentSessionId,
+      window: response.window,
+    );
+  }
+
+  /// Stops an active native ACP chat window and relaunches its backing CLI
+  /// resumed to the exact session ID in place, preserving `@N`, order, pin
+  /// state, and `cwd`.
+  Future<TmuxWindow?> demoteAcpWindowToTerminal(
+    SshSession session,
+    String sessionName, {
+    required String windowId,
+    String? agentTool,
+    String? agentSessionId,
+    bool startInYoloMode = false,
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    if (isAppReviewDemoSession(session)) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+        'Drop to Terminal is not available in demo mode.',
+      );
+    }
+    final normalizedWindowId = windowId.trim();
+    if (normalizedWindowId.isEmpty) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
+        'Missing target window identifier.',
+      );
+    }
+    if (workspaceName(session) != sessionName) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'Dropping to a terminal requires an active MonkeyMux workspace.',
+      );
+    }
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final observer = _resolveObserver(session, sessionName, key);
+    final status = await observer.ensureConnectionStatus();
+    if (observer.isDisposed ||
+        !observer.isControlChannelReady ||
+        !identical(_states[key]?.observer, observer) ||
+        workspaceName(session) != sessionName) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'Dropping to a terminal requires an active MonkeyMux workspace.',
+      );
+    }
+    if (!(status?.supportsWindowPromoteDemote ?? false)) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
+        'Update the MonkeyMux helper on this host to drop to a terminal.',
+      );
+    }
+    final trimmedTool = agentTool?.trim();
+    final trimmedSessionId = agentSessionId?.trim();
+    final response = await observer.runCommand({
+      'type': 'demote_acp_window_to_terminal',
+      'windowId': normalizedWindowId,
+      if (trimmedTool != null && trimmedTool.isNotEmpty)
+        'agentTool': trimmedTool,
+      if (trimmedSessionId != null && trimmedSessionId.isNotEmpty)
+        'agentSessionId': trimmedSessionId,
+      if (startInYoloMode) 'startInYoloMode': true,
+    }, priority: priority);
+    return response.window;
+  }
+
   /// Restarts a resumable terminal window in place so it launches the
   /// currently installed version of its agent and resumes its session.
   Future<TmuxWindow?> restartWindow(
@@ -3418,6 +3597,8 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
   }
   return request['type'] == 'start_acp_bridge' ||
           request['type'] == 'restart_window' ||
+          request['type'] == 'promote_window_to_acp' ||
+          request['type'] == 'demote_acp_window_to_terminal' ||
           request['type'] == 'push_test'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
@@ -4035,7 +4216,9 @@ class _MonkeyMuxWindowChangeObserver {
     final isAsyncServerCommand =
         requestType == 'run_command' ||
         requestType == 'start_acp_bridge' ||
-        requestType == 'restart_window';
+        requestType == 'restart_window' ||
+        requestType == 'promote_window_to_acp' ||
+        requestType == 'demote_acp_window_to_terminal';
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
@@ -4441,6 +4624,8 @@ class _MonkeyMuxControlResponse {
     this.pushEvents,
     this.stream,
     this.bytes,
+    this.agentTool,
+    this.agentSessionId,
   });
 
   factory _MonkeyMuxControlResponse.fromJson(Map<String, Object?> json) =>
@@ -4499,6 +4684,8 @@ class _MonkeyMuxControlResponse {
         },
         stream: json['stream'] as String?,
         bytes: json['bytes'] as int?,
+        agentTool: trimmedOrNull(json['agentTool'] as String?),
+        agentSessionId: trimmedOrNull(json['agentSessionId'] as String?),
       );
 
   static _MonkeyMuxControlResponse? tryParse(String line) {
@@ -4540,6 +4727,8 @@ class _MonkeyMuxControlResponse {
   final List<String>? pushEvents;
   final String? stream;
   final int? bytes;
+  final String? agentTool;
+  final String? agentSessionId;
 
   bool get isError => status == 'error' || type == 'error';
 
@@ -4575,6 +4764,8 @@ class _MonkeyMuxControlResponse {
     pushEvents: pushEvents,
     stream: stream,
     bytes: bytes,
+    agentTool: agentTool,
+    agentSessionId: agentSessionId,
   );
 }
 

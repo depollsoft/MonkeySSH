@@ -425,6 +425,18 @@ void registerDomainServicesMonkeymuxServiceTests() {
         );
         expect(
           monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
+            'type': 'promote_window_to_acp',
+          }),
+          const Duration(seconds: 25),
+        );
+        expect(
+          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
+            'type': 'demote_acp_window_to_terminal',
+          }),
+          const Duration(seconds: 25),
+        );
+        expect(
+          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
             'type': 'list_windows',
           }),
           const Duration(seconds: 10),

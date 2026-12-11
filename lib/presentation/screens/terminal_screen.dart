@@ -49,6 +49,8 @@ import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/snippet_variables.dart';
 import '../../domain/models/terminal_capability_hint.dart';
+import '../../domain/models/terminal_chat_bridge.dart';
+import '../../domain/models/terminal_command_block_escalation.dart';
 import '../../domain/models/terminal_program_status.dart';
 import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
@@ -56,6 +58,7 @@ import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
+import '../../domain/services/acp_pending_draft_service.dart';
 import '../../domain/services/acp_provider_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
@@ -95,6 +98,7 @@ import '../../domain/services/ssh_error_policy.dart';
 import '../../domain/services/ssh_exec_queue.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
+import '../../domain/services/terminal_command_mark_tracker.dart';
 import '../../domain/services/terminal_connection_backend_service.dart';
 import '../../domain/services/terminal_hyperlink_tracker.dart';
 import '../../domain/services/terminal_notification.dart';
@@ -147,6 +151,8 @@ import '../widgets/premium_badge.dart';
 import '../widgets/snippet_key_sender.dart';
 import '../widgets/system_bottom_inset.dart';
 import '../widgets/system_vertical_bar.dart';
+import '../widgets/terminal_command_blocks_sheet.dart';
+import '../widgets/terminal_command_gutter.dart';
 import '../widgets/terminal_key_input.dart';
 import '../widgets/terminal_menu_style.dart';
 import '../widgets/terminal_overflow_submenu_button.dart';
@@ -1706,6 +1712,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool destructive = false,
     bool showStatusDot = false,
     bool showProBadge = false,
+    String? subtitle,
   }) => MenuItemButton(
     style: TerminalMenuStyles.overflowItemButtonStyle(
       context,
@@ -1723,7 +1730,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
     trailingIcon: showProBadge ? const PremiumBadge() : null,
     onPressed: enabled ? () => unawaited(_handleMenuAction(action)) : null,
-    child: Text(label),
+    child: subtitle == null || subtitle.trim().isEmpty
+        ? Text(label)
+        : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label),
+              Text(
+                subtitle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 11,
+                ),
+              ),
+            ],
+          ),
   );
 
   /// A menu entry standing in for a bar control the system vertical bar had
@@ -1877,12 +1901,74 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
   ];
 
+  TmuxWindow? get _activeNativeAcpMuxWindow {
+    final bridgeId = _activeNativeAcpSessionKey?.bridgeId.trim();
+    if (bridgeId == null || bridgeId.isEmpty) return null;
+    for (final window in _terminalMuxWindows) {
+      if (window.nativeAcpBridgeId == bridgeId) {
+        return window;
+      }
+    }
+    return null;
+  }
+
+  bool get _serverSupportsWindowPromoteDemote {
+    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) return false;
+    final session = _activeSession();
+    final sessionName = _tmuxSessionName ?? session?.remoteMuxSessionName;
+    if (session == null || sessionName == null || sessionName.trim().isEmpty) {
+      return false;
+    }
+    return _monkeyMuxService.supportsWindowPromoteDemote(
+      session,
+      sessionName.trim(),
+    );
+  }
+
+  TerminalPromoteEligibility get _activeTerminalPromoteEligibility {
+    final session = _activeSession();
+    final window = _activeTerminalMuxWindow;
+    if (session == null || window == null) {
+      return const TerminalPromoteEligibility.hidden();
+    }
+    return evaluateTerminalPromoteEligibility(
+      window: window,
+      isMonkeyMux: _activeMuxBackend == RemoteMuxBackend.monkeyMux,
+      serverSupportsPromoteDemote: _serverSupportsWindowPromoteDemote,
+    );
+  }
+
+  TerminalDemoteEligibility get _activeNativeDemoteEligibility {
+    final window = _activeNativeAcpMuxWindow;
+    if (window == null) {
+      return const TerminalDemoteEligibility.hidden();
+    }
+    return evaluateTerminalDemoteEligibility(
+      window: window,
+      session: _activeNativeAcpSessionState,
+      isMonkeyMux: _activeMuxBackend == RemoteMuxBackend.monkeyMux,
+      serverSupportsPromoteDemote: _serverSupportsWindowPromoteDemote,
+    );
+  }
+
   List<Widget> _terminalNativeChatMenuItems({
     required BuildContext context,
     required bool isMobile,
   }) {
     final sessionState = _activeNativeAcpSessionState;
+    final demoteEligibility = _activeNativeDemoteEligibility;
     final lifecycleItems = <Widget>[
+      if (demoteEligibility.showAction)
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.terminal_rounded,
+          label: 'Drop to Terminal',
+          action: 'drop_to_terminal',
+          enabled: demoteEligibility.canDemote,
+          subtitle: demoteEligibility.canDemote
+              ? null
+              : demoteEligibility.disabledReason,
+        ),
       if (_activeNativeAcpSessionResumesStoredSessions)
         _terminalOverflowMenuItem(
           context: context,
@@ -10046,6 +10132,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _offerClosedWindowWorktreeRemoval(session, closingWindow),
             );
           }
+        case TmuxPromoteWindowToAcpAction(:final window):
+          await _promoteTerminalWindowToNativeChat(session, window);
+        case TmuxDemoteAcpWindowToTerminalAction(
+          :final window,
+          session: final nativeSession,
+        ):
+          await _demoteNativeAcpWindowToTerminal(
+            session,
+            window,
+            nativeSession: nativeSession,
+          );
       }
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
@@ -10275,6 +10372,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // from the MonkeyMux new-window menu already supplies its provider and
     // should launch immediately, exactly like a terminal mux window.
     if (providerId == null) {
+      if (!mounted) return;
       final launch = await showAcpNewSessionSheet(
         context,
         initialHostId: session.hostId,
@@ -11763,12 +11861,307 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  Future<void> _promoteTerminalWindowToNativeChat(
+    SshSession session,
+    TmuxWindow window,
+  ) async {
+    final sessionName = _tmuxSessionName ?? session.remoteMuxSessionName;
+    final windowId = window.id?.trim();
+    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux ||
+        sessionName == null ||
+        sessionName.trim().isEmpty ||
+        windowId == null ||
+        windowId.isEmpty) {
+      return;
+    }
+    final eligibility = evaluateTerminalPromoteEligibility(
+      window: window,
+      isMonkeyMux: true,
+      serverSupportsPromoteDemote: _monkeyMuxService
+          .supportsWindowPromoteDemote(session, sessionName.trim()),
+    );
+    if (!eligibility.canPromote || eligibility.builtinProviderId == null) {
+      if (mounted && eligibility.disabledReason != null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(eligibility.disabledReason!)));
+      }
+      return;
+    }
+
+    final providerId = eligibility.builtinProviderId!;
+    final tool = eligibility.tool!;
+    final cwd = window.currentPath?.trim().isNotEmpty ?? false
+        ? window.currentPath!.trim()
+        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+
+    final adapterLaunch = await _resolveNativeAdapterLaunch(
+      session,
+      providerId,
+    );
+    if (!mounted || adapterLaunch == null || adapterLaunch.terminal) {
+      return;
+    }
+
+    final launchGeneration = ++_nativeAcpLaunchGeneration;
+    final navigationGeneration = _beginNativeAcpNavigation();
+    final launchLabel =
+        _nativeProfileDisplayLabel(providerId, adapterLaunch.profile) ??
+        tool.label;
+    _beginNativeAcpLaunch(
+      session,
+      _NativeAcpLaunchState(
+        generation: launchGeneration,
+        navigationGeneration: navigationGeneration,
+        providerId: providerId,
+        providerLabel: launchLabel,
+        phase: _NativeAcpLaunchPhase.startingSession,
+        resuming: true,
+        startedAt: DateTime.now(),
+      ),
+    );
+    final manager = ref.read(acpSessionManagerProvider);
+    final stopwatch = Stopwatch()..start();
+    DiagnosticsLogService.instance.info(
+      'terminal_chat_bridge',
+      'promote_started',
+      fields: {'connectionId': session.connectionId, 'tool': tool.name},
+    );
+
+    AcpSessionKey? publishedKey;
+    final handedOff = Completer<void>();
+    void handOff(AcpSessionKey key) {
+      publishedKey = key;
+      _handOffNativeAcpLaunch(session, key, launchGeneration: launchGeneration);
+      if (!handedOff.isCompleted) handedOff.complete();
+    }
+
+    final settle = _nativeAcpLaunchSettler();
+    final hasProviderSignIn = acpTerminalAuthCommandFor(providerId) != null;
+    final providerLabel =
+        _nativeProfileDisplayLabel(providerId, adapterLaunch.profile) ??
+        acpBuiltinProviderForId(providerId)?.label ??
+        tool.label;
+    var providerCommandRequested = false;
+
+    Future<AcpSessionLaunchResult> runPromote({
+      List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    }) {
+      providerCommandRequested = false;
+      final chooseAuth = acpAuthenticationChooser(
+        context,
+        offerProviderCommand: hasProviderSignIn,
+        onProviderCommand: () => providerCommandRequested = true,
+      );
+      return manager.promoteTerminalWindowToSession(
+        hostId: session.hostId,
+        connectionId: session.connectionId,
+        windowId: windowId,
+        providerId: providerId,
+        cwd: cwd,
+        confirmInstall: (request) =>
+            confirmAcpMonkeyMuxInstall(context, request),
+        chooseAuthentication: chooseAuth,
+        launchCommandOverride: adapterLaunch.override,
+        providerLabelOverride: _nativeProfileDisplayLabel(
+          providerId,
+          adapterLaunch.profile,
+        ),
+        autoApprovePermissions: _startClisInYoloMode,
+        replace: replace,
+        onSessionPublished: handOff,
+      );
+    }
+
+    try {
+      final result = await runAcpLaunchWithConcurrencyResolution(
+        context,
+        ref,
+        launch: (replace) => runPromote(replace: replace),
+      );
+      if (result == null) {
+        return;
+      }
+      if (publishedKey case final published?) {
+        settle(published, result);
+        DiagnosticsLogService.instance.info(
+          'terminal_chat_bridge',
+          'promote_completed',
+          fields: {
+            'connectionId': session.connectionId,
+            'tool': tool.name,
+            'durationMs': stopwatch.elapsedMilliseconds,
+            'started': result is AcpSessionLaunchStarted,
+          },
+        );
+        return;
+      }
+      if (!mounted) return;
+      switch (result) {
+        case AcpSessionLaunchStarted(:final key):
+          _openNativeAcpSession(key);
+          DiagnosticsLogService.instance.info(
+            'terminal_chat_bridge',
+            'promote_completed',
+            fields: {
+              'connectionId': session.connectionId,
+              'tool': tool.name,
+              'durationMs': stopwatch.elapsedMilliseconds,
+              'started': true,
+            },
+          );
+        case AcpSessionLaunchFailed(:final error):
+          DiagnosticsLogService.instance.warning(
+            'terminal_chat_bridge',
+            'promote_failed',
+            fields: {
+              'connectionId': session.connectionId,
+              'tool': tool.name,
+              'durationMs': stopwatch.elapsedMilliseconds,
+              'errorKind': error.kind.name,
+            },
+          );
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                providerCommandRequested
+                    ? 'Sign in to $providerLabel and try again.'
+                    : error.message,
+              ),
+            ),
+          );
+        case AcpSessionLaunchBlocked():
+          break;
+      }
+    } finally {
+      _nativeAcpPendingNavigationGenerations.remove(navigationGeneration);
+      _finishNativeAcpLaunch(session, launchGeneration);
+      await _retryPendingNativeAcpCloseRecovery();
+    }
+  }
+
+  Future<void> _demoteNativeAcpWindowToTerminal(
+    SshSession session,
+    TmuxWindow window, {
+    AcpSessionState? nativeSession,
+  }) async {
+    final sessionName = _tmuxSessionName ?? session.remoteMuxSessionName;
+    final windowId = window.id?.trim();
+    final bridgeId = window.nativeAcpBridgeId?.trim();
+    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux ||
+        sessionName == null ||
+        sessionName.trim().isEmpty ||
+        windowId == null ||
+        windowId.isEmpty ||
+        bridgeId == null ||
+        bridgeId.isEmpty) {
+      return;
+    }
+    final manager = ref.read(acpSessionManagerProvider);
+    final trackedSession =
+        nativeSession ??
+        manager.state.sessions
+            .where(
+              (candidate) =>
+                  candidate.key.hostId == session.hostId &&
+                  candidate.key.bridgeId == bridgeId,
+            )
+            .firstOrNull;
+    final eligibility = evaluateTerminalDemoteEligibility(
+      window: window,
+      session: trackedSession,
+      isMonkeyMux: true,
+      serverSupportsPromoteDemote: _monkeyMuxService
+          .supportsWindowPromoteDemote(session, sessionName.trim()),
+    );
+    if (!eligibility.canDemote) {
+      if (mounted && eligibility.disabledReason != null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(eligibility.disabledReason!)));
+      }
+      return;
+    }
+
+    final stopwatch = Stopwatch()..start();
+    DiagnosticsLogService.instance.info(
+      'terminal_chat_bridge',
+      'demote_started',
+      fields: {
+        'connectionId': session.connectionId,
+        'tool': eligibility.tool?.name,
+      },
+    );
+    final closingKeys = manager.state.sessions
+        .where(
+          (candidate) =>
+              candidate.key.hostId == session.hostId &&
+              candidate.key.bridgeId == bridgeId,
+        )
+        .map((candidate) => candidate.key)
+        .toList(growable: false);
+    final keepOpen = manager.closingMuxWindow(
+      hostId: session.hostId,
+      bridgeId: bridgeId,
+    );
+    try {
+      await _monkeyMuxService.demoteAcpWindowToTerminal(
+        session,
+        sessionName.trim(),
+        windowId: windowId,
+        agentTool: eligibility.wireToolId,
+        agentSessionId: eligibility.acpSessionId ?? eligibility.sessionId,
+        startInYoloMode: _startClisInYoloMode,
+      );
+    } on Object catch (error) {
+      keepOpen();
+      DiagnosticsLogService.instance.warning(
+        'terminal_chat_bridge',
+        'demote_failed',
+        fields: {
+          'connectionId': session.connectionId,
+          'tool': eligibility.tool?.name,
+          'durationMs': stopwatch.elapsedMilliseconds,
+          'errorType': error.runtimeType,
+        },
+      );
+      if (mounted) {
+        final message = error is MonkeyMuxAcpBridgeException
+            ? error.message
+            : 'Unable to drop this chat to a terminal. Try again.';
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+      }
+      return;
+    }
+
+    await manager.releaseSessionsForClosingMuxWindow(
+      hostId: session.hostId,
+      bridgeId: bridgeId,
+    );
+    for (final key in closingKeys) {
+      _nativeAcpScrollStates.remove(key.value);
+    }
+    if (mounted && _activeNativeAcpSessionKey?.bridgeId == bridgeId) {
+      _showTerminalViewport();
+    }
+    DiagnosticsLogService.instance.info(
+      'terminal_chat_bridge',
+      'demote_completed',
+      fields: {
+        'connectionId': session.connectionId,
+        'tool': eligibility.tool?.name,
+        'durationMs': stopwatch.elapsedMilliseconds,
+      },
+    );
+  }
+
   void _showTmuxActionFailure(Object error, TmuxNavigatorAction action) {
     if (!mounted) return;
     final isAcpAction =
         action is TmuxNewAcpSessionAction ||
         action is TmuxOpenAcpSessionAction ||
-        action is TmuxCloseAcpSessionAction;
+        action is TmuxCloseAcpSessionAction ||
+        action is TmuxPromoteWindowToAcpAction ||
+        action is TmuxDemoteAcpWindowToTerminalAction;
     final message = switch (error) {
       TimeoutException() when isAcpAction =>
         'Timed out waiting for the native agent. Reconnect and try again.',
@@ -13297,8 +13690,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ),
     ];
 
-    return chipLabels
-        .map(
+    final chips = chipLabels
+        .map<Widget>(
           (chip) => _TerminalStatusChip(
             icon: chip.icon,
             label: chip.label,
@@ -13306,7 +13699,52 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             colorScheme: theme.colorScheme,
           ),
         )
-        .toList(growable: false);
+        .toList();
+    final commandSession =
+        _sessionController.observedSession ?? _activeSession();
+    final latestBlock = !_isUsingAltBuffer && commandSession != null
+        ? commandSession.terminalCommandMarkTracker.latestCommandBlock(
+            fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+            includeOutput: false,
+          )
+        : null;
+    if (latestBlock != null) {
+      final isError = latestBlock.hasFailed;
+      final label = isError
+          ? 'Fix exit ${latestBlock.exitCode}'
+          : 'Last command';
+      chips.add(
+        Tooltip(
+          message: isError
+              ? 'Inspect last failed command or fix with Agent'
+              : 'Inspect last command block',
+          child: ActionChip(
+            key: const ValueKey('terminal-last-command-chip'),
+            visualDensity: VisualDensity.compact,
+            avatar: Icon(
+              isError ? Icons.auto_fix_high_rounded : Icons.terminal_rounded,
+              size: 14,
+              color: isError
+                  ? theme.colorScheme.onErrorContainer
+                  : theme.colorScheme.primary,
+            ),
+            backgroundColor: isError
+                ? theme.colorScheme.errorContainer
+                : theme.colorScheme.surfaceContainerHighest,
+            label: Text(
+              label,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: isError
+                    ? theme.colorScheme.onErrorContainer
+                    : theme.colorScheme.onSurface,
+              ),
+            ),
+            onPressed: () => unawaited(_openCommandBlockActions(latestBlock)),
+          ),
+        ),
+      );
+    }
+    return chips;
   }
 
   Widget _buildTerminalAppBarTitle({
@@ -13448,13 +13886,38 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           'terminal',
           first: railOverflowMenuItems.isEmpty,
         ),
+        if (_activeTerminalPromoteEligibility.showAction)
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.chat_bubble_outline_rounded,
+            label: 'Open in Native Chat',
+            action: 'open_in_native_chat',
+            enabled: _activeTerminalPromoteEligibility.canPromote,
+            subtitle: _activeTerminalPromoteEligibility.canPromote
+                ? null
+                : _activeTerminalPromoteEligibility.disabledReason,
+          ),
         _terminalOverflowMenuItem(
           context: context,
           icon: Icons.search_rounded,
           label: 'Find',
           action: 'find_in_scrollback',
         ),
-        if (commandMarkCount > 0)
+        if (commandMarkCount > 0) ...[
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.terminal_rounded,
+            label: 'Last command',
+            action: 'last_command',
+          ),
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.view_list_rounded,
+            label: commandMarkCount == 1
+                ? 'Command blocks'
+                : 'Command blocks ($commandMarkCount)',
+            action: 'command_blocks',
+          ),
           _terminalOverflowMenuItem(
             context: context,
             icon: Icons.history_rounded,
@@ -13463,6 +13926,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 : 'Previous command ($commandMarkCount)',
             action: 'previous_command',
           ),
+        ],
         _terminalOverflowMenuItem(
           context: context,
           icon: Icons.code_rounded,
@@ -15411,6 +15875,34 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
 
+    final commandBlockSession =
+        _sessionController.observedSession ?? _activeSession();
+    final visibleCommandBlocks =
+        !_isUsingAltBuffer && commandBlockSession != null
+        ? commandBlockSession.terminalCommandMarkTracker.commandBlocks(
+            fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+            includeCommand: false,
+            includeOutput: false,
+          )
+        : const <TerminalCommandBlock>[];
+    if (visibleCommandBlocks.isNotEmpty) {
+      terminalView = Stack(
+        fit: StackFit.expand,
+        children: [
+          terminalView,
+          TerminalCommandGutterOverlay(
+            blocks: visibleCommandBlocks,
+            scrollController: _terminalScrollController,
+            lineHeightResolver: () =>
+                _terminalViewKey.currentState?.renderTerminal.lineHeight,
+            topPadding: terminalViewportPadding.top,
+            onSelectBlock: (block) =>
+                unawaited(_openCommandBlockActions(block)),
+          ),
+        ],
+      );
+    }
+
     terminalView = _wrapTerminalShellCompletionOverlay(
       terminalView,
       theme: theme,
@@ -15744,6 +16236,408 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       });
     }
     return paneDirectory;
+  }
+
+  String? get _currentTerminalPaneWorkingDirectory {
+    final muxPath = _activeTerminalMuxWindow?.currentPath?.trim();
+    if (muxPath != null && muxPath.isNotEmpty) return muxPath;
+    final shellPath = _workingDirectoryPath?.trim();
+    if (shellPath != null && shellPath.isNotEmpty) return shellPath;
+    final hostPath = _host?.tmuxWorkingDirectory?.trim();
+    if (hostPath != null && hostPath.isNotEmpty) return hostPath;
+    return null;
+  }
+
+  Future<void> _scrollToCommandBlock(TerminalCommandBlock block) async {
+    final viewState = _terminalViewKey.currentState;
+    if (viewState == null || !_terminalScrollController.hasClients) return;
+    final lineHeight = viewState.renderTerminal.lineHeight;
+    if (!lineHeight.isFinite || lineHeight <= 0) return;
+    final position = _terminalScrollController.position;
+    final targetOffset = (block.startRow * lineHeight).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    _isNavigatingCommandMarks = true;
+    try {
+      await _terminalScrollController.animateTo(
+        targetOffset,
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOutCubic,
+      );
+    } finally {
+      _isNavigatingCommandMarks = false;
+    }
+  }
+
+  Future<void> _openLastCommandBlockActions() async {
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null) return;
+    final block = session.terminalCommandMarkTracker.latestCommandBlock(
+      fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+    );
+    if (block == null) return;
+    await _openCommandBlockActions(block);
+  }
+
+  Future<void> _openCommandBlocksList() async {
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null) return;
+    final blocks = session.terminalCommandMarkTracker.commandBlocks(
+      fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+    );
+    if (blocks.isEmpty) return;
+    final selected = await showTerminalCommandBlocksListSheet(
+      context,
+      blocks: blocks,
+    );
+    if (!mounted || selected == null) return;
+    await _openCommandBlockActions(selected);
+  }
+
+  bool _isReadyForShellRerun() {
+    if (_readCurrentConnectionState() != SshConnectionState.connected ||
+        _isRestartingActiveTerminalWindow ||
+        _isUsingAltBuffer) {
+      return false;
+    }
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null) return false;
+    return session.terminalCommandMarkTracker.isAtIdlePrompt;
+  }
+
+  bool _matchesCommandBlockOrigin({
+    required int? originConnectionId,
+    required int? originGeneration,
+    required int originMuxWindowGeneration,
+  }) {
+    if (originConnectionId == null || originGeneration == null) return false;
+    if (_muxWindowChangeGeneration != originMuxWindowGeneration) return false;
+    final current = _sessionController.observedSession ?? _activeSession();
+    return current != null &&
+        current.connectionId == originConnectionId &&
+        current.terminalCommandMarkTracker.generation == originGeneration;
+  }
+
+  TerminalCommandBlock? _resolveFreshCommandBlock(
+    TerminalCommandBlock block, {
+    required int? originConnectionId,
+    required int? originGeneration,
+    required int originMuxWindowGeneration,
+  }) {
+    if (!_matchesCommandBlockOrigin(
+      originConnectionId: originConnectionId,
+      originGeneration: originGeneration,
+      originMuxWindowGeneration: originMuxWindowGeneration,
+    )) {
+      return null;
+    }
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null) return null;
+    return session.terminalCommandMarkTracker.blockById(
+      block.id,
+      fallbackWorkingDirectory: _currentTerminalPaneWorkingDirectory,
+    );
+  }
+
+  Future<void> _openCommandBlockActions(TerminalCommandBlock block) async {
+    final originSession =
+        _sessionController.observedSession ?? _activeSession();
+    final originConnectionId = originSession?.connectionId;
+    final originGeneration =
+        originSession?.terminalCommandMarkTracker.generation;
+    final originMuxWindowGeneration = _muxWindowChangeGeneration;
+    final freshBlock =
+        _resolveFreshCommandBlock(
+          block,
+          originConnectionId: originConnectionId,
+          originGeneration: originGeneration,
+          originMuxWindowGeneration: originMuxWindowGeneration,
+        ) ??
+        block;
+    final hasMultilineDraft =
+        originSession
+            ?.terminalCommandMarkTracker
+            .hasMultilinePendingPromptInput ??
+        false;
+    final shellReady = _isReadyForShellRerun();
+    final canRerun =
+        shellReady && !freshBlock.isCommandTruncated && !hasMultilineDraft;
+    final rerunDisabledReason = !shellReady
+        ? 'Wait for the shell prompt before rerunning'
+        : hasMultilineDraft
+        ? 'Clear or cancel the multiline input at the prompt first'
+        : null;
+    final action = await showTerminalCommandBlockActionSheet(
+      context,
+      block: freshBlock,
+      canRerun: canRerun,
+      rerunDisabledReason: rerunDisabledReason,
+      onJumpToBlock: () {
+        final target = _resolveFreshCommandBlock(
+          freshBlock,
+          originConnectionId: originConnectionId,
+          originGeneration: originGeneration,
+          originMuxWindowGeneration: originMuxWindowGeneration,
+        );
+        if (target != null) {
+          unawaited(_scrollToCommandBlock(target));
+        }
+      },
+    );
+    if (!mounted || action == null) return;
+    final resolvedBlock = _resolveFreshCommandBlock(
+      freshBlock,
+      originConnectionId: originConnectionId,
+      originGeneration: originGeneration,
+      originMuxWindowGeneration: originMuxWindowGeneration,
+    );
+    final latestBlock = resolvedBlock ?? freshBlock;
+    switch (action) {
+      case TerminalCommandBlockAction.copyOutput:
+        final payload = latestBlock.hasOutput
+            ? latestBlock.output
+            : latestBlock.command;
+        if (payload.isEmpty) return;
+        await Clipboard.setData(ClipboardData(text: payload));
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              latestBlock.hasOutput
+                  ? 'Copied command output'
+                  : 'Copied command to clipboard',
+            ),
+          ),
+        );
+      case TerminalCommandBlockAction.rerun:
+        if (resolvedBlock == null) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'The active terminal pane changed before rerunning.',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+        await _rerunCommandBlock(
+          resolvedBlock,
+          originConnectionId: originConnectionId,
+          originGeneration: originGeneration,
+          originMuxWindowGeneration: originMuxWindowGeneration,
+        );
+      case TerminalCommandBlockAction.saveAsSnippet:
+        if (!latestBlock.hasCommand) return;
+        await context.pushNamed<void>(
+          Routes.snippetAdd,
+          extra: buildSnippetPrefillFromTerminalSelection(latestBlock.command),
+        );
+      case TerminalCommandBlockAction.escalateToAgent:
+        await _escalateCommandBlockToAgent(latestBlock);
+    }
+  }
+
+  Future<void> _rerunCommandBlock(
+    TerminalCommandBlock block, {
+    required int? originConnectionId,
+    required int? originGeneration,
+    required int originMuxWindowGeneration,
+  }) async {
+    final command = block.command.trimRight();
+    if (command.trim().isEmpty) return;
+    if (block.isCommandTruncated) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Command was truncated and cannot be rerun safely.'),
+          ),
+        );
+      }
+      return;
+    }
+    if (!_matchesCommandBlockOrigin(
+      originConnectionId: originConnectionId,
+      originGeneration: originGeneration,
+      originMuxWindowGeneration: originMuxWindowGeneration,
+    )) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('The active terminal pane changed before rerunning.'),
+          ),
+        );
+      }
+      return;
+    }
+    final session = _sessionController.observedSession ?? _activeSession();
+    if (session == null || !_isReadyForShellRerun()) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Wait for the shell prompt before rerunning.'),
+          ),
+        );
+      }
+      return;
+    }
+    if (session.terminalCommandMarkTracker.hasMultilinePendingPromptInput) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Clear or cancel the multiline input at the shell prompt before '
+              'rerunning.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    final hasExistingInput =
+        session.terminalCommandMarkTracker.hasPendingPromptInput;
+    if (hasExistingInput) {
+      final replace = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Replace current input?'),
+          content: const Text(
+            'There is unfinished input at the shell prompt. Replace it and '
+            'rerun this command?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Replace & Rerun'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted ||
+          replace != true ||
+          !_matchesCommandBlockOrigin(
+            originConnectionId: originConnectionId,
+            originGeneration: originGeneration,
+            originMuxWindowGeneration: originMuxWindowGeneration,
+          ) ||
+          !_isReadyForShellRerun() ||
+          session.terminalCommandMarkTracker.hasMultilinePendingPromptInput) {
+        return;
+      }
+    }
+    _handleTerminalUserInput();
+    if (hasExistingInput) {
+      // Clear any existing prompt input before pasting so the rerun command
+      // does not concatenate onto unfinished text.
+      if (session.remoteIsWindows) {
+        _terminal.keyInput(TerminalKey.escape);
+      } else {
+        _terminal
+          ..keyInput(TerminalKey.keyE, ctrl: true)
+          ..keyInput(TerminalKey.keyU, ctrl: true);
+      }
+    }
+    _terminal
+      ..paste(command)
+      ..keyInput(TerminalKey.enter);
+    _terminalController.clearSelection();
+    _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
+    DiagnosticsLogService.instance.info(
+      'terminal.command_block',
+      'rerun',
+      fields: {
+        'connectionId': _connectionId,
+        'hasExitCode': block.exitCode != null,
+      },
+    );
+  }
+
+  Future<void> _escalateCommandBlockToAgent(TerminalCommandBlock block) async {
+    final session = _activeSession();
+    final hostId = session?.hostId ?? _host?.id ?? widget.hostId;
+    final paneCwd =
+        block.workingDirectory ?? _currentTerminalPaneWorkingDirectory;
+    final escalationContext = buildTerminalCommandEscalationContext(
+      block: block,
+      fallbackWorkingDirectory: paneCwd,
+    );
+    final manager = ref.read(acpSessionManagerProvider);
+    final activeHostSessions = manager.state.sessions
+        .where(
+          (candidate) =>
+              candidate.key.hostId == hostId && candidate.isOpenMuxWindow,
+        )
+        .toList(growable: false);
+    DiagnosticsLogService.instance.info(
+      'terminal.command_block',
+      'escalate_to_agent',
+      fields: {
+        'connectionId': session?.connectionId,
+        'failed': block.hasFailed,
+        'hasExitCode': block.exitCode != null,
+        'outputLines': block.outputLineCount,
+        'activeChatCount': activeHostSessions.length,
+      },
+    );
+
+    if (activeHostSessions.isNotEmpty) {
+      final target = await showTerminalEscalationTargetSheet(
+        context,
+        activeSessions: activeHostSessions,
+        preferredCwd: paneCwd,
+      );
+      if (!mounted || target == null) return;
+      switch (target) {
+        case TerminalEscalationExistingChat(:final sessionKey):
+          ref
+              .read(acpPendingComposerContextProvider.notifier)
+              .enqueue(sessionKey, escalationContext);
+          final matchingWindow = _terminalMuxWindows
+              .where(
+                (window) => window.nativeAcpBridgeId == sessionKey.bridgeId,
+              )
+              .firstOrNull;
+          if (matchingWindow != null && session != null) {
+            await _openServerOwnedNativeAcpWindow(
+              session,
+              windowIndex: matchingWindow.index,
+              windowId: matchingWindow.id,
+              bridgeId: matchingWindow.nativeAcpBridgeId!,
+              providerId: matchingWindow.nativeAcpProviderId!,
+              workingDirectory: matchingWindow.currentPath ?? paneCwd,
+              requestedSessionId: sessionKey.acpSessionId.isNotEmpty
+                  ? sessionKey.acpSessionId
+                  : null,
+            );
+          } else {
+            _openNativeAcpSession(sessionKey, allowWithoutMux: true);
+          }
+          return;
+        case TerminalEscalationNewChat():
+          break;
+      }
+    }
+
+    if (!mounted) return;
+    final launch = await showAcpNewSessionSheet(
+      context,
+      initialHostId: hostId,
+      initialWorkingDirectory: paneCwd,
+      lockHost: true,
+    );
+    if (!mounted || launch == null) return;
+    ref
+        .read(acpPendingComposerContextProvider.notifier)
+        .enqueue(launch.key, escalationContext);
+    _openNativeAcpSession(launch.key, allowWithoutMux: true);
+    final settle = _nativeAcpLaunchSettler();
+    unawaited(launch.outcome.then((result) => settle(launch.key, result)));
   }
 
   Future<void> _jumpToPreviousCommandMark() async {
@@ -16400,6 +17294,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       case 'sign_out_chat':
         _nativeChatActions.signOut();
         break;
+      case 'drop_to_terminal':
+        final session = _activeSession();
+        final window = _activeNativeAcpMuxWindow;
+        if (session != null && window != null) {
+          await _demoteNativeAcpWindowToTerminal(
+            session,
+            window,
+            nativeSession: _activeNativeAcpSessionState,
+          );
+        }
+        break;
+      case 'open_in_native_chat':
+        final session = _activeSession();
+        final window = _activeTerminalMuxWindow;
+        if (session != null && window != null) {
+          await _promoteTerminalWindowToNativeChat(session, window);
+        }
+        break;
       case 'snippets':
         await _showSnippetPicker();
         break;
@@ -16466,6 +17378,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'native_select':
         _toggleNativeSelectionMode();
+        break;
+      case 'last_command':
+        await _openLastCommandBlockActions();
+        break;
+      case 'command_blocks':
+        await _openCommandBlocksList();
         break;
       case 'previous_command':
         await _jumpToPreviousCommandMark();
