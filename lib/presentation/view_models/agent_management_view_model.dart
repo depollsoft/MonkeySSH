@@ -11,6 +11,22 @@ import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/ssh_service.dart';
 
+class _SessionRuntimeSyncState {
+  int revision = 0;
+  List<AgentRuntimeInfo>? latestRuntimes;
+
+  void record(List<AgentRuntimeInfo> runtimes) {
+    latestRuntimes = List.of(runtimes);
+    revision++;
+  }
+}
+
+final Expando<_SessionRuntimeSyncState> _sessionRuntimeSyncStates =
+    Expando<_SessionRuntimeSyncState>('agentManagementSessionSyncState');
+
+_SessionRuntimeSyncState _sessionSyncState(SshSession session) =>
+    _sessionRuntimeSyncStates[session] ??= _SessionRuntimeSyncState();
+
 class AgentManagementViewModel extends ChangeNotifier {
   AgentManagementViewModel({
     required this.session,
@@ -78,6 +94,7 @@ class AgentManagementViewModel extends ChangeNotifier {
     if (cached != null && _hasUsableRuntimes(cached.runtimes)) {
       runtimes = List.of(cached.runtimes);
       usage = Map.of(cached.usage);
+      _sessionSyncState(session()).latestRuntimes ??= List.of(cached.runtimes);
     } else {
       runtimes = [
         for (final definition in agentRuntimeDefinitions)
@@ -157,6 +174,9 @@ class AgentManagementViewModel extends ChangeNotifier {
         backgroundRefreshing = true;
       }
     });
+    if (_hasUsableRuntimes(merged)) {
+      _sessionSyncState(session()).latestRuntimes ??= List.of(merged);
+    }
   }
 
   void _subscribeDiscoveryProgress() {
@@ -312,10 +332,14 @@ class AgentManagementViewModel extends ChangeNotifier {
     if (refreshing || (busy && !afterAction)) return;
     final forceUsage = !afterAction && !automatic;
     final isBackground = automatic && _hasUsableRuntimes(runtimes);
+    final actionService = service();
+    final actionSession = session();
+    final syncState = _sessionSyncState(actionSession);
     if (forceUsage) {
-      service().invalidateResolvedPath(session());
+      actionService.invalidateResolvedPath(actionSession);
     }
     final generation = ++_refreshGeneration;
+    final probeSessionRevision = syncState.revision;
     _change(() {
       refreshing = !isBackground;
       backgroundRefreshing = isBackground;
@@ -330,8 +354,8 @@ class AgentManagementViewModel extends ChangeNotifier {
       }
     }
     try {
-      final runtimes = await service().refreshAll(
-        session(),
+      final runtimes = await actionService.refreshAll(
+        actionSession,
         onDiscovered: (discovered) {
           if (!mounted || generation != _refreshGeneration) return;
           final merged = _keepKnownVersions(discovered);
@@ -344,6 +368,15 @@ class AgentManagementViewModel extends ChangeNotifier {
         },
       );
       if (generation != _refreshGeneration) return;
+      if (syncState.revision != probeSessionRevision) {
+        if (mounted) {
+          final latest = syncState.latestRuntimes;
+          if (latest != null && _hasUsableRuntimes(latest)) {
+            _change(() => this.runtimes = List.of(latest));
+          }
+        }
+        return;
+      }
       final allFailed =
           runtimes.isNotEmpty &&
           runtimes.every(
@@ -351,6 +384,7 @@ class AgentManagementViewModel extends ChangeNotifier {
           );
       if (!mounted) {
         if (afterAction && runtimes.isNotEmpty && !allFailed) {
+          syncState.record(runtimes);
           this.runtimes = runtimes;
           onRuntimesRefreshed(runtimes);
           onProvidersRefreshed();
@@ -389,6 +423,9 @@ class AgentManagementViewModel extends ChangeNotifier {
           }
         });
         return;
+      }
+      if (runtimes.isNotEmpty && !allFailed) {
+        syncState.record(runtimes);
       }
       _change(() => this.runtimes = runtimes);
       onRuntimesRefreshed(runtimes);
@@ -509,7 +546,9 @@ class AgentManagementViewModel extends ChangeNotifier {
         var refreshedAfterAction = false;
         try {
           if (allVerified) {
-            onRuntimesRefreshed(runtimes);
+            final latest =
+                _sessionSyncState(actionSession).latestRuntimes ?? runtimes;
+            onRuntimesRefreshed(List.of(latest));
             onProvidersRefreshed();
             unawaited(_refreshUsage());
           } else {
@@ -528,16 +567,34 @@ class AgentManagementViewModel extends ChangeNotifier {
           _resumePendingDiscoveryIfNeeded();
         }
       } else if (anyUpdatedInPlace || anyUnverifiedSuccess) {
+        final latest =
+            _sessionSyncState(actionSession).latestRuntimes ?? runtimes;
         await _publishDismissedActionState(
           actionService: actionService,
           actionSession: actionSession,
           anyUpdatedInPlace: anyUpdatedInPlace,
-          needsProbe: anyUnverifiedSuccess || _hasCheckingRuntimes(runtimes),
+          needsProbe: anyUnverifiedSuccess || _hasCheckingRuntimes(latest),
         );
       }
     }
     if (!mounted || failures.isEmpty) return;
     await showBulkFailures(failures);
+  }
+
+  List<AgentRuntimeInfo> _mergeVerifiedIntoSessionRuntimes(
+    SshSession actionSession,
+    Map<String, AgentRuntimeInfo> verifiedById,
+  ) {
+    final syncState = _sessionSyncState(actionSession);
+    final base =
+        syncState.latestRuntimes != null && syncState.latestRuntimes!.isNotEmpty
+        ? syncState.latestRuntimes!
+        : runtimes;
+    final merged = [
+      for (final entry in base) verifiedById[entry.definition.id] ?? entry,
+    ];
+    syncState.record(merged);
+    return merged;
   }
 
   Future<void> _publishDismissedActionState({
@@ -546,16 +603,23 @@ class AgentManagementViewModel extends ChangeNotifier {
     required bool anyUpdatedInPlace,
     required bool needsProbe,
   }) async {
+    final syncState = _sessionSyncState(actionSession);
+    final probeRevision = syncState.revision;
     if (needsProbe && await canManageAgents()) {
       try {
         final refreshed = await actionService.checkForUpdates(
           actionSession,
           forceRefresh: true,
         );
+        if (syncState.revision != probeRevision) {
+          onProvidersRefreshed();
+          return;
+        }
         if (refreshed.isNotEmpty &&
             !refreshed.every(
               (runtime) => runtime.status == AgentRuntimeStatus.failed,
             )) {
+          syncState.record(refreshed);
           runtimes = refreshed;
           onRuntimesRefreshed(runtimes);
           onProvidersRefreshed();
@@ -565,7 +629,13 @@ class AgentManagementViewModel extends ChangeNotifier {
         // Fall back to any verified rows updated in place below.
       }
     }
-    if (anyUpdatedInPlace && !_hasCheckingRuntimes(runtimes)) {
+    if (syncState.revision != probeRevision) {
+      onProvidersRefreshed();
+      return;
+    }
+    final latest = syncState.latestRuntimes ?? runtimes;
+    if (anyUpdatedInPlace && !_hasCheckingRuntimes(latest)) {
+      runtimes = List.of(latest);
       onRuntimesRefreshed(runtimes);
       onProvidersRefreshed();
     } else if (needsProbe) {
@@ -628,22 +698,24 @@ class AgentManagementViewModel extends ChangeNotifier {
       final verified = result.verifiedRuntime;
       final updatedInPlace =
           verified != null && verified.status != AgentRuntimeStatus.failed;
+      List<AgentRuntimeInfo>? mergedRuntimes;
       if (updatedInPlace) {
-        final nextRuntimes = [
-          for (final entry in runtimes)
-            if (entry.definition.id == id) verified else entry,
-        ];
+        mergedRuntimes = _mergeVerifiedIntoSessionRuntimes(actionSession, {
+          id: verified,
+        });
         if (mounted) {
-          _change(() => runtimes = nextRuntimes);
+          _change(() => runtimes = List.of(mergedRuntimes!));
         } else {
-          runtimes = nextRuntimes;
+          runtimes = List.of(mergedRuntimes);
         }
+      } else if (result.succeeded) {
+        _sessionSyncState(actionSession).revision++;
       }
       if (mounted) {
         var refreshedAfterAction = false;
         if (refreshAfterAction) {
           if (updatedInPlace) {
-            onRuntimesRefreshed(runtimes);
+            onRuntimesRefreshed(mergedRuntimes!);
             onProvidersRefreshed();
             unawaited(_refreshUsage());
           } else {
@@ -661,11 +733,15 @@ class AgentManagementViewModel extends ChangeNotifier {
           }
         }
       } else if (refreshAfterAction && (updatedInPlace || result.succeeded)) {
+        final latest =
+            mergedRuntimes ??
+            _sessionSyncState(actionSession).latestRuntimes ??
+            runtimes;
         await _publishDismissedActionState(
           actionService: actionService,
           actionSession: actionSession,
           anyUpdatedInPlace: updatedInPlace,
-          needsProbe: !updatedInPlace || _hasCheckingRuntimes(runtimes),
+          needsProbe: !updatedInPlace || _hasCheckingRuntimes(latest),
         );
       }
     }
@@ -707,22 +783,21 @@ class AgentManagementViewModel extends ChangeNotifier {
         return;
       }
       // The list may alias the service's cache; never write into it in place.
-      final nextRuntimes = [
-        for (final entry in runtimes)
-          if (entry.definition.id == id) updated else entry,
-      ];
+      final merged = _mergeVerifiedIntoSessionRuntimes(actionSession, {
+        id: updated,
+      });
       if (mounted) {
-        _change(() => runtimes = nextRuntimes);
-        onRuntimesRefreshed(runtimes);
+        _change(() => runtimes = List.of(merged));
+        onRuntimesRefreshed(merged);
         onProvidersRefreshed();
         unawaited(_refreshUsage());
       } else {
-        runtimes = nextRuntimes;
+        runtimes = List.of(merged);
         await _publishDismissedActionState(
           actionService: actionService,
           actionSession: actionSession,
           anyUpdatedInPlace: true,
-          needsProbe: _hasCheckingRuntimes(runtimes),
+          needsProbe: _hasCheckingRuntimes(merged),
         );
       }
     } on Object catch (error) {

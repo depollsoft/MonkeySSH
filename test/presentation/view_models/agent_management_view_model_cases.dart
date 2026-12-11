@@ -767,6 +767,282 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       expect(providerRefreshes, providerRefreshesBefore + 1);
     });
 
+    test('dismissed verified update merges into newer session state instead of restoring another agent update', () async {
+      await model.refresh();
+      publishedRuntimes.clear();
+      final first = runtimes.first;
+      final second = runtimes[1];
+      final firstStarted = Completer<void>();
+      final firstResult = Completer<AgentRuntimeActionResult>();
+      final verifiedFirst = AgentRuntimeInfo(
+        definition: first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      final verifiedSecond = AgentRuntimeInfo(
+        definition: second.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          first.definition,
+          update: true,
+          current: first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer((_) {
+        firstStarted.complete();
+        return firstResult.future;
+      });
+      when(
+        () => service.installOrUpdate(
+          session,
+          second.definition,
+          update: true,
+          current: second,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'done',
+          verifiedRuntime: verifiedSecond,
+        ),
+      );
+
+      final firstAction = model.runAction(first);
+      await firstStarted.future;
+      model.dispose();
+
+      // Reopen Agent Management and finish updating B before A finishes.
+      final reopened = AgentManagementViewModel(
+        session: () => session,
+        service: () => service,
+        canManageAgents: () async => permitted,
+        onRuntimesRefreshed: publishedRuntimes.add,
+        onProvidersRefreshed: () => providerRefreshes++,
+        showActionResult: (_, result) async => failures.add(result.output),
+        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
+      );
+      addTearDown(() {
+        if (reopened.mounted) reopened.dispose();
+      });
+      await reopened.refresh();
+      publishedRuntimes.clear();
+      await reopened.runAction(second);
+      expect(publishedRuntimes.last, [first, verifiedSecond]);
+
+      // Now A finishes in the disposed view model and must preserve B.
+      firstResult.complete(
+        AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'done',
+          verifiedRuntime: verifiedFirst,
+        ),
+      );
+      await firstAction;
+
+      expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
+      expect(
+        publishedRuntimes.last.any((runtime) => runtime.hasUpdate),
+        isFalse,
+      );
+    });
+
+    test('superseded dismissed probe does not overwrite newer session state', () async {
+      await model.refresh();
+      publishedRuntimes.clear();
+      final first = runtimes.first;
+      final second = runtimes[1];
+      final firstStarted = Completer<void>();
+      final firstResult = Completer<AgentRuntimeActionResult>();
+      final probeStarted = Completer<void>();
+      final staleProbe = Completer<List<AgentRuntimeInfo>>();
+      final verifiedFirst = AgentRuntimeInfo(
+        definition: first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      final verifiedSecond = AgentRuntimeInfo(
+        definition: second.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          first.definition,
+          update: true,
+          current: first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer((_) {
+        firstStarted.complete();
+        return firstResult.future;
+      });
+      when(
+        () => service.installOrUpdate(
+          session,
+          second.definition,
+          update: true,
+          current: second,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'done',
+          verifiedRuntime: verifiedSecond,
+        ),
+      );
+      when(() => service.checkForUpdates(session, forceRefresh: true))
+          .thenAnswer((_) {
+            probeStarted.complete();
+            return staleProbe.future;
+          });
+
+      final firstAction = model.runAction(first);
+      await firstStarted.future;
+      model.dispose();
+      firstResult.complete(
+        const AgentRuntimeActionResult(succeeded: true, output: 'done'),
+      );
+      await probeStarted.future;
+
+      // Reopened manager finishes updating B while the dismissed probe is in flight.
+      final reopened = AgentManagementViewModel(
+        session: () => session,
+        service: () => service,
+        canManageAgents: () async => permitted,
+        onRuntimesRefreshed: publishedRuntimes.add,
+        onProvidersRefreshed: () => providerRefreshes++,
+        showActionResult: (_, result) async => failures.add(result.output),
+        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
+      );
+      addTearDown(() {
+        if (reopened.mounted) reopened.dispose();
+      });
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) async => [verifiedFirst, second]);
+      await reopened.refresh();
+      await reopened.runAction(second);
+      expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
+      final countBeforeStaleProbe = publishedRuntimes.length;
+
+      // The earlier dismissed probe returns stale B state and must be ignored.
+      staleProbe.complete([verifiedFirst, second]);
+      await firstAction;
+
+      expect(publishedRuntimes, hasLength(countBeforeStaleProbe));
+      expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
+    });
+
+    test('superseded dismissed post-action refresh does not overwrite newer session state', () async {
+      await model.refresh();
+      publishedRuntimes.clear();
+      final first = runtimes.first;
+      final second = runtimes[1];
+      final postRefreshStarted = Completer<void>();
+      final staleRefresh = Completer<List<AgentRuntimeInfo>>();
+      final verifiedFirst = AgentRuntimeInfo(
+        definition: first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      final verifiedSecond = AgentRuntimeInfo(
+        definition: second.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          first.definition,
+          update: true,
+          current: first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async =>
+            const AgentRuntimeActionResult(succeeded: true, output: 'done'),
+      );
+      when(
+        () => service.installOrUpdate(
+          session,
+          second.definition,
+          update: true,
+          current: second,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'done',
+          verifiedRuntime: verifiedSecond,
+        ),
+      );
+      var refreshCalls = 0;
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) {
+        refreshCalls++;
+        if (refreshCalls == 1) {
+          postRefreshStarted.complete();
+          return staleRefresh.future;
+        }
+        return Future.value([verifiedFirst, second]);
+      });
+
+      final firstAction = model.runAction(first);
+      await postRefreshStarted.future;
+      model.dispose();
+
+      // Reopened manager finishes updating B before the dismissed post-action refresh ends.
+      final reopened = AgentManagementViewModel(
+        session: () => session,
+        service: () => service,
+        canManageAgents: () async => permitted,
+        onRuntimesRefreshed: publishedRuntimes.add,
+        onProvidersRefreshed: () => providerRefreshes++,
+        showActionResult: (_, result) async => failures.add(result.output),
+        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
+      );
+      addTearDown(() {
+        if (reopened.mounted) reopened.dispose();
+      });
+      await reopened.refresh();
+      await reopened.runAction(second);
+      expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
+      final countBeforeStaleRefresh = publishedRuntimes.length;
+
+      staleRefresh.complete([verifiedFirst, second]);
+      await firstAction;
+
+      expect(publishedRuntimes, hasLength(countBeforeStaleRefresh));
+      expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
+    });
+
     test(
       'a single update finishes without UI callbacks after dismissal',
       () async {
