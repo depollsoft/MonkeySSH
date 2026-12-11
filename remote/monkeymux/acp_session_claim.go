@@ -271,6 +271,21 @@ func (b *acpBridge) snapshotStoppingSessionsLocked() {
 			b.stoppingOpenSessionIDs = append(b.stoppingOpenSessionIDs, ref)
 		}
 	}
+	// Also preserve any pending session setup target IDs (such as an in-flight
+	// session/load from orchestrator_init_session) so reopening that session
+	// before its setup response arrives still waits for teardown.
+	if len(b.sessionSetupRequests) > 0 {
+		pending := make([]string, 0, len(b.sessionSetupRequests))
+		for _, targetID := range b.sessionSetupRequests {
+			if validAcpSessionID(targetID) {
+				pending = append(pending, targetID)
+			}
+		}
+		slices.Sort(pending)
+		for _, targetID := range pending {
+			b.recordStoppingSessionLocked(targetID)
+		}
+	}
 }
 
 // openSessionIDsLocked lists the sessions this bridge's agent has open beside

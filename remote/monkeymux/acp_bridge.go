@@ -782,7 +782,10 @@ func requestAcpBridgeStop(id string) error {
 	})
 }
 
+const acpAsyncStopCapability = "async_stop"
+
 var errAcpBridgeStopNoAck = errors.New("ACP bridge closed stop connection without acknowledgement")
+var errAcpBridgeStopLegacyAck = errors.New("ACP bridge does not advertise async_stop capability")
 
 // acpStopProtocolError wraps a non-transient error reading the bridge's reply
 // to a stop command so requestAcpBridgeStopIfRunningWith returns the underlying
@@ -828,6 +831,9 @@ func requestAcpBridgeStopWithAck(id string) error {
 	}
 	if answer.BridgeID != "" && answer.BridgeID != id {
 		return &acpStopProtocolError{err: errors.New("unexpected ACP bridge identity")}
+	}
+	if !slices.Contains(answer.Capabilities, acpAsyncStopCapability) {
+		return errAcpBridgeStopLegacyAck
 	}
 	return nil
 }
@@ -1038,10 +1044,11 @@ func requestAcpBridgeStopIfRunningWith(id string, request func(string) error) (s
 // asynchronously while retiring the window immediately.
 func requestAcpBridgeStopBegin(id string) (string, bool, error) {
 	socket, running, err := requestAcpBridgeStopIfRunningWith(id, requestAcpBridgeStopWithAck)
-	if errors.Is(err, errAcpBridgeStopNoAck) {
-		// The peer closed the stop connection without a "stopping" frame
-		// (for example a bridge that exited mid-request or a mock/legacy
-		// listener). Fall back to confirming exit via status and lifetime lock.
+	if errors.Is(err, errAcpBridgeStopNoAck) || errors.Is(err, errAcpBridgeStopLegacyAck) {
+		// Either the peer closed the stop connection without a "stopping"
+		// frame, or it is a pre-0.1.304 bridge without async_stop semantics
+		// (for example preserved across an upgrade). Fall back to waiting for
+		// full exit via status and lifetime lock before retiring the window.
 		return socket, false, waitForAcpBridgeStop(context.Background(), socket, id)
 	}
 	return socket, running, err
@@ -3502,9 +3509,10 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		// SIGTERM grace period immediately observe a stopped bridge.
 		b.beginStop()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version:  acpBridgeProtocolVersion,
-			Type:     "stopping",
-			BridgeID: b.id,
+			Version:      acpBridgeProtocolVersion,
+			Type:         "stopping",
+			BridgeID:     b.id,
+			Capabilities: []string{acpAsyncStopCapability},
 		})
 		_ = conn.Close()
 		b.stop()

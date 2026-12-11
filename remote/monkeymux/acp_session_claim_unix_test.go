@@ -576,3 +576,73 @@ func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.
 	}
 	<-markDone
 }
+
+func TestStoppingBridgePreservesPendingSetupTargetBeforeResponse(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	dir := t.TempDir()
+
+	bridge, err := startAcpBridgeInProcess(
+		context.Background(),
+		"test:agent",
+		"Slow Agent",
+		"trap '' TERM; sleep 30",
+		dir,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an in-flight session/load (such as orchestrator_init_session)
+	// with no attached clients, no resumeSessionID, and no primary sessionID yet.
+	bridge.mu.Lock()
+	bridge.sessionSetupRequests[acpRequestKey(json.RawMessage(`"pending-load-1"`))] = "session-pending-target"
+	bridge.mu.Unlock()
+
+	server := newMuxServer("pending-setup-close")
+	t.Cleanup(server.close)
+	server.trackInProcessAcpBridge(bridge)
+	server.windows = []*muxWindow{
+		{
+			id:                  "@1",
+			index:               0,
+			nativeAcpBridgeID:   bridge.id,
+			nativeAcpProviderID: "test:agent",
+			lastActivity:        time.Now(),
+		},
+	}
+	server.activeID = "@1"
+
+	if _, err := server.closeWindow("@1"); err != nil {
+		t.Fatalf("closeWindow = %v, want nil", err)
+	}
+
+	// Before any setup response ever arrives, status must already report the
+	// pending target session so reopening it waits for provider exit.
+	info, err := acpBridgeStatus(bridge.id)
+	if err != nil {
+		t.Fatalf("acpBridgeStatus during teardown = %v, want stopping status", err)
+	}
+	if info.State != "stopped" {
+		t.Fatalf("bridge state = %q, want stopped", info.State)
+	}
+	if !acpBridgeMatchesSession(info, "test:agent", "session-pending-target") {
+		t.Fatalf("stopping bridge omitted pending setup target: %#v", info)
+	}
+
+	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", "session-pending-target", "")
+	if err != nil || existing != nil {
+		t.Fatalf("claimAcpSessionStart(session-pending-target) = %#v, %v", existing, err)
+	}
+	unlock()
+	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("old bridge socket still exists after reopening pending setup target: %v", statErr)
+	}
+	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
+		t.Fatalf("old bridge lifetime = %v, want absent", got)
+	}
+}

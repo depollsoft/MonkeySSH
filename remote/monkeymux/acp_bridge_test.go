@@ -868,6 +868,66 @@ func TestCloseNativeWindowPreservesRetryableWindowOnStopReplyFailures(t *testing
 	}
 }
 
+func TestCloseNativeWindowWaitsForLegacyBridgeWithoutAsyncStopCapability(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	previousWait := acpStopWaitTimeout
+	acpStopWaitTimeout = 2 * time.Second
+	t.Cleanup(func() { acpStopWaitTimeout = previousWait })
+
+	bridge := newTestAcpBridge()
+	socket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := holdAcpBridgeLifetime(socket)
+	var released atomic.Bool
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			release()
+			return
+		}
+		message, readErr := readAcpWireFrame(bufio.NewReader(conn))
+		if readErr == nil && message.Command == "stop" {
+			// Simulate a 0.1.303 bridge: acknowledges "stopping" without
+			// advertising async_stop, then finishes shutdown later.
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version:  acpBridgeProtocolVersion,
+				Type:     "stopping",
+				BridgeID: bridge.id,
+			})
+		}
+		_ = conn.Close()
+		_ = listener.Close()
+		_ = os.Remove(socket)
+		time.Sleep(150 * time.Millisecond)
+		released.Store(true)
+		release()
+	}()
+
+	server := newMuxServer("legacy-upgrade")
+	server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
+	server.activeID = "@1"
+
+	if _, err := server.closeWindow("@1"); err != nil {
+		t.Fatalf("closeWindow on legacy bridge = %v, want nil after exit", err)
+	}
+	if !released.Load() {
+		t.Fatal("closeWindow retired a legacy bridge before its lifetime lock released")
+	}
+}
+
 func TestGCAcpArtifactsPreservesUnconfirmedSockets(t *testing.T) {
 	for _, state := range []string{"live", "abandoned", "live_without_identity", "abandoned_without_identity", "runtime_error", "permission"} {
 		t.Run(state, func(t *testing.T) {
