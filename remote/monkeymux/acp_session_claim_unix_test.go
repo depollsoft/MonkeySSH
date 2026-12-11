@@ -716,3 +716,126 @@ func TestStoppingBridgeCapturesSetupRegisteredAfterStopStartedBeforeInputClose(t
 		t.Fatalf("old bridge lifetime = %v, want absent", got)
 	}
 }
+
+func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {
+	originalBegin := beginStopNativeAcpBridgeForWindow
+	originalStop := stopNativeAcpBridgeForWindow
+	t.Cleanup(func() {
+		beginStopNativeAcpBridgeForWindow = originalBegin
+		stopNativeAcpBridgeForWindow = originalStop
+	})
+
+	const bridgeID = "fedcba9876543210fedcba9876543210"
+	beginStopNativeAcpBridgeForWindow = func(id string) (string, bool, error) {
+		return "", true, nil
+	}
+	stopEntered := make(chan struct{})
+	releaseStop := make(chan struct{})
+	stopNativeAcpBridgeForWindow = func(id string) error {
+		if id == bridgeID {
+			close(stopEntered)
+			<-releaseStop
+		}
+		return nil
+	}
+
+	servedDone := make(chan struct{})
+	server := newMuxServer("shutdown-after-mark-closed")
+	server.trackInProcessAcpBridge(&acpBridge{
+		id:         bridgeID,
+		servedDone: servedDone,
+	})
+	server.windows = []*muxWindow{
+		{
+			id:                  "@1",
+			index:               0,
+			nativeAcpBridgeID:   bridgeID,
+			nativeAcpProviderID: "test:agent",
+			lastActivity:        time.Now(),
+		},
+		{
+			id:           "@2",
+			index:        1,
+			lastActivity: time.Now(),
+		},
+	}
+	server.activeID = "@1"
+
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go server.handleControl(serverConn, bufio.NewReader(serverConn))
+
+	removed := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(clientConn)
+		for scanner.Scan() {
+			var response controlResponse
+			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
+				response.Type == "window_removed" &&
+				response.Window != nil &&
+				response.Window.ID == "@1" {
+				close(removed)
+				return
+			}
+		}
+	}()
+
+	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return len(server.controls) == 1
+	}, func() {
+		t.Fatal("control client did not register")
+	})
+
+	markDone := make(chan struct{})
+	go func() {
+		defer close(markDone)
+		server.markWindowClosed("@1")
+	}()
+
+	select {
+	case <-removed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("window_removed was not broadcast")
+	}
+	select {
+	case <-stopEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stopNativeAcpBridgeForWindow was not called")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		server.close()
+	}()
+
+	// server.close() must not return while provider teardown is still blocked.
+	select {
+	case <-closeDone:
+		t.Fatal("server.close() returned before stopNativeAcpBridgeForWindow completed")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(releaseStop)
+
+	// server.close() must still wait until the bridge's servedDone closes.
+	select {
+	case <-closeDone:
+		t.Fatal("server.close() returned before in-process bridge servedDone closed")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(servedDone)
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server.close() did not finish after bridge teardown completed")
+	}
+	<-markDone
+}

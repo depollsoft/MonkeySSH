@@ -7148,6 +7148,8 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	var redrew bool
 	var windowPty muxPty
 	var nativeAcpBridgeID string
+	var inProcessBridgeDone <-chan struct{}
+	var trackClosingBridge bool
 	var resetViewportParser bool
 
 	s.attachMu.Lock()
@@ -7178,6 +7180,11 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	// s.mu. Closing under the lock would deadlock the whole server.
 	windowPty = window.pty
 	nativeAcpBridgeID = window.nativeAcpBridgeID
+	if nativeAcpBridgeID != "" && !s.closed {
+		inProcessBridgeDone = s.inProcessBridges[nativeAcpBridgeID]
+		s.closingBridges.Add(1)
+		trackClosingBridge = true
+	}
 	s.reindexWindowsLocked()
 	if s.activeID == windowID {
 		resetViewportParser =
@@ -7234,6 +7241,9 @@ func (s *muxServer) markWindowClosed(windowID string) {
 		)
 	}
 	s.attachMu.Unlock()
+	if trackClosingBridge {
+		defer s.closingBridges.Done()
+	}
 
 	// Now that s.mu/s.attachMu are released, tear down the pty. On Windows this
 	// blocks until readWindow drains the final ConPTY output (which needs s.mu),
@@ -7279,6 +7289,9 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	}
 	if nativeAcpBridgeID != "" {
 		_ = stopNativeAcpBridgeForWindow(nativeAcpBridgeID)
+		if inProcessBridgeDone != nil {
+			<-inProcessBridgeDone
+		}
 	}
 	if teardown != nil {
 		go teardown()
